@@ -10842,3 +10842,211 @@ def test_fast_v2_scratch_staged_reader_refuses_a_real_live_process(tmp_path, mon
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=5)
+
+
+# Appended after the existing cancelled-v1 contract so the terminal failed
+# point proof can evolve independently of the parallel diagnostic branch.
+def _terminal_failed_point_fixture(module, completed, total):
+    import copy
+
+    job = "e07a1045-dfa6-4b93-b06a-67498a801328"
+    points = []
+    attempts = []
+    for index in range(completed + 1):
+        case, alpha = f"condition{index}", index - 1
+        points.append({"case": case, "alpha": alpha, "method": "openfoam.rans",
+                       "point": f"{index + 1:064x}", "remote": f"{index + 11:064x}",
+                       "id": f"{index + 21:064x}", "upload": f"{index + 31:064x}"})
+        attempts.append({"case_slug": case, "aoa_deg": alpha, "method_key": "openfoam.rans",
+                         "converged": False, "error": "terminal point interrupted after failure",
+                         "images": {}, "mean_images": {}, "video": {}, "cl": None, "cd": None,
+                         "cm": None, "cl_cd": None, "cl_std": None, "cd_std": None,
+                         "cm_std": None, "strouhal": None, "force_history": None,
+                         "steady_history": None, "frame_track": None,
+                         "evidence_artifacts": []})
+    report = {"executionId": job, "status": {"job_id": job, "state": "cancelled",
+              "total_cases": total, "completed_cases": completed},
+              "result": {"job_id": job, "state": "cancelled",
+                         "polars": [{"points": [], "attempts": attempts}]}}
+    archive = {"bucket": "terminal-fixture", "objectKey": "reports/terminal.jsonl.gz",
+               "generation": "1797638400000001", "storedSha256": "a" * 64,
+               "storedByteSize": 4096, "crc32c": "AAAA", "memberCount": 1,
+               "firstSequence": 9, "lastSequence": 9, "sourceKind": "remote",
+               "memberKind": "report", "executionId": job, "sequence": 9,
+               "signature": "b" * 64, "reportSha256": "c" * 64, "reportByteSize": 700}
+    proof = {"sequence": 9, "contentSignature": "b" * 64, "member": "c" * 64,
+             "memberSize": 700, "acknowledged": True, "sourceKind": "remote",
+             "solverId": "00000000-0000-0000-0000-000000000001",
+             "promiseId": "00000000-0000-0000-0000-000000000002",
+             "assignmentSignature": "d" * 64,
+             "envelope": {"scope": {"executionId": job}}, "jobTotalCases": total,
+             "archiveIdentity": archive,
+             "report": report}
+    return job, points, proof
+
+
+@pytest.mark.parametrize("completed,total", [(0, 8), (1, 2)])
+def test_cancelled_v1_terminal_failed_point_proof_accepts_only_the_exact_off_by_one_report(
+    completed, total,
+):
+    import copy
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, proof = _terminal_failed_point_fixture(module, completed, total)
+    summary = module["validate_terminal_failed_report"](job, points, proof, completed, total)
+    assert summary["sequence"] == 9 and summary["reportSha256"] == "c" * 64
+
+    for change, reason in (
+        ({"status": {"job_id": job, "state": "failed", "total_cases": total,
+                     "completed_cases": completed}}, "terminal report counters"),
+        ({"status": {"job_id": job, "state": "cancelled", "total_cases": total + 1,
+                     "completed_cases": completed}}, "terminal report counters"),
+    ):
+        candidate = copy.deepcopy(proof)
+        candidate["report"]["status"] = change["status"]
+        with pytest.raises(ValueError, match=reason):
+            module["validate_terminal_failed_report"](job, points, candidate, completed, total)
+
+    candidate = copy.deepcopy(proof)
+    candidate["report"]["result"]["polars"][0]["attempts"].append(
+        copy.deepcopy(candidate["report"]["result"]["polars"][0]["attempts"][0]))
+    with pytest.raises(ValueError, match="terminal report point count"):
+        module["validate_terminal_failed_report"](job, points, candidate, completed, total)
+
+    candidate = copy.deepcopy(proof)
+    candidate["report"]["result"]["polars"][0]["attempts"][0]["images"] = {"bad": "media.png"}
+    with pytest.raises(ValueError, match="terminal point has output or media"):
+        module["validate_terminal_failed_report"](job, points, candidate, completed, total)
+
+    worker = copy.deepcopy(proof)
+    worker["sourceKind"] = "worker"
+    worker["archiveIdentity"]["sourceKind"] = "worker"
+    hub_row = ["cancelled", completed, "promise", points, {}, proof]
+    worker_row = ["cancelled", completed, "promise", points, {}, worker]
+    assert module["compare_terminal_failed"](job, hub_row, worker_row)["sequence"] == 9
+    changed = copy.deepcopy(worker_row)
+    changed[5]["report"]["result"]["polars"][0]["attempts"][0]["error"] = "different"
+    with pytest.raises(ValueError, match="terminal report differs"):
+        module["compare_terminal_failed"](job, hub_row, changed)
+
+
+def test_cancelled_v1_terminal_failed_point_is_opt_in_and_keeps_scoped_checkpoint_locks():
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    pair = [["e07a1045-dfa6-4b93-b06a-67498a801328", "a" * 64]]
+    ordinary = module["locked_sql"](pair, True)
+    terminal = module["locked_sql"](pair, True, terminal_failed=True)
+    assert "j.completed_cases>0" in ordinary
+    assert "j.total_cases>j.completed_cases" in terminal
+    assert "=j.completed_cases+1" in terminal
+    assert "j.strip_report#>>'{closedProgressiveFiles,complete}'='true'" in terminal
+    assert "j.status='cancelled' AND j.engine_state='cancelled'" in terminal
+    assert "progressive_cfd_budget_extensions" in terminal
+    assert "FOR UPDATE OF j SKIP LOCKED" in terminal
+    assert "LOCK TABLE" not in terminal.upper()
+    assert "j.completed_cases=(SELECT count(*) FROM result_attempts" in ordinary
+    assert "j.total_cases>j.completed_cases" not in ordinary
+    assert "resolve_progressive_report" in module["terminal_report_sql"](pair, True)
+    assert "FOR SHARE OF j,latest,b,m NOWAIT" in module["terminal_report_sql"](pair, True)
+    assert module["complete_inventory"](
+        [{"point": "a", "remote": "r", "id": "i", "upload": "u"}], 1, False,
+        terminal_failed=True,
+    )
+    assert not module["complete_inventory"](
+        [{"point": "a", "remote": "r", "id": "i", "upload": "u", "diagnostic": {}}],
+        1, False, terminal_failed=True,
+    )
+
+
+def _terminal_failed_workspace(tmp_path, module, point, job):
+    p = tmp_path / "jobs" / job
+    sub = tmp_path / "submissions" / job
+    _write_json(sub / ".submission-accepted.json", {"state": "accepted", "execution_id": job})
+    _write_json(sub / ".submission-cancelled.json", {"state": "cancelled", "execution_id": job})
+    _write(sub / ".submission.lock", b"")
+    _write(p / ".execute.lock", b"")
+    _write_json(p / "request.json", {"execution_id": job})
+    _write_json(p / "status.json", {"job_id": job, "state": "cancelled", "active_pids": [],
+                                     "completed_cases": 0, "total_cases": 8})
+    evidence = p / "cases" / point["case"] / "a0" / "evidence"
+    manifest = _write_json(evidence / "evidence_manifest.json", {
+        "aoaDeg": point["alpha"], "methodKey": point["method"], "files": [],
+        "media": {"instantaneous": {}, "mean": {}, "video": {}},
+    })
+    size, sha = 475, "e" * 64
+    receipt = {"kind": "hub-progressive-evidence-custody", "version": 1}
+    auth = {"caseSlug": point["case"], "jobId": job, "evidenceBase": "a0/evidence",
+            "receiptHmac": "f" * 64, "receipt": receipt}
+    _write_json(evidence / "brokered_hub_binding.database.json", {
+        "authorization": auth, "state": "hub_progressive_custody"})
+    intent = {"kind": "brokered-local-evidence-reclaim-intent", "authorization": auth,
+              "plannedBytes": size, "paths": [{"name": "engine_evidence.tar.zst", "byteSize": size}]}
+    _write_json(evidence / "brokered_local_reclaim.intent.json", intent)
+    _write_json(evidence / "brokered_local_reclaim.json", {
+        "authorization": auth, "intentSha256": module["digest"](intent), "state": "complete",
+        "deletedPaths": ["engine_evidence.tar.zst"], "bytesDeleted": size})
+    attempt = {"case_slug": point["case"], "aoa_deg": point["alpha"], "method_key": point["method"],
+               "converged": False, "images": {}, "mean_images": {}, "video": {},
+               "evidence_artifacts": [
+                   {"path": "a0/evidence/evidence_manifest.json", "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                    "byte_size": manifest.stat().st_size, "kind": "manifest"},
+                   {"path": "a0/evidence/engine_evidence.tar.zst", "sha256": sha,
+                    "byte_size": size, "kind": "engine_bundle"}]}
+    _write_json(p / "result.json", {"job_id": job, "state": "cancelled",
+        "polars": [{"points": [], "attempts": [attempt]}]})
+    return p, sub
+
+
+def test_cancelled_v1_terminal_failed_point_retirement_never_changes_completed_cases(tmp_path):
+    import copy
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, proof = _terminal_failed_point_fixture(module, 0, 8)
+    root, sub = _terminal_failed_workspace(tmp_path, module, points[0], job)
+    args = (tmp_path, job, "cancelled", {
+        (points[0]["case"], points[0]["alpha"]): {
+            **points[0], "history": None, "bucket": "terminal-fixture", "key": "evidence/0",
+            "generation": "1797638400000001", "crc": "AAAA", "size": 475, "sha": "e" * 64,
+            "tarSize": 1, "tarSha": "1" * 64, "manifest": hashlib.sha256(
+                (root / "cases" / points[0]["case"] / "a0/evidence/evidence_manifest.json").read_bytes()).hexdigest(),
+            "manifestSize": (root / "cases" / points[0]["case"] / "a0/evidence/evidence_manifest.json").stat().st_size,
+                "members": 1, "hmac": "f" * 64,
+                "receipt": {"kind": "hub-progressive-evidence-custody", "version": 1},
+        },
+    }, "a" * 64, set(), lambda: True)
+    with pytest.raises(ValueError, match="unsettled engine"):
+        module["retire"](*args, False, None)
+    before = json.loads((root / "status.json").read_text())
+    preview = module["retire"](*args, False, None, terminal_failed_proof=proof)
+    assert preview["terminalFailedPoint"]["sequence"] == 9
+    assert json.loads((root / "status.json").read_text()) == before
+    assert preview["terminalFailedPoint"]["archiveByteSize"] == 4096
+    assert module["retire"](*args, True, preview["plan"], terminal_failed_proof=proof) == preview
+    assert not root.exists()
+    module["confirm_retirement"](tmp_path, job, preview)
+    assert not (sub / module["JOURNAL"]).exists()
+
+
+def test_cancelled_v1_terminal_failed_point_cli_cannot_mix_existing_modes():
+    import subprocess
+    import sys
+
+    script = Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"
+    for flags in (("--include-terminal-failed-point", "--include-aborted"),
+                  ("--include-terminal-failed-point", "--historical-working-files"),
+                  ("--confirm-removed", "--include-terminal-failed-point")):
+        argv = [sys.executable, "-B", str(script)]
+        for flag in flags:
+            argv.append(flag)
+            if flag == "--confirm-removed":
+                argv.append("a" * 64)
+        result = subprocess.run(argv, input="not JSON", capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2
+        assert "cannot be combined" in result.stderr or "not allowed with argument" in result.stderr
+        assert result.stdout == ""
