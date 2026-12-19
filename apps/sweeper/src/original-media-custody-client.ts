@@ -2,6 +2,7 @@ import {
   originalMediaSource,
   originalMediaSourceHeader,
   ORIGINAL_MEDIA_SOURCE_HEADER,
+  ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT,
   type OriginalMediaCustodyReceipt,
   type OriginalMediaSource,
 } from "@aerodb/core/original-media-custody";
@@ -81,7 +82,7 @@ export async function workerOriginalMediaSource(
 function custodyUrl(base: string, s: OriginalMediaSource) {
   return `${base}/progressive-executions/${s.executionId}/original-media/${s.mediaId}`;
 }
-function exactReceipt(
+export function exactReceipt(
   value: unknown,
   source: OriginalMediaSource,
   started?: number,
@@ -175,6 +176,52 @@ export async function readWorkerOriginalMediaCustody(
     },
   );
   return exactReceipt(await responseReceipt(response), source);
+}
+
+/** Bounded acknowledgement discovery, never fresh proof. An older hub's absent
+ * collection route falls back to the existing single-source contract. Faults,
+ * malformed/oversize responses and per-source failures never trigger fallback. */
+export async function readWorkerOriginalMediaCustodies(
+  db: DB,
+  raw: OriginalMediaSource[],
+  signal: AbortSignal,
+): Promise<(OriginalMediaCustodyReceipt | Error)[] | null> {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
+    throw Error("Original media acknowledgement requires the registered worker");
+  const sources = raw.map(originalMediaSource), first = sources[0];
+  if (!first || sources.length > ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT ||
+      new Set(sources.map(s => s.mediaId)).size !== sources.length ||
+      new Set(sources.map(s => s.path)).size !== sources.length ||
+      sources.some(s => s.executionId !== first.executionId || s.solverId !== first.solverId ||
+        s.sourceInstanceId !== first.sourceInstanceId))
+    throw Error("Invalid bounded original media lookup");
+  const owner = await registeredWorkerArchiveOwner(db, first.executionId);
+  const response = await readMedia(
+    `${owner.baseUrl}/progressive-executions/${first.executionId}/original-media/upload/receipts`,
+    {
+      method: "POST", redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(75_000)]),
+      headers: { "x-xfoilfoam-solver-token": owner.authToken, "content-type": "application/json" },
+      body: JSON.stringify({ sources: sources.map(source => ({ source, sourceSha256: analysisContentHash(source) })) }),
+    },
+  );
+  if (response.status === 404) {
+    await response.body?.cancel();
+    signal.throwIfAborted();
+    return null;
+  }
+  const result = await responseReceipt(response) as { version: number; items: Record<string, unknown>[] };
+  if (!result || result.version !== 1 || !Array.isArray(result.items) || result.items.length !== sources.length)
+    throw Error("Original media lookup differs from its exact inventory");
+  return result.items.map((item, index) => {
+    const source = sources[index]!;
+    if (!item || item.sourceSha256 !== analysisContentHash(source))
+      throw Error("Original media lookup differs from its exact source");
+    if (item.status === 200) return exactReceipt(item.receipt, source);
+    if ((item.status !== 409 && item.status !== 503) || Object.hasOwn(item, "receipt"))
+      throw Error("Invalid original media lookup outcome");
+    return Error(`Original media custody request failed (${item.status})`);
+  });
 }
 
 export async function putWorkerOriginalMediaCustody(

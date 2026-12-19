@@ -2,6 +2,7 @@ import type { DB } from "@aerodb/db";
 import { analysisContentHash } from "@aerodb/db";
 import {
   ORIGINAL_MEDIA_MAX_BYTES,
+  ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT,
   type OriginalMediaCustodyReceipt,
   type OriginalMediaSource,
 } from "@aerodb/core/original-media-custody";
@@ -9,6 +10,8 @@ import { isAbsolute } from "node:path";
 import {
   workerOriginalMediaSource,
   readWorkerOriginalMediaCustody,
+  readWorkerOriginalMediaCustodies,
+  exactReceipt,
   putWorkerOriginalMediaCustody,
   verifyWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
@@ -236,23 +239,69 @@ export async function prepareWorkerRetirementMediaSources(
     reservedBytes = 0,
     successfulFiles = 0,
     successfulBytes = 0;
-  for await (const wave of originalMediaWaves(
-    entries,
-    (entry) => entry.source,
-    signal,
-    async (entry, requestSignal) => {
-      try {
-        return await readWorkerOriginalMediaCustody(db, entry.source, requestSignal);
-      } catch (error) {
-        requestSignal.throwIfAborted();
-        // A 409 may also be an authority refusal. Only the existing create-only
-        // PUT may decide whether a new binding is allowed; never retry faults.
-        if (!transfer || !allowsWorkerOriginalMediaPreparation(error))
-          throw error;
-        return undefined;
+  const read = async (entry: WorkerRetirementMediaSource, requestSignal: AbortSignal) => {
+    try {
+      return await readWorkerOriginalMediaCustody(db, entry.source, requestSignal);
+    } catch (error) {
+      requestSignal.throwIfAborted();
+      // A 409 may also be an authority refusal. Only the existing create-only
+      // PUT may decide whether a new binding is allowed; never retry faults.
+      if (!transfer || !allowsWorkerOriginalMediaPreparation(error))
+        throw error;
+      return undefined;
+    }
+  };
+  async function* acknowledgements() {
+    signal.throwIfAborted();
+    if (prior) {
+      // Replaying an immutable receipt needs no second discovery request. The
+      // verify phase still compares every object pin to hub custody, rechecks
+      // local/current signed ownership, and fully reads each exact generation.
+      yield entries.map(item => {
+        const receipt = prior.find(p => p.source.mediaId === item.source.mediaId);
+        return { item, value: exactReceipt(receipt, item.source) };
+      });
+      return;
+    }
+    for (let index = 0; index < entries.length;) {
+      signal.throwIfAborted();
+      let count = 1;
+      // Leave space for the immutable object identity and response envelope.
+      // Long valid paths must use smaller metadata groups, never a larger cap.
+      let receiptBytes = Buffer.byteLength(JSON.stringify(entries[index]!.source)) + 2048;
+      if (smallImage(entries[index]!.source)) {
+        while (count < ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT && index + count < entries.length &&
+               smallImage(entries[index + count]!.source)) {
+          const bytes = Buffer.byteLength(JSON.stringify(entries[index + count]!.source)) + 2048;
+          if (receiptBytes + bytes > 16 * 1024 - 256) break;
+          receiptBytes += bytes;
+          count++;
+        }
       }
-    },
-  )) {
+      const batch = entries.slice(index, index + count);
+      if (count > 1) {
+        const values = await readWorkerOriginalMediaCustodies(db, batch.map(e => e.source), signal);
+        if (values === null) {
+          // A single absent collection route selects the old bounded contract
+          // for the remaining turn, without retrying any other failure.
+          yield* originalMediaWaves(entries.slice(index), e => e.source, signal, read);
+          return;
+        }
+        // Inspect the entire response before starting a PUT. A 503 or corrupt
+        // sibling must not turn a partial lookup into preparation or proof.
+        for (const value of values)
+          if (value instanceof Error && (!transfer || !allowsWorkerOriginalMediaPreparation(value)))
+            throw value;
+        yield batch.map((item, offset) => ({
+          item, value: values[offset] instanceof Error ? undefined : values[offset] as OriginalMediaCustodyReceipt,
+        }));
+      } else {
+        yield* originalMediaWaves(batch, e => e.source, signal, read);
+      }
+      index += count;
+    }
+  }
+  for await (const wave of acknowledgements()) {
     // Finish this wave's missing uploads before reading the next one. A bounded
     // preparation turn must not scan the whole missing tail on every attempt.
     for (const { item: entry, value: acknowledged } of wave) {

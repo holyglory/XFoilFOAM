@@ -55,7 +55,17 @@ existing worker Node environment, for example
 `node --import tsx apps/sweeper/src/original-media-custody-cli.ts` from its source
 checkout. Keep receipts private: they contain original paths and cloud object
 identities. The CLI sanitizes failures and does not print tokens or transport
-errors. Calls are per-media; the caller owns bounded job selection and progress.
+errors. The CLI calls are per-media; the caller owns bounded job selection and progress.
+
+Automatic retirement discovers small PNG acknowledgements in groups of at most
+four, reduced for long source metadata. A missing collection route on an older
+hub selects the existing single-source calls for the rest of that turn. Other
+failures do not select a fallback. Replay uses its complete prior immutable
+receipts directly. Both paths still challenge every original through the existing
+per-object verifier, with unchanged source/object/generation, challenge and
+freshness checks. The complete-roster barrier, two small-image read lanes,
+exclusive large-image/video reads and serialized eight-file/1-GiB upload budget
+are unchanged. Receipt discovery never substitutes for a fresh readback.
 
 ## Hub API and restoration
 
@@ -74,6 +84,15 @@ All endpoints use the existing registered remote-solver authentication and
   header and exactly `{sourceSha256}`, and returns only the matching immutable
   receipt. It creates no object, returns no file data and refuses a missing
   receipt, mismatched source or mismatched source digest.
+- `POST .../original-media/upload/receipts` discovers at most four exact sources
+  for one execution through the same push authentication. Its strict body is
+  `{sources:[{source,sourceSha256}]}`. Ordered items bind `sourceSha256` to either
+  a `status:200` immutable `receipt`, or `status:409|503` without a receipt.
+  Request and response bodies remain capped at 16 KiB. Only sources with the
+  identical complete signed-point binding share current owner/report validation;
+  every distinct point retains its own checks and locks. This operation neither
+  returns original file bytes nor supplies fresh object proof. A mixed failure cannot authorize
+  retirement. Only the normal create-only upload may adjudicate a 409.
 - `POST .../:mediaId/upload/verify` is the worker's fresh proof call. It uses
   push permission, requires the full canonical source header and exactly
   `{sourceSha256,generation,challengeId}`, and returns the receipt plus the

@@ -1,6 +1,8 @@
 /** Private custody of original worker media; never a public media selection. */
 export const ORIGINAL_MEDIA_MAX_BYTES = 1024 ** 3;
 export const ORIGINAL_MEDIA_SOURCE_HEADER = "x-original-media-source";
+// Metadata lookup only; uploads and fresh object reads keep their own budgets.
+export const ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT = 4;
 export interface OriginalMediaSource {
   version: 1;
   solverId: string;
