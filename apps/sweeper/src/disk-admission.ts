@@ -15,7 +15,7 @@ import {
 import { statfs } from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 
 import { cancelJobAndReleaseClaims, type SimJobRow } from "./reconcile";
 import {
@@ -327,11 +327,13 @@ export function queuedDiskJobScope() {
   );
 }
 
-function activeDiskJobScope() {
+function activeDiskJobScope(
+  reserved: SQL = sql`${simJobs.id} IN (${solverCpuReservedJobIdsSql()})`,
+) {
   return and(
     solverLocalExecutionSql(),
     or(
-      sql`${simJobs.id} IN (${solverCpuReservedJobIdsSql()})`,
+      reserved,
       inArray(simJobs.status, ["submitted", "running", "ingesting"]),
       // Stop proof releases CPU ownership, not the remaining packaging work.
       and(
@@ -350,9 +352,14 @@ function activeDiskJobScope() {
 
 /** Geometry-free projection; retain every hint used by the exact shape proof. */
 function diskRequestProjection() {
-  return sql<Record<string, unknown>>`jsonb_build_object(
+  // Keep the legacy null/no-engine-request distinction used by the fleet
+  // forecast while omitting geometry, report bodies and other unused payload.
+  return sql<Record<string, unknown>>`CASE
+    WHEN ${simJobs.requestPayload} IS NULL OR ${simJobs.requestPayload} = 'null'::jsonb THEN NULL
+    ELSE jsonb_build_object(
     'uransFidelity', ${simJobs.requestPayload}->'uransFidelity',
-    'remoteProgressiveExecution', ${simJobs.requestPayload}->'remoteProgressiveExecution'->'scope',
+    'remoteProgressiveExecution', ${simJobs.requestPayload}->'remoteProgressiveExecution'->'scope')
+    || CASE WHEN ${simJobs.requestPayload} ? 'engineRequest' THEN jsonb_build_object(
     'engineRequest', jsonb_build_object(
       'solver', ${simJobs.requestPayload}#>'{engineRequest,solver}',
       'aoa', ${simJobs.requestPayload}#>'{engineRequest,aoa}',
@@ -361,7 +368,8 @@ function diskRequestProjection() {
       'execution_id', ${simJobs.requestPayload}#>'{engineRequest,execution_id}',
       'continue_from', ${simJobs.requestPayload}#>'{engineRequest,continue_from}',
       'budget_override_s', ${simJobs.requestPayload}#>'{engineRequest,budget_override_s}',
-      'corrective_tail_periods', ${simJobs.requestPayload}#>'{engineRequest,corrective_tail_periods}'))`;
+      'corrective_tail_periods', ${simJobs.requestPayload}#>'{engineRequest,corrective_tail_periods}'))
+    ELSE '{}'::jsonb END END`;
 }
 
 /** Call on the permit's connection. Overflow is evidence of an incomplete read. */
@@ -369,18 +377,22 @@ export async function loadCandidateDiskAdmissionScope(db: DB): Promise<Candidate
   // One statement snapshot prevents progress between reads from hiding a row
   // which moved from the queue into a durable reservation. Unknown ownership
   // remains in the queue and fails proof instead of disappearing from scope.
+  const reserved = sql`disk_reservation.id IS NOT NULL`;
+  const active = activeDiskJobScope(reserved);
   const rows = (await db.execute(sql`
-    WITH disk_scope AS MATERIALIZED (
+    WITH disk_reservations AS MATERIALIZED (${solverCpuReservedJobIdsSql()}),
+    disk_scope AS MATERIALIZED (
       SELECT ${simJobs.id} AS id, ${simJobs.status} AS status,
         ${simJobs.engineState} AS "engineState", ${simJobs.engineJobId} AS "engineJobId",
         ${simJobs.totalCases} AS "totalCases", ${simJobs.completedCases} AS "completedCases",
         ${simJobs.admissionCpuSlots} AS "admissionCpuSlots",
         ${diskRequestProjection()} AS "requestPayload",
-        (${simJobs.id} IN (${solverCpuReservedJobIdsSql()})) AS reserved,
-        coalesce(${activeDiskJobScope()}, false) AS active
+        (${reserved}) AS reserved,
+        coalesce(${active}, false) AS active
       FROM ${simJobs}
+      LEFT JOIN disk_reservations disk_reservation ON disk_reservation.id = ${simJobs.id}
       WHERE ${solverLocalExecutionSql()}
-        AND (${simJobs.status} = 'pending' OR coalesce(${activeDiskJobScope()}, false))
+        AND (${simJobs.status} = 'pending' OR coalesce(${active}, false))
     ), active_disk_jobs AS (
       SELECT * FROM disk_scope WHERE active LIMIT ${MAX_FORECAST_QUEUE_JOBS + 1}
     ), queued_disk_jobs AS (
@@ -476,13 +488,32 @@ export function evaluateCandidateDiskAdmission(
 export async function loadDiskAdmissionExposure(
   db: DB,
   config: DiskAdmissionConfig = diskAdmissionConfigFromEnv(),
+  scope?: CandidateDiskScope | null,
 ): Promise<DiskAdmissionExposure> {
+  if (scope?.complete && scope.activeJobs.length <= MAX_FORECAST_QUEUE_JOBS &&
+      scope.queuedJobs.length <= MAX_FORECAST_QUEUE_JOBS) {
+    // The candidate queue deliberately retains ambiguous pending ownership.
+    // Match queuedDiskJobScope exactly, including active packaging rows which
+    // still satisfy that predicate; never substitute the candidate queue alone.
+    const queuedJobs = [...scope.activeJobs, ...scope.queuedJobs].filter(job =>
+      job.status === "pending" && job.engineState === null &&
+      job.engineJobId === null && !job.reserved);
+    if (queuedJobs.length <= MAX_FORECAST_QUEUE_JOBS) {
+      const [capacityState] = await db.select({
+        cpuSlots: sweeperState.cpuSlots,
+        maxConcurrentJobs: sweeperState.maxConcurrentJobs,
+      }).from(sweeperState).where(eq(sweeperState.id, 1)).limit(1);
+      return diskAdmissionExposureForJobs(
+        scope.activeJobs, config, configuredDiskCapacitySlots(capacityState ?? null), queuedJobs,
+      );
+    }
+  }
   const [jobs, [capacityState], queuedJobs] = await Promise.all([
     db
       .select({
         totalCases: simJobs.totalCases,
         completedCases: simJobs.completedCases,
-        requestPayload: simJobs.requestPayload,
+        requestPayload: diskRequestProjection(),
         admissionCpuSlots: simJobs.admissionCpuSlots,
       })
       .from(simJobs)
@@ -674,10 +705,13 @@ async function boundedDiskAdmissionRead(db: DB, engine: EngineClient): Promise<D
     if (expired || performance.now() >= deadline) throw new Error("disk scope read timed out");
     await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
     await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+    // Admission reads are short-lived. Compiling their reservation plan can
+    // consume the statement budget before PostgreSQL evaluates any ownership.
+    await tx.execute(sql`SET LOCAL jit = off`);
     const config = diskAdmissionConfigFromEnv();
     const scope = configuredDeploymentRole() === "remote-solver"
       ? await loadCandidateDiskAdmissionScope(tx) : null;
-    const exposure = await loadDiskAdmissionExposure(tx, config);
+    const exposure = await loadDiskAdmissionExposure(tx, config, scope);
     if (expired || performance.now() >= deadline) throw new Error("disk scope read timed out");
     const disk = await freshMeasuredDisk(engine);
     if (expired || performance.now() >= deadline) throw new Error("disk scope read timed out");
@@ -766,7 +800,7 @@ export async function refreshSubmissionDiskAdmission(
     const config = diskAdmissionConfigFromEnv();
     const remote = allowCandidateFallback && configuredDeploymentRole() === "remote-solver";
     const scope = remote ? await loadCandidateDiskAdmissionScope(db) : null;
-    const exposure = await loadDiskAdmissionExposure(db, config);
+    const exposure = await loadDiskAdmissionExposure(db, config, scope);
     // Exposure always precedes the fresh sample. Completed growth must never be
     // subtracted from a measurement taken before that growth reached the disk.
     const disk = await freshMeasuredDisk(engine);
