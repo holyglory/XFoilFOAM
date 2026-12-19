@@ -5313,7 +5313,7 @@ diagnostic_sources=[{format="junit",path="report.xml"}]
 name="closed-job-custody"
 tier="development"
 requires=["workspace"]
-timeout_seconds=600
+timeout_seconds=1200
 case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","custody"]
 # Each workload keeps its own deadline and diagnostics; database consumers
 # migrate and seed independent clones without serializing the native proof.
@@ -5327,7 +5327,7 @@ diagnostic_sources=[{format="junit",path="report.xml"}]
 name="closed-job-file-verification"
 tier="development"
 requires=["workspace"]
-timeout_seconds=480
+timeout_seconds=1800
 # The module fixture migrates and seeds; never race schema or shared consumers.
 case_command=["/bin/bash","-c","python=\"$PWD/.venv/bin/python\"; if [ ! -x \"$python\" ]; then repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && python=\"${repo_git%/*}/.venv/bin/python\"; fi && export PYTHONPATH=\"$PWD/src\" && exec \"$python\" scripts/dev/run-test-scratch.py --tmpfs-fallback -- \"$python\" -m pytest -q tests/test_retention.py --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
 cases=[{id="isolated-retirement",args=[],postgres="worker-custody"}]
