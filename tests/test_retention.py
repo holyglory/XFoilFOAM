@@ -6887,7 +6887,8 @@ const prepareProgressiveRemoteEvidence=async()=>({{envelope:{{contentSignature:e
 const resolveStoredProgressiveReport=async()=>terminalReport;
 const validateProgressiveRemoteReport=report=>({{report,contentSignature:entry.terminal.signature}});
 const validateProgressiveExecutionStopProof=()=>{{}};
-const analysisContentHash=value=>value===entry.stop ? entry.historicalRaw.stop_signature : JSON.stringify(value);
+const analysisContentHash=value=>JSON.stringify(value)===JSON.stringify(entry.stop)
+ ? entry.historicalRaw.stop_signature : JSON.stringify(value);
 const verifiedProgressiveReportMember=report=>{{
  const role=report===terminalReport?'terminal':'attempt';
  return fault===role+'-inline'||fault==='working-inline'?null:{{identity:{{role}}}};
@@ -6907,7 +6908,8 @@ catch(error) {console.log(JSON.stringify({error:error.message,reads}));}
 """
     checked = subprocess.run(['node', '--input-type=module', '-e', script],
                              capture_output=True, text=True, timeout=15, check=True)
-    assert json.loads(checked.stdout) == {'error': reason, 'reads': reads}
+    actual = json.loads(checked.stdout)
+    assert actual == {'error': reason, 'reads': reads}, actual
 
 
 @pytest.mark.parametrize('fault', ['rank', 'unknown', 'missing-archive', 'corrupt-archive', 'hardlink',
