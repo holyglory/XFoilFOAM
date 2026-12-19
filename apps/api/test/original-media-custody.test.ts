@@ -57,10 +57,8 @@ import {
   prepareWorkerRetirementFrameImages,
   workerFrameImageSource,
 } from "../../sweeper/src/frame-image-custody-client";
-import {
-  prepareWorkerRetirementDualMedia,
-  prepareWorkerRetirementOriginalMedia,
-} from "../../sweeper/src/worker-retirement-original-media";
+import { prepareWorkerRetirementDualMedia } from "../../sweeper/src/worker-retirement-dual-media";
+import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
 import { nativeOriginalSource } from "../../sweeper/src/native-original-media-custody-client";
 import { retireNextWorkerJob } from "../../sweeper/src/worker-retirement";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
