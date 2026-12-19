@@ -7031,6 +7031,14 @@ def _cancelled_diagnostic_peer(sql, **options):
                     VALUES('{job}',{seq},'{anchor['reportSignature']}',{literal(report)},now());
                   INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
                     VALUES('{job}',{seq},'{anchor['reportSignature']}');""")
+                if not hub:
+                    # A compacted worker report is admissible only with the
+                    # worker-owned exact archive member that authenticates its
+                    # original bytes, signature, sequence, and bundle.
+                    sql(f"""SET search_path={schema},public;
+                      INSERT INTO progressive_report_archive_members(bundle_id,source_kind,sim_job_id,sequence,member_kind,
+                        content_signature,report_sha256,report_byte_size) VALUES('{bundle_id}','worker','{job}',{seq},'report',
+                        '{anchor['reportSignature']}','{anchor['member']}',{anchor['memberSize']});""")
                 # Sources repeat in subsequent reports; sequence alone never
                 # identifies an angle or proves receipt-to-attempt concordance.
                 if hub:
