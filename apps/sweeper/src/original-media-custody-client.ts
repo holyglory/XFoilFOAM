@@ -121,8 +121,9 @@ async function responseReceipt(response: Response) {
   return readArchiveBrokerResponse(response);
 }
 
-/** Load the immutable hub acknowledgement. This is intentionally not fresh
- * cloud proof, and cannot create custody for a missing original. */
+/** Load the immutable hub acknowledgement through the authenticated evidence
+ * push lane. This is intentionally not fresh cloud proof, and cannot create
+ * custody for a missing original. */
 export async function readWorkerOriginalMediaCustody(
   db: DB,
   source: OriginalMediaSource,
@@ -134,14 +135,23 @@ export async function readWorkerOriginalMediaCustody(
     );
   originalMediaSource(source);
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
-  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/receipt", {
-    redirect: "error",
-    signal: AbortSignal.any([
-      AbortSignal.timeout(10_000),
-      ...(signal ? [signal] : []),
-    ]),
-    headers: { "x-xfoilfoam-solver-token": owner.authToken },
-  });
+  const response = await fetch(
+    custodyUrl(owner.baseUrl, source) + "/upload/receipt",
+    {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.any([
+        AbortSignal.timeout(10_000),
+        ...(signal ? [signal] : []),
+      ]),
+      headers: {
+        "x-xfoilfoam-solver-token": owner.authToken,
+        "content-type": "application/json",
+        [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source),
+      },
+      body: JSON.stringify({ sourceSha256: analysisContentHash(source) }),
+    },
+  );
   return exactReceipt(await responseReceipt(response), source);
 }
 
@@ -248,23 +258,27 @@ export async function verifyWorkerOriginalMediaCustody(
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
   const challengeId = randomUUID(),
     started = Date.now();
-  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/verify", {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.any([
-      AbortSignal.timeout(10 * 60_000),
-      ...(signal ? [signal] : []),
-    ]),
-    headers: {
-      "x-xfoilfoam-solver-token": owner.authToken,
-      "content-type": "application/json",
+  const response = await fetch(
+    custodyUrl(owner.baseUrl, source) + "/upload/verify",
+    {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.any([
+        AbortSignal.timeout(10 * 60_000),
+        ...(signal ? [signal] : []),
+      ]),
+      headers: {
+        "x-xfoilfoam-solver-token": owner.authToken,
+        "content-type": "application/json",
+        [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source),
+      },
+      body: JSON.stringify({
+        sourceSha256: prior.sourceSha256,
+        generation: prior.object.generation,
+        challengeId,
+      }),
     },
-    body: JSON.stringify({
-      sourceSha256: prior.sourceSha256,
-      generation: prior.object.generation,
-      challengeId,
-    }),
-  });
+  );
   const raw = (await responseReceipt(
     response,
   )) as OriginalMediaCustodyReceipt & { challengeId: string };

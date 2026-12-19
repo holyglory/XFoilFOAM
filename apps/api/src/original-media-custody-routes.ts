@@ -38,9 +38,14 @@ const route =
 const paramsSchema = z
   .object({ executionId: z.string().uuid(), mediaId: z.string().uuid() })
   .strict();
+const emptyQuerySchema = z.object({}).strict();
+const sourceSha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+const uploadReceiptSchema = z
+  .object({ sourceSha256: sourceSha256Schema })
+  .strict();
 const verifySchema = z
   .object({
-    sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    sourceSha256: sourceSha256Schema,
     generation: z.string().regex(/^[1-9][0-9]{0,19}$/),
     challengeId: z.string().uuid(),
   })
@@ -54,6 +59,22 @@ const storedObject = (o: OriginalMediaObject): StoredResultMediaObject => ({
   ...o,
   verifiedAt: new Date(o.verifiedAt),
 });
+function uploadSource(req: FastifyRequest): OriginalMediaSource | null {
+  const params = paramsSchema.safeParse(req.params);
+  if (!params.success || !emptyQuerySchema.safeParse(req.query).success)
+    return null;
+  try {
+    const source = parseOriginalMediaSourceHeader(
+      req.headers[ORIGINAL_MEDIA_SOURCE_HEADER],
+    );
+    return params.data.executionId === source.executionId &&
+      params.data.mediaId === source.mediaId
+      ? source
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 async function stagingSpace(byteSize: number) {
   const space = await statfs(tmpdir());
@@ -146,17 +167,66 @@ export async function registerOriginalMediaCustodyRoutes(
         await recheckOriginalMediaCustody(db, owner, source, prepared);
         return action(db);
       });
+    const readReceipt = async (
+      owner: OriginalMediaOwner,
+      executionId: string,
+      mediaId: string,
+    ) => readOriginalMediaCustody(access.db, owner, executionId, mediaId);
     const existing = async (req: FastifyRequest, owner: OriginalMediaOwner) => {
       const p = paramsSchema.parse(req.params);
-      const receipt = await readOriginalMediaCustody(
-        access.db,
-        owner,
-        p.executionId,
-        p.mediaId,
-      );
+      const receipt = await readReceipt(owner, p.executionId, p.mediaId);
       if (!receipt)
         throw new OriginalMediaCustodyConflict("No original media receipt");
       return receipt;
+    };
+    const exactReceipt = async (
+      owner: OriginalMediaOwner,
+      source: OriginalMediaSource,
+    ) => {
+      const receipt = await readReceipt(
+        owner,
+        source.executionId,
+        source.mediaId,
+      );
+      const digest = analysisContentHash(source);
+      if (
+        !receipt ||
+        receipt.sourceSha256 !== digest ||
+        analysisContentHash(receipt.source) !== digest
+      )
+        throw new OriginalMediaCustodyConflict(
+          "No acknowledgement for the exact original media source",
+        );
+      return receipt;
+    };
+    const verifyReceipt = async (
+      req: FastifyRequest,
+      reply: FastifyReply,
+      owner: OriginalMediaOwner,
+      receipt: OriginalMediaCustodyReceipt,
+      request: z.infer<typeof verifySchema>,
+    ) => {
+      if (
+        request.sourceSha256 !== receipt.sourceSha256 ||
+        request.generation !== receipt.object.generation
+      )
+        throw new OriginalMediaCustodyConflict(
+          "Verification differs from the original acknowledgement",
+        );
+      const prepared = await prepareOriginalMediaCustody(
+        access.db,
+        owner,
+        receipt.source,
+      );
+      const object = await withMediaRequest(req, reply, (signal) =>
+        store().verifyObject(storedObject(receipt.object), undefined, signal),
+      );
+      await locked(owner, receipt.source, prepared, async () => {});
+      return {
+        ...receipt,
+        object: wireObject(object),
+        challengeId: request.challengeId,
+      };
     };
     // Read an existing acknowledgement without creating an object or calling it
     // fresh proof. Retirement must subsequently challenge its exact generation.
@@ -168,7 +238,7 @@ export async function registerOriginalMediaCustodyRoutes(
         if (!owner) return;
         if (
           !paramsSchema.safeParse(req.params).success ||
-          !z.object({}).strict().safeParse(req.query).success
+          !emptyQuerySchema.safeParse(req.query).success
         )
           return reply
             .code(400)
@@ -202,7 +272,7 @@ export async function registerOriginalMediaCustodyRoutes(
           if (
             p.executionId !== source.executionId ||
             p.mediaId !== source.mediaId ||
-            !z.object({}).strict().safeParse(req.query).success ||
+            !emptyQuerySchema.safeParse(req.query).success ||
             req.headers["content-encoding"] ||
             req.headers["content-length"] !== String(source.byteSize) ||
             !(req.body instanceof Readable)
@@ -288,6 +358,62 @@ export async function registerOriginalMediaCustodyRoutes(
       },
     );
     routes.post(
+      route + "/upload/receipt",
+      { bodyLimit: 1024, onRequest: guard("push") },
+      async (req, reply) => {
+        const owner = owners.get(req);
+        if (!owner) return;
+        const source = uploadSource(req);
+        const request = uploadReceiptSchema.safeParse(req.body);
+        if (
+          !source ||
+          !request.success ||
+          request.data.sourceSha256 !== analysisContentHash(source)
+        )
+          return reply.code(400).send({
+            error: "An exact original media upload acknowledgement is required",
+          });
+        try {
+          const receipt = await exactReceipt(owner, source);
+          const prepared = await prepareOriginalMediaCustody(
+            access.db,
+            owner,
+            source,
+          );
+          await locked(owner, source, prepared, async () => {});
+          return reply.send(receipt);
+        } catch (error) {
+          return fail(reply, error);
+        }
+      },
+    );
+    routes.post(
+      route + "/upload/verify",
+      { bodyLimit: 1024, onRequest: guard("push") },
+      async (req, reply) => {
+        const owner = owners.get(req);
+        if (!owner) return;
+        const source = uploadSource(req);
+        const request = verifySchema.safeParse(req.body);
+        if (
+          !source ||
+          !request.success ||
+          request.data.sourceSha256 !== analysisContentHash(source)
+        )
+          return reply.code(400).send({
+            error: "An exact original media verification challenge is required",
+          });
+        try {
+          const receipt = await exactReceipt(owner, source);
+          return reply.send(
+            await verifyReceipt(req, reply, owner, receipt, request.data),
+          );
+        } catch (error) {
+          return fail(reply, error);
+        }
+      },
+    );
+    routes.post(
       route + "/verify",
       { bodyLimit: 1024, onRequest: guard("fetch") },
       async (req, reply) => {
@@ -297,38 +423,16 @@ export async function registerOriginalMediaCustodyRoutes(
         if (
           !request.success ||
           !paramsSchema.safeParse(req.params).success ||
-          !z.object({}).strict().safeParse(req.query).success
+          !emptyQuerySchema.safeParse(req.query).success
         )
           return reply.code(400).send({
             error: "An exact original media verification challenge is required",
           });
         try {
           const receipt = await existing(req, owner);
-          if (
-            request.data.sourceSha256 !== receipt.sourceSha256 ||
-            request.data.generation !== receipt.object.generation
-          )
-            throw new OriginalMediaCustodyConflict(
-              "Verification differs from the original acknowledgement",
-            );
-          const prepared = await prepareOriginalMediaCustody(
-            access.db,
-            owner,
-            receipt.source,
+          return reply.send(
+            await verifyReceipt(req, reply, owner, receipt, request.data),
           );
-          const object = await withMediaRequest(req, reply, (signal) =>
-            store().verifyObject(
-              storedObject(receipt.object),
-              undefined,
-              signal,
-            ),
-          );
-          await locked(owner, receipt.source, prepared, async () => {});
-          return reply.send({
-            ...receipt,
-            object: wireObject(object),
-            challengeId: request.data.challengeId,
-          });
         } catch (error) {
           return fail(reply, error);
         }
@@ -341,7 +445,7 @@ export async function registerOriginalMediaCustodyRoutes(
       if (!owner) return;
       if (
         !paramsSchema.safeParse(req.params).success ||
-        !z.object({}).strict().safeParse(req.query).success
+        !emptyQuerySchema.safeParse(req.query).success
       )
         return reply
           .code(400)

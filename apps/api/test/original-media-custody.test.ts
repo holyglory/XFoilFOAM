@@ -17,7 +17,7 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
-import { createClient, type DB } from "@aerodb/db";
+import { analysisContentHash, createClient, type DB } from "@aerodb/db";
 import {
   originalMediaSourceHeader,
   ORIGINAL_MEDIA_SOURCE_HEADER,
@@ -219,6 +219,40 @@ async function fixture(
         ...overrides,
       }),
     });
+  const uploadReceipt = (
+    s: OriginalMediaSource,
+    overrides: Record<string, unknown> = {},
+  ) =>
+    fetch(url(s) + "/upload/receipt", {
+      method: "POST",
+      headers: {
+        ...headers,
+        "content-type": "application/json",
+        [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(s),
+      },
+      body: JSON.stringify({
+        sourceSha256: analysisContentHash(s),
+        ...overrides,
+      }),
+    });
+  const uploadVerify = (
+    r: OriginalMediaCustodyReceipt,
+    overrides: Record<string, unknown> = {},
+  ) =>
+    fetch(url(r.source) + "/upload/verify", {
+      method: "POST",
+      headers: {
+        ...headers,
+        "content-type": "application/json",
+        [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(r.source),
+      },
+      body: JSON.stringify({
+        sourceSha256: r.sourceSha256,
+        generation: r.object.generation,
+        challengeId: randomUUID(),
+        ...overrides,
+      }),
+    });
   return {
     db,
     app,
@@ -230,6 +264,8 @@ async function fixture(
     headers,
     put,
     verify,
+    uploadReceipt,
+    uploadVerify,
     envelope,
     body,
     campaign,
@@ -301,6 +337,19 @@ function deferred() {
     resolve = done;
   });
   return { promise, resolve };
+}
+
+type OriginalMediaRequestKind = "receipt" | "verify" | "put";
+function originalMediaRequestKind(
+  url: string,
+): OriginalMediaRequestKind | null {
+  const match =
+    /\/original-media\/[^/]+(?:\/(upload\/receipt|upload\/verify|receipt|verify))?$/.exec(
+      url,
+    );
+  if (!match) return null;
+  if (!match[1]) return "put";
+  return match[1].endsWith("receipt") ? "receipt" : "verify";
 }
 
 // These rollback fixtures host worker and hub schemas in one process. A whole
@@ -393,12 +442,11 @@ function mediaProbe() {
         async () => ({ probe: true }),
       );
       app.addHook("onRequest", async (req, reply) => {
-        const match = /\/original-media\/([^/]+)(?:\/(receipt|verify))?$/.exec(
-          req.url,
-        );
-        if (!match) return;
+        const match = /\/original-media\/([^/]+)/.exec(req.url);
+        const kind = originalMediaRequestKind(req.url);
+        if (!match || !kind) return;
         const request: Request = {
-          kind: (match[2] ?? "put") as Request["kind"],
+          kind,
           mediaId: match[1]!,
           peers: [...active].map((r) => r.mediaId).concat(match[1]!),
         };
@@ -416,7 +464,7 @@ function mediaProbe() {
         };
         reply.raw.once("finish", finish);
         reply.raw.once("close", finish);
-        if (state.refusePuts && req.method === "PUT")
+        if (state.refusePuts && kind === "put")
           return reply.code(503).send({ error: "fixture peer pressure" });
       });
       app.addHook("onSend", async (req, reply, payload) => {
@@ -471,8 +519,9 @@ it("overlaps two small original readbacks in deterministic waves while keeping s
           premature = false;
         const receiptDone = new Set<string>();
         probe.state.respond = async (req, reply, payload) => {
-          const receipt = req.url.endsWith("/receipt"),
-            verify = req.url.endsWith("/verify");
+          const kind = originalMediaRequestKind(req.url),
+            receipt = kind === "receipt",
+            verify = kind === "verify";
           if (verify && receiptDone.size !== sources.length) premature = true;
           if (
             hold &&
@@ -784,15 +833,10 @@ it("keeps videos, large images and PUTs exclusive, drains aborts and does not re
             peerFinished = deferred();
           probe.reset();
           probe.state.respond = async (req, reply, payload) => {
-            if (
-              req.url.endsWith(`/${kind}`) &&
-              req.url.includes(sources[1]!.mediaId)
-            )
+            const requestKind = originalMediaRequestKind(req.url);
+            if (requestKind === kind && req.url.includes(sources[1]!.mediaId))
               reply.raw.once("finish", peerFinished.resolve);
-            if (
-              !req.url.endsWith(`/${kind}`) ||
-              !req.url.includes(sources[0]!.mediaId)
-            )
+            if (requestKind !== kind || !req.url.includes(sources[0]!.mediaId))
               return payload;
             reply.removeHeader("content-length");
             return Readable.from(
@@ -1075,6 +1119,9 @@ it("uploads and freshly verifies through the real worker client using only its e
       const root = await mkdtemp(join(tmpdir(), "original-media-client-test-"));
       try {
         await configureWorker(x, [source]);
+        // Production HZ exposes the existing authenticated evidence push lane
+        // to the registered worker, while fetch permission remains disabled.
+        x.state.fetch = false;
         const path = join(root, source.path);
         await mkdir(dirname(path), { recursive: true });
         await writeFile(path, x.originals.bytes[0]);
@@ -1101,7 +1148,7 @@ it("uploads and freshly verifies through the real worker client using only its e
               }
               if (
                 replaceChallenge &&
-                String(input).endsWith("/verify") &&
+                originalMediaRequestKind(String(input)) === "verify" &&
                 response.ok
               ) {
                 const body = (await response.json()) as any;
@@ -1117,6 +1164,10 @@ it("uploads and freshly verifies through the real worker client using only its e
           },
         );
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        const noPrior = await x.uploadReceipt(source);
+        expect(noPrior.status).toBe(409);
+        await noPrior.body?.cancel();
+        expect(x.cloud.state.uploads).toBe(0);
         await expect(
           readWorkerOriginalMediaCustody(x.db, source),
         ).rejects.toThrow(/409/);
@@ -1127,11 +1178,80 @@ it("uploads and freshly verifies through the real worker client using only its e
           source.mediaId,
         );
         expect(receipt.source).toEqual(source);
+        const fetchReceipt = await fetch(x.url(source) + "/receipt", {
+          headers: x.headers,
+        });
+        expect(fetchReceipt.status).toBe(403);
+        await fetchReceipt.body?.cancel();
+        const fetchVerify = await x.verify(receipt);
+        expect(fetchVerify.status).toBe(403);
+        await fetchVerify.body?.cancel();
+        const fetchDownload = await fetch(x.url(source), {
+          headers: x.headers,
+        });
+        expect(fetchDownload.status).toBe(403);
+        await fetchDownload.body?.cancel();
+        const missingSource = await fetch(x.url(source) + "/upload/receipt", {
+          method: "POST",
+          headers: { ...x.headers, "content-type": "application/json" },
+          body: JSON.stringify({
+            sourceSha256: analysisContentHash(source),
+          }),
+        });
+        expect(missingSource.status).toBe(400);
+        await missingSource.body?.cancel();
+        const wrongDigest = await x.uploadReceipt(source, {
+          sourceSha256: sha("wrong source digest"),
+        });
+        expect(wrongDigest.status).toBe(400);
+        await wrongDigest.body?.cancel();
+        const wrongIdentity = {
+          ...source,
+          path: source.path + ".different",
+        };
+        const identityMismatch = await x.uploadReceipt(wrongIdentity, {
+          sourceSha256: analysisContentHash(wrongIdentity),
+        });
+        expect(identityMismatch.status).toBe(409);
+        await identityMismatch.body?.cancel();
+        const wrongGeneration = await x.uploadVerify(receipt, {
+          generation: "9007199254740993124",
+        });
+        expect(wrongGeneration.status).toBe(409);
+        await wrongGeneration.body?.cancel();
+        x.cloud.state.failTail = true;
+        const failedReadback = await x.uploadVerify(receipt);
+        expect(failedReadback.status).toBe(503);
+        await failedReadback.body?.cancel();
+        x.cloud.state.failTail = false;
+        const unauthorized = await fetch(x.url(source) + "/upload/receipt", {
+          method: "POST",
+          headers: {
+            "x-xfoilfoam-solver-token": "wrong-disposable-worker",
+            "content-type": "application/json",
+            [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source),
+          },
+          body: JSON.stringify({
+            sourceSha256: analysisContentHash(source),
+          }),
+        });
+        expect(unauthorized.status).toBe(401);
+        await unauthorized.body?.cancel();
         const acknowledged = await readWorkerOriginalMediaCustody(x.db, source);
         expect(acknowledged.sourceSha256).toBe(receipt.sourceSha256);
         const fresh = await verifyWorkerOriginalMediaCustody(x.db, receipt);
         expect(fresh.object.generation).toBe(receipt.object.generation);
         expect(fresh.challengeId).toMatch(/^[a-f0-9-]{36}$/);
+        const readsBeforePushOff = x.cloud.state.reads;
+        x.state.push = false;
+        const pushOffReceipt = await x.uploadReceipt(source);
+        expect(pushOffReceipt.status).toBe(403);
+        await pushOffReceipt.body?.cancel();
+        const pushOffVerify = await x.uploadVerify(receipt);
+        expect(pushOffVerify.status).toBe(403);
+        await pushOffVerify.body?.cancel();
+        expect(x.cloud.state.reads).toBe(readsBeforePushOff);
+        x.state.push = true;
         const rows = [
           ...(await x.db.execute(
             sql`SELECT * FROM result_media WHERE id=${source.mediaId}::uuid`,
@@ -1298,8 +1418,12 @@ it("automatically prepares only missing originals on a new ordinary APPLY, resum
         workerHttp(
           async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
             if (init?.method === "PUT") puts++;
-            if (String(input).endsWith("/verify")) verifies++;
-            if (missingReceipt && String(input).endsWith("/receipt"))
+            if (originalMediaRequestKind(String(input)) === "verify")
+              verifies++;
+            if (
+              missingReceipt &&
+              originalMediaRequestKind(String(input)) === "receipt"
+            )
               return new Response("{}", {
                 status: 409,
                 headers: { "content-type": "application/json" },
@@ -1541,7 +1665,8 @@ it("gives only proven bounded transfer progress a short automatic retry and comp
         workerHttp(
           async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
             if (init?.method === "PUT") puts++;
-            if (String(input).endsWith("/verify")) verifies++;
+            if (originalMediaRequestKind(String(input)) === "verify")
+              verifies++;
             return await nativeFetch(input, init);
           },
         );

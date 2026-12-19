@@ -69,19 +69,33 @@ All endpoints use the existing registered remote-solver authentication and
   its size plus 2 GiB free space. Body transfer and cloud readback each have a
   ten-minute ceiling. A conflicting existing receipt cannot be retargeted, and
   a missing recorded generation is never silently recreated.
+- `POST .../:mediaId/upload/receipt` is the worker acknowledgement read. It
+  uses push permission, requires the full canonical `x-original-media-source`
+  header and exactly `{sourceSha256}`, and returns only the matching immutable
+  receipt. It creates no object, returns no file data and refuses a missing
+  receipt, mismatched source or mismatched source digest.
+- `POST .../:mediaId/upload/verify` is the worker's fresh proof call. It uses
+  push permission, requires the full canonical source header and exactly
+  `{sourceSha256,generation,challengeId}`, and returns the receipt plus the
+  supplied challenge. The prior generation, exact source and signed report are
+  checked before a full fresh generation-pinned cloud read on every call. The
+  immutable stored receipt is not rewritten and no file data is returned.
 - `POST .../:mediaId/verify` accepts exactly
-  `{sourceSha256,generation,challengeId}` and returns the original receipt with
-  a new completed-read timestamp and the supplied challenge. It performs a
-  full fresh generation-pinned read every time. The immutable stored receipt
-  is not rewritten.
+  `{sourceSha256,generation,challengeId}` under fetch permission for existing
+  fetch-side callers. It performs the same full fresh generation-pinned read;
+  the worker uses `/upload/verify` instead when HZ has push permission only.
 - `GET .../:mediaId` restores the verified original bytes. It resolves the
   source from the immutable hub binding and fully verifies a private staging
   file before sending it. The original source header, SHA-256 and generation
   accompany the download. It needs no local worker job, media row or file; the
   retained hub assignment and current registered worker must still qualify.
 - `GET .../:mediaId/receipt` reads the existing immutable acknowledgement for
-  the exact authenticated worker. It creates no object and supplies no fresh
-  cloud proof; retirement follows it with a new `/verify` challenge.
+  the exact authenticated worker under fetch permission. It creates no object
+  and supplies no fresh cloud proof; fetch-side retirement follows it with a
+  new `/verify` challenge. The registered worker's read and crash-recovery
+  paths use `/upload/receipt` and `/upload/verify`, so an HZ with
+  `canPush=true` and `canFetch=false` still has the authenticated push contract
+  without enabling downloads.
 
 The custody API and its CLI only copy, verify and restore originals. A custody
 receipt alone does not authorize cleanup. Retirement must cover every original
@@ -132,8 +146,12 @@ requires create-only uploads and exact generations above JavaScript's safe
 integer range. It verifies all eight original images separately from public
 scaled rows, strict replays, fresh challenges, restoration after source-file
 removal, source/owner/epoch rejection, corrupt or truncated cloud reads and
-lost-generation refusal. These checks do not prove access to a live bucket or
-the real HZ deployment. The retirement consumer is exercised with PostgreSQL,
+lost-generation refusal. Its worker-client journey also runs with the hub role,
+push permission enabled and fetch permission disabled, proving the worker's
+receipt and verification calls use only the authenticated upload contract while
+legacy receipt, verification and download calls remain forbidden. These checks
+do not prove access to a live bucket or the real HZ deployment. The retirement
+consumer is exercised with PostgreSQL,
 the registered HTTP API and the native original-media verifier; the science
 peer is isolated in that consumer fixture. The graph also runs EP's three
 archive/re-verification integration cases and the native worker-retirement
