@@ -31,6 +31,7 @@ GENERATION = "3c2d2e3e-3926-464e-b91f-ac14d638da5a"
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 SHA = re.compile(r"[a-f0-9]{64}\Z")
 RELEASE = "cancelled-compute-cloud-custody-v1"
+RELEASED_CELL_MARKER = "released-cell failure quarantined"
 STAGE = ".retiring-" + RELEASE
 JOURNAL = STAGE + ".json"
 DIAGNOSTIC_POINT_FIELDS = frozenset("""solver_budget solver_active_seconds case_slug continuation_transient_subdir
@@ -203,6 +204,29 @@ def diagnostic_attempt_json(a):
     return (f"jsonb_build_object('id',{a}.id,'projection',jsonb_build_object(" +
             ",".join(f"'{key}',{a}.{column}" for key, column in fields.items()) + ") || " +
             f"jsonb_build_object('qualityWarnings',to_jsonb({a}.quality_warnings)))")
+
+
+def released_cell_quarantine_sql(a):
+    # A released-cell warning is valid only when the exact failed attempt was
+    # retained as noncurrent history after the canonical cell stayed with a
+    # different owner (or was released). The warning text must agree with the
+    # persisted canonical row; a prefix match would strip unrelated metadata.
+    return f"""EXISTS (SELECT FROM results retained
+        WHERE retained.id={a}.result_id
+          AND retained.current_result_attempt_id IS DISTINCT FROM {a}.id
+          AND retained.sim_job_id IS DISTINCT FROM {a}.sim_job_id
+          AND EXISTS (SELECT FROM unnest(COALESCE({a}.quality_warnings, ARRAY[]::text[])) warning
+              WHERE warning = '{RELEASED_CELL_MARKER}: cell was ' || retained.status ||
+                  CASE WHEN retained.sim_job_id IS NOT NULL THEN ' under another job'
+                       ELSE ' (released)' END || ' at ingest; canonical row not changed'))"""
+
+
+def released_cell_quarantine_json(a):
+    return f"""CASE WHEN ({released_cell_quarantine_sql(a)}) THEN
+        (SELECT jsonb_build_object('status',retained.status,
+                'underAnotherJob',retained.sim_job_id IS NOT NULL)
+         FROM results retained WHERE retained.id={a}.result_id)
+        ELSE NULL::jsonb END"""
 
 
 def v1_overlap_sql():
@@ -452,9 +476,20 @@ def diagnostics_sql(pairs, hub):
               WHERE e.sim_job_id=c.id AND e.point_content_signature=d.point_content_signature)
         ORDER BY d.sim_job_id,d.sequence,d.point_content_signature FOR SHARE OF d,r,b,m,s,dispatch NOWAIT"""
     copies_complete = """copies.n>0 AND copies.n=(SELECT count(*) FROM progressive_worker_evidence_attempts link
-            WHERE link.sim_job_id=c.id AND (link.result_attempt_id=a.id OR link.point_content_signature=h.point_content_signature))
-        AND h.sequence>=w.sequence AND h.sequence=(SELECT max(link.sequence) FROM progressive_worker_evidence_attempts link
-            WHERE link.sim_job_id=c.id AND link.result_attempt_id=a.id)
+            WHERE link.sim_job_id=c.id AND (link.result_attempt_id=a.id
+              OR link.point_content_signature=h.point_content_signature))
+        AND NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
+            WHERE link.sim_job_id=c.id AND
+              ((link.result_attempt_id=a.id AND link.point_content_signature IS DISTINCT FROM h.point_content_signature)
+               OR (link.point_content_signature=h.point_content_signature AND link.result_attempt_id IS DISTINCT FROM a.id)))
+        AND copies.n=(SELECT count(*) FROM progressive_remote_report_sources source
+            JOIN progressive_worker_reports reported ON reported.sim_job_id=source.sim_job_id
+                AND reported.sequence=source.sequence
+            JOIN progressive_worker_evidence_receipts staged ON staged.sim_job_id=reported.sim_job_id
+                AND staged.sequence=reported.sequence AND staged.content_signature=reported.content_signature
+            WHERE source.sim_job_id=c.id AND source.point_content_signature=h.point_content_signature
+              AND reported.acknowledged_at IS NOT NULL AND reported.assignment_signature=c.signature)
+        AND h.sequence>=w.sequence
         AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
             AND link.sequence=h.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)
         AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
@@ -464,6 +499,7 @@ def diagnostics_sql(pairs, hub):
     return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',w.sequence,'report',w.content_signature,
             'reportedSeq',h.sequence,'copies',copies.items,'metadataOnly',(({metadata_only}) AND ({copies_complete})),
+            'releasedCell',{released_cell_quarantine_json('a')},
             'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
             'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition',
             'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)))
@@ -489,7 +525,7 @@ def diagnostics_sql(pairs, hub):
           AND h.receipt->>'reportContentSignature'=w.content_signature
           AND h.receipt->>'pointContentSignature'=h.point_content_signature
           AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
-          AND (h.receipt->'version'='1'::jsonb OR h.sequence=w.sequence)
+          AND h.sequence=w.sequence
           AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
               AND ({metadata_only}) AND ({copies_complete})))
           AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
@@ -739,6 +775,28 @@ def same_json(a, b):
     return a == b
 
 
+def same_diagnostic_projection(local, signed, released_cell):
+    if same_json(local, signed):
+        return True
+    if type(local) is not dict or type(signed) is not dict or type(released_cell) is not dict:
+        return False
+    if local.keys() != signed.keys():
+        return False
+    if any(key != "qualityWarnings" and not same_json(local[key], signed[key]) for key in local):
+        return False
+    expected = signed.get("qualityWarnings")
+    actual = local.get("qualityWarnings")
+    status = released_cell.get("status")
+    under_another_job = released_cell.get("underAnotherJob")
+    if (type(expected) is not list or type(actual) is not list or type(status) is not str
+            or type(under_another_job) is not bool or len(actual) != len(expected) + 1
+            or actual[:len(expected)] != expected):
+        return False
+    suffix = " under another job" if under_another_job else " (released)"
+    return actual[-1] == (f"{RELEASED_CELL_MARKER}: cell was {status}{suffix} at ingest; "
+                          "canonical row not changed")
+
+
 def same_diagnostic_report(job, local, original, query):
     body = local.get("reportBody")
     if same_json(original, body):
@@ -774,7 +832,7 @@ def same_diagnostic_copies(job, local, verified, query):
     sequences = [p["seq"] for p in copies]
     return (len(by_sequence) == len(originals) and sequences == sorted(set(sequences))
             and all(type(seq) is int and seq > 0 for seq in sequences)
-            and local["seq"] in sequences and local.get("reportedSeq") == max(sequences)
+            and local["seq"] in sequences and local.get("reportedSeq") == local["seq"]
             and set(sequences) == {seq for seq in by_sequence if min(sequences) <= seq <= max(sequences)}
             and local["metadataOnly"] is True
             and all(p["seq"] in by_sequence and p["report"] == by_sequence[p["seq"]]["report"]
@@ -816,12 +874,14 @@ def compare(job, hub, worker, query=None):
             if receipt["version"] == 1 or disjoint:
                 verified = signed.get("verified")
                 projection_matches = verified is not None and (
-                    all(p.get("diagnosticOnly") is True and p.get("attempt") is None for p in hub[3])
-                    and all(same_json(v, verified["projection"].get(k))
-                            for k, v in local["attempt"]["projection"].items()) if disjoint else
-                    signed.get("attempt", {}).get("id")
-                    and same_json(verified["projection"], signed["attempt"]["projection"])
-                    and same_json(verified["projection"], local["attempt"]["projection"]))
+                    (all(p.get("diagnosticOnly") is True and p.get("attempt") is None for p in hub[3])
+                     and all(same_json(v, verified["projection"].get(k))
+                             for k, v in local["attempt"]["projection"].items()))
+                    if disjoint else
+                    (signed.get("attempt", {}).get("id")
+                     and same_json(verified["projection"], signed["attempt"]["projection"])
+                     and same_diagnostic_projection(local["attempt"]["projection"], verified["projection"],
+                                                    local.get("releasedCell"))))
                 require(verified is not None
                         and local.get("attempt", {}).get("id") == local["remote"]
                         and same_diagnostic_report(job, local, verified["report"], query)

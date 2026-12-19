@@ -54,7 +54,8 @@ if (input.op === "fixture") {
   const reports = reportPoints.map((points, index) => {
     const state = index === reportPoints.length - 1 ? "failed" : "running";
     return { version: 1, solverId: envelope.solverId, promiseId: promise, executionId: job,
-      assignmentSignature: envelope.contentSignature, sequence: index + (input.firstSequence ?? 1),
+      assignmentSignature: envelope.contentSignature,
+      sequence: input.reportSequences?.[index] ?? index + (input.firstSequence ?? 1),
       status: { job_id: job, state, total_cases: count, completed_cases: input.singleSource ? index+1 : points.length, engine },
       result: { job_id: job, state, engine, execution_pool: "retirement-fixture",
         mesh_recovery_version: 1, polars: [{ chord: 1, speed: 30, reynolds: 2000000,
@@ -69,7 +70,7 @@ if (input.op === "fixture") {
     reports.at(-1).stopProof=null;
   }
   for(let i=0;i<(input.repeatCount??0);i++) {
-    const report={...copy(reports.at(-1)),sequence:reports.at(-1).sequence+1};
+    const report={...copy(reports.at(-1)),sequence:input.reportSequences?.[reports.length] ?? reports.at(-1).sequence+1};
     if(i===input.repeatCount-1) {
       report.status.state=report.result.state="failed";
       report.stopProof=copy(finalStop);
