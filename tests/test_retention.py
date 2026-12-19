@@ -13142,7 +13142,7 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
     fast_v2_two_host_peer, monkeypatch, capsys,
 ):
     p = fast_v2_two_host_peer
-    op, sql, hub = p["op"], p["sql"], p["hub"]
+    op, sql, hub, hz = p["op"], p["sql"], p["hub"], p["hz"]
     with op["database"](True) as query:
         query(op["READ_ONLY_BEGIN"])
         try:
