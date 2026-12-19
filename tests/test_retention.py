@@ -7230,7 +7230,7 @@ def test_cancelled_historical_native_refuses_guard_time_replacement(cancelled_hi
     assert not (p['root'] / p['h']['DONE']).exists()
 
 
-@pytest.mark.parametrize('fault', [None, 'denied', 'hub-gone', 'late-reference', 'expired'])
+@pytest.mark.parametrize('fault', [None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired'])
 def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_job, monkeypatch, capsys, fault):
     """Real native archive/lock/unlink process, with only external transports stubbed.
 
@@ -7303,6 +7303,8 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     real_read = h['read_line']
     real_monotonic = time.monotonic
     monkeypatch.setitem(globals_, 'time', SimpleNamespace(monotonic=lambda: real_monotonic()+clock_shift[0]))
+    if fault == 'missing-publication':
+        (root / '.publication.lock').unlink()
     n = dict(p['n'], database=database, check_volume=lambda: None,
              position=lambda *_: (root, sub), VOLUME=root.parent.parent,
              N=dict(p['n']['N'], in_use=lambda _: set()))
@@ -7324,8 +7326,10 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     invoke(None)
     preview = json.loads(capsys.readouterr().out.splitlines()[-1])['result']['ok'][p['job']][0]
     assert all(path.exists() for path in p['working'])
+    if fault == 'missing-publication':
+        assert not (root / '.publication.lock').exists()
     events.clear()
-    if fault:
+    if fault in {'denied', 'hub-gone', 'late-reference', 'expired'}:
         reason = {'denied':'hub authority not affirmed', 'hub-gone':'proof interrupted',
                   'late-reference':'working path acquired', 'expired':'commit lease expired'}[fault]
         with pytest.raises(ValueError, match=reason):
@@ -7338,6 +7342,8 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
         assert frames[0] == dict(op='commit',job=p['job'],plan=preview)
         assert frames[-1]['result']['ok'][p['job']][0] == preview
         assert all(not path.exists() for path in p['working'])
+        if fault == 'missing-publication':
+            assert (root / '.publication.lock').is_file()
         assert json.loads((root / h['DONE']).read_bytes())['state'] == 'complete'
         assert any('UPDATE sim_jobs SET strip_report' in item for item in events)
         assert events[-1].endswith('COMMIT')
