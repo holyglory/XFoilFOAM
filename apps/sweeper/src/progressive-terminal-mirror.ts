@@ -41,6 +41,15 @@ const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/;
 const pageRows = 64;
 const seen = new WeakMap<DB, { expiry: string; id: string }>();
 const nextInspection = new WeakMap<DB, Map<string, number>>();
+type PreviewReasonCode =
+  | "terminal_not_failed"
+  | "failed_receipt_bounds"
+  | "failed_receipt_proof_unavailable"
+  | "completed_results_present"
+  | "settlement_obligations_pending"
+  | "evidence_proof_incomplete"
+  | "hub_terminal_proof_unavailable"
+  | "hub_failed_receipt_proof_unavailable";
 
 // The assignment creator locks the promise before inserting an execution.
 // Stop, report publication and evidence staging lock the job. Reacquire both
@@ -523,6 +532,11 @@ async function reconcileTerminalMirror(
     executionId: m.execution,
     sequence: m.sequence,
   };
+  // These codes are deliberately returned only from an explicit preview. They
+  // describe the next bounded hold without exposing SQL, report contents or
+  // solver data, and they never change settlement authority.
+  const previewReason = (reasonCode: PreviewReasonCode) =>
+    options.preview ? { reasonCode } : {};
   const transport = options.fetcher ?? fetch;
   const signal = options.bounded ? AbortSignal.timeout(15_000) : null;
   const fetcher: typeof fetch = signal
@@ -557,6 +571,7 @@ async function reconcileTerminalMirror(
         ...identity,
         outcome: "no-terminal-proof",
         httpStatus: remote.httpStatus,
+        ...previewReason("hub_terminal_proof_unavailable"),
       } as const;
   }
   const diagnosticStop = {
@@ -566,9 +581,20 @@ async function reconcileTerminalMirror(
   };
   const failedReceipts = Boolean(options.failedRenderReceipts || options.failedContinuationReceipts);
   const receiptKind = options.failedContinuationReceipts ? "failed-continuation-receipts" : "rejected-render-receipts";
-  if (failedReceipts && (m.status !== "failed" || m.engine !== "failed" ||
-    !await terminalRenderReceiptBounds(db, m.execution, m.envelope, diagnosticStop, receiptKind)))
-    return { ...identity, outcome: "unsettled-reports" } as const;
+  if (failedReceipts) {
+    if (m.status !== "failed" || m.engine !== "failed")
+      return {
+        ...identity,
+        outcome: "unsettled-reports",
+        ...previewReason("terminal_not_failed"),
+      } as const;
+    if (!await terminalRenderReceiptBounds(db, m.execution, m.envelope, diagnosticStop, receiptKind))
+      return {
+        ...identity,
+        outcome: "unsettled-reports",
+        ...previewReason("failed_receipt_bounds"),
+      } as const;
+  }
   const renderReads = failedReceipts ? terminalRenderDiagnosticReads(db, m.execution) : null;
   const diagnostics = resume
     ? previous.diagnostics
@@ -609,12 +635,21 @@ async function reconcileTerminalMirror(
     ? await readTerminalRenderReceipts(db, m.execution, m.envelope, diagnosticStop, m.id, diagnostics, renderReads?.originals, receiptKind)
     : null;
   if (failedReceipts && (renders === null || completed.length))
-    return { ...identity, outcome: "unsettled-reports" } as const;
+    return {
+      ...identity,
+      outcome: "unsettled-reports",
+      ...previewReason(completed.length ? "completed_results_present" : "failed_receipt_proof_unavailable"),
+    } as const;
   const obligations = settled(diagnostics, completed, renders);
   const [ready] = await db.execute(
     sql`SELECT 1 ${owner} WHERE ${binding(m)} AND ${terminal} AND ${obligations}`,
   );
-  if (!ready) return { ...identity, outcome: "unsettled" } as const;
+  if (!ready)
+    return {
+      ...identity,
+      outcome: "unsettled",
+      ...previewReason("settlement_obligations_pending"),
+    } as const;
   const scan = resume ? previous : startScan(m, diagnostics, completed);
   if (named) {
     if (!cache.has(named) && cache.size >= 64)
@@ -643,7 +678,11 @@ async function reconcileTerminalMirror(
   }
   if (!proof) {
     if (named) cache.delete(named);
-    return { ...identity, outcome: "unsettled-reports" } as const;
+    return {
+      ...identity,
+      outcome: "unsettled-reports",
+      ...previewReason("evidence_proof_incomplete"),
+    } as const;
   }
   const renderSignature = options.failedRenderReceipts ? renders?.signature : undefined;
   const continuationSignature = options.failedContinuationReceipts ? renders?.signature : undefined;
@@ -671,6 +710,7 @@ async function reconcileTerminalMirror(
       outcome: "no-terminal-proof",
       httpStatus: remote.httpStatus,
       provedResults: scan.verified.size,
+      ...previewReason(failedReceipts ? "hub_failed_receipt_proof_unavailable" : "hub_terminal_proof_unavailable"),
     } as const;
   const evidence = {
     reports: scan.after,
