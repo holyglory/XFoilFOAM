@@ -9945,3 +9945,98 @@ export const retainedContourSources = pgTable(
       AND retained_contour_source_input_valid(${table.input})`),
   }),
 );
+
+/** Private immutable acknowledgement for the single next unpublished angle
+ * preserved by hz_cancelled_forensic.py. It stores only exact source/object
+ * identities, hashes, sizes, counts, restore verification and bounded
+ * provenance. The detached proof and raw package remain in immutable GCS; this
+ * row owns no result, result-attempt, evidence-artifact, publication, or
+ * deletion authority. */
+export const solverEvidenceInterruptedPackages = pgTable(
+  "solver_evidence_interrupted_packages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    simJobId: uuid("sim_job_id")
+      .notNull()
+      .references(() => simJobs.id, { onDelete: "restrict" }),
+    dispatchEpochId: uuid("dispatch_epoch_id")
+      .notNull()
+      .references(() => calculationEpochs.id, { onDelete: "restrict" }),
+    dispatchGenerationId: uuid("dispatch_generation_id")
+      .notNull()
+      .references(() => progressiveGenerations.id, { onDelete: "restrict" }),
+    promiseId: uuid("promise_id")
+      .notNull()
+      .references(() => syncSweepPromises.id, { onDelete: "restrict" }),
+    registeredSolverId: uuid("registered_solver_id")
+      .notNull()
+      .references(() => registeredRemoteSolvers.id, { onDelete: "restrict" }),
+    sourceInstanceId: text("source_instance_id").notNull(),
+    engineJobId: text("engine_job_id").notNull(),
+    engineCaseSlug: text("engine_case_slug").notNull(),
+    scopeCasesPath: text("scope_cases_path").notNull(),
+    interruptedAoaDeg: doublePrecision("interrupted_aoa_deg").notNull(),
+    deliveredCaseCount: integer("delivered_case_count").notNull(),
+    dispatchSignature: text("dispatch_signature").notNull(),
+    scopeSha256: text("scope_sha256").notNull(),
+    proofSha256: text("proof_sha256").notNull(),
+    /** Detached proof JSON byte size in GCS; migration 0263 mirrors the
+     * hz_cancelled_forensic.py 64 MiB MAX_JSON limit. The payload is never in DB. */
+    proofByteSize: bigint("proof_byte_size", { mode: "number" }).notNull(),
+    originalManifestSha256: text("original_manifest_sha256").notNull(),
+    originalManifestByteSize: bigint("original_manifest_byte_size", {
+      mode: "number",
+    }).notNull(),
+    truncatedOriginalSha256: text("truncated_original_sha256").notNull(),
+    truncatedOriginalByteSize: bigint("truncated_original_byte_size", {
+      mode: "number",
+    }).notNull(),
+    declaredMemberSetSha256: text("declared_member_set_sha256").notNull(),
+    declaredMemberCount: integer("declared_member_count").notNull(),
+    retainedMemberSetSha256: text("retained_member_set_sha256").notNull(),
+    retainedMemberCount: integer("retained_member_count").notNull(),
+    missingMemberSetSha256: text("missing_member_set_sha256").notNull(),
+    missingMemberCount: integer("missing_member_count").notNull(),
+    siblingDerivedMemberCount: integer("sibling_derived_member_count").notNull(),
+    packageMemberSetSha256: text("package_member_set_sha256").notNull(),
+    packageMemberCount: integer("package_member_count").notNull(),
+    objectSha256: text("object_sha256").notNull(),
+    objectByteSize: bigint("object_byte_size", { mode: "number" }).notNull(),
+    objectCrc32c: text("object_crc32c").notNull(),
+    objectBucket: text("object_bucket").notNull(),
+    objectKey: text("object_key").notNull(),
+    objectGeneration: text("object_generation").notNull(),
+    verificationMode: text("verification_mode").notNull(),
+    restoredMemberCount: integer("restored_member_count").notNull(),
+    generationPinned: boolean("generation_pinned").notNull().default(true),
+    allMembersRestored: boolean("all_members_restored").notNull().default(true),
+    provenance: jsonb("provenance")
+      .$type<import("./solver-evidence-interrupted-packages").InterruptedPackageProvenance>()
+      .notNull(),
+    verifiedAt: timestamp("verified_at", { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .default(sql`clock_timestamp()`),
+  },
+  (table) => ({
+    identityUq: unique(
+      "solver_evidence_interrupted_packages_identity_uq",
+    ).on(table.simJobId, table.scopeCasesPath),
+    objectUq: unique(
+      "solver_evidence_interrupted_packages_object_uq",
+    ).on(table.objectBucket, table.objectKey, table.objectGeneration),
+    jobIdx: index("solver_evidence_interrupted_packages_job_idx").on(
+      table.simJobId,
+      table.deliveredCaseCount,
+    ),
+    sourceIdx: index("solver_evidence_interrupted_packages_source_idx").on(
+      table.sourceInstanceId,
+      table.registeredSolverId,
+    ),
+  }),
+);
+
+export type SolverEvidenceInterruptedPackage =
+  typeof solverEvidenceInterruptedPackages.$inferSelect;
