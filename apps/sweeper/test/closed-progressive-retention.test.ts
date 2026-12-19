@@ -805,7 +805,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },90000);
 
-it.each(["read","release","automatic","first-read-legacy","first-read-automatic"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+it.each(["read","release","automatic","first-read-legacy","first-read-automatic","excluded-frames"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
   const firstRead = mode.startsWith("first-read-");
   const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
   const schema = "reverification_" + randomUUID().replaceAll("-","");
@@ -875,7 +875,7 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const generate = (action: string,signed?: unknown) => JSON.parse(execFileSync(python,["-B",
       fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url)),volume,id,action],
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:signed?JSON.stringify(signed):""}).toString());
-    const remote = generate(mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const remote = generate(mode === "excluded-frames" ? mode : mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
     // The historical non-media plan predates the named-URANS uniform-link
     // contract. Keep that legacy fixture representable without weakening the
     // native reader's refusal of unaccounted links. Both rank trees remain.
@@ -883,6 +883,15 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const solverLog = join(volume,"jobs",id,"cases/foil/transient_a0/log.pimpleFoam");
     const solverLogBytes = await readFile(solverLog);
     const [point] = await fixture(db,id,1,{remote,base});
+    if (mode === "excluded-frames") {
+      const generated = JSON.parse(await readFile(join(volume,"jobs",id,"result.json"),"utf8"));
+      const result = (await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${point!.attempt}`))[0]!.result_id;
+      for (const artifact of generated.polars[0].attempts[0].evidence_artifacts.filter((a: {kind:string}) => a.kind === "frame_image")) {
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,engine_job_id,storage_key,metadata,sha256,byte_size,mime_type)
+          VALUES(${randomUUID()},'frame_image',${result},${point!.attempt},${id},${`jobs/${id}/cases/foil/${artifact.path}`},
+            '{"evidenceBase":"a0/evidence"}',${artifact.sha256},${artifact.byte_size},'image/png')`);
+      }
+    }
     generate("bind",point!.signed);
     const envelope = point!.assignment!;
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='failed',"ingestedAt"=clock_timestamp(),
@@ -907,6 +916,29 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:JSON.stringify({job,manifests,plan,readbacks})}).toString());
     }};
     const automatic = mode === "first-read-automatic";
+    if (mode === "excluded-frames") {
+      await db.execute(sql`INSERT INTO sweeper_state(id) VALUES(1)`);
+      const peer = new RetentionFiles(volume,AbortSignal.timeout(150_000));
+      const science = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
+      const artifacts = await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`);
+      const statusBefore = await readFile(join(volume,"jobs",id,"status.json"));
+      const frame = join(volume,"jobs",id,"cases/foil/a0/evidence/frames/pressure/f0000.png");
+      const frameBytes = await readFile(frame);
+      const before = archiveReads;
+      await expect(closedProgressiveJob(db,peer,id,{now:new Date(),ageMs:0,timeoutMs:10000,automatic:true,keepMedia:true}))
+        .rejects.toThrow(/registered-frame-protection-gap:.*"artifacts":3.*"excluded-from-bundle":3/);
+      expect(await stripClosedProgressiveJobs(db,peer,new Date(),0,1,10000)).toBe(0);
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report)
+        .toMatchObject({closedProgressiveScan:{reason:"registered-frame-protection-gap"}});
+      expect(archiveReads).toBe(before);
+      expect(await readFile(frame)).toEqual(frameBytes);
+      expect(await readFile(solverLog)).toEqual(solverLogBytes);
+      expect(await readFile(join(volume,"jobs",id,"status.json"))).toEqual(statusBefore);
+      expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+      expect(await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`)).toEqual(artifacts);
+      expect(existsSync(join(volume,"jobs",id,"closed_progressive_files.intent.json"))).toBe(false);
+      return;
+    }
     await closedProgressiveJob(db,automatic ? new RetentionFiles(volume,AbortSignal.timeout(150_000)) : nativePilot,id,
       {now:new Date(),ageMs:0,timeoutMs:10000,...(firstRead ? {keepMedia:true,automatic} : {})});
     const report = async () => (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report;
@@ -1177,6 +1209,81 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=originalRole;
   }
 },180000);
+
+it.each(["legacy-strip", "historical-raw"] as const)("keeps closed stripped RANS evidence and all 48 original media without a current retirement proof (%s)", async mode => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  await client.db.transaction(async transaction => {
+    const db = transaction as unknown as DB;
+    for (const def of tableDefinitions)
+      await db.execute(sql.raw("CREATE TEMP TABLE " + def + " ON COMMIT DROP"));
+    await insertWorkerSettings(db);
+    await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver})`);
+    const job = randomUUID(), foil = randomUUID(), scale = randomUUID();
+    const points = await fixture(db, job, 8);
+    await prepareCompletedScienceFixture(db);
+    await db.execute(sql`ALTER TABLE sim_jobs ADD engine_state text`);
+    await db.execute(sql`ALTER TABLE sync_sweep_promises ADD status text`);
+    await db.execute(sql`ALTER TABLE results ADD status text`);
+    await db.execute(sql`ALTER TABLE result_attempts ADD valid_for_polar boolean, ADD converged boolean,
+      ADD source text, ADD method_key text, ADD stalled boolean, ADD unsteady boolean, ADD error text`);
+    await db.execute(sql`CREATE TEMP TABLE result_classifications (LIKE public.result_classifications) ON COMMIT DROP`);
+    await db.execute(sql`INSERT INTO airfoils VALUES(${foil},'closed-stripped-rans-fixture')`);
+    await db.execute(sql`INSERT INTO field_color_scales VALUES(${scale},-1,1,'linear',1,'active')`);
+    await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled'`);
+    await db.execute(sql`INSERT INTO sweeper_state VALUES(1,NULL,false)`);
+    const fields = ["vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x",
+      "velocity_y", "pressure", "pressure_coefficient", "velocity_magnitude"];
+    for (const [index, point] of points.entries()) {
+      const accepted = index < 6;
+      await db.execute(sql`UPDATE result_attempts SET regime='rans',status=${accepted ? "done" : "failed"},
+        valid_for_polar=${accepted},converged=${accepted},source='solved',method_key='openfoam.rans',
+        stalled=false,unsteady=false,airfoil_id=${foil},aoa_deg=${index} WHERE id=${point.attempt}`);
+      if (!accepted) continue;
+      const [attempt] = await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${point.attempt}`);
+      const result = String(attempt!.result_id);
+      await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug,status)
+        VALUES(${result},${job},${point.attempt},${job},'foil','done')`);
+      for (const field of fields)
+        await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,
+          mime_type,sha256,byte_size,evidence_sha256,color_scale_id)
+          VALUES(${randomUUID()},${result},${point.attempt},${`jobs/${job}/cases/foil/a${index}/images/${field}.png`},
+            'image','instantaneous',${field},'image/png',${sha("original:" + index + ":" + field)},32,
+            ${point.remote.manifestSha256},${scale})`);
+    }
+    const old = {job_id:job,bytes_freed:4096,dirs_removed:1,files_removed:2,kept_case_state:false,
+      marker_path:`/work/jobs/${job}/.stripped.json`,no_op:false,unknown_entries:[],unknown_entries_count:0,
+      closedProgressiveScan:{reason:"media-ownership"},
+      ...(mode === "historical-raw" ? {historicalRawFiles:{complete:true,outcome:"historical-raw-files"}} : {})};
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='completed',
+      "ingestedAt"='2025-01-01',stripped_at='2025-01-02',strip_report=${JSON.stringify(old)}::jsonb WHERE id=${job}`);
+    const snapshot = async () => (await db.execute(sql`SELECT to_jsonb(j) AS job,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a WHERE a.sim_job_id=j.id) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.sim_job_id=j.id) AS results,
+      (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m WHERE m.storage_key LIKE ${`jobs/${job}/%`}) AS media,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM solver_evidence_artifacts a WHERE a.engine_job_id=j.engine_job_id) AS artifacts,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.point_content_signature) FROM progressive_worker_archive_receipts a WHERE a.sim_job_id=j.id) AS archives,
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.point_content_signature) FROM progressive_worker_hub_receipts a WHERE a.sim_job_id=j.id) AS hub
+      FROM sim_jobs j WHERE j.id=${job}`))[0]!;
+    const before = await snapshot();
+    expect(before.attempts).toHaveLength(8);
+    expect(before.results).toHaveLength(6);
+    expect(before.media).toHaveLength(48);
+    expect(before.archives).toHaveLength(8);
+    const fetch = vi.spyOn(globalThis,"fetch").mockImplementation(async () => { throw Error("No unproven network work"); });
+    const engine = {reclaimClosedProgressiveFiles:vi.fn(),restoreArchive:vi.fn()} as ClosedProgressiveBackend;
+    const options = {now:clock,ageMs:0,timeoutMs:10000,signal:AbortSignal.timeout(30000)};
+    await expect(closedProgressiveJob(db,engine,job,{...options,automatic:true,inspect:true}))
+      .rejects.toThrow(/active ownership, a retention refusal, unbound media or an existing completion/);
+    expect(await stripClosedProgressiveJobs(db,engine,clock,0,1,10000)).toBe(0);
+    for (const action of ["preview","apply"] as const)
+      await expect(retireClosedWorkerJob(db,job,{...options,volume:tmpdir(),action}))
+        .rejects.toThrow("No settled worker retirement authority");
+    expect(fetch).not.toHaveBeenCalled();
+    expect(engine.reclaimClosedProgressiveFiles).not.toHaveBeenCalled();
+    expect(engine.restoreArchive).not.toHaveBeenCalled();
+    expect(await snapshot()).toEqual(before);
+  });
+},30000);
 
 it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-owned images and checks every route, legend and working-file reference", async (scenario) => {
   const superseded = scenario === "superseded-urans";

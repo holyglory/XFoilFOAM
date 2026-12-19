@@ -14,4 +14,4 @@ if [ "${1:-}" = native-logs ]; then
 fi
 exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- \
   corepack pnpm --filter @aerodb/sweeper exec vitest run --no-file-parallelism \
-  test/closed-progressive-retention.test.ts -t 'reverifies historical working-file|runs the default sweeper past eight held jobs'
+  test/closed-progressive-retention.test.ts -t 'reverifies historical working-file|runs the default sweeper past eight held jobs|keeps closed stripped RANS evidence'

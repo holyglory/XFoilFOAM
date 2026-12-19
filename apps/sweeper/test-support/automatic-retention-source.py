@@ -34,13 +34,18 @@ if action == "bind":
     assert not (evidence/"engine_evidence.tar.zst").exists()
     print(json.dumps({"state":result.state}))
 else:
-    assert action in {"good", "bad-member", "retiring"}
+    assert action in {"good", "bad-member", "retiring", "excluded-frames"}
     write(root/".execute.lock", b"")
     write(root/"request.json", json.dumps({"execution_id":job}).encode())
     archived = {
         "openfoam/postProcessing/forceCoeffs/0/coefficient.dat": b"# Time Cl Cd Cm\n0.01 0.42 0.02 -0.03\n0.02 0.43 0.018 -0.03\n",
         "openfoam/logs/transient_a0/log.pimpleFoam": b"Time = 0.02\nsolver stopped with finite non-converged evidence\n",
     }
+    frames = {f"frames/pressure/f{i:04d}.png": b"\x89PNG\r\n\x1a\n" + bytes([i])
+              for i in range(3)} if action == "excluded-frames" else {}
+    for name, data in frames.items():
+        write(evidence/name, data)
+        write(case/"a0"/name, data)
     if action == "retiring":
         archived["openfoam/transient/urans_impulse_recovery.json"] = b'{"restarted":true}'
         archived["openfoam/transient/constant/polyMesh/faceZones"] = b"mesh faces"
@@ -55,7 +60,7 @@ else:
     write(post/"1/U", b"latest velocity")
     write(post/"1/p", b"latest pressure")
     manifest = {"schemaVersion":2,"methodKey":"openfoam.urans","unsteady":True,"casePath":str(case),"postPath":str(post),
-                "files":[{"path":n,"byteSize":len(b),"sha256":sha(b)} for n,b in archived.items()],
+                "files":[{"path":n,"byteSize":len(b),"sha256":sha(b)} for n,b in {**archived,**frames}.items()],
                 "bundleExcludes":["frames"],"media":{"instantaneous":{},"mean":{},"video":{}}}
     if action == "retiring":
         manifest["aoaDeg"] = 0
@@ -75,6 +80,8 @@ else:
     write(volume/(job+".tar.zst"),compressed)
     artifacts=[{"kind":"manifest","path":"a0/evidence/evidence_manifest.json","sha256":sha(raw),"byte_size":len(raw)},
                {"kind":"engine_bundle","path":"a0/evidence/engine_evidence.tar.zst","sha256":sha(compressed),"byte_size":len(compressed)}]
+    artifacts.extend({"kind":"frame_image","path":"a0/evidence/"+name,"sha256":sha(data),"byte_size":len(data)}
+                     for name, data in frames.items())
     write(root/"status.json",json.dumps({"job_id":job,"state":"cancelled","completed_cases":1}).encode())
     write(root/"result.json",json.dumps({"job_id":job,"state":"cancelled","polars":[{"attempts":[{"case_slug":"foil",
           "aoa_deg":0,"cl":0.43,"cd":0.018,"cm":-0.03,"converged":False,"images":{},"evidence_artifacts":artifacts}]}]}).encode())

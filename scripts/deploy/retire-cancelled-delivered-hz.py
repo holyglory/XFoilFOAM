@@ -16,6 +16,9 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import selectors
+import threading
+import shlex
 import subprocess
 import sys
 import time
@@ -28,6 +31,11 @@ SHA = re.compile(r"[a-f0-9]{64}\Z")
 RELEASE = "cancelled-compute-cloud-custody-v1"
 STAGE = ".retiring-" + RELEASE
 JOURNAL = STAGE + ".json"
+DIAGNOSTIC_POINT_FIELDS = frozenset("""solver_budget solver_active_seconds case_slug continuation_transient_subdir
+    aoa_deg cl cd cm cl_cd cl_std cd_std cm_std unsteady converged final_residual iterations y_plus_avg y_plus_max
+    n_cells first_order_fallback images strouhal video mean_images force_history frame_track urans_cycle_certificate
+    aperiodic_mean_certificate no_shedding_certificate rans_hold_certificate fidelity steady_history quality_warnings
+    evidence_artifacts engine method_key failure_disposition error""".split())
 
 
 def require(condition, reason):
@@ -35,8 +43,18 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
+def source_bytes(name):
+    transferred = globals().get("_INTERRUPTED_SOURCES")
+    if transferred is not None:
+        require(name in transferred and type(transferred[name]) is str, "missing transferred source")
+        return transferred[name].encode()
+    if name == "progressive-checkpoint-authority.ts":
+        return (Path(__file__).resolve().parents[2] / "packages/db/src" / name).read_bytes()
+    return Path(__file__).with_name(name).read_bytes()
+
+
 def shared_code():
-    source = Path(__file__).with_name(SHARED).read_bytes()
+    source = source_bytes(SHARED)
     require(hashlib.sha256(source).hexdigest() == PIN, "helper changed")
     return source.decode().split("# operator entry point\n")[0]
 
@@ -73,8 +91,7 @@ POLICY_SHA = "41577a3a97ea16b90f8311ff78d1c341d77b169771bf33c976018b9db2119b89"
 def checkpoint_hold():
     # Keep one authority for unspent allocations, including recoverable
     # zero-runtime continuation failures on a different worker.
-    path = Path(__file__).resolve().parents[2] / "packages/db/src/progressive-checkpoint-authority.ts"
-    data = path.read_bytes()
+    data = source_bytes("progressive-checkpoint-authority.ts")
     require(hashlib.sha256(data).hexdigest() == POLICY_SHA, "checkpoint policy changed")
     body = data.decode().split("function unspentCheckpointHoldSql(): SQL {", 1)[1]
     sql = body.split("return sql" + chr(96), 1)[1].split(chr(96) + ";", 1)[0]
@@ -104,9 +121,136 @@ def released_child_sql(ref):
              AND ({settled}) IS NOT TRUE)"""
 
 
-def locked_sql(pairs, hub):
+def forensic_codec():
+    path = "hz_cancelled_forensic.py"
+    source = source_bytes(path)
+    require(hashlib.sha256(source).hexdigest() == FORENSIC_SHA, "forensic codec changed")
+    namespace = {"__name__": "hz_native_forensic", "__file__": str(path)}
+    exec(compile(source, str(path), "exec"), namespace)
+    return namespace
+
+
+FORENSIC_SHA = "7eb7914cd8a8c46cdfc8ee85c7abc364ce7d8d474d69ab8df5da6da68e468323"
+
+
+def interrupted_binding(pairs, package):
+    pairs = roster(pairs)
+    require(len(pairs) == 1, "interrupted retirement requires one exact assignment")
+    job, signature = pairs[0]
+    binding = forensic_codec()["retirement_binding"](package, job=job, signature=signature, solver=N["SOLVER"])
+    r = binding["registration"]
+    require(r["dispatchEpochId"] == N["CURRENT"] and r["dispatchGenerationId"] == GENERATION,
+            "interrupted assignment epoch/generation differs")
+    return binding
+
+
+def interrupted_plan(binding):
+    r = binding["registration"]
+    return {"acknowledgementId": binding["acknowledgementId"],
+            "acknowledgementSha256": binding["acknowledgementSha256"], "scope": r["scope"],
+            "proofSha256": r["proofSha256"], "proofObject": r["proofObject"], "object": r["object"],
+            "originalTmpPath": binding["originalTmpPath"]}
+
+
+def diagnostic_attempt_sql(a, hub=False, failure="'material_domain'"):
+    """The v1 exception owns metadata-only material failures, never raw evidence.
+
+    Only the hub may retain terminal billing provenance. It must name this
+    exact failed job/attempt and agree on its measured runtime. The worker
+    still requires no progressive accounting at all.
+    """
+    accounting = (f"""NOT EXISTS (SELECT FROM progressive_cfd_evidence x
+        LEFT JOIN progressive_cfd_attempts billed ON billed.token=x.attempt_token
+        WHERE x.result_attempt_id={a}.id AND (
+            billed.sim_job_id={a}.sim_job_id AND billed.outcome='failed' AND billed.finished_at IS NOT NULL
+            AND billed.active_seconds=x.solver_active_seconds
+            AND x.solver_active_seconds>=0 AND x.solver_active_seconds<'Infinity'::double precision
+            AND x.evidence_signature ~ '^[a-f0-9]{{64}}$' AND x.budget_guard_exhausted IS FALSE
+            AND x.created_at IS NOT NULL) IS NOT TRUE)""" if hub else
+        f"NOT EXISTS (SELECT FROM progressive_cfd_evidence x WHERE x.result_attempt_id={a}.id)")
+    return f"""{a}.status='failed' AND {a}.valid_for_polar IS FALSE AND {a}.converged IS FALSE
+        AND {a}.regime='rans' AND {a}.unsteady IS FALSE AND {a}.evidence_archive_id IS NULL
+        AND {a}.evidence_storage_event_id IS NULL
+        AND {a}.cl IS NULL AND {a}.cd IS NULL AND {a}.cm IS NULL AND {a}.cl_cd IS NULL
+        AND {a}.cl_std IS NULL AND {a}.cd_std IS NULL AND {a}.cm_std IS NULL
+        AND {a}.strouhal IS NULL
+        AND {a}.evidence_payload->>'failure_disposition'={failure}
+        AND {a}.evidence_payload->>'error' IS NOT NULL
+        AND EXISTS (SELECT FROM sim_jobs owner WHERE owner.id={a}.sim_job_id AND owner.airfoil_id={a}.airfoil_id
+            AND owner.simulation_preset_revision_id IS NOT DISTINCT FROM {a}.simulation_preset_revision_id)
+        AND NOT EXISTS (SELECT FROM solver_evidence_artifacts x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM solver_evidence_archives x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM attempt_evidence_archives x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM force_history x WHERE x.result_attempt_id={a}.id)
+        AND {accounting}
+        AND NOT EXISTS (SELECT FROM result_media x WHERE x.result_attempt_id={a}.id)"""
+
+
+def diagnostic_attempt_json(a):
+    # These are the persisted fields of projectSignedProgressivePoint / ingest's
+    # attempt projection. The original signed point is NOT the stored payload:
+    # ingestion adds fidelity, warning defaults and mesh recovery provenance.
+    fields = {"aoaDeg": "aoa_deg", "status": "status", "source": "source", "regime": "regime",
+              "cl": "cl", "cd": "cd", "cm": "cm", "clCd": "cl_cd", "clStd": "cl_std",
+              "cdStd": "cd_std", "cmStd": "cm_std", "stalled": "stalled", "unsteady": "unsteady",
+              "converged": "converged", "finalResidual": "final_residual", "iterations": "iterations",
+              "yPlusAvg": "y_plus_avg", "yPlusMax": "y_plus_max", "nCells": "n_cells",
+              "firstOrderFallback": "first_order_fallback", "strouhal": "strouhal", "error": "error",
+              "methodKey": "method_key", "engineJobId": "engine_job_id", "engineCaseSlug": "engine_case_slug",
+              "evidencePayload": "evidence_payload"}
+    return (f"jsonb_build_object('id',{a}.id,'projection',jsonb_build_object(" +
+            ",".join(f"'{key}',{a}.{column}" for key, column in fields.items()) + ") || " +
+            f"jsonb_build_object('qualityWarnings',to_jsonb({a}.quality_warnings)))")
+
+
+def v1_overlap_sql():
+    # A separate, all-v1 bijection. Do not subtract min(counts), deduplicate by
+    # sequence, or relax the ordinary archive path for a mixed/partial overlap.
+    match = """s.sim_job_id=d.sim_job_id AND s.sequence=d.sequence
+        AND s.point_content_signature=d.point_content_signature
+        AND a.engine_case_slug=s.case_slug AND a.aoa_deg=s.aoa_deg"""
+    return f"""j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
+        AND j.completed_cases=(SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads u WHERE u.engine_job_id=j.id::text)
+        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND ({diagnostic_attempt_sql('a', hub=True)}) IS NOT TRUE)
+        AND NOT EXISTS (SELECT FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id AND (
+            d.receipt->'version' IS DISTINCT FROM '1'::jsonb
+            OR (SELECT count(*) FROM progressive_remote_report_sources s JOIN result_attempts a
+                ON a.sim_job_id=j.id AND a.engine_job_id=j.id::text WHERE {match})<>1))
+        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND
+            (SELECT count(*) FROM progressive_remote_diagnostic_receipts d
+             JOIN progressive_remote_report_sources s ON s.sim_job_id=d.sim_job_id AND s.sequence=d.sequence
+                AND s.point_content_signature=d.point_content_signature
+             WHERE d.sim_job_id=j.id AND a.engine_case_slug=s.case_slug AND a.aoa_deg=s.aoa_deg)<>1)"""
+
+
+def disjoint_diagnostics_sql():
+    # This is not an overlap exception. No Hub calculation or CFD custody may
+    # exist, and every completed case must have its own exact diagnostic source.
+    # Jobs with even one Hub attempt retain the original all-v1 overlap rules.
+    return """j.completed_cases>0
+        AND j.completed_cases=(SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
+        AND NOT EXISTS (SELECT FROM results r WHERE r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
+        AND NOT EXISTS (SELECT FROM solver_evidence_artifacts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
+        AND NOT EXISTS (SELECT FROM attempt_evidence_archives a WHERE a.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads u WHERE u.engine_job_id=j.id::text)
+        AND NOT EXISTS (SELECT FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id AND (
+            (d.receipt->'version'='1'::jsonb OR
+             (d.receipt->'version'='2'::jsonb AND d.receipt->>'failureKind'='infrastructure')) IS NOT TRUE
+            OR (SELECT count(*) FROM progressive_remote_report_sources s WHERE s.sim_job_id=d.sim_job_id
+                AND s.sequence=d.sequence AND s.point_content_signature=d.point_content_signature)<>1))"""
+
+
+def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None):
     # Terminal jobs are allowed to keep their already delivered attempts.
     # An expired/cancelled promise alone is never permission to discard work.
+    interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
+    require(retirement_plan is None or (not hub and interrupted is not None and type(retirement_plan) is str
+            and SHA.fullmatch(retirement_plan)), "invalid interrupted replay")
+    retired_key = "'workerRetirement'," if retirement_plan is None else ""
     if hub:
         joins = """JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id
             JOIN sync_sweep_promises p ON p.id=d.promise_id"""
@@ -129,7 +273,7 @@ def locked_sql(pairs, hub):
             AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
             AND j.request_payload#>>'{{remoteProgressiveExecution,scope,generationId}}'='{GENERATION}'
             AND j.request_payload#>>'{{remoteProgressiveExecution,scope,epochId}}'='{N["CURRENT"]}'
-            AND NOT COALESCE(j.strip_report ?| ARRAY['workerRetirement','historicalRawFiles','terminalRanks',
+            AND NOT COALESCE(j.strip_report ?| ARRAY[{retired_key}'historicalRawFiles','terminalRanks',
                     'postCloseRanks','closedProcessorFileRead'],false)
             AND (NOT COALESCE(j.strip_report?'closedProgressiveSiblingFiles',false) OR
                  (j.engine_state='cancelled' AND j.strip_report#>>'{{closedProgressiveSiblingFiles,complete}}'='true'
@@ -144,11 +288,27 @@ def locked_sql(pairs, hub):
                 AND t.claim_expires_at>now())
             AND NOT EXISTS (SELECT FROM progressive_worker_archive_reclaims t WHERE t.sim_job_id=j.id AND
                 (t.completed_at IS NULL OR t.claim_expires_at>now()))"""
+    if retirement_plan is not None:
+        role += f""" AND (NOT COALESCE(j.strip_report?'workerRetirement',false) OR
+            (j.strip_report#>>'{{workerRetirement,plan}}'='{retirement_plan}'
+             AND j.strip_report#>>'{{workerRetirement,job}}'=j.id::text
+             AND j.strip_report#>>'{{workerRetirement,basis}}'='{RELEASE}'
+             AND j.strip_report#>>'{{workerRetirement,status}}'='removed'
+             AND j.strip_report#>>'{{workerRetirement,state}}'='removed'))"""
     ref = "o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'"
+    count_guard = "j.completed_cases>0"
+    if interrupted is not None:
+        r = interrupted["registration"]
+        # Every ordinary live/checkpoint/result/media guard below still applies.
+        # Zero is admitted only for this exact acknowledged unpublished package.
+        count_guard = (f"j.completed_cases={r['deliveredCaseCount']} AND j.id='{r['simJobId']}' "
+                       f"AND c.signature='{r['dispatchSignature']}' AND p.id='{r['promiseId']}' "
+                       "AND p.status='cancelled' AND j.engine_state='failed' "
+                       + ("AND j.status='failed'" if hub else "AND j.status='cancelled'"))
     return f"""WITH chosen(id,signature) AS {selection(pairs)}
         SELECT j.id,j.engine_state,j.completed_cases,p.id,
             COALESCE(j.strip_report->'closedProgressiveSiblingFiles', 'null'::jsonb) FROM chosen c JOIN sim_jobs j ON j.id=c.id {joins}
-        WHERE {status} AND {role} AND j.engine_job_id=j.id::text AND j.completed_cases>0
+        WHERE {status} AND {role} AND j.engine_job_id=j.id::text AND {count_guard}
         AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL AND j.ingest_lease_token IS NULL
         AND p.registered_solver_id='{N["SOLVER"]}' AND p.status IN ('cancelled','expired')
         AND NOT EXISTS (SELECT FROM sim_jobs o WHERE o.id<>j.id AND o.engine_job_id=j.id::text)
@@ -163,8 +323,8 @@ def locked_sql(pairs, hub):
              a.engine_job_id IS DISTINCT FROM j.id::text OR a.status IS DISTINCT FROM 'failed'
              OR a.valid_for_polar IS NOT FALSE OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
              OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id AND t.completed_at IS NULL)))
-        AND j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
-            {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)" if hub else ""}
+        AND (j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
+            {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id) OR (" + v1_overlap_sql() + ")" if hub else ""})
         ORDER BY j.id FOR UPDATE OF j SKIP LOCKED"""
 
 
@@ -250,14 +410,30 @@ def diagnostics_sql(pairs, hub):
     """Terminal failures without coefficients get signed report receipts instead of CFD archives."""
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
     if hub:
-        return prefix + """
+        return prefix + f"""
         SELECT d.sim_job_id,jsonb_build_object(
             'diagnostic',d.receipt,'point',d.point_content_signature,'seq',d.sequence,
             'report',r.content_signature,'bucket',b.bucket,'key',b.object_key,'generation',b.generation,
             'crc',b.crc32c,'size',b.stored_byte_size,'sha',b.stored_sha256,
-            'member',m.report_sha256,'memberSize',m.report_byte_size,'history',NULL)
+            'member',m.report_sha256,'memberSize',m.report_byte_size,'history',NULL,
+            'sourceCase',s.case_slug,'sourceAlpha',s.aoa_deg,'envelope',dispatch.envelope,
+            'archiveIdentity',jsonb_build_object('bucket',b.bucket,'objectKey',b.object_key,'generation',b.generation,
+                'mimeType',b.mime_type,'compression',b.compression,'archiveFormat',b.archive_format,
+                'storedSha256',b.stored_sha256,'storedByteSize',b.stored_byte_size,'crc32c',b.crc32c,
+                'memberCount',b.member_count,'firstSequence',b.first_sequence,'lastSequence',b.last_sequence,
+                'sourceKind','remote','memberKind','report','executionId',d.sim_job_id,'sequence',d.sequence,
+                'signature',r.content_signature,'reportSha256',m.report_sha256,'reportByteSize',m.report_byte_size),
+            'diagnosticOnly',({disjoint_diagnostics_sql()}),
+            'attempt',CASE WHEN a.id IS NOT NULL AND d.receipt->'version'='1'::jsonb THEN {diagnostic_attempt_json('a')} END)
         FROM chosen c JOIN progressive_remote_diagnostic_receipts d ON d.sim_job_id=c.id
+        JOIN sim_jobs j ON j.id=c.id
+        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=c.id AND dispatch.content_signature=c.signature
+        JOIN progressive_remote_report_sources s ON (s.sim_job_id,s.sequence,s.point_content_signature)=
+            (d.sim_job_id,d.sequence,d.point_content_signature)
         JOIN progressive_remote_reports r ON (r.sim_job_id,r.sequence)=(c.id,d.sequence)
+        LEFT JOIN LATERAL (SELECT a.* FROM result_attempts a
+            WHERE d.receipt->'version'='1'::jsonb AND a.sim_job_id=c.id AND a.engine_job_id=c.id::text
+              AND a.engine_case_slug=s.case_slug AND a.aoa_deg=s.aoa_deg FOR SHARE OF a NOWAIT) a ON true
         JOIN progressive_report_archive_bundles b ON b.id=r.archive_bundle_id AND b.sim_job_id=c.id
         JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=c.id
             AND m.sequence=r.sequence AND m.content_signature=r.content_signature
@@ -268,16 +444,40 @@ def diagnostics_sql(pairs, hub):
           AND d.receipt->>'kind'='retained-progressive-diagnostic'
           AND d.receipt->>'reportContentSignature'=r.content_signature
           AND d.receipt->>'pointContentSignature'=d.point_content_signature
+          AND (d.receipt->'version'='2'::jsonb OR (d.receipt->'version'='1'::jsonb
+              AND (({v1_overlap_sql()}) OR ({disjoint_diagnostics_sql()}))))
           AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e
               WHERE e.sim_job_id=c.id AND e.point_content_signature=d.point_content_signature)
-        ORDER BY d.sim_job_id,d.sequence,d.point_content_signature FOR SHARE OF d,r,b,m NOWAIT"""
-    return prefix + """
-        SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',h.sequence,'report',w.content_signature,
+        ORDER BY d.sim_job_id,d.sequence,d.point_content_signature FOR SHARE OF d,r,b,m,s,dispatch NOWAIT"""
+    copies_complete = """copies.n>0 AND copies.n=(SELECT count(*) FROM progressive_worker_evidence_attempts link
+            WHERE link.sim_job_id=c.id AND (link.result_attempt_id=a.id OR link.point_content_signature=h.point_content_signature))
+        AND h.sequence>=w.sequence AND h.sequence=(SELECT max(link.sequence) FROM progressive_worker_evidence_attempts link
+            WHERE link.sim_job_id=c.id AND link.result_attempt_id=a.id)
+        AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
+            AND link.sequence=h.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)
+        AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
+            AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
+    metadata_only = diagnostic_attempt_sql('a', failure="CASE WHEN h.receipt->'version'='1'::jsonb "
+                                            "THEN 'material_domain' ELSE h.receipt->>'failureKind' END")
+    return prefix + f"""
+        SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',w.sequence,'report',w.content_signature,
+            'reportedSeq',h.sequence,'copies',copies.items,'metadataOnly',(({metadata_only}) AND ({copies_complete})),
             'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
-            'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition')
+            'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition',
+            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)))
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
-        JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence=h.sequence
+        JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence::text=h.receipt->>'sequence'
+            AND w.content_signature=h.receipt->>'reportContentSignature'
+        LEFT JOIN LATERAL (SELECT count(*) n,jsonb_agg(proof ORDER BY proof.seq) items FROM (
+            SELECT reported.sequence seq,reported.content_signature report,resolve_progressive_report(to_jsonb(reported)) "reportBody"
+            FROM progressive_worker_evidence_attempts link
+            JOIN progressive_worker_reports reported ON (reported.sim_job_id,reported.sequence)=(link.sim_job_id,link.sequence)
+            JOIN progressive_worker_evidence_receipts staged ON (staged.sim_job_id,staged.sequence)=(link.sim_job_id,link.sequence)
+                AND staged.content_signature=reported.content_signature
+            WHERE link.sim_job_id=c.id AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature
+                AND reported.acknowledged_at IS NOT NULL AND reported.assignment_signature=c.signature
+            ORDER BY reported.sequence FOR SHARE OF link,reported,staged NOWAIT) proof) copies ON true
         WHERE a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
           AND a.cl IS NULL AND a.cd IS NULL AND a.cm IS NULL AND a.evidence_archive_id IS NULL
           AND a.evidence_payload IS NOT NULL AND a.evidence_payload->>'error' IS NOT NULL
@@ -287,26 +487,47 @@ def diagnostics_sql(pairs, hub):
           AND h.receipt->>'reportContentSignature'=w.content_signature
           AND h.receipt->>'pointContentSignature'=h.point_content_signature
           AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
+          AND (h.receipt->'version'='1'::jsonb OR h.sequence=w.sequence)
+          AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
+              AND ({metadata_only}) AND ({copies_complete})))
           AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
           AND NOT EXISTS (SELECT FROM progressive_worker_archive_receipts l WHERE l.sim_job_id=c.id
                           AND l.point_content_signature=h.point_content_signature)
-        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h NOWAIT"""
+        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h,w NOWAIT"""
 
 
 def complete_inventory(points, count, hub):
     ordinary = [p for p in points if "diagnostic" not in p]
+    v1 = [p for p in points if p.get("diagnostic", {}).get("version") == 1]
+    disjoint = hub and points and all(p.get("diagnosticOnly") is True and "diagnostic" in p
+                                     and p.get("attempt") is None for p in points)
+    # Worker inventory is only a candidate: compare still requires the Hub's
+    # independently proved disjoint authority before a mixed v1/v2 discard.
+    worker_diagnostics = not hub and points and all(p.get("metadataOnly") is True
+        and p.get("attempt", {}).get("id") == p.get("remote") and "diagnostic" in p
+        and (p["diagnostic"]["version"] == 1 or
+             (p["diagnostic"]["version"] == 2 and p["diagnostic"]["failureKind"] == "infrastructure")) for p in points)
     # A diagnostic is identified by its signed point and report, never a made-up result UUID.
     return (len(points) == count and len({p["point"] for p in points}) == count
             and all(len({p[k] for p in ordinary}) == len(ordinary) for k in ("remote", "id", "upload"))
+            and (not v1 or disjoint or worker_diagnostics or (len(v1) == count and all(p.get("attempt") for p in v1)
+                           and len({p["attempt"]["id"] for p in v1}) == count))
             and (hub or len({p["remote"] for p in points}) == count))
 
 
-def snapshot(query, pairs, hub):
+def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None):
     held = {}
     ready = {}
-    for line in query(locked_sql(pairs, hub)):
+    interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
+    for line in query(locked_sql(pairs, hub, interrupted_package=interrupted_package, retirement_plan=retirement_plan)):
         job, engine, count, promise, sibling = line.split("|", 4)
-        require(job not in ready and 0 < int(count) <= 64, "unexpected execution")
+        require(job not in ready and (0 < int(count) <= 64 or
+                (interrupted is not None and job == interrupted["registration"]["simJobId"]
+                 and int(count) == interrupted["registration"]["deliveredCaseCount"] == 0)), "unexpected execution")
+        if interrupted is not None:
+            r = interrupted["registration"]
+            require(engine == "failed" and int(count) == r["deliveredCaseCount"] and promise == r["promiseId"],
+                    "interrupted database scope differs")
         ready[job] = [engine, int(count), promise, [], json.loads(sibling)]
     for j, _ in pairs:
         if j not in ready:
@@ -331,7 +552,99 @@ def snapshot(query, pairs, hub):
 # The deployed API is already the owner of the bucket. No key, token or URL
 # is copied to the worker or controller. The archive was fully verified before
 # the upload was bound; verify the exact immutable object again before discard.
-CLOUD = r"""
+DIAGNOSTIC_CLOUD = r"""
+import {visitVerifiedSignedReportArchive,reportTextIdentity} from "@aerodb/db/progressive-report-archive";
+import {validateProgressiveRemoteReport,progressiveReportedPointSources} from "@aerodb/db/progressive-remote-report";
+import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-point-projection";
+import {analysisContentHash} from "@aerodb/db/analysis-target";
+
+const diagnosticPointFields=new Set(__DIAGNOSTIC_POINT_FIELDS__);
+export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagnostics=null) {
+  const check=(ok)=>{if(!ok) throw Error("diagnostic");};
+  const r=x.diagnostic, envelope=x.envelope;
+  check([1,2].includes(r?.version) && Object.keys(r).sort().join(",")===
+    (r.version===1 ? "executionId,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version" :
+      "executionId,failureKind,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version") &&
+    (r.version===1 || ["infrastructure","hard_solver"].includes(r.failureKind)) &&
+    r.kind==="retained-progressive-diagnostic" && r.executionId===job &&
+    r.sequence===x.seq && r.pointContentSignature===x.point && r.reportContentSignature===x.report &&
+    typeof r.receivedAt==="string" && Number.isFinite(Date.parse(r.receivedAt)) &&
+    envelope?.scope.executionId===job);
+  const diagnostic=(point,failure)=>Object.keys(point).every(k=>diagnosticPointFields.has(k)) &&
+    point.failure_disposition===failure && point.converged===false &&
+    (r.version!==1 || point.unsteady===false) && typeof point.error==="string" && point.error.length>0 &&
+    ["cl","cd","cm","cl_cd","cl_std","cd_std","cm_std","strouhal","force_history","steady_history","frame_track",
+     "urans_cycle_certificate","aperiodic_mean_certificate","no_shedding_certificate","rans_hold_certificate"]
+      .every(k=>point[k]==null) &&
+    (point.evidence_artifacts==null || (Array.isArray(point.evidence_artifacts) && point.evidence_artifacts.length===0)) &&
+    ["images","mean_images","video"].every(k=>point[k]==null ||
+      (typeof point[k]==="object" && !Array.isArray(point[k]) && Object.keys(point[k]).length===0));
+  const disjoint=x.diagnosticOnly===true;
+  if(disjoint) check(Array.isArray(expectedDiagnostics) && expectedDiagnostics.length===expectedPoints.length &&
+    new Set(expectedDiagnostics.map(p=>p.point)).size===expectedPoints.length &&
+    expectedDiagnostics.every(p=>p.diagnosticOnly===true && p.attempt===null &&
+      (p.diagnostic?.version===1 || (p.diagnostic?.version===2 && p.diagnostic.failureKind==="infrastructure"))));
+  let original=null;
+  const copies=[];
+  await visitVerifiedSignedReportArchive("remote",stream,x.archiveIdentity,{
+    executionId:job,solverId:envelope.solverId,promiseId:envelope.promiseId,
+    assignmentSignature:envelope.contentSignature,
+  },entry=>{
+    const report=JSON.parse(entry.reportText);
+    const validated=validateProgressiveRemoteReport(report,envelope);
+    check(validated.contentSignature===entry.contentSignature);
+    const all=report.result ? progressiveReportedPointSources(report.result) : [];
+    for(const source of all) {
+      check(expectedPoints.includes(source.contentSignature));
+      if(disjoint) {
+        const proofs=expectedDiagnostics.filter(p=>p.point===source.contentSignature);
+        check(proofs.length===1 && source.point.case_slug===proofs[0].sourceCase &&
+          source.point.aoa_deg===proofs[0].sourceAlpha &&
+          diagnostic(source.point,proofs[0].diagnostic.version===1 ? "material_domain" : proofs[0].diagnostic.failureKind));
+      } else check(r.version!==1 || diagnostic(source.point,"material_domain"));
+    }
+    if(entry.kind==="report" && (r.version===1 || disjoint) && all.some(s=>s.contentSignature===x.point)) {
+      const sources=all.filter(s=>s.point.case_slug===x.sourceCase && s.point.aoa_deg===x.sourceAlpha);
+      check(sources.length===1 && sources[0].contentSignature===x.point);
+      copies.push({seq:entry.sequence,report:entry.contentSignature,reportBody:report,
+        projection:progressiveRemotePointProjection({...sources[0],envelope,report})});
+    }
+    if(entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
+      const member=reportTextIdentity(entry.reportText);
+      check(original===null && member.sha256===x.member && member.byteSize===x.memberSize);
+      original=report;
+    }
+  },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
+  // No result leaves the verifier before gzip EOF, CRC, byte size, SHA and
+  // every signed member have passed the production archive reader.
+  check(original?.result);
+  const sources=progressiveReportedPointSources(original.result).filter(s=>
+    s.point.case_slug===x.sourceCase && s.point.aoa_deg===x.sourceAlpha);
+  check(sources.length===1 && sources[0].contentSignature===x.point &&
+    diagnostic(sources[0].point,r.version===1 ? "material_domain" : r.failureKind));
+  const source=sources[0];
+  const projection=progressiveRemotePointProjection({...source,envelope,report:original});
+  if(r.version===1) check(projection.regime==="rans" && projection.fidelity==="rans" &&
+    (disjoint ? x.attempt===null : x.attempt?.id &&
+      Object.entries(x.attempt.projection).every(([k,v])=>analysisContentHash(v)===analysisContentHash(projection[k]))));
+  // The production projection has an explicit undefined forceHistory when no
+  // history exists. Compare that absence as well as every finite JSON field;
+  // never turn a missing history into a value or discard a projection field.
+  for(const copy of copies) check(Object.keys(copy.projection).sort().join(",")===Object.keys(projection).sort().join(",") &&
+    Object.entries(projection).every(([k,v])=>v===undefined ? copy.projection[k]===undefined :
+      copy.projection[k]!==undefined && analysisContentHash(v)===analysisContentHash(copy.projection[k])));
+  return {report:original,point:source.point,polar:{chord:source.polar.chord,speed:source.polar.speed,
+    reynolds:source.polar.reynolds,mach:source.polar.mach??null},
+    ...((r.version===1 || disjoint) ? {projection:disjoint ? projection : x.attempt.projection,
+      copies:copies.map(({projection,...copy})=>copy)} : {})};
+}
+export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
+  if(x.diagnostic?.version!==1) throw Error("diagnostic");
+  return verifyDiagnostic(job,x,stream,expectedPoints);
+}
+""".replace("__DIAGNOSTIC_POINT_FIELDS__", encode(sorted(DIAGNOSTIC_POINT_FIELDS)))
+
+CLOUD = DIAGNOSTIC_CLOUD + r"""
 import {Storage} from "@google-cloud/storage";
 import {createHash} from "node:crypto";
 import {readFileSync} from "node:fs";
@@ -360,8 +673,14 @@ async function verify([id,x,history]) {
       m.crc32c && m.crc32c===x.crc && m.size===String(x.size) && !m.timeDeleted,"generation");
     if(history) {
       check(x.size<=32*1024*1024,"history-limit");
-      const [b]=await f.download({validation:"crc32c",decompress:false});
-      check(b.length===x.size && createHash("sha256").update(b).digest("hex")===x.sha,"history");
+      if(x.diagnostic) {
+        const verified=await verifyDiagnostic(id,x,f.createReadStream({validation:"crc32c",decompress:false}),
+          groups[id].map(p=>p.point),groups[id]);
+        (count.diagnostics??={})[x.point]=verified;
+      } else {
+        const [b]=await f.download({validation:"crc32c",decompress:false});
+        check(b.length===x.size && createHash("sha256").update(b).digest("hex")===x.sha,"history");
+      }
     } else {
       const expected={"stored-sha256":x.sha,"stored-size":x.size,"tar-sha256":x.tarSha,
        "tar-size":x.tarSize,"manifest-sha256":x.manifest,"manifest-size":x.manifestSize,
@@ -371,7 +690,7 @@ async function verify([id,x,history]) {
     count.checked++;
     count.bytes+=x.size;
   } catch(e) {
-    count.error=String(e.message).match(/^(identity|generation|history(-limit)?|object-[a-z0-9-]+)$/)?.[0]
+    count.error=String(e.message).match(/^(identity|generation|diagnostic|history(-limit)?|object-[a-z0-9-]+)$/)?.[0]
       ?? (e.code===404?"missing":"storage");
   }
 }
@@ -383,7 +702,7 @@ console.log(JSON.stringify(output));
 def cloud_check(groups):
     import shlex
     command = ["docker", "exec", "-i", "-w", "/app/apps/api", "app-node-api-1",
-               "node", "--input-type=module", "-e", CLOUD]
+               "node", "--import", "tsx", "--input-type=module", "-e", CLOUD]
     proc = subprocess.run(N["ssh"]("airfoils.pro") + [shlex.join(command)],
                           input=encode({j: x[3] for j, x in groups.items()}), timeout=100,
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -394,12 +713,73 @@ def cloud_check(groups):
         assets = [x for point in points for x in (point, point["history"]) if x]
         if result[job].get("error"):
             continue
-        require(result[job] == {"checked": len(assets), "bytes": sum(x["size"] for x in assets)},
+        signed_diagnostics = {x["point"] for x in points if "diagnostic" in x}
+        diagnostics = result[job].get("diagnostics", {})
+        require(set(diagnostics) == signed_diagnostics and {k: v for k, v in result[job].items() if k != "diagnostics"} ==
+                {"checked": len(assets), "bytes": sum(x["size"] for x in assets)},
                 "cloud receipt differs")
+        for point in points:
+            if point["point"] in signed_diagnostics:
+                point["verified"] = diagnostics[point["point"]]
     return result
 
 
-def compare(job, hub, worker):
+def same_json(a, b):
+    """JSON number equality without Python treating true as the number one."""
+    if type(a) in (int, float) and type(b) in (int, float):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(same_json(v, b[k]) for k, v in a.items())
+    if type(a) is list:
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def same_diagnostic_report(job, local, original, query):
+    body = local.get("reportBody")
+    if same_json(original, body):
+        return True
+    if query is None or type(body) is not dict or body.get("archivedReport") is not True:
+        return False
+    require(UUID.fullmatch(job) and SHA.fullmatch(local["report"])
+            and type(local["seq"]) is int and local["seq"] > 0, "invalid compacted diagnostic identity")
+    # The hub has authenticated the complete original through archive EOF.
+    # A worker header is comparable only as the database's exact compaction
+    # of that original, with its own immutable verified archive membership.
+    # Never substitute a latest report, trust the marker alone, or hand-code
+    # a reduced set of header fields. Keep these rows pinned until discard.
+    literal = lambda value: "'" + encode(value).replace("'", "''") + "'::jsonb"
+    return query(f"""SELECT w.content_signature FROM progressive_worker_reports w
+        JOIN progressive_report_archive_bundles b ON b.id=w.archive_bundle_id
+            AND b.sim_job_id=w.sim_job_id AND b.source_kind='worker' AND b.verified_at IS NOT NULL
+        JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=w.sim_job_id
+            AND m.source_kind='worker' AND m.member_kind='report' AND m.sequence=w.sequence
+            AND m.content_signature=w.content_signature
+        WHERE w.sim_job_id='{job}'::uuid AND w.sequence={local['seq']}
+            AND w.content_signature='{local['report']}' AND w.archived_at IS NOT NULL
+            AND w.result_payload_hash IS NULL AND w.report->'archivedReport'='true'::jsonb
+            AND w.report={literal(body)} AND w.report=progressive_report_compact_header({literal(original)})
+        FOR SHARE OF w,b,m NOWAIT""") == [local["report"]]
+
+
+def same_diagnostic_copies(job, local, verified, query):
+    copies, originals = local.get("copies"), verified.get("copies")
+    if type(copies) is not list or not copies or type(originals) is not list:
+        return False
+    by_sequence = {p["seq"]: p for p in originals}
+    sequences = [p["seq"] for p in copies]
+    return (len(by_sequence) == len(originals) and sequences == sorted(set(sequences))
+            and all(type(seq) is int and seq > 0 for seq in sequences)
+            and local["seq"] in sequences and local.get("reportedSeq") == max(sequences)
+            and set(sequences) == {seq for seq in by_sequence if min(sequences) <= seq <= max(sequences)}
+            and local["metadataOnly"] is True
+            and all(p["seq"] in by_sequence and p["report"] == by_sequence[p["seq"]]["report"]
+                    and same_diagnostic_report(job, p, by_sequence[p["seq"]]["reportBody"], query) for p in copies))
+
+
+def compare(job, hub, worker, query=None):
     require(hub[:3] == worker[:3], "installation identity")
     points = {}
     diagnostic = {}
@@ -420,14 +800,33 @@ def compare(job, hub, worker):
         if "diagnostic" in local:
             signed = diagnostic.pop(local["point"], None)
             receipt = local["diagnostic"]
-            require(signed is not None and signed["diagnostic"] == receipt and key not in points
-                    and receipt["kind"] == "retained-progressive-diagnostic" and receipt["version"] == 2
-                    and receipt["executionId"] == job and receipt["failureKind"] == local["failure"]
+            require(signed is not None and same_json(signed["diagnostic"], receipt) and key not in points
+                    and receipt["kind"] == "retained-progressive-diagnostic" and type(receipt["version"]) is int
+                    and receipt["version"] in (1, 2) and receipt["executionId"] == job
+                    and (local["failure"] == "material_domain" if receipt["version"] == 1
+                         else receipt["failureKind"] == local["failure"])
                     and receipt["sequence"] == signed["seq"] == local["seq"]
                     and receipt["pointContentSignature"] == signed["point"] == local["point"]
                     and receipt["reportContentSignature"] == signed["report"] == local["report"]
                     and SHA.fullmatch(signed["point"]) and SHA.fullmatch(signed["report"]),
                     "diagnostic receipt")
+            disjoint = signed.get("diagnosticOnly") is True
+            if receipt["version"] == 1 or disjoint:
+                verified = signed.get("verified")
+                projection_matches = verified is not None and (
+                    all(p.get("diagnosticOnly") is True and p.get("attempt") is None for p in hub[3])
+                    and all(same_json(v, verified["projection"].get(k))
+                            for k, v in local["attempt"]["projection"].items()) if disjoint else
+                    signed.get("attempt", {}).get("id")
+                    and same_json(verified["projection"], signed["attempt"]["projection"])
+                    and same_json(verified["projection"], local["attempt"]["projection"]))
+                require(verified is not None
+                        and local.get("attempt", {}).get("id") == local["remote"]
+                        and same_diagnostic_report(job, local, verified["report"], query)
+                        and same_diagnostic_copies(job, local, verified, query)
+                        and projection_matches
+                        and (verified["point"]["case_slug"], verified["point"]["aoa_deg"]) == key,
+                        "v1 diagnostic source or attempt differs")
             points[key] = dict(signed, method=local["method"])
             continue
         p = points[key]
@@ -467,28 +866,53 @@ def checked_bytes(path, limit):
 
 
 def scientific(root, state, points):
-    data = json.loads(checked_bytes(root / "result.json", 192 * 1024**2))
+    def unique_fields(items):
+        value = {}
+        for key, item in items:
+            require(key not in value, "duplicate scientific field")
+            value[key] = item
+        return value
+
+    data = json.loads(checked_bytes(root / "result.json", 192 * 1024**2), object_pairs_hook=unique_fields)
     require(data["job_id"] == root.name and data["state"] == state, "terminal result identity")
     remaining = set(points)
     directories = set()
     for polar in data["polars"]:
-        require(polar["points"] == polar["attempts"], "additional point data")
+        useful, attempts = polar["points"], polar["attempts"]
+        # A failed producer can retain every erroneous attempt while publishing
+        # no useful points. Only authenticated metadata diagnostics may use this
+        # shape; ordinary evidence keeps the exact points == attempts contract.
+        require(type(useful) is list and type(attempts) is list and
+                (same_json(useful, attempts) or (not useful and attempts)), "additional point data")
         for a in polar["attempts"]:
+            require(type(a) is dict, "malformed scientific attempt")
             case, angle = key = (a["case_slug"], a["aoa_deg"])
             require(key in remaining and re.fullmatch(r"[a-zA-Z0-9._-]+", case)
                     and case not in (".", ".."), "additional scientific attempt")
             remaining.remove(key)
             p = points[key]
+            require(useful or not attempts or "diagnostic" in p, "additional point data")
             require(a.get("method_key") == p["method"] and a.get("converged") is False
                     and not a.get("images") and not a.get("mean_images") and not a.get("video"),
                     "productive or media-bearing angle")
             if "diagnostic" in p:
-                require(a.get("failure_disposition") == p["diagnostic"]["failureKind"] and a.get("error")
+                version = p["diagnostic"]["version"]
+                require(type(version) is int and version in (1, 2), "unsupported diagnostic receipt")
+                failure = "material_domain" if version == 1 else p["diagnostic"]["failureKind"]
+                require(set(a) <= DIAGNOSTIC_POINT_FIELDS, "unknown diagnostic point fields")
+                require(a.get("failure_disposition") == failure and type(a.get("error")) is str and a["error"]
                         and not a.get("evidence_artifacts")
-                        and all(a.get(k) is None for k in ("cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std",
+                        and all(a.get(k) is None for k in ("cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std", "strouhal",
                             "force_history", "steady_history", "frame_track", "urans_cycle_certificate",
                             "aperiodic_mean_certificate", "no_shedding_certificate", "rans_hold_certificate")),
                         "diagnostic with scientific output")
+                verified = p.get("verified")
+                require(type(verified) is dict and same_json(a, verified["point"]) and same_json(
+                        {k: polar.get(k) for k in ("chord", "speed", "reynolds", "mach")}, verified["polar"])
+                        and same_json(data.get("engine"), verified["report"]["result"].get("engine"))
+                        and same_json(data.get("mesh_recovery_version"),
+                                      verified["report"]["result"].get("mesh_recovery_version")),
+                        f"v{version} diagnostic local result differs")
                 continue
             if a.get("force_history") or a.get("steady_history"):
                 require(p["history"], "history not archived")
@@ -642,7 +1066,7 @@ def interrupted_angle(root, folders, points, state):
             "archive": archive, "bytes": size, "tar": tar, "members": count}
 
 
-def inventory(root, directories, created_publication=None, interrupted_bundle=None):
+def inventory(root, directories, created_publication=None, interrupted_bundle=None, *, quarantined_paths=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -657,7 +1081,7 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                 if created_publication is not None and directory == root and name == ".publication.lock":
                     require(publication_identity(st) == created_publication, "publication lock changed")
                     continue
-                require(path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
+                require((quarantined_paths is not None and path in quarantined_paths) or path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
                                       r"\.(?:png|webp|mp4|mov|avi|mkv|vtu|vtk|vti|vtp)$)", name, re.I),
                         "local archive, diagnostic or media")
                 if name == "evidence_manifest.json":
@@ -665,6 +1089,9 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                 fingerprint.update(encode([str(path.relative_to(root)), st.st_dev, st.st_ino,
                                            st.st_size, st.st_mtime_ns, st.st_ctime_ns]).encode())
                 require(st.st_dev == root_device, "foreign mount")
+                if quarantined_paths is not None:
+                    require(not stat.S_ISLNK(st.st_mode)
+                            and (not stat.S_ISREG(st.st_mode) or st.st_nlink == 1), "linked or mounted quarantine workspace")
                 if stat.S_ISLNK(st.st_mode):
                     require(name in ("polyMesh", "uniform") and st.st_nlink == 1, "unknown link")
                     raw = Path(os.readlink(path))
@@ -693,6 +1120,8 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                             continue
                     total += st.st_blocks * 512
     root_device = root.lstat().st_dev
+    if quarantined_paths is not None:
+        forensic_codec()["_no_mounts"](root)
     classify(root)
     require(seen == directories, "additional evidence directory")
     require(all(count == key[2] for key, count in links.items()), "shared continuation files")
@@ -733,9 +1162,26 @@ def publication_identity(value):
     return [value.st_dev, value.st_ino, value.st_ctime_ns, value.st_mtime_ns]
 
 
-def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False):
+def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False,
+           *, interrupted_package=None, assignment_signature=None):
+    """Preview/apply local retirement; caller retains the existing DB/live leases.
+
+    The internal interrupted_package opt-in is the codec's exact acknowledgement
+    plus post-ack readback. Supply the immutable assignment_signature separately.
+    Preview uses apply=False, expected=None; apply uses apply=True and the exact
+    preview["plan"] after a fresh second restore. Do not wrap this call in the
+    codec's locked_job: this function owns submission/execute/publication locks.
+    No DB or cloud writes, generic hold release, or evidence edits occur here.
+    """
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
+    interrupted = None
+    codec = None
+    if interrupted_package is not None:
+        require(not allow_interrupted and sibling is None and engine == "failed", "interrupted retirement ownership")
+        interrupted = interrupted_binding([[job, assignment_signature]], interrupted_package)
+        require(len(points) == interrupted["registration"]["deliveredCaseCount"], "interrupted delivered count differs")
+        codec = forensic_codec()
     root, sub = position(volume, job)
     stage, journal = sub / STAGE, sub / JOURNAL
     with contextlib.ExitStack() as locks:
@@ -745,10 +1191,18 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
         if engine == "cancelled":
             require(read(sub / ".submission-cancelled.json", job)["state"] == "cancelled", "cancellation missing")
         current = None
+        detached_here = False
         created_publication = None
         if os.path.lexists(journal):
             current = json.loads(checked_bytes(journal, 8192))
+            require(("interruptedPackage" in current) == (interrupted is not None), "pending quarantine authority differs")
+            if interrupted is not None:
+                require(current["interruptedPackage"]["acknowledgementSha256"] == interrupted["acknowledgementSha256"],
+                        "pending quarantine acknowledgement differs")
             created_publication = current.pop("createdPublicationLock", None)
+            if interrupted is not None:
+                require(current["plan"] == digest({k: v for k, v in current.items() if k != "plan"}),
+                        "quarantine journal digest differs")
             require(current["job"] == job and current["authority"] == source and current["basis"] == RELEASE,
                     "different pending retirement")
         if os.path.lexists(root):
@@ -766,6 +1220,7 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             publication_absent = not os.path.lexists(publication)
             if not publication_absent:
                 own_lock(".publication.lock")
+                publication_identity(owned_locks[".publication.lock"])
             if created_publication is not None:
                 # The exclusively created lock was absent in the original preview. A
                 # crash before detach must only replay against that exact empty inode.
@@ -773,7 +1228,8 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                         publication_identity(owned_locks[".publication.lock"]) == created_publication,
                         "publication lock changed")
             state = read(root / "status.json", job)
-            require(state["state"] == engine and state["active_pids"] == [] and state["completed_cases"] == len(points),
+            require(state["state"] == engine and state["active_pids"] == []
+                    and type(state["completed_cases"]) is int and state["completed_cases"] == len(points),
                     "unsettled engine")
             require(read(root / "request.json", job)["execution_id"] == job, "execution identity")
             extra = set()
@@ -783,11 +1239,37 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                 require(done["plan"] == sibling["planSha256"] and done["files"] == sibling["files"]
                         and done["bytes"] == sibling["bytes"] and done["preservedSolver"] == sibling["preservedSolver"]
                         and "linkedContinuation" not in done["preservedSolver"], "changed sibling proof")
+            if interrupted is not None:
+                extra.add(codec["HOLD"])
             require(set(os.listdir(root)) <= extra | {"cases", "meshes", "cancelled", ".execute.lock", ".execution-owner.json",
                     ".publication.lock", ".stripped.json", "request.json", "runtime.json", "status.json", "result.json",
                     "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
                     "closed_progressive_duplicate_files.intent.json"}, "unknown top-level source")
+            # Generic retirement never borrows quarantine authority.
+            require(not os.path.lexists(root / "hz_cancelled_forensic.retention-hold.json") or interrupted is not None,
+                    "forensic retention hold requires exact interrupted authority")
+            if interrupted is not None:
+                require(set(os.listdir(root / "cases")) == {"c2_u166"}, "foreign interrupted case")
+                require(not extra - {codec["HOLD"]} and not any(os.path.lexists(root / name) for name in (
+                        "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
+                        "closed_progressive_duplicate_files.intent.json")), "protected interrupted workspace")
             folders = scientific(root, engine, points)
+            quarantine = None
+            quarantine_paths = None
+            if interrupted is not None:
+                bound = codec["validate_retirement"](root, interrupted_package, job=job,
+                        signature=assignment_signature, solver=N["SOLVER"])
+                quarantine = interrupted_plan(bound)
+                r = bound["registration"]
+                request = read(root / "request.json", job)
+                angles = request["aoa"]["angles"]
+                count = r["deliveredCaseCount"]
+                require(set(points) == {("c2_u166", a) for a in angles[:count]}
+                        and all(p["method"] == "openfoam.urans" for p in points.values())
+                        and folders == {root / f"cases/c2_u166/a{i}/evidence" for i in range(count)},
+                        "prior delivered interrupted scope differs")
+                folders.add(root / r["scopeCasesPath"])
+                quarantine_paths = {root / codec["HOLD"], root / bound["originalTmpPath"]}
             abort = None
             bundle = None
             if allow_interrupted:
@@ -797,7 +1279,9 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     last = root / "cases" / abort["case"] / ("a" + str(abort["index"])) / "evidence"
                     folders.add(last)
                     bundle = last / "engine_evidence.tar.zst"
-            plan = inventory(root, folders, created_publication, bundle)
+            plan = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths)
+            if quarantine is not None:
+                plan["interruptedPackage"] = quarantine
             if abort:
                 plan["unpublishedCancelledAngle"] = abort
             info = {"version": 1, "basis": RELEASE, "job": job, "authority": source, **plan}
@@ -835,6 +1319,7 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                 save_journal(journal, saved)
             verify_locks(root)
             N["detach"](root, stage)
+            detached_here = True
             require(os.path.samestat(owner, stage.lstat()), "detached owner")
             verify_locks(stage)
         require(current is not None, "absent or previously retired")
@@ -842,8 +1327,29 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             return current
         require(current["plan"] == expected and not os.path.lexists(root) and lease(), "changed retirement")
         if os.path.lexists(stage):
+            if interrupted is not None and not detached_here:
+                # A fresh call must authenticate a detached stage again. A stage
+                # detached by THIS call retains its already checked native locks.
+                # Partially unlinked forensic stages remain held for diagnosis.
+                stage_owner = stage.lstat()
+                stage_locks = {}
+                for name in (".execute.lock", ".publication.lock"):
+                    locks.enter_context(N["locked"](stage / name))
+                    stage_locks[name] = lock_stat(stage / name)
+                bound = codec["validate_retirement"](stage, interrupted_package, job=job,
+                        signature=assignment_signature, solver=N["SOLVER"])
+                require(interrupted_plan(bound) == current["interruptedPackage"], "detached quarantine differs")
+                folder_set = {p.parent for p in stage.glob("cases/*/*/evidence/evidence_manifest.json")}
+                actual = inventory(stage, folder_set, created_publication,
+                        quarantined_paths={stage / codec["HOLD"], stage / bound["originalTmpPath"]})
+                require(all(actual[k] == current[k] for k in actual), "detached workspace changed")
+                require(os.path.samestat(stage_owner, stage.lstat()) and all(
+                        os.path.samestat(before, lock_stat(stage / name)) for name, before in stage_locks.items()),
+                        "detached quarantine lock/owner changed")
             require(stage.resolve(strict=True) == stage and stage.is_dir() and
                     stage.stat().st_dev == sub.stat().st_dev and shutil.rmtree.avoids_symlink_attacks, "unsafe stage")
+            if interrupted is not None:
+                require(lease(), "lost worker ownership before quarantine unlink")
             shutil.rmtree(stage)
             N["sync_directory"](sub)
         require(not os.path.lexists(root) and not os.path.lexists(stage), "workspace remains")
@@ -926,6 +1432,456 @@ def confirm_committed(pairs, plans):
     print(encode({"confirmed": len(documents)}))
 
 
+# The only production entry point below is an in-process Python call. Neither
+# this transport nor its package is added to the operator argument parser.
+DRIVER_MAX_WIRE = 16 * 1024**2
+DRIVER_HEARTBEAT = 15
+DRIVER_BOOTSTRAP = r'''
+import hashlib,json,sys
+line=sys.stdin.readline(16*1024**2+1)
+if not line.endswith("\n") or len(line)>16*1024**2: raise ValueError("driver transfer limit")
+p=json.loads(line)
+if set(p)!={"source","sourceSha256","sources","payload","payloadSha256"}: raise ValueError("driver transfer keys")
+if hashlib.sha256(p["source"].encode()).hexdigest()!=p["sourceSha256"]: raise ValueError("driver source changed")
+canonical=lambda v: json.dumps(v,separators=(",",":"),sort_keys=True,allow_nan=False)
+if hashlib.sha256(canonical(p["payload"]).encode()).hexdigest()!=p["payloadSha256"]: raise ValueError("driver payload changed")
+n={"__name__":"hz_interrupted_native","__file__":"retire-cancelled-delivered-hz.py","_INTERRUPTED_SOURCES":p["sources"]}
+try:
+    exec(compile(p["source"],n["__file__"],"exec"),n)
+    n["_driver_python_modules"](p["payload"])
+    n["_interrupted_worker"](p["payload"])
+except Exception as e:
+    print(canonical({"kind":"error","error":str(e)[:160]}),flush=True)
+    raise SystemExit(1)
+'''
+
+
+def _driver_package(package):
+    require(type(package) is dict and type(package.get("acknowledgement")) is dict,
+            "invalid interrupted driver package")
+    r = package["acknowledgement"]["registration"]
+    job, signature = r["engineJobId"], r["dispatchSignature"]
+    binding = interrupted_binding([[job, signature]], package)
+    paths = []
+    for key in ("archivePath", "proofPath", "restoreDirectory"):
+        value = package["readback"][key]
+        require(type(value) is str and value.startswith("/") and "\\" not in value
+                and all(32 <= ord(c) < 127 for c in value) and all(p not in ("", ".", "..") for p in value[1:].split("/")),
+                "invalid private HZ path")
+        path = Path(value)
+        if "_INTERRUPTED_SOURCES" not in globals():
+            require(not path.is_relative_to(Path(__file__).resolve().parents[2]), "operations-host source is not HZ readback")
+        require(not path.is_relative_to(VOLUME) and job not in path.parts,
+                "readback cannot name a solver workspace")
+        paths.append(path)
+    require(len(set(paths)) == 3 and not any(paths[i].is_relative_to(paths[j])
+            for i in range(3) for j in range(3) if i != j), "overlapping HZ readback paths")
+    return binding
+
+
+def _private_hz_readback(package):
+    paths = [Path(package["readback"][k]) for k in ("archivePath", "proofPath", "restoreDirectory")]
+    common = Path(os.path.commonpath([str(p.parent) for p in paths]))
+    require(common not in (Path("/"), Path.home()) and common.resolve(strict=True) == common,
+            "dedicated HZ readback directory required")
+    owner = common.lstat()
+    require(stat.S_ISDIR(owner.st_mode) and owner.st_uid == os.geteuid()
+            and stat.S_IMODE(owner.st_mode) == 0o700, "HZ readback directory is not private")
+    forensic_codec()["_no_mounts"](common)
+
+
+def _driver_module_path(package, module_root):
+    if module_root is None:
+        return None
+    require(type(module_root) is str and module_root.startswith("/") and "\\" not in module_root
+            and all(32 <= ord(c) < 127 for c in module_root)
+            and all(p not in ("", ".", "..") for p in module_root[1:].split("/")), "invalid HZ Python module root")
+    path = Path(module_root)
+    paths = [Path(package["readback"][k]) for k in ("archivePath", "proofPath", "restoreDirectory")]
+    require(path.parent == paths[0].parent and path.parent not in (Path("/"), Path.home())
+            and not path.is_relative_to(VOLUME) and not any(p == path or p.is_relative_to(path) or path.is_relative_to(p)
+                for p in paths), "Python modules require a separate child of the HZ archive session")
+    return path
+
+
+def _driver_python_modules(payload):
+    """Standard-library-only setup, before the first codec/dependency import.
+
+    The owner stages hash-verified cp313 wheel contents; this function installs
+    nothing and affects only this isolated stdin process. The module root is a
+    direct 0700 child of archivePath.parent, with root-owned non-writable trees.
+    """
+    path = _driver_module_path(payload["package"], payload.get("pythonModuleRoot"))
+    if path is None:
+        return
+    require(sys.version_info[:2] == (3, 13), "staged modules require Python 3.13")
+    for ancestor in (path, *path.parents):
+        require(ancestor.resolve(strict=True) == ancestor and stat.S_ISDIR(ancestor.lstat().st_mode)
+                and ancestor.lstat().st_uid == 0, "Python module ancestors must be root-owned directories without links")
+    for private in (path.parent, path):
+        require(stat.S_IMODE(private.lstat().st_mode) == 0o700,
+                "Python module session and root must be private 0700 directories")
+    escapes = {"040": " ", "011": "\t", "012": "\n", "134": chr(92)}
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields, separator, _ = line.partition(" - ")
+        parts = fields.split()
+        require(separator and len(parts) >= 6, "unreadable module mount identity")
+        mount = Path(re.sub(r"\\(040|011|012|134)", lambda m: escapes[m[1]], parts[4]))
+        require(mount.is_absolute() and not mount.is_relative_to(path.parent), "mounted Python module session")
+    device = path.lstat().st_dev
+    for directory, dirs, files in os.walk(path, followlinks=False):
+        for name in dirs + files:
+            item = Path(directory) / name
+            st = item.lstat()
+            require(st.st_uid == 0 and st.st_dev == device and not stat.S_IMODE(st.st_mode) & 0o022
+                    and (stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)),
+                    "unsafe staged Python module entry")
+    sys.path.insert(0, str(path))
+
+
+def interrupted_ack_sql(package):
+    """0263 row + exact current assignment, with only package/dispatch/promise locks."""
+    binding = _driver_package(package)
+    r = binding["registration"]
+    job, ack = r["simJobId"], package["acknowledgement"]["id"]
+    nested = {
+        "proofObject": ("proof_object", ("bucket", "key", "generation", "crc32c")),
+        "object": ("object", ("sha256", "byteSize", "crc32c", "bucket", "key", "generation")),
+        "verification": ("", ("mode", "restoredMemberCount", "generationPinned", "allMembersRestored")),
+    }
+    snake = lambda text: re.sub(r"[A-Z]", lambda m: "_" + m[0].lower(), text)
+    def column(prefix, key):
+        name = {"mode": "verification_mode"}.get(key, snake(key))
+        return "q." + (prefix + "_" if prefix else "") + name
+    fields = []
+    for key in r:
+        if key == "scope":
+            scope = ("'engineJobId',q.engine_job_id,'engineCaseSlug',q.engine_case_slug,"
+                     "'evidencePath',q.scope_cases_path,'hzJobStatus','cancelled',"
+                     "'engineState',j.engine_state,'hubJobStatus',j.status,"
+                     "'requestedAngleCount',j.total_cases,'deliveredAngleCount',q.delivered_case_count")
+            value = "jsonb_build_object(" + scope + ")"
+        elif key in nested:
+            prefix, keys = nested[key]
+            value = "jsonb_build_object(" + ",".join("'" + k + "'," + column(prefix, k) for k in keys) + ")"
+        else:
+            value = "q." + snake(key)
+        fields.append("'" + key + "'," + value)
+    date = lambda c: f"to_char(date_trunc('milliseconds',q.{c} AT TIME ZONE 'UTC'),'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
+    return f"""SELECT jsonb_build_object('id',q.id,'registration',jsonb_build_object({','.join(fields)}),
+        'verifiedAt',{date('verified_at')},'createdAt',{date('created_at')})
+        FROM solver_evidence_interrupted_packages q
+        JOIN sim_jobs j ON j.id=q.sim_job_id
+        JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id
+        JOIN sync_sweep_promises p ON p.id=d.promise_id
+        WHERE q.id='{ack}' AND q.sim_job_id='{job}' AND j.engine_job_id=q.engine_job_id
+          AND j.status='failed' AND j.engine_state='failed' AND j.completed_cases=q.delivered_case_count
+          AND p.id=q.promise_id AND p.status='cancelled' AND p.registered_solver_id=q.registered_solver_id
+          AND p.source_instance_id=q.source_instance_id AND d.solver_id=q.registered_solver_id
+          AND d.content_signature=q.dispatch_signature AND d.envelope#>>'{{scope,executionId}}'=j.id::text
+          AND d.envelope#>>'{{scope,generationId}}'=q.dispatch_generation_id::text
+          AND d.envelope#>>'{{scope,epochId}}'=q.dispatch_epoch_id::text
+          AND j.total_cases=jsonb_array_length(d.envelope#>'{{scope,units}}')
+          AND (d.envelope#>>ARRAY['scope','units',q.delivered_case_count::text,'alpha'])::double precision=q.interrupted_aoa_deg
+          AND j.request_payload->'engineRequest'=d.envelope->'request'
+          AND jsonb_typeof(j.request_payload->'remoteStartAuthorization')='object'
+          AND (j.request_payload->'remoteStartAuthorization')-
+            ARRAY['kind','executionId','contentSignature','authorizedAt','expiresAt']='{{}}'::jsonb
+          AND j.request_payload#>>'{{remoteStartAuthorization,kind}}'='authorized'
+          AND j.request_payload#>>'{{remoteStartAuthorization,executionId}}'=j.id::text
+          AND j.request_payload#>>'{{remoteStartAuthorization,contentSignature}}'=d.content_signature
+          AND jsonb_typeof(j.request_payload#>'{{remoteStartAuthorization,authorizedAt}}')='string'
+          AND jsonb_typeof(j.request_payload#>'{{remoteStartAuthorization,expiresAt}}')='string'
+          AND btrim(j.request_payload#>>'{{remoteStartAuthorization,authorizedAt}}')<>''
+          AND btrim(j.request_payload#>>'{{remoteStartAuthorization,expiresAt}}')<>''
+          AND EXISTS (SELECT FROM registered_remote_solvers s WHERE s.id=q.registered_solver_id AND s.instance_id=q.source_instance_id)
+          AND EXISTS (SELECT FROM sync_api_settings s WHERE s.id=1 AND NOT s.remote_solver_enabled)
+          AND NOT EXISTS (SELECT FROM result_attempts a WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.id::text) AND a.aoa_deg=q.interrupted_aoa_deg)
+          AND NOT EXISTS (SELECT FROM results a WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.id::text) AND a.aoa_deg=q.interrupted_aoa_deg)
+          AND NOT EXISTS (SELECT FROM solver_evidence_artifacts a WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.id::text) AND a.aoa_deg=q.interrupted_aoa_deg)
+        FOR SHARE OF q,d,p NOWAIT"""
+
+
+def confirm_interrupted_ack(query, package):
+    rows = query(interrupted_ack_sql(package))
+    require(len(rows) == 1, "exact Hub interrupted acknowledgement unavailable")
+    stored, expected = json.loads(rows[0]), package["acknowledgement"]
+    codec = forensic_codec()
+    require(type(stored) is dict and set(stored) == set(expected) and stored["id"] == expected["id"]
+            and same_json(stored["registration"], expected["registration"])
+            and all(codec["_timestamp"](stored[k]) == codec["_timestamp"](expected[k])
+                    for k in ("verifiedAt", "createdAt")), "Hub interrupted acknowledgement differs")
+    return stored
+
+
+def _wire_write(stream, value):
+    raw = encode(value)
+    require(len(raw.encode()) <= DRIVER_MAX_WIRE, "driver message limit")
+    stream.write(raw + "\n")
+    stream.flush()
+
+
+def _wire_read(stream, timeout=75):
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        require(selector.select(timeout), "driver peer timed out")
+    raw = stream.readline(DRIVER_MAX_WIRE + 1)
+    require(raw.endswith("\n") and len(raw.encode()) <= DRIVER_MAX_WIRE, "driver peer disconnected")
+    return json.loads(raw)
+
+
+class _DriverPeer:
+    def __init__(self):
+        self.lock, self.sequence = threading.RLock(), 0
+
+    def alive(self):
+        with self.lock:
+            self.sequence += 1
+            _wire_write(sys.stdout, {"kind": "lease", "sequence": self.sequence})
+            reply = _wire_read(sys.stdin)
+            return reply == {"kind": "lease", "sequence": self.sequence, "alive": True}
+
+
+def _driver_live(job):
+    """Count real job users while allowing this driver's own verification reads."""
+    for pid in Path("/proc").glob("[0-9]*"):
+        refs = [pid / "cwd"]
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            refs.extend((pid / "fd").iterdir())
+        for ref in refs:
+            try:
+                value = os.readlink(ref)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            for base in (str(VOLUME), "/data/airfoilfoam"):
+                stem = base + "/jobs/" + job
+                if value == stem or value.startswith(stem + "/"):
+                    if pid.name == str(os.getpid()) and ref.parent.name == "fd":
+                        if value in (stem + "/.execute.lock", stem + "/.publication.lock"):
+                            continue
+                        # Heartbeats can run while the codec holds raw evidence
+                        # descriptors. Only our own read-only descriptors are
+                        # exempt; another process or any writable handle owns it.
+                        try:
+                            info = (pid / "fdinfo" / ref.name).read_text()
+                        except (FileNotFoundError, ProcessLookupError):
+                            continue
+                        flags = [line.split(":", 1)[1].strip() for line in info.splitlines() if line.startswith("flags:")]
+                        if len(flags) == 1 and re.fullmatch(r"[0-7]+", flags[0]) and int(flags[0], 8) & os.O_ACCMODE == os.O_RDONLY:
+                            continue
+                    return True
+    return False
+
+
+@contextlib.contextmanager
+def _driver_heartbeat(lease):
+    stop, errors = threading.Event(), []
+    def pulse():
+        while not stop.wait(DRIVER_HEARTBEAT):
+            try:
+                require(lease(), "interrupted driver lost authority")
+            except BaseException as exc:
+                errors.append(exc)
+                return
+    thread = threading.Thread(target=pulse, name="interrupted-authority", daemon=True)
+    thread.start()
+    def healthy():
+        require(not errors, "interrupted driver authority heartbeat failed")
+        return lease()
+    try:
+        yield healthy
+    finally:
+        stop.set()
+        thread.join(timeout=80)
+        require(not thread.is_alive(), "interrupted authority heartbeat did not stop")
+        require(not errors, "interrupted driver authority heartbeat failed")
+
+
+def _worker_record(query, job, expected_plan):
+    rows = query(f"SELECT strip_report->'workerRetirement' FROM sim_jobs WHERE id='{job}' FOR UPDATE NOWAIT")
+    require(len(rows) == 1, "worker retirement owner missing")
+    if rows == [""] or rows == ["null"]:
+        return None
+    stored = json.loads(rows[0])
+    require(type(stored) is dict and stored.get("plan") == expected_plan and stored.get("job") == job
+            and stored.get("basis") == RELEASE and stored.get("state") == stored.get("status") == "removed",
+            "worker retirement record differs")
+    info = dict(stored)
+    for key in ("authorizedAt", "removedAt"):
+        forensic_codec()["_timestamp"](info.pop(key))
+    info.pop("state")
+    info.pop("status")
+    require(info["plan"] == digest({k: v for k, v in info.items() if k != "plan"}), "worker retirement digest differs")
+    return info
+
+
+def _interrupted_worker(payload):
+    require(type(payload) is dict and set(payload) == {"package", "expectedPlan", "hub", "cloud", "pythonModuleRoot"}, "driver payload keys")
+    package, expected = payload["package"], payload["expectedPlan"]
+    binding = _driver_package(package)
+    r = binding["registration"]
+    job, signature = r["simJobId"], r["dispatchSignature"]
+    pairs, apply = [[job, signature]], expected is not None
+    require(not apply or (type(expected) is str and SHA.fullmatch(expected)), "invalid interrupted plan")
+    check_volume()
+    _private_hz_readback(package)
+    peer, query_lock = _DriverPeer(), threading.RLock()
+    with database(False) as raw_query:
+        def query(sql):
+            with query_lock:
+                return raw_query(sql)
+        query("BEGIN")
+        try:
+            tx, = query("SELECT txid_current()::text")
+            def lease():
+                with query_lock:
+                    return (query("SELECT txid_current_if_assigned()::text") == [tx]
+                            and len(query(locked_sql(pairs, False, interrupted_package=package, retirement_plan=expected))) == 1
+                            and not _driver_live(job) and peer.alive())
+            with _driver_heartbeat(lease) as alive:
+                worker, held = snapshot(query, pairs, False, interrupted_package=package, retirement_plan=expected)
+                require(not held and set(worker) == {job}, "worker interrupted ownership unavailable")
+                require(set(payload["hub"]) == set(payload["cloud"]) == {job}, "incomplete driver authority")
+                cloud = payload["cloud"][job]
+                require(not cloud.get("error") and type(cloud.get("checked")) is int
+                        and cloud["checked"] >= r["deliveredCaseCount"], "delivered cloud evidence unavailable")
+                require((cloud["checked"] > 0) or (r["deliveredCaseCount"] == 0 and not worker[job][3]),
+                        "zero cloud proof outside empty interrupted scope")
+                points = compare(job, payload["hub"][job], worker[job], query)
+                authority = digest([RELEASE, job, signature, payload["hub"][job], worker[job], cloud,
+                                    binding["acknowledgementSha256"]])
+                committed = _worker_record(query, job, expected)
+                if committed is not None:
+                    require(apply and committed["authority"] == authority
+                            and committed.get("interruptedPackage", {}).get("acknowledgementSha256") == binding["acknowledgementSha256"],
+                            "committed interrupted authority differs")
+                    forensic_codec()["validate_readback"](package, job=job, signature=signature, solver=N["SOLVER"])
+                    info = committed
+                else:
+                    if not os.path.lexists(VOLUME / "jobs" / job):
+                        forensic_codec()["validate_readback"](package, job=job, signature=signature, solver=N["SOLVER"])
+                    require(alive(), "interrupted authorities unavailable")
+                    info = retire(VOLUME, job, "failed", points, authority, set(), alive, apply, expected,
+                                  interrupted_package=package, assignment_signature=signature)
+                    if apply:
+                        require(alive() and query(record_sql(job, info)) == [job], "retirement record mismatch")
+                        require(_worker_record(query, job, expected) == info, "written retirement record differs")
+                require(alive(), "interrupted authorities lost before commit")
+            query("COMMIT" if apply else "ROLLBACK")
+            if apply:
+                # Separate post-COMMIT readback; retain the journal on any gap.
+                query("BEGIN")
+                confirmed_tx, = query("SELECT txid_current()::text")
+                ready, held = snapshot(query, pairs, False, interrupted_package=package, retirement_plan=expected)
+                require(not held and set(ready) == {job} and _worker_record(query, job, expected) == info,
+                        "committed retirement confirmation differs")
+                require(query("SELECT txid_current_if_assigned()::text") == [confirmed_tx]
+                        and not _driver_live(job) and peer.alive(), "authority lost before journal confirmation")
+                confirm_retirement(VOLUME, job, info, replay=True)
+                query("COMMIT")
+            _wire_write(sys.stdout, {"kind": "result", "result": {"job": job, "plan": info["plan"],
+                        "mode": "removed" if apply else "preview", "receipt": info}})
+        finally:
+            query("ROLLBACK")
+
+
+def _driver_sources(payload):
+    require("_INTERRUPTED_SOURCES" not in globals(), "operations-host callable required")
+    source = Path(__file__).read_text()
+    sources = {name: source_bytes(name).decode() for name in
+               (SHARED, "hz_cancelled_forensic.py", "progressive-checkpoint-authority.ts")}
+    for name, pin in ((SHARED, PIN), ("hz_cancelled_forensic.py", FORENSIC_SHA),
+                      ("progressive-checkpoint-authority.ts", POLICY_SHA)):
+        require(hashlib.sha256(sources[name].encode()).hexdigest() == pin, "transferred dependency changed")
+    return {"source": source, "sourceSha256": hashlib.sha256(source.encode()).hexdigest(),
+            "sources": sources, "payload": payload, "payloadSha256": digest(payload)}
+
+
+def retire_interrupted_package(package, expected_plan=None, *, python_module_root=None):
+    """Operations-host adapter AFTER the owner's 0263 confirm and HZ restore.
+
+    This callable receives only the exact in-memory package and optional preview
+    digest. Paths are the owner's dedicated private HZ locations, never local
+    operations-host files. No retrieval, upload, registration, credentials or
+    code installation is performed. Preview returns {job,plan,mode,receipt};
+    apply requires that plan and freshly restored same generations. Both scoped
+    DB authorities remain held, with heartbeats, until exact committed readback
+    and native journal confirmation. No campaign or registered-solver row locks.
+    python_module_root optionally names the owner's root-owned cp313 module
+    staging directory, a direct 0700 child of readback.archivePath.parent.
+    """
+    # Freeze caller-owned structured data for this one synchronous operation.
+    package = json.loads(encode(package))
+    binding = _driver_package(package)
+    _driver_module_path(package, python_module_root)
+    r = binding["registration"]
+    job, signature = r["simJobId"], r["dispatchSignature"]
+    require(expected_plan is None or (type(expected_plan) is str and SHA.fullmatch(expected_plan)), "invalid preview digest")
+    pairs = [[job, signature]]
+    with database(True) as query:
+        query("BEGIN")
+        try:
+            tx, = query("SELECT txid_current()::text")
+            hub, held = snapshot(query, pairs, True, interrupted_package=package)
+            require(not held and set(hub) == {job}, "Hub interrupted ownership unavailable")
+            confirm_interrupted_ack(query, package)
+            cloud = cloud_check(hub)
+            require(set(cloud) == {job} and not cloud[job].get("error"), "Hub cloud custody unavailable")
+            def alive():
+                require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost Hub transaction")
+                require(len(query(locked_sql(pairs, True, interrupted_package=package))) == 1, "lost Hub job authority")
+                confirm_interrupted_ack(query, package)
+                return True
+            require(alive(), "Hub authority unavailable")
+            packet = _driver_sources({"package": package, "expectedPlan": expected_plan, "hub": hub, "cloud": cloud,
+                                      "pythonModuleRoot": python_module_root})
+            command = N["ssh"]("hz-solver2") + [shlex.join(["ionice", "-c3", "nice", "-n19", "python3", "-IB", "-c", DRIVER_BOOTSTRAP])]
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, bufsize=1) as proc:
+                try:
+                    _wire_write(proc.stdin, packet)
+                    deadline = time.monotonic() + 1800
+                    sequence = 0
+                    while True:
+                        require(time.monotonic() < deadline, "interrupted driver deadline")
+                        with selectors.DefaultSelector() as selector:
+                            selector.register(proc.stdout, selectors.EVENT_READ)
+                            readable = selector.select(DRIVER_HEARTBEAT)
+                        if not readable:
+                            alive()  # Keep the existing Hub transaction from idling out.
+                            continue
+                        message = _wire_read(proc.stdout)
+                        if message.get("kind") == "lease":
+                            require(set(message) == {"kind", "sequence"} and type(message["sequence"]) is int
+                                    and message["sequence"] == sequence + 1, "driver lease sequence differs")
+                            sequence += 1
+                            _wire_write(proc.stdin, {"kind": "lease", "sequence": sequence, "alive": alive()})
+                            continue
+                        require(message.get("kind") == "result" and set(message) == {"kind", "result"},
+                                "HZ interrupted driver failed")
+                        result = message["result"]
+                        require(set(result) == {"job", "plan", "mode", "receipt"} and result["job"] == job
+                                and result["mode"] == ("preview" if expected_plan is None else "removed")
+                                and result["plan"] == result["receipt"]["plan"]
+                                and result["receipt"].get("job") == job and result["receipt"].get("basis") == RELEASE
+                                and result["receipt"]["interruptedPackage"]["acknowledgementSha256"] == binding["acknowledgementSha256"]
+                                and result["plan"] == digest({k: v for k, v in result["receipt"].items() if k != "plan"})
+                                and (expected_plan is None or result["plan"] == expected_plan), "HZ driver result differs")
+                        proc.stdin.close()
+                        require(proc.wait(timeout=20) == 0 and alive(), "HZ driver exit or Hub authority lost")
+                        return result
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=10)
+        finally:
+            query("ROLLBACK")
+
+
 def remote(pairs, hub, proofs, plans, allow_interrupted=False):
     check_volume()
     apply = plans is not None
@@ -944,7 +1900,7 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False):
             try:
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job]])
-                points = compare(job, hub[job], worker[job])
+                points = compare(job, hub[job], worker[job], query)
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
                               apply, plans[job] if apply else None, worker[job][4], allow_interrupted)
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:

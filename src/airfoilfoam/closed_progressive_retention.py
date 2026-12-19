@@ -313,16 +313,36 @@ def _checked_point_manifest(root, rel, proof, reported, declared, data, stored_s
     _require(hashlib.sha256("\n".join(catalog).encode()).hexdigest() == proof["catalogSha256"],
              "reported and registered artifact inventories differ")
     members = {(item["path"], item["byteSize"], item["sha256"]) for item in manifest["files"]}
+    member_paths = {path for path, _, _ in members}
     excluded = {_relative(part) for part in manifest.get("bundleExcludes", [])} | {PurePosixPath("frames")}
-    for kind, name, size, sha in reported:
+    gaps = []
+    for kind, name, size, sha in sorted(reported):
         if kind == "manifest":
             _require((name, size, sha) == ("evidence_manifest.json", len(data), proof["manifestSha256"]), "manifest identity changed")
         elif kind == "engine_bundle":
             _require((name, size, sha) == ("engine_evidence.tar.zst", stored_size,
                      stored_sha), "bundle identity changed")
         else:
-            _require((name, size, sha) in members and not any(_relative(name).is_relative_to(d) for d in excluded),
-                     "registered artifact is outside authenticated bundle members")
+            if (name, size, sha) not in members:
+                reason = "identity-mismatch" if name in member_paths else "missing-from-manifest"
+                gaps.append((kind, size, reason))
+            elif any(_relative(name).is_relative_to(d) for d in excluded):
+                # A manifest hash authenticates the declared identity, not
+                # readability of bytes deliberately absent from its bundle.
+                # Neither local frame copies nor a same-looking rendered image
+                # grant independent immutable custody for a registered frame.
+                explicit = any(_relative(name).is_relative_to(_relative(d)) for d in manifest.get("bundleExcludes", []))
+                gaps.append((kind, size, "excluded-from-bundle" if explicit else "unsupported-frame-custody"))
+    if gaps:
+        kinds, reasons = {}, {}
+        for kind, _, reason in gaps:
+            kinds[kind] = kinds.get(kind, 0) + 1
+            reasons[reason] = reasons.get(reason, 0) + 1
+        detail = {"version": 1, "artifacts": len(gaps), "byteSize": sum(size for _, size, _ in gaps),
+                  "kinds": kinds, "reasons": reasons}
+        code = "registered-frame-protection-gap" if set(kinds) == {"frame_image"} else "registered-artifact-protection-gap"
+        raise JobRetentionRefused(code + ": registered artifact is outside authenticated bundle members; " +
+                                  json.dumps(detail, sort_keys=True, separators=(",", ":")))
     _require(_case_path(root.name, manifest["casePath"], case) == case, "unowned manifest case")
     post = _case_path(root.name, manifest["postPath"], case)
     if proof.get("regime") == "urans":

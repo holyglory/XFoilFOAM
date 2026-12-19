@@ -3312,6 +3312,8 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
 
 function holdReason(error: unknown) {
   const message = error instanceof Error ? error.message : "";
+  if (message.startsWith("registered-frame-protection-gap:")) return "registered-frame-protection-gap";
+  if (message.startsWith("registered-artifact-protection-gap:")) return "registered-artifact-protection-gap";
   if (error instanceof EngineError) return `engine-${error.status ?? "unavailable"}`;
   if (message === "Historical raw gateway owns this execution") return "historical-raw-owner";
   if (message.startsWith("Registered retention owner")) return "registered-owner-unavailable";
