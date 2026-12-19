@@ -626,6 +626,7 @@ def create_local_evidence_archive(
     settings: Settings,
     *,
     exclude_names: tuple[str, ...] = ("frames",),
+    zstd_threads: int | None = None,
 ) -> EvidencePublication:
     """Create the canonical local archive without attempting object storage."""
 
@@ -637,6 +638,7 @@ def create_local_evidence_archive(
         archive_path,
         level=settings.evidence_zstd_level,
         exclude_names=(*exclude_names, EVIDENCE_POINTER_NAME),
+        zstd_threads=zstd_threads,
     )
     return EvidencePublication(
         archive=archive,

@@ -319,12 +319,15 @@ def create_tar_zst(
     *,
     level: int = 10,
     exclude_names: Sequence[str] = (),
+    zstd_threads: int | None = None,
 ) -> ArchiveRecord:
     """Create an atomic lossless ``tar.zst`` from children of ``source_dir``.
 
     Paths are stored relative to ``source_dir``.  Top-level names in
     ``exclude_names`` are omitted, which lets callers avoid archiving the
-    destination itself or separately stored incompressible media.
+    destination itself or separately stored incompressible media.  The
+    optional zstd worker count is deliberately bounded by the caller; omitting
+    it keeps the original foreground streaming path.
     """
 
     source_dir = Path(source_dir)
@@ -334,12 +337,17 @@ def create_tar_zst(
     excluded = set(exclude_names)
     if any(not name or "/" in name or "\\" in name for name in excluded):
         raise ValueError("exclude_names must contain top-level names only")
+    if zstd_threads is not None and (type(zstd_threads) is not int or not 1 <= zstd_threads <= 3):
+        raise ValueError("zstd_threads must be between 1 and 3 when provided")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = _temporary_sibling(destination)
     try:
         with temporary.open("wb") as raw_output:
             stored_writer = _DigestWriter(raw_output)
-            compressor = zstandard.ZstdCompressor(level=level)
+            if zstd_threads is None:
+                compressor = zstandard.ZstdCompressor(level=level)
+            else:
+                compressor = zstandard.ZstdCompressor(level=level, threads=zstd_threads)
             with compressor.stream_writer(stored_writer, closefd=False) as compressed:
                 tar_writer = _DigestWriter(compressed)
                 with tarfile.open(fileobj=tar_writer, mode="w|", format=tarfile.PAX_FORMAT) as archive:

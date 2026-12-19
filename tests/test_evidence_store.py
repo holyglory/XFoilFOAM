@@ -41,6 +41,7 @@ from airfoilfoam.evidence_store import (
     manifest_bundle_member_set_sha256,
     read_remote_pointer,
     transcode_gzip_tar_to_zst,
+    verify_local_archive_manifest_members,
 )
 from airfoilfoam.config import Settings
 from airfoilfoam.evidence_runtime import (
@@ -773,6 +774,55 @@ def test_tar_zst_upload_materialize_and_selective_hydration_round_trip(tmp_path:
         assert not (evidence / "openfoam").exists()
         for relative, payload in vtk_files.items():
             assert (evidence / relative).read_bytes() == payload
+
+
+def test_threaded_tar_zst_preserves_manifest_and_tar_bytes(tmp_path: Path) -> None:
+    """The bounded writer changes only the zstd framing, never tar content."""
+    source = tmp_path / "source"
+    source.mkdir()
+    _write_source_tree(source)
+    expected_manifest = (source / "evidence_manifest.json").read_bytes()
+
+    serial = create_tar_zst(source, tmp_path / "serial.tar.zst", level=10)
+    threaded = create_tar_zst(
+        source,
+        tmp_path / "threaded.tar.zst",
+        level=10,
+        zstd_threads=3,
+    )
+    threaded_again = create_tar_zst(
+        source,
+        tmp_path / "threaded-again.tar.zst",
+        level=10,
+        zstd_threads=3,
+    )
+
+    assert threaded.zstd_level == 10
+    assert threaded.tar_sha256 == serial.tar_sha256
+    assert threaded.tar_size == serial.tar_size
+    assert threaded.stored_sha256 == threaded_again.stored_sha256
+    assert threaded.stored_size == threaded_again.stored_size
+    verified, member_count = verify_local_archive_manifest_members(
+        threaded.path,
+        expected_manifest=expected_manifest,
+        level=10,
+    )
+    assert verified.tar_sha256 == threaded.tar_sha256
+    assert member_count == len(json.loads(expected_manifest)["files"])
+
+    with threaded.path.open("rb") as compressed:
+        with zstandard.ZstdDecompressor().stream_reader(
+            compressed, read_across_frames=True
+        ) as raw_tar:
+            with tarfile.open(fileobj=raw_tar, mode="r|") as archive:
+                manifest_payload = None
+                for member in archive:
+                    if member.name == "evidence_manifest.json":
+                        manifest_file = archive.extractfile(member)
+                        assert manifest_file is not None
+                        manifest_payload = manifest_file.read()
+                        break
+                assert manifest_payload == expected_manifest
 
 
 def test_volume_render_hydration_restores_verified_vtk_and_removes_temporary_tree(

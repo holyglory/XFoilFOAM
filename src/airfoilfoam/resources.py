@@ -180,7 +180,7 @@ class CpuTokenPool:
         on_wait: Optional[Callable[[TokenSnapshot], None]] = None,
         on_acquired: Optional[Callable[[TokenSnapshot], None]] = None,
         wait_notice_interval: float = 5.0,
-    ) -> Iterator[None]:
+    ) -> Iterator[int]:
         lease_id = uuid4().hex
         tokens = max(1, min(int(tokens), self.budget))
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -206,7 +206,10 @@ class CpuTokenPool:
         )
         heartbeat.start()
         try:
-            yield
+            # The yielded value is the exact lease held by this context after
+            # the pool's budget clamp. Callers must not infer resource
+            # authority from host size or a requested solver rank count.
+            yield tokens
         finally:
             heartbeat_stop.set()
             heartbeat.join(timeout=max(0.1, self.foreign_lease_ttl / 3.0))

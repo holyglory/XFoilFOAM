@@ -38,6 +38,7 @@ from .cancellation import JobCancelled
 from .config import Settings, get_settings
 from .evidence_runtime import (
     create_local_evidence_archive,
+    evidence_archive_path,
     publish_evidence_archive,
     remove_verified_local_raw_evidence,
     restore_verified_continuation_evidence,
@@ -8227,6 +8228,59 @@ def _retained_field_evidence_window(
     return start, end
 
 
+_LARGE_URANS_ARCHIVE_INPUT_BYTES = 256 * 1024**2
+_MAX_LARGE_URANS_ZSTD_THREADS = 3
+
+
+def _manifest_authenticated_archive_bytes(
+    entries: list[dict[str, object]], manifest_bytes: bytes
+) -> int:
+    """Count the bytes declared by the manifest that enter the tar bundle."""
+    total = len(manifest_bytes)
+    for entry in entries:
+        relative = str(entry["path"])
+        if relative.split("/", 1)[0] == "frames":
+            continue
+        byte_size = entry["byteSize"]
+        if type(byte_size) is not int or byte_size < 0:
+            raise ValueError(f"manifest entry has an invalid byte size: {relative}")
+        total += byte_size
+    return total
+
+
+def _zstd_threads_for_large_urans_archive(
+    *,
+    method_key: str | None,
+    start_time: float | None,
+    end_time: float | None,
+    manifest_authenticated_bytes: int,
+    cpu_tokens_held: int | None,
+    first_write: bool,
+) -> int | None:
+    """Select bounded compression workers only from proven current authority."""
+    if not first_write or method_key != "openfoam.urans":
+        return None
+    if manifest_authenticated_bytes < _LARGE_URANS_ARCHIVE_INPUT_BYTES:
+        return None
+    try:
+        if (
+            start_time is None
+            or end_time is None
+            or not math.isfinite(float(start_time))
+            or not math.isfinite(float(end_time))
+            or float(end_time) <= float(start_time)
+        ):
+            return None
+    except (TypeError, ValueError):
+        return None
+    if (
+        type(cpu_tokens_held) is not int
+        or cpu_tokens_held < _MAX_LARGE_URANS_ZSTD_THREADS + 1
+    ):
+        return None
+    return min(_MAX_LARGE_URANS_ZSTD_THREADS, cpu_tokens_held - 1)
+
+
 def _archive_case_evidence(
     case_dir: Path,
     post_dir: Path,
@@ -8236,10 +8290,13 @@ def _archive_case_evidence(
     start_time: float | None = None,
     end_time: float | None = None,
     requested_fields: list[str] | None = None,
+    cpu_tokens_held: int | None = None,
+    optimize_large_urans: bool = False,
 ) -> None:
     """Copy immutable raw evidence for this AoA and write manifest + bundle."""
     evidence_rel = Path(image_subdir) / "evidence" if image_subdir else Path("evidence")
     evidence_dir = case_dir / evidence_rel
+    existing_archive = evidence_archive_path(evidence_dir).is_file()
     settings = get_settings()
     # Finish an interrupted authenticated handoff before replacing its outer
     # archive, then retain existing diagnostic payloads across finalizer retries.
@@ -8471,7 +8528,21 @@ def _archive_case_evidence(
     manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
     manifest_path.write_bytes(manifest_bytes)
 
-    publication = create_local_evidence_archive(evidence_dir, settings)
+    zstd_threads = _zstd_threads_for_large_urans_archive(
+        method_key=outcome.method_key,
+        start_time=start_time,
+        end_time=end_time,
+        manifest_authenticated_bytes=_manifest_authenticated_archive_bytes(
+            entries, manifest_bytes
+        ),
+        cpu_tokens_held=cpu_tokens_held,
+        first_write=optimize_large_urans and not existing_archive,
+    )
+    publication = create_local_evidence_archive(
+        evidence_dir,
+        settings,
+        zstd_threads=zstd_threads,
+    )
     try:
         publication = publish_evidence_archive(publication, settings)
     except EvidenceStoreError as exc:
@@ -8621,6 +8692,7 @@ def _finalize_outcome(
     urans_precalc_mesh: Optional[MeshParams] = None,
     fresh_precalc_march: bool = False,
     freestream_fallback: bool = False,
+    cpu_tokens_held: int | None = None,
 ):
     """Parse forces, run the transient fallback if needed, compute y+ and images.
 
@@ -9434,6 +9506,8 @@ def _finalize_outcome(
         start_time=evidence_start_time,
         end_time=evidence_end_time,
         requested_fields=requested_fields if render_images else [],
+        cpu_tokens_held=cpu_tokens_held,
+        optimize_large_urans=resume is None,
     )
     if urans_rejection is not None:
         # Raise only after archiving the rejected attempt.  ``run_case`` turns
@@ -9475,6 +9549,7 @@ def run_case(
     mesh_quality_warnings: Optional[list[str]] = None,
     urans_mesh: Optional[MeshParams] = None,
     urans_precalc_mesh: Optional[MeshParams] = None,
+    cpu_tokens_held: int | None = None,
 ) -> CaseOutcome:
     """Run one self-contained case. If ``mesh_dir`` is given, reuse that prebuilt
     mesh (skip blockMesh) instead of meshing in the case directory. With a
@@ -9535,6 +9610,7 @@ def run_case(
                 urans_budget_s=urans_budget_s,
                 urans_mesh=urans_mesh,
                 urans_precalc_mesh=urans_precalc_mesh,
+                cpu_tokens_held=cpu_tokens_held,
             )
         except JobCancelled:
             raise
@@ -9686,6 +9762,7 @@ def run_case(
             media_budget_s=media_budget_s,
             urans_mesh=urans_mesh,
             urans_precalc_mesh=urans_precalc_mesh,
+            cpu_tokens_held=cpu_tokens_held,
         )
 
         if (
@@ -11034,6 +11111,7 @@ def solve_polar_marched(
     precalc_promotion_progress=None, cancel_check: CancelCheck = None,
     cache: Optional[EngineCache] = None, media_budget_s: Optional[float] = None,
     mesh_quality_warnings: Optional[list[str]] = None,
+    cpu_tokens_held: int | None = None,
 ) -> PolarMarchResult:
     """Run one polar (fixed chord+speed) over the AoA sweep, reusing ``mesh_dir``
     and warm-starting each AoA from an accepted field (marching).
@@ -11274,6 +11352,7 @@ def solve_polar_marched(
                     phase_progress=phase_progress,
                     case_slug=f"{polar_dir.name}/a{case_index}",
                     media_budget_s=media_budget_s,
+                    cpu_tokens_held=cpu_tokens_held,
                     **({"fresh_precalc_march": True} if fresh_precalc_march else {}),
                     **({"freestream_fallback": True} if freestream_fallback else {}),
                 )

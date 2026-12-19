@@ -3982,6 +3982,95 @@ def test_evidence_archive_ships_frame_pngs_with_pinned_kind(tmp_path):
     assert any(e["path"] == "frames/vorticity/f0000.png" for e in manifest["files"])
 
 
+def test_large_urans_archive_gate_requires_fresh_window_and_held_tokens():
+    select_threads = pipeline._zstd_threads_for_large_urans_archive
+    base = {
+        "method_key": "openfoam.urans",
+        "start_time": 600.0,
+        "end_time": 606.0,
+        "manifest_authenticated_bytes": pipeline._LARGE_URANS_ARCHIVE_INPUT_BYTES,
+        "cpu_tokens_held": 4,
+        "first_write": True,
+    }
+    assert select_threads(**base) == 3
+
+    for override in (
+        {"manifest_authenticated_bytes": pipeline._LARGE_URANS_ARCHIVE_INPUT_BYTES - 1},
+        {"start_time": None},
+        {"end_time": None},
+        {"cpu_tokens_held": None},
+        {"cpu_tokens_held": 3},
+        {"method_key": "openfoam.rans"},
+        {"first_write": False},
+    ):
+        candidate = {**base, **override}
+        assert select_threads(**candidate) is None
+
+
+def test_large_urans_finalizer_uses_threaded_archive_and_restores_manifest(
+    tmp_path, monkeypatch
+):
+    import tarfile as _tarfile
+    import zstandard as _zstandard
+
+    monkeypatch.setattr(pipeline, "_LARGE_URANS_ARCHIVE_INPUT_BYTES", 1)
+    seen_threads = []
+    create_archive = pipeline.create_local_evidence_archive
+
+    def capture_archive(*args, **kwargs):
+        seen_threads.append(kwargs.get("zstd_threads"))
+        return create_archive(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "create_local_evidence_archive", capture_archive)
+    case_dir = tmp_path / "case"
+    (case_dir / "system").mkdir(parents=True)
+    (case_dir / "system" / "controlDict").write_text("application pimpleFoam;\n")
+    outcome = CaseOutcome(
+        spec=CaseSpec(chord=1.0, speed=10.0, aoa_deg=12.0),
+        reynolds=666_666,
+        unsteady=True,
+        method_key="openfoam.urans",
+    )
+
+    _archive_case_evidence(
+        case_dir,
+        case_dir,
+        outcome,
+        start_time=600.0,
+        end_time=606.0,
+        cpu_tokens_held=4,
+        optimize_large_urans=True,
+    )
+
+    assert seen_threads == [3]
+    archive_path = case_dir / "evidence" / "engine_evidence.tar.zst"
+    with archive_path.open("rb") as compressed:
+        with _zstandard.ZstdDecompressor().stream_reader(
+            compressed, read_across_frames=True
+        ) as raw_tar:
+            with _tarfile.open(fileobj=raw_tar, mode="r|") as archive:
+                manifest_payload = None
+                for member in archive:
+                    if member.name == "evidence_manifest.json":
+                        manifest_file = archive.extractfile(member)
+                        assert manifest_file is not None
+                        manifest_payload = manifest_file.read()
+                        break
+                assert manifest_payload is not None
+                assert json.loads(manifest_payload)["windowStart"] == 600.0
+
+    _archive_case_evidence(
+        case_dir,
+        case_dir,
+        outcome,
+        start_time=600.0,
+        end_time=606.0,
+        cpu_tokens_held=4,
+        optimize_large_urans=True,
+    )
+    assert seen_threads == [3, None]
+
+
 def _publish_as_verified_remote(publication, _settings):
     pointer = RemoteEvidencePointer(
         bucket="airfoils-pro-storage-bucket",
