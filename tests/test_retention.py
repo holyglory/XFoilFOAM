@@ -7018,9 +7018,11 @@ def _cancelled_diagnostic_peer(sql, **options):
                 seq = report["sequence"]
                 anchor = next(p for p in data["reportMembers"] if p["sequence"] == seq)
                 if hub:
+                    stored_report = (f"progressive_report_compact_header({literal(report)})"
+                                     if options.get("compactHub") else literal(report))
                     sql(f"""SET search_path={schema},public;
                       INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report,archive_bundle_id,archived_at)
-                        VALUES('{job}',{seq},'{anchor['reportSignature']}',{literal(report)},'{bundle_id}',now());
+                        VALUES('{job}',{seq},'{anchor['reportSignature']}',{stored_report},'{bundle_id}',now());
                       INSERT INTO progressive_report_archive_members(bundle_id,source_kind,sim_job_id,sequence,member_kind,
                         content_signature,report_sha256,report_byte_size) VALUES('{bundle_id}','{source_kind}','{job}',{seq},'report',
                         '{anchor['reportSignature']}','{anchor['member']}',{anchor['memberSize']});
@@ -7221,6 +7223,15 @@ def cancelled_released_cell_contract(obsolete_attempt_database):
         yield _cancelled_checked_pattern(peer)
 
 
+@pytest.fixture(scope="module")
+def cancelled_compacted_projection_contract(obsolete_attempt_database):
+    defaults = _cancelled_producer_defaults()
+    defaults["pointDefaults"]["quality_warnings"] = ["source warning"]
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **defaults,
+            compactHub=True, cumulativeCopies=True, releasedCellWarning=True) as peer:
+        yield _cancelled_checked_pattern(peer)
+
+
 def _cancelled_pattern_points(peer, compacted=False):
     job = peer["data"]["job"]
     expected_sources = sum(len(report["result"]["polars"][0]["attempts"])
@@ -7233,6 +7244,36 @@ def _cancelled_pattern_points(peer, compacted=False):
         worker, held = peer["module"]["snapshot"](query, peer["pairs"], False)
         assert held == {}
         return worker[job], peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
+
+
+def test_cancelled_v1_compacted_hub_and_worker_reports_keep_exact_raw_member_proof(
+        cancelled_compacted_projection_contract):
+    import copy
+
+    peer = cancelled_compacted_projection_contract
+    m, job = peer["module"], peer["data"]["job"]
+    with _cancelled_diagnostic_transaction(peer, False, peer["compact"]) as query:
+        worker, held = m["snapshot"](query, peer["pairs"], False)
+        assert held == {}
+        m["compare"](job, peer["hub"][job], worker[job], query)
+        diagnostic = m["compare_diagnostic"](job, peer["hub"][job], worker[job], query)
+        assert diagnostic["mismatchCount"] == 0, diagnostic
+        for local in worker[job][3]:
+            signed = next(p for p in peer["hub"][job][3] if p["point"] == local["point"])
+            assert [p["member"] for p in local["copies"]] == [p["member"] for p in signed["verified"]["copies"]]
+            assert [p["memberSize"] for p in local["copies"]] == [p["memberSize"] for p in signed["verified"]["copies"]]
+            assert any(h["reportBody"] != s["reportBody"]
+                       for h, s in zip(signed["copies"], signed["verified"]["copies"]))
+
+        changed = copy.deepcopy(peer["hub"])
+        changed[job][3][0]["copies"][0]["reportBody"]["result"]["mesh_recovery_version"] = 99
+        with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+            m["compare"](job, changed[job], worker[job], query)
+
+        changed = copy.deepcopy(peer["hub"])
+        changed[job][3][0]["copies"][0]["member"] = "d" * 64
+        with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+            m["compare"](job, changed[job], worker[job], query)
 
 
 @pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])

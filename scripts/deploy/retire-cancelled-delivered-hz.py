@@ -443,7 +443,7 @@ def diagnostics_sql(pairs, hub):
             'report',r.content_signature,'bucket',b.bucket,'key',b.object_key,'generation',b.generation,
             'crc',b.crc32c,'size',b.stored_byte_size,'sha',b.stored_sha256,
             'member',m.report_sha256,'memberSize',m.report_byte_size,'history',NULL,
-            'sourceCase',s.case_slug,'sourceAlpha',s.aoa_deg,'envelope',dispatch.envelope,
+            'sourceCase',s.case_slug,'sourceAlpha',s.aoa_deg,'method',a.method_key,'envelope',dispatch.envelope,
             'archiveIdentity',jsonb_build_object('bucket',b.bucket,'objectKey',b.object_key,'generation',b.generation,
                 'mimeType',b.mime_type,'compression',b.compression,'archiveFormat',b.archive_format,
                 'storedSha256',b.stored_sha256,'storedByteSize',b.stored_byte_size,'crc32c',b.crc32c,
@@ -467,6 +467,7 @@ def diagnostics_sql(pairs, hub):
             AND m.sequence=r.sequence AND m.content_signature=r.content_signature
         LEFT JOIN LATERAL (SELECT count(*) n,coalesce(jsonb_agg(jsonb_build_object(
                 'seq',reported.sequence,'report',reported.content_signature,
+                'member',copy_member.report_sha256,'memberSize',copy_member.report_byte_size,
                 'reportBody',resolve_progressive_report(to_jsonb(reported))
             ) ORDER BY reported.sequence),'[]'::jsonb) items
             FROM progressive_remote_report_sources source
@@ -529,11 +530,18 @@ def diagnostics_sql(pairs, hub):
             AND w.content_signature=h.receipt->>'reportContentSignature'
         LEFT JOIN LATERAL (SELECT count(*) n,jsonb_agg(proof ORDER BY proof.seq) items FROM (
             SELECT reported.sequence seq,reported.content_signature report,staged.content_signature staged,
+                copy_member.report_sha256 member,copy_member.report_byte_size "memberSize",
                 resolve_progressive_report(to_jsonb(reported)) "reportBody"
             FROM progressive_worker_evidence_attempts link
             JOIN progressive_worker_reports reported ON (reported.sim_job_id,reported.sequence)=(link.sim_job_id,link.sequence)
             JOIN progressive_worker_evidence_receipts staged ON (staged.sim_job_id,staged.sequence)=(link.sim_job_id,link.sequence)
                 AND staged.content_signature=reported.content_signature
+            JOIN progressive_report_archive_members copy_member ON copy_member.sim_job_id=reported.sim_job_id
+                AND copy_member.sequence=reported.sequence AND copy_member.content_signature=reported.content_signature
+                AND copy_member.source_kind='worker' AND copy_member.member_kind='report'
+            JOIN progressive_report_archive_bundles copy_bundle ON copy_bundle.id=copy_member.bundle_id
+                AND copy_bundle.source_kind='worker' AND copy_bundle.sim_job_id=reported.sim_job_id
+                AND copy_bundle.verified_at IS NOT NULL
             WHERE link.sim_job_id=c.id AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature
                 AND reported.acknowledged_at IS NOT NULL AND reported.assignment_signature=c.signature
             ORDER BY reported.sequence FOR SHARE OF link,reported,staged NOWAIT) proof) copies ON true
@@ -665,7 +673,9 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
     if(entry.kind==="report" && (r.version===1 || disjoint) && all.some(s=>s.contentSignature===x.point)) {
       const sources=all.filter(s=>s.point.case_slug===x.sourceCase && s.point.aoa_deg===x.sourceAlpha);
       check(sources.length===1 && sources[0].contentSignature===x.point);
-      copies.push({seq:entry.sequence,report:entry.contentSignature,reportBody:report,
+      const member=reportTextIdentity(entry.reportText);
+      copies.push({seq:entry.sequence,report:entry.contentSignature,member:member.sha256,
+        memberSize:member.byteSize,reportBody:report,
         projection:progressiveRemotePointProjection({...sources[0],envelope,report})});
     }
     if(entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
@@ -818,8 +828,41 @@ def same_diagnostic_projection(local, signed, released_cell):
                           "canonical row not changed")
 
 
+def diagnostic_json_literal(value):
+    return "'" + encode(value).replace("'", "''") + "'::jsonb"
+
+
+def same_diagnostic_body(original, body, query):
+    if same_json(original, body):
+        return True
+    if query is None or type(body) is not dict:
+        return False
+    # The only accepted compact representation is the exact PostgreSQL
+    # production transform. Do not reproduce the header rules in Python: the
+    # installed function is the authority for removed result/status fields and
+    # the archivedReport envelope.
+    try:
+        compacted = query(
+            f"SELECT progressive_report_compact_header({diagnostic_json_literal(original)})::text"
+        )
+        return len(compacted) == 1 and same_json(json.loads(compacted[0]), body)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def same_diagnostic_member(actual, expected):
+    member, member_size = actual.get("member"), actual.get("memberSize")
+    expected_member, expected_size = expected.get("member"), expected.get("memberSize")
+    return (type(member) is str and SHA.fullmatch(member) and type(member_size) is int and member_size > 0
+            and type(expected_member) is str and SHA.fullmatch(expected_member)
+            and type(expected_size) is int and expected_size > 0
+            and member == expected_member and member_size == expected_size)
+
+
 def same_diagnostic_report(job, local, original, query):
     body = local.get("reportBody")
+    if not same_diagnostic_body(original, body, query):
+        return False
     if same_json(original, body):
         return True
     if query is None or type(body) is not dict or body.get("archivedReport") is not True:
@@ -831,7 +874,6 @@ def same_diagnostic_report(job, local, original, query):
     # of that original, with its own immutable verified archive membership.
     # Never substitute a latest report, trust the marker alone, or hand-code
     # a reduced set of header fields. Keep these rows pinned until discard.
-    literal = lambda value: "'" + encode(value).replace("'", "''") + "'::jsonb"
     return query(f"""SELECT w.content_signature FROM progressive_worker_reports w
         JOIN progressive_report_archive_bundles b ON b.id=w.archive_bundle_id
             AND b.sim_job_id=w.sim_job_id AND b.source_kind='worker' AND b.verified_at IS NOT NULL
@@ -841,7 +883,8 @@ def same_diagnostic_report(job, local, original, query):
         WHERE w.sim_job_id='{job}'::uuid AND w.sequence={local['seq']}
             AND w.content_signature='{local['report']}' AND w.archived_at IS NOT NULL
             AND w.result_payload_hash IS NULL AND w.report->'archivedReport'='true'::jsonb
-            AND w.report={literal(body)} AND w.report=progressive_report_compact_header({literal(original)})
+            AND w.report={diagnostic_json_literal(body)}
+            AND w.report=progressive_report_compact_header({diagnostic_json_literal(original)})
         FOR SHARE OF w,b,m NOWAIT""") == [local["report"]]
 
 
@@ -938,7 +981,7 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
         categories.append("copy-shape")
     if worker_sequences != hub_sequences or hub_sequences != signed_sequences:
         categories.append("copy-membership")
-    signature_differences, staging_differences, body_differences = [], [], []
+    signature_differences, staging_differences, member_differences, body_differences = [], [], [], []
     worker_by_sequence = diagnostic_copy_map(worker_copies) or {}
     hub_by_sequence = diagnostic_copy_map(hub_copies) or {}
     signed_by_sequence = diagnostic_copy_map(signed_copies) or {}
@@ -956,11 +999,20 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
             staging_differences.append({"sequence": sequence,
                                         "report": diagnostic_short(worker.get("report")),
                                         "staged": diagnostic_short(worker.get("staged"))})
-        hub_body_matches = same_json(hub.get("reportBody"), original.get("reportBody"))
         try:
+            hub_body_matches = same_diagnostic_body(original.get("reportBody"), hub.get("reportBody"), query)
             worker_body_matches = same_diagnostic_report(job, worker, original.get("reportBody"), query)
         except (ValueError, KeyError, TypeError):
+            hub_body_matches = False
             worker_body_matches = False
+        if not same_diagnostic_member(hub, original) or not same_diagnostic_member(worker, original):
+            member_differences.append({"sequence": sequence,
+                                       "worker": {"member": diagnostic_short(worker.get("member")),
+                                                   "memberSize": worker.get("memberSize")},
+                                       "hub": {"member": diagnostic_short(hub.get("member")),
+                                               "memberSize": hub.get("memberSize")},
+                                       "signed": {"member": diagnostic_short(original.get("member")),
+                                                   "memberSize": original.get("memberSize")}})
         if not hub_body_matches or not worker_body_matches:
             body_differences.append({"sequence": sequence, "hubMatchesSigned": hub_body_matches,
                                      "workerMatchesSigned": worker_body_matches})
@@ -968,6 +1020,8 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
         categories.append("copy-signature")
     if staging_differences:
         categories.append("staging-signature")
+    if member_differences:
+        categories.append("member-bytes")
     if body_differences:
         categories.append("report-body")
     if source_differences:
@@ -977,7 +1031,13 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
     local_projection = worker_point.get("attempt", {}).get("projection") if type(worker_point.get("attempt")) is dict else None
     signed_projection = signed.get("attempt", {}).get("projection") if type(signed.get("attempt")) is dict else None
     verified_projection = verified.get("projection")
-    projection_differences = diagnostic_field_differences(local_projection, signed_projection, verified_projection)
+    projection_differences = []
+    if (type(local_projection) is dict and type(signed_projection) is dict
+            and type(verified_projection) is dict
+            and (not same_json(signed_projection, verified_projection)
+                 or not same_diagnostic_projection(local_projection, verified_projection,
+                                                   worker_point.get("releasedCell")))):
+        projection_differences = diagnostic_field_differences(local_projection, signed_projection, verified_projection)
     if projection_differences:
         categories.append("projection-fields")
     copy_membership = {
@@ -1003,6 +1063,7 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
         "copyMembership": copy_membership,
         "signatureDifferences": signature_differences,
         "stagingDifferences": staging_differences,
+        "memberDifferences": member_differences,
         "bodyDifferences": body_differences,
         "projectionFields": projection_differences,
     }
@@ -1099,7 +1160,9 @@ def same_diagnostic_copies(job, local, hub, verified, query):
         worker, hub_copy = worker_copies[sequence], hub_copies[sequence]
         if (worker["report"] != signed["report"] or hub_copy["report"] != signed["report"]
                 or worker.get("staged") != worker["report"]
-                or not same_json(hub_copy.get("reportBody"), signed.get("reportBody"))
+                or not same_diagnostic_member(worker, signed)
+                or not same_diagnostic_member(hub_copy, signed)
+                or not same_diagnostic_body(signed.get("reportBody"), hub_copy.get("reportBody"), query)
                 or not same_diagnostic_report(job, worker, signed["reportBody"], query)):
             return False
     return True
