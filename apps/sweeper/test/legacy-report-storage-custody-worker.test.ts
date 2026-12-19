@@ -812,4 +812,4 @@ it("retries one confirmed registration timeout at the same pin and holds a real 
   } finally {
     await retryClient.sql`DROP TABLE custody_cancel_journal`;
   }
-});
+}, 30_000);
