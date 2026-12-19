@@ -7258,6 +7258,10 @@ def test_cancelled_v1_compacted_hub_and_worker_reports_keep_exact_raw_member_pro
         m["compare"](job, peer["hub"][job], worker[job], query)
         diagnostic = m["compare_diagnostic"](job, peer["hub"][job], worker[job], query)
         assert diagnostic["mismatchCount"] == 0, diagnostic
+        missing_display_method = copy.deepcopy(peer["hub"])
+        for point in missing_display_method[job][3]:
+            point["method"] = None
+        assert m["compare_diagnostic"](job, missing_display_method[job], worker[job], query)["mismatchCount"] == 0
         for local in worker[job][3]:
             signed = next(p for p in peer["hub"][job][3] if p["point"] == local["point"])
             assert [p["member"] for p in local["copies"]] == [p["member"] for p in signed["verified"]["copies"]]
@@ -7274,6 +7278,42 @@ def test_cancelled_v1_compacted_hub_and_worker_reports_keep_exact_raw_member_pro
         changed[job][3][0]["copies"][0]["member"] = "d" * 64
         with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
             m["compare"](job, changed[job], worker[job], query)
+
+
+def test_cancelled_diagnostic_marks_extra_copy_unverified_without_comparing_its_body():
+    import runpy
+
+    m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    point, report = "a" * 64, "b" * 64
+    member = "c" * 64
+    extra_report, extra_member = "d" * 64, "e" * 64
+    body = {"version": 1, "executionId": "00000000-0000-0000-0000-000000000001"}
+    copy_row = {"seq": 3, "report": report, "member": member, "memberSize": 1, "reportBody": body}
+    extra_row = {"seq": 4, "report": extra_report, "member": extra_member, "memberSize": 2,
+                 "reportBody": {"unexpected": True}}
+    hub_point = {
+        "diagnostic": {"version": 1}, "point": point, "seq": 3,
+        "report": report, "sourceCase": "condition", "sourceAlpha": 1, "method": None,
+        "copies": [copy_row, extra_row],
+        "verified": {"point": {"case_slug": "condition", "aoa_deg": 1, "method_key": "openfoam.rans"},
+                     "report": body, "copies": [copy_row],
+                     "projection": {"methodKey": "openfoam.rans"},
+                     "attempt": {"projection": {"methodKey": "openfoam.rans"}}},
+        "attempt": {"id": "attempt", "projection": {"methodKey": "openfoam.rans"}},
+    }
+    worker_point = {
+        "case": "condition", "alpha": 1, "method": "openfoam.rans", "failure": "material_domain",
+        "point": point, "seq": 3, "reportedSeq": 3, "report": report,
+        "diagnostic": {"version": 1}, "attempt": {"projection": {"methodKey": "openfoam.rans"}},
+        "copies": [{**copy_row, "staged": report}, {**extra_row, "staged": extra_report}],
+    }
+    result = m["compare_diagnostic"]("00000000-0000-0000-0000-000000000001",
+        ["failed", 1, "p", [hub_point], None], ["failed", 1, "p", [worker_point], None], lambda _: [])
+    assert result["mismatchCount"] == 1
+    mismatch = result["mismatches"][0]
+    assert {"copy-membership", "copy-signature", "unverified-copy"} <= set(mismatch["categories"])
+    assert mismatch["bodyDifferences"] == []
+    assert mismatch["unverifiedCopies"][0]["sequence"] == 4
 
 
 @pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])
