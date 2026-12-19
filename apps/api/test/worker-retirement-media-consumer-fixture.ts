@@ -1,8 +1,10 @@
 import type { DB } from "@aerodb/db";
 import type { OriginalMediaSource } from "@aerodb/core/original-media-custody";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
@@ -136,9 +138,19 @@ export async function verifyRetirementMediaConsumer(
     VALUES(${source.executionId}::uuid,${source.pointSignature},clock_timestamp(),0)`);
   const peer = join(volume, "retirement-preview.sh"),
     capture = join(volume, "retirement-packets.jsonl");
-  const python =
-    process.env.AIRFOILFOAM_RETENTION_PYTHON ??
-    fileURLToPath(new URL("../../../.venv/bin/python", import.meta.url));
+  const worktreeRoot = fileURLToPath(new URL("../../../", import.meta.url));
+  const localPython = fileURLToPath(new URL("../../../.venv/bin/python", import.meta.url));
+  const python = process.env.AIRFOILFOAM_RETENTION_PYTHON ?? (() => {
+    if (existsSync(localPython)) return localPython;
+    const commonGitDir = execFileSync(
+      "git",
+      ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { cwd: worktreeRoot },
+    )
+      .toString()
+      .trim();
+    return join(dirname(commonGitDir), ".venv/bin/python");
+  })();
   const bridge = fileURLToPath(
     new URL("./fixtures/original-media-retirement-peer.py", import.meta.url),
   );

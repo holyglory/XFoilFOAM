@@ -34,7 +34,7 @@ name="custody-api"
 tier="development"
 requires=["retirement-compat"]
 timeout_seconds=600
-env={ORIGINAL_MEDIA_CUSTODY_DISPOSABLE_DB="1",AIRFOILFOAM_RETENTION_PYTHON="/home/projects/xfoilfoam/repos/xfoilfoam/primary/.venv/bin/python"}
+env={ORIGINAL_MEDIA_CUSTODY_DISPOSABLE_DB="1"}
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/original-media-custody.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.original-media-custody.check]]
