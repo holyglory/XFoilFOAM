@@ -1650,21 +1650,57 @@ for (const { members, resultBytes, points, inline } of [
           checkpoint("custody");
           const before = await retainedArchiveState(f),
             claimed = vi.fn();
+          const selected = await f.db.execute(sql`
+            SELECT pick.sim_job_id,pick.sequence::int AS sequence,
+              report.archived_at IS NOT NULL AS cold
+            FROM (${progressiveStagingSelectionSql(false)}) pick
+            JOIN public.progressive_worker_reports report
+              ON report.sim_job_id=pick.sim_job_id AND report.sequence=pick.sequence`);
+          expect(selected).toHaveLength(1);
+          expect(selected[0]).toMatchObject({ sim_job_id: f.executionId, cold: true });
+          expect(targets).toContain(Number(selected[0].sequence));
+          const realPrepare = coldStaging.prepareHistoricalWorkerStagingCopies;
+          let preparationError: unknown;
           const preparation = vi.spyOn(
             coldStaging,
             "prepareHistoricalWorkerStagingCopies",
+          ).mockImplementation(async (...args: Parameters<typeof realPrepare>) => {
+            try {
+              return await realPrepare(...args);
+            } catch (error) {
+              preparationError = error;
+              throw error;
+            }
+          });
+          const coverage = vi.spyOn(
+            coldStaging,
+            "coverPreparedHistoricalWorkerStagingCopies",
           );
           const started = performance.now();
-          expect(
-            await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
-              afterEvidenceClaimed: claimed,
-            }),
-          ).toBe(true);
+          const staged = await stageNextProgressiveWorkerEvidence(f.db, noEngine, {
+            afterEvidenceClaimed: claimed,
+          });
           const elapsedMs = performance.now() - started;
           checkpoint("cold-staging");
+          const token = await preparation.mock.results[0]?.value.catch(() => null);
+          let coverageError: unknown;
+          const covered = await coverage.mock.results[0]?.value.catch((error: unknown) => {
+            coverageError = error;
+            return null;
+          });
+          console.info("cold-page-preparation", {
+            members,
+            selected,
+            elapsedMs,
+            prepared: token != null,
+            metrics: token?.metrics,
+            error: preparationError instanceof Error ? preparationError.message : preparationError,
+            covered,
+            coverageError: coverageError instanceof Error ? coverageError.message : coverageError,
+          });
+          expect(staged).toBe(true);
           expect(claimed).not.toHaveBeenCalled();
           expect(preparation).toHaveBeenCalledOnce();
-          const token = await preparation.mock.results[0].value;
           expect(token?.metrics).toMatchObject({
             pages: separateSource ? 2 : 1,
             decoderPasses: separateSource ? 2 : 1,
