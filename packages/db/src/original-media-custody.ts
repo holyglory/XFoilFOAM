@@ -53,7 +53,7 @@ interface OriginalMediaProofCache {
   pending: Map<string, Promise<PreparedEvidenceReportProof>>;
 }
 const originalMediaProofs = new WeakMap<DB, OriginalMediaProofCache>();
-function proofBinding(s: OriginalMediaSource) {
+export function proofBinding(s: OriginalMediaSource) {
   // Media identity is checked separately for every request. Eight originals of
   // one exact point may share only the signed report/point validation work.
   return JSON.stringify([

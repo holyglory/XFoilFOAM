@@ -44,6 +44,7 @@ import {
   putWorkerOriginalMediaCustody,
   verifyWorkerOriginalMediaCustody,
   readWorkerOriginalMediaCustody,
+  readWorkerOriginalMediaCustodies,
 } from "../../sweeper/src/original-media-custody-client";
 import {
   putWorkerFrameImageCustody,
@@ -430,9 +431,10 @@ async function configureWorker(
   );
   for (const [index, original] of sources.entries()) {
     await x.db
-      .execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,kind,field,role,storage_key,mime_type,sha256,byte_size)
+      .execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,kind,field,role,render_profile_key,storage_key,mime_type,sha256,byte_size)
       VALUES(${original.mediaId}::uuid,${original.remoteResultId}::uuid,${original.remoteAttemptId}::uuid,
-        ${original.mimeType === "video/mp4" ? "video" : "image"},${x.originals.images[index]?.field ?? "pressure"},'instantaneous',
+        ${original.mimeType === "video/mp4" ? "video" : "image"},${x.originals.images[index % x.originals.images.length]?.field ?? "pressure"},'instantaneous',
+        ${index < x.originals.images.length ? "default:v1:zoom2" : `lookup-fixture:${index}`},
         ${original.path},${original.mimeType},${original.sha256},${original.byteSize})`);
   }
 }
@@ -860,10 +862,11 @@ it("does not retry cloud failures, non-lock errors, conflicts, writes or an unce
   );
 });
 
-type OriginalMediaRequestKind = "receipt" | "verify" | "put";
+type OriginalMediaRequestKind = "receipt" | "verify" | "put" | "lookup";
 function originalMediaRequestKind(
   url: string,
 ): OriginalMediaRequestKind | null {
+  if (url.endsWith("/original-media/upload/receipts")) return "lookup";
   const match =
     /\/original-media\/[^/]+(?:\/(upload\/receipt|upload\/verify|receipt|verify))?$/.exec(
       url,
@@ -920,9 +923,9 @@ function retirementInventory(sources: OriginalMediaSource[]) {
   };
 }
 
-function mediaProbe() {
+function mediaProbe(legacyLookup = false) {
   type Request = {
-    kind: "receipt" | "verify" | "put";
+    kind: OriginalMediaRequestKind;
     mediaId: string;
     peers: string[];
   };
@@ -933,6 +936,7 @@ function mediaProbe() {
   const requests = new WeakMap<FastifyRequest, Request>();
   const state = {
     peak: 0,
+    legacyLookup,
     refusePuts: false,
     respond: undefined as
       | ((
@@ -958,11 +962,16 @@ function mediaProbe() {
       installSyncAdmission(app);
       // Real admission lanes, with no fixture solver work behind these probes.
       app.get("/api/sync/v1/status", async () => ({ probe: true }));
+      app.get("/api/sync/v1/progressive-executions", async () => ({ assignments: [] }));
       app.post(
         "/api/sync/v1/progressive-executions/:executionId/reports",
         async () => ({ probe: true }),
       );
       app.addHook("onRequest", async (req, reply) => {
+        // Existing wave/stream tests also prove rolling compatibility with a
+        // hub that exposes only the original single-source endpoints.
+        if (state.legacyLookup && originalMediaRequestKind(req.url) === "lookup")
+          return reply.code(404).send({ error: "legacy fixture route" });
         const match = /\/original-media\/([^/]+)/.exec(req.url);
         const kind = originalMediaRequestKind(req.url);
         if (!match || !kind) return;
@@ -996,13 +1005,226 @@ function mediaProbe() {
   };
 }
 
+it.each([8, 64])("looks up %i originals in bounded signed-point groups and replays pins without rediscovery", async (size) => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(client, "remote", async f => {
+    const probe = mediaProbe(), x = await fixture(f, true, probe.setup);
+    const root = await mkdtemp(join(tmpdir(), "original-media-lookup-"));
+    const release = deferred(), entered = deferred();
+    let pending: ReturnType<typeof prepareWorkerRetirementOriginalMedia> | undefined;
+    try {
+      const sources = Array.from({ length: size }, (_, index) => {
+        const source = x.sources[index % 8]!;
+        return { ...source, mediaId: index < 8 ? source.mediaId : randomUUID(),
+          path: source.path.replace(/\/evidence\/scaled_media\/default_v1_zoom2\/v16\//, "/images/")
+            .replace(/\.png$/, `-${index}.png`) };
+      });
+      await configureWorker(x, sources);
+      await archivedCustodyReport(f);
+      for (const [index, source] of sources.entries()) {
+        await mkdir(dirname(join(root, source.path)), { recursive: true });
+        await writeFile(join(root, source.path), x.originals.bytes[index % 8]!);
+        if (index === size - 1) continue;
+        const put = await x.put(source, x.originals.bytes[index % 8]!);
+        expect(put.status).toBe(200);
+        await put.json();
+      }
+      const nativeFetch = workerHttp();
+      x.state.fetch = false; // Only the incumbent registered-worker push authority.
+      const inventory = retirementInventory(sources);
+      const run = (prior?: OriginalMediaCustodyReceipt[], transfer = false, signal = AbortSignal.timeout(90_000)) =>
+        prepareWorkerRetirementOriginalMedia(x.db, f.executionId, {
+          ...inventory, prior, ...(transfer ? { transfer: { mediaRoot: root } } : {}), signal,
+        });
+      const tail = await readWorkerOriginalMediaCustodies(x.db, sources.slice(-4), AbortSignal.timeout(30_000));
+      expect(tail!.slice(0, 3).every(value => !(value instanceof Error))).toBe(true);
+      expect(tail![3]).toBeInstanceOf(Error);
+      expect((tail![3] as Error).message).toContain("409");
+      const beforeMissing = x.cloud.state.reads;
+      await expect(run()).rejects.toThrow(/409/);
+      expect(x.cloud.state.reads).toBe(beforeMissing); // No partial job is challenged.
+      // One missing member uses the normal create-only path, not a bulk upload.
+      await putWorkerOriginalMediaCustody(x.db, root, f.executionId, sources.at(-1)!.mediaId);
+      const before = await archiveSnapshot(f);
+      const immutableRows = async () => [...await x.db.execute(sql`
+        SELECT to_jsonb(m)::text AS row FROM registered_worker_original_media m
+        WHERE execution_id=${f.executionId}::uuid ORDER BY remote_media_id`)];
+      const receiptsBefore = await immutableRows();
+      let fault = "", hold = false;
+      probe.state.respond = async (req, reply, payload) => {
+        const kind = originalMediaRequestKind(req.url);
+        if (kind === "receipt" || kind === "lookup") await delay(50);
+        if (kind === "lookup" && hold) {
+          hold = false;
+          entered.resolve();
+          await release.promise;
+        }
+        if (kind !== "lookup" || !fault) return payload;
+        if (fault === "oversize") return " ".repeat(16 * 1024 + 1);
+        const body = JSON.parse(payload);
+        if (fault === "reorder") body.items.reverse();
+        if (fault === "truncate") body.items.pop();
+        if (fault === "identity") body.items[1].receipt.source.assignmentSignature = "f".repeat(64);
+        if (fault === "generation") body.items[1].receipt.object.generation = "9007199254740993124";
+        if (fault === "partial503") {
+          body.items[0] = { sourceSha256: body.items[0].sourceSha256, status: 409 };
+          body.items[1] = { sourceSha256: body.items[1].sourceSha256, status: 503 };
+        }
+        return JSON.stringify(body);
+      };
+      const currentCheck = custody.recheckOriginalMediaCustody;
+      const checks = vi.spyOn(custody, "recheckOriginalMediaCustody");
+      probe.state.legacyLookup = true;
+      probe.reset();
+      const baselineReads = x.cloud.state.reads, serialStart = performance.now();
+      const baseline = await run();
+      const legacyMs = performance.now() - serialStart;
+      await probe.idle();
+      expect(probe.started.filter(r => r.kind === "receipt")).toHaveLength(size);
+      expect(probe.started.filter(r => r.kind === "verify")).toHaveLength(size);
+      expect(x.cloud.state.reads - baselineReads).toBe(size);
+      expect(checks).toHaveBeenCalledTimes(size * 2);
+      checks.mockClear();
+      probe.reset();
+      probe.state.legacyLookup = false;
+      const batchReads = x.cloud.state.reads, batchStart = performance.now();
+      hold = true;
+      pending = run();
+      await Promise.race([entered.promise, pending.then(() => { throw Error("No bounded lookup"); })]);
+      expect(probe.active.size).toBe(1);
+      const traffic = await Promise.all([
+        nativeFetch(x.base + "/api/sync/v1/status"),
+        nativeFetch(x.base + "/api/sync/v1/progressive-executions"),
+        nativeFetch(x.base + `/api/sync/v1/progressive-executions/${f.executionId}/reports`, { method: "POST" }),
+      ]);
+      for (const response of traffic) {
+        expect(response.status).toBe(200);
+        await response.json();
+      }
+      release.resolve();
+      const batched = await pending, batchMs = performance.now() - batchStart;
+      await probe.idle();
+      expect(probe.started.filter(r => r.kind === "lookup")).toHaveLength(size / 4);
+      expect(probe.started.filter(r => r.kind === "receipt")).toHaveLength(0);
+      expect(probe.started.filter(r => r.kind === "verify")).toHaveLength(size);
+      expect(checks).toHaveBeenCalledTimes(size + size / 4);
+      expect(x.cloud.state.reads - batchReads).toBe(size);
+      expect(batched.map(p => p.receipt)).toEqual(baseline.map(p => p.receipt));
+      expect(new Set(batched.map(p => p.challengeId)).size).toBe(size);
+      expect(probe.state.peak).toBeLessThanOrEqual(2);
+      expect(batchMs).toBeLessThan(legacyMs * 0.9);
+      probe.reset();
+      checks.mockClear();
+      const replayReads = x.cloud.state.reads, replayStart = performance.now();
+      const replay = await run(batched.map(p => p.receipt));
+      const replayMs = performance.now() - replayStart;
+      await probe.idle();
+      expect(probe.started).toHaveLength(size);
+      expect(probe.started.every(r => r.kind === "verify")).toBe(true);
+      expect(checks).toHaveBeenCalledTimes(size);
+      expect(x.cloud.state.reads - replayReads).toBe(size);
+      expect(replay.map(p => p.receipt)).toEqual(batched.map(p => p.receipt));
+      expect(replay.every(p => p.readback.object.generation === x.cloud.generation)).toBe(true);
+      console.info("original-media bounded lookup protocol", { size, legacyMs: Math.round(legacyMs),
+        batchMs: Math.round(batchMs), replayMs: Math.round(replayMs), legacyDiscovery: size,
+        batchDiscovery: size / 4, replayDiscovery: 0, freshReadsPerPass: size });
+      // A late partial error must not trigger PUT, fallback, or a fresh challenge.
+      for (const [mode, message] of [["partial503", /503/], ["oversize", /byte limit/],
+        ["reorder", /exact source/], ["truncate", /exact inventory/], ["identity", /exact source/],
+        ["generation", /409/]] as const) {
+        fault = mode;
+        probe.reset();
+        await expect(run(undefined, true)).rejects.toThrow(message);
+        await probe.idle();
+        expect(probe.started.some(r => r.kind === "put" || r.kind === "receipt")).toBe(false);
+        if (mode !== "generation") expect(probe.started.some(r => r.kind === "verify")).toBe(false);
+        expect(probe.active.size).toBe(0);
+      }
+      fault = "";
+      // One altered source cannot inherit its siblings' shared signed proof.
+      const changed = sources.slice(0, 4).map(s => ({ ...s }));
+      changed[3]!.reportSignature = "f".repeat(64);
+      const isolated = await readWorkerOriginalMediaCustodies(x.db, changed, AbortSignal.timeout(30_000));
+      expect(isolated!.slice(0, 3).every(value => !(value instanceof Error))).toBe(true);
+      expect(isolated![3]).toBeInstanceOf(Error);
+      await x.db.execute(sql`UPDATE progressive_generations SET benchmark_only=true
+        WHERE id=${x.envelope.scope.generationId}::uuid`);
+      const obsolete = await readWorkerOriginalMediaCustodies(x.db, sources.slice(0, 4), AbortSignal.timeout(30_000));
+      expect(obsolete!.every(value => value instanceof Error && value.message.includes("409"))).toBe(true);
+      await x.db.execute(sql`UPDATE progressive_generations SET benchmark_only=false
+        WHERE id=${x.envelope.scope.generationId}::uuid`);
+      // Current authority is reacquired after preparing shared signed proof.
+      checks.mockImplementationOnce(async (...args) => {
+        await x.db.execute(sql`UPDATE progressive_generations SET benchmark_only=true
+          WHERE id=${x.envelope.scope.generationId}::uuid`);
+        return currentCheck(...args);
+      });
+      const changedDuring = await readWorkerOriginalMediaCustodies(x.db, sources.slice(0, 4), AbortSignal.timeout(30_000));
+      expect(changedDuring!.every(value => value instanceof Error && value.message.includes("409"))).toBe(true);
+      await x.db.execute(sql`UPDATE progressive_generations SET benchmark_only=false
+        WHERE id=${x.envelope.scope.generationId}::uuid`);
+      const collection = `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/original-media/upload/receipts`;
+      for (const selected of [sources.slice(0, 5), [sources[0]!, sources[0]!]]) {
+        const rejected = await fetch(collection, { method: "POST", headers: { ...x.headers, "content-type": "application/json" },
+          body: JSON.stringify({ sources: selected.map(source => ({ source, sourceSha256: analysisContentHash(source) })) }) });
+        expect(rejected.status).toBe(400);
+        await rejected.body?.cancel();
+      }
+      x.state.push = false;
+      await expect(readWorkerOriginalMediaCustodies(x.db, sources.slice(0, 4), AbortSignal.timeout(30_000))).rejects.toThrow(/403/);
+      x.state.push = true;
+      probe.reset();
+      x.cloud.state.failTail = true;
+      await expect(run(batched.map(p => p.receipt))).rejects.toThrow(/503/);
+      await probe.idle();
+      expect(probe.started.filter(r => r.kind === "verify")).toHaveLength(2);
+      expect(probe.started).toHaveLength(2);
+      x.cloud.state.failTail = false;
+      expect(await archiveSnapshot(f)).toEqual(before);
+      expect(await immutableRows()).toEqual(receiptsBefore);
+      expect(x.cloud.pins.every(g => g === x.cloud.generation)).toBe(true);
+      for (const [index, source] of sources.entries())
+        expect(await readFile(join(root, source.path))).toEqual(x.originals.bytes[index % 8]!);
+      // Long legal source paths reduce metadata grouping before transfer; the
+      // 16-KiB request/response ceiling is never widened for a large inventory.
+      if (size === 8) {
+        const long = sources.slice(0, 4).map((source, index) => ({ ...source, mediaId: randomUUID(),
+          path: `jobs/${source.executionId}/cases/${source.caseSlug}/${"metadata-segment/".repeat(110)}images/long-${index}.png` }));
+        for (const [index, source] of long.entries()) {
+          await x.db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,kind,field,role,render_profile_key,storage_key,mime_type,sha256,byte_size)
+            VALUES(${source.mediaId}::uuid,${source.remoteResultId}::uuid,${source.remoteAttemptId}::uuid,
+              'image','pressure','instantaneous',${`lookup-long:${index}`},${source.path},${source.mimeType},${source.sha256},${source.byteSize})`);
+          const put = await x.put(source, x.originals.bytes[index]!);
+          expect(put.status).toBe(200);
+          await put.json();
+        }
+        probe.reset();
+        const proof = await prepareWorkerRetirementOriginalMedia(x.db, f.executionId, {
+          ...retirementInventory(long), signal: AbortSignal.timeout(30_000),
+        });
+        await probe.idle();
+        expect(proof.map(p => p.receipt.source)).toEqual(long);
+        expect(probe.started.filter(r => r.kind === "lookup")).toHaveLength(1);
+        expect(probe.started.filter(r => r.kind === "receipt")).toHaveLength(1);
+        expect(probe.started.filter(r => r.kind === "verify")).toHaveLength(4);
+      }
+    } finally {
+      release.resolve();
+      await pending?.catch(() => {});
+      vi.unstubAllGlobals();
+      await x.app.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 });
+}, 180_000);
+
 it("overlaps two small original readbacks in deterministic waves while keeping signed proof and sync fairness", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(
     client,
     "remote",
     async (f) => {
-      const probe = mediaProbe();
+      const probe = mediaProbe(true);
       const x = await fixture(f, true, probe.setup);
       const root = await mkdtemp(join(tmpdir(), "original-media-overlap-"));
       const sources = x.sources.map((s) => ({
@@ -1189,8 +1411,8 @@ it("overlaps two small original readbacks in deterministic waves while keeping s
             prior: pinned,
             signal: AbortSignal.timeout(30_000),
           }),
-        ).rejects.toThrow(/retirement authority/);
-        expect(probe.started.some((r) => r.kind === "verify")).toBe(false);
+        ).rejects.toThrow(/409/);
+        expect(probe.started.filter((r) => r.kind === "verify")).toHaveLength(2);
       } finally {
         release.resolve();
         await pending?.catch(() => {});
@@ -1209,7 +1431,7 @@ it("keeps videos, large images and PUTs exclusive, drains aborts and does not re
     client,
     "remote",
     async (f) => {
-      const probe = mediaProbe();
+      const probe = mediaProbe(true);
       const x = await fixture(f, true, probe.setup);
       const root = await mkdtemp(join(tmpdir(), "original-media-exclusive-"));
       const putReady = deferred(),
@@ -1440,7 +1662,7 @@ it("reserves the byte budget before dispatch and stops after a failed PUT withou
     client,
     "remote",
     async (f) => {
-      const probe = mediaProbe();
+      const probe = mediaProbe(true);
       const x = await fixture(f, true, probe.setup);
       const root = await mkdtemp(join(tmpdir(), "original-media-byte-budget-"));
       try {

@@ -1,9 +1,8 @@
 import type { DB } from "@aerodb/db";
 import type { OriginalMediaSource } from "@aerodb/core/original-media-custody";
 import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { chmod, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
@@ -136,14 +135,9 @@ export async function verifyRetirementMediaConsumer(
     VALUES(${source.executionId}::uuid,${source.pointSignature},clock_timestamp(),0)`);
   const peer = join(volume, "retirement-preview.sh"),
     capture = join(volume, "retirement-packets.jsonl");
-  const common = execFileSync(
-    "git",
-    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    { encoding: "utf8" },
-  ).trim();
   const python =
     process.env.AIRFOILFOAM_RETENTION_PYTHON ??
-    join(dirname(common), ".venv/bin/python");
+    fileURLToPath(new URL("../../../.venv/bin/python", import.meta.url));
   const bridge = fileURLToPath(
     new URL("./fixtures/original-media-retirement-peer.py", import.meta.url),
   );

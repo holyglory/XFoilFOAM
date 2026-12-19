@@ -1,6 +1,8 @@
 import {
   ORIGINAL_MEDIA_MAX_BYTES,
+  ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT,
   ORIGINAL_MEDIA_SOURCE_HEADER,
+  originalMediaSource,
   originalMediaSourceHeader,
   parseOriginalMediaSourceHeader,
   type OriginalMediaCustodyReceipt,
@@ -12,6 +14,7 @@ import {
   assertOriginalMediaOwner,
   OriginalMediaCustodyConflict,
   prepareOriginalMediaCustody,
+  proofBinding,
   readOriginalMediaCustody,
   recheckOriginalMediaCustody,
   recordOriginalMediaCustody,
@@ -44,6 +47,10 @@ const sourceSha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const uploadReceiptSchema = z
   .object({ sourceSha256: sourceSha256Schema })
   .strict();
+const receiptLookupSchema = z.object({
+  sources: z.array(z.object({ source: z.unknown(), sourceSha256: sourceSha256Schema }).strict())
+    .min(1).max(ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT),
+}).strict();
 const verifySchema = z
   .object({
     sourceSha256: sourceSha256Schema,
@@ -322,6 +329,81 @@ export async function registerOriginalMediaCustodyRoutes(
     };
     // Read an existing acknowledgement without creating an object or calling it
     // fresh proof. Retirement must subsequently challenge its exact generation.
+    routes.post(
+      "/api/sync/v1/progressive-executions/:executionId/original-media/upload/receipts",
+      { bodyLimit: 16 * 1024, onRequest: guard("push") },
+      async (req, reply) => {
+        const owner = owners.get(req);
+        if (!owner) return;
+        const params = z.object({ executionId: z.string().uuid() }).strict().safeParse(req.params);
+        const request = receiptLookupSchema.safeParse(req.body);
+        let sources: OriginalMediaSource[];
+        try {
+          if (!params.success || !request.success || !emptyQuerySchema.safeParse(req.query).success)
+            throw Error("Invalid lookup");
+          sources = request.data.sources.map(({ source, sourceSha256 }) => {
+            const s = originalMediaSource(source);
+            if (s.executionId !== params.data.executionId || s.solverId !== owner.id ||
+                s.sourceInstanceId !== owner.instanceId || analysisContentHash(s) !== sourceSha256)
+              throw Error("Foreign lookup");
+            return s;
+          });
+          if (new Set(sources.map(s => s.mediaId)).size !== sources.length ||
+              new Set(sources.map(s => s.path)).size !== sources.length)
+            throw Error("Duplicate lookup");
+        } catch {
+          return reply.code(400).send({ error: "Exact distinct original media sources are required" });
+        }
+        type Item = { sourceSha256: string; status: 200; receipt: OriginalMediaCustodyReceipt } |
+          { sourceSha256: string; status: 409 | 503 };
+        try {
+          const items = await withMediaRequest(req, reply, async signal => {
+            const items: Item[] = [];
+            const groups = new Map<string, { source: OriginalMediaSource; index: number }[]>();
+            for (const source of sources) {
+              signal.throwIfAborted();
+              const index = items.length, sourceSha256 = analysisContentHash(source);
+              // A missing/conflicting binding is never fresh proof or permission
+              // to create. Only the normal create-only PUT can decide that.
+              items.push({ sourceSha256, status: 409 });
+              try {
+                const receipt = await exactReceipt(owner, source);
+                items[index] = { sourceSha256, status: 200, receipt };
+                const key = proofBinding(source), group = groups.get(key) ?? [];
+                group.push({ source, index });
+                groups.set(key, group);
+              } catch (error) {
+                if (!(error instanceof OriginalMediaCustodyConflict)) throw error;
+              }
+            }
+            // Share only the exact signed point's validation. Every distinct
+            // point reacquires its own current owner/report locks. No transaction
+            // spans another point, cloud IO, or the response transfer.
+            for (const group of groups.values()) {
+              signal.throwIfAborted();
+              const source = group[0]!.source;
+              try {
+                const prepared = await prepareOriginalMediaCustody(access.db, owner, source);
+                await locked(owner, source, prepared, async () => {}, signal);
+              } catch (error) {
+                signal.throwIfAborted();
+                const status = error instanceof OriginalMediaCustodyConflict ? 409 : 503;
+                for (const { index } of group) items[index] = { sourceSha256: items[index]!.sourceSha256, status };
+              }
+            }
+            signal.throwIfAborted();
+            return items;
+          });
+          const response = { version: 1, items };
+          // Retain the single-receipt client's existing response ceiling.
+          if (Buffer.byteLength(JSON.stringify(response)) > 16 * 1024)
+            return reply.code(413).send({ error: "Original media receipts exceed the byte limit" });
+          return reply.send(response);
+        } catch (error) {
+          return fail(reply, error);
+        }
+      },
+    );
     routes.get(
       route + "/receipt",
       { onRequest: guard("fetch") },
