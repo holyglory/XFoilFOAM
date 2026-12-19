@@ -146,12 +146,16 @@ and selected receipts separately, plus the exhaustive registered selected-row
 inventory. The native peer requires all signed originals and every registered
 selected rendition, verifies each file's own SHA/size/CRC and pinned object, and
 includes both sets in its physical plan. Old helpers reject this distinct kind.
-Both sets share the existing eight-file/1-GiB preparation turn. The unregistered
-native original roster is preflighted before transfer. Durable retirement authority
-pins both receipt sets. Recovery only reads and freshly challenges those same
-sources and generations; it cannot create missing custody or substitute another
-scale. Missing native files, changed aggregate/owner/epoch, unknown paths,
-conflicting refs or an unspent checkpoint continue to hold the job.
+Both sets use the existing eight-file/1-GiB preparation turn by default. The
+narrow ordinary dual-media path may use at most eight consecutive serial waves
+when every missing native source is `image/png` and at most 256 KiB: 64 files and
+16 MiB total in one invocation. Selected renditions, videos, larger images and
+mixed native rosters keep the eight-file/1-GiB bound. The unregistered native
+original roster is preflighted before transfer. Durable retirement authority pins
+both receipt sets. Recovery only reads and freshly challenges those same sources
+and generations; it cannot create missing custody or substitute another scale.
+Missing native files, changed aggregate/owner/epoch, unknown paths, conflicting
+refs or an unspent checkpoint continue to hold the job.
 
 Completed RANS retirement additionally requires the exact selected result and
 attempt IDs to belong to this execution and case, typed accepted/converged
