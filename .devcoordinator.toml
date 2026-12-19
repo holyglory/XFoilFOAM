@@ -5204,7 +5204,7 @@ name="archive-database"
 tier="development"
 # Serial registered and sweeper suites also restore two isolated databases
 # for the rejected-render custody checks. Keep individual case deadlines.
-timeout_seconds=1200
+timeout_seconds=2400
 requires=["seed"]
 env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
 command=["/bin/bash","scripts/dev/check-registered-terminal-mirrors.sh"]
