@@ -4054,7 +4054,7 @@ timeout_seconds = 300
 
 [deployment.thermophysics-check.component.inspection]
 type = "compose"
-env = { COMPOSE_PROGRESS = "plain", BUILDKIT_PROGRESS = "plain" }
+env={COMPOSE_PROGRESS="plain",BUILDKIT_PROGRESS="plain"}
 files = ["compose.thermophysics-check.yml"]
 services = ["artifacts","inspection","subsonic","transonic","mach2","mach3"]
 finite_services = ["inspection","subsonic","transonic","mach2","mach3"]
@@ -4065,7 +4065,7 @@ timeout_seconds = 900
 
 [deployment.progressive-numerics.component.numerics]
 type = "compose"
-env = { COMPOSE_PROGRESS = "quiet" }
+env={COMPOSE_PROGRESS="quiet"}
 files = ["compose.progressive-numerics.yml"]
 services = ["artifacts","mach3-production-baseline"]
 finite_services = ["mach3-production-baseline"]
@@ -4126,7 +4126,7 @@ name = "native-ag24"
 tier = "development"
 requires = ["native-seed","preview-ready"]
 timeout_seconds = 2100
-env = { PROGRESSIVE_LIVE_SPEED_MPS = "30", PROGRESSIVE_LIVE_ENGINE_DEPLOYMENT = "progressive-engine" }
+env={PROGRESSIVE_LIVE_SPEED_MPS="30",PROGRESSIVE_LIVE_ENGINE_DEPLOYMENT="progressive-engine"}
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","node","--import","tsx","src/verify-progressive-live.ts"]
 retained_artifacts = [{ name = "real-native-ag24", path = ".codex-artifacts/progressive-live-30", max_bytes = 10485760 }]
 [[test.progressive-preview-recovery.check]]
@@ -4143,7 +4143,7 @@ name = "fixture-import"
 tier = "development"
 requires = ["preview-ready","native-ag24"]
 timeout_seconds = 600
-env = { PROGRESSIVE_PREVIEW_NATIVE_REPORT = ".codex-artifacts/progressive-live-30/report.json" }
+env={PROGRESSIVE_PREVIEW_NATIVE_REPORT=".codex-artifacts/progressive-live-30/report.json"}
 command = ["node","--import","tsx","scripts/dev/restore-progressive-preview-fixture.mjs"]
 retained_artifacts = [{ name = "native-fixture-recovery", path = ".codex-artifacts/preview-fixture-recovery", max_bytes = 1048576 }]
 [[test.progressive-preview-recovery.check]]
@@ -4791,7 +4791,7 @@ command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","typecheck"]
 
 [test.checkpoint-placement-contracts]
 timeout_seconds = 120
-env = { PYTHONPATH = "src:.", PYTHONDONTWRITEBYTECODE = "1" }
+env={PYTHONPATH="src:.",PYTHONDONTWRITEBYTECODE="1"}
 [[test.checkpoint-placement-contracts.check]]
 name = "contracts"
 tier = "development"
@@ -4799,7 +4799,7 @@ command = [".venv/bin/python","-m","pytest","tests/test_mpi_binding_experiment.p
 
 [test.checkpoint-placement]
 timeout_seconds = 1800
-env = { PYTHONPATH = "src:.", PYTHONDONTWRITEBYTECODE = "1" }
+env={PYTHONPATH="src:.",PYTHONDONTWRITEBYTECODE="1"}
 [[test.checkpoint-placement.check]]
 name = "inputs"
 tier = "development"
@@ -4880,7 +4880,7 @@ timeout_seconds = 1200
 
 [test.checkpoint-rank-count]
 timeout_seconds = 1800
-env = { PYTHONPATH = "src:.", PYTHONDONTWRITEBYTECODE = "1", CHECKPOINT_EXPERIMENT = "serial-mpi" }
+env={PYTHONPATH="src:.",PYTHONDONTWRITEBYTECODE="1",CHECKPOINT_EXPERIMENT="serial-mpi"}
 [[test.checkpoint-rank-count.check]]
 name = "inputs"
 tier = "development"
@@ -4951,42 +4951,42 @@ tier = "development"
 timeout_seconds = 300
 requires = ["workspace"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-remote-report.test.ts","test/progressive-remote-execution.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.ingestion-recovery-final.check]]
 name = "retention-contract"
 tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-report-retention.test.ts","test/progressive-attempt-selection.test.ts","test/progressive-precise-attempt-selection.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.ingestion-recovery-final.check]]
 name = "report-progress-poll-services"
 tier = "development"
 timeout_seconds = 600
 requires = ["schema"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-report-service.test.ts","test/progressive-hub-progress-service.test.ts","test/progressive-remote-progress-lock.test.ts","test/progressive-remote-progress-policy.test.ts","test/progressive-remote-admission-lock.test.ts","test/progressive-service.test.ts","test/progressive-restart-retention.test.ts","test/service-lifecycle.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.ingestion-recovery-final.check]]
 name = "sweeper-retention"
 tier = "development"
 timeout_seconds = 900
 requires = ["schema"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/retention.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.ingestion-recovery-final.check]]
 name = "progress-selection-regressions"
 tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-delivery-selection.test.ts","test/progressive-staging-selection.test.ts","test/progressive-publication-selection.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.ingestion-recovery-final.check]]
 name = "settlement-campaign-regressions"
 tier = "development"
 timeout_seconds = 1200
 requires = ["seed"]
 command=["/bin/bash","scripts/dev/narrow-check.sh","settlement-campaigns"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
 [[test.ingestion-recovery-final.check]]
 name = "campaign-lock-order-and-guards"
@@ -4994,8 +4994,8 @@ tier = "development"
 timeout_seconds = 1200
 requires = ["seed"]
 command=["/bin/bash","scripts/dev/narrow-check.sh","campaign-lock-order-final"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
-env = { XFOILFOAM_PYTHON = "/home/holyglory/XFoilFOAM/.venv/bin/python" }
+diagnostic_sources=[{format="junit",path="report.xml"}]
+env={XFOILFOAM_PYTHON="/home/holyglory/XFoilFOAM/.venv/bin/python"}
 resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
 [[test.ingestion-recovery-final.check]]
 name = "old-source-lock-regressions"
@@ -5010,19 +5010,19 @@ name = "maintenance-contracts"
 tier = "development"
 timeout_seconds = 1800
 command = ["/bin/bash","-c","exec /home/holyglory/XFoilFOAM/.venv/bin/python -m pytest tests/test_deploy_sweeper_state.py tests/test_deployment_env_preflight.py tests/test_deployment_source_promotion.py tests/test_deployment_storage_prune.py -q --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/maintenance.xml\""]
-env = { PYTHONPATH = "src:.", PYTHONDONTWRITEBYTECODE = "1" }
-diagnostic_sources = [{ format = "junit", path = "maintenance.xml" }]
+env={PYTHONPATH="src:.",PYTHONDONTWRITEBYTECODE="1"}
+diagnostic_sources=[{format="junit",path="maintenance.xml"}]
 
 [test.march-checkpoint]
 timeout_seconds = 600
-env = { PYTHONPATH = ".", PYTHONDONTWRITEBYTECODE = "1" }
+env={PYTHONPATH=".",PYTHONDONTWRITEBYTECODE="1"}
 [[test.march-checkpoint.check]]
 name = "contracts"
 tier = "development"
 timeout_seconds = 120
 command = ["/bin/bash","-c","exec .venv/bin/python -m pytest tests/test_march_guard.py tests/test_solver_budget.py tests/test_targeted_urans_warmstart.py tests/test_frame_track.py -q --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/march.xml\""]
-env = { PYTHONPATH = "src:." }
-diagnostic_sources = [{ format = "junit", path = "march.xml" }]
+env={PYTHONPATH="src:."}
+diagnostic_sources=[{format="junit",path="march.xml"}]
 [[test.march-checkpoint.check]]
 name = "inputs"
 tier = "development"
@@ -5099,14 +5099,14 @@ tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-report-retention.test.ts","test/progressive-remote-report.test.ts","test/progressive-delivery-selection.test.ts","test/progressive-staging-selection.test.ts","test/progressive-publication-selection.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-payloads.check]]
 name = "reset-classification"
 tier = "development"
 timeout_seconds = 120
 requires = ["workspace"]
 command = ["/bin/bash","-c","exec /home/holyglory/XFoilFOAM/.venv/bin/python -m pytest tests/test_solver_domain_reset.py -q --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/reset.xml\""]
-diagnostic_sources = [{ format = "junit", path = "reset.xml" }]
+diagnostic_sources=[{format="junit",path="reset.xml"}]
 [[test.progressive-report-payloads.check]]
 name = "fixture-types"
 tier = "development"
@@ -5133,7 +5133,7 @@ tier = "development"
 timeout_seconds = 900
 requires = ["activate-normalized-writes"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 resources = [{ kind = "database", id = "progressive-report-protocol-fixtures", access = "exclusive" }]
 [[test.progressive-report-payloads.check]]
 name = "normalized-api"
@@ -5141,7 +5141,7 @@ tier = "development"
 timeout_seconds = 900
 requires = ["activate-normalized-writes"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/catalog.test.ts","-t","gates sync API status and claims"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 resources = [{ kind = "database", id = "progressive-report-protocol-fixtures", access = "exclusive" }]
 [[test.progressive-report-payloads.check]]
 name = "inline-proof"
@@ -5155,7 +5155,7 @@ tier = "development"
 timeout_seconds = 120
 requires = ["workspace"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-remote-progress-lock.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.progressive-report-archive]
 # The complete deadline includes host admission.
@@ -5491,13 +5491,13 @@ tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/attempt-evidence-settlement.test.ts","test/attempt-evidence-archive.test.ts","test/attempt-evidence-gcs.test.ts"]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.attempt-history-settlement.check]]
 name = "reset-classification"
 tier = "development"
 timeout_seconds = 120
 command = ["/bin/bash","-c","exec /home/holyglory/XFoilFOAM/.venv/bin/python -m pytest tests/test_solver_domain_reset.py -q --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/reset.xml\""]
-diagnostic_sources = [{ format = "junit", path = "reset.xml" }]
+diagnostic_sources=[{format="junit",path="reset.xml"}]
 
 [test.hz-point-histories]
 # The complete deadline includes shared-host admission between checks.
@@ -5528,7 +5528,7 @@ name = "hz-storage"
 tier = "development"
 timeout_seconds = 300
 requires = ["schema"]
-env = { VITEST_PURE_REDUCER_TEST = "1" }
+env={VITEST_PURE_REDUCER_TEST="1"}
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/hz-point-history-storage.test.ts","test/hz-point-history-protocol.test.ts"]
 [[test.hz-point-histories.check]]
 name = "hz-api"
@@ -5548,16 +5548,16 @@ user = "aerodb"
 name = "rewrite-and-restore"
 tier = "development"
 timeout_seconds = 360
-env = { HZ_REPORT_REWRITE_DISPOSABLE = "1", PYTHONDONTWRITEBYTECODE = "1" }
+env={HZ_REPORT_REWRITE_DISPOSABLE="1",PYTHONDONTWRITEBYTECODE="1"}
 command = ["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -v tests/test_hz_worker_report_rewrite.py --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
-diagnostic_sources = [{ format = "junit", path = "report.xml" }]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.hz-worker-report-rewrite.check]]
 name = "existing-hub-lifecycle"
 tier = "development"
 timeout_seconds = 360
-env = { PYTHONDONTWRITEBYTECODE = "1" }
+env={PYTHONDONTWRITEBYTECODE="1"}
 command = ["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest -q tests/test_deploy_sweeper_state.py -k compaction --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/hub.xml\""]
-diagnostic_sources = [{ format = "junit", path = "hub.xml" }]
+diagnostic_sources=[{format="junit",path="hub.xml"}]
 
 [test.closed-file-reverification]
 timeout_seconds = 1800
@@ -5610,7 +5610,7 @@ user="aerodb"
 [[test.cancelled-v1.check]]
 name="proof"
 tier="development"
-timeout_seconds=900
+timeout_seconds=1200
 command=["/bin/sh","scripts/dev/check-cancelled-v1.sh"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
@@ -5843,7 +5843,7 @@ timeout_seconds = 90
 [[test.campaign-stage-preview.check]]
 name = "authenticated-stage-reads"
 tier = "development"
-command = ["node","scripts/dev/verify-campaign-stage-fixture.mjs"]
+command=["node","scripts/dev/verify-campaign-stage-fixture.mjs"]
 
 # Isolated measurement only. The capture step supplies the private binary PG corpus.
 [test.hz-worker-rewrite-cost]
@@ -5863,13 +5863,13 @@ name = "schema"
 tier = "development"
 requires = ["workspace"]
 timeout_seconds = 360
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.hz-worker-rewrite-cost.check]]
 name = "full-rewrites"
 tier = "development"
 requires = ["schema"]
 timeout_seconds = 3000
-env = { HZ_REWRITE_COST_DISPOSABLE = "1", PYTHONDONTWRITEBYTECODE = "1" }
+env={HZ_REWRITE_COST_DISPOSABLE="1",PYTHONDONTWRITEBYTECODE="1"}
 command=["python3","-B","tests/fixtures/hz-rewrite/rehearse_cost.py","--corpus",".codex-artifacts/hz-rewrite-cost-corpus","--output",".codex-artifacts/hz-rewrite-cost-result/summary.json"]
 retained_artifacts = [{ name = "full-rewrite-cost", path = ".codex-artifacts/hz-rewrite-cost-result", max_bytes = 4194304 }]
 
@@ -5890,13 +5890,13 @@ name = "schema"
 tier = "development"
 requires = ["workspace"]
 timeout_seconds = 360
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.hz-worker-toast-cost.check]]
 name = "toast-rewrites"
 tier = "development"
 requires = ["schema"]
 timeout_seconds = 3000
-env = { HZ_REWRITE_COST_DISPOSABLE = "1", PYTHONDONTWRITEBYTECODE = "1" }
+env={HZ_REWRITE_COST_DISPOSABLE="1",PYTHONDONTWRITEBYTECODE="1"}
 command=["python3","-B","tests/fixtures/hz-rewrite/rehearse_cost.py","--corpus",".codex-artifacts/hz-rewrite-cost-corpus","--output",".codex-artifacts/hz-toast-rewrite-cost-result/summary.json","--toast-only","--copies","32"]
 retained_artifacts = [{ name = "full-rewrite-cost", path = ".codex-artifacts/hz-toast-rewrite-cost-result", max_bytes = 4194304 }]
 
@@ -5917,7 +5917,7 @@ name = "schema"
 tier = "development"
 requires = ["workspace"]
 timeout_seconds = 180
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.worker-staging-key-rollout.check]]
 name = "concurrent-backfill"
 tier = "development"
@@ -5935,7 +5935,7 @@ name = "workload-to-storage"
 tier = "development"
 requires = ["workspace"]
 timeout_seconds = 240
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1", WORKER_STAGING_KEYS_ACCEPTANCE="1", NODE_ENV="test" }
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1",WORKER_STAGING_KEYS_ACCEPTANCE="1",NODE_ENV="test"}
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-report-archive.test.ts","-t","one registered worker workload through tracking, storage and rollback","--reporter=default"]
 retained_artifacts = [{ name = "staging-key-workload", path = ".codex-artifacts/worker-staging-key-workload", max_bytes = 524288 }]
 [[test.worker-staging-key-rollout.check]]
@@ -5943,7 +5943,7 @@ name = "seed-regressions"
 tier = "development"
 requires = ["schema"]
 timeout_seconds = 180
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
 [[test.worker-staging-key-rollout.check]]
 name = "retention-and-delivery"
 tier = "development"
@@ -5956,19 +5956,19 @@ name = "archive-readers"
 tier = "development"
 requires = ["seed-regressions"]
 timeout_seconds = 240
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1", NODE_ENV="test" }
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1",NODE_ENV="test"}
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-report-archive.test.ts","--reporter=default"]
 [[test.worker-staging-key-rollout.check]]
 name = "release-identity"
 tier = "development"
 timeout_seconds = 45
-command = ["/usr/bin/python3","-B","tests/test_worker_staging_key_release.py"]
+command=["/usr/bin/python3","-B","tests/test_worker_staging_key_release.py"]
 [[test.worker-staging-key-rollout.check]]
 name = "workspace-types"
 tier = "development"
 requires = ["workspace"]
 timeout_seconds = 300
-command = ["/usr/bin/corepack","pnpm","-r","typecheck"]
+command=["/usr/bin/corepack","pnpm","-r","typecheck"]
 
 [test.shared-report-daemon]
 timeout_seconds = 1100
@@ -5985,24 +5985,24 @@ command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scri
 name = "schema"
 tier = "development"
 requires = ["workspace"]
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.shared-report-daemon.check]]
 name = "seed"
 tier = "development"
 requires = ["schema"]
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
 [[test.shared-report-daemon.check]]
 name = "recurring-service"
 tier = "development"
 timeout_seconds = 360
 requires = ["seed"]
-env = { PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1", NODE_ENV="test", AIRFOILFOAM_DEPLOYMENT_ROLE="hub", AIRFOILFOAM_EVIDENCE_BUCKET="shared-fixture", LOG_LEVEL="error" }
+env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1",NODE_ENV="test",AIRFOILFOAM_DEPLOYMENT_ROLE="hub",AIRFOILFOAM_EVIDENCE_BUCKET="shared-fixture",LOG_LEVEL="error"}
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/shared-stopped-report-service.test.ts"]
 [[test.shared-report-daemon.check]]
 name = "types"
 tier = "development"
 requires = ["workspace"]
-command = ["/usr/bin/corepack","pnpm","-r","typecheck"]
+command=["/usr/bin/corepack","pnpm","-r","typecheck"]
 [[test.shared-report-daemon.check]]
 name = "transport"
 tier = "development"
@@ -6015,7 +6015,7 @@ timeout_seconds = 28800
 name = "installed-sweeper-image"
 tier = "development"
 timeout_seconds = 1800
-command = ["/bin/bash","scripts/dev/verify-sweeper-retention-image.sh"]
+command=["/bin/bash","scripts/dev/verify-sweeper-retention-image.sh"]
 
 # Separate Postgres per case. No deployment or publication step.
 [test.stalled-campaign-recovery]
@@ -6111,32 +6111,32 @@ diagnostic_sources=[{format="junit",path="report.xml"},{format="junit",path="cov
 # Private diagnostic only: two real starts, never a completed/published polar.
 [test.goe324-precalc]
 timeout_seconds = 28800
-env = { PYTHONDONTWRITEBYTECODE = "1", GOE324_PRECALC_INPUT = "/mnt/build-storage/codex/xfoilfoam-verification/goe324-20261215-5bwRKs6B" }
+env={PYTHONDONTWRITEBYTECODE="1",GOE324_PRECALC_INPUT="/mnt/build-storage/codex/xfoilfoam-verification/goe324-20261215-5bwRKs6B"}
 [[test.goe324-precalc.check]]
 name = "goe324-authenticated-candidate"
 tier = "development"
 phase = "fixture"
 timeout_seconds = 180
-command = ["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","prepare"]
+command=["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","prepare"]
 [[test.goe324-precalc.check]]
 name = "goe324-native-transient-starts"
 tier = "development"
 requires = ["goe324-authenticated-candidate"]
 timeout_seconds = 4200
-command = ["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","apply"]
+command=["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","apply"]
 [[test.goe324-precalc.check]]
 name = "goe324-source-and-startup-proof"
 tier = "development"
 requires = ["goe324-native-transient-starts"]
 timeout_seconds = 120
-command = ["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","verify"]
+command=["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","verify"]
 [[test.goe324-precalc.check]]
 name = "goe324-owned-runtime-cleanup"
 tier = "development"
 phase = "cleanup"
 after = ["goe324-authenticated-candidate","goe324-native-transient-starts","goe324-source-and-startup-proof"]
 timeout_seconds = 180
-command = ["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","cleanup"]
+command=["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","cleanup"]
 
 # Retention succeeds independently of startup; failures above remain failures.
 [[test.goe324-precalc.check]]
@@ -6145,10 +6145,10 @@ tier = "development"
 requires = ["goe324-authenticated-candidate"]
 after = ["goe324-owned-runtime-cleanup"]
 timeout_seconds = 120
-command = ["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","collect"]
+command=["/usr/bin/python3","-B","scripts/dev/verify-goe324-precalc.py","collect"]
 retained_artifacts = [
-  { name = "goe324-native-startup", path = ".codex-artifacts/goe324-precalc-private/output", max_bytes = 1073741824 },
-  { name = "goe324-source-and-cleanup", path = ".codex-artifacts/goe324-precalc-private/receipt", max_bytes = 16777216 },
+  {name="goe324-native-startup",path=".codex-artifacts/goe324-precalc-private/output",max_bytes=1073741824},
+  {name="goe324-source-and-cleanup",path=".codex-artifacts/goe324-precalc-private/receipt",max_bytes=16777216},
 ]
 
 [deployment.goe324-precalc-private]
@@ -6320,4 +6320,15 @@ requires=["python-dependencies"]
 timeout_seconds=900
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1",npm_config_offline="true",COREPACK_ENABLE_NETWORK="0"}
 command=["/bin/bash","-c","exec .venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- .venv/bin/python -m pytest -q tests/test_retention.py -k 'fast_v2 or obsolete_generation' --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[test.cancelled-terminal.postgres]
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
+[[test.cancelled-terminal.check]]
+name="proof"
+tier="development"
+timeout_seconds=540
+command=["/bin/sh","scripts/dev/check-cancelled-v1.sh","terminal_failed_point","-vv","-o","faulthandler_timeout=90"]
 diagnostic_sources=[{format="junit",path="report.xml"}]

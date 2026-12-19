@@ -13,6 +13,7 @@ import collections
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,23 @@ DIAGNOSTIC_MAX_COPIES = 128
 DIAGNOSTIC_MAX_FIELDS = 64
 STAGE = ".retiring-" + RELEASE
 JOURNAL = STAGE + ".json"
+TERMINAL_HISTORY_MAX_SAMPLES = 2000
+TERMINAL_HISTORY_SOURCE_SAMPLE_CAP = 1_000_000
+TERMINAL_EMPTY_MEDIA_SHA256 = "09d66b249b30a78740904f87a29f1087be2d7649b01bca4fec798c37fc4616a0"
+MISSING_FRAME_TRACK = {"missing": True, "stationary": False, "periods_retained": None,
+                       "reason": "engine shipped no frame_track for a shedding URANS point"}
+COMPACT_TERMINAL_HEADER_KEYS = frozenset((
+    "archivedReport", "assignmentSignature", "executionId", "promiseId", "result", "sequence",
+    "solverId", "status", "stopProof", "version"))
+COMPACT_TERMINAL_STATUS_KEYS = frozenset(("job_id", "state", "total_cases", "completed_cases",
+                                          "updated_at", "message"))
+CLOSED_TERMINAL_STATUS_KEYS = frozenset("""phase state engine job_id task_id queued_at started_at updated_at
+    active_pids total_cases active_solver active_aoa_deg execution_pool completed_cases cpu_tokens_held
+    active_case_slug last_progress_at phase_started_at requested_engine cpu_tokens_waiting failure_disposition
+    solver_budget_error mesh_recovery_version requested_execution_pool continuation_failure_kind""".split())
+TERMINAL_FORCE_HISTORY_KEYS = frozenset((
+    "t", "cl", "cd", "cm", "shedding_freq_hz", "samples", "period_s", "retained_cycles",
+    "window_start", "window_end", "source_start_time"))
 DIAGNOSTIC_POINT_FIELDS = frozenset("""solver_budget solver_active_seconds case_slug continuation_transient_subdir
     aoa_deg cl cd cm cl_cd cl_std cd_std cm_std unsteady converged final_residual iterations y_plus_avg y_plus_max
     n_cells first_order_fallback images strouhal video mean_images force_history frame_track urans_cycle_certificate
@@ -209,6 +227,31 @@ def diagnostic_attempt_json(a):
             f"jsonb_build_object('qualityWarnings',to_jsonb({a}.quality_warnings)))")
 
 
+def terminal_attempt_json(a, read_only=False):
+    # Keep the original compact body and expand the established short-facts
+    # protocol through its installed PostgreSQL reader, never a Python codec.
+    return diagnostic_attempt_json(a) + f""" || CASE WHEN {a}.evidence_archive_id IS NULL THEN '{{}}'::jsonb
+        ELSE jsonb_build_object('evidenceArchiveId',{a}.evidence_archive_id,
+          'evidenceStorageEventId',{a}.evidence_storage_event_id,'historyStorage',(
+          SELECT jsonb_build_object('compactText',{a}.evidence_payload::text,
+            'archive',jsonb_build_object('id',ar.id,'attempt',ar.result_attempt_id,'result',ar.result_id,
+              'job',ar.sim_job_id,'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,
+              'bucket',ar.bucket,'key',ar.object_key,'generation',ar.generation,'crc',ar.crc32c,
+              'sha',ar.stored_sha256,'size',ar.stored_byte_size),
+            'projection',attempt_evidence_expand_projection(hp.projection,
+              jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))),
+            'event',jsonb_build_object('id',ev.id,'archive',ev.archive_id,'attempt',ev.result_attempt_id,
+              'action',ev.action,'completed',ev.completed))
+          FROM attempt_evidence_archives ar JOIN attempt_evidence_history_projections hp
+            ON hp.archive_id=ar.id AND hp.result_attempt_id=ar.result_attempt_id
+          JOIN attempt_evidence_storage_events ev ON ev.id={a}.evidence_storage_event_id
+            AND ev.archive_id=ar.id AND ev.result_attempt_id=ar.result_attempt_id
+          WHERE ar.id={a}.evidence_archive_id AND ar.result_attempt_id={a}.id
+            AND ar.result_id IS NOT DISTINCT FROM {a}.result_id AND ar.sim_job_id={a}.sim_job_id
+            AND ar.verified_at IS NOT NULL AND ev.completed AND ev.action='shorten'
+          {"" if read_only else "FOR SHARE OF ar,hp,ev NOWAIT"})) END"""
+
+
 def released_cell_quarantine_sql(a):
     # A released-cell warning is valid only when the exact failed attempt was
     # retained as noncurrent history after the canonical cell stayed with a
@@ -276,9 +319,472 @@ def disjoint_diagnostics_sql(*, hard_solver_only=False):
                 AND s.sequence=d.sequence AND s.point_content_signature=d.point_content_signature)<>1))"""
 
 
-def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None):
+def terminal_failed_attempt_guard():
+    """The explicit terminal-failure mode owns exactly one extra failed point.
+
+    The normal retirement query deliberately keeps the exact completed-case
+    equality below. This guard is only used by the named opt-in mode and does
+    not change a job counter or admit any successful, valid, media-bearing, or
+    duplicate attempt. JSON null is absence only in this predicate; the full
+    signed and persisted projections still compare their original values.
+    """
+    return """j.total_cases>j.completed_cases
+        AND (SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)=j.completed_cases+1
+        AND NOT EXISTS (SELECT FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND (
+            a.status IS DISTINCT FROM 'failed' OR a.valid_for_polar IS NOT FALSE
+            OR a.converged IS NOT FALSE OR a.engine_job_id IS DISTINCT FROM j.id::text
+            OR a.evidence_payload->>'error' IS NULL
+            OR a.evidence_payload->>'steady_history' IS NOT NULL
+            OR (NULLIF(a.evidence_payload->'frame_track','null'::jsonb) IS NOT NULL
+                AND a.evidence_payload->'frame_track' IS DISTINCT FROM
+                  '{"missing":true,"stationary":false,"periods_retained":null,"reason":"engine shipped no frame_track for a shedding URANS point"}'::jsonb)
+            OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
+            OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id)))"""
+
+
+def terminal_report_sql(pairs, hub, *, read_only=False):
+    """Read the exact immutable latest report for terminal-failed-point mode."""
+    prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
+    archive = """jsonb_build_object('bucket',b.bucket,'objectKey',b.object_key,'generation',b.generation,
+            'mimeType',b.mime_type,'compression',b.compression,'archiveFormat',b.archive_format,
+            'storedSha256',b.stored_sha256,'storedByteSize',b.stored_byte_size,'crc32c',b.crc32c,
+            'memberCount',b.member_count,'firstSequence',b.first_sequence,'lastSequence',b.last_sequence,
+            'sourceKind',b.source_kind,'memberKind','report','executionId',j.id::text,
+            'sequence',latest.sequence,'signature',latest.content_signature,
+            'reportSha256',m.report_sha256,'reportByteSize',m.report_byte_size)"""
+    if hub:
+        return prefix + f"""
+        SELECT j.id,jsonb_build_object(
+            'sequence',latest.sequence,'contentSignature',latest.content_signature,
+            'member',m.report_sha256,'memberSize',m.report_byte_size,'acknowledged',true,
+            'sourceKind','remote','solverId',p.registered_solver_id::text,'promiseId',p.id::text,
+            'assignmentSignature',c.signature,'envelope',d.envelope,'archiveIdentity',{archive},
+            'jobTotalCases',j.total_cases,
+            'dbStatus',jsonb_build_object('jobId',j.id::text,'status',j.status,'engineState',j.engine_state,
+                'completedCases',j.completed_cases,'totalCases',j.total_cases),
+            'report',resolve_progressive_report(to_jsonb(latest)))
+        FROM chosen c JOIN sim_jobs j ON j.id=c.id
+        JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id AND d.content_signature=c.signature
+        JOIN sync_sweep_promises p ON p.id=d.promise_id
+        JOIN LATERAL (SELECT r.* FROM progressive_remote_reports r
+            WHERE r.sim_job_id=j.id ORDER BY r.sequence DESC LIMIT 1) latest ON true
+        JOIN progressive_report_archive_bundles b ON b.id=latest.archive_bundle_id
+            AND b.sim_job_id=j.id AND b.source_kind='remote' AND b.verified_at IS NOT NULL
+        JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.source_kind='remote'
+            AND m.sim_job_id=j.id AND m.member_kind='report' AND m.sequence=latest.sequence
+            AND m.content_signature=latest.content_signature
+        WHERE latest.archived_at IS NOT NULL
+          AND latest.report->>'executionId'=j.id::text
+          AND latest.report->>'assignmentSignature'=c.signature
+          AND b.compression='gzip' AND b.archive_format='jsonl'
+        ORDER BY j.id {"" if read_only else "FOR SHARE OF j,latest,b,m NOWAIT"}"""
+    return prefix + f"""
+        SELECT j.id,jsonb_build_object(
+            'sequence',latest.sequence,'contentSignature',latest.content_signature,
+            'member',m.report_sha256,'memberSize',m.report_byte_size,
+            'acknowledged',latest.acknowledged_at IS NOT NULL,'sourceKind','worker',
+            'solverId',p.registered_solver_id::text,'promiseId',p.id::text,
+            'assignmentSignature',c.signature,'envelope',j.request_payload->'remoteProgressiveExecution',
+            'archiveIdentity',{archive},'jobTotalCases',j.total_cases,
+            'dbStatus',jsonb_build_object('jobId',j.id::text,'status',j.status,'engineState',j.engine_state,
+                'completedCases',j.completed_cases,'totalCases',j.total_cases),
+            'report',resolve_progressive_report(to_jsonb(latest)))
+        FROM chosen c JOIN sim_jobs j ON j.id=c.id
+        JOIN sync_sweep_promises p ON p.id=(j.request_payload->>'syncPromiseId')::uuid
+        JOIN LATERAL (SELECT w.* FROM progressive_worker_reports w
+            WHERE w.sim_job_id=j.id ORDER BY w.sequence DESC LIMIT 1) latest ON true
+        JOIN progressive_report_archive_bundles b ON b.id=latest.archive_bundle_id
+            AND b.sim_job_id=j.id AND b.source_kind='worker' AND b.verified_at IS NOT NULL
+        JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.source_kind='worker'
+            AND m.sim_job_id=j.id AND m.member_kind='report' AND m.sequence=latest.sequence
+            AND m.content_signature=latest.content_signature
+        WHERE latest.acknowledged_at IS NOT NULL
+          AND latest.assignment_signature=c.signature
+          AND latest.report->>'executionId'=j.id::text
+          AND b.compression='gzip' AND b.archive_format='jsonl'
+        ORDER BY j.id {"" if read_only else "FOR SHARE OF j,latest,b,m NOWAIT"}"""
+
+
+def terminal_failed_report_summary(proof):
+    require(type(proof) is dict and type(proof.get("archiveIdentity")) is dict,
+            "terminal report proof")
+    archive = proof["archiveIdentity"]
+    return {"sequence": proof.get("sequence"), "contentSignature": proof.get("contentSignature"),
+            "member": proof.get("member"), "memberSize": proof.get("memberSize"),
+            "sourceKind": proof.get("sourceKind"), "archiveSha256": archive.get("storedSha256"),
+            "archiveByteSize": archive.get("storedByteSize"),
+            "reportSha256": archive.get("reportSha256"), "reportByteSize": archive.get("reportByteSize")}
+
+
+def _finite_terminal_number(value):
+    return type(value) in (int, float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _validate_terminal_force_history(history):
+    require(type(history) is dict and set(history) <= TERMINAL_FORCE_HISTORY_KEYS,
+            "terminal force history keys")
+    for key in ("t", "cl", "cd", "cm"):
+        require(type(history.get(key)) is list and 0 < len(history[key]) <= TERMINAL_HISTORY_MAX_SAMPLES
+                and all(_finite_terminal_number(value) for value in history[key]),
+                "terminal force history samples")
+    length = len(history["t"])
+    require(all(len(history[key]) == length for key in ("cl", "cd", "cm"))
+            and all(history["t"][index + 1] > history["t"][index] for index in range(length - 1)),
+            "terminal force history alignment")
+    for key, value in history.items():
+        if key in ("t", "cl", "cd", "cm"):
+            continue
+        if key == "samples":
+            require(type(value) is int and 0 < value <= TERMINAL_HISTORY_SOURCE_SAMPLE_CAP
+                    and value >= length, "terminal force history sample count")
+        elif value is not None:
+            require(_finite_terminal_number(value) and value >= 0, "terminal force history scalar")
+
+
+def _validate_terminal_point_shape(attempt):
+    require(type(attempt) is dict, "terminal failed point")
+    for key in ("solver_active_seconds", "cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std",
+                "strouhal", "final_residual", "y_plus_avg", "y_plus_max", "n_cells"):
+        if attempt.get(key) is not None:
+            require(_finite_terminal_number(attempt[key]), "terminal failed point numeric field")
+    history = attempt.get("force_history")
+    if history is not None:
+        _validate_terminal_force_history(history)
+    frame = attempt.get("frame_track")
+    require(frame is None or (type(frame) is dict and frame == MISSING_FRAME_TRACK),
+            "terminal frame marker")
+    require(not attempt.get("images") and not attempt.get("mean_images") and not attempt.get("video"),
+            "terminal point has output or media")
+
+
+def _terminal_redundant_points(polar):
+    require(type(polar) is dict and type(polar.get("points")) is list
+            and type(polar.get("attempts")) is list, "terminal report point shape")
+    seen = set()
+    for point in polar["points"]:
+        require(type(point) is dict and point.get("converged") is False
+                and type(point.get("error")) is str and point["error"], "terminal redundant point is productive")
+        _validate_terminal_point_shape(point)
+        body = encode(point)
+        matches = [index for index, attempt in enumerate(polar["attempts"]) if encode(attempt) == body]
+        require(len(matches) == 1 and matches[0] not in seen, "terminal redundant point differs from failed attempt")
+        seen.add(matches[0])
+
+
+def _compare_terminal_db_projection(attempt, point):
+    stored = point.get("attempt", {}).get("projection") if type(point.get("attempt")) is dict else None
+    if stored is None:
+        return
+    require(type(stored) is dict and type(stored.get("evidencePayload")) is dict,
+            "terminal attempt projection missing")
+    fields = {"aoa_deg": "aoaDeg", "status": "status", "source": "source", "regime": "regime",
+              "cl": "cl", "cd": "cd", "cm": "cm", "cl_cd": "clCd", "cl_std": "clStd",
+              "cd_std": "cdStd", "cm_std": "cmStd", "stalled": "stalled", "unsteady": "unsteady",
+              "converged": "converged", "final_residual": "finalResidual", "iterations": "iterations",
+              "y_plus_avg": "yPlusAvg", "y_plus_max": "yPlusMax", "n_cells": "nCells",
+              "first_order_fallback": "firstOrderFallback", "strouhal": "strouhal",
+              "method_key": "methodKey", "engine_case_slug": "engineCaseSlug"}
+    for source_key, stored_key in fields.items():
+        if source_key in attempt:
+            require(same_json(attempt[source_key], stored.get(stored_key)),
+                    "terminal original projection differs")
+    payload = stored["evidencePayload"]
+    if "force_history" in attempt:
+        require(same_json(attempt["force_history"], payload.get("force_history")),
+                "terminal force history projection differs")
+    if "frame_track" in attempt:
+        # frameTrackForPoint turns a shedding point's absent/null track into
+        # this exact missing marker. Keep the signed point unchanged and still
+        # require the production JS projection to match both complete DB rows.
+        frame = attempt["frame_track"]
+        if frame is None and attempt.get("unsteady") is True:
+            frame = MISSING_FRAME_TRACK
+        require(same_json(frame, payload.get("frame_track")),
+                "terminal frame projection differs")
+    for key in ("failure_disposition", "error", "fidelity", "continuation_transient_subdir"):
+        if key in attempt and key in payload:
+            require(same_json(attempt[key], payload[key]), "terminal payload projection differs")
+
+
+def _validate_terminal_report_receipt(job, proof, completed, total):
+    require(type(proof) is dict and proof.get("acknowledged") is True
+            and type(proof.get("sequence")) is int and proof["sequence"] > 0
+            and SHA.fullmatch(proof.get("contentSignature", ""))
+            and SHA.fullmatch(proof.get("member", "")) and type(proof.get("memberSize")) is int
+            and proof["memberSize"] > 0 and type(proof.get("jobTotalCases")) is int
+            and proof["jobTotalCases"] == total and total > completed, "terminal report receipt")
+    archive = proof.get("archiveIdentity")
+    require(type(archive) is dict and archive.get("executionId") == job
+            and archive.get("sequence") == proof["sequence"]
+            and archive.get("signature") == proof["contentSignature"]
+            and archive.get("sourceKind") == proof.get("sourceKind")
+            and archive.get("memberKind") == "report"
+            and SHA.fullmatch(archive.get("storedSha256", ""))
+            and type(archive.get("storedByteSize")) is int and archive["storedByteSize"] > 0
+            and SHA.fullmatch(archive.get("reportSha256", ""))
+            and type(archive.get("reportByteSize")) is int and archive["reportByteSize"] > 0,
+            "terminal report archive identity")
+
+
+def _validate_closed_terminal_status(status):
+    require(set(status) in (CLOSED_TERMINAL_STATUS_KEYS, CLOSED_TERMINAL_STATUS_KEYS | {"message"}),
+            "terminal closed snapshot fields")
+    require(status["phase"] == "cancelled" and type(status["active_pids"]) is list
+            and status["active_pids"] == [] and type(status["cpu_tokens_waiting"]) is int
+            and status["cpu_tokens_waiting"] == 0 and type(status["cpu_tokens_held"]) is int
+            and status["cpu_tokens_held"] in (2, 4) and status["active_solver"] in (None, "rhoPimpleFoam"),
+            "terminal closed snapshot activity")
+    for key in ("task_id", "queued_at", "started_at", "updated_at", "phase_started_at", "last_progress_at",
+                "active_case_slug", "message"):
+        value = status.get(key)
+        require(value is None or type(value) is str, "terminal closed snapshot text")
+    require(status["active_aoa_deg"] is None or _finite_terminal_number(status["active_aoa_deg"]),
+            "terminal closed snapshot angle")
+    require(type(status["mesh_recovery_version"]) is int and status["mesh_recovery_version"] >= 0
+            and all(status[key] is None for key in (
+                "failure_disposition", "continuation_failure_kind", "solver_budget_error")),
+            "terminal closed snapshot disposition")
+    engine, requested = status["engine"], status["requested_engine"]
+    identity = {"family", "distribution", "version", "numerics_revision", "adapter_contract_version"}
+    require(type(engine) is dict and type(requested) is dict and set(requested) == identity
+            and identity <= set(engine) and same_json({key: engine[key] for key in identity}, requested)
+            and type(status["execution_pool"]) is str and bool(status["execution_pool"])
+            and status["execution_pool"] == status["requested_execution_pool"],
+            "terminal closed snapshot engine")
+
+
+def validate_terminal_failed_header(job, proof, completed, total):
+    """Bind only the exact compact archived header and current DB status."""
+    _validate_terminal_report_receipt(job, proof, completed, total)
+    header = proof.get("report")
+    require(type(header) is dict and set(header) == COMPACT_TERMINAL_HEADER_KEYS,
+            "terminal compact header")
+    require(header["archivedReport"] is True and header["version"] == 1
+            and header["executionId"] == job and header["sequence"] == proof["sequence"]
+            and header["assignmentSignature"] == proof.get("assignmentSignature")
+            and header["solverId"] == proof.get("solverId")
+            and header["promiseId"] == proof.get("promiseId")
+            and header["result"] == {"state": "cancelled"}, "terminal compact header identity")
+    status = header["status"]
+    require(type(status) is dict and {"job_id", "state", "total_cases", "completed_cases"} <= set(status)
+            and status["job_id"] == job and status["state"] == "cancelled"
+            and type(status["total_cases"]) is int and status["total_cases"] == total
+            and type(status["completed_cases"]) is int and status["completed_cases"] == completed,
+            "terminal compact header status")
+    if not set(status) <= COMPACT_TERMINAL_STATUS_KEYS:
+        _validate_closed_terminal_status(status)
+    stop = header["stopProof"]
+    require(type(stop) is dict and stop.get("job_id") == job, "terminal compact stop proof")
+    if not set(status) <= COMPACT_TERMINAL_STATUS_KEYS:
+        require(type(stop.get("version")) is int and stop["version"] == 1
+                and all(stop.get(key) is True for key in (
+                    "execution_stopped", "producer_stopped", "namespace_verified"))
+                and stop.get("remaining") == [] and stop.get("error") is None
+                and stop.get("fence") in ("cancel_marker", "terminal_result")
+                and stop.get("ownership_basis") in (None, "recorded_execution_namespace")
+                and type(stop.get("observed_at")) is str and bool(stop["observed_at"]),
+                "terminal closed snapshot stop proof")
+    db_status = proof.get("dbStatus")
+    require(type(db_status) is dict and set(db_status) == {
+        "jobId", "status", "engineState", "completedCases", "totalCases"
+    } and db_status["jobId"] == job and db_status["status"] == "cancelled"
+            and db_status["engineState"] == "cancelled"
+            and db_status["completedCases"] == completed and db_status["totalCases"] == total,
+            "terminal DB status")
+    return terminal_failed_report_summary(proof)
+
+
+def validate_terminal_failed_report(job, points, proof, completed, total, *, full_report=None):
+    """Bind the complete authenticated report before local retirement.
+
+    A compact DB header may bind identity and status, but it can never satisfy
+    this function without the full report read from the immutable archive.
+    """
+    if full_report is None:
+        _validate_terminal_report_receipt(job, proof, completed, total)
+        report = proof.get("report") if type(proof) is dict else None
+        require(type(report) is dict and report.get("archivedReport") is not True
+                and type(report.get("result")) is dict
+                and type(report["result"].get("polars")) is list,
+                "terminal full report missing")
+    else:
+        validate_terminal_failed_header(job, proof, completed, total)
+        report = full_report
+        require(type(report) is dict and report.get("archivedReport") is not True
+                and report.get("sequence") == proof["sequence"]
+                and report.get("executionId") == job
+                and report.get("assignmentSignature") == proof.get("assignmentSignature")
+                and report.get("solverId") == proof.get("solverId")
+                and report.get("promiseId") == proof.get("promiseId"),
+                "terminal full report identity")
+        # Current compaction retains the entire status except these two large
+        # blocks. Compare every retained value, including message and stale CPU
+        # metadata; the signed stop proof and live runtime checks own liveness.
+        signed_status = report.get("status")
+        require(type(signed_status) is dict and same_json(
+            proof["report"]["status"], {key: value for key, value in signed_status.items()
+                                      if key not in ("solver_budget_progress", "scheduling")}),
+            "terminal compact status differs from signed report")
+        require(same_json(proof["report"]["stopProof"], report.get("stopProof")),
+                "terminal compact stop differs from signed report")
+    require(type(report) is dict and report.get("executionId") == job, "terminal report identity")
+    status = report.get("status")
+    require(type(status) is dict and status.get("job_id") == job and status.get("state") == "cancelled"
+            and type(status.get("total_cases")) is int and status["total_cases"] == total
+            and type(status.get("completed_cases")) is int and status["completed_cases"] == completed,
+            "terminal report counters")
+    result = report.get("result")
+    require(type(result) is dict and result.get("job_id") == job and result.get("state") == "cancelled",
+            "terminal report result")
+    polars = result.get("polars")
+    require(type(polars) is list and polars, "terminal report polars")
+    attempts = []
+    for polar in polars:
+        _terminal_redundant_points(polar)
+        attempts.extend(polar["attempts"])
+    point_values = list(points.values()) if type(points) is dict else points
+    expected = {(p["case"], p["alpha"]): p for p in point_values}
+    require(len(attempts) == len(point_values) == completed + 1, "terminal report point count")
+    seen = set()
+    for attempt in attempts:
+        require(type(attempt) is dict and type(attempt.get("case_slug")) is str
+                and "aoa_deg" in attempt and attempt.get("method_key") is not None
+                and attempt.get("converged") is False and type(attempt.get("error")) is str
+                and attempt["error"], "terminal failed point")
+        key = (attempt["case_slug"], attempt["aoa_deg"])
+        require(key in expected and key not in seen and attempt["method_key"] == expected[key]["method"],
+                "terminal report point identity")
+        seen.add(key)
+        _validate_terminal_point_shape(attempt)
+        _compare_terminal_db_projection(attempt, expected[key])
+    require(seen == set(expected), "terminal report point membership")
+    return terminal_failed_report_summary(proof)
+
+
+def terminal_rehydrated_rows(job, hub, worker, cloud, query):
+    """Restore only four proved force arrays into copies; retain both stored bodies."""
+    rows = json.loads(encode([hub, worker]))
+    entries = cloud.get("projections")
+    require(type(entries) is list and len(entries) == 2
+            and [entry.get("sourceKind") for entry in entries] == ["remote", "worker"],
+            "terminal normalized projections missing")
+    reports = cloud.get("reports")
+    require(type(reports) is list and len(reports) == 2 and same_json(reports[0], reports[1]),
+            "terminal full reports differ between hosts")
+    for row, entry in zip(rows, entries):
+        reported = {(p["case"], p["alpha"]): p for p in entry["points"]}
+        require(len(reported) == len(entry["points"]) == len(row[3])
+                and set(reported) == {(p["case"], p["alpha"]) for p in row[3]},
+                "terminal normalized projection membership")
+        for point in row[3]:
+            item = reported[(point["case"], point["alpha"])]
+            stored = point["attempt"]["projection"]
+            candidate = item["projection"]
+            if same_json(stored["evidencePayload"], candidate["evidencePayload"]):
+                continue
+            _validate_terminal_point_shape(item["point"])
+            original = stored["evidencePayload"]
+            full = candidate["evidencePayload"]
+            history = full.get("force_history")
+            require(type(original.get("force_history")) is dict and type(history) is dict
+                    and all(key not in original["force_history"] for key in ("t", "cl", "cd", "cm")),
+                    "terminal compact force arrays differ")
+            _validate_terminal_force_history(history)
+            restored = json.loads(encode(original))
+            restored["force_history"].update({key: history[key] for key in ("t", "cl", "cd", "cm")})
+            require(same_json(restored, full), "terminal compact force metadata differs")
+            storage = point["attempt"].get("historyStorage")
+            require(type(storage) is dict and type(storage.get("archive")) is dict
+                    and type(storage.get("projection")) is dict and type(storage.get("event")) is dict,
+                    "terminal force history storage proof missing")
+            ar, projection, event = storage["archive"], storage["projection"], storage["event"]
+            require(all(type(ar.get(key)) is str and UUID.fullmatch(ar[key]) for key in ("id", "attempt"))
+                    and type(ar.get("sourceSha256")) is str and SHA.fullmatch(ar["sourceSha256"])
+                    and type(ar.get("sourceByteSize")) is int and 0 < ar["sourceByteSize"] <= 33554432,
+                    "terminal force history archive identity")
+            require(ar["attempt"] == event["attempt"] == projection["attemptId"] == point["attempt"]["id"]
+                    and ar["id"] == event["archive"] == projection["archiveId"] == point["attempt"]["evidenceArchiveId"]
+                    and event["id"] == point["attempt"]["evidenceStorageEventId"]
+                    and event["action"] == "shorten" and event["completed"] is True and ar["job"] == job
+                    and ar["result"] == point.get("result", point["rid"])
+                    and type(projection["version"]) is int and projection["version"] == 1
+                    and projection["sourceSha256"] == ar["sourceSha256"]
+                    and projection["sourceByteSize"] == ar["sourceByteSize"]
+                    and projection["removedPaths"] == [["force_history", key] for key in ("t", "cl", "cd", "cm")]
+                    and type(storage["compactText"]) is str and same_json(json.loads(storage["compactText"]), original)
+                    and hashlib.sha256(storage["compactText"].encode()).hexdigest() == projection["compactSha256"],
+                    "terminal force history storage identity differs")
+            require(query is not None, "terminal force history roundtrip unavailable")
+            # Reconstruct the exact archived PostgreSQL body, not merely its
+            # four leaves. make_projection authenticates every original fact.
+            sql = f"""WITH full_body AS (SELECT {diagnostic_json_literal(restored)} AS body)
+                SELECT coalesce(attempt_evidence_compact(body)={diagnostic_json_literal(original)}
+                  AND attempt_evidence_compact(body)::text={diagnostic_json_literal(storage['compactText'])}#>>'{{}}'
+                  AND encode(sha256(convert_to(body::text,'UTF8')),'hex')='{ar['sourceSha256']}'
+                  AND octet_length(body::text)={int(ar['sourceByteSize'])}
+                  AND attempt_evidence_make_projection(body,'{ar['attempt']}'::uuid,'{ar['id']}'::uuid)
+                    ={diagnostic_json_literal(projection)},false)::text FROM full_body"""
+            require(query(sql) == ["true"], "terminal force history exact roundtrip differs")
+            point["attempt"]["storedProjection"] = json.loads(encode(stored))
+            stored["evidencePayload"] = restored
+    compare_terminal_failed_projections(job, rows[0], rows[1], cloud)
+    return rows
+
+
+def compare_terminal_failed_projections(job, hub, worker, cloud):
+    entries = cloud.get("projections") if type(cloud) is dict else None
+    require(type(entries) is list and len(entries) == 2
+            and {entry.get("sourceKind") for entry in entries} == {"remote", "worker"},
+            "terminal normalized projections missing")
+    reports = cloud.get("reports") if type(cloud) is dict else None
+    require(type(reports) is list and len(reports) == 2 and same_json(reports[0], reports[1]),
+            "terminal full reports differ between hosts")
+    db_points = {"remote": {(p["case"], p["alpha"]): p for p in hub[3]},
+                 "worker": {(p["case"], p["alpha"]): p for p in worker[3]}}
+    normalized = []
+    for entry in sorted(entries, key=lambda value: value["sourceKind"]):
+        expected = db_points[entry["sourceKind"]]
+        reported = {(p["case"], p["alpha"]): p for p in entry.get("points", [])}
+        require(set(reported) == set(expected), "terminal normalized projection membership")
+        for key, item in reported.items():
+            projection = item.get("projection")
+            stored = expected[key].get("attempt", {}).get("projection")
+            require(type(projection) is dict and type(stored) is dict
+                    and set(stored) <= set(projection)
+                    and all(same_json(stored[name], projection[name]) for name in stored),
+                    "terminal normalized projection differs")
+            require(projection.get("engineJobId") == job and projection.get("engineCaseSlug") == key[0]
+                    and projection.get("aoaDeg") == key[1], "terminal normalized projection identity")
+        normalized.append(entry["points"])
+    require(same_json(normalized[0], normalized[1]), "terminal normalized host projections differ")
+
+
+def compare_terminal_failed(job, hub, worker, cloud=None):
+    """Require both hosts to expose the same latest cancelled report identity."""
+    require(len(hub) > 5 and len(worker) > 5 and hub[5] and worker[5],
+            "terminal report missing")
+    left, right = hub[5], worker[5]
+    require(left["sequence"] == right["sequence"]
+            and left["contentSignature"] == right["contentSignature"]
+            and left["member"] == right["member"] and left["memberSize"] == right["memberSize"]
+            and same_json(left["report"], right["report"]), "terminal report differs between hosts")
+    require(left["sourceKind"] == "remote" and right["sourceKind"] == "worker",
+            "terminal report source differs")
+    if cloud is not None:
+        compare_terminal_failed_projections(job, hub, worker, cloud)
+    summary = terminal_failed_report_summary(left)
+    return {"hub": summary, "worker": terminal_failed_report_summary(right),
+            "sequence": left["sequence"], "contentSignature": left["contentSignature"],
+            "reportSha256": summary["reportSha256"], "reportByteSize": summary["reportByteSize"]}
+
+
+def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, terminal_failed=False, read_only=False):
     # Terminal jobs are allowed to keep their already delivered attempts.
     # An expired/cancelled promise alone is never permission to discard work.
+    require(not (terminal_failed and (interrupted_package is not None or retirement_plan is not None)),
+            "terminal failed mode cannot replay another retirement mode")
+    require(not read_only or terminal_failed, "read-only discovery requires terminal failed mode")
     interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
     require(retirement_plan is None or (not hub and interrupted is not None and type(retirement_plan) is str
             and SHA.fullmatch(retirement_plan)), "invalid interrupted replay")
@@ -286,7 +792,8 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None):
     if hub:
         joins = """JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id
             JOIN sync_sweep_promises p ON p.id=d.promise_id"""
-        status = "((j.status='cancelled' AND j.engine_state='cancelled') OR (j.status='failed' AND j.engine_state='failed'))"
+        status = ("j.status='cancelled' AND j.engine_state='cancelled'" if terminal_failed else
+                  "((j.status='cancelled' AND j.engine_state='cancelled') OR (j.status='failed' AND j.engine_state='failed'))")
         role = f"""j.campaign_id='{N["CAMPAIGN"]}' AND d.solver_id='{N["SOLVER"]}'
             AND d.content_signature=c.signature AND d.envelope#>>'{{scope,executionId}}'=j.id::text
             AND d.envelope#>>'{{scope,generationId}}'='{GENERATION}'
@@ -299,7 +806,8 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None):
     else:
         joins = """JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
             JOIN sync_sweep_promises p ON p.id=(j.request_payload->>'syncPromiseId')::uuid"""
-        status = "j.status='cancelled' AND j.engine_state IN ('cancelled','failed')"
+        status = ("j.status='cancelled' AND j.engine_state='cancelled'" if terminal_failed else
+                  "j.status='cancelled' AND j.engine_state IN ('cancelled','failed')")
         role = f"""i.assignment_signature=c.signature AND j.request_payload->>'remoteSolver'='true'
             AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
             AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
@@ -327,8 +835,22 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None):
              AND j.strip_report#>>'{{workerRetirement,basis}}'='{RELEASE}'
              AND j.strip_report#>>'{{workerRetirement,status}}'='removed'
              AND j.strip_report#>>'{{workerRetirement,state}}'='removed'))"""
+    if not terminal_failed:
+        terminal_strip = "true"
+    elif hub:
+        # The closed-progressive receipt belongs to the HZ owner. Hub has no
+        # copy of it; admit only the unstripped Hub row with no alternate
+        # retention receipt that could authorize a different mode.
+        terminal_strip = """NOT COALESCE(j.strip_report ?| ARRAY[
+            'closedProgressiveFiles','closedProgressiveSiblingFiles','closedWorkingFileRead',
+            'historicalRawFiles','terminalRanks','postCloseRanks','closedProcessorFileRead',
+            'closedProgressiveScan','workerRetirement'],false)"""
+    else:
+        terminal_strip = f"""j.strip_report#>>'{{closedProgressiveFiles,complete}}'='true' AND
+            (j.strip_report#>>'{{closedProgressiveFiles,mediaSha256}}' IS NULL OR
+             j.strip_report#>>'{{closedProgressiveFiles,mediaSha256}}'='{TERMINAL_EMPTY_MEDIA_SHA256}')"""
     ref = "o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'"
-    count_guard = "j.completed_cases>0"
+    count_guard = terminal_failed_attempt_guard() if terminal_failed else "j.completed_cases>0"
     if interrupted is not None:
         r = interrupted["registration"]
         # Every ordinary live/checkpoint/result/media guard below still applies.
@@ -351,19 +873,25 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None):
         AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines x WHERE x.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM solver_evidence_orphan_quarantines x WHERE x.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.engine_job_id=j.id::text AND a.sim_job_id IS DISTINCT FROM j.id)
+        AND ({terminal_strip})
         AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND (
              a.engine_job_id IS DISTINCT FROM j.id::text OR a.status IS DISTINCT FROM 'failed'
              OR a.valid_for_polar IS NOT FALSE OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
              OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id AND t.completed_at IS NULL)))
-        AND (j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
+        AND ((j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
             {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id) OR (" + v1_overlap_sql() + ")" if hub else ""})
-        ORDER BY j.id FOR UPDATE OF j SKIP LOCKED"""
+            {"OR ((SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)=j.completed_cases+1)" if terminal_failed else ""})
+        ORDER BY j.id {"" if read_only else "FOR UPDATE OF j SKIP LOCKED"}"""
 
 
-def points_sql(pairs, hub):
+def points_sql(pairs, hub, terminal_failed=False, *, read_only=False):
+    require(not read_only or terminal_failed, "read-only discovery requires terminal failed mode")
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
+    attempt_projection = ", 'attempt',(" + terminal_attempt_json("a", read_only) + ")" if terminal_failed else ""
     if hub:
-        return prefix + """
+        inline_history = ("a.evidence_payload->>'steady_history' IS NULL" if terminal_failed else
+            "COALESCE(a.evidence_payload->>'force_history',a.evidence_payload->>'steady_history') IS NULL")
+        return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object(
             'id',a.id,'remote',r.remote_result_attempt_id,'rid',r.remote_result_id,'seq',r.sequence,
             'point',r.point_content_signature,'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
@@ -373,7 +901,7 @@ def points_sql(pairs, hub):
             'manifest',u.manifest_sha256,'manifestSize',u.manifest_byte_size,'members',u.bundled_file_count,
             'history',CASE WHEN h.id IS NULL THEN NULL ELSE jsonb_build_object(
                 'bucket',h.bucket,'key',h.object_key,'generation',h.generation,'crc',h.crc32c,
-                'size',h.stored_byte_size,'sha',h.stored_sha256) END)
+                'size',h.stored_byte_size,'sha',h.stored_sha256) END{attempt_projection})
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_remote_evidence_receipts r ON r.sim_job_id=c.id AND r.result_attempt_id=a.id
         JOIN progressive_remote_dispatches d ON d.sim_job_id=c.id
@@ -391,15 +919,14 @@ def points_sql(pairs, hub):
         WHERE u.state='bound' AND u.bound_at IS NOT NULL AND u.verified_at IS NOT NULL
             AND u.revoked_at IS NULL AND b."verifiedAt" IS NOT NULL AND a.evidence_payload IS NOT NULL
             AND ((h.verified_at IS NOT NULL AND h.sim_job_id=a.sim_job_id) OR
-                 (a.evidence_archive_id IS NULL AND COALESCE(a.evidence_payload->>'force_history',
-                     a.evidence_payload->>'steady_history') IS NULL AND (a.evidence_payload->>'frame_track' IS NULL
-                     OR a.evidence_payload#>>'{frame_track,missing}'='true')))
-        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,u,s,b NOWAIT"""
-    return prefix + """
+                 (a.evidence_archive_id IS NULL AND {inline_history} AND (a.evidence_payload->>'frame_track' IS NULL
+                     OR a.evidence_payload#>>'{{frame_track,missing}}'='true')))
+        ORDER BY a.sim_job_id,a.id {"" if read_only else "FOR SHARE OF a,u,s,b NOWAIT"}"""
+    return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'rid',a.result_id,'seq',h.sequence,
             'point',h.point_content_signature,'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
             'id',h.receipt->>'resultAttemptId','upload',l.brokered_upload_id,
-            'receipt',l.receipt->'receipt','hmac',l.receipt->>'receiptHmac')
+            'receipt',l.receipt->'receipt','hmac',l.receipt->>'receiptHmac'{attempt_projection})
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_archive_receipts l ON l.sim_job_id=c.id AND l.point_content_signature=h.point_content_signature
@@ -407,8 +934,8 @@ def points_sql(pairs, hub):
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence=h.sequence
         WHERE t.completed_at IS NOT NULL AND h.delivered_at IS NOT NULL AND l.received_at IS NOT NULL
             AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
-            AND w.content_signature=l.receipt#>>'{receipt,source,progressiveEvidence,reportContentSignature}'
-        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h,l,t NOWAIT"""
+            AND w.content_signature=l.receipt#>>'{{receipt,source,progressiveEvidence,reportContentSignature}}'
+        ORDER BY a.sim_job_id,a.id {"" if read_only else "FOR SHARE OF a,h,l,t NOWAIT"}"""
 
 
 @contextlib.contextmanager
@@ -723,7 +1250,7 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
         ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h,w NOWAIT"""
 
 
-def complete_inventory(points, count, hub):
+def complete_inventory(points, count, hub, terminal_failed=False):
     ordinary = [p for p in points if "diagnostic" not in p]
     v1 = [p for p in points if p.get("diagnostic", {}).get("version") == 1]
     disjoint = hub and points and all(p.get("diagnosticOnly") is True and "diagnostic" in p
@@ -736,6 +1263,8 @@ def complete_inventory(points, count, hub):
              (p["diagnostic"]["version"] == 2 and p["diagnostic"]["failureKind"] == "infrastructure")) for p in points)
     # A diagnostic is identified by its signed point and report, never a made-up result UUID.
     return (len(points) == count and len({p["point"] for p in points}) == count
+            and (not terminal_failed or (not any("diagnostic" in p for p in points)
+                                        and len(ordinary) == count))
             and all(len({p[k] for p in ordinary}) == len(ordinary) for k in ("remote", "id", "upload"))
             and (not v1 or disjoint or worker_diagnostics or (len(v1) == count and all(p.get("attempt") for p in v1)
                            and len({p["attempt"]["id"] for p in v1}) == count))
@@ -743,38 +1272,58 @@ def complete_inventory(points, count, hub):
 
 
 def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None, allow_unstaged_diagnostics=False,
-             authenticated_diagnostics=None):
+             authenticated_diagnostics=None, terminal_failed=False, read_only=False):
+    require(not terminal_failed or (not allow_unstaged_diagnostics and authenticated_diagnostics is None),
+            "terminal failed mode cannot mix diagnostic policies")
     held = {}
     ready = {}
     interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
-    for line in query(locked_sql(pairs, hub, interrupted_package=interrupted_package, retirement_plan=retirement_plan)):
+    require(not (terminal_failed and (interrupted_package is not None or retirement_plan is not None)),
+            "terminal failed mode cannot replay another retirement mode")
+    require(not read_only or terminal_failed, "read-only discovery requires terminal failed mode")
+    for line in query(locked_sql(pairs, hub, interrupted_package=interrupted_package,
+                                retirement_plan=retirement_plan, terminal_failed=terminal_failed, read_only=read_only)):
         job, engine, count, promise, sibling = line.split("|", 4)
         require(job not in ready and (0 < int(count) <= 64 or
+                (terminal_failed and engine == "cancelled" and int(count) == 0) or
                 (interrupted is not None and job == interrupted["registration"]["simJobId"]
                  and int(count) == interrupted["registration"]["deliveredCaseCount"] == 0)), "unexpected execution")
         if interrupted is not None:
             r = interrupted["registration"]
             require(engine == "failed" and int(count) == r["deliveredCaseCount"] and promise == r["promiseId"],
                     "interrupted database scope differs")
-        ready[job] = [engine, int(count), promise, [], json.loads(sibling)]
+        ready[job] = [engine, int(count), promise, [], json.loads(sibling), None]
     for j, _ in pairs:
         if j not in ready:
             held[j] = "hub-owner" if hub else "worker-owner"
     selected = [p for p in pairs if p[0] in ready]
     if selected:
-        for line in query(points_sql(selected, hub)):
+        for line in query(points_sql(selected, hub, terminal_failed=terminal_failed, read_only=read_only)):
             job, item = line.split("|", 1)
             ready[job][3].append(json.loads(item))
-        gaps = [p for p in selected if ready[p[0]][1] != len(ready[p[0]][3])]
-        if gaps:
+        expected = lambda job: ready[job][1] + (1 if terminal_failed else 0)
+        gaps = [p for p in selected if expected(p[0]) != len(ready[p[0]][3])]
+        if gaps and not terminal_failed:
             for line in query(diagnostics_sql(gaps, hub, allow_unstaged_diagnostics=allow_unstaged_diagnostics,
                                               authenticated_diagnostics=authenticated_diagnostics)):
                 job, item = line.split("|", 1)
                 ready[job][3].append(json.loads(item))
-    for job, (_, count, _, points, _) in list(ready.items()):
-        if not complete_inventory(points, count, hub):
+    if terminal_failed and selected:
+        for line in query(terminal_report_sql(selected, hub, read_only=read_only)):
+            job, item = line.split("|", 1)
+            ready[job][5] = json.loads(item)
+    for job, (_, count, _, points, _, terminal_report) in list(ready.items()):
+        expected = count + (1 if terminal_failed else 0)
+        if (terminal_failed and terminal_report is None
+                or not complete_inventory(points, expected, hub, terminal_failed=terminal_failed)
+                or (terminal_failed and not validate_terminal_failed_header(
+                    job, terminal_report, count, terminal_report["jobTotalCases"]))):
             held[job] = "hub-archives" if hub else "worker-archives"
             del ready[job]
+        elif not terminal_failed:
+            # Keep the original five-field authority and plan hash for ordinary
+            # and interrupted jobs. Only terminal replay owns a sixth field.
+            ready[job].pop()
     return ready, held
 
 
@@ -936,6 +1485,86 @@ console.log(JSON.stringify(output));
 """
 
 
+TERMINAL_REPORT_CLOUD = r"""
+import {visitVerifiedSignedReportArchive,reportTextIdentity,parseReportJson,ReportJsonNumber} from "@aerodb/db/progressive-report-archive";
+import {validateProgressiveRemoteReport} from "@aerodb/db/progressive-remote-report";
+import {progressiveReportedPointSources} from "@aerodb/db/progressive-remote-report";
+import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-point-projection";
+import {Storage} from "@google-cloud/storage";
+import {readFileSync} from "node:fs";
+const groups=JSON.parse(readFileSync(0,"utf8"));
+const client=new Storage({retryOptions:{maxRetries:2,totalTimeout:15}});
+const bucket=process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim();
+if(!bucket || process.env.AIRFOILFOAM_DEPLOYMENT_ROLE==="remote-solver") process.exit(2);
+const output={};
+function check(ok,reason){if(!ok)throw Error(reason);}
+// Retain numeric tokens and member order when comparing redundant bodies.
+function exactBody(value) {
+  if(value instanceof ReportJsonNumber) return value.text;
+  if(Array.isArray(value)) return '['+value.map(exactBody).join(',')+']';
+  if(value!==null && typeof value==='object') return '{'+Object.entries(value)
+    .map(([k,v])=>JSON.stringify(k)+':'+exactBody(v)).join(',')+'}';
+  return JSON.stringify(value);
+}
+function redundantBodies(text) {
+  const report=parseReportJson(text);
+  for(const polar of report.result?.polars??[]) {
+    check(Array.isArray(polar.points) && Array.isArray(polar.attempts),'redundant-point');
+    const seen=new Set();
+    for(const point of polar.points) {
+      const body=exactBody(point), matches=polar.attempts.map((a,i)=>[exactBody(a),i]).filter(([a])=>a===body);
+      check(matches.length===1 && !seen.has(matches[0][1]),'redundant-point');
+      seen.add(matches[0][1]);
+    }
+  }
+}
+for(const [id,proofs] of Object.entries(groups)) {
+  output[id]={checked:0,bytes:0,projections:[],reports:[],receipts:[]};
+  for(const x of proofs) {
+    try {
+      const a=x.archiveIdentity;
+      check(x.sourceKind==="remote" || x.sourceKind==="worker","source");
+      check(a?.bucket===bucket && /^[1-9]\d+$/.test(a.generation) && /^[a-f0-9]{64}$/.test(a.storedSha256)
+        && Number.isSafeInteger(a.storedByteSize) && a.storedByteSize>0,"identity");
+      const f=client.bucket(bucket).file(a.objectKey,{generation:String(a.generation)});
+      const [meta]=await f.getMetadata();
+      check(meta.bucket===bucket && meta.name===a.objectKey && meta.generation===String(a.generation)
+        && meta.crc32c===a.crc32c && meta.size===String(a.storedByteSize) && !meta.timeDeleted,"generation");
+      let original=null;
+      await visitVerifiedSignedReportArchive(x.sourceKind,f.createReadStream({validation:"crc32c",decompress:false}),a,{
+        executionId:id,solverId:x.solverId,promiseId:x.promiseId,assignmentSignature:x.assignmentSignature,
+      },entry=>{
+        if(entry.kind!=="report" || entry.sequence!==x.sequence || entry.contentSignature!==x.contentSignature) return;
+        const member=reportTextIdentity(entry.reportText);
+        check(member.sha256===x.member && member.byteSize===x.memberSize,"member");
+        const report=JSON.parse(entry.reportText);
+        const validated=validateProgressiveRemoteReport(report,x.envelope);
+        check(validated.contentSignature===x.contentSignature,"report");
+        check(original===null,"duplicate");
+        redundantBodies(entry.reportText);
+        original=report;
+      },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
+      check(original!==null && original.archivedReport!==true,"missing");
+      const points=progressiveReportedPointSources(original.result);
+      check(Array.isArray(original.result?.polars),"report");
+      output[id].reports.push(original);
+      output[id].receipts.push({sourceKind:x.sourceKind,archiveIdentity:a,
+        member:x.member,memberSize:x.memberSize,sequence:x.sequence,contentSignature:x.contentSignature});
+      output[id].projections.push({sourceKind:x.sourceKind,points:points.map(source=>({
+        case:source.point.case_slug,alpha:source.point.aoa_deg,point:source.point,
+        projection:progressiveRemotePointProjection({...source,envelope:x.envelope,report:original}),
+      }))});
+      output[id].checked++;
+      output[id].bytes+=a.storedByteSize;
+    } catch(e) {
+      output[id].error=String(e.message).match(/^(source|identity|generation|member|report|duplicate|missing|redundant-point)$/)?.[0] ?? "storage";
+    }
+  }
+}
+console.log(JSON.stringify(output));
+"""
+
+
 def cloud_check(groups):
     import shlex
     command = ["docker", "exec", "-i", "-w", "/app/apps/api", "app-node-api-1",
@@ -946,7 +1575,7 @@ def cloud_check(groups):
     require(proc.returncode == 0, "cloud reader unavailable")
     result = json.loads(proc.stdout)
     require(set(result) == set(groups), "cloud reader incomplete")
-    for job, (_, _, _, points, _) in groups.items():
+    for job, (_, _, _, points, _, _) in groups.items():
         assets = [x for point in points for x in (point, point["history"]) if x]
         if result[job].get("error"):
             continue
@@ -959,6 +1588,37 @@ def cloud_check(groups):
             if point["point"] in signed_diagnostics:
                 point["verified"] = diagnostics[point["point"]]
     return result
+
+
+def terminal_cloud_check(groups):
+    """Stream and authenticate the exact latest report archive members."""
+    import shlex
+    command = ["docker", "exec", "-i", "-w", "/app/apps/api", "app-node-api-1",
+               "node", "--import", "tsx", "--input-type=module", "-e", TERMINAL_REPORT_CLOUD]
+    proc = subprocess.run(N["ssh"]("airfoils.pro") + [shlex.join(command)],
+                          input=encode(groups), timeout=100, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    require(proc.returncode == 0, "terminal report cloud reader unavailable")
+    result = json.loads(proc.stdout)
+    require(set(result) == set(groups), "terminal report cloud reader incomplete")
+    for job, proofs in groups.items():
+        validate_terminal_cloud(proofs, result[job])
+    return result
+
+
+def validate_terminal_cloud(proofs, value):
+    """Bind every transported original to its exact source, member and generation."""
+    require(type(value) is dict and set(value) == {"checked", "bytes", "reports", "projections", "receipts"}
+            and type(value["checked"]) is int and value["checked"] == len(proofs)
+            and type(value["bytes"]) is int
+            and value["bytes"] == sum(p["archiveIdentity"]["storedByteSize"] for p in proofs)
+            and all(type(value[k]) is list and len(value[k]) == len(proofs)
+                    for k in ("reports", "projections", "receipts")), "terminal report cloud custody differs")
+    expected = [{k: p[k] for k in (
+        "sourceKind", "archiveIdentity", "member", "memberSize", "sequence", "contentSignature")} for p in proofs]
+    require(same_json(value["receipts"], expected) and all(
+        item.get("sourceKind") == proof["sourceKind"]
+        for item, proof in zip(value["projections"], proofs)), "terminal report cloud receipts differ")
 
 
 def same_json(a, b):
@@ -1490,6 +2150,13 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
         p = points[key]
         require("hmac" not in p and all(p[k] == local[k] for k in (
             "upload", "seq", "id", "remote", "rid", "method", "point")), "attempt identity")
+        if "attempt" in p or "attempt" in local:
+            require(type(p.get("attempt")) is dict and type(local.get("attempt")) is dict
+                    and p["attempt"].get("id") == p["id"]
+                    and local["attempt"].get("id") == p["remote"]
+                    and type(p["attempt"].get("projection")) is dict
+                    and same_json(p["attempt"]["projection"], local["attempt"].get("projection")),
+                    "terminal attempt projection differs between hosts")
         r = local["receipt"]
         canonical, remote, source = r["canonical"], r["remote"], r["source"]
         require(r["kind"] == "hub-progressive-evidence-custody" and r["brokeredUploadId"] == p["upload"]
@@ -1523,7 +2190,7 @@ def checked_bytes(path, limit):
         return data
 
 
-def scientific(root, state, points, *, result_seal=None):
+def scientific(root, state, points, terminal_failed=False, terminal_report=None, *, result_seal=None):
     def unique_fields(items):
         value = {}
         for key, item in items:
@@ -1536,6 +2203,8 @@ def scientific(root, state, points, *, result_seal=None):
     sealed_result = {'sha256':hashlib.sha256(raw).hexdigest(),'byteSize':len(raw)} if result_seal is not None else None
     del raw  # Do not retain a second aggregate result buffer through archive checks.
     require(data["job_id"] == root.name and data["state"] == state, "terminal result identity")
+    if terminal_failed and terminal_report is not None:
+        require(same_json(data, terminal_report["result"]), "terminal local result differs from signed report")
     remaining = set(points)
     directories = set()
     for polar in data["polars"]:
@@ -1544,7 +2213,10 @@ def scientific(root, state, points, *, result_seal=None):
         # no useful points. Only authenticated metadata diagnostics may use this
         # shape; ordinary evidence keeps the exact points == attempts contract.
         require(type(useful) is list and type(attempts) is list and
-                (same_json(useful, attempts) or (not useful and attempts)), "additional point data")
+                (terminal_failed or same_json(useful, attempts) or (not useful and attempts)), "additional point data")
+        if terminal_failed:
+            _terminal_redundant_points(polar)
+            require(not useful or terminal_report is not None, "terminal redundant points lack signed original")
         for a in polar["attempts"]:
             require(type(a) is dict, "malformed scientific attempt")
             case, angle = key = (a["case_slug"], a["aoa_deg"])
@@ -1552,7 +2224,7 @@ def scientific(root, state, points, *, result_seal=None):
                     and case not in (".", ".."), "additional scientific attempt")
             remaining.remove(key)
             p = points[key]
-            require(useful or not attempts or "diagnostic" in p, "additional point data")
+            require(useful or not attempts or "diagnostic" in p or terminal_failed, "additional point data")
             require(a.get("method_key") == p["method"] and a.get("converged") is False
                     and not a.get("images") and not a.get("mean_images") and not a.get("video"),
                     "productive or media-bearing angle")
@@ -1576,7 +2248,7 @@ def scientific(root, state, points, *, result_seal=None):
                         f"v{version} diagnostic local result differs")
                 continue
             if a.get("force_history") or a.get("steady_history"):
-                require(p["history"], "history not archived")
+                require(p["history"] or (terminal_failed and terminal_report is not None), "history not archived")
             artifacts = a["evidence_artifacts"]
             names = [entry["path"] for entry in artifacts if entry["kind"] == "manifest"]
             require(len(names) == 1 and re.fullmatch(r"a[0-9]+/evidence/evidence_manifest\.json", names[0]),
@@ -2036,7 +2708,8 @@ def publication_identity(value):
 
 
 def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False,
-           *, interrupted_package=None, assignment_signature=None):
+           *, interrupted_package=None, assignment_signature=None, terminal_failed_proof=None,
+           terminal_failed_full_report=None):
     """Preview/apply local retirement; caller retains the existing DB/live leases.
 
     The internal interrupted_package opt-in is the codec's exact acknowledgement
@@ -2049,15 +2722,27 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
     interrupted = None
+    terminal_failed = terminal_failed_proof is not None
     codec = None
     mesh_context = None
     if interrupted_package is not None:
-        require(not allow_interrupted and sibling is None and engine == "failed", "interrupted retirement ownership")
+        require(not allow_interrupted and sibling is None and not terminal_failed and engine == "failed",
+                "interrupted retirement ownership")
         interrupted = interrupted_binding([[job, assignment_signature]], interrupted_package)
         require(len(points) == interrupted["registration"]["deliveredCaseCount"], "interrupted delivered count differs")
         codec = forensic_codec()
         mesh_context = {"volume":str(volume),"job":job,
                         "lastIndex":interrupted["registration"]["scope"]["deliveredAngleCount"]}
+    if terminal_failed:
+        require(not allow_interrupted and interrupted_package is None and sibling is None and engine == "cancelled",
+                "terminal failed retirement ownership")
+        if terminal_failed_full_report is None:
+            validate_terminal_failed_report(job, points, terminal_failed_proof,
+                                            len(points) - 1, terminal_failed_proof["jobTotalCases"])
+        else:
+            validate_terminal_failed_report(job, points, terminal_failed_proof,
+                                            len(points) - 1, terminal_failed_proof["jobTotalCases"],
+                                            full_report=terminal_failed_full_report)
     root, sub = position(volume, job)
     stage, journal = sub / STAGE, sub / JOURNAL
     if interrupted is not None:
@@ -2112,7 +2797,12 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                         "publication lock changed")
             state = read(root / "status.json", job)
             require(state["state"] == engine and state["active_pids"] == []
-                    and type(state["completed_cases"]) is int and state["completed_cases"] == len(points),
+                    and type(state["completed_cases"]) is int
+                    and ((not terminal_failed and state["completed_cases"] == len(points))
+                         or (terminal_failed and state["completed_cases"] + 1 == len(points)
+                             and type(state.get("total_cases")) is int
+                             and state["total_cases"] == terminal_failed_proof["jobTotalCases"]
+                             and state["total_cases"] > state["completed_cases"])),
                     "unsettled engine")
             require(read(root / "request.json", job)["execution_id"] == job, "execution identity")
             extra = set()
@@ -2137,7 +2827,8 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                         "closed_progressive_duplicate_files.complete.json",
                         "closed_progressive_duplicate_files.intent.json")), "protected interrupted workspace")
             result_seal = {} if interrupted is not None else None
-            folders = scientific(root, engine, points, result_seal=result_seal)
+            folders = scientific(root, engine, points, result_seal=result_seal, terminal_failed=terminal_failed,
+                terminal_report=(terminal_failed_full_report or terminal_failed_proof["report"]) if terminal_failed else None)
             quarantine = None
             quarantine_paths = None
             if interrupted is not None:
@@ -2170,6 +2861,8 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             if abort:
                 plan["unpublishedCancelledAngle"] = abort
             info = {"version": 1, "basis": RELEASE, "job": job, "authority": source, **plan}
+            if terminal_failed:
+                info["terminalFailedPoint"] = terminal_failed_report_summary(terminal_failed_proof)
             info["plan"] = digest(info)
             if publication_absent:
                 require(not os.path.lexists(publication), "workspace changed")
@@ -2780,7 +3473,179 @@ def retire_interrupted_package(package, expected_plan=None, *, python_module_roo
             query("ROLLBACK")
 
 
-def remote(pairs, hub, proofs, plans, allow_interrupted=False, allow_unstaged_diagnostics=False):
+TERMINAL_BOOTSTRAP = r'''
+import hashlib,json,sys
+raw=sys.stdin.buffer.readline(16*1024**2+1)
+if not raw.endswith(b"\n") or len(raw)>16*1024**2: raise ValueError("terminal transfer limit")
+p=json.loads(raw)
+canonical=lambda v: json.dumps(v,separators=(",",":"),sort_keys=True,allow_nan=False).encode()
+if set(p)!={"kind","source","sourceSha256","args","argsSha256","argsByteSize"}: raise ValueError("terminal transfer keys")
+if p["kind"] not in ("proof","action"): raise ValueError("terminal transfer kind")
+if hashlib.sha256(p["source"].encode()).hexdigest()!=p["sourceSha256"]: raise ValueError("terminal source changed")
+args=canonical(p["args"])
+if len(args)!=p["argsByteSize"] or hashlib.sha256(args).hexdigest()!=p["argsSha256"]: raise ValueError("terminal arguments changed")
+n={"__name__":"hz_terminal_retirement","__file__":"retire-cancelled-delivered-hz.py"}
+exec(compile(p["source"],n["__file__"],"exec"),n)
+result=n["terminal_worker_preview"](*p["args"]) if p["kind"]=="proof" else n["remote"](*p["args"])
+n["_wire_write"](sys.stdout,n["terminal_packet"](p["kind"],p["argsSha256"],result))
+'''
+
+
+def terminal_packet(kind, request, payload):
+    raw = encode(payload).encode()
+    require(len(raw) < DRIVER_MAX_WIRE, "terminal payload limit")
+    return {"kind": kind, "requestSha256": request, "payload": payload,
+            "payloadSha256": hashlib.sha256(raw).hexdigest(), "payloadByteSize": len(raw)}
+
+
+def terminal_unpack(message, kind, request):
+    require(type(message) is dict and set(message) == {
+        "kind", "requestSha256", "payload", "payloadSha256", "payloadByteSize"}
+        and message["kind"] == kind and message["requestSha256"] == request,
+        "terminal response identity")
+    raw = encode(message["payload"]).encode()
+    require(type(message["payloadByteSize"]) is int and len(raw) == message["payloadByteSize"]
+            and len(raw) < DRIVER_MAX_WIRE
+            and hashlib.sha256(raw).hexdigest() == message["payloadSha256"], "terminal response content differs")
+    return message["payload"]
+
+
+def terminal_read_snapshot(query, pairs, hub):
+    """Discovery has no row locks and is never authority to remove files."""
+    query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    try:
+        return snapshot(query, pairs, hub, terminal_failed=True, read_only=True)
+    finally:
+        query("ROLLBACK")
+
+
+def terminal_worker_preview(pairs):
+    pairs = roster(pairs)
+    require(len(pairs) == 1, "terminal proof batch limit")
+    with database(False) as query:
+        ready, held = terminal_read_snapshot(query, pairs, False)
+    return {"ready": ready, "held": held}
+
+
+def terminal_hz_call(source, kind, args, alive=None):
+    """One bounded operator-to-HZ channel; HZ has no cloud reader or credentials."""
+    packet = {"kind": kind, "source": source, "sourceSha256": hashlib.sha256(source.encode()).hexdigest(),
+              "args": args, "argsSha256": digest(args), "argsByteSize": len(encode(args).encode())}
+    require(kind in ("proof", "action") and len(encode(packet).encode()) + 1 <= DRIVER_MAX_WIRE,
+            "terminal request limit")
+    command = N["ssh"]("hz-solver2") + [shlex.join([
+        "ionice", "-c3", "nice", "-n19", "python3", "-IB", "-c", TERMINAL_BOOTSTRAP])]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, bufsize=1) as proc:
+        try:
+            _wire_write(proc.stdin, packet)
+            deadline, sequence = time.monotonic() + 145, 0
+            while True:
+                require(time.monotonic() < deadline, "terminal worker deadline")
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    readable = selector.select(min(15, max(0, deadline - time.monotonic())))
+                if not readable:
+                    if alive is not None:
+                        alive()
+                    continue
+                message = _wire_read(proc.stdout, timeout=1)
+                if type(message) is dict and message.get("kind") == "lease":
+                    require(kind == "action" and alive is not None and set(message) == {"kind", "sequence"}
+                            and type(message["sequence"]) is int and message["sequence"] == sequence + 1,
+                            "terminal lease sequence differs")
+                    sequence += 1
+                    _wire_write(proc.stdin, {"kind": "lease", "sequence": sequence, "alive": alive() is True})
+                    continue
+                result = terminal_unpack(message, kind, packet["argsSha256"])
+                proc.stdin.close()
+                require(proc.wait(timeout=12) == 0, "terminal worker exit")
+                if alive is not None:
+                    require(alive(), "lost Hub terminal authority")
+                return result
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
+def inspect_terminal_failed_group(query, pairs, plans, source):
+    """Read both receipts first, authenticate on the operator, then reacquire authority."""
+    pairs = roster(pairs)
+    require(len(pairs) == 1, "terminal proof batch limit")
+    operation = "apply" if plans is not None else "preview"
+    empty = {"mode": "terminal-failed-point-" + operation, "operation": operation,
+             "ok": {}, "held": {}, "objects": 0, "terminalReportObjects": 0}
+    hub, held = terminal_read_snapshot(query, pairs, True)
+    if not hub:
+        return {**empty, "held": held}
+    selected = [p for p in pairs if p[0] in hub]
+    stage = terminal_hz_call(source, "proof", [selected])
+    require(type(stage) is dict and set(stage) == {"ready", "held"}
+            and type(stage["ready"]) is dict and type(stage["held"]) is dict
+            and set(stage["ready"]).isdisjoint(stage["held"])
+            and set(stage["ready"]) | set(stage["held"]) == set(hub), "terminal worker proof count differs")
+    worker = stage["ready"]
+    held.update(stage["held"])
+    hub = {j: row for j, row in hub.items() if j in worker}
+    if not hub:
+        return {**empty, "held": held}
+    # Neither database transaction remains open during the generation-pinned
+    # cloud reads. Only the operator can reach the trusted Hub reader.
+    cloud = cloud_check(hub)
+    for job in list(hub):
+        if cloud[job].get("error"):
+            held[job] = "cloud-" + cloud[job]["error"]
+            del hub[job]
+    if not hub:
+        return {**empty, "held": held}
+    terminal_cloud = terminal_cloud_check({j: [row[5], worker[j][5]] for j, row in hub.items()})
+    selected = [p for p in pairs if p[0] in hub]
+    query("BEGIN")
+    try:
+        tx, = query("SELECT txid_current()::text")
+        current, unavailable = snapshot(query, selected, True, terminal_failed=True)
+        for job in list(hub):
+            if job not in current or not same_json(current[job], hub[job]):
+                held[job] = unavailable.get(job, "hub-stage-changed")
+                del hub[job]
+                continue
+            require(same_diagnostic_body(terminal_cloud[job]["reports"][0], hub[job][5]["report"], query),
+                    "terminal compact header protocol differs")
+        if not hub:
+            return {**empty, "held": held}
+        selected = [p for p in pairs if p[0] in hub]
+        def alive():
+            require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost Hub terminal ownership")
+            fresh, refused = snapshot(query, selected, True, terminal_failed=True)
+            require(not refused and same_json(fresh, hub), "Hub terminal authority changed")
+            return True
+        require(alive(), "lost Hub terminal authority")
+        out = terminal_hz_call(source, "action", [selected, hub,
+            {j: cloud[j] for j in hub}, {j: terminal_cloud[j] for j in hub}, plans, False, True,
+            {j: digest(worker[j]) for j in hub}], alive)
+        require(type(out) is dict and out.get("mode") == empty["mode"] and out.get("operation") == operation
+                and type(out.get("ok")) is dict and type(out.get("held")) is dict
+                and set(out["ok"]).isdisjoint(out["held"])
+                and set(out["ok"]) | set(out["held"]) == set(hub), "incomplete terminal confirmation")
+        out["held"].update(held)
+        out["objects"] = sum(cloud[j]["checked"] for j in out["ok"])
+        out["terminalReportObjects"] = sum(terminal_cloud[j]["checked"] for j in out["ok"])
+        return out
+    finally:
+        query("ROLLBACK")
+
+
+def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, terminal_failed=False, terminal_stage=None,
+           allow_unstaged_diagnostics=False):
+    require((terminal_failed and not allow_unstaged_diagnostics and not allow_interrupted and type(terminal_stage) is dict
+             and set(terminal_stage) == {p[0] for p in pairs} and set(terminal_cloud) == set(terminal_stage)
+             and all(type(pin) is str and SHA.fullmatch(pin) for pin in terminal_stage.values()))
+            or (not terminal_failed and terminal_stage is None), "terminal staged authority required")
     check_volume()
     apply = plans is not None
     good = {}
@@ -2788,9 +3653,12 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False, allow_unstaged_di
     with database(False) as query:
         query("BEGIN")
         transaction, = query("SELECT txid_current()::text")
+        parent = _DriverPeer() if terminal_failed else None
         def lease():
-            return query("SELECT txid_current_if_assigned()::text") == [transaction]
-        worker, held = snapshot(query, pairs, False, allow_unstaged_diagnostics=allow_unstaged_diagnostics,
+            return query("SELECT txid_current_if_assigned()::text") == [transaction] and (
+                parent is None or parent.alive())
+        worker, held = snapshot(query, pairs, False, terminal_failed=terminal_failed,
+                                allow_unstaged_diagnostics=allow_unstaged_diagnostics,
                                 authenticated_diagnostics=hub if allow_unstaged_diagnostics else None)
         live = N["in_use"](VOLUME)
         diagnostics = {}
@@ -2809,11 +3677,38 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False, allow_unstaged_di
                 continue
             try:
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
-                proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job]])
-                points = compare(job, hub[job], worker[job], query,
+                terminal_full_report = None
+                compared_hub, compared_worker = hub[job], worker[job]
+                if terminal_failed:
+                    require(digest(worker[job]) == terminal_stage[job], "worker terminal authority changed")
+                    require(hub[job][5]["sourceKind"] == "remote" and worker[job][5]["sourceKind"] == "worker",
+                            "terminal report source differs")
+                    validate_terminal_cloud([hub[job][5], worker[job][5]], terminal_cloud[job])
+                    reports = terminal_cloud[job].get("reports")
+                    require(type(reports) is list and len(reports) == 2, "terminal full report missing")
+                    require(all(same_diagnostic_body(report, row[5]["report"], query)
+                                for report, row in zip(reports, (hub[job], worker[job]))),
+                            "terminal compact header protocol differs")
+                    compared_hub, compared_worker = terminal_rehydrated_rows(
+                        job, hub[job], worker[job], terminal_cloud[job], query)
+                    validate_terminal_failed_report(job, compared_hub[3], hub[job][5], hub[job][1],
+                                                    hub[job][5]["jobTotalCases"], full_report=reports[0])
+                    validate_terminal_failed_report(job, compared_worker[3], worker[job][5], worker[job][1],
+                                                    worker[job][5]["jobTotalCases"], full_report=reports[1])
+                    terminal_full_report = reports[1]
+                    terminal = compare_terminal_failed(job, compared_hub, compared_worker, terminal_cloud[job])
+                else:
+                    terminal = None
+                inputs = [RELEASE, job, signature, hub[job], worker[job], proofs[job]]
+                if terminal_failed:
+                    inputs.append(terminal_cloud[job])
+                proof = digest(inputs)
+                points = compare(job, compared_hub, compared_worker, query,
                                  allow_unstaged_diagnostics=allow_unstaged_diagnostics)
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
-                              apply, plans[job] if apply else None, worker[job][4], allow_interrupted)
+                              apply, plans[job] if apply else None, worker[job][4], allow_interrupted,
+                              terminal_failed_proof=worker[job][5] if terminal_failed else None,
+                              terminal_failed_full_report=terminal_full_report)
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
                 held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
                 try:
@@ -2830,17 +3725,28 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False, allow_unstaged_di
             for job, item in good.items():
                 confirm_retirement(VOLUME, job, item)
     after = os.statvfs(VOLUME)
-    print(encode({"ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
+    out = {"mode": (("terminal-failed-point-" + ("apply" if apply else "preview"))
+                           if terminal_failed else ("discard" if apply else "preview")),
+                  "operation": "apply" if apply else "preview",
+                  "ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
                   "held": held, "diagnostics": diagnostics, "free": after.f_bavail * after.f_frsize,
-                  "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}), flush=True)
+                  "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}
+    if terminal_failed:
+        return out
+    print(encode(out), flush=True)
 
 
-def inspect_group(query, pairs, plans, source, allow_interrupted=False, allow_unstaged_diagnostics=False):
+def inspect_group(query, pairs, plans, source, allow_interrupted=False,
+                  allow_unstaged_diagnostics=False, terminal_failed=False):
+    if terminal_failed:
+        require(not allow_interrupted and not allow_unstaged_diagnostics, "terminal failed mode cannot mix retirement policies")
+        return inspect_terminal_failed_group(query, pairs, plans, source)
     query("BEGIN")
     try:
         tx, = query("SELECT txid_current()::text")
         ready, held = snapshot(query, pairs, True, allow_unstaged_diagnostics=allow_unstaged_diagnostics)
         cloud = cloud_check(ready) if ready else {}
+        terminal_cloud = {}
         for job, checked in cloud.items():
             if checked.get("error"):
                 held[job] = "cloud-" + checked["error"]
@@ -2849,7 +3755,8 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False, allow_un
         if not selected:
             return {"ok": {}, "held": held}
         require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost hub ownership")
-        args = [selected, ready, cloud, plans, allow_interrupted, allow_unstaged_diagnostics]
+        args = [selected, ready, cloud, terminal_cloud, plans, allow_interrupted, terminal_failed,
+                None, allow_unstaged_diagnostics]
         command = N["ssh"]("hz-solver2") + ["ionice -c3 nice -n19 python3 -IB -"]
         proc = subprocess.run(command, input=source + "\nremote(*json.loads(" + repr(encode(args)) + "))\n",
                               text=True, stdout=subprocess.PIPE, timeout=145, check=True)
@@ -2859,6 +3766,11 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False, allow_un
                 set(out["ok"]) | set(out["held"]) == set(ready), "incomplete confirmation")
         out["held"].update(held)
         out["objects"] = sum(cloud[j]["checked"] for j in out["ok"])
+        if terminal_failed:
+            out["terminalReportObjects"] = sum(terminal_cloud[j]["checked"] for j in out["ok"])
+        out["operation"] = "apply" if plans is not None else "preview"
+        if terminal_failed:
+            out["mode"] = "terminal-failed-point-" + out["operation"]
         return out
     finally:
         query("ROLLBACK")
@@ -2874,11 +3786,14 @@ def controller():
                       help="also authenticate one unreported trailing angle of a cancelled sweep")
     mode.add_argument("--historical-working-files", action="store_true",
                       help="retain historical originals and retire only authenticated duplicate time fields")
+    mode.add_argument("--include-terminal-failed-point", action="store_true",
+                      help="opt in to exactly one archived failed point beyond completed_cases from the cancelled last report")
     mode.add_argument("--include-unstaged-diagnostics", action="store_true",
                       help="prove unlinked v1 material or cancelled diagnostic-only v2 hard-solver copies against exact cloud originals and a staged terminal copy")
     args = parser.parse_args()
     if args.confirm_removed is not None and (
-            args.include_aborted or args.historical_working_files or args.include_unstaged_diagnostics):
+            args.include_aborted or args.historical_working_files or args.include_unstaged_diagnostics
+            or args.include_terminal_failed_point):
         parser.error("--confirm-removed cannot be combined with a retirement mode")
     values = json.load(sys.stdin)
     require(type(values) is list and all(type(x) is list for x in values), "input")
@@ -2910,14 +3825,18 @@ def controller():
         return
     groups = []
     with database(True) as query:
-        batch = 1 if args.include_aborted else 12
+        terminal_failed = args.include_terminal_failed_point
+        batch = 1 if (args.include_aborted or terminal_failed) else 12
         for i in range(0, len(pairs), batch):
             group = inspect_group(query, pairs[i:i+batch], plans, source, args.include_aborted,
-                                  args.include_unstaged_diagnostics)
+                                  args.include_unstaged_diagnostics, terminal_failed)
             groups.append(group)
             print(encode(group), flush=True)
     ready = {j: x for group in groups for j, x in group["ok"].items()}
-    print(encode({"count": len(ready), "mode": "discard" if plans is not None else "preview",
+    operation = "apply" if plans is not None else "preview"
+    print(encode({"count": len(ready), "operation": operation,
+                  "mode": (("terminal-failed-point-" + operation) if terminal_failed else
+                           ("discard" if plans is not None else "preview")),
                   "sha": digest([[j, s, ready[j][0]] for j, s in pairs if j in ready])}), flush=True)
 
 
