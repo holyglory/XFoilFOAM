@@ -11075,6 +11075,28 @@ def cancelled_discard_alias_job(cancelled_historical_job, monkeypatch):
             item['force_history'] = None
         result['polars'][index-1]['points'] = result['polars'][index-1]['attempts']
     _write_json(root / 'result.json', result)
+    # This alias fixture's mesh is an exact archived member; the historical
+    # working-file fixture intentionally keeps a different original mesh.
+    _write(root / 'meshes/shared/constant/polyMesh/faces', b'retained original mesh\n')
+    def retained(value):
+        report = dict(executionId=job, assignmentSignature=p['assignment'], sequence=3,
+                      solverId=n['N']['SOLVER'], promiseId=job,
+                      status=dict(state='cancelled', completed_cases=sum(len(polar['attempts']) for polar in value['polars'])),
+                      result=value)
+        text = json.dumps(report, separators=(',', ':'), allow_nan=False)
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        pin = dict(sourceKind='remote', sequence=3, contentSignature='c'*64,
+                   member=sha, memberSize=len(text.encode()), assignmentSignature=p['assignment'],
+                   solverId=n['N']['SOLVER'], promiseId=job, preserveOriginalText=True,
+                   archiveIdentity=dict(storedSha256=sha, storedByteSize=len(text.encode()),
+                                        reportSha256=sha, reportByteSize=len(text.encode())))
+        receipt = {key: pin[key] for key in ('sourceKind', 'archiveIdentity', 'member', 'memberSize',
+                                            'sequence', 'contentSignature')}
+        return dict(pin=pin, cloud=dict(checked=1, bytes=len(text.encode()),
+                    reports=[dict(originalText=text)], receipts=[receipt], projections=[dict(sourceKind='remote')]))
+    preservation = retained(result)
+    monkeypatch.setitem(n, 'delivered_report_pins', lambda query, pairs, **kwargs: {job: preservation['pin']})
+    monkeypatch.setitem(n, 'terminal_cloud_check', lambda groups: {job: preservation['cloud']})
     def verify(local_root, folder, sha):
         assert local_root == root
         manifest = (folder / 'evidence_manifest.json').read_bytes()
@@ -11092,9 +11114,11 @@ def cancelled_discard_alias_job(cancelled_historical_job, monkeypatch):
     def invoke(expected=None, guard=None):
         points = n['compare'](job, json.loads(n['encode'](hub)), worker)
         return n['retire'](root.parents[1], job, 'cancelled', points, 'f'*64, set(), lambda: True,
-                           expected is not None, expected, alias_mode=a, final_guard=guard)
+                           expected is not None, expected, alias_mode=a, final_guard=guard,
+                           preservation=preservation)
     return dict(**{k: p[k] for k in ('job','root','assignment','h')}, n=n, a=a, hub=hub, worker=worker,
-                pairs=[[job,p['assignment']]], invoke=invoke, sub=sub, result=result)
+                pairs=[[job,p['assignment']]], invoke=invoke, sub=sub, result=result,
+                preservation=preservation, retained=retained)
 
 
 @pytest.fixture
@@ -11125,7 +11149,8 @@ def cancelled_discard_alias_database(cancelled_discard_alias_job, obsolete_attem
             # First compile the actual proof against the governed migrated schema.
             for statement in (a['owner_sql'](n, p['pairs'], hub), n['points_sql'](p['pairs'], hub),
                               n['points_sql'](p['pairs'], hub, historical_aliases=True),
-                              a['aliases_sql'](n, p['pairs'])):
+                              a['aliases_sql'](n, p['pairs']),
+                              n['delivered_report_sql'](p['pairs'], lock=True)):
                 sql('BEGIN; ' + statement + '; ROLLBACK;')
             setup = f'CREATE SCHEMA {schema}; SET search_path={schema},public;' + ''.join(
                 f'CREATE TABLE {table} AS SELECT * FROM public.{table} WITH NO DATA;' for table in tables)
@@ -11255,14 +11280,14 @@ def test_cancelled_historical_aliases_preview_then_remove(cancelled_discard_alia
     monkeypatch.setitem(n, 'check_volume', lambda: None)
     monkeypatch.setitem(n, 'VOLUME', p['root'].parents[1])
     monkeypatch.setitem(n['N'], 'in_use', lambda _: set())
-    cloud = {job:dict(checked=2, bytes=sum(point['size'] for point in hub[job][3]))}
+    cloud = {job:dict(checked=2, bytes=sum(point['size'] for point in hub[job][3]), preservation=p['preservation'])}
     a['remote'](n, p['h'], p['pairs'][0], hub, cloud, None, 'a'*64)
     preview = json.loads(capsys.readouterr().out)['result']['ok'][job][0]
     assert p['root'].exists() and not (p['root'] / '.publication.lock').exists()
     with contextlib.ExitStack() as held_hub:
         def reply(_stream, _deadline):
             active = held_hub.enter_context(a['final_gate'](n, p['h'], held_hub.enter_context(p['database'](True)),
-                                                         p['pairs'][0], True, hub))
+                                                         p['pairs'][0], True, hub, preservation=p['preservation']))
             assert active.deadline > __import__('time').monotonic()
             age = active.deadline - time.monotonic()
             if grant == 'expired': age = 0
@@ -11374,6 +11399,143 @@ def test_cancelled_historical_aliases_keep_every_byte_on_unproved_source(cancell
     with pytest.raises((ValueError, FileNotFoundError)):
         p['invoke'](plan['plan'], None if fault == 'gate' else guard)
     assert bundle.exists() and p['root'].exists() and not (p['sub'] / p['n']['STAGE']).exists()
+
+
+def _cancelled_alias_reclaimed_folders(p):
+    """Use the same signed sources through ordinary delivered retirement."""
+    n = p['n']
+    points = n['compare'](p['job'], json.loads(n['encode'](p['hub'])), p['worker'])
+    for point in points.values():
+        folder = p['root'] / 'cases' / point['case'] / 'a0/evidence'
+        for name in ('openfoam', 'time_directories'):
+            shutil.rmtree(folder / name)
+        (folder / 'engine_evidence.tar.zst').unlink()
+        auth = dict(jobId=p['job'], caseSlug=point['case'], evidenceBase='a0/evidence',
+                    receiptHmac=point['hmac'], receipt=point['receipt'])
+        _write_json(folder / 'brokered_hub_binding.database.json', dict(state='hub_progressive_custody', authorization=auth))
+        intent = dict(kind='brokered-local-evidence-reclaim-intent', authorization=auth,
+                      paths=[dict(name='engine_evidence.tar.zst', byteSize=point['size'])], plannedBytes=point['size'])
+        _write_json(folder / 'brokered_local_reclaim.intent.json', intent)
+        _write_json(folder / 'brokered_local_reclaim.json', dict(authorization=auth, state='complete',
+                    intentSha256=n['digest'](intent), deletedPaths=['engine_evidence.tar.zst'], bytesDeleted=point['size']))
+    return points
+
+
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+@pytest.mark.parametrize('fault', ['new-history', 'new-rank', 'new-json', 'new-mesh', 'changed-log',
+                                  'coefficient', 'polar', 'header', 'history', 'continuation'])
+def test_cancelled_historical_aliases_preserve_unique_sources_before_preview(cancelled_discard_alias_job, mode, fault):
+    p = cancelled_discard_alias_job
+    points = _cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else None
+    root = p['root']
+    if fault == 'new-history': _write(root / 'cases/c1/transient_a0/postProcessing/unique/coefficient.dat', b'unpublished history')
+    elif fault == 'new-rank': _write(root / 'cases/c1/processor17/3/U', b'unpublished rank field')
+    elif fault == 'new-json': _write_json(root / 'cases/c1/unreported.json', {'scientific': [3, 5]})
+    elif fault == 'new-mesh': _write(root / 'meshes/shared/constant/polyMesh/newFaces', b'unpublished mesh')
+    elif fault == 'changed-log': _write(root / 'cases/c1/transient_a0/log.pimpleFoam', b'new solver history')
+    elif fault == 'continuation':
+        case = 'c1'
+        _write_json(root / 'continuation-metadata' / (hashlib.sha256(case.encode()).hexdigest() + '.json'),
+                    dict(schema_version=1, case_slug=case, job_id=p['job'], engine=None, requested_engine=None,
+                         polars=[dict(p['result']['polars'][0], new_history=[1, 2, 3])]))
+    else:
+        value = json.loads((root / 'result.json').read_text())
+        if fault == 'coefficient': value['polars'][0]['attempts'][0]['cl'] = 0.71
+        elif fault == 'polar': value['polars'][0]['reynolds'] = 1234567
+        elif fault == 'header': value['unreported_history'] = [1, 2, 3]
+        elif fault == 'history': value['polars'][0]['attempts'][0]['force_history'] = {'cl': [0.71]}
+        if fault == 'history':
+            p['hub'][3][0]['history'] = {'preserved': 'original history'}
+            if points is not None: points[('c1', 1)]['history'] = p['hub'][3][0]['history']
+        # Keep the redundant collection consistent so the full retained source,
+        # rather than the older points/attempts shape guard, rejects the delta.
+        value['polars'][0]['points'] = value['polars'][0]['attempts']
+        _write_json(root / 'result.json', value)
+    before = _retention_snapshot(root)
+    with pytest.raises(ValueError):
+        if mode == 'alias': p['invoke']()
+        else:
+            p['n']['retire'](root.parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+                             False, None, preservation=p['preservation'])
+    assert _retention_snapshot(root) == before
+    assert not (root / '.publication.lock').exists() and not (p['sub'] / p['n']['JOURNAL']).exists()
+    assert not (p['sub'] / p['n']['STAGE']).exists()
+
+
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_exact_nested_history_and_control_roundtrip(cancelled_discard_alias_job, mode):
+    import time
+    p = cancelled_discard_alias_job
+    result = json.loads((p['root'] / 'result.json').read_text())
+    result['polars'][0]['attempts'][0]['force_history'] = dict(
+        t=[0, 1], cl=[0.4, 0.5], cd=[0.03, 0.04], cm=[0, 0], samples=2)
+    result['polars'][0]['points'] = result['polars'][0]['attempts']
+    _write_json(p['root'] / 'result.json', result)
+    preservation = p['retained'](result)
+    p['hub'][3][0]['history'] = {'preserved': 'original full history'}
+    case = 'c1'
+    sidecar = dict(schema_version=1, case_slug=case, job_id=p['job'], engine=result.get('engine'),
+                   requested_engine=result.get('requested_engine'), polars=[result['polars'][0]])
+    _write_json(p['root'] / 'continuation-metadata' / (hashlib.sha256(case.encode()).hexdigest() + '.json'), sidecar)
+    _write_json(p['root'] / 'runtime.json', {'job_id': p['job'], 'active_pids': []})
+    points = (_cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else
+              p['n']['compare'](p['job'], json.loads(p['n']['encode'](p['hub'])), p['worker']))
+    def invoke(plan=None):
+        return p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+            plan is not None, plan, preservation=preservation,
+            **(dict(alias_mode=p['a'], final_guard=lambda _: time.monotonic()+5) if mode == 'alias' else {}))
+    preview = invoke()
+    assert preview['preservedReport']['member'] == preservation['pin']['member']
+    assert invoke(preview['plan']) == preview
+    assert not p['root'].exists() and (p['sub'] / '.submission-cancelled.json').exists()
+
+
+def test_cancelled_historical_aliases_preservation_keeps_exact_json_numbers(cancelled_discard_alias_job):
+    from decimal import Decimal
+    n = cancelled_discard_alias_job['n']
+    original = n['preservation_json']('{"nested":{"history":[9007199254740993,1e-500]}}')
+    rounded = n['preservation_json']('{"nested":{"history":[9007199254740992,0]}}')
+    assert original['nested']['history'] == [Decimal('9007199254740993'), Decimal('1e-500')]
+    assert not n['same_json'](original, rounded)
+    for text in ('{"x":1,"x":2}', '{"x":{"y":1,"y":2}}', '{"x":NaN}'):
+        with pytest.raises(ValueError): n['preservation_json'](text)
+
+
+def test_cancelled_historical_aliases_preservation_requires_full_bound_cloud_source(cancelled_discard_alias_job):
+    import copy
+    p, job = cancelled_discard_alias_job, cancelled_discard_alias_job['job']
+    n = p['n']
+    assert n['preserved_delivered_result'](job, 'cancelled', 2, p['preservation'])
+    for fault in ('missing', 'receipt', 'scope', 'original', 'body'):
+        value = copy.deepcopy(p['preservation'])
+        if fault == 'missing': value = None
+        elif fault == 'receipt': value['cloud']['receipts'][0]['member'] = '0'*64
+        elif fault == 'scope': value['pin']['assignmentSignature'] = '0'*64
+        elif fault == 'original': value['cloud']['reports'][0] = json.loads(value['cloud']['reports'][0]['originalText'])
+        elif fault == 'body': value['cloud']['reports'][0]['originalText'] += ' '
+        with pytest.raises(ValueError): n['preserved_delivered_result'](job, 'cancelled', 2, value)
+    sql = n['delivered_report_sql'](p['pairs'], lock=True)
+    assert 'resolve_progressive_report' not in sql and 'FOR SHARE OF j,latest,b,m NOWAIT' in sql
+
+
+def test_cancelled_historical_aliases_preservation_rechecks_source_before_unlink(
+    cancelled_discard_alias_database, monkeypatch,
+):
+    import copy
+    p = cancelled_discard_alias_database
+    with p['database'](True) as query:
+        pinned, held = p['a']['read_only'](p['n'], query, p['pairs'], True)
+        assert not held
+        changed = copy.deepcopy(p['preservation']['pin'])
+        changed['archiveIdentity']['storedSha256'] = '0'*64
+        monkeypatch.setitem(p['n'], 'delivered_report_pins', lambda *args, **kwargs: {p['job']: changed})
+        before = _retention_snapshot(p['root'])
+        with pytest.raises(ValueError, match='preserved report changed'):
+            with p['a']['final_gate'](p['n'], p['h'], query, p['pairs'][0], True, pinned,
+                                    preservation=p['preservation']):
+                pytest.fail('changed preservation admitted to the removal gate')
+    assert _retention_snapshot(p['root']) == before
+    assert not (p['sub'] / p['n']['JOURNAL']).exists()
 
 
 @pytest.mark.parametrize('fault', ['missing','generation','stored-sha256','zstd-level','mixed',None])
@@ -11714,7 +11876,8 @@ def test_cancelled_historical_aliases_read_only_and_late_drift(cancelled_discard
         schema = p['schemas'][0 if hub else 1]
         p['sql'](f'SET search_path={schema},public; UPDATE sim_jobs SET completed_cases=1')
         with pytest.raises(ValueError, match='ownership changed'):
-            with p['a']['final_gate'](p['n'], p['h'], query, p['pairs'][0], hub, pinned):
+            with p['a']['final_gate'](p['n'], p['h'], query, p['pairs'][0], hub, pinned,
+                                    preservation=p['preservation'] if hub else None):
                 pytest.fail('late drift passed the final gate')
     assert p['root'].exists() and not (p['root'] / '.publication.lock').exists()
 
@@ -11865,7 +12028,8 @@ def test_cancelled_historical_aliases_raw_folder_boundary(cancelled_discard_alia
     _write_json(root / 'status.json',dict(job_id=p['job'],state='cancelled',active_pids=[],completed_cases=len(points)))
     def invoke(expected=None):
         return n['retire'](root.parents[1],p['job'],'cancelled',points,'f'*64,set(),lambda:True,
-            expected is not None,expected,alias_mode=p['a'],final_guard=lambda _:time.monotonic()+5)
+            expected is not None,expected,alias_mode=p['a'],final_guard=lambda _:time.monotonic()+5,
+            preservation=p['retained'](p['result']))
     if 1 <= raw_count <= 3:
         preview = invoke()
         assert invoke(preview['plan']) == preview and not root.exists()
