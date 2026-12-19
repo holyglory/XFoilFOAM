@@ -1279,7 +1279,7 @@ def test_both_official_suites_select_all_registered_targeted_short_work_cases(tm
             assert re.search(pattern, "progressive CPU admission > " + name), (pattern, name)
 
 
-def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
+def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, monkeypatch):
     graphs = tomllib.loads((ROOT / ".devcoordinator.toml").read_text())["test"]
     checks = {check["name"]: check for check in graphs["stalled-campaign-recovery"]["check"]}
     driver = ["/bin/bash", str(DRIVER.relative_to(ROOT))]
@@ -1311,14 +1311,15 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
 
     archive = {check["name"]: check for check in graphs["progressive-report-archive"]["check"]}
     closed = archive["closed-job-file-verification"]
-    assert closed["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "retirement"]
-    assert "cases" not in closed and "case_command" not in closed
+    assert closed["case_command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "retirement"]
+    assert "command" not in closed
+    assert closed["cases"] == [{"id": f"native-{index}", "args": [str(index)]} for index in range(3)]
     assert closed["env"] == {"NODE_ENV": "test"}
     runner = DRIVER.with_name("isolated-retirement.py").read_text()
-    assert 'if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py; fi' in DRIVER.with_name("check-closed-retention.sh").read_text()
+    assert 'if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared retirement shard required}"; fi' in DRIVER.with_name("check-closed-retention.sh").read_text()
     assert 'sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",' in runner
     assert 'sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",' in runner
-    assert 'for check in ("pg16", "locks")' in runner
+    assert 'for preflight in ("pg16", "locks")' in runner
     assert 'pg_read_all_stats' in runner and 'GRANT ' not in runner
     assert closed["timeout_seconds"] == 1800
     assert closed["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
@@ -1339,11 +1340,116 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     # Every archive-bearing invocation remains visible to this registered
     # driver check. Preserve all earlier suites and verify the additions in
     # their actual branch, including the native consumer under apps/sweeper.
-    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 7
+    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 5
     assert "scratch_name" not in closed_driver
     wrapper = '"$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- '
-    engine = 'if [ "$1" = engine ]; then exec ' + wrapper + '"$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi'
+    engine = 'if [ "$1" = engine ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared engine shard required}"; fi'
     assert engine in closed_driver
+    assert closed_driver.count('"$python" scripts/dev/isolated-retirement.py') == 3
+    retention = {check["name"]: check for check in graphs["closed-progressive-retention"]["check"]}
+    for name, mode, timeout in (
+        ("engine-retention", "engine", 1800),
+        ("cancelled-historical-release", "historical", 1500),
+    ):
+        check = retention[name]
+        assert check["case_command" if name == "engine-retention" else "command"] == [
+            "/bin/sh", "scripts/dev/check-closed-retention.sh", mode,
+        ]
+        assert check["requires"] == ["workspace", "driver-contract"]
+        assert check["env"] == {"NODE_ENV": "test"}
+        assert check["timeout_seconds"] == timeout
+        assert check["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
+    assert retention["engine-retention"]["cases"] == [
+        {"id": f"native-{index}", "args": [str(index)]} for index in range(3)
+    ]
+
+    spec = importlib.util.spec_from_file_location("isolated_retention_runner", DRIVER.with_name("isolated-retirement.py"))
+    retirement_runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(retirement_runner)
+    environment = {
+        "DEVCOORDINATOR_RUN_ID": "t20260101T000000Z-abcdef",
+        "DEVCOORDINATOR_CHECK_NAME": "engine-retention", "NODE_ENV": "test",
+        "DEVCOORDINATOR_DIAGNOSTICS_DIR": str(tmp_path / "diagnostics"),
+        "DATABASE_URL": "postgresql://aerodb:fixture@127.0.0.1:65432/aerodb",
+        "PGHOST": "127.0.0.1", "PGPORT": "65432", "PGDATABASE": "aerodb",
+        "PGUSER": "aerodb", "PGPASSWORD": "fixture",
+    }
+    statements, commands = [], []
+
+    def database(env, statement):
+        statements.append((env["PGDATABASE"], statement))
+        if statement.startswith("SELECT current_database()='aerodb'"):
+            return "t"
+        if statement == "SELECT current_database()":
+            return env["PGDATABASE"]
+        return ""
+
+    def pytest_command(command, *, env):
+        commands.append((env["PGDATABASE"], env["DATABASE_URL"], command))
+        return SimpleNamespace(returncode=0)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(retirement_runner, "os", SimpleNamespace(environ=environment, pathsep=os.pathsep))
+        patched.setattr(retirement_runner, "sql", database)
+        patched.setattr(retirement_runner, "subprocess", SimpleNamespace(run=pytest_command))
+        for name, arguments in [
+            (name, [str(index)]) for name in ("engine-retention", "closed-job-file-verification")
+            for index in range(3)
+        ] + [("cancelled-historical-release", [])]:
+            environment["DEVCOORDINATOR_CHECK_NAME"] = name
+            assert retirement_runner.main(arguments) == 0
+        for key, value in (("NODE_ENV", "production"), ("PGPORT", "5544"),
+                           ("DEVCOORDINATOR_CHECK_NAME", "unregistered-check")):
+            with pytest.raises(RuntimeError, match="Coordinator run PostgreSQL fixture"):
+                retirement_runner.test_cluster({**environment, key: value})
+        environment["DEVCOORDINATOR_CHECK_NAME"] = "engine-retention"
+        before = len(statements)
+        for arguments in ([], ["3"], ["0", "1"]):
+            with pytest.raises(RuntimeError, match="one declared shard"):
+                retirement_runner.main(arguments)
+        assert len(statements) == before
+    databases = [name for name, _, _ in commands]
+    assert len(set(databases)) == 7 and "aerodb" not in databases
+    for name, url, command in commands:
+        assert url.endswith("/" + name)
+        assert command[:4] == [sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--"]
+        assert "--junitxml=" + str(tmp_path / "diagnostics/report.xml") in command
+    for index, (_, _, command) in enumerate(commands[:3]):
+        assert "tests/test_hz_processor_custody.py" in command
+        assert "apps/sweeper/test/test_processor_working_file_probe.py" in command
+        assert command[command.index("-k") + 1] == "not cancelled_historical"
+        assert command[command.index("--closed-retention-shard") + 1] == str(index)
+    for index, (_, _, command) in enumerate(commands[3:6]):
+        assert "-k" not in command
+        assert "tests/test_hz_processor_custody.py" not in command
+        assert command[command.index("--closed-retention-shard") + 1] == str(index)
+    assert commands[6][2][-4:] == ["-k", "cancelled_historical", "-o", "tmp_path_retention_policy=failed"]
+    assert len([query for _, query in statements if query.startswith("CREATE DATABASE ")]) == 7
+    assert len([query for _, query in statements if query.startswith("DROP DATABASE ")]) == 7
+
+    spec = importlib.util.spec_from_file_location("retention_shard", DRIVER.with_name("retention_shard.py"))
+    partition = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(partition)
+    items = [SimpleNamespace(nodeid=f"test_retention.py::case_{index}[parameter]") for index in range(1000)]
+    groups = []
+    for shard in range(partition.SHARDS):
+        removed = []
+        config = SimpleNamespace(
+            getoption=lambda _, shard=shard: shard,
+            hook=SimpleNamespace(pytest_deselected=lambda *, items: removed.extend(items)),
+        )
+        selected = items.copy()
+        partition.pytest_collection_modifyitems(config, selected)
+        group = {item.nodeid for item in selected}
+        assert group | {item.nodeid for item in removed} == {item.nodeid for item in items}
+        assert not group.intersection(item.nodeid for item in removed)
+        reordered = list(reversed(items))
+        partition.pytest_collection_modifyitems(config, reordered)
+        assert {item.nodeid for item in reordered} == group
+        assert all(not group.intersection(previous) for previous in groups)
+        groups.append(group)
+    assert len(groups) == 3
+    assert set.union(*groups) == {item.nodeid for item in items}
     custody_marker = '    if [ "$1" = custody ]; then\n'
     assert closed_driver.count(custody_marker) == 1
     custody, node = closed_driver.split(custody_marker, 1)[1].split("\n    fi\n", 1)
@@ -1376,7 +1482,9 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     assert not any('pytest' in command for command in node_commands)
     retention = {check["name"]: check for check in graphs["closed-progressive-retention"]["check"]}
     for name, mode in (("engine-retention", "engine"), ("retention", "node")):
-        assert retention[name]["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", mode]
+        assert retention[name]["case_command" if name == "engine-retention" else "command"] == [
+            "/bin/sh", "scripts/dev/check-closed-retention.sh", mode,
+        ]
 
     commands = {
         ("local-steady-startup", "startup-and-adjacent-contracts"): [
@@ -1561,6 +1669,9 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
             expected_cases["closed-job-custody", "closed-job-api"]["args"] = ["api"]
             expected_cases["closed-job-custody", "closed-job-native"] = {
                 "id": "closed-job-native", "args": ["native"]}
+            for index in range(3):
+                expected_cases["closed-job-file-verification", f"native-{index}"] = {
+                    "id": f"native-{index}", "args": [str(index)]}
         if graph_name == "stalled-campaign-recovery":
             expected_cases["backend-integration", "force-core"] = {"id": "force-core", "args": ["force-core"]}
             expected_cases["backend-integration", "diagnostics"] = {"id": "diagnostics", "args": ["diagnostics"]}

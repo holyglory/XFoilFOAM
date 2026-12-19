@@ -5169,18 +5169,8 @@ command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git
 image="postgres:16-alpine"
 database="aerodb"
 user="aerodb"
-
 # Ordered SQL paths and bytes partition cluster capacity.
-[test.progressive-report-archive.postgres.templates.worker-custody]
-init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/locks.sql"]
-[test.progressive-report-archive.postgres.templates.relation-retention]
-init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql"]
-[test.progressive-report-archive.postgres.templates.legacy-transport]
-init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/locks.sql"]
-[test.progressive-report-archive.postgres.templates.science-reclamation]
-init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql","scripts/dev/postgres/jsonb.sql"]
-[test.progressive-report-archive.postgres.templates.report-protocol]
-init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/time.sql"]
+templates={worker-custody={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/locks.sql"]},relation-retention={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql"]},legacy-transport={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/locks.sql"]},science-reclamation={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql","scripts/dev/postgres/jsonb.sql"]},report-protocol={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/time.sql"]}}
 [[test.progressive-report-archive.check]]
 name="workspace"
 tier="development"
@@ -5335,7 +5325,8 @@ requires=["workspace"]
 timeout_seconds=1800
 # The transaction fence needs visibility across sessions in a private database.
 env={NODE_ENV="test"}
-command=["/bin/sh","scripts/dev/check-closed-retention.sh","retirement"]
+case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","retirement"]
+cases=[{id="native-0",args=["0"]},{id="native-1",args=["1"]},{id="native-2",args=["2"]}]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
 name="worker-report-native-reclamation"
@@ -5608,52 +5599,18 @@ command=["/bin/sh","scripts/dev/check-cancelled-v1.sh"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.closed-progressive-retention]
-timeout_seconds = 28800
-[test.closed-progressive-retention.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
-[[test.closed-progressive-retention.check]]
-name = "workspace"
-tier = "development"
-timeout_seconds = 600
-command = ["/bin/sh","scripts/dev/check-closed-retention.sh","workspace"]
-[[test.closed-progressive-retention.check]]
-name = "schema"
-tier = "development"
-requires = ["workspace"]
-timeout_seconds = 300
-command = ["/bin/sh","scripts/dev/check-closed-retention.sh","schema"]
-[[test.closed-progressive-retention.check]]
-name = "seed"
-tier = "development"
-requires = ["schema"]
-timeout_seconds = 600
-command = ["/bin/sh","scripts/dev/check-closed-retention.sh","seed"]
-[[test.closed-progressive-retention.check]]
-name = "types"
-tier = "development"
-requires = ["workspace"]
-timeout_seconds = 600
-command = ["/bin/sh","scripts/dev/check-closed-retention.sh","types"]
-[[test.closed-progressive-retention.check]]
-name = "retention"
-tier = "development"
-requires = ["seed"]
-timeout_seconds = 1200
-command = ["/bin/sh","scripts/dev/check-closed-retention.sh","node"]
-[[test.closed-progressive-retention.check]]
-name = "engine-retention"
-tier = "development"
-timeout_seconds=1800
-command = ["/bin/sh","scripts/dev/check-closed-retention.sh","engine"]
-
-[[test.closed-progressive-retention.check]]
-name="cancelled-historical-release"
-tier="development"
-timeout_seconds=1500
-command=["/bin/sh","scripts/dev/check-closed-retention.sh","historical"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
+timeout_seconds=28800
+postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
+check=[
+{name="driver-contract",tier="development",timeout_seconds=120,command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","driver"],diagnostic_sources=[{format="junit",path="report.xml"}]},
+{name="workspace",tier="development",timeout_seconds=600,command=["/bin/sh","scripts/dev/check-closed-retention.sh","workspace"]},
+{name="schema",tier="development",requires=["workspace"],timeout_seconds=300,command=["/bin/sh","scripts/dev/check-closed-retention.sh","schema"]},
+{name="seed",tier="development",requires=["schema"],timeout_seconds=600,command=["/bin/sh","scripts/dev/check-closed-retention.sh","seed"]},
+{name="types",tier="development",requires=["workspace"],timeout_seconds=600,command=["/bin/sh","scripts/dev/check-closed-retention.sh","types"]},
+{name="retention",tier="development",requires=["seed"],timeout_seconds=1200,command=["/bin/sh","scripts/dev/check-closed-retention.sh","node"]},
+{name="engine-retention",tier="development",requires=["workspace","driver-contract"],env={NODE_ENV="test"},timeout_seconds=1800,diagnostic_sources=[{format="junit",path="report.xml"}],case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","engine"],cases=[{id="native-0",args=["0"]},{id="native-1",args=["1"]},{id="native-2",args=["2"]}]},
+{name="cancelled-historical-release",tier="development",requires=["workspace","driver-contract"],env={NODE_ENV="test"},timeout_seconds=1500,command=["/bin/sh","scripts/dev/check-closed-retention.sh","historical"],diagnostic_sources=[{format="junit",path="report.xml"}]}
+]
 
 [test.hz-cache-parking]
 timeout_seconds = 900
