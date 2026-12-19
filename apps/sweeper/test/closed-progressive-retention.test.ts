@@ -32,6 +32,7 @@ import {
   type ClosedProgressiveReclaimResponse,
   closedProgressiveJob,
   registerClosedWorkingFileRead,
+  registeredMediaIds,
   reverifyClosedWorkingFileRead,
   stripClosedProgressiveJobs,
 } from "../src/closed-progressive-retention";
@@ -355,6 +356,65 @@ it("uses prepared 0261 indexes and classifies only exact public foreign-key tupl
       ] : []),
     ]) expect(knownTerminalRankForeignOwner(changed),JSON.stringify(changed)).toBe(false);
   }
+});
+
+it("selects registered media by exact attempt or job-path identity, deduplicates the sources, and keeps the 257-row cap indexed", async () => {
+  await client.db.transaction(async transaction => {
+    const db = transaction as unknown as DB;
+    for (const definition of tableDefinitions)
+      await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+    const job = randomUUID(), noiseJob = randomUUID(), foreignJob = randomUUID();
+    const ownedAttempt = randomUUID(), foreignAttempt = randomUUID();
+    await db.execute(sql`INSERT INTO result_attempts(id,sim_job_id,engine_job_id)
+      VALUES(${ownedAttempt},${job},${job}),(${foreignAttempt},${foreignJob},${foreignJob})`);
+    const ownedWithoutPath = randomUUID(), ownedWithPath = randomUUID(), foreignPath = randomUUID(), suffix = randomUUID();
+    await db.execute(sql`INSERT INTO result_media(id,result_attempt_id,storage_key) VALUES
+      (${ownedWithoutPath},${ownedAttempt},${`sync-imports/${job}/owned.png`}),
+      (${ownedWithPath},${ownedAttempt},${`jobs/${job}/owned.png`}),
+      (${foreignPath},${foreignAttempt},${`jobs/${job}/foreign.png`}),
+      (${suffix},${foreignAttempt},${`jobs/${job}-suffix/wrong.png`})`);
+    await db.execute(sql`INSERT INTO result_media(id,result_attempt_id,storage_key)
+      SELECT gen_random_uuid(),${foreignAttempt},'jobs/'||${job}||'/bulk-'||g::text
+      FROM generate_series(1,260) AS g`);
+    await db.execute(sql`INSERT INTO result_media(id,result_attempt_id,storage_key)
+      SELECT gen_random_uuid(),${foreignAttempt},'jobs/'||${noiseJob}||'/noise-'||g::text
+      FROM generate_series(1,10000) AS g`);
+    await db.execute(sql`CREATE INDEX registered_media_attempt_idx ON result_media(result_attempt_id)`);
+    await db.execute(sql`CREATE INDEX result_media_path_job_idx ON result_media(split_part(storage_key,'/',2))
+      WHERE starts_with(storage_key,'jobs/')`);
+    await db.execute(sql`CREATE INDEX registered_media_id_idx ON result_media(id)`);
+    await db.execute(sql`ANALYZE result_media`);
+    await db.execute(sql`SET LOCAL jit=off`);
+    await db.execute(sql`SET LOCAL join_collapse_limit=1`);
+    await db.execute(sql`SET LOCAL from_collapse_limit=1`);
+    await db.execute(sql`SET LOCAL enable_seqscan=off`);
+
+    const selected = registeredMediaIds(job);
+    const legacy = await db.execute<{id:string}>(sql`SELECT m.id FROM result_media m
+      WHERE m.result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job})
+         OR m.storage_key LIKE ${`jobs/${job}/%`}
+      ORDER BY m.id LIMIT 257`);
+    const capped = await db.execute<{id:string}>(sql`SELECT m.id FROM ${selected} owned_ids
+      JOIN result_media m ON m.id=owned_ids.id ORDER BY m.id LIMIT 257`);
+    expect(capped).toEqual(legacy);
+    expect(capped).toHaveLength(257);
+    expect(new Set(capped.map(row => row.id)).size).toBe(capped.length);
+    expect(capped.map(row => row.id)).toContain(ownedWithoutPath);
+    expect(capped.map(row => row.id)).toContain(ownedWithPath);
+    expect(capped.map(row => row.id)).toContain(foreignPath);
+    expect(capped.map(row => row.id)).not.toContain(suffix);
+
+    const all = await db.execute<{id:string}>(sql`SELECT m.id FROM ${selected} owned_ids
+      JOIN result_media m ON m.id=owned_ids.id ORDER BY m.id`);
+    expect(all).toHaveLength(263);
+    expect(new Set(all.map(row => row.id)).size).toBe(all.length);
+    expect(all.slice(0,257)).toEqual(capped);
+
+    const plan = await db.execute(sql`EXPLAIN (FORMAT JSON, COSTS OFF)
+      SELECT m.id FROM ${selected} owned_ids JOIN result_media m ON m.id=owned_ids.id
+      ORDER BY m.id LIMIT 257`);
+    expect(JSON.stringify(plan)).toContain("result_media_path_job_idx");
+  });
 });
 
 it("checks the original supplied science before returning an already-settled receipt without native removal", async () => {

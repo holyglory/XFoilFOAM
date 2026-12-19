@@ -236,6 +236,27 @@ function unaccountedMedia(media: readonly KeptImage[]) {
     : sql``;
 }
 
+/** Select exact media identities through the attempt and immediate job-path
+ * indexes before joining back to the full result_media rows. UNION preserves
+ * one row when both ownership sources identify the same media. */
+export function registeredMediaIds(
+  jobId: string,
+  owned = sql`(SELECT id FROM result_attempts WHERE sim_job_id=${jobId}::uuid OR engine_job_id=${jobId})`,
+) {
+  const prefix = `jobs/${jobId}/`;
+  return sql`(
+    SELECT owned_m.id
+    FROM result_media owned_m
+    WHERE owned_m.result_attempt_id IN ${owned}
+    UNION
+    SELECT path_m.id
+    FROM result_media path_m
+    WHERE starts_with(path_m.storage_key,'jobs/')
+      AND split_part(path_m.storage_key,'/',2)=${jobId}
+      AND path_m.storage_key LIKE ${prefix + "%"}
+  )`;
+}
+
 // A named keep-set covers both attempt-owned rows and paths below the job, including rows with broken ownership.
 // The ordinary scanner never supplies an exemption.
 async function registeredImages(
@@ -246,7 +267,7 @@ async function registeredImages(
 ): Promise<KeptImage[]> {
   const prefix = `jobs/${jobId}/`;
   const owned = sql`(SELECT id FROM result_attempts WHERE sim_job_id=${jobId}::uuid OR engine_job_id=${jobId})`;
-  const selected = sql`(m.result_attempt_id IN ${owned} OR m.storage_key LIKE ${prefix + "%"})`;
+  const selectedMediaIds = registeredMediaIds(jobId, owned);
   if (lock) {
     await db.execute(
       sql`SELECT r.id FROM results r WHERE r.id IN (SELECT result_id FROM result_attempts WHERE id IN ${owned}) ORDER BY r.id FOR UPDATE`,
@@ -255,10 +276,14 @@ async function registeredImages(
       sql`SELECT a.id FROM result_attempts a WHERE a.id IN ${owned} ORDER BY a.id FOR UPDATE`,
     );
     await db.execute(
-      sql`SELECT m.id FROM result_media m WHERE ${selected} ORDER BY m.id FOR SHARE`,
+      sql`SELECT m.id FROM ${selectedMediaIds} owned_ids
+        JOIN result_media m ON m.id=owned_ids.id ORDER BY m.id FOR SHARE OF m`,
     );
     await db.execute(
-      sql`SELECT s.id FROM field_color_scales s WHERE s.id IN (SELECT m.color_scale_id FROM result_media m WHERE ${selected}) ORDER BY s.id FOR SHARE`,
+      sql`SELECT s.id FROM field_color_scales s WHERE s.id IN
+        (SELECT owned_m.color_scale_id FROM ${selectedMediaIds} owned_ids
+          JOIN result_media owned_m ON owned_m.id=owned_ids.id)
+        ORDER BY s.id FOR SHARE OF s`,
     );
   }
   // A superseded RANS point uses the same exact current-result challenge as URANS;
@@ -282,7 +307,8 @@ async function registeredImages(
      AND m.sha256~'^[a-f0-9]{64}$' AND m.byte_size>0 AND m.evidence_sha256~'^[a-f0-9]{64}$' AND m.field IS NOT NULL AND f.slug IS NOT NULL
      AND NOT EXISTS(SELECT 1 FROM result_media_storage_bindings b WHERE b.result_media_id=m.id)
      AND NOT EXISTS(SELECT 1 FROM result_media_storage_uploads u WHERE u.result_media_id=m.id)) AS ok
-    FROM result_media m LEFT JOIN result_attempts a ON a.id=m.result_attempt_id LEFT JOIN results r ON r.id=m.result_id
+    FROM ${selectedMediaIds} owned_ids JOIN result_media m ON m.id=owned_ids.id
+    LEFT JOIN result_attempts a ON a.id=m.result_attempt_id LEFT JOIN results r ON r.id=m.result_id
     LEFT JOIN result_attempts picked ON ${checkPriorOwner}::boolean AND a.regime IN ('rans','urans') AND picked.id=r.current_result_attempt_id
       AND picked.result_id=m.result_id AND picked.airfoil_id=a.airfoil_id AND picked.sim_job_id<>a.sim_job_id
       AND picked.engine_job_id=picked.sim_job_id::text
@@ -291,7 +317,8 @@ async function registeredImages(
       AND shown.kind='image' AND shown.role='instantaneous' AND shown.mime_type='image/png' AND shown.byte_size BETWEEN 1 AND 134217728
       AND shown.sha256~'^[a-f0-9]{64}$' AND shown.storage_key LIKE 'jobs/'||picked.engine_job_id||'/%'
     LEFT JOIN field_color_scales ss ON ss.id=shown.color_scale_id
-    LEFT JOIN airfoils f ON f.id=a.airfoil_id LEFT JOIN field_color_scales s ON s.id=m.color_scale_id WHERE ${selected} ORDER BY m.id LIMIT 257`);
+    LEFT JOIN airfoils f ON f.id=a.airfoil_id LEFT JOIN field_color_scales s ON s.id=m.color_scale_id
+    ORDER BY m.id LIMIT 257`);
   if (rows.length > 256) throw Error("The named job exceeds 256 registered media files");
   if (rows.some((r) => r.ok !== true) || new Set(rows.map((r) => r.id)).size !== rows.length)
     throw Error(
@@ -3487,6 +3514,9 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
       // these locks are held; contention leaves all previous receipts intact.
       await lockClosedWorkingFileReverification(tx);
     }
+    const selectedMediaRows = sql`(${registeredMediaIds(job, sql`(SELECT id FROM result_attempts
+      WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)`)} selected_ids
+      JOIN result_media m ON m.id=selected_ids.id)`;
     const [row] = await tx.execute(sql`SELECT j.request_payload,j.strip_report->'closedProgressiveFiles' AS saved,
       j.strip_report->'closedWorkingFileRead' AS indexed,
       j.strip_report->'closedWorkingFileReverification' AS reverification
@@ -3507,9 +3537,7 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
             OR a.status IS DISTINCT FROM 'failed' OR a.regime IS DISTINCT FROM 'urans' OR a.valid_for_polar IS DISTINCT FROM false))
         AND EXISTS(SELECT FROM result_attempts a WHERE a.sim_job_id=j.id)
         AND NOT EXISTS(SELECT FROM results r JOIN result_attempts a ON a.id=r.current_result_attempt_id WHERE a.sim_job_id=j.id)
-        AND NOT EXISTS(SELECT FROM result_media m WHERE m.result_attempt_id IN
-          (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.engine_job_id)
-          OR m.storage_key LIKE ${`jobs/${job}/%`})
+        AND NOT EXISTS(SELECT FROM ${selectedMediaRows})
         AND NOT EXISTS(SELECT FROM sim_urans_verify_queue q WHERE q.latest_result_attempt_id IN
           (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND q.state IN ('pending','running'))
         AND NOT EXISTS(SELECT FROM result_media_repairs r WHERE r.result_attempt_id IN

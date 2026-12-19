@@ -6,6 +6,7 @@ import { sql } from "drizzle-orm";
 import {
   closedProgressiveJob,
   lockClosedWorkingFileReverification,
+  registeredMediaIds,
   type ClosedProgressiveBackend,
   type ClosedProgressiveManifest,
   type ClosedProgressiveNativeOwner,
@@ -178,11 +179,10 @@ async function inspect(
 }
 
 async function readMediaRows(db: DB, job: string): Promise<WorkerRetirementMediaRow[]> {
+  const selectedMediaIds = registeredMediaIds(job);
   return db.execute<WorkerRetirementMediaRow>(sql`SELECT m.id,m.result_id,m.result_attempt_id,m.storage_key,
       m.mime_type,m.sha256,m.byte_size
-    FROM result_media m
-    WHERE m.result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job})
-       OR m.storage_key LIKE ${`jobs/${job}/%`}
+    FROM ${selectedMediaIds} owned_ids JOIN result_media m ON m.id=owned_ids.id
     ORDER BY m.id`);
 }
 
