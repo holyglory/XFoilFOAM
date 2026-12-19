@@ -2,8 +2,14 @@
 set -eu
 case "$1" in
   historical)
-    # This focused path uses only the isolated checkout's installed environment.
-    PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 exec .venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- .venv/bin/python -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py -k cancelled_historical -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;
+    # Match the engine check's interpreter fallback; import this checkout's sources.
+    python="$PWD/.venv/bin/python"
+    if [ ! -x "$python" ]; then
+      common=$(git rev-parse --path-format=absolute --git-common-dir)
+      python="${common%/*}/.venv/bin/python"
+    fi
+    test -x "$python"
+    PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py -k cancelled_historical -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;
   workspace) exec corepack pnpm install --offline --frozen-lockfile --ignore-scripts ;;
   schema|seed)
     action="$1"
