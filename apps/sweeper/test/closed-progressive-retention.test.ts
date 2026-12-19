@@ -1593,9 +1593,9 @@ it.each(["legacy-strip", "historical-raw"] as const)("keeps closed stripped RANS
   });
 },30000);
 
-it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-owned images and checks every route, legend and working-file reference", async (scenario) => {
-  const superseded = scenario === "superseded-urans";
-  const regime = superseded ? "urans" : scenario === "rans-original" ? "rans" : scenario;
+it.each(["rans", "rans-original", "urans", "superseded-urans", "superseded-rans"])("keeps %s point-owned images and checks every route, legend and working-file reference", async (scenario) => {
+  const superseded = scenario.startsWith("superseded-");
+  const regime = scenario === "superseded-rans" ? "rans" : superseded ? "urans" : scenario === "rans-original" ? "rans" : scenario;
   await client.db.transaction(async (transaction) => {
     const db = transaction as unknown as DB;
     for (const def of tableDefinitions)
@@ -1644,17 +1644,18 @@ it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-
       version: 1,
       status: "active",
     };
+    const expectedLegend = scenario === "superseded-rans" ? null : legend;
     await db.execute(
       sql`INSERT INTO field_color_scales VALUES(${scale},-1,1,'linear',1,'active')`,
     );
     await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,mime_type,sha256,byte_size,evidence_sha256,color_scale_id)
-      VALUES(${media},${rid},${item!.attempt},${`jobs/${id}/${registered}`},'image','instantaneous',${field},'image/png',${sha(registeredBytes)},6,${item!.remote.manifestSha256},${scale})`);
+      VALUES(${media},${rid},${item!.attempt},${`jobs/${id}/${registered}`},'image','instantaneous',${field},'image/png',${sha(registeredBytes)},6,${item!.remote.manifestSha256},${scenario === "superseded-rans" ? null : scale})`);
     const pickedAttempt = randomUUID(), pickedJob = randomUUID(), pickedMedia = randomUUID();
     if (superseded) {
       await db.execute(sql`INSERT INTO result_attempts(id,result_id,sim_job_id,engine_job_id,airfoil_id,regime)
         VALUES(${pickedAttempt},${rid},${pickedJob},${pickedJob},${foil},'urans')`);
       await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,mime_type,sha256,byte_size,color_scale_id)
-        VALUES(${pickedMedia},${rid},${pickedAttempt},${`jobs/${pickedJob}/${nativePath}`},'image','instantaneous',${field},'image/png',${sha("newpng")},6,${scale})`);
+        VALUES(${pickedMedia},${rid},${pickedAttempt},${`jobs/${pickedJob}/${nativePath}`},'image','instantaneous',${field},'image/png',${sha("newpng")},6,${scenario === "superseded-rans" ? null : scale})`);
       await db.execute(sql`UPDATE results SET current_result_attempt_id=${pickedAttempt} WHERE id=${rid}`);
     }
     let priorStatus = 404, wrongPriorError = false, pickedUsesOldMedia = false, corruptPicked = false;
@@ -1713,7 +1714,7 @@ it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-
               [swapped ? "vorticity" : "pressure"]: {
                 kind: "image",
                 url: `/api/result-media/${superseded && !prior && !pickedUsesOldMedia ? pickedMedia : media}`,
-                scale: wrongLegend ? { ...legend, vmax: 2 } : legend,
+                scale: wrongLegend ? { ...legend, vmax: 2 } : expectedLegend,
               },
             },
           });
@@ -1748,10 +1749,10 @@ it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-
         FROM result_media m WHERE id=${media}::uuid`);
       const legacyMedia = [{ id: media, resultId: rid, attemptId: item!.attempt,
         slug: "real-foil", path: registered, field, evidenceSha256: item!.remote.manifestSha256,
-        sha256: sha(registeredBytes), byteSize: 6, rowSha256: String(row!.sha), engineUrl: null, legend,
+        sha256: sha(registeredBytes), byteSize: 6, rowSha256: String(row!.sha), engineUrl: null, legend: expectedLegend,
         ...(regime === "urans" ? { regime: "urans" } : {}),
         ...(superseded ? { currentImage: { id: pickedMedia, attemptId: pickedAttempt,
-          path: `jobs/${pickedJob}/${nativePath}`, sha256: sha("newpng"), byteSize: 6, legend } } : {}),
+          path: `jobs/${pickedJob}/${nativePath}`, sha256: sha("newpng"), byteSize: 6, legend: expectedLegend } } : {}),
       }];
       expect(preview.keptMediaRows).toEqual(legacyMedia);
       expect(preview.mediaSha256).toBe(sha(canonicalAnalysisJson({ media: legacyMedia, files: locals,
@@ -1789,6 +1790,9 @@ it.each(["rans", "rans-original", "urans", "superseded-urans"])("keeps %s point-
         await db.execute(sql`UPDATE result_media SET result_id=${randomUUID()} WHERE id=${pickedMedia}`);
         await expect(closedProgressiveJob(db, native, id, opts)).rejects.toThrow(/exact current-job/);
         await db.execute(sql`UPDATE result_media SET result_id=${rid} WHERE id=${pickedMedia}`);
+        await db.execute(sql`UPDATE result_media SET result_attempt_id=${randomUUID()} WHERE id=${pickedMedia}`);
+        await expect(closedProgressiveJob(db, native, id, opts)).rejects.toThrow(/exact current-job/);
+        await db.execute(sql`UPDATE result_media SET result_attempt_id=${pickedAttempt} WHERE id=${pickedMedia}`);
       }
       missingOriginal = true;
       await expect(closedProgressiveJob(db, native, id, opts)).rejects.toThrow(

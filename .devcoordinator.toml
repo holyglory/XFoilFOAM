@@ -1527,6 +1527,12 @@ tier="development"
 requires=["seed","types"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/admission-predicate-transitions.test.ts","test/admission-circuit-breaker.test.ts"]
 [[test.reservation-accounting.check]]
+name="remote-permit"
+tier="development"
+requires=["seed","types"]
+timeout_seconds=300
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/remote-solver-validation.test.ts","-t","guarded remote whole-job|reuses accepted cached"]
+[[test.reservation-accounting.check]]
 name="expired-unstarted-remote-reservation"
 tier="development"
 requires=["seed","types"]

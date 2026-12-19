@@ -8532,6 +8532,7 @@ describe("remote solver push validation regressions", () => {
   }, 120_000);
 
   it("reuses accepted cached evidence without idling independent work and releases rejected evidence for continuation", async () => {
+    const startedAt = performance.now();
     const acceptedAoa = 854.101;
     const acceptedJob = await seedDoneRemoteJob("reuse-accepted", [
       acceptedAoa,
@@ -8600,7 +8601,9 @@ describe("remote solver push validation regressions", () => {
     `)) as unknown as Array<{ n: number }>;
     expect(candidateCount?.n).toBe(1);
 
+    const acceptedTickStartedAt = performance.now();
     await remoteSolverTick(db, { submitPolar } as unknown as EngineClient);
+    const acceptedTickMs = Math.round(performance.now() - acceptedTickStartedAt);
 
     expect(submitPolar).toHaveBeenCalledTimes(1);
     expect(submitPolar.mock.calls[0]?.[0].aoa.angles).toEqual([independentAoa]);
@@ -8639,6 +8642,7 @@ describe("remote solver push validation regressions", () => {
     const continuation = acceptedStatus("reuse-rejected-continuation");
     const submitRejected = vi.fn(async () => continuation);
 
+    const rejectedTickStartedAt = performance.now();
     await remoteSolverTick(db, {
       submitPolar: submitRejected,
     } as unknown as EngineClient);
@@ -8651,7 +8655,15 @@ describe("remote solver push validation regressions", () => {
     expect((await readPromise(rejectedPromise.id)).points[0].status).toBe(
       "active",
     );
-  });
+    console.info("[remote admission reuse proof]", {
+      acceptedTickMs,
+      rejectedTickMs: Math.round(performance.now() - rejectedTickStartedAt),
+      totalMs: Math.round(performance.now() - startedAt),
+    });
+    // Both real reconciliation passes and their fixture graph must finish
+    // before cleanup. The default 5s test ceiling expired mid-case on this
+    // host; retain every production admission/lease timeout inside the passes.
+  }, 120_000);
 
   it("MUST-CATCH: a ready evidence delivery cannot suppress independent CPU admission", async () => {
     const deliveredAoa = 854.301;
@@ -9045,11 +9057,13 @@ describe("guarded remote whole-job disk submission", () => {
         campaignId: null, request: job.envelope.request, connectionErrorPrefix: "disk fixture connection: ", submitErrorPrefix: "disk fixture submit: " });
   }
 
-  it.each([true, false])("serializes two independent DB submitters so only one whole job fits (worker=%s)", async (worker) => {
+  it.each([true, false])("queues same-process submitters and serializes an independent database claimant so only one whole job fits (worker=%s)", async (worker) => {
     const firstJob = await candidate("race-first", worker);
     const secondJob = await candidate("race-second", worker);
     const observer = createClient({ max: 1 });
     const [observerIdentity] = await observer.sql`SELECT pg_backend_pid() AS pid`;
+    const independent = createClient({ max: 1 });
+    const [independentIdentity] = await independent.sql`SELECT pg_backend_pid() AS pid`;
     const f = engineFixture();
     const grant = authorization([firstJob.envelope, secondJob.envelope]);
     let release!: () => void;
@@ -9063,23 +9077,42 @@ describe("guarded remote whole-job disk submission", () => {
     });
     const first = submit(db, firstJob, f.engine, grant);
     let second: ReturnType<typeof submit> | undefined;
+    let independentGate: Promise<unknown> | undefined;
+    let independentGateEntered = false;
     try {
       await vi.waitFor(() => expect(f.maintenanceDisk).toHaveBeenCalledTimes(1), { timeout: 5_000 });
       second = submit(observer.db, secondJob, f.engine, grant);
+      // Another process does not share the local queue. Its database claimant
+      // must still wait on the unchanged singleton lock through acceptance.
+      independentGate = independent.db.transaction(async rawTx => {
+        const tx = rawTx as unknown as DB;
+        await tx.execute(dsql`SET LOCAL lock_timeout = '5s'`);
+        await tx.execute(dsql`SELECT id FROM sweeper_state WHERE id = 1 FOR UPDATE`);
+        independentGateEntered = true;
+        expect(f.submitPolar).toHaveBeenCalledTimes(1);
+      });
       await vi.waitFor(async () => {
-        const [waiting] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${observerIdentity.pid}`);
+        const [waiting] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${independentIdentity.pid}`);
         expect(waiting?.wait_event_type).toBe("Lock");
       }, { timeout: 4_000 });
+      const [localWaiter] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${observerIdentity.pid}`);
+      expect(localWaiter?.wait_event_type).not.toBe("Lock");
+      expect(independentGateEntered).toBe(false);
       expect(f.submitPolar).not.toHaveBeenCalled();
       expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
       release();
       await vi.waitFor(() => expect(f.submitPolar).toHaveBeenCalledTimes(1));
-      const [stillWaiting] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${observerIdentity.pid}`);
+      const [stillWaiting] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${independentIdentity.pid}`);
       expect(stillWaiting?.wait_event_type).toBe("Lock");
+      const [stillLocal] = await db.execute(dsql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${observerIdentity.pid}`);
+      expect(stillLocal?.wait_event_type).not.toBe("Lock");
+      expect(independentGateEntered).toBe(false);
       expect(f.maintenanceDisk).toHaveBeenCalledTimes(1);
       releaseEngine();
       expect(await first).toMatchObject({ kind: "submitted" });
       expect(await second).toMatchObject({ kind: worker ? "stop_required" : "lifecycle_stopped" });
+      await independentGate;
+      expect(independentGateEntered).toBe(true);
       expect(f.submitPolar).toHaveBeenCalledTimes(1);
       expect(f.submitPolar).toHaveBeenCalledWith(firstJob.envelope.request);
       const rows = await db.select({ id: simJobs.id, status: simJobs.status }).from(simJobs).where(inArray(simJobs.id, [firstJob.id, secondJob.id]));
@@ -9087,8 +9120,9 @@ describe("guarded remote whole-job disk submission", () => {
     } finally {
       release();
       releaseEngine();
-      await Promise.allSettled([first, ...(second ? [second] : [])]);
+      await Promise.allSettled([first, second, independentGate]);
       await observer.sql.end();
+      await independent.sql.end();
     }
   }, 120_000);
 
