@@ -6859,15 +6859,14 @@ class Storage {
     return json.loads(run.stdout)[data["job"]]
 
 
-@pytest.fixture(scope="module")
-def cancelled_diagnostic_contract(obsolete_attempt_database):
+@contextlib.contextmanager
+def _cancelled_diagnostic_peer(sql, **options):
     import runpy
     import uuid
 
-    sql = obsolete_attempt_database
     module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
     data = _cancelled_diagnostic_node(module, {"op": "fixture", "solver": module["N"]["SOLVER"],
-        "epoch": module["N"]["CURRENT"], "generation": module["GENERATION"]})
+        "epoch": module["N"]["CURRENT"], "generation": module["GENERATION"], **options})
     job, envelope = data["job"], data["envelope"]
     signature, promise = envelope["contentSignature"], envelope["promiseId"]
     schemas = ["cancelled_diagnostic_" + uuid.uuid4().hex for _ in range(2)]
@@ -6883,7 +6882,8 @@ def cancelled_diagnostic_contract(obsolete_attempt_database):
               "progressive_report_archive_bundles", "progressive_report_archive_members",
               "progressive_worker_submission_intents", "progressive_worker_reports",
               "progressive_worker_hub_receipts", "progressive_worker_evidence_receipts",
-              "progressive_worker_evidence_attempts", "progressive_cfd_attempts", "progressive_cfd_evidence"]
+              "progressive_worker_evidence_attempts", "progressive_cfd_attempts", "progressive_cfd_evidence",
+              "solver_evidence_artifacts", "attempt_evidence_archives"]
     def literal(value):
         return "'" + json.dumps(value, separators=(",", ":")).replace("'", "''") + "'::jsonb"
 
@@ -6914,10 +6914,11 @@ def cancelled_diagnostic_contract(obsolete_attempt_database):
               INSERT INTO progressive_report_archive_bundles(id,source_kind,sim_job_id,bucket,object_key,generation,
                 stored_sha256,stored_byte_size,crc32c,member_count,first_sequence,last_sequence,verified_at)
               VALUES('{bundle_id}','{source_kind}','{job}','{archive['bucket']}','{archive['objectKey']}','{archive['generation']}',
-                '{archive['storedSha256']}',{archive['storedByteSize']},'{archive['crc32c']}',7,1,7,now());""")
+                      '{archive['storedSha256']}',{archive['storedByteSize']},'{archive['crc32c']}',
+                      {archive['memberCount']},{archive['firstSequence']},{archive['lastSequence']},now());""")
             for report in data["reports"]:
                 seq = report["sequence"]
-                anchor = next(p for p in data["points"] if p["sequence"] == seq)
+                anchor = next(p for p in data["reportMembers"] if p["sequence"] == seq)
                 header = {k: report[k] for k in ("version", "executionId", "sequence", "assignmentSignature")}
                 sql(f"""SET search_path={schema},public;
                   INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report,archive_bundle_id,archived_at)
@@ -6933,7 +6934,8 @@ def cancelled_diagnostic_contract(obsolete_attempt_database):
                     VALUES('{job}',{seq},'{anchor['reportSignature']}');""")
                 # Sources repeat in subsequent reports; sequence alone never
                 # identifies an angle or proves receipt-to-attempt concordance.
-                for p in data["points"][:seq + 1]:
+                angles = {p["aoa_deg"] for p in report["result"]["polars"][0]["attempts"]}
+                for p in (p for p in data["points"] if p["point"]["aoa_deg"] in angles):
                     sql(f"""SET search_path={schema},public;
                       INSERT INTO progressive_remote_report_sources(sim_job_id,sequence,point_content_signature,aoa_deg,case_slug)
                       VALUES('{job}',{seq},'{p['signature']}',{p['point']['aoa_deg']},'condition');""")
@@ -6941,14 +6943,16 @@ def cancelled_diagnostic_contract(obsolete_attempt_database):
                 attempt, result = str(uuid.uuid4()), str(uuid.uuid4())
                 point = p["point"]
                 unit = next(u for u in envelope["scope"]["units"] if u["alpha"] == point["aoa_deg"])
-                sql(f"""SET search_path={schema},public;
+                if not (hub and options.get("noHubAttempts")):
+                    sql(f"""SET search_path={schema},public;
                   INSERT INTO results(id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status)
                     VALUES('{result}','{airfoil}','{bc}',{point['aoa_deg']},'{job}','{job}','failed');
                   INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,
                     engine_case_slug,method_key,status,source,regime,stalled,converged,error,evidence_payload)
                     VALUES('{attempt}','{result}','{airfoil}','{bc}',{point['aoa_deg']},'{job}','{job}',
                       'condition','openfoam.rans','failed','queued','rans',true,false,
-                      'isolated material-domain rejection',{literal(p['payload'])});
+                      'isolated material-domain rejection',{literal(p['payload'])});""")
+                sql(f"""SET search_path={schema},public;
                   INSERT INTO progressive_remote_diagnostic_receipts(sim_job_id,sequence,point_content_signature,receipt)
                     VALUES('{job}',{p['sequence']},'{p['signature']}',{literal(p['receipt'])});
                   INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
@@ -6958,13 +6962,22 @@ def cancelled_diagnostic_contract(obsolete_attempt_database):
                   INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,sim_job_id,outcome,active_seconds,finished_at)
                     VALUES('{unit['token']}','{unit['unitId']}','fixture',now(),'{job}','failed',
                       {point['solver_active_seconds']},now());""")
-                if hub:
+                if hub and not options.get("noHubAttempts"):
                     # The real hub retains one immutable billing receipt per
                     # metadata-only failure; HZ has no accounting receipts.
                     sql(f"""SET search_path={schema},public;
                       INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,
                         solver_active_seconds,budget_guard_exhausted)
                       VALUES('{unit['token']}','{attempt}','{p['signature']}',{point['solver_active_seconds']},false);""")
+            if options.get("repeatCount"):
+                last = data["points"][-1]
+                for report in (r for r in data["reports"] if r["sequence"] > last["sequence"]):
+                    sql(f"""SET search_path={schema},public;
+                      INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+                        SELECT sim_job_id,{report['sequence']},result_attempt_id,point_content_signature
+                        FROM progressive_worker_hub_receipts WHERE point_content_signature='{last['signature']}';""")
+                sql(f"""UPDATE {schema}.progressive_worker_hub_receipts SET sequence={data['reports'][-1]['sequence']}
+                        WHERE point_content_signature='{last['signature']}'""")
         # Enforce the persisted composite source relationship in this fixture too.
         for schema in schemas:
             sql(f"""ALTER TABLE {schema}.progressive_remote_diagnostic_receipts ADD FOREIGN KEY
@@ -6977,6 +6990,12 @@ def cancelled_diagnostic_contract(obsolete_attempt_database):
     finally:
         for schema in schemas:
             sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
+
+
+@pytest.fixture(scope="module")
+def cancelled_diagnostic_contract(obsolete_attempt_database):
+    with _cancelled_diagnostic_peer(obsolete_attempt_database) as peer:
+        yield peer
 
 
 @contextlib.contextmanager
@@ -7025,6 +7044,223 @@ def cancelled_diagnostic_verified_hub(cancelled_diagnostic_contract):
     for point in hub[job][3]:
         point["verified"] = checked["verified"][point["point"]]
     return hub, checked
+
+
+def _cancelled_checked_pattern(peer):
+    job = peer["data"]["job"]
+    hub, held = _cancelled_diagnostic_snapshot(peer, True)
+    assert held == {}
+    cloud = _cancelled_diagnostic_cloud(peer["module"], peer["data"], hub[job][3])
+    assert not cloud.get("error"), cloud.get("error")
+    assert cloud["checked"] == len(cloud["diagnostics"]) == 8
+    for point in hub[job][3]:
+        point["verified"] = cloud["diagnostics"][point["point"]]
+    return {**peer, "hub": hub, "cloud": cloud}
+
+
+def _cancelled_producer_defaults():
+    from airfoilfoam.models import EngineRuntimeIdentity, PolarPoint
+
+    return {"pointDefaults": PolarPoint(aoa_deg=0, unsteady=False, fidelity="rans").model_dump(mode="json"),
+            "engineDefaults": EngineRuntimeIdentity.model_construct().model_dump(mode="json")}
+
+
+@pytest.fixture(scope="module", params=[(3, 1), (1, 2)], ids=["signed-9-reported-10", "signed-7-reported-8-9"])
+def cancelled_replay_contract(obsolete_attempt_database, request):
+    first, repeats = request.param
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
+                                    firstSequence=first, repeatCount=repeats) as peer:
+        yield _cancelled_checked_pattern(peer)
+
+
+@pytest.fixture(scope="module")
+def cancelled_disjoint_contract(obsolete_attempt_database):
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
+            versions=[1, 1, 2, 2, 2, 2, 2, 2], singleSource=True,
+            failureKind="infrastructure", noHubAttempts=True) as peer:
+        yield _cancelled_checked_pattern(peer)
+
+
+def _cancelled_pattern_points(peer, compacted=False):
+    job = peer["data"]["job"]
+    with _cancelled_diagnostic_transaction(peer, False, peer["compact"] if compacted else "") as query:
+        worker, held = peer["module"]["snapshot"](query, peer["pairs"], False)
+        assert held == {}
+        return worker[job], peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
+
+
+@pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])
+def test_cancelled_v1_repeated_sequence_keeps_every_proof(cancelled_replay_contract, tmp_path, compacted):
+    from types import SimpleNamespace
+
+    peer = cancelled_replay_contract
+    assert sum(r["stopProof"] is not None for r in peer["data"]["reports"]) == 1
+    assert peer["sql"](f"SELECT count(*) FROM {peer['schemas'][1]}.progressive_worker_reports WHERE stopped_engine_job_id='{peer['data']['job']}'") == "1"
+    worker, points = _cancelled_pattern_points(peer, compacted)
+    repeated = next(p for p in worker[3] if p["reportedSeq"] != p["seq"])
+    original = peer["data"]["points"][-1]
+    assert repeated["seq"] == repeated["diagnostic"]["sequence"] == original["sequence"]
+    assert repeated["reportedSeq"] == peer["data"]["reports"][-1]["sequence"]
+    assert [p["seq"] for p in repeated["copies"]] == list(range(repeated["seq"], repeated["reportedSeq"] + 1))
+    proof = next(p for p in peer["hub"][peer["data"]["job"]][3] if p["point"] == repeated["point"])
+    assert len(proof["verified"]["copies"]) == len(repeated["copies"])
+    assert proof["attempt"]["id"] and repeated["attempt"]["id"]
+    contract = SimpleNamespace(module=peer["module"], data=peer["data"], points=points, count=8)
+    state = _cancelled_native_workspace(tmp_path, contract)
+    plan = peer["module"]["retire"](*state.args, False, None)
+    assert peer["module"]["retire"](*state.args, True, plan["plan"]) == plan
+    peer["module"]["confirm_retirement"](tmp_path, peer["data"]["job"], plan)
+    for schema in peer["schemas"]:
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts") == "8"
+
+
+@pytest.mark.parametrize("fault", [
+    "signed-link", "reported-link", "middle-link", "signed-staged", "reported-staged",
+    "signed-ack", "reported-ack", "signed-assignment", "reported-assignment",
+    "signed-body", "reported-body", "receipt-sequence", "receipt-signature", "other-attempt", "other-point", "v2-replay", "multiple-stops",
+])
+def test_cancelled_v1_repeated_sequence_refuses_incomplete_or_different_copies(cancelled_replay_contract, fault):
+    peer = cancelled_replay_contract
+    job, point = peer["data"]["job"], peer["data"]["points"][-1]
+    first, last = point["sequence"], peer["data"]["reports"][-1]["sequence"]
+    seq = first if fault.startswith("signed-") else last
+    if fault == "middle-link" and last - first < 2:
+        seq = first
+    elif fault == "middle-link":
+        seq = first + 1
+    if fault.endswith("-link"):
+        change = f"DELETE FROM progressive_worker_evidence_attempts WHERE sequence={seq} AND point_content_signature='{point['signature']}'"
+    elif fault.endswith("-staged"):
+        change = f"UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('d',64) WHERE sequence={seq}"
+    elif fault.endswith("-ack"):
+        change = f"UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sequence={seq}"
+    elif fault.endswith("-assignment"):
+        change = f"UPDATE progressive_worker_reports SET report=jsonb_set(report,'{{assignmentSignature}}',to_jsonb(repeat('d',64))) WHERE sequence={seq}"
+    elif fault.endswith("-body"):
+        change = f"UPDATE progressive_worker_reports SET report=jsonb_set(report,'{{result,mesh_recovery_version}}','2') WHERE sequence={seq}"
+    elif fault == "receipt-sequence":
+        change = f"UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{{sequence}}',to_jsonb({last})) WHERE point_content_signature='{point['signature']}'"
+    elif fault == "receipt-signature":
+        change = f"UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{{reportContentSignature}}',to_jsonb(repeat('d',64))) WHERE point_content_signature='{point['signature']}'"
+    elif fault == "other-attempt":
+        change = f"UPDATE progressive_worker_evidence_attempts SET result_attempt_id=gen_random_uuid() WHERE sequence={last} AND point_content_signature='{point['signature']}'"
+    elif fault == "v2-replay":
+        change = f"""UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{{version}}','2')||
+          '{{"failureKind":"infrastructure"}}'::jsonb WHERE point_content_signature='{point['signature']}';
+          UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{{failure_disposition}}','"infrastructure"')
+          WHERE aoa_deg={point['point']['aoa_deg']}"""
+    elif fault == "multiple-stops":
+        change = f"""UPDATE progressive_worker_reports SET report=jsonb_set(jsonb_set(report,
+          '{{status,state}}','"failed"'),'{{result,state}}','"failed"')||jsonb_build_object('stopProof',
+          (SELECT report->'stopProof' FROM progressive_worker_reports WHERE sequence={last})) WHERE sequence={first}"""
+    else:
+        change = f"UPDATE progressive_worker_evidence_attempts SET point_content_signature=repeat('d',64) WHERE sequence={last} AND point_content_signature='{point['signature']}'"
+    with _cancelled_diagnostic_transaction(peer, False, change) as query:
+        worker, held = peer["module"]["snapshot"](query, peer["pairs"], False)
+        if fault in ("v2-replay", "multiple-stops"):
+            assert worker == {} and set(held) == {job}
+            return
+        if not held:
+            with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+                peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
+        else:
+            assert worker == {} and set(held) == {job}
+
+
+@pytest.mark.parametrize("fault", ["mesh", "point"])
+def test_cancelled_v1_repeated_archive_checks_each_original_member(cancelled_replay_contract, fault):
+    peer, m = cancelled_replay_contract, cancelled_replay_contract["module"]
+    data = _cancelled_diagnostic_node(m, {"op": "fixture", "solver": m["N"]["SOLVER"],
+        "epoch": m["N"]["CURRENT"], "generation": m["GENERATION"],
+        "firstSequence": 3, "repeatCount": 1, "repeatFault": fault, **_cancelled_producer_defaults()})
+    result = _cancelled_diagnostic_cloud(m, data, data["diagnosticProofs"])
+    assert result.get("error") and not result.get("diagnostics") and result["checked"] == 0
+
+
+@pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])
+def test_cancelled_v1_disjoint_mixed_diagnostics_have_full_custody(cancelled_disjoint_contract, tmp_path, compacted):
+    from types import SimpleNamespace
+
+    peer = cancelled_disjoint_contract
+    job = peer["data"]["job"]
+    worker, points = _cancelled_pattern_points(peer, compacted)
+    assert [p["diagnostic"]["version"] for p in sorted(peer["hub"][job][3], key=lambda p:p["seq"])] == [1, 1, 2, 2, 2, 2, 2, 2]
+    assert all(p["attempt"] is None and p["diagnosticOnly"] is True for p in peer["hub"][job][3])
+    assert all(p["metadataOnly"] is True and p["attempt"]["id"] for p in worker[3])
+    assert len(peer["data"]["reports"]) == 8 and all(len(r["result"]["polars"][0]["attempts"]) == 1 for r in peer["data"]["reports"])
+    state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=peer["module"], data=peer["data"], points=points, count=8))
+    plan = peer["module"]["retire"](*state.args, False, None)
+    assert peer["module"]["retire"](*state.args, True, plan["plan"]) == plan
+    peer["module"]["confirm_retirement"](tmp_path, job, plan)
+    for hub, schema in zip((True, False), peer["schemas"]):
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == ("0" if hub else "8")
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_report_archive_members") == "8"
+
+
+@pytest.mark.parametrize("fault", ["hub-attempt", "hub-result", "hub-artifact", "hub-engine-artifact",
+    "missing-receipt", "unsupported-version", "wrong-failure", "missing-source", "ambiguous-source",
+    "missing-member", "unverified", "case-count"])
+def test_cancelled_v1_disjoint_path_never_absorbs_hub_evidence_or_missing_proofs(cancelled_disjoint_contract, fault):
+    peer = cancelled_disjoint_contract
+    job, schema = peer["data"]["job"], peer["schemas"][1]
+    if fault == "hub-attempt":
+        change = f"INSERT INTO result_attempts SELECT * FROM {schema}.result_attempts WHERE aoa_deg=-2"
+    elif fault == "hub-result":
+        change = f"INSERT INTO results SELECT * FROM {schema}.results WHERE aoa_deg=-2"
+    elif fault.startswith("hub-"):
+        owner = f"'{job}',NULL" if fault == "hub-artifact" else f"NULL,'{job}'"
+        change = f"""INSERT INTO solver_evidence_artifacts(airfoil_id,sim_job_id,engine_job_id,kind,storage_key,mime_type,sha256,byte_size)
+            SELECT airfoil_id,{owner},'manifest','isolated-retained','application/json',repeat('a',64),1 FROM sim_jobs"""
+    elif fault == "missing-receipt": change = "DELETE FROM progressive_remote_diagnostic_receipts WHERE sequence=1"
+    elif fault == "unsupported-version": change = "UPDATE progressive_remote_diagnostic_receipts SET receipt=jsonb_set(receipt,'{version}','3') WHERE sequence=1"
+    elif fault == "wrong-failure": change = "UPDATE progressive_remote_diagnostic_receipts SET receipt=jsonb_set(receipt,'{failureKind}','\"hard_solver\"') WHERE sequence=3"
+    elif fault == "missing-source":
+        change = """DO $$DECLARE fk record; BEGIN FOR fk IN SELECT conname FROM pg_constraint
+          WHERE conrelid='progressive_remote_diagnostic_receipts'::regclass AND contype='f' LOOP
+          EXECUTE format('ALTER TABLE progressive_remote_diagnostic_receipts DROP CONSTRAINT %I',fk.conname);
+          END LOOP; END$$; DELETE FROM progressive_remote_report_sources WHERE sequence=1"""
+    elif fault == "ambiguous-source":
+        change = """DO $$DECLARE fk record; BEGIN FOR fk IN SELECT conname FROM pg_constraint
+          WHERE conrelid='progressive_remote_diagnostic_receipts'::regclass AND contype='f' LOOP
+          EXECUTE format('ALTER TABLE progressive_remote_diagnostic_receipts DROP CONSTRAINT %I',fk.conname);
+          END LOOP; END$$; ALTER TABLE progressive_remote_report_sources DROP CONSTRAINT progressive_remote_report_sources_pkey;
+          INSERT INTO progressive_remote_report_sources SELECT * FROM progressive_remote_report_sources WHERE sequence=1"""
+    elif fault == "missing-member": change = "DELETE FROM progressive_report_archive_members WHERE sequence=1"
+    elif fault == "unverified": change = "ALTER TABLE progressive_report_archive_bundles ALTER COLUMN verified_at DROP NOT NULL; UPDATE progressive_report_archive_bundles SET verified_at=NULL"
+    else: change = "UPDATE sim_jobs SET completed_cases=7"
+    ready, held = _cancelled_diagnostic_snapshot(peer, True, change)
+    assert ready == {} and set(held) == {job}
+
+
+@pytest.mark.parametrize("fault", ["coefficient", "payload", "case", "archive-member", "staged", "receipt", "foreign-point"])
+@pytest.mark.parametrize("sequence", [1, 3], ids=["v1-material", "v2-infrastructure"])
+def test_cancelled_v1_disjoint_both_versions_require_exact_worker_and_archive_proof(cancelled_disjoint_contract, fault, sequence):
+    import copy
+
+    peer = cancelled_disjoint_contract
+    job = peer["data"]["job"]
+    angle = sequence - 3
+    changes = {"coefficient": f"UPDATE result_attempts SET cl=0 WHERE aoa_deg={angle}",
+        "payload": f"UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{{error}}','\"changed original\"') WHERE aoa_deg={angle}",
+        "case": f"UPDATE result_attempts SET engine_case_slug='other' WHERE aoa_deg={angle}",
+        "archive-member": peer["compact"] + f";DELETE FROM progressive_report_archive_members WHERE sequence={sequence}",
+        "staged": f"UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('d',64) WHERE sequence={sequence}",
+        "receipt": f"UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{{failureKind}}','\"hard_solver\"') WHERE sequence={sequence}"}
+    if fault == "foreign-point":
+        proofs = copy.deepcopy(peer["hub"][job][3])
+        proofs.pop()
+        cloud = _cancelled_diagnostic_cloud(peer["module"], peer["data"], proofs)
+        assert cloud.get("error") and cloud["checked"] == 0 and not cloud.get("diagnostics")
+        return
+    with _cancelled_diagnostic_transaction(peer, False, changes[fault]) as query:
+        worker, held = peer["module"]["snapshot"](query, peer["pairs"], False)
+        if held:
+            assert worker == {} and set(held) == {job}
+        else:
+            with pytest.raises(ValueError, match="diagnostic receipt|v1 diagnostic source or attempt differs"):
+                peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
 
 
 @pytest.mark.parametrize("accounting", [False, True], ids=["legacy-no-accounting", "terminal-hub-accounting"])
