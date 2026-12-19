@@ -6642,6 +6642,282 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     assert (fence / ".submission-cancelled.json").exists()
 
 
+def _cancelled_diagnostic_node(module, value):
+    import subprocess
+
+    root = Path(__file__).parents[1]
+    helper = root / "tests/fixtures/cancelled_diagnostic_reports.mjs"
+    run = subprocess.run(["node", "--import", "tsx", "--input-type=module", "-e",
+                          module["DIAGNOSTIC_CLOUD"] + "\n" + helper.read_text()],
+                         cwd=root / "apps/api", input=json.dumps(value), capture_output=True,
+                         text=True, timeout=90)
+    assert run.returncode == 0, run.stderr[-1800:]
+    return json.loads(run.stdout)
+
+
+@pytest.fixture(scope="module")
+def cancelled_diagnostic_contract(obsolete_attempt_database):
+    import runpy
+    import uuid
+
+    sql = obsolete_attempt_database
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    data = _cancelled_diagnostic_node(module, {"op": "fixture", "solver": module["N"]["SOLVER"],
+        "epoch": module["N"]["CURRENT"], "generation": module["GENERATION"]})
+    job, envelope = data["job"], data["envelope"]
+    signature, promise = envelope["contentSignature"], envelope["promiseId"]
+    schemas = ["cancelled_diagnostic_" + uuid.uuid4().hex for _ in range(2)]
+    bundle_id = str(uuid.uuid4())
+    airfoil, bc, revision = sql("""SELECT a.id,b.id,r.id FROM airfoils a CROSS JOIN boundary_conditions b
+      CROSS JOIN simulation_preset_revisions r ORDER BY a.id,b.id,r.id LIMIT 1""").split("|")
+    # Real migrated column types, checks and indexes; isolated schemas represent
+    # hub and worker. Unchanged guard relations are read from the disposable DB.
+    tables = ["sim_jobs", "results", "result_attempts", "sync_sweep_promises", "calculation_epochs",
+              "progressive_generations", "progressive_remote_dispatches", "progressive_remote_reports",
+              "progressive_remote_report_inventories", "progressive_remote_report_sources",
+              "progressive_remote_diagnostic_receipts", "progressive_remote_evidence_receipts",
+              "progressive_report_archive_bundles", "progressive_report_archive_members",
+              "progressive_worker_submission_intents", "progressive_worker_reports",
+              "progressive_worker_hub_receipts", "progressive_worker_evidence_receipts",
+              "progressive_worker_evidence_attempts"]
+    def literal(value):
+        return "'" + json.dumps(value, separators=(",", ":")).replace("'", "''") + "'::jsonb"
+
+    try:
+        for hub, schema in zip((True, False), schemas):
+            sql(f"CREATE SCHEMA {schema};" + "".join(
+                f"CREATE TABLE {schema}.{t}(LIKE public.{t} INCLUDING ALL);" for t in tables))
+            request = {"remoteSolver": True, "syncPromiseId": promise, "remoteProgressiveExecution": envelope}
+            sql(f"""SET search_path={schema},public;
+              INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,reference_chord_m,campaign_id,
+                status,engine_state,completed_cases,request_payload,"finishedAt","ingestedAt")
+              VALUES('{job}','{job}','{airfoil}','[]',1,'{module['N']['CAMPAIGN']}',
+                '{'failed' if hub else 'cancelled'}','failed',8,{literal(request)},now(),now());
+              INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
+                status,"expiresAt") VALUES('{promise}','{envelope['solverId']}','{airfoil}','{revision}','cancelled',now());
+              INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+                VALUES('{job}','{promise}','{envelope['solverId']}',1,'{signature}',{literal(envelope)});
+              INSERT INTO calculation_epochs(id,current,reason) VALUES('{module['N']['CURRENT']}',true,'isolated fixture');
+              INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature)
+                VALUES('{module['GENERATION']}','{module['N']['CURRENT']}','{module['N']['CAMPAIGN']}',
+                  '{uuid.uuid4()}','isolated-fixture','{'a' * 64}');
+              INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
+                VALUES('{job}','{uuid.uuid4()}','{signature}',{literal({'kind':'authorized','executionId':job,'contentSignature':signature})});
+              """)
+            archive = data["archiveIdentity"]
+            sql(f"""SET search_path={schema},public;
+              INSERT INTO progressive_report_archive_bundles(id,source_kind,sim_job_id,bucket,object_key,generation,
+                stored_sha256,stored_byte_size,crc32c,member_count,first_sequence,last_sequence,verified_at)
+              VALUES('{bundle_id}','remote','{job}','{archive['bucket']}','{archive['objectKey']}','{archive['generation']}',
+                '{archive['storedSha256']}',{archive['storedByteSize']},'{archive['crc32c']}',7,1,7,now());""")
+            for report in data["reports"]:
+                seq = report["sequence"]
+                anchor = next(p for p in data["points"] if p["sequence"] == seq)
+                header = {k: report[k] for k in ("version", "executionId", "sequence", "assignmentSignature")}
+                sql(f"""SET search_path={schema},public;
+                  INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report,archive_bundle_id,archived_at)
+                    VALUES('{job}',{seq},'{anchor['reportSignature']}',{literal(header)},'{bundle_id}',now());
+                  INSERT INTO progressive_report_archive_members(bundle_id,source_kind,sim_job_id,sequence,member_kind,
+                    content_signature,report_sha256,report_byte_size) VALUES('{bundle_id}','remote','{job}',{seq},'report',
+                    '{anchor['reportSignature']}','{anchor['member']}',{anchor['memberSize']});
+                  INSERT INTO progressive_remote_report_inventories(sim_job_id,sequence,report_content_signature,inventory_signature,source_count)
+                    VALUES('{job}',{seq},'{anchor['reportSignature']}','{'f' * 64}',{len(report['result']['polars'][0]['points'])});
+                  INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+                    VALUES('{job}',{seq},'{anchor['reportSignature']}',{literal(report)},now());
+                  INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+                    VALUES('{job}',{seq},'{anchor['reportSignature']}');""")
+                # Sources repeat in subsequent reports; sequence alone never
+                # identifies an angle or proves receipt-to-attempt concordance.
+                for p in data["points"][:seq + 1]:
+                    sql(f"""SET search_path={schema},public;
+                      INSERT INTO progressive_remote_report_sources(sim_job_id,sequence,point_content_signature,aoa_deg,case_slug)
+                      VALUES('{job}',{seq},'{p['signature']}',{p['point']['aoa_deg']},'condition');""")
+            for p in data["points"]:
+                attempt, result = str(uuid.uuid4()), str(uuid.uuid4())
+                point = p["point"]
+                sql(f"""SET search_path={schema},public;
+                  INSERT INTO results(id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status)
+                    VALUES('{result}','{airfoil}','{bc}',{point['aoa_deg']},'{job}','{job}','failed');
+                  INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,
+                    engine_case_slug,method_key,status,source,regime,stalled,converged,error,evidence_payload)
+                    VALUES('{attempt}','{result}','{airfoil}','{bc}',{point['aoa_deg']},'{job}','{job}',
+                      'condition','openfoam.rans','failed','queued','rans',true,false,
+                      'isolated material-domain rejection',{literal(p['payload'])});
+                  INSERT INTO progressive_remote_diagnostic_receipts(sim_job_id,sequence,point_content_signature,receipt)
+                    VALUES('{job}',{p['sequence']},'{p['signature']}',{literal(p['receipt'])});
+                  INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+                    VALUES('{job}',{p['sequence']},'{attempt}','{p['signature']}');
+                  INSERT INTO progressive_worker_hub_receipts(sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+                    VALUES('{job}',{p['sequence']},'{attempt}','{p['signature']}',{literal(p['receipt'])});""")
+        # Enforce the persisted composite source relationship in this fixture too.
+        for schema in schemas:
+            sql(f"""ALTER TABLE {schema}.progressive_remote_diagnostic_receipts ADD FOREIGN KEY
+              (sim_job_id,sequence,point_content_signature) REFERENCES {schema}.progressive_remote_report_sources
+              (sim_job_id,sequence,point_content_signature);""")
+        yield dict(module=module, data=data, sql=sql, schemas=schemas, pairs=[[job, signature]])
+    finally:
+        for schema in schemas:
+            sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
+
+
+def _cancelled_diagnostic_snapshot(peer, hub, change=""):
+    # One real transaction owns the complete original snapshot, including its
+    # FOR UPDATE / FOR SHARE locks. Only the transport is replaced, never SQL.
+    import subprocess
+
+    schema = peer["schemas"][0 if hub else 1]
+    db = subprocess.Popen(["psql", "-X", "-qAtw", "-v", "ON_ERROR_STOP=1"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def query(text):
+        db.stdin.write(text + ";\n\\echo END-DIAGNOSTIC-FIXTURE\n")
+        db.stdin.flush()
+        rows = []
+        while True:
+            row = db.stdout.readline()
+            if not row:
+                raise ValueError(db.stderr.read()[-1200:])
+            if row == "END-DIAGNOSTIC-FIXTURE\n":
+                return rows
+            rows.append(row.rstrip("\n"))
+    try:
+        query(f"BEGIN; SET LOCAL statement_timeout='45s'; SET LOCAL search_path={schema},public;" + change)
+        return peer["module"]["snapshot"](query, peer["pairs"], hub)
+    finally:
+        if db.poll() is None:
+            query("ROLLBACK")
+        db.stdin.close()
+        db.wait(timeout=10)
+
+
+def test_cancelled_v1_overlap_proves_real_reports_attempts_and_journal(cancelled_diagnostic_contract, tmp_path, monkeypatch):
+    import copy
+
+    peer = cancelled_diagnostic_contract
+    m, data = peer["module"], peer["data"]
+    job = data["job"]
+    hub, held = _cancelled_diagnostic_snapshot(peer, True)
+    worker, worker_held = _cancelled_diagnostic_snapshot(peer, False)
+    assert held == worker_held == {} and len(hub[job][3]) == len(worker[job][3]) == 8
+    assert len({p["seq"] for p in hub[job][3]}) == 7
+    checked = _cancelled_diagnostic_node(m, {"op": "verify", "job": job, "points": hub[job][3], "bundle": data["bundle"]})
+    assert len(checked["verified"]) == len(checked["rejected"]) == 8
+    for point in hub[job][3]:
+        point["verified"] = checked["verified"][point["point"]]
+    points = m["compare"](job, hub[job], worker[job])
+    for section in ("reportBody", "attempt"):
+        changed = copy.deepcopy(worker[job])
+        if section == "reportBody":
+            changed[3][0][section]["result"]["mesh_recovery_version"] = 2
+        else:
+            changed[3][0][section]["projection"]["evidencePayload"]["error"] = "different original"
+        with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+            m["compare"](job, hub[job], changed)
+    root, sub = tmp_path / "jobs" / job, tmp_path / "submissions" / job
+    _write_json(sub / ".submission-accepted.json", {"state": "accepted", "execution_id": job})
+    _write(sub / ".submission.lock", b"")
+    _write(root / ".execute.lock", b"")
+    _write_json(root / "request.json", {"execution_id": job})
+    _write_json(root / "status.json", {"job_id": job, "state": "failed", "active_pids": [], "completed_cases": 8})
+    _write_json(root / "result.json", data["localResult"])
+    assert m["scientific"](root, "failed", points) == set()
+    args = (tmp_path, job, "failed", points, "a" * 64, set(), lambda: True)
+    plan = m["retire"](*args, False, None)
+    # Any unreported raw evidence or different local signed point still holds
+    # the whole job; the v1 proof cannot broaden the filesystem remover.
+    artifact = _write(root / "cases/condition/a0/evidence/engine_evidence.tar.zst", b"unpublished")
+    with pytest.raises(ValueError, match="local archive"):
+        m["retire"](*args, True, plan["plan"])
+    assert artifact.is_file()
+    shutil.rmtree(root / "cases")
+    plan = m["retire"](*args, False, None)
+    def interrupted(*_args):
+        raise InterruptedError("after retained journal")
+    with monkeypatch.context() as patch:
+        patch.setitem(m["N"], "detach", interrupted)
+        with pytest.raises(InterruptedError):
+            m["retire"](*args, True, plan["plan"])
+    assert (sub / m["JOURNAL"]).is_file() and root.is_dir()
+    assert m["retire"](*args, True, plan["plan"]) == plan
+    assert not root.exists() and (sub / m["JOURNAL"]).is_file()
+    assert m["retire"](*args, True, plan["plan"]) == plan
+    m["confirm_retirement"](tmp_path, job, plan)
+    assert not (sub / m["JOURNAL"]).exists()
+    for schema in peer["schemas"]:
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE sim_job_id='{job}'") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts WHERE sim_job_id='{job}'") == "8"
+
+
+def test_cancelled_v1_cloud_wrapper_requires_original_generation_and_full_upload(cancelled_diagnostic_contract):
+    import subprocess
+
+    peer = cancelled_diagnostic_contract
+    m, data = peer["module"], peer["data"]
+    hub, held = _cancelled_diagnostic_snapshot(peer, True)
+    assert held == {}
+    # Replace only the credentialled transport. The actual cloud wrapper,
+    # generation checks, archive reader and diagnostic proof run unchanged.
+    for mode in ("present", "missing", "generation", "truncated"):
+        fixture = json.dumps({"mode": mode, "bytes": data["bundle"], **data["archiveIdentity"]})
+        transport = """
+import {Readable as FixtureReadable} from 'node:stream';
+const fixture=FIXTURE;
+process.env.AIRFOILFOAM_EVIDENCE_BUCKET=fixture.bucket;
+process.env.AIRFOILFOAM_DEPLOYMENT_ROLE='hub';
+class Storage {
+  bucket(bucket) {
+    if(bucket!==fixture.bucket) throw Error('foreign bucket');
+    return {file(key,options) {
+      if(key!==fixture.objectKey || options.generation!==fixture.generation) throw Error('foreign object');
+      return {
+        async getMetadata() {
+          if(fixture.mode==='missing') throw Object.assign(Error('missing'),{code:404});
+          return [{bucket:fixture.bucket,name:fixture.objectKey,generation:fixture.mode==='generation'?'2':fixture.generation,
+            crc32c:fixture.crc32c,size:String(fixture.storedByteSize)}];
+        },
+        createReadStream() {
+          const bytes=Buffer.from(fixture.bytes,'base64');
+          return FixtureReadable.from(fixture.mode==='truncated'?bytes.subarray(0,bytes.length-4):bytes);
+        },
+        async download() { throw Error('v1 must authenticate the complete signed stream'); },
+      };
+    }};
+  }
+}
+""".replace("FIXTURE", fixture)
+        source = m["CLOUD"].replace('import {Storage} from "@google-cloud/storage";', transport)
+        assert source != m["CLOUD"]
+        run = subprocess.run(["node", "--import", "tsx", "--input-type=module", "-e", source],
+            cwd=Path(__file__).parents[1] / "apps/api", input=json.dumps({data["job"]: hub[data["job"]][3]}),
+            capture_output=True, text=True, timeout=90)
+        assert run.returncode == 0, run.stderr[-1200:]
+        result = json.loads(run.stdout)[data["job"]]
+        if mode == "present":
+            assert not result.get("error"), result.get("error")
+            assert result["checked"] == len(result["diagnostics"]) == 8
+            assert result["bytes"] == 8 * data["archiveIdentity"]["storedByteSize"]
+        else:
+            assert result.get("error") and result["checked"] == result["bytes"] == 0
+            assert not result.get("diagnostics")
+
+
+@pytest.mark.parametrize("change,hub", [
+    ("UPDATE result_attempts SET cl=0 WHERE aoa_deg=-2", True),
+    ("UPDATE result_attempts SET evidence_archive_id=gen_random_uuid(),evidence_storage_event_id=gen_random_uuid(),evidence_payload=NULL WHERE aoa_deg=-2", True),
+    ("UPDATE result_attempts SET sim_job_id=gen_random_uuid() WHERE aoa_deg=-2", True),
+    ("UPDATE result_attempts SET airfoil_id=gen_random_uuid() WHERE aoa_deg=-2", True),
+    ("UPDATE result_attempts SET aoa_deg=-1 WHERE aoa_deg=-2", True),
+    ("UPDATE progressive_remote_diagnostic_receipts SET receipt=jsonb_set(receipt,'{version}','2') WHERE point_content_signature=(SELECT point_content_signature FROM progressive_remote_report_sources WHERE sequence=7 AND aoa_deg=5)", True),
+    ("DELETE FROM progressive_report_archive_members WHERE sequence=1", True),
+    ("DELETE FROM progressive_report_archive_members", True),
+    ("DELETE FROM progressive_worker_evidence_attempts WHERE sequence=1", False),
+    ("UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('d',64) WHERE sequence=1", False),
+])
+def test_cancelled_v1_overlap_holds_missing_ambiguous_or_scientific_data(cancelled_diagnostic_contract, change, hub):
+    peer = cancelled_diagnostic_contract
+    ready, held = _cancelled_diagnostic_snapshot(peer, hub, change)
+    assert ready == {} and set(held) == {peer["data"]["job"]}
+
+
 def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_path):
     import runpy
 

@@ -104,6 +104,65 @@ def released_child_sql(ref):
              AND ({settled}) IS NOT TRUE)"""
 
 
+def diagnostic_attempt_sql(a):
+    """The v1 exception owns metadata-only material failures, never raw evidence."""
+    return f"""{a}.status='failed' AND {a}.valid_for_polar IS FALSE AND {a}.converged IS FALSE
+        AND {a}.regime='rans' AND {a}.unsteady IS FALSE AND {a}.evidence_archive_id IS NULL
+        AND {a}.evidence_storage_event_id IS NULL
+        AND {a}.cl IS NULL AND {a}.cd IS NULL AND {a}.cm IS NULL AND {a}.cl_cd IS NULL
+        AND {a}.cl_std IS NULL AND {a}.cd_std IS NULL AND {a}.cm_std IS NULL
+        AND {a}.strouhal IS NULL
+        AND {a}.evidence_payload->>'failure_disposition'='material_domain'
+        AND {a}.evidence_payload->>'error' IS NOT NULL
+        AND EXISTS (SELECT FROM sim_jobs owner WHERE owner.id={a}.sim_job_id AND owner.airfoil_id={a}.airfoil_id
+            AND owner.simulation_preset_revision_id IS NOT DISTINCT FROM {a}.simulation_preset_revision_id)
+        AND NOT EXISTS (SELECT FROM solver_evidence_artifacts x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM solver_evidence_archives x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM attempt_evidence_archives x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM force_history x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM progressive_cfd_evidence x WHERE x.result_attempt_id={a}.id)
+        AND NOT EXISTS (SELECT FROM result_media x WHERE x.result_attempt_id={a}.id)"""
+
+
+def diagnostic_attempt_json(a):
+    # These are the persisted fields of projectSignedProgressivePoint / ingest's
+    # attempt projection. The original signed point is NOT the stored payload:
+    # ingestion adds fidelity, warning defaults and mesh recovery provenance.
+    fields = {"aoaDeg": "aoa_deg", "status": "status", "source": "source", "regime": "regime",
+              "cl": "cl", "cd": "cd", "cm": "cm", "clCd": "cl_cd", "clStd": "cl_std",
+              "cdStd": "cd_std", "cmStd": "cm_std", "stalled": "stalled", "unsteady": "unsteady",
+              "converged": "converged", "finalResidual": "final_residual", "iterations": "iterations",
+              "yPlusAvg": "y_plus_avg", "yPlusMax": "y_plus_max", "nCells": "n_cells",
+              "firstOrderFallback": "first_order_fallback", "strouhal": "strouhal", "error": "error",
+              "methodKey": "method_key", "engineJobId": "engine_job_id", "engineCaseSlug": "engine_case_slug",
+              "evidencePayload": "evidence_payload"}
+    return (f"jsonb_build_object('id',{a}.id,'projection',jsonb_build_object(" +
+            ",".join(f"'{key}',{a}.{column}" for key, column in fields.items()) + ") || " +
+            f"jsonb_build_object('qualityWarnings',to_jsonb({a}.quality_warnings)))")
+
+
+def v1_overlap_sql():
+    # A separate, all-v1 bijection. Do not subtract min(counts), deduplicate by
+    # sequence, or relax the ordinary archive path for a mixed/partial overlap.
+    match = """s.sim_job_id=d.sim_job_id AND s.sequence=d.sequence
+        AND s.point_content_signature=d.point_content_signature
+        AND a.engine_case_slug=s.case_slug AND a.aoa_deg=s.aoa_deg"""
+    return f"""j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
+        AND j.completed_cases=(SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=j.id)
+        AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads u WHERE u.engine_job_id=j.id::text)
+        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND ({diagnostic_attempt_sql('a')}) IS NOT TRUE)
+        AND NOT EXISTS (SELECT FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id AND (
+            d.receipt->'version' IS DISTINCT FROM '1'::jsonb
+            OR (SELECT count(*) FROM progressive_remote_report_sources s JOIN result_attempts a
+                ON a.sim_job_id=j.id AND a.engine_job_id=j.id::text WHERE {match})<>1))
+        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND
+            (SELECT count(*) FROM progressive_remote_diagnostic_receipts d
+             JOIN progressive_remote_report_sources s ON s.sim_job_id=d.sim_job_id AND s.sequence=d.sequence
+                AND s.point_content_signature=d.point_content_signature
+             WHERE d.sim_job_id=j.id AND a.engine_case_slug=s.case_slug AND a.aoa_deg=s.aoa_deg)<>1)"""
+
+
 def locked_sql(pairs, hub):
     # Terminal jobs are allowed to keep their already delivered attempts.
     # An expired/cancelled promise alone is never permission to discard work.
@@ -163,8 +222,8 @@ def locked_sql(pairs, hub):
              a.engine_job_id IS DISTINCT FROM j.id::text OR a.status IS DISTINCT FROM 'failed'
              OR a.valid_for_polar IS NOT FALSE OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
              OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id AND t.completed_at IS NULL)))
-        AND j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
-            {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)" if hub else ""}
+        AND (j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
+            {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id) OR (" + v1_overlap_sql() + ")" if hub else ""})
         ORDER BY j.id FOR UPDATE OF j SKIP LOCKED"""
 
 
@@ -250,14 +309,29 @@ def diagnostics_sql(pairs, hub):
     """Terminal failures without coefficients get signed report receipts instead of CFD archives."""
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
     if hub:
-        return prefix + """
+        return prefix + f"""
         SELECT d.sim_job_id,jsonb_build_object(
             'diagnostic',d.receipt,'point',d.point_content_signature,'seq',d.sequence,
             'report',r.content_signature,'bucket',b.bucket,'key',b.object_key,'generation',b.generation,
             'crc',b.crc32c,'size',b.stored_byte_size,'sha',b.stored_sha256,
-            'member',m.report_sha256,'memberSize',m.report_byte_size,'history',NULL)
+            'member',m.report_sha256,'memberSize',m.report_byte_size,'history',NULL,
+            'sourceCase',s.case_slug,'sourceAlpha',s.aoa_deg,'envelope',dispatch.envelope,
+            'archiveIdentity',jsonb_build_object('bucket',b.bucket,'objectKey',b.object_key,'generation',b.generation,
+                'mimeType',b.mime_type,'compression',b.compression,'archiveFormat',b.archive_format,
+                'storedSha256',b.stored_sha256,'storedByteSize',b.stored_byte_size,'crc32c',b.crc32c,
+                'memberCount',b.member_count,'firstSequence',b.first_sequence,'lastSequence',b.last_sequence,
+                'sourceKind','remote','memberKind','report','executionId',d.sim_job_id,'sequence',d.sequence,
+                'signature',r.content_signature,'reportSha256',m.report_sha256,'reportByteSize',m.report_byte_size),
+            'attempt',CASE WHEN d.receipt->'version'='1'::jsonb THEN {diagnostic_attempt_json('a')} END)
         FROM chosen c JOIN progressive_remote_diagnostic_receipts d ON d.sim_job_id=c.id
+        JOIN sim_jobs j ON j.id=c.id
+        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=c.id AND dispatch.content_signature=c.signature
+        JOIN progressive_remote_report_sources s ON (s.sim_job_id,s.sequence,s.point_content_signature)=
+            (d.sim_job_id,d.sequence,d.point_content_signature)
         JOIN progressive_remote_reports r ON (r.sim_job_id,r.sequence)=(c.id,d.sequence)
+        LEFT JOIN LATERAL (SELECT a.* FROM result_attempts a
+            WHERE d.receipt->'version'='1'::jsonb AND a.sim_job_id=c.id AND a.engine_job_id=c.id::text
+              AND a.engine_case_slug=s.case_slug AND a.aoa_deg=s.aoa_deg FOR SHARE OF a NOWAIT) a ON true
         JOIN progressive_report_archive_bundles b ON b.id=r.archive_bundle_id AND b.sim_job_id=c.id
         JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=c.id
             AND m.sequence=r.sequence AND m.content_signature=r.content_signature
@@ -268,16 +342,22 @@ def diagnostics_sql(pairs, hub):
           AND d.receipt->>'kind'='retained-progressive-diagnostic'
           AND d.receipt->>'reportContentSignature'=r.content_signature
           AND d.receipt->>'pointContentSignature'=d.point_content_signature
+          AND (d.receipt->'version'='2'::jsonb OR (d.receipt->'version'='1'::jsonb AND ({v1_overlap_sql()})))
           AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e
               WHERE e.sim_job_id=c.id AND e.point_content_signature=d.point_content_signature)
-        ORDER BY d.sim_job_id,d.sequence,d.point_content_signature FOR SHARE OF d,r,b,m NOWAIT"""
-    return prefix + """
+        ORDER BY d.sim_job_id,d.sequence,d.point_content_signature FOR SHARE OF d,r,b,m,s,dispatch NOWAIT"""
+    return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',h.sequence,'report',w.content_signature,
             'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
-            'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition')
+            'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition',
+            'attempt',CASE WHEN h.receipt->'version'='1'::jsonb THEN {diagnostic_attempt_json('a')} END,
+            'reportBody',CASE WHEN h.receipt->'version'='1'::jsonb THEN resolve_progressive_report(to_jsonb(w)) END)
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence=h.sequence
+        LEFT JOIN progressive_worker_evidence_attempts link ON (link.sim_job_id,link.sequence,link.result_attempt_id,link.point_content_signature)=
+            (h.sim_job_id,h.sequence,a.id,h.point_content_signature)
+        LEFT JOIN progressive_worker_evidence_receipts staged ON (staged.sim_job_id,staged.sequence)=(h.sim_job_id,h.sequence)
         WHERE a.status='failed' AND a.valid_for_polar IS FALSE AND a.converged IS FALSE
           AND a.cl IS NULL AND a.cd IS NULL AND a.cm IS NULL AND a.evidence_archive_id IS NULL
           AND a.evidence_payload IS NOT NULL AND a.evidence_payload->>'error' IS NOT NULL
@@ -287,17 +367,23 @@ def diagnostics_sql(pairs, hub):
           AND h.receipt->>'reportContentSignature'=w.content_signature
           AND h.receipt->>'pointContentSignature'=h.point_content_signature
           AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
+          AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
+              AND ({diagnostic_attempt_sql('a')}) AND link.result_attempt_id=a.id
+              AND staged.content_signature=w.content_signature))
           AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
           AND NOT EXISTS (SELECT FROM progressive_worker_archive_receipts l WHERE l.sim_job_id=c.id
                           AND l.point_content_signature=h.point_content_signature)
-        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h NOWAIT"""
+        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h,w NOWAIT"""
 
 
 def complete_inventory(points, count, hub):
     ordinary = [p for p in points if "diagnostic" not in p]
+    v1 = [p for p in points if p.get("diagnostic", {}).get("version") == 1]
     # A diagnostic is identified by its signed point and report, never a made-up result UUID.
     return (len(points) == count and len({p["point"] for p in points}) == count
             and all(len({p[k] for p in ordinary}) == len(ordinary) for k in ("remote", "id", "upload"))
+            and (not v1 or (len(v1) == count and all(p.get("attempt") for p in v1)
+                           and len({p["attempt"]["id"] for p in v1}) == count))
             and (hub or len({p["remote"] for p in points}) == count))
 
 
@@ -331,7 +417,60 @@ def snapshot(query, pairs, hub):
 # The deployed API is already the owner of the bucket. No key, token or URL
 # is copied to the worker or controller. The archive was fully verified before
 # the upload was bound; verify the exact immutable object again before discard.
-CLOUD = r"""
+DIAGNOSTIC_CLOUD = r"""
+import {visitVerifiedSignedReportArchive,reportTextIdentity} from "@aerodb/db/progressive-report-archive";
+import {validateProgressiveRemoteReport,progressiveReportedPointSources} from "@aerodb/db/progressive-remote-report";
+import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-point-projection";
+import {analysisContentHash} from "@aerodb/db/analysis-target";
+
+export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
+  const check=(ok)=>{if(!ok) throw Error("diagnostic");};
+  const r=x.diagnostic, envelope=x.envelope;
+  check(r?.version===1 && Object.keys(r).sort().join(",")===
+    "executionId,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version" &&
+    r.kind==="retained-progressive-diagnostic" && r.executionId===job &&
+    r.sequence===x.seq && r.pointContentSignature===x.point && r.reportContentSignature===x.report &&
+    typeof r.receivedAt==="string" && Number.isFinite(Date.parse(r.receivedAt)) &&
+    envelope?.scope.executionId===job);
+  const diagnostic=(point)=>point.failure_disposition==="material_domain" && point.converged===false &&
+    point.unsteady===false && typeof point.error==="string" && point.error.length>0 &&
+    ["cl","cd","cm","cl_cd","cl_std","cd_std","cm_std","strouhal","force_history","steady_history","frame_track",
+     "urans_cycle_certificate","aperiodic_mean_certificate","no_shedding_certificate","rans_hold_certificate"]
+      .every(k=>point[k]==null) &&
+    ["evidence_artifacts","images","mean_images","video"].every(k=>point[k]==null ||
+      (typeof point[k]==="object" && Object.keys(point[k]).length===0));
+  let original=null;
+  await visitVerifiedSignedReportArchive("remote",stream,x.archiveIdentity,{
+    executionId:job,solverId:envelope.solverId,promiseId:envelope.promiseId,
+    assignmentSignature:envelope.contentSignature,
+  },entry=>{
+    const report=JSON.parse(entry.reportText);
+    const validated=validateProgressiveRemoteReport(report,envelope);
+    check(validated.contentSignature===entry.contentSignature);
+    for(const source of report.result ? progressiveReportedPointSources(report.result) : [])
+      check(expectedPoints.includes(source.contentSignature) && diagnostic(source.point));
+    if(entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
+      const member=reportTextIdentity(entry.reportText);
+      check(original===null && member.sha256===x.member && member.byteSize===x.memberSize);
+      original=report;
+    }
+  },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
+  // No result leaves the verifier before gzip EOF, CRC, byte size, SHA and
+  // every signed member have passed the production archive reader.
+  check(original?.result);
+  const sources=progressiveReportedPointSources(original.result).filter(s=>
+    s.point.case_slug===x.sourceCase && s.point.aoa_deg===x.sourceAlpha);
+  check(sources.length===1 && sources[0].contentSignature===x.point && diagnostic(sources[0].point));
+  const source=sources[0];
+  const projection=progressiveRemotePointProjection({...source,envelope,report:original});
+  check(projection.regime==="rans" && projection.fidelity==="rans" && x.attempt?.id &&
+    Object.entries(x.attempt.projection).every(([k,v])=>analysisContentHash(v)===analysisContentHash(projection[k])));
+  return {report:original,point:source.point,polar:{chord:source.polar.chord,speed:source.polar.speed,
+    reynolds:source.polar.reynolds,mach:source.polar.mach??null},projection:x.attempt.projection};
+}
+"""
+
+CLOUD = DIAGNOSTIC_CLOUD + r"""
 import {Storage} from "@google-cloud/storage";
 import {createHash} from "node:crypto";
 import {readFileSync} from "node:fs";
@@ -360,8 +499,14 @@ async function verify([id,x,history]) {
       m.crc32c && m.crc32c===x.crc && m.size===String(x.size) && !m.timeDeleted,"generation");
     if(history) {
       check(x.size<=32*1024*1024,"history-limit");
-      const [b]=await f.download({validation:"crc32c",decompress:false});
-      check(b.length===x.size && createHash("sha256").update(b).digest("hex")===x.sha,"history");
+      if(x.diagnostic?.version===1) {
+        const verified=await verifyV1Diagnostic(id,x,f.createReadStream({validation:"crc32c",decompress:false}),
+          groups[id].map(p=>p.point));
+        (count.diagnostics??={})[x.point]=verified;
+      } else {
+        const [b]=await f.download({validation:"crc32c",decompress:false});
+        check(b.length===x.size && createHash("sha256").update(b).digest("hex")===x.sha,"history");
+      }
     } else {
       const expected={"stored-sha256":x.sha,"stored-size":x.size,"tar-sha256":x.tarSha,
        "tar-size":x.tarSize,"manifest-sha256":x.manifest,"manifest-size":x.manifestSize,
@@ -371,7 +516,7 @@ async function verify([id,x,history]) {
     count.checked++;
     count.bytes+=x.size;
   } catch(e) {
-    count.error=String(e.message).match(/^(identity|generation|history(-limit)?|object-[a-z0-9-]+)$/)?.[0]
+    count.error=String(e.message).match(/^(identity|generation|diagnostic|history(-limit)?|object-[a-z0-9-]+)$/)?.[0]
       ?? (e.code===404?"missing":"storage");
   }
 }
@@ -383,7 +528,7 @@ console.log(JSON.stringify(output));
 def cloud_check(groups):
     import shlex
     command = ["docker", "exec", "-i", "-w", "/app/apps/api", "app-node-api-1",
-               "node", "--input-type=module", "-e", CLOUD]
+               "node", "--import", "tsx", "--input-type=module", "-e", CLOUD]
     proc = subprocess.run(N["ssh"]("airfoils.pro") + [shlex.join(command)],
                           input=encode({j: x[3] for j, x in groups.items()}), timeout=100,
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -394,9 +539,28 @@ def cloud_check(groups):
         assets = [x for point in points for x in (point, point["history"]) if x]
         if result[job].get("error"):
             continue
-        require(result[job] == {"checked": len(assets), "bytes": sum(x["size"] for x in assets)},
+        v1 = {x["point"] for x in points if x.get("diagnostic", {}).get("version") == 1}
+        diagnostics = result[job].get("diagnostics", {})
+        require(set(diagnostics) == v1 and {k: v for k, v in result[job].items() if k != "diagnostics"} ==
+                {"checked": len(assets), "bytes": sum(x["size"] for x in assets)},
                 "cloud receipt differs")
+        for point in points:
+            if point["point"] in v1:
+                point["verified"] = diagnostics[point["point"]]
     return result
+
+
+def same_json(a, b):
+    """JSON number equality without Python treating true as the number one."""
+    if type(a) in (int, float) and type(b) in (int, float):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(same_json(v, b[k]) for k, v in a.items())
+    if type(a) is list:
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def compare(job, hub, worker):
@@ -420,14 +584,25 @@ def compare(job, hub, worker):
         if "diagnostic" in local:
             signed = diagnostic.pop(local["point"], None)
             receipt = local["diagnostic"]
-            require(signed is not None and signed["diagnostic"] == receipt and key not in points
-                    and receipt["kind"] == "retained-progressive-diagnostic" and receipt["version"] == 2
-                    and receipt["executionId"] == job and receipt["failureKind"] == local["failure"]
+            require(signed is not None and same_json(signed["diagnostic"], receipt) and key not in points
+                    and receipt["kind"] == "retained-progressive-diagnostic" and type(receipt["version"]) is int
+                    and receipt["version"] in (1, 2) and receipt["executionId"] == job
+                    and (local["failure"] == "material_domain" if receipt["version"] == 1
+                         else receipt["failureKind"] == local["failure"])
                     and receipt["sequence"] == signed["seq"] == local["seq"]
                     and receipt["pointContentSignature"] == signed["point"] == local["point"]
                     and receipt["reportContentSignature"] == signed["report"] == local["report"]
                     and SHA.fullmatch(signed["point"]) and SHA.fullmatch(signed["report"]),
                     "diagnostic receipt")
+            if receipt["version"] == 1:
+                verified = signed.get("verified")
+                require(verified is not None and signed.get("attempt", {}).get("id")
+                        and local.get("attempt", {}).get("id") == local["remote"]
+                        and same_json(verified["report"], local.get("reportBody"))
+                        and same_json(verified["projection"], signed["attempt"]["projection"])
+                        and same_json(verified["projection"], local["attempt"]["projection"])
+                        and (verified["point"]["case_slug"], verified["point"]["aoa_deg"]) == key,
+                        "v1 diagnostic source or attempt differs")
             points[key] = dict(signed, method=local["method"])
             continue
         p = points[key]
@@ -483,12 +658,21 @@ def scientific(root, state, points):
                     and not a.get("images") and not a.get("mean_images") and not a.get("video"),
                     "productive or media-bearing angle")
             if "diagnostic" in p:
-                require(a.get("failure_disposition") == p["diagnostic"]["failureKind"] and a.get("error")
+                failure = "material_domain" if p["diagnostic"]["version"] == 1 else p["diagnostic"]["failureKind"]
+                require(a.get("failure_disposition") == failure and a.get("error")
                         and not a.get("evidence_artifacts")
                         and all(a.get(k) is None for k in ("cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std",
                             "force_history", "steady_history", "frame_track", "urans_cycle_certificate",
                             "aperiodic_mean_certificate", "no_shedding_certificate", "rans_hold_certificate")),
                         "diagnostic with scientific output")
+                if p["diagnostic"]["version"] == 1:
+                    verified = p["verified"]
+                    require(same_json(a, verified["point"]) and same_json(
+                        {k: polar.get(k) for k in ("chord", "speed", "reynolds", "mach")}, verified["polar"])
+                        and same_json(data.get("engine"), verified["report"]["result"].get("engine"))
+                        and same_json(data.get("mesh_recovery_version"),
+                                      verified["report"]["result"].get("mesh_recovery_version")),
+                        "v1 diagnostic local result differs")
                 continue
             if a.get("force_history") or a.get("steady_history"):
                 require(p["history"], "history not archived")
