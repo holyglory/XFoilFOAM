@@ -28,6 +28,15 @@ for (const spec of terminalRankReferenceIndexes) {
 if (args[0] === "--plan") {
   console.log(JSON.stringify({migration, statements: terminalRankReferenceIndexes.map(spec => definition(spec, true))}));
 } else {
+  void prepareIndexes().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
+
+// scripts/ belongs to the CommonJS root package. Keep awaits inside the entry
+// function so the documented node --import tsx command can load this file.
+async function prepareIndexes() {
   const { createClient } = await import("../../packages/db/src/client");
   const client = createClient({max: 1, connection: {application_name: "terminal-rank-index-preparer-0261"}});
   try {
