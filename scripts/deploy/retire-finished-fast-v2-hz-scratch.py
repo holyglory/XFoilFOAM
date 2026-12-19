@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Retire only the local HZ scratch for one finished Fast-v2 benchmark.
+"""Inspect local HZ scratch for one finished Fast-v2 benchmark.
 
 The benchmark's scheduling ownership and scientific graph are already retained
-by the Hub.  This operator removes the matching terminal worker directories
-only after the retained proof, the local database scope, and every native
-directory owner agree.  It never uploads, edits, or deletes database rows.
+by the Hub. This operator checks matching terminal worker directories against
+the retained proof, the local database scope, and every native directory owner.
+It never uploads, edits, or deletes database rows.
 
-The default operation is a read-only preview.  Apply requires the exact plan
-hash emitted by that preview.  A durable per-job tombstone makes a completed
-retirement non-replayable and lets an interrupted apply resume only inside the
-same authenticated scope. The controller holds the retained proof and real
-result graph on the hub; HZ owns only the matching signed assignments and
-terminal scratch. No database rows or retained evidence are deleted.
+Preview uses consistent READ ONLY snapshots and verifies the real cloud bytes.
+Its digest describes those observations; it cannot fence new dependencies.
+Apply is refused until a durable cross-host fence can protect deletion without
+holding scheduler/telemetry locks across cloud reads or SSH. Historical native
+intents and tombstones remain authenticated, read-only observations. The Hub
+owns the retained proof and result graph; HZ owns the signed assignments and
+terminal scratch. No database rows or native files are changed.
 """
 from __future__ import annotations
 
@@ -94,27 +95,24 @@ CHECK_NAMES = (
     "no-evidence-reuse",
 )
 
-# Row locks protect existing owners. These short, non-waiting table locks also
-# stop a new text-keyed continuation/reference from appearing during unlink.
-# Acquire them only after cloud readback, in a new transaction/snapshot.
-REFERENCE_TABLES = (
-    "progressive_cfd_attempts", "progressive_cfd_budget_extensions", "progressive_cfd_evidence_reuses",
-    "progressive_cfd_units", "progressive_generations", "progressive_historical_raw_archives",
-    "progressive_remote_dispatches", "progressive_work", "progressive_worker_archive_deliveries",
-    "progressive_worker_archive_receipts", "progressive_worker_archive_reclaims",
-    "progressive_worker_evidence_delivery_claims", "progressive_worker_reports",
-    "progressive_worker_staging_copies", "progressive_worker_submission_intents", "result_attempts",
-    "result_media", "result_media_repairs", "results", "retained_fast_v2_benchmarks",
-    "sim_campaign_lane_steps", "sim_campaign_plan_revisions", "sim_campaign_points", "sim_campaigns",
-    "sim_jobs", "sim_precalc_obligations", "sim_urans_requests", "sim_urans_verify_queue",
-    "solver_cutover_continuation_checks", "solver_evidence_archives", "solver_evidence_artifacts",
-    "solver_evidence_blobs", "solver_evidence_incomplete_quarantines", "solver_evidence_orphan_quarantines",
-    "sync_remote_result_deliveries", "sync_sweep_promises",
+READ_ONLY_BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+APPLY_REFUSAL = (
+    "Fast-v2 apply refused: new cross-host dependencies are not durably fenced; "
+    "safe deletion would require broad dependency locks across HZ SSH"
 )
 
 
-def _lock_references(query):
-    query("LOCK TABLE " + ",".join(REFERENCE_TABLES) + " IN SHARE MODE NOWAIT")
+def _require_preview(plans):
+    require(plans is None, APPLY_REFUSAL)
+
+
+def _snapshot_token(query):
+    token, = query("SELECT concat_ws('|',current_setting('transaction_read_only'),"
+                   "current_setting('transaction_isolation'),pg_backend_pid()::text,"
+                   "transaction_timestamp()::text,pg_current_snapshot()::text)")
+    require(token.startswith("on|repeatable read|") and len(token.split("|")) == 5,
+            "lost consistent READ ONLY snapshot")
+    return token
 
 
 def require(value, message):
@@ -175,10 +173,10 @@ retained AS MATERIALIZED (
     jsonb_array_elements_text(r.proof#>'{{ids,plans}}') value
 ), locked_plans AS MATERIALIZED (
   SELECT p.id FROM sim_campaign_plan_revisions p JOIN proof_plans x ON x.id=p.id
-  ORDER BY p.id FOR UPDATE OF p
+  ORDER BY p.id
 ), locked_generations AS MATERIALIZED (
   SELECT g.id FROM progressive_generations g JOIN proof_generations x ON x.id=g.id
-  ORDER BY g.id FOR UPDATE OF g
+  ORDER BY g.id
 ), selected AS MATERIALIZED (
   SELECT j.*, d.promise_id, d.solver_id, p.status AS promise_status,
       p.registered_solver_id
@@ -389,21 +387,6 @@ def filesystem_plan(volume: Path, ids: list[str]) -> tuple[str, dict[str, dict]]
     return digest("fast-v2-hz-scratch-v1|" + canonical(payload)), snapshots
 
 
-def _publish_tombstone(path: Path, payload: dict):
-    raw = (canonical(payload) + "\n").encode("utf-8")
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    fd = os.open(path, flags, 0o600)
-    try:
-        written = 0
-        while written < len(raw):
-            written += os.write(fd, raw[written:])
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    SHARED["sync_directory"](path.parent)
-
-
 def _reject_retained_markers(root: Path):
     def unreadable(error):
         raise error
@@ -450,12 +433,12 @@ def retire(
     plan: str | None = None,
     expected_completed_cases: int | None = None,
 ) -> str:
-    """Retire one exact job with the shared native lock and detach checks."""
+    """Preview one exact native owner, including authenticated historical stages."""
     require(job not in (HUB_ONLY_JOB, HELD_JOB),
             "unsigned Hub-only and unmatched completed jobs are held")
+    _require_preview({} if apply else None)
     require(UUID.fullmatch(job) and engine in TERMINAL and job not in live,
             "active or unknown Fast-v2 owner")
-    require(SHA.fullmatch(plan or "") if apply else True, "missing Fast-v2 apply plan")
     jobs = volume / "jobs"
     submissions = volume / "submissions" / job
     root = jobs / job
@@ -472,17 +455,14 @@ def retire(
         resumed = not os.path.lexists(root) and os.path.lexists(stage)
         marker = _read_tombstone(intent, job) if os.path.lexists(intent) else None
         if marker is not None:
-            require((marker["plan"] == plan or plan is None and not apply) and marker["source"] == expected_root,
+            require((marker["plan"] == plan or plan is None) and marker["source"] == expected_root,
                     "Fast-v2 pending retirement belongs to another plan")
         if os.path.lexists(tombstone):
             complete = _read_tombstone(tombstone, job)
             require(not os.path.lexists(root), "Fast-v2 tombstone conflicts with a live directory")
             require(not os.path.lexists(stage), "Fast-v2 tombstone conflicts with a staged directory")
-            require((complete["plan"] == plan or plan is None and not apply) and complete["source"] == expected_root and
+            require((complete["plan"] == plan or plan is None) and complete["source"] == expected_root and
                     (marker is None or complete == marker), "Fast-v2 tombstone belongs to another plan")
-            if apply and marker is not None:
-                intent.unlink()
-                SHARED["sync_directory"](submissions)
             return "already-retired"
         if os.path.lexists(root):
             require(not os.path.lexists(stage) and root.resolve(strict=True) == root and root.is_dir()
@@ -507,18 +487,7 @@ def retire(
                         "Fast-v2 native runtime still has processes")
             _reject_retained_markers(root)
             require(_identity(root) == root_key and lease(), "lost Fast-v2 exclusive ownership")
-            if not apply:
-                return "planned"
-            if marker is None:
-                marker = {"version": 1, "kind": "fast-v2-hz-retirement", "job_id": job,
-                          "jobId": job, "campaignId": CAMPAIGN, "benchmarkId": BENCHMARK_ID,
-                          "proofHash": PROOF_HASH, "plan": plan, "source": root_key}
-                _publish_tombstone(intent, marker)
-            SHARED["detach"](root, stage)
-            detached_key = _identity(stage)
-            require((detached_key["dev"], detached_key["ino"]) ==
-                    (root_key["dev"], root_key["ino"]),
-                    "Fast-v2 detached directory was replaced")
+            return "planned"
         elif not os.path.lexists(stage) and marker is None:
             require(expected_root is None, "Fast-v2 directory disappeared after preview")
             return "absent"
@@ -541,17 +510,8 @@ def retire(
                     if os.path.lexists(stage / name):
                         locks.enter_context(SHARED["locked"](stage / name))
                 _stage_in_use(stage, job)
-        if not apply:
-            return "interrupted"
-        require(lease(), "lost Fast-v2 database lease")
-        if os.path.lexists(stage):
-            shutil.rmtree(stage)
-        _publish_tombstone(tombstone, marker)
-        intent.unlink()
-        SHARED["sync_directory"](submissions)
-        require(not os.path.lexists(root) and not os.path.lexists(stage),
-                "Fast-v2 old job directory remains")
-        return "removed"
+        require(lease(), "lost Fast-v2 database snapshot")
+        return "interrupted"
 
 
 def _volume_mount():
@@ -573,7 +533,7 @@ def _volume_mount():
 # scripts/deploy/retire-cancelled-delivered-hz.py at a11381525dda37530f042be95a2799dbdaf9cbbe.
 # Its campaign/epoch and failed-point rules belong to a different operation;
 # this command uses the exact retained benchmark graph instead.
-RELEASE = "finished-fast-v2-hz-scratch-v3"
+RELEASE = "finished-fast-v2-hz-scratch-v4"
 HUB_HOST = "airfoils.pro"
 HZ_HOST = "hz-solver2"
 HUB_CONTAINER = "app-postgres-1"
@@ -643,7 +603,6 @@ owner AS MATERIALIZED (
   SELECT b.*, encode(sha256(convert_to(b.proof::text,'UTF8')),'hex') AS actual_hash
   FROM retained_fast_v2_benchmarks b
   WHERE b.original_campaign_id='{CAMPAIGN}'::uuid AND b.benchmark_id='{BENCHMARK_ID}'
-  FOR UPDATE
 ), proof_jobs AS MATERIALIZED (
   SELECT value::uuid AS id FROM owner, jsonb_array_elements_text(owner.proof#>'{{ids,jobs}}') value
 ), proof_attempts AS MATERIALIZED (
@@ -679,7 +638,7 @@ owner AS MATERIALIZED (
     AND j.request_payload#>>'{{progressive,epochId}}'=d.envelope#>>'{{scope,epochId}}'
     AND p.registered_solver_id=d.solver_id
     AND j.ingest_lease_token IS NULL
-  ORDER BY j.id FOR UPDATE OF j,d,p
+  ORDER BY j.id
 ), hub_only AS MATERIALIZED (
   SELECT j.id,j.status,j.engine_state,j.engine_job_id,j.completed_cases,
     j."ingestedAt" IS NOT NULL AS ingested,j."finishedAt" IS NOT NULL AS finished,
@@ -698,30 +657,29 @@ owner AS MATERIALIZED (
     AND NOT EXISTS(SELECT FROM results r WHERE r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
     AND NOT EXISTS(SELECT FROM solver_evidence_artifacts a
       WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
-  FOR UPDATE OF j
 ), locked_attempts AS MATERIALIZED (
   SELECT a.* FROM result_attempts a
   JOIN proof_attempts proof ON proof.id=a.id JOIN locked_jobs j ON j.id=a.sim_job_id
   WHERE a.engine_job_id=j.id::text
-  ORDER BY a.id FOR UPDATE OF a
+  ORDER BY a.id
 ), locked_results AS MATERIALIZED (
   SELECT r.* FROM results r JOIN proof_results proof ON proof.id=r.id
   WHERE EXISTS (SELECT FROM locked_attempts a WHERE a.result_id=r.id)
-  ORDER BY r.id FOR UPDATE OF r
+  ORDER BY r.id
 ), locked_archives AS MATERIALIZED (
   SELECT archive.* FROM solver_evidence_archives archive
   WHERE archive.result_attempt_id IN (SELECT id FROM locked_attempts)
-  ORDER BY archive.id FOR UPDATE OF archive
+  ORDER BY archive.id
 ), locked_blobs AS MATERIALIZED (
   SELECT b.* FROM solver_evidence_blobs b
   WHERE b.id IN (SELECT blob_id FROM locked_archives)
-  ORDER BY b.id FOR UPDATE OF b
+  ORDER BY b.id
 ), locked_artifacts AS MATERIALIZED (
   SELECT a.* FROM solver_evidence_artifacts a
   WHERE a.result_attempt_id IN (SELECT id FROM locked_attempts)
     OR a.result_id IN (SELECT id FROM locked_results)
     OR a.sim_job_id IN (SELECT id FROM locked_jobs)
-  ORDER BY a.id FOR UPDATE OF a
+  ORDER BY a.id
 ), scope AS MATERIALIZED (
   SELECT j.id,j.signature,j.status,j.engine_state,j.completed_cases,j.promise_id,j.solver_id,
     j.generation_id,j.epoch_id,(j."ingestedAt" IS NOT NULL) AS ingested,
@@ -932,7 +890,7 @@ def worker_locked_sql(scope: list[dict]) -> str:
 locked_attempts AS MATERIALIZED (
   SELECT a.* FROM result_attempts a WHERE a.sim_job_id IN (SELECT id FROM chosen)
     OR a.engine_job_id IN (SELECT id::text FROM chosen)
-  ORDER BY a.id FOR UPDATE OF a NOWAIT
+  ORDER BY a.id
 )
 SELECT j.id,j.engine_state,j.completed_cases,p.id,
   encode(sha256(convert_to(jsonb_build_object('job',to_jsonb(j),'intent',to_jsonb(i),'promise',to_jsonb(p),
@@ -1009,7 +967,7 @@ WHERE j.campaign_id IS NULL
   AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
   AND j.request_payload#>>'{{remoteProgressiveExecution,scope,generationId}}'=c.generation_id::text
   AND j.request_payload#>>'{{remoteProgressiveExecution,scope,epochId}}'=c.epoch_id::text
-ORDER BY j.id FOR UPDATE OF j,i,p NOWAIT"""
+ORDER BY j.id"""
 
 
 def _embedded_source() -> str:
@@ -1024,14 +982,13 @@ def _embedded_source() -> str:
 
 
 def remote(scope, plans=None, *, volume=None):
+    _require_preview(plans)
     if volume is None:
         _volume_mount()
         volume = VOLUME
-    apply = plans is not None
     with database(False) as query:
-        query("BEGIN ISOLATION LEVEL SERIALIZABLE")
-        _lock_references(query)
-        transaction, = query("SELECT txid_current()::text")
+        query(READ_ONLY_BEGIN)
+        transaction = _snapshot_token(query)
         try:
             absent, = query(f"SELECT count(*) FROM sim_jobs WHERE id='{HUB_ONLY_JOB}'::uuid "
                             f"OR engine_job_id='{HUB_ONLY_JOB}'")
@@ -1065,15 +1022,14 @@ def remote(scope, plans=None, *, volume=None):
             live = set(SHARED["in_use"](volume))
 
             def lease():
-                return query("SELECT txid_current_if_assigned()::text") == [transaction]
+                return _snapshot_token(query) == transaction
 
             def retire_one(job, mutate, plan):
                 return retire(volume, job, rows[job]["engine"], mutate, live, lease,
                               expected_root=snapshots[job]["root"], plan=plan,
                               expected_completed_cases=rows[job]["completed"])
 
-            # Check every native owner before the first deletion. Each apply
-            # takes and rechecks the same submission/execution locks again.
+            # Inspect each native owner without changing its bytes or markers.
             status = {}
             for job in ids:
                 if job in held:
@@ -1084,17 +1040,11 @@ def remote(scope, plans=None, *, volume=None):
                     held[job] = "native-owner-or-retained-marker"
             plan = digest({"release": RELEASE, "proofHash": PROOF_HASH, "scope": scope,
                            "worker": rows, "filesystem": local_plan, "held": held})
-            if apply:
-                require(type(plans) is dict and set(plans) == set(ids) and
-                        all(plans[job] == plan for job in ids), "HZ apply plan changed")
             result = {job: {"plan": plan, "status": value} for job, value in status.items()}
             for job in result:
                 retire_one(job, False, plan)
-            if apply:
-                for job in result:
-                    result[job]["status"] = retire_one(job, True, plan)
             require(lease(), "lost HZ database transaction")
-            query("COMMIT" if apply else "ROLLBACK")
+            query("ROLLBACK")
             return {"ok": result, "held": held, "plan": plan}
         except BaseException:
             try:
@@ -1106,6 +1056,7 @@ def remote(scope, plans=None, *, volume=None):
 
 
 def worker_call(scope, plans):
+    _require_preview(plans)
     args = {"scope": scope, "plans": plans}
     command = SHARED["ssh"](HZ_HOST) + ["ionice -c3 nice -n19 python3 -IB -"]
     with tempfile.TemporaryFile() as output:
@@ -1120,69 +1071,61 @@ def worker_call(scope, plans):
         return json.loads(raw)
 
 
-def inspect_all(query, pairs, plans):
-    query("BEGIN ISOLATION LEVEL SERIALIZABLE")
+def _hub_snapshot(query, pairs):
+    query(READ_ONLY_BEGIN)
     try:
-        transaction, = query("SELECT txid_current()::text")
+        transaction = _snapshot_token(query)
         hub_rows = query(hub_scope_sql(pairs))
         require(len(hub_rows) == 1, "Hub proof query returned no unique scope")
         scope = _scope_rows(hub_rows[0], pairs)
-        # These checks belong on the hub, which owns the retained plans,
-        # generations and canonical result graph. HZ has none of that proof.
         check_results("\n".join(query(_proof_checks([row["id"] for row in scope if row["id"] != HELD_JOB]))))
-        observed = canonical(scope)
-        verified = set()
-        for row in scope:
-            if row["hold_reason"]:
-                continue
-            try:
-                require(row.get("custody_complete") is True and
-                        (bool(row["custody"]) or row["canonical_attempts"] == 0),
-                        "missing retained archive binding")
-                for blob in row["custody"]:
-                    _gcs_identity(blob)
-                    if blob["id"] not in verified:
-                        require(query("SELECT txid_current_if_assigned()::text") == [transaction],
-                                "lost Hub ownership")
-                        verify_gcs_blob(blob)
-                        verified.add(blob["id"])
-            except Exception:
-                row["hold_reason"] = "retained-gcs-custody-or-readback"
-        # Cloud reads do not hold the dependency tables against ordinary work.
-        # Reopen with locks and a fresh snapshot, then reprove the entire graph
-        # and references before the first worker-side deletion.
-        require(query("SELECT txid_current_if_assigned()::text") == [transaction], "lost Hub ownership")
-        query("ROLLBACK")
-        query("BEGIN ISOLATION LEVEL SERIALIZABLE")
-        _lock_references(query)
-        transaction, = query("SELECT txid_current()::text")
-        refreshed, = query(hub_scope_sql(pairs))
-        require(canonical(_scope_rows(refreshed, pairs)) == observed, "Hub scope changed during GCS readback")
-        check_results("\n".join(query(_proof_checks([row["id"] for row in scope if row["id"] != HELD_JOB]))))
-        output = worker_call(scope, plans)
-        require(query("SELECT txid_current_if_assigned()::text") == [transaction], "lost Hub ownership")
-        require(type(output) is dict and type(output.get("ok")) is dict and
-                type(output.get("held")) is dict and
-                not set(output["ok"]) & set(output["held"]) and
-                set(output["ok"]) | set(output["held"]) == {row["id"] for row in scope} and
-                all(output["held"].get(row["id"]) == row["hold_reason"]
-                    for row in scope if row["hold_reason"]),
-                "HZ did not confirm the exact Hub scope")
-        plan = output.get("plan")
-        require(type(plan) is str and SHA.fullmatch(plan) and
-                (plans is None or all(value == plan for value in plans.values())) and
-                all(item.get("plan") == plan and item.get("status") in
-                    (("removed", "already-retired", "absent") if plans is not None else
-                     ("planned", "already-retired", "interrupted", "absent"))
-                    for item in output["ok"].values()), "invalid HZ retirement confirmation")
-        return output
+        require(_snapshot_token(query) == transaction, "lost Hub snapshot")
+        return scope
     finally:
         query("ROLLBACK")
 
 
+def inspect_all(query, pairs, plans):
+    _require_preview(plans)
+    scope = _hub_snapshot(query, pairs)
+    observed = canonical(scope)
+    verified = set()
+    # No Hub transaction remains open during GCS reads or HZ SSH.
+    for row in scope:
+        if row["hold_reason"]:
+            continue
+        try:
+            require(row.get("custody_complete") is True and
+                    (bool(row["custody"]) or row["canonical_attempts"] == 0),
+                    "missing retained archive binding")
+            for blob in row["custody"]:
+                _gcs_identity(blob)
+                if blob["id"] not in verified:
+                    verify_gcs_blob(blob)
+                    verified.add(blob["id"])
+        except Exception:
+            row["hold_reason"] = "retained-gcs-custody-or-readback"
+    require(canonical(_hub_snapshot(query, pairs)) == observed, "Hub scope changed during GCS readback")
+    output = worker_call(scope, plans)
+    require(canonical(_hub_snapshot(query, pairs)) == observed, "Hub scope changed during HZ preview")
+    require(type(output) is dict and type(output.get("ok")) is dict and
+            type(output.get("held")) is dict and
+            not set(output["ok"]) & set(output["held"]) and
+            set(output["ok"]) | set(output["held"]) == {row["id"] for row in scope} and
+            all(output["held"].get(row["id"]) == row["hold_reason"]
+                for row in scope if row["hold_reason"]),
+            "HZ did not confirm the exact Hub scope")
+    plan = output.get("plan")
+    require(type(plan) is str and SHA.fullmatch(plan) and
+            all(item.get("plan") == plan and item.get("status") in
+                ("planned", "already-retired", "interrupted", "absent")
+                for item in output["ok"].values()), "invalid HZ retirement confirmation")
+    return output
+
+
 def controller(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--discard", help="digest of the reviewed 61 signed [job,signature,plan] entries")
+    parser.add_argument("--discard", help="reviewed digest; apply is refused until dependencies have a durable fence")
     args = parser.parse_args(argv)
     raw = sys.stdin.read(MAX_INPUT_BYTES + 1)
     require(len(raw.encode("utf-8")) <= MAX_INPUT_BYTES, "input exceeds limit")
@@ -1198,6 +1141,7 @@ def controller(argv=None):
         pairs = hub_roster([row[:2] for row in values])
         plans = {row[0]: row[2] for row in values}
         require(len(set(plans.values())) == 1, "exact reviewed plan required")
+    _require_preview(plans)
     with database(True) as query:
         result = inspect_all(query, pairs, plans)
     # The unsigned Hub-only job is proved separately, never given a signature.
@@ -1208,6 +1152,7 @@ def controller(argv=None):
                      "hubJobs": EXPECTED_HUB_JOBS, "workerJobs": len(pairs),
                      "hubOnlyJob": HUB_ONLY_JOB, "eligibleJobs": len(result["ok"]),
                      "held": result["held"], "jobs": result["ok"],
+                     "applyBlocked": APPLY_REFUSAL,
                      "plan": result["plan"], "proofHash": PROOF_HASH,
                      "completedCases": EXPECTED_COMPLETED_CASES,
                      "unmatchedCompletedCases": EXPECTED_UNMATCHED_CASES,
