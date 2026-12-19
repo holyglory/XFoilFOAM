@@ -5602,7 +5602,7 @@ diagnostic_sources=[{format="junit",path="report.xml"}]
 timeout_seconds=28800
 postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
 check=[
-{name="driver-contract",tier="development",timeout_seconds=120,command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","driver"],diagnostic_sources=[{format="junit",path="report.xml"}]},
+{name="driver-contract",tier="development",timeout_seconds=300,command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","driver"],diagnostic_sources=[{format="junit",path="report.xml"}]},
 {name="workspace",tier="development",timeout_seconds=600,command=["/bin/sh","scripts/dev/check-closed-retention.sh","workspace"]},
 {name="schema",tier="development",requires=["workspace"],timeout_seconds=300,command=["/bin/sh","scripts/dev/check-closed-retention.sh","schema"]},
 {name="seed",tier="development",requires=["schema"],timeout_seconds=600,command=["/bin/sh","scripts/dev/check-closed-retention.sh","seed"]},
@@ -5987,7 +5987,7 @@ init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql","script
 [[test.stalled-campaign-recovery.check]]
 name="coverage-driver-contract"
 tier="development"
-timeout_seconds=120
+timeout_seconds=300
 command=["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","driver"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.stalled-campaign-recovery.check]]

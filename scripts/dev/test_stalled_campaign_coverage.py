@@ -1282,6 +1282,10 @@ def test_both_official_suites_select_all_registered_targeted_short_work_cases(tm
 def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, monkeypatch):
     graphs = tomllib.loads((ROOT / ".devcoordinator.toml").read_text())["test"]
     checks = {check["name"]: check for check in graphs["stalled-campaign-recovery"]["check"]}
+    retention_driver = next(check for check in graphs["closed-progressive-retention"]["check"]
+                            if check["name"] == "driver-contract")
+    assert retention_driver["command"] == checks["coverage-driver-contract"]["command"]
+    assert retention_driver["timeout_seconds"] == checks["coverage-driver-contract"]["timeout_seconds"] == 300
     driver = ["/bin/bash", str(DRIVER.relative_to(ROOT))]
     profiles = set()
     for check in checks.values():
