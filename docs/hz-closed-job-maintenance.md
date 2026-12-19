@@ -199,6 +199,37 @@ Preview uses a read-only database connection. Registration replays the actual co
 
 One cold download at a time is admitted per gateway process. It verifies the compressed size, SHA-256 and CRC32C, the original tar identity, the entire signed manifest and the selected member. An unavailable generation, changed receipt or ambiguous source fails closed. Missing worker state stays visible until a registered source can serve it. Earlier out-of-window fields and processor partitions require independent exact custody before they can be retired. The historical raw-file gateway retains its separate ownership of original evidence paths.
 
+### Qualify native crash-file cleanup
+
+`scripts/deploy/solver_core_maintenance.py` handles only `core` or `core.<positive-pid>`
+directly in `cases/<native-condition>/`, or one level below it in
+`transient_a<N>/`, where N is a nonnegative integer index without leading zeroes.
+This includes `cases/c1_u90/transient_a0/core.2514084` and
+`cases/c0p1_u90/transient_a0/core.3833352`. It does not recurse into other scratch
+or evidence directories, select `*.tmp`, or authorize removing a job directory.
+Retained scientific evidence keeps its existing custody requirements.
+
+For local regression without accessing crash dumps, run the governed
+`progressive-report-archive` test with `checks: ["native-transient-cores"]` and
+`tier: "development"`. It runs the existing
+`tests/test_deployment_storage_prune.py` and `tests/test_closed_worker_report_operator.py`
+suites with synthetic ELF bytes, including inspect, canary, release, automatic
+discovery and stale-qualification refusal. The ordinary disposable-process ELF
+fixture and its existing operational checks remain available without
+`SOLVER_CORE_TEST_SYNTHETIC_ONLY=1`.
+
+Operational qualification is separate and requires authorization on the target
+host. The installed operator's `inspect`, `canary` and `release` modes require a
+SHA-256-pinned, complete roster; `auto` uses bounded native discovery. A reversible
+same-volume canary must restore the exact inode and bytes and preserve database,
+native-file and gateway scientific readbacks before recording `qualified.json`.
+That seal binds the project, volume device/inode and implementation digest.
+Changed code or volume identity requires a fresh canary; release cannot reuse the
+old seal. Locks, current database ownership, refreshed evidence references, parent
+and file identities, mount checks, ELF validation, process observations and an
+exclusive file lease still govern every release. This local test does not qualify
+an installed operator or perform production cleanup.
+
 ### Copy and verify one closed MPI partition
 
 `scripts/deploy/hz_processor_stage.py` stages exactly one named

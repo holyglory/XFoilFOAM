@@ -26,6 +26,7 @@ CORE = re.compile(r"core(?:\.[1-9][0-9]*)?\Z")
 # The native polar and individual case slugs come from jobs.polar_slug and CaseSpec.slug.
 NUMBER = r"(?:m?\d+(?:p\d+)?(?:e[+m]?\d+)?)"
 CASE = re.compile(rf"c{NUMBER}_u{NUMBER}(?:_a{NUMBER})?\Z")
+TRANSIENT = re.compile(r"transient_a(?:0|[1-9][0-9]*)\Z")
 DIR = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 FIELDS = ("dev", "ino", "size", "allocated", "nlink", "mtimeNs", "ctimeNs")
@@ -59,10 +60,11 @@ def identity_matches(st, row, *, renamed=False):
 def subject(row):
     job = str(uuid.UUID(row["j"]))
     parts = row["r"].split("/")
-    require(row["j"] == job and len(parts) == 3 and parts[0] == "cases" and
-            CASE.fullmatch(parts[1]) and CORE.fullmatch(parts[2]), "outside native case scratch")
+    require(row["j"] == job and len(parts) in (3, 4) and parts[0] == "cases" and
+            CASE.fullmatch(parts[1]) and CORE.fullmatch(parts[-1]) and
+            (len(parts) == 3 or TRANSIENT.fullmatch(parts[2])), "outside native case scratch")
     require(all(type(row.get(k)) is int for k in FIELDS) and row["nlink"] == 1, "invalid inventoried identity")
-    return job, parts[1], parts[2]
+    return job, parts[1], parts[-1]
 
 
 def elf_core(fd, source_name="core"):
@@ -173,6 +175,23 @@ def _enter(stack, path, flags, parent=None):
 
 def _mount_id(fd):
     return next(s.split()[1] for s in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines() if s.startswith("mnt_id:"))
+
+
+def case_parent(stack, cases, parts):
+    """Pin every native parent, including an optional integer-indexed transient."""
+    require(len(parts) in (1, 2) and CASE.fullmatch(parts[0]) and
+            (len(parts) == 1 or TRANSIENT.fullmatch(parts[1])), "outside native case scratch")
+    chain=[];parent=cases
+    for name in parts:
+        before=os.stat(name,dir_fd=parent,follow_symlinks=False)
+        child=_enter(stack,name,DIR,parent)
+        require(same_inode(before,os.fstat(child)) and _mount_id(child)==_mount_id(parent),
+                "native case parent changed or mounted")
+        chain.append((parent,name,child));parent=child
+    def pinned():
+        return all(same_inode(os.fstat(child),os.stat(name,dir_fd=fd,follow_symlinks=False)) and
+                   _mount_id(child)==_mount_id(fd) for fd,name,child in chain)
+    return parent,pinned
 
 
 @contextmanager
@@ -324,10 +343,9 @@ def core_action(volume, state, subject_row, job_fds, documents, db_paths, action
     original_state=record["state"]
     require(record["source"]==subject_row, "retirement intent has different ownership")
     with ExitStack() as stack:
-        cf=_enter(stack,case,DIR,cases)
-        require(_mount_id(cf)==_mount_id(cases), "case mount differs")
+        cf,parent_pinned=case_parent(stack,cases,subject_row["r"].split("/")[1:-1])
         def bound():
-            return pinned() and same_inode(os.fstat(cf),os.stat(case,dir_fd=cases,follow_symlinks=False))
+            return pinned() and parent_pinned()
         require(bound(),"case directory changed")
         # A named-volume sibling is on the same filesystem and outside all
         # container mounts. Only this host's root operator can name its entries.
@@ -336,8 +354,10 @@ def core_action(volume, state, subject_row, job_fds, documents, db_paths, action
             if record["state"] in ("new","restored"):
                 f=_enter(stack,name,FILE,cf)
                 expect=dict(subject_row,ctimeNs=record.get("restoredCtimeNs",subject_row["ctimeNs"]))
-                require(identity_matches(os.fstat(f),expect),"inventoried source changed")
+                require(identity_matches(os.fstat(f),expect) and _mount_id(f)==_mount_id(cf),"inventoried source changed or mounted")
                 record["elf"]=elf_core(f,name)
+                require(identity_matches(os.fstat(f),expect) and same_inode(os.fstat(f),_exists(cf,name)) and bound(),
+                        "source changed during inspection")
                 return {"state":"eligible","key":key,"allocated":0}
             return {"state":"already-released" if record["state"]=="released" else "pending-"+record["state"],
                     "key":key,"allocated":0}
@@ -359,7 +379,8 @@ def core_action(volume, state, subject_row, job_fds, documents, db_paths, action
             require(record["state"] in ("new","restored","intent","restore-intent"),"quarantined inode missing")
             f=_enter(stack,name,FILE,cf);st=os.fstat(f)
             expect=dict(subject_row,ctimeNs=record.get("restoredCtimeNs",subject_row["ctimeNs"]))
-            require(identity_matches(st,expect,renamed=record["state"]=="restore-intent") and same_inode(st,_exists(cf,name)), "inventoried source changed")
+            require(identity_matches(st,expect,renamed=record["state"]=="restore-intent") and
+                    same_inode(st,_exists(cf,name)) and _mount_id(f)==_mount_id(cf), "inventoried source changed or mounted")
             record["elf"]=elf_core(f,name)
             if record["state"]=="restore-intent":
                 record.update(state="restored",restoredCtimeNs=st.st_ctime_ns);atomic_json(receipt,record)

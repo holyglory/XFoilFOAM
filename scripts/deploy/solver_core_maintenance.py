@@ -18,7 +18,7 @@ import time
 import uuid
 
 from solver_core_database import Database
-from solver_core_files import CASE, CORE, Held, core_action, file_id, locked_job, manifests, require, subject
+from solver_core_files import CASE, CORE, TRANSIENT, Held, case_parent, core_action, file_id, locked_job, manifests, require, subject
 from solver_core_host import atomic_json, container, digest_file, docker, load_json, result_volume, worker_limits
 from solver_core_processes import open_jobs
 
@@ -98,17 +98,28 @@ def inventory_page(volume,state,limit=512):
     for j in page:
         try:
             require(str(uuid.UUID(j))==j,"invalid native job directory")
-            with locked_job(volume,j)as (_,cases,_):
+            with locked_job(volume,j)as (_,cases,pinned):
+                candidates=[]
+                def collect(fd,relative,bound):
+                    for n in os.listdir(fd):
+                        if not CORE.fullmatch(n):continue
+                        st=os.stat(n,dir_fd=fd,follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode) and st.st_nlink==1:
+                            candidates.append(dict(j=j,r=f"{relative}/{n}",**file_id(st)))
+                    require(pinned() and bound(),"native discovery parent changed")
                 for name in os.listdir(cases):
                     if not CASE.fullmatch(name):continue
-                    fd=os.open(name,os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=cases)
-                    try:
-                        for n in os.listdir(fd):
-                            if not CORE.fullmatch(n):continue
-                            st=os.stat(n,dir_fd=fd,follow_symlinks=False)
-                            if stat.S_ISREG(st.st_mode) and st.st_nlink==1:
-                                out.append(dict(j=j,r=f"cases/{name}/{n}",**file_id(st)))
-                    finally:os.close(fd)
+                    with ExitStack()as stack:
+                        fd,bound=case_parent(stack,cases,[name])
+                        collect(fd,f"cases/{name}",bound)
+                        for transient in os.listdir(fd):
+                            if not TRANSIENT.fullmatch(transient):continue
+                            with ExitStack()as child_stack:
+                                child,child_bound=case_parent(child_stack,cases,[name,transient])
+                                collect(child,f"cases/{name}/{transient}",child_bound)
+                        require(pinned() and bound(),"native discovery parent changed")
+                require(pinned(),"native job changed during discovery")
+                out.extend(candidates)
         except (Held,OSError,ValueError):continue
     return out, (page[-1] if len(page)==limit else "")
 

@@ -396,11 +396,31 @@ def test_only_the_solver_compose_services_default_to_no_core_files() -> None:
             assert limits["nofile"] == {"soft": 65536, "hard": 524288}
 
 
+def _synthetic_linux_core(path):
+    """An ELF structure with invented notes and bytes, never process memory."""
+    import struct
+
+    def note(kind, data):
+        return struct.pack("<III", 5, len(data), kind) + b"CORE\0\0\0\0" + data
+    status=bytearray(336);struct.pack_into("<h",status,12,6);struct.pack_into("<i",status,32,321)
+    info=bytearray(136);struct.pack_into("<i",info,24,321);info[40:52]=b"core-fixture"
+    signal=bytearray(128);struct.pack_into("<i",signal,0,6)
+    notes=note(1,status)+note(3,info)+note(0x53494749,signal)
+    start=64+3*56;load=start+len(notes)
+    header=b"\x7fELF\x02\x01\x01"+b"\0"*9+struct.pack("<HHIQQQIHHHHHH",4,62,1,0,64,0,0,64,56,3,0,0,0)
+    segments=b"".join(struct.pack("<IIQQQQQQ",kind,0,offset,0,0,size,size,4)
+                      for kind,offset,size in [(4,start,len(notes)),(1,load,16),(1,load+16,16)])
+    path.write_bytes(header+segments+notes+b"\0"*32)
+    return path
+
+
 @pytest.fixture(scope="session")
 def ordinary_linux_core(tmp_path_factory):
-    """A real native process dump, containing only a disposable test process."""
+    """Use a disposable process, or synthetic bytes for dump-free regression."""
     import resource
     d = tmp_path_factory.mktemp("ordinary-elf-core")
+    if os.environ.get("SOLVER_CORE_TEST_SYNTHETIC_ONLY")=="1":
+        return _synthetic_linux_core(d/"core.321")
     exe = d / "crash-fixture"
     subprocess.run(["cc", "-x", "c", "-", "-o", str(exe)],
                    input="#include <stdlib.h>\nint main(void){abort();}\n", text=True, check=True)
@@ -419,8 +439,12 @@ def ordinary_linux_core(tmp_path_factory):
     return dumps[0]
 
 
-@pytest.fixture
-def core_case(tmp_path, monkeypatch, ordinary_linux_core):
+@pytest.fixture(params=[("c1_u30",None,"core.321"),
+                       ("c1_u90","transient_a0","core.2514084"),
+                       ("c0p1_u90","transient_a0","core.3833352"),
+                       ("c1_u90","transient_a12","core.321")],
+                ids=["steady","native-c1","native-c0p1","transient-sibling"])
+def core_case(tmp_path, monkeypatch, ordinary_linux_core, request):
     import json
     import uuid
     import importlib
@@ -429,12 +453,15 @@ def core_case(tmp_path, monkeypatch, ordinary_linux_core):
     m = importlib.import_module("solver_core_maintenance")
     files = importlib.import_module("solver_core_files")
     job = str(uuid.uuid4())
-    volume = tmp_path/"volume"/"_data"; root = volume/"jobs"/job; case=root/"cases"/"c1_u30"
+    condition,transient,core_name=request.param
+    volume = tmp_path/"volume"/"_data"; root = volume/"jobs"/job; case=root/"cases"/condition
+    if transient:case=case/transient
     case.mkdir(parents=True); (root/".execute.lock").touch()
-    (root/"result.json").write_text(json.dumps({"state":"completed","polars":[{"points":[{"aoa_deg":2,"cl":0.42}]}]}))
-    (root/"status.json").write_text('{"state":"completed"}'); (case/"log.simpleFoam").write_text("end of fixture\n")
-    dump=case/"core.321";shutil.copyfile(ordinary_linux_core,dump)
-    row=dict(j=job,r="cases/c1_u30/core.321",**files.file_id(dump.stat()))
+    native_state="cancelled" if transient else "completed"
+    (root/"result.json").write_text(json.dumps({"state":native_state,"polars":[{"points":[{"aoa_deg":2,"cl":0.42}]}]}))
+    (root/"status.json").write_text(json.dumps({"state":native_state})); (case/"log.simpleFoam").write_text("end of fixture\n")
+    dump=case/core_name;shutil.copyfile(ordinary_linux_core,dump)
+    row=dict(j=job,r=dump.relative_to(root).as_posix(),**files.file_id(dump.stat()))
     class Db:
         closed=True
         refs=[]
@@ -464,8 +491,8 @@ def test_core_quarantine_canary_release_and_replay_conserve_the_native_job(core_
     assert m.native_science(vol,j)==before and process("release")[0]["allocated"]==0
 
 
-@pytest.mark.parametrize("hold",["db-open","execution-lock","manifest","db-source","diagnostic","forensic","open-fd","hardlink","symlink","wrong-inode","non-elf"])
-def test_core_guards_retain_exact_or_replaced_bytes(core_case,hold):
+@pytest.mark.parametrize("hold",["db-open","execution-lock","manifest","db-source","diagnostic","forensic","open-fd","hardlink","symlink","parent-symlink","case-symlink","parent-mount","file-mount","wrong-inode","changed-size","non-elf","not-core-elf"])
+def test_core_guards_retain_exact_or_replaced_bytes(core_case,hold,monkeypatch):
     f,m,j,vol,case,dump,row,state,db,process=core_case
     root=vol/"jobs"/j; lock=None; process_fd=None
     try:
@@ -474,8 +501,9 @@ def test_core_guards_retain_exact_or_replaced_bytes(core_case,hold):
             lock=(root/".execute.lock").open("r");fcntl.flock(lock,fcntl.LOCK_EX)
         elif hold=="manifest":
             dest=case/"a2"/"evidence";dest.mkdir(parents=True)
-            (dest/"evidence_manifest.json").write_text('{"files":[{"sourcePath":"cases/c1_u30/core.321"}]}')
-        elif hold=="db-source":db.refs=[("c1_u30",{"file":"/jobs/"+j+"/files/cases/c1_u30/core.321"})]
+            import json
+            (dest/"evidence_manifest.json").write_text(json.dumps({"files":[{"sourcePath":row["r"]}]}))
+        elif hold=="db-source":db.refs=[(row["r"].split("/")[1],{"file":"/jobs/"+j+"/files/"+row["r"]})]
         elif hold=="diagnostic":(root/".retain-solver-core-dumps").touch()
         elif hold=="forensic":(case/"incomplete_evidence_quarantine.receipt.json").write_text("{}")
         elif hold=="open-fd":
@@ -484,9 +512,21 @@ def test_core_guards_retain_exact_or_replaced_bytes(core_case,hold):
             assert process_fd.stdout.readline().strip()=="open"
         elif hold=="hardlink":os.link(dump,case/"also-needed")
         elif hold=="symlink":dump.rename(case/"real");dump.symlink_to("real")
+        elif hold in ("parent-symlink","case-symlink"):
+            parent=case if hold=="parent-symlink" else root/"cases"/row["r"].split("/")[1]
+            original=parent.with_name("retained-parent");parent.rename(original);parent.symlink_to(original,target_is_directory=True)
+        elif hold in ("parent-mount","file-mount"):
+            mounted=(case if hold=="parent-mount" else dump).stat().st_ino
+            mount=f._mount_id
+            monkeypatch.setattr(f,"_mount_id",lambda fd:"other-mount" if os.fstat(fd).st_ino==mounted else mount(fd))
         elif hold=="wrong-inode":row["ino"]+=1
+        elif hold=="changed-size":
+            with dump.open("ab")as output:output.write(b"changed")
         elif hold=="non-elf":
             dump.write_text("scientific log");row.update(f.file_id(dump.stat()))
+        elif hold=="not-core-elf":
+            with dump.open("r+b")as output:output.seek(16);output.write(b"\x02\x00")
+            row.update(f.file_id(dump.stat()))
         verdict=process("release")[0]
         assert verdict["state"].startswith("held") and dump.exists()
         assert not verdict.get("allocated") and (case/"log.simpleFoam").read_text()=="end of fixture\n"
@@ -732,7 +772,7 @@ def test_core_catalog_owner_arms_match_exactly_with_and_without_postgres_indexes
 
 
 def _partial_core_fixture(path):
-    """Cut only the last populated PT_LOAD from the real, disposable Linux dump."""
+    """Cut only the last populated PT_LOAD, preserving every structural byte."""
     import struct
 
     with path.open("r+b") as f:
@@ -758,7 +798,7 @@ def _partial_core_fixture(path):
 def test_proven_partial_kernel_dump_is_reversible_and_released_only_under_the_same_guards(core_case):
     files,_,_,_,case,dump,row,_,_,process=core_case
     pid,_,_,_=_partial_core_fixture(dump);new=case/f"core.{pid}";dump.rename(new)
-    row.update(r="cases/c1_u30/"+new.name,**files.file_id(new.stat()))
+    row.update(r=row["r"].rsplit("/",1)[0]+"/"+new.name,**files.file_id(new.stat()))
     canary=process("canary")[0];assert canary["state"]=="restored" and new.stat().st_ino==row["ino"]
     proof=canary["elf"];assert proof["processId"]==pid and proof["signal"]==6 and proof["trailingPartialLoadSegments"]>0
     actual=process("release")[0];assert actual["allocated"]==row["allocated"] and not new.exists()
@@ -777,6 +817,169 @@ def test_partial_core_with_missing_structural_evidence_is_retained(core_case,err
         elif error=="ambiguous-machine":f.seek(18);f.write(struct.pack("<H",243))
         elif error=="non-load-tail":f.seek(load_entry);f.write(struct.pack("<I",2))
     new=case/f"core.{pid+(error=='wrong-filename')}";dump.rename(new)
-    row.update(r="cases/c1_u30/"+new.name,**files.file_id(new.stat()))
+    row.update(r=row["r"].rsplit("/",1)[0]+"/"+new.name,**files.file_id(new.stat()))
     item=process("release")[0]
     assert item["state"]=="held" and not item.get("allocated") and new.exists()
+
+
+@pytest.mark.parametrize("relative",[
+    "/cases/c1_u90/transient_a0/core.2514084", "cases/c1_u90//core.2514084",
+    "cases/c1_u90/../core.2514084", "cases/c1_u90/./core.2514084",
+    "cases/c1_u90/transient_a-1/core.2514084", "cases/c1_u90/transient_a00/core.2514084",
+    "cases/c1_u90/transient_a0.0/core.2514084", "cases/c1_u90/transient_a1p5/core.2514084",
+    "cases/c1_u90/transient_a1e1/core.2514084", "cases/c1_u90/transient_a\u0661/core.2514084",
+    "cases/c1_u90/transient_a0.tmp/core.2514084", "cases/c1_u90/a0/core.2514084",
+    "cases/c1_u90/evidence/core.2514084", "cases/c1_u90/transient_a0/evidence/core.2514084",
+    "cases/c1_u90/transient_a0/transient_a1/core.2514084",
+    "cases/c1_u90/transient_a0/core.2514084.tmp", "cases/c1_u90/transient_a0/core.0",
+    "cases/not-native/transient_a0/core.2514084",
+])
+def test_core_subject_rejects_non_native_transient_paths(monkeypatch,relative):
+    import importlib
+    monkeypatch.syspath_prepend(str(ROOT/"scripts/deploy"))
+    f=importlib.import_module("solver_core_files")
+    row=dict.fromkeys(f.FIELDS,0)|dict(j="11111111-1111-4111-8111-111111111111",r=relative,nlink=1)
+    with pytest.raises(f.Held,match="outside native"):
+        f.subject(row)
+
+
+def test_core_inventory_discovers_only_native_transient_siblings_without_opening_payloads(core_case,monkeypatch):
+    f,m,j,volume,case,dump,row,state,_,process=core_case
+    condition=volume/"jobs"/j/"cases"/row["r"].split("/")[1]
+    preserved=[]
+    for folder in (case,condition/"a0",condition/"transient_a-1",condition/"transient_a00",
+                   condition/"transient_a0p1",condition/"transient_a3.tmp",condition/"transient_a3"/"nested"):
+        folder.mkdir(parents=True,exist_ok=True)
+        p=folder/(dump.name+".tmp" if folder==case else "core.123")
+        p.write_bytes(b"retained non-core evidence");preserved.append(p)
+    real_open=os.open
+    def directory_only(path,flags,*args,**kwargs):
+        assert not f.CORE.fullmatch(os.fsdecode(path)),"discovery opened a payload"
+        return real_open(path,flags,*args,**kwargs)
+    with monkeypatch.context()as discovery:
+        discovery.setattr(os,"open",directory_only)
+        rows,cursor=m.inventory_page(volume,state)
+    assert rows==[row] and cursor==""
+    assert process("release")[0]["state"]=="released"
+    assert all(p.read_bytes()==b"retained non-core evidence" for p in preserved)
+
+
+@pytest.mark.parametrize("level",["case","parent"])
+def test_core_parent_substitution_during_claim_retains_both_generations(core_case,level):
+    f,_,j,volume,case,dump,row,state,_,_=core_case
+    parent=case if level=="parent" else volume/"jobs"/j/"cases"/row["r"].split("/")[1]
+    moved=parent.with_name("displaced-native-parent")
+    original=moved/dump.relative_to(parent)
+    def replace():
+        parent.rename(moved);dump.parent.mkdir(parents=True)
+        dump.write_bytes(b"new evidence generation")
+    with f.locked_job(volume,j)as job:
+        with pytest.raises(f.Held,match="raced"):
+            f.core_action(volume,state,row,job,[],[],"stage",holders=lambda:False,
+                          science_check=lambda:None,race_hook=replace)
+    assert dump.read_bytes()==b"new evidence generation" and original.stat().st_ino==row["ino"]
+    assert not list((volume.parent/".airfoils-solver-core-retirement").glob("*.core"))
+
+
+def test_core_discovery_discards_rows_when_a_parent_changes(core_case,monkeypatch):
+    _,m,j,volume,case,dump,row,state,_,_=core_case
+    real_listdir=os.listdir;changed=False
+    def replace(fd):
+        nonlocal changed
+        names=real_listdir(fd)
+        if isinstance(fd,int) and os.fstat(fd).st_ino==case.stat().st_ino and not changed:
+            changed=True;case.rename(case.with_name("displaced-native-parent"))
+            case.mkdir();dump.write_bytes(b"replacement evidence")
+        return names
+    monkeypatch.setattr(os,"listdir",replace)
+    assert m.inventory_page(volume,state)==([],"") and changed
+    assert dump.read_bytes()==b"replacement evidence"
+    assert (case.with_name("displaced-native-parent")/dump.name).stat().st_ino==row["ino"]
+
+
+@pytest.mark.parametrize("late_hold",["manifest","database","reader"])
+def test_core_release_refresh_restores_transient_bytes_after_a_new_hold(core_case,late_hold):
+    import json
+    _,_,_,_,case,dump,row,_,db,process=core_case
+    calls=0
+    def survey(*_):
+        nonlocal calls
+        calls+=1
+        if calls==2:
+            if late_hold=="manifest":
+                (case/"evidence_manifest.json").write_text(json.dumps({"files":[{"sourcePath":dump.name}]}))
+            elif late_hold=="database":db.refs=[(row["r"].split("/")[1],{"sourcePath":row["r"]})]
+            else:return {row["j"]:"new active reader"}
+        return {}
+    verdict=process("release",survey)[0]
+    assert verdict["state"]=="held" and not verdict.get("allocated") and dump.stat().st_ino==row["ino"]
+
+
+@pytest.mark.parametrize("level",["file","parent"])
+def test_core_inspection_rechecks_the_named_file_and_parent_after_elf_validation(core_case,monkeypatch,level):
+    f,_,j,volume,case,dump,row,state,_,_=core_case
+    validate=f.elf_core
+    original=case/"displaced-core" if level=="file" else case.with_name("displaced-parent")/dump.name
+    def replace(fd,name):
+        proof=validate(fd,name)
+        if level=="file":dump.rename(original)
+        else:case.rename(original.parent);case.mkdir()
+        dump.write_bytes(b"new evidence generation")
+        return proof
+    monkeypatch.setattr(f,"elf_core",replace)
+    with f.locked_job(volume,j)as job:
+        with pytest.raises(f.Held,match="source changed during inspection"):
+            f.core_action(volume,state,row,job,[],[],"inspect",holders=lambda:False,science_check=lambda:None)
+    assert dump.read_bytes()==b"new evidence generation" and original.stat().st_ino==row["ino"]
+    assert not state.exists() and not (volume.parent/".airfoils-solver-core-retirement").exists()
+
+
+@pytest.mark.parametrize("mode",["inspect","canary","release","auto","stale-release"])
+def test_core_operator_modes_keep_the_implementation_seal_for_native_transients(core_case,tmp_path,monkeypatch,capsys,mode):
+    import json
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    f,m,j,volume,_,dump,row,_,db,_=core_case
+    project="local-fixture";state=tmp_path/"operator"/project
+    state.mkdir(parents=True)
+    binding=dict(project=project,volume=str(volume),device=volume.stat().st_dev,
+                 inode=volume.stat().st_ino,implementation=m.implementation())
+    if mode in ("release","stale-release"):
+        sealed=dict(binding,implementation="0"*64)if mode=="stale-release" else binding
+        f.atomic_json(state/"qualified.json",{"binding":sealed})
+    roster=tmp_path/"roster.jsonl"
+    roster.write_text("\n".join(json.dumps(v)for v in [
+        {"source":"synthetic-only","pathScope":"native cases"},row,
+        {"finish":True,"errors":0,"verifiedElfCoreFiles":1}])+"\n")
+    real_path=Path;batch=m.process_batch
+    monkeypatch.setattr(m,"Path",lambda p:tmp_path/"operator" if str(p)=="/var/lib/airfoils-pro/solver-core-retention" else real_path(p))
+    monkeypatch.setattr(m,"os",SimpleNamespace(**(vars(os)|{"geteuid":lambda:0})))
+    monkeypatch.setattr(m,"deploy_guard",nullcontext)
+    monkeypatch.setattr(m,"container",lambda *_:{"id":"fixture","ulimits":[]})
+    monkeypatch.setattr(m,"result_volume",lambda _:volume)
+    monkeypatch.setattr(m,"worker_limits",lambda *_:{"state":"disabled"})
+    monkeypatch.setattr(db,"close",lambda:None,raising=False)
+    monkeypatch.setattr(m,"Database",lambda _:db)
+    monkeypatch.setattr(m,"process_batch",lambda db,vol,state,rows,action,api:
+        batch(db,vol,state,rows,action,api,survey=lambda *_:{},service_science=lambda *_:{"fixture":True}))
+    argv=["solver_core_maintenance.py","release" if mode=="stale-release" else mode,"--project",project]
+    if mode!="auto":argv += ["--roster",str(roster),"--roster-sha256",m.digest_file(roster),"--job",j,"--relative",row["r"]]
+    monkeypatch.setattr(sys,"argv",argv)
+    if mode=="stale-release":
+        with pytest.raises(f.Held,match="same-volume canary"):m.main()
+        assert dump.stat().st_ino==row["ino"] and not (state/"files").exists()
+        return
+    m.main();output=json.loads(capsys.readouterr().out)
+    expected={"inspect":"eligible","canary":"restored","auto":"restored","release":"released"}[mode]
+    assert output["binding"]==binding and output["rows"][0]["r"]==row["r"]
+    assert output["rows"][0]["state"]==expected
+    if mode in ("canary","auto"):
+        assert json.loads((state/"qualified.json").read_bytes())["binding"]==binding
+        assert dump.stat().st_ino==row["ino"]
+    if mode=="auto":
+        m.main();output=json.loads(capsys.readouterr().out)
+        assert output["mode"]=="release" and output["rows"][0]["state"]=="released"
+    if mode=="inspect":assert not (state/"files").exists() and dump.exists()
+    elif mode in ("release","auto"):assert not dump.exists()
