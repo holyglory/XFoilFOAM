@@ -877,7 +877,13 @@ let nextWorkerRetentionLane: WorkerRetentionLane = "reverify";
 async function findNextClosedWorkingFileRead(db: DB) {
   const [candidate] = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT set_config('statement_timeout','8000',true),set_config('jit','off',true)`);
-    return tx.execute<{job: string; plan: string}>(sql`SELECT j.id::text AS job,
+    // Extract the continuation key once per live job. With many closed
+    // candidates a nested loop otherwise detoasts every live payload for each
+    // candidate. The single-job ownership checks still run again before use.
+    return tx.execute<{job: string; plan: string}>(sql`WITH live_edges AS MATERIALIZED (
+        SELECT child.parent_job_id,child.request_payload#>>'{engineRequest,continue_from,engine_job_id}' AS previous_engine
+        FROM sim_jobs child WHERE child.status IN ${live}
+      ) SELECT j.id::text AS job,
         j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS plan
       FROM sim_jobs j
       JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
@@ -894,8 +900,7 @@ async function findNextClosedWorkingFileRead(db: DB) {
           j.strip_report#>>'{closedProgressiveFiles,planSha256}'
           OR coalesce((j.strip_report#>>'{closedWorkingFileReadRetry,after}')::timestamptz,'-infinity')<=clock_timestamp())
         AND coalesce((j.strip_report#>>'{closedProgressiveFiles,retryAfter}')::timestamptz,'-infinity')<=clock_timestamp()
-        AND NOT EXISTS(SELECT FROM sim_jobs child WHERE child.status IN ${live} AND
-          (child.parent_job_id=j.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.engine_job_id))
+        AND NOT EXISTS(SELECT FROM live_edges e WHERE e.parent_job_id=j.id OR e.previous_engine=j.engine_job_id)
         AND NOT ${progressiveCheckpointRetentionHoldSql(sql`j.id`, sql`j.engine_job_id`)}
         AND NOT EXISTS(SELECT FROM progressive_cfd_attempts a WHERE a.sim_job_id=j.id AND a.outcome='running')
         AND NOT EXISTS(SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=j.id AND w.acknowledged_at IS NULL)
@@ -956,7 +961,6 @@ export async function retireNextWorkerJob(
     const chooseReverification = async (): Promise<LaneAttempt> => {
       const candidate = await findNextClosedWorkingFileReverification(db);
       if (!candidate) return { selected: false, receipt: null };
-      nextWorkerRetentionLane = "retire";
       return {
         selected: true,
         receipt: await reverifyClosedWorkingFileCandidate(
@@ -970,7 +974,6 @@ export async function retireNextWorkerJob(
     const chooseRetirement = async (): Promise<LaneAttempt> => {
       const [candidate] = await findNextWorkerRetirement(db);
       if (!candidate) return { selected: false, receipt: null };
-      nextWorkerRetentionLane = "read";
       const job = candidate.id;
       const deadline = AbortSignal.any([
         signal,
@@ -1032,7 +1035,6 @@ export async function retireNextWorkerJob(
     const chooseRead = async (): Promise<LaneAttempt> => {
       const candidate = await findNextClosedWorkingFileRead(db);
       if (!candidate) return { selected: false, receipt: null };
-      nextWorkerRetentionLane = "reverify";
       return { selected: true, receipt: await registerClosedWorkingFileCandidate(db, candidate, signal, volume) };
     };
     const lanes = { reverify: chooseReverification, retire: chooseRetirement, read: chooseRead };
@@ -1040,7 +1042,11 @@ export async function retireNextWorkerJob(
     const start = order.indexOf(nextWorkerRetentionLane);
     for (let offset = 0; offset < order.length; offset++) {
       signal.throwIfAborted();
-      const selected = await lanes[order[(start + offset) % order.length]!]();
+      // Advance before the lookup. If it times out, the next tick must
+      // still service other work, especially jobs already safe to remove.
+      const index = (start + offset) % order.length;
+      nextWorkerRetentionLane = order[(index + 1) % order.length]!;
+      const selected = await lanes[order[index]!]();
       if (selected.selected) return selected.receipt;
     }
     return null;

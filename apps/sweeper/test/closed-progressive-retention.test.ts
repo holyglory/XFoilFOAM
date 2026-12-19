@@ -962,6 +962,45 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       const request = (await db.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${id}`))[0]!.request_payload;
       // Cheaply rejected ownership must not spend an archive read or create retry metadata.
       const before = archiveReads;
+      if (automatic) {
+        // A timeout happens during selection, before any candidate is returned.
+        // Each kind of work must still receive its turn on subsequent ticks.
+        const dialect = new PgDialect();
+        const lookups: string[] = [];
+        const timedOutDb = new Proxy(db, {get(target,key) {
+          if (key !== "transaction") return Reflect.get(target,key);
+          return (fn: Parameters<DB["transaction"]>[0]) => target.transaction(tx => fn(new Proxy(tx, {
+            get(client,prop) {
+              if (prop !== "execute") return Reflect.get(client,prop);
+              return (query: Parameters<DB["execute"]>[0]) => {
+                const text = typeof query === "string" ? query : dialect.sqlToQuery(query.getSQL()).sql;
+                if (text.startsWith("SELECT set_config")) return client.execute(query);
+                lookups.push(text);
+                throw Object.assign(Error("candidate statement timeout"), {code:"57014"});
+              };
+            },
+          })));
+        }});
+        for (let tick = 0; tick < 3; tick++) {
+          await expect(retireNextWorkerJob(timedOutDb, AbortSignal.timeout(10_000), volume))
+            .rejects.toThrow("candidate statement timeout");
+        }
+        expect(new Set(lookups).size).toBe(3);
+        const reads = lookups.filter(t => t.includes("closedWorkingFileReadRetry"));
+        expect(reads).toHaveLength(1);
+        expect(reads[0]).toContain("live_edges AS MATERIALIZED");
+      }
+      // Protect either kind of link, even when the other key is absent.
+      const childId = randomUUID();
+      await db.execute(sql`INSERT INTO sim_jobs(id,status,parent_job_id,request_payload)
+        VALUES(${childId},'running',${id},'{}')`);
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+      await db.execute(sql`UPDATE sim_jobs SET parent_job_id=NULL,
+        request_payload=${JSON.stringify({engineRequest:{continue_from:{engine_job_id:id}}})}::jsonb WHERE id=${childId}`);
+      expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
+      expect(archiveReads).toBe(before);
+      expect(await report()).toEqual(original);
+      await db.execute(sql`DELETE FROM sim_jobs WHERE id=${childId}`);
       await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${id}`);
       expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
       expect(archiveReads).toBe(before);
