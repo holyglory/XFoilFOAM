@@ -1,0 +1,69 @@
+"""Run the complete native retirement suite in its own disposable database.
+
+The benchmark guard must see every open transaction. A pooled case role
+cannot see other writers, so use the check's ordinary PostgreSQL service.
+Never grant capabilities or share the other checks' data.
+"""
+from pathlib import Path
+import os
+import re
+import secrets
+import subprocess
+import sys
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+
+def test_cluster(env):
+    url = urlsplit(env["DATABASE_URL"])
+    port = env["PGPORT"]
+    if not (
+        re.fullmatch(r"t[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}", env["DEVCOORDINATOR_RUN_ID"])
+        and env["DEVCOORDINATOR_CHECK_NAME"] == "closed-job-file-verification"
+        and env["NODE_ENV"] == "test"
+        and env["PGHOST"] == url.hostname == "127.0.0.1"
+        and port.isdecimal() and 1024 < int(port) == url.port <= 65535
+        and port not in {"5432", "5544"}
+        and url.scheme in {"postgres", "postgresql"} and not url.query and not url.fragment
+        and env["PGDATABASE"] == "aerodb" and url.path == "/aerodb"
+        and env["PGUSER"] == url.username == "aerodb"
+        and env["PGPASSWORD"] and unquote(url.password or "") == env["PGPASSWORD"]
+        and not any(env.get(k) for k in ("PGSERVICE", "PGHOSTADDR", "PGSERVICEFILE"))
+    ):
+        raise RuntimeError("Expected the Coordinator run PostgreSQL fixture")
+    return url
+
+
+def sql(env, statement):
+    return subprocess.run(
+        ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1"], input=statement,
+        env=env, text=True, check=True, stdout=subprocess.PIPE, timeout=30,
+    ).stdout.strip()
+
+
+def main():
+    env = os.environ.copy()
+    url = test_cluster(env)
+    report = Path(env["DEVCOORDINATOR_DIAGNOSTICS_DIR"]) / "report.xml"
+    owner = sql(env, """SELECT current_database()='aerodb' AND current_user='aerodb'
+        AND (rolsuper OR (rolcreatedb AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')))
+        FROM pg_roles WHERE rolname=current_user""")
+    if owner != "t":
+        raise RuntimeError("Retirement needs an isolated database and transaction visibility")
+    name = "retirement_" + secrets.token_hex(16)
+    sql(env, f'CREATE DATABASE "{name}" TEMPLATE template0;')
+    try:
+        private = dict(env, PGDATABASE=name, DATABASE_URL=urlunsplit(url._replace(path="/" + name)))
+        if sql(private, "SELECT current_database()") != name:
+            raise RuntimeError("Retirement database identity changed")
+        for check in ("pg16", "locks"):
+            sql(private, Path(f"scripts/dev/postgres/{check}.sql").read_text())
+        return subprocess.run([
+            sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",
+            sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",
+        ], env=private).returncode
+    finally:
+        sql(env, f'DROP DATABASE "{name}";')
+
+
+if __name__ == "__main__":
+    sys.exit(main())

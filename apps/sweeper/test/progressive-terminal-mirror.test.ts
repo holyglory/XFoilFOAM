@@ -3620,6 +3620,23 @@ async function verifyFailedRenderJourney(fixture: FailedRenderFixture, mixed: bo
   const preview = await run(db, true);
   expect(preview).toMatchObject({ outcome: "eligible", reports: reports.length, failedRenderReceipts: rawReceipts.length,
     failedRenderSetSignature: expected });
+  expect(preview).not.toHaveProperty("reasonCode");
+  const mismatchedPreviewHub: typeof fetch = async (input, init) => {
+    const response = await fetcher(input, init);
+    expect(response.status).toBe(200);
+    return Response.json({
+      ...await failedRenderAssignmentResponse(response),
+      assignment: {
+        ...assignment,
+        terminalReceipt: { ...assignment.terminalReceipt, failedRenderSetSignature: "0".repeat(64) },
+      },
+    });
+  };
+  expect(await run(db, true, mismatchedPreviewHub)).toMatchObject({
+    outcome: "no-terminal-proof",
+    reasonCode: "hub_failed_receipt_proof_unavailable",
+  });
+  expect(await run(db, false, mismatchedPreviewHub)).not.toHaveProperty("reasonCode");
   if (!mixed) {
     expect(await fixture.cli("--preview")).toMatchObject({ outcome: "eligible", failedRenderSetSignature: expected });
     for (const [action, extra] of [["--recover", []], ["--preview", ["--complete-diagnostic-chain"]],

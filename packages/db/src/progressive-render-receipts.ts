@@ -337,29 +337,77 @@ async function readProofState(db: DB, head: FailedRenderHead, kind: FailedReceip
       ORDER BY point_content_signature COLLATE "C" LIMIT ${MAX_POSITIONS + 1}`);
     requireProof(raw.length > 0 && raw.length + diagnostics.length <= MAX_POSITIONS,
       "Rejected render custody needs a bounded RAW-only receipt set");
-    const [excluded] = await tx.execute(sql`SELECT
-      EXISTS(SELECT FROM result_attempts a WHERE (a.sim_job_id=${executionId}::uuid OR a.engine_job_id=${executionId})
-        AND NOT EXISTS(SELECT FROM progressive_remote_evidence_receipts r
-          WHERE r.sim_job_id=${executionId}::uuid AND r.result_attempt_id=a.id)) AS extra_raw,
-      EXISTS(SELECT FROM solver_evidence_artifacts a
-        WHERE a.sim_job_id=${executionId}::uuid OR a.engine_job_id=${executionId}
-          OR a.result_attempt_id IN (SELECT result_attempt_id FROM progressive_remote_evidence_receipts
-            WHERE sim_job_id=${executionId}::uuid)) AS physical_artifact,
-      EXISTS(SELECT FROM result_media m JOIN progressive_remote_evidence_receipts r ON r.result_attempt_id=m.result_attempt_id
-        WHERE r.sim_job_id=${executionId}::uuid) AS media,
-      EXISTS(SELECT FROM force_history h JOIN progressive_remote_evidence_receipts r ON r.result_attempt_id=h.result_attempt_id
-        WHERE r.sim_job_id=${executionId}::uuid) AS force_history,
-      EXISTS(SELECT FROM result_media_repairs m JOIN progressive_remote_evidence_receipts r ON r.result_attempt_id=m.result_attempt_id
-        WHERE r.sim_job_id=${executionId}::uuid) AS media_repair,
-      EXISTS(SELECT FROM sync_brokered_evidence_uploads u
-        WHERE u.promise_id=${envelope.promiseId}::uuid AND u.solver_id=${envelope.solverId}::uuid) AS physical_transfer,
-      EXISTS(SELECT FROM sync_sweep_promise_points p WHERE p.promise_id=${envelope.promiseId}::uuid AND p.status='active') AS active_point,
-      EXISTS(SELECT FROM progressive_report_archive_members m WHERE m.source_kind='remote'
-        AND m.member_kind='report' AND m.sim_job_id=${executionId}::uuid AND NOT EXISTS(
-          SELECT FROM progressive_remote_reports r WHERE r.sim_job_id=m.sim_job_id AND r.sequence=m.sequence
-            AND r.content_signature=m.content_signature)) AS unindexed_report`);
-    requireProof(excluded && Object.values(excluded).every(value => value === false),
-      "Physical evidence, unfinished transfer or unindexed history excludes rejected render custody");
+    // Keep the remaining absence proof on narrow, indexable statements. The
+    // old single SELECT combined job, artifact, media, transfer and archive
+    // predicates with ORs and nested receipt scans. On HZ-sized histories that
+    // made PostgreSQL plan the unrelated tables together and exceed the local
+    // three-second proof budget. Every statement below is bounded by the
+    // already authenticated receipt set or uses one owner key, and a missing
+    // row is treated as an unresolved proof rather than as an absence.
+    const receiptAttemptIds = raw.map(row => row.result_attempt_id);
+    requireProof(receiptAttemptIds.every(id => typeof id === "string"),
+      "Rejected render receipt has no bounded attempt identity");
+    const receiptAttemptList = sql.join(
+      receiptAttemptIds.map(id => sql`${id}::uuid`),
+      sql`, `,
+    );
+    const [extraSimulationAttempt] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM result_attempts a
+      WHERE a.sim_job_id=${executionId}::uuid AND a.id NOT IN (${receiptAttemptList})
+      LIMIT 1) AS value`);
+    const [extraEngineAttempt] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM result_attempts a
+      WHERE a.engine_job_id=${executionId} AND a.id NOT IN (${receiptAttemptList})
+      LIMIT 1) AS value`);
+    const [artifactBySimulationJob] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM solver_evidence_artifacts artifact
+      WHERE artifact.sim_job_id=${executionId}::uuid LIMIT 1) AS value`);
+    const [artifactByEngineJob] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM solver_evidence_artifacts artifact
+      WHERE artifact.engine_job_id=${executionId} LIMIT 1) AS value`);
+    const [artifactByReceiptAttempt] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM solver_evidence_artifacts artifact
+      WHERE artifact.result_attempt_id IN (${receiptAttemptList}) LIMIT 1) AS value`);
+    const [media] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM result_media media
+      WHERE media.result_attempt_id IN (${receiptAttemptList}) LIMIT 1) AS value`);
+    const [forceHistory] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM force_history history
+      WHERE history.result_attempt_id IN (${receiptAttemptList}) LIMIT 1) AS value`);
+    const [mediaRepair] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM result_media_repairs repair
+      WHERE repair.result_attempt_id IN (${receiptAttemptList}) LIMIT 1) AS value`);
+    const [physicalTransfer] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM sync_brokered_evidence_uploads upload
+      WHERE upload.promise_id=${envelope.promiseId}::uuid
+        AND upload.solver_id=${envelope.solverId}::uuid LIMIT 1) AS value`);
+    const [activePoint] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM sync_sweep_promise_points point
+      WHERE point.promise_id=${envelope.promiseId}::uuid AND point.status='active'
+      LIMIT 1) AS value`);
+    const [unindexedReport] = await tx.execute(sql`SELECT EXISTS(
+      SELECT 1 FROM progressive_report_archive_members member
+      WHERE member.source_kind='remote' AND member.member_kind='report'
+        AND member.sim_job_id=${executionId}::uuid
+        AND NOT EXISTS(
+          SELECT 1 FROM progressive_remote_reports report
+          WHERE report.sim_job_id=member.sim_job_id AND report.sequence=member.sequence
+            AND report.content_signature=member.content_signature)
+      LIMIT 1) AS value`);
+    requireProof([
+      extraSimulationAttempt,
+      extraEngineAttempt,
+      artifactBySimulationJob,
+      artifactByEngineJob,
+      artifactByReceiptAttempt,
+      media,
+      forceHistory,
+      mediaRepair,
+      physicalTransfer,
+      activePoint,
+      unindexedReport,
+    ].every(row => row?.value === false),
+    "Physical evidence, unfinished transfer or unindexed history excludes rejected render custody");
     if (kind === "failed-continuation-receipts") {
       const [unchanged] = await tx.execute(sql`SELECT ${failedContinuationCustodyUnchanged(executionId)} AS value`);
       requireProof(owner.status === "failed" && owner.engine_state === "failed" && owner.ingested_at != null &&
@@ -662,7 +710,13 @@ async function readProgressiveFailedReceiptSetSignature(
         receipts, ...progressiveFailedReceiptHashExtras(ordinaryProofs) });
     });
   } catch (error) {
-    if (error instanceof FailedRenderProofRefused) return undefined;
+    // A transient PostgreSQL statement timeout is an unproved custody result,
+    // not an API error and never authorizes settlement. Keep the explicit
+    // receipt request fail closed while allowing the caller's preview to
+    // report its bounded hold code.
+    if (error instanceof FailedRenderProofRefused ||
+      error !== null && typeof error === "object" && (error as { code?: unknown }).code === "57014")
+      return undefined;
     throw error;
   }
 }
