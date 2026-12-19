@@ -217,31 +217,48 @@ export async function registerOriginalMediaCustodyRoutes(
         try {
           return await access.db.transaction(async (transaction) => {
             const db = transaction as unknown as DB;
-            if (retrySignal && performance.now() >= deadline)
-              throw new Error("Original media owner recheck deadline exceeded");
-            const remaining = retrySignal
-              ? Math.max(1, Math.floor(deadline - performance.now()))
-              : 15_000;
-            await db.execute(sql`SELECT
-              set_config('lock_timeout', ${`${Math.min(2_000, remaining)}ms`}, true),
-              set_config('statement_timeout', ${`${remaining}ms`}, true)`);
+            // Metadata replays share eight seconds including pool admission.
+            // A restore keeps its single fifteen-second budget after admission.
+            let ownerDeadline = retrySignal ? deadline : undefined;
+            const beforeLock = async () => {
+              retrySignal?.throwIfAborted();
+              assertSyncClientActive();
+              const now = performance.now();
+              if (ownerDeadline !== undefined && now >= ownerDeadline)
+                throw new Error("Original media owner recheck deadline exceeded");
+              const remaining =
+                ownerDeadline === undefined
+                  ? 15_000
+                  : Math.max(1, Math.floor(ownerDeadline - now));
+              ownerDeadline ??= now + remaining;
+              await db.execute(sql`SELECT
+                  set_config('lock_timeout', ${`${Math.min(2_000, remaining)}ms`}, true),
+                  set_config('statement_timeout', ${`${remaining}ms`}, true)`);
+            };
+            await beforeLock();
             retrySignal?.throwIfAborted();
             assertSyncClientActive();
             try {
               // Each attempt reacquires every owner lock and repins the exact
               // prepared report. A changed owner is a conflict, never a retry.
-              await recheckOriginalMediaCustody(db, owner, source, prepared);
+              await recheckOriginalMediaCustody(
+                db,
+                owner,
+                source,
+                prepared,
+                beforeLock,
+              );
             } catch (error) {
               if (
                 !(error instanceof OriginalMediaCustodyConflict) &&
-                putFailureCode(error).sqlState === "55P03"
+                ["55P03", "40P01"].includes(putFailureCode(error).sqlState ?? "")
               )
                 ownerLockError = error;
               throw error;
             }
             retrySignal?.throwIfAborted();
             assertSyncClientActive();
-            if (retrySignal && performance.now() >= deadline)
+            if (ownerDeadline !== undefined && performance.now() >= ownerDeadline)
               throw new Error("Original media owner recheck deadline exceeded");
             return action(db);
           });

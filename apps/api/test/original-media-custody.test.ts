@@ -775,7 +775,7 @@ it("does not retry cloud failures, non-lock errors, conflicts, writes or an unce
         const recheck = vi.spyOn(custody, "recheckOriginalMediaCustody");
         for (const error of [
           Error("55P03 is only text"),
-          ...["57014", "40P01", "40001", "08006"].map((code) =>
+          ...["57014", "40001", "08006"].map((code) =>
             Object.assign(Error("private"), { code }),
           ),
           Object.assign(new custody.OriginalMediaCustodyConflict("private"), {
@@ -3246,3 +3246,351 @@ it("custodies frame_image originals through the separate GCS prefix and restores
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
   );
 }, 120_000);
+
+
+it("locks the exact epoch then campaign before settlement rows and compares the complete owner again", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  const priorEpochs =
+    await client.sql`SELECT id FROM calculation_epochs WHERE current`;
+  const x = await committedCustodyFixture();
+  const blocker = createClient({ max: 1 }),
+    observer = createClient({ max: 1 });
+  const transaction = x.db.transaction.bind(x.db);
+  let release = deferred(),
+    holding: Promise<unknown> | undefined;
+  try {
+    const source = x.sources[0]!;
+    const uploaded = await x.put(source, x.originals.bytes[0]);
+    expect(uploaded.status).toBe(200);
+    const receipt = (await uploaded.json()) as OriginalMediaCustodyReceipt;
+    const snapshot = async () => [
+      ...(await x.db.execute(sql`
+      SELECT to_jsonb(m) AS row FROM registered_worker_original_media m
+      WHERE execution_id=${source.executionId}::uuid ORDER BY remote_media_id
+    `)),
+    ];
+    const original = await snapshot();
+    for (const mode of [
+      "epoch",
+      "campaign",
+      "changed",
+      "epoch-changed",
+      "deadline",
+    ] as const) {
+      for (const kind of [
+        "uploadReceipt",
+        "uploadVerify",
+        "restore",
+      ] as const) {
+        const now = performance.now.bind(performance);
+        let offset = 0;
+        const clock =
+          mode === "deadline"
+            ? vi
+                .spyOn(performance, "now")
+                .mockImplementation(() => now() + offset)
+            : undefined;
+        release = deferred();
+        const ready = deferred(),
+          advance = deferred(),
+          advanced = deferred();
+        let blockerPid = 0,
+          ownerPid = 0;
+        holding = blocker.db.transaction(async (tx) => {
+          await tx.execute(sql`SET LOCAL statement_timeout='5s'`);
+          const [session] = await tx.execute(
+            sql`SELECT pg_backend_pid() AS pid`,
+          );
+          blockerPid = Number(session!.pid);
+          const epochFirst =
+            mode === "epoch" || mode === "epoch-changed" || mode === "deadline";
+          if (epochFirst)
+            await tx.execute(sql`SELECT id FROM calculation_epochs
+              WHERE id=${x.envelope.scope.epochId}::uuid FOR UPDATE`);
+          else {
+            await tx.execute(sql`SELECT id FROM calculation_epochs
+              WHERE id=${x.envelope.scope.epochId}::uuid FOR SHARE`);
+            await tx.execute(sql`SELECT id FROM sim_campaigns
+              WHERE id=${x.campaign}::uuid FOR UPDATE`);
+          }
+          ready.resolve();
+          await advance.promise;
+          // NOWAIT makes the old inversion fail deterministically: a reader
+          // waiting on either ancestor must own none of these descendant rows.
+          if (epochFirst)
+            await tx.execute(sql`SELECT id FROM sim_campaigns
+              WHERE id=${x.campaign}::uuid FOR UPDATE NOWAIT`);
+          await tx.execute(sql`
+            SELECT attempt.token FROM progressive_cfd_attempts attempt
+            JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+            JOIN progressive_work work ON work.id=unit.work_id
+            JOIN progressive_generations generation ON generation.id=work.generation_id
+            WHERE attempt.sim_job_id=${source.executionId}::uuid
+            ORDER BY unit.ordinal,unit.id FOR UPDATE OF generation,work,unit,attempt NOWAIT
+          `);
+          await tx.execute(sql`SELECT id FROM sim_jobs
+            WHERE id=${source.executionId}::uuid FOR UPDATE NOWAIT`);
+          if (mode === "changed")
+            await tx.execute(
+              sql`UPDATE sim_campaigns SET status='cancelled' WHERE id=${x.campaign}::uuid`,
+            );
+          if (mode === "epoch-changed")
+            await tx.execute(
+              sql`UPDATE calculation_epochs SET current=false WHERE id=${x.envelope.scope.epochId}::uuid`,
+            );
+          advanced.resolve();
+          await release.promise;
+        });
+        // Observe early fixture errors without leaving an unhandled rejection.
+        void holding.catch(() => {});
+        await Promise.race([
+          ready.promise,
+          holding.then(() => {
+            throw Error("Missing ancestor lock");
+          }),
+        ]);
+        const transactions = vi
+          .spyOn(x.db, "transaction")
+          .mockImplementation((run) =>
+            transaction(async (tx) => {
+              const [session] = await tx.execute(
+                sql`SELECT pg_backend_pid() AS pid`,
+              );
+              ownerPid = Number(session!.pid);
+              return run(tx);
+            }),
+          );
+        const reads = x.cloud.state.reads,
+          uploads = x.cloud.state.uploads;
+        const request =
+          kind === "uploadReceipt"
+            ? x.uploadReceipt(source)
+            : kind === "uploadVerify"
+              ? x.uploadVerify(receipt)
+              : fetch(x.url(source), { headers: x.headers });
+        void request.catch(() => {});
+        try {
+          await expect
+            .poll(
+              async () => {
+                if (!ownerPid) return [];
+                const [row] =
+                  await observer.sql`SELECT pg_blocking_pids(${ownerPid}) AS blockers`;
+                return row!.blockers;
+              },
+              { timeout: 1_500, interval: 5 },
+            )
+            .toContain(blockerPid);
+          advance.resolve();
+          await Promise.race([
+            advanced.promise,
+            holding.then(() => {
+              throw Error("Missing descendant locks");
+            }),
+          ]);
+          if (mode === "deadline") offset = kind === "restore" ? 15_001 : 8_001;
+          release.resolve();
+          await holding;
+          const response = await request;
+          expect(response.status).toBe(
+            mode === "changed" || mode === "epoch-changed"
+              ? 409
+              : mode === "deadline"
+                ? 503
+                : 200,
+          );
+          if (response.status === 200 && kind === "restore") {
+            expect(Buffer.from(await response.arrayBuffer())).toEqual(
+              x.originals.bytes[0],
+            );
+          } else {
+            const body = await response.json();
+            if (response.status === 200) {
+              expect(body.sourceSha256).toBe(receipt.sourceSha256);
+              expect(body.object.generation).toBe(receipt.object.generation);
+            }
+          }
+          expect(transactions).toHaveBeenCalledTimes(1); // Authority drift is never replayed.
+          expect(x.cloud.state.reads - reads).toBe(
+            kind === "uploadReceipt" ? 0 : 1,
+          );
+          expect(x.cloud.state.uploads).toBe(uploads);
+        } finally {
+          advance.resolve();
+          release.resolve();
+          await Promise.allSettled([holding, request]);
+          transactions.mockRestore();
+          clock?.mockRestore();
+          await x.db.execute(
+            sql`UPDATE sim_campaigns SET status='completed' WHERE id=${x.campaign}::uuid`,
+          );
+          await x.db.execute(
+            sql`UPDATE calculation_epochs SET current=true WHERE id=${x.envelope.scope.epochId}::uuid`,
+          );
+        }
+        expect(await snapshot()).toEqual(original);
+      }
+    }
+  } finally {
+    release.resolve();
+    await Promise.allSettled([holding]);
+    await x.app.close();
+    await Promise.all([blocker.sql.end(), observer.sql.end()]);
+    await client.sql`UPDATE calculation_epochs SET current=false WHERE current`;
+    for (const epoch of priorEpochs)
+      await client.sql`UPDATE calculation_epochs SET current=true WHERE id=${epoch.id}`;
+  }
+}, 30_000);
+
+it("replays only aborted pre-action PostgreSQL deadlock victims within the original retry bound", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  const priorEpochs =
+    await client.sql`SELECT id FROM calculation_epochs WHERE current`;
+  const x = await committedCustodyFixture();
+  const blocker = createClient({ max: 1 }),
+    observer = createClient({ max: 1 });
+  const transaction = x.db.transaction.bind(x.db);
+  const recheckOwner = custody.recheckOriginalMediaCustody;
+  let holding: Promise<unknown> | undefined;
+  try {
+    for (const [index, mode] of [
+      "transient",
+      "changed",
+      "permanent",
+    ].entries()) {
+      const source = x.sources[index]!;
+      const txids: string[] = [],
+        failures: string[] = [];
+      let attempts = 0;
+      const recheck = vi
+        .spyOn(custody, "recheckOriginalMediaCustody")
+        .mockImplementation(async (...args) => {
+          attempts++;
+          if (attempts === 1 || mode === "permanent") {
+            const db = args[0],
+              ready = deferred();
+            // Emulate an older caller that already owns a descendant. The real
+            // PostgreSQL cycle must abort this owner check, not a protected write.
+            await db.execute(sql`SET LOCAL deadlock_timeout='50ms'`);
+            await db.execute(sql`SELECT id FROM registered_remote_solvers
+            WHERE id=${source.solverId}::uuid FOR SHARE`);
+            holding = blocker.db.transaction(async (tx) => {
+              await tx.execute(sql`SET LOCAL deadlock_timeout='10s'`);
+              await tx.execute(sql`SET LOCAL statement_timeout='5s'`);
+              await tx.execute(sql`SELECT id FROM calculation_epochs
+              WHERE id=${x.envelope.scope.epochId}::uuid FOR SHARE`);
+              await tx.execute(
+                sql`SELECT id FROM sim_campaigns WHERE id=${x.campaign}::uuid FOR UPDATE`,
+              );
+              ready.resolve();
+              await tx.execute(sql`SELECT id FROM registered_remote_solvers
+              WHERE id=${source.solverId}::uuid FOR UPDATE`);
+              if (mode === "changed")
+                await tx.execute(
+                  sql`UPDATE sim_campaigns SET status='cancelled' WHERE id=${x.campaign}::uuid`,
+                );
+            });
+            void holding.catch(() => {});
+            await Promise.race([
+              ready.promise,
+              holding.then(() => {
+                throw Error("Missing deadlock peer");
+              }),
+            ]);
+          }
+          return recheckOwner(...args);
+        });
+      const writes = vi.spyOn(custody, "recordOriginalMediaCustody");
+      const transactions = vi
+        .spyOn(x.db, "transaction")
+        .mockImplementation(async (run) => {
+          let pid = 0;
+          try {
+            return await transaction(async (tx) => {
+              const [row] = await tx.execute(
+                sql`SELECT pg_backend_pid() AS pid,txid_current()::text AS txid`,
+              );
+              pid = Number(row!.pid);
+              txids.push(String(row!.txid));
+              return run(tx);
+            });
+          } catch (error) {
+            if ((error as { code?: string }).code === "40P01") {
+              failures.push("40P01");
+              const [session] =
+                await observer.sql`SELECT state,xact_start FROM pg_stat_activity WHERE pid=${pid}`;
+              expect(session).toMatchObject({
+                state: "idle",
+                xact_start: null,
+              });
+              await holding;
+            }
+            throw error;
+          }
+        });
+      const reads = x.cloud.state.reads,
+        uploads = x.cloud.state.uploads;
+      const started = performance.now();
+      try {
+        const response = await x.put(source, x.originals.bytes[index]);
+        expect(response.status).toBe(
+          mode === "transient" ? 200 : mode === "changed" ? 409 : 503,
+        );
+        await response.body?.cancel();
+        expect(performance.now() - started).toBeLessThan(8_000);
+        expect(transactions).toHaveBeenCalledTimes(
+          mode === "permanent" ? 3 : 2,
+        );
+        expect(new Set(txids).size).toBe(txids.length);
+        expect(failures).toHaveLength(mode === "permanent" ? 3 : 1);
+        expect(writes).toHaveBeenCalledTimes(mode === "transient" ? 1 : 0);
+        expect(x.cloud.state.reads - reads).toBe(1);
+        expect(x.cloud.state.uploads - uploads).toBe(1);
+        const rows = await x.db
+          .execute(sql`SELECT source_sha256 FROM registered_worker_original_media
+          WHERE execution_id=${source.executionId}::uuid AND remote_media_id=${source.mediaId}::uuid`);
+        expect(rows).toHaveLength(mode === "transient" ? 1 : 0);
+      } finally {
+        recheck.mockRestore();
+        writes.mockRestore();
+        transactions.mockRestore();
+        await Promise.allSettled([holding]);
+        await x.db.execute(
+          sql`UPDATE sim_campaigns SET status='completed' WHERE id=${x.campaign}::uuid`,
+        );
+      }
+    }
+    const source = x.sources[0]!;
+    for (const failure of ["write", "commit"] as const) {
+      const error = Object.assign(
+        Error("test deadlock-shaped action failure"),
+        { code: "40P01" },
+      );
+      const transactions = vi.spyOn(x.db, "transaction");
+      const write = vi.spyOn(custody, "recordOriginalMediaCustody");
+      if (failure === "write") write.mockRejectedValueOnce(error);
+      else
+        transactions.mockImplementationOnce(async (run) => {
+          await transaction(run);
+          throw error; // An uncertain commit is never replayed, regardless of SQLSTATE.
+        });
+      try {
+        const response = await x.put(source, x.originals.bytes[0]);
+        expect(response.status).toBe(503);
+        await response.body?.cancel();
+        expect(transactions).toHaveBeenCalledTimes(1);
+        expect(write).toHaveBeenCalledTimes(1);
+      } finally {
+        transactions.mockRestore();
+        write.mockRestore();
+      }
+    }
+  } finally {
+    await Promise.allSettled([holding]);
+    await x.app.close();
+    await Promise.all([blocker.sql.end(), observer.sql.end()]);
+    await client.sql`UPDATE calculation_epochs SET current=false WHERE current`;
+    for (const epoch of priorEpochs)
+      await client.sql`UPDATE calculation_epochs SET current=true WHERE id=${epoch.id}`;
+  }
+}, 30_000);
