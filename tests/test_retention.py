@@ -7105,9 +7105,13 @@ def _cancelled_diagnostic_peer(sql, **options):
                           INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
                             SELECT sim_job_id,{report['sequence']},result_attempt_id,point_content_signature
                             FROM progressive_worker_hub_receipts WHERE point_content_signature='{last['signature']}';""")
-                    if not options.get("receiptAtFirst"):
-                        sql(f"""UPDATE {schema}.progressive_worker_hub_receipts SET sequence={data['reports'][-1]['sequence']}
-                                WHERE point_content_signature='{last['signature']}'""")
+                # A late receipt is only meaningful for the explicit repeated
+                # report fixture. Keep ordinary cumulative fixtures at their
+                # original association sequence.
+                if options.get("repeatCount") and not options.get("receiptAtFirst"):
+                    last = data["points"][-1]
+                    sql(f"""UPDATE {schema}.progressive_worker_hub_receipts SET sequence={data['reports'][-1]['sequence']}
+                            WHERE point_content_signature='{last['signature']}'""")
         # Enforce the persisted composite source relationship in this fixture too.
         for schema in schemas:
             sql(f"""ALTER TABLE {schema}.progressive_remote_diagnostic_receipts ADD FOREIGN KEY

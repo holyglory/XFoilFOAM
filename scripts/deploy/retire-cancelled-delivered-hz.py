@@ -511,12 +511,33 @@ def diagnostics_sql(pairs, hub):
               ((link.result_attempt_id=a.id AND link.point_content_signature IS DISTINCT FROM h.point_content_signature)
                OR (link.point_content_signature=h.point_content_signature AND link.result_attempt_id IS DISTINCT FROM a.id)))
         AND h.sequence>=w.sequence
+        AND (h.sequence=w.sequence OR h.sequence=(SELECT max(link.sequence)
+            FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
+              AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature))
         AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
             AND link.sequence=h.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)
         AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
             AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
-    metadata_only = diagnostic_attempt_sql('a', failure="CASE WHEN h.receipt->'version'='1'::jsonb "
-                                            "THEN 'material_domain' ELSE h.receipt->>'failureKind' END")
+    worker_associations_complete = """NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
+            WHERE link.sim_job_id=c.id AND
+              ((link.result_attempt_id=a.id AND link.point_content_signature IS DISTINCT FROM h.point_content_signature)
+               OR (link.point_content_signature=h.point_content_signature AND link.result_attempt_id IS DISTINCT FROM a.id)))
+        AND NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
+            JOIN progressive_worker_reports expected
+              ON expected.sim_job_id=link.sim_job_id AND expected.sequence=link.sequence
+            LEFT JOIN progressive_worker_evidence_receipts staged
+              ON staged.sim_job_id=link.sim_job_id AND staged.sequence=link.sequence
+            WHERE link.sim_job_id=c.id AND link.result_attempt_id=a.id
+              AND link.point_content_signature=h.point_content_signature
+              AND staged.content_signature IS DISTINCT FROM expected.content_signature)
+        AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
+            AND link.sequence=h.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)
+        AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
+            AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
+    v1_candidate = diagnostic_attempt_sql('a', failure="CASE WHEN h.receipt->'version'='1'::jsonb "
+                                           "THEN 'material_domain' ELSE h.receipt->>'failureKind' END")
+    v1_candidate = f"({v1_candidate}) AND ({worker_associations_complete})"
+    metadata_only = f"({v1_candidate}) AND ({copies_complete})"
     return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',w.sequence,'report',w.content_signature,
             'reportedSeq',h.sequence,'copies',copies.items,'metadataOnly',(({metadata_only}) AND ({copies_complete})),
@@ -562,7 +583,7 @@ def diagnostics_sql(pairs, hub):
           AND (h.sequence=w.sequence OR
                (h.receipt->'version'='1'::jsonb AND ({copies_complete})))
           AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
-              AND ({metadata_only}) AND ({copies_complete})))
+              AND ({v1_candidate})))
           AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
           AND NOT EXISTS (SELECT FROM progressive_worker_archive_receipts l WHERE l.sim_job_id=c.id
                           AND l.point_content_signature=h.point_content_signature)
@@ -1067,12 +1088,16 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
             or report_sequence != signed.get("seq")):
         categories.append("sequence")
     projection_differences = []
-    if (type(local_projection) is dict and type(signed_projection) is dict
-            and type(verified_projection) is dict
-            and (not same_json(signed_projection, verified_projection)
-                 or not same_diagnostic_projection(local_projection, verified_projection,
-                                                   worker_point.get("releasedCell")))):
-        projection_differences = diagnostic_field_differences(local_projection, signed_projection, verified_projection)
+    if type(local_projection) is dict and type(verified_projection) is dict:
+        projections = [local_projection]
+        signed_differs = False
+        if type(signed_projection) is dict:
+            projections.append(signed_projection)
+            signed_differs = not same_json(signed_projection, verified_projection)
+        projections.append(verified_projection)
+        if (signed_differs or not same_diagnostic_projection(
+                local_projection, verified_projection, worker_point.get("releasedCell"))):
+            projection_differences = diagnostic_field_differences(*projections)
     if projection_differences:
         categories.append("projection-fields")
     copy_membership = {
@@ -1186,11 +1211,13 @@ def same_diagnostic_copies(job, local, hub, verified, query):
     worker_copies = diagnostic_copy_map(local.get("copies"))
     hub_copies = diagnostic_copy_map(hub.get("copies"))
     signed_copies = diagnostic_copy_map(verified.get("copies"))
+    reported_sequence = local.get("reportedSeq")
     if not worker_copies or not hub_copies or not signed_copies:
         return False
     if (set(worker_copies) != set(hub_copies) or set(hub_copies) != set(signed_copies)
             or local["seq"] not in worker_copies or local.get("reportedSeq") not in worker_copies
             or type(local.get("reportedSeq")) is not int or local["reportedSeq"] < local["seq"]
+            or (reported_sequence != local["seq"] and reported_sequence != max(worker_copies))
             or local["metadataOnly"] is not True):
         return False
     for sequence, signed in signed_copies.items():
