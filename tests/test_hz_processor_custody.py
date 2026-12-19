@@ -5305,14 +5305,18 @@ def test_cancelled_forensic_native_retirement_exact_counts_and_second_restore(ca
                                                                              requested, delivered, count):
     case = cancelled_forensic(requested=requested, delivered=delivered, retirement=True, member_count=count)
     journey = _interrupted_retirement(case, tmp_path, monkeypatch, full_count=True)
-    original = {p.relative_to(case.root): _sha(p.read_bytes()) for p in case.root.rglob("*") if p.is_file()}
+    links,target = _cancelled_forensic_mesh_links(journey)
+    assert len(links)==(2 if delivered==0 else 8)
+    original = {p.relative_to(case.root): _sha(p.read_bytes()) for p in case.root.rglob("*") if not p.is_symlink() and p.is_file()}
     with pytest.raises(ValueError):
         journey.check(opt_in=False)
     preview = journey.check()
     assert preview["interruptedPackage"]["scope"] == case.scope
     assert preview["interruptedPackage"]["object"] == journey.registration["object"]
     assert preview["interruptedPackage"]["proofObject"] == journey.registration["proofObject"]
-    assert {p.relative_to(case.root): _sha(p.read_bytes()) for p in case.root.rglob("*") if p.is_file()} == original
+    assert preview['meshLinks']['count']==len(links)
+    assert all(os.readlink(link).endswith('/'+str(target.relative_to(case.root))) for link in links)
+    assert {p.relative_to(case.root): _sha(p.read_bytes()) for p in case.root.rglob("*") if not p.is_symlink() and p.is_file()} == original
     journey.refresh(2)  # Independent post-ack cloud readback locations/time.
     assert journey.check() == preview
     assert journey.check(preview["plan"]) == preview
@@ -5724,6 +5728,7 @@ def cancelled_forensic_driver(cancelled_forensic, tmp_path, monkeypatch):
 @pytest.mark.parametrize("delivered", [0, 6])
 def test_cancelled_forensic_driver_preview_apply_and_committed_replay(cancelled_forensic_driver, delivered):
     j = cancelled_forensic_driver(delivered=delivered)
+    _cancelled_forensic_mesh_links(j)
     preview = j.driver.run()
     assert preview["mode"] == "preview" and j.driver.state.record is None
     assert j.case.interrupted.exists() and not (j.sub / j.native["JOURNAL"]).exists()
@@ -6041,3 +6046,146 @@ def test_cancelled_forensic_driver_lost_authority_after_detach_retains_exact_sta
     assert (stage / j.case.module.HOLD).exists() and j.driver.state.record is None
     setattr(j.driver.state, authority, True)
     assert j.driver.run(preview["plan"])["mode"] == "removed"
+
+
+def _cancelled_forensic_mesh_links(j):
+    root = j.case.root
+    target = root/'meshes/c2'/('recipe-'+'a'*64)/'constant/polyMesh'
+    target.mkdir(parents=True)
+    shutil.copyfile(j.case.evidence/'openfoam/constant/polyMesh/points',target/'points')
+    # pipeline._link_mesh supplies the base case and each attempted transient.
+    # Absolute container links intentionally do NOT resolve on this host.
+    sources = [root/'cases/c2_u166/constant/polyMesh',*(root/f'cases/c2_u166/transient_a{i}/constant/polyMesh'
+        for i in range(j.case.scope['deliveredAngleCount']+1))]
+    for path in sources:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.symlink_to('/data/airfoilfoam/jobs/'+root.name+'/'+str(target.relative_to(root)),target_is_directory=True)
+    return sources,target
+
+
+@pytest.mark.parametrize('fault',[
+    'foreign-job','relative','dot-alias','double-slash','wrong-condition','bad-recipe','missing-target','target-file',
+    'target-symlink','target-ancestor','source-ancestor','unattempted-index','uniform','nested-target-link',
+    'evidence-link','link-hardlink','mesh-hardlink','link-swap','target-swap',
+])
+def test_cancelled_forensic_mesh_links_reject_every_other_shape(interrupted_retirement,monkeypatch,fault):
+    j = interrupted_retirement
+    links,target = _cancelled_forensic_mesh_links(j)
+    link = links[-1]
+    raw = os.readlink(link)
+    original = j.case.interrupted.read_bytes()
+    def replace(value):
+        link.unlink()
+        link.symlink_to(value)
+    if fault=='foreign-job': replace(raw.replace(j.case.root.name,'00000000-0000-4000-8000-000000000001'))
+    elif fault=='relative': replace('../../../../meshes/c2/recipe-'+'a'*64+'/constant/polyMesh')
+    elif fault=='dot-alias': replace(raw.replace('/meshes/','/meshes/../meshes/'))
+    elif fault=='double-slash': replace(raw.replace('/meshes/','//meshes/'))
+    elif fault=='wrong-condition': replace(raw.replace('/c2/','/c3/'))
+    elif fault=='bad-recipe': replace(raw.replace('recipe-'+'a'*64,'recipe-'+'a'*63))
+    elif fault=='missing-target': shutil.rmtree(target)
+    elif fault=='target-file':
+        shutil.rmtree(target)
+        target.write_bytes(b'not a directory')
+    elif fault in ('target-symlink','target-ancestor','source-ancestor'):
+        path = target if fault=='target-symlink' else target.parent if fault=='target-ancestor' else link.parent
+        kept = path.with_name(path.name+'-original')
+        path.rename(kept)
+        path.symlink_to(kept,target_is_directory=True)
+    elif fault=='unattempted-index':
+        extra = j.case.root/f'cases/c2_u166/transient_a{j.case.scope["deliveredAngleCount"]+1}/constant/polyMesh'
+        extra.parent.mkdir(parents=True)
+        extra.symlink_to(raw)
+    elif fault=='uniform': (link.parent/'uniform').symlink_to(raw)
+    elif fault=='nested-target-link': (target/'nested').symlink_to(target/'points')
+    elif fault=='evidence-link': (j.case.evidence/'openfoam/constant/polyMesh/extra').symlink_to(raw)
+    elif fault=='link-hardlink': os.link(link,j.sub/'linked-symlink',follow_symlinks=False)
+    elif fault=='mesh-hardlink': (j.sub/'linked-mesh').hardlink_to(target/'points')
+    elif fault=='link-swap':
+        readlink = os.readlink
+        def changed(path,*args,**kwargs):
+            value = readlink(path,*args,**kwargs)
+            if path=='': replace(raw)
+            return value
+        monkeypatch.setattr(os,'readlink',changed)
+    elif fault=='target-swap':
+        import contextlib
+        directory = j.native['quarantine_directory']
+        @contextlib.contextmanager
+        def swapped(root,relative,mesh):
+            with directory(root,relative,mesh) as opened:
+                if relative==target.relative_to(root):
+                    target.rename(target.with_name('replaced-polyMesh'))
+                    target.mkdir()
+                yield opened
+        monkeypatch.setitem(j.native['retire'].__globals__,'quarantine_directory',swapped)
+    with pytest.raises((ValueError,OSError)):
+        j.check()
+    assert j.case.interrupted.read_bytes()==original
+    assert not (j.sub/j.native['JOURNAL']).exists()
+
+
+@pytest.mark.parametrize('where',['jobs','owner','mesh-parent','mesh','fd-mount'])
+def test_cancelled_forensic_mesh_links_refuse_same_device_mount_aliases(interrupted_retirement,monkeypatch,where):
+    j = interrupted_retirement
+    _,target = _cancelled_forensic_mesh_links(j)
+    path = {'jobs':j.case.root.parent,'owner':j.case.root,'mesh-parent':target.parent,'mesh':target,'fd-mount':target}[where]
+    original_read = Path.read_text
+    def mount_info(source,*args,**kwargs):
+        if source==Path('/proc/self/mountinfo'):
+            return '1 0 0:1 / / rw - tmpfs tmpfs rw\n'+('' if where=='fd-mount' else
+                '2 1 0:1 /source '+str(path).replace(' ','\\040')+' rw - tmpfs tmpfs rw\n')
+        if where=='fd-mount' and source.parent==Path('/proc/self/fdinfo') and os.readlink('/proc/self/fd/'+source.name)==str(target):
+            return 'mnt_id:\t999999999\n'
+        return original_read(source,*args,**kwargs)
+    monkeypatch.setattr(Path,'read_text',mount_info)
+    with pytest.raises(ValueError,match='mounted quarantine'):
+        j.check()
+    assert j.case.interrupted.exists() and not (j.sub/j.native['JOURNAL']).exists()
+
+
+@pytest.mark.parametrize('boundary',['journal','detached','resumed','partial-unlink'])
+def test_cancelled_forensic_mesh_links_bind_plan_and_detached_recovery(interrupted_retirement,monkeypatch,boundary):
+    j = interrupted_retirement
+    links,target = _cancelled_forensic_mesh_links(j)
+    preview = j.check()
+    detach = j.native['N']['detach']
+    if boundary=='journal':
+        save = j.native['save_journal']
+        def mutate(*args):
+            save(*args)
+            (target/'points').write_bytes(b'changed mesh')
+        with monkeypatch.context() as patch:
+            patch.setitem(j.native['retire'].__globals__,'save_journal',mutate)
+            with pytest.raises(ValueError,match='before detach'): j.check(preview['plan'])
+        source = j.case.root
+    else:
+        def interrupted(root,stage):
+            detach(root,stage)
+            if boundary=='detached':
+                path = stage/links[-1].relative_to(root)
+                path.unlink()
+                path.symlink_to(os.readlink(links[0]) if os.path.lexists(links[0]) else
+                    '/data/airfoilfoam/jobs/'+root.name+'/meshes/c2/recipe-'+'b'*64+'/constant/polyMesh')
+            if boundary=='resumed': raise InterruptedError('after detach')
+        with monkeypatch.context() as patch:
+            patch.setitem(j.native['N'],'detach',interrupted)
+            if boundary=='partial-unlink':
+                remove = shutil.rmtree
+                def partial(path,*args,**kwargs):
+                    if Path(path)==j.sub/j.native['STAGE']:
+                        (Path(path)/target.relative_to(j.case.root)/'points').unlink()
+                        raise InterruptedError('during unlink')
+                    return remove(path,*args,**kwargs)
+                partial.avoids_symlink_attacks = remove.avoids_symlink_attacks
+                patch.setattr(shutil,'rmtree',partial)
+            with pytest.raises((ValueError,OSError)): j.check(preview['plan'])
+        source = j.sub/j.native['STAGE']
+        if boundary=='resumed':
+            j.refresh(2)
+            assert j.check(preview['plan'])==preview
+            assert not source.exists()
+            return
+    assert (source/j.case.scope['evidencePath']/j.case.interrupted.name).is_file()
+    assert (source/j.case.module.HOLD).is_file()
+    with pytest.raises((ValueError,OSError)): j.check(preview['plan'])

@@ -1617,11 +1617,121 @@ def interrupted_angle(root, folders, points, state):
             "archive": archive, "bytes": size, "tar": tar, "members": count}
 
 
-def inventory(root, directories, created_publication=None, interrupted_bundle=None, *, quarantined_paths=None):
+def quarantine_namespace(root, mesh, *, allow_missing=False):
+    volume, job = Path(mesh["volume"]), mesh["job"]
+    require(UUID.fullmatch(job) and type(mesh["lastIndex"]) is int and mesh["lastIndex"] >= 0
+            and root in (volume / "jobs" / job, volume / "submissions" / job / STAGE),
+            "foreign quarantine mesh namespace")
+    # Also reject same-device binds on jobs/submissions and their job ancestor;
+    # the codec's unchanged check already rejects mounts at/below the owner.
+    escapes = {"040": " ", "011": "\t", "012": "\n", "134": chr(92)}
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, separator, _ = line.partition(" - ")
+        fields = left.split()
+        require(separator and len(fields) >= 6, "unreadable quarantine mount identity")
+        mount = Path(re.sub(r"\\(040|011|012|134)", lambda m: escapes[m[1]], fields[4]))
+        require(mount.is_absolute() and not (mount.is_relative_to(root) or
+                (mount != volume and mount.is_relative_to(volume) and root.is_relative_to(mount))),
+                "mounted quarantine path")
+    actual = root.parent if allow_missing and not os.path.lexists(root) else root
+    with quarantine_directory(actual,Path(),mesh):
+        pass
+
+
+def quarantine_stat(value):
+    return [value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
+            value.st_size, value.st_mtime_ns, value.st_ctime_ns]
+
+
+@contextlib.contextmanager
+def quarantine_directory(root, relative, mesh):
+    """Walk every ancestor with openat/NOFOLLOW, retaining the actual handles."""
+    volume = Path(mesh["volume"])
+    require(root.is_absolute() and root.is_relative_to(volume) and not relative.is_absolute()
+            and not set(relative.parts) & {".", ".."}, "unsafe quarantine mesh path")
+    root_parts = root.parts[1:]
+    with contextlib.ExitStack() as opened:
+        def directory(name, parent=None):
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            opened.callback(os.close, fd)
+            return fd
+        fd = directory('/')
+        entries, identities, volume_mount = [], [], None
+        current = Path('/')
+        for part in (*root_parts, *relative.parts):
+            before = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            require(stat.S_ISDIR(before.st_mode), "aliased quarantine mesh ancestor")
+            parent, fd = fd, directory(part, fd)
+            after = os.fstat(fd)
+            require(os.path.samestat(before, after), "quarantine mesh ancestor changed")
+            current /= part
+            mount = [line.split(':',1)[1].strip() for line in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+                     if line.startswith('mnt_id:')]
+            require(len(mount) == 1 and mount[0].isdigit(), "quarantine mesh mount identity unavailable")
+            if current == volume:
+                volume_mount, device = mount[0], after.st_dev
+            if current.is_relative_to(volume):
+                require(volume_mount is not None and mount[0] == volume_mount and after.st_dev == device,
+                        "mounted quarantine mesh ancestor")
+            entries.append((parent,part,after))
+            if current.is_relative_to(root):
+                # The owner's ctime/mtime legitimately change on publication
+                # lock creation and detach. Its device/inode/mode do not.
+                identities.append([str(current.relative_to(root)), *(quarantine_stat(after)[:3]
+                    if current == root else quarantine_stat(after))])
+        yield fd,identities
+        for parent,part,before in entries:
+            require(os.path.samestat(before, os.stat(part, dir_fd=parent, follow_symlinks=False)),
+                    "quarantine mesh ancestor changed")
+
+
+def quarantine_mesh_link(root, path, before, mesh):
+    relative = str(path.relative_to(root))
+    match = re.fullmatch(r'cases/c2_u166/(?:transient_a(0|[1-9][0-9]*)/)?constant/polyMesh', relative)
+    require(match is not None and (match[1] is None or int(match[1]) <= mesh["lastIndex"])
+            and stat.S_ISLNK(before.st_mode) and before.st_nlink == 1, "unapproved quarantine mesh link")
+    with quarantine_directory(root, path.relative_to(root).parent, mesh) as (parent, source_dirs):
+        # O_PATH reads the link itself even if its absolute container target is
+        # dangling on the host or after detach; it never follows that target.
+        fd = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            require(quarantine_stat(os.fstat(fd)) == quarantine_stat(before), "quarantine mesh link changed")
+            raw = os.readlink('', dir_fd=fd)
+            prefix = '/data/airfoilfoam/jobs/'+mesh["job"]+'/meshes/c2/'
+            require(re.fullmatch(re.escape(prefix)+r'recipe-[a-f0-9]{64}/constant/polyMesh',raw) is not None,
+                    "foreign quarantine mesh target")
+            target = Path(raw).relative_to('/data/airfoilfoam/jobs/'+mesh["job"])
+            with quarantine_directory(root, target, mesh) as (_, target_dirs):
+                require(quarantine_stat(os.stat(path.name,dir_fd=parent,follow_symlinks=False)) == quarantine_stat(before)
+                        and quarantine_stat(os.fstat(fd)) == quarantine_stat(before), "quarantine mesh link changed")
+                return [relative,raw,quarantine_stat(before),source_dirs,target_dirs]
+        finally:
+            os.close(fd)
+
+
+def quarantine_mesh_digest(root, path, before, mesh):
+    with quarantine_directory(root, path.relative_to(root).parent, mesh) as (parent, _):
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as stream:
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                    and quarantine_stat(os.fstat(stream.fileno())) == quarantine_stat(before), "quarantine mesh file changed")
+            sha, size = hashlib.sha256(), 0
+            while block := stream.read(1024 * 1024):
+                size += len(block)
+                sha.update(block)
+            require(size == before.st_size and quarantine_stat(os.fstat(stream.fileno())) == quarantine_stat(before)
+                    and quarantine_stat(os.stat(path.name,dir_fd=parent,follow_symlinks=False)) == quarantine_stat(before),
+                    "quarantine mesh bytes changed")
+            return [sha.hexdigest(),size]
+
+
+def inventory(root, directories, created_publication=None, interrupted_bundle=None, *, quarantined_paths=None,
+              quarantine_mesh=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
     fingerprint = hashlib.sha256()
+    mesh_links = []
     def classify(directory):
         nonlocal total, files
         with os.scandir(directory) as stream:
@@ -1641,8 +1751,13 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                                            st.st_size, st.st_mtime_ns, st.st_ctime_ns]).encode())
                 require(st.st_dev == root_device, "foreign mount")
                 if quarantined_paths is not None:
-                    require(not stat.S_ISLNK(st.st_mode)
-                            and (not stat.S_ISREG(st.st_mode) or st.st_nlink == 1), "linked or mounted quarantine workspace")
+                    require(not stat.S_ISREG(st.st_mode) or st.st_nlink == 1, "linked or mounted quarantine workspace")
+                    if stat.S_ISLNK(st.st_mode):
+                        require(quarantine_mesh is not None, "linked or mounted quarantine workspace")
+                        mesh_links.append(quarantine_mesh_link(root,path,st,quarantine_mesh))
+                        files += 1
+                        total += st.st_blocks * 512
+                        continue
                 if stat.S_ISLNK(st.st_mode):
                     require(name in ("polyMesh", "uniform") and st.st_nlink == 1, "unknown link")
                     raw = Path(os.readlink(path))
@@ -1663,6 +1778,8 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                     classify(path)
                 else:
                     require(stat.S_ISREG(st.st_mode), "non-regular workspace entry")
+                    if quarantine_mesh is not None and path.is_relative_to(root / 'meshes'):
+                        fingerprint.update(encode(quarantine_mesh_digest(root,path,st,quarantine_mesh)).encode())
                     files += 1
                     if st.st_nlink > 1:
                         key = (st.st_dev, st.st_ino, st.st_nlink)
@@ -1673,11 +1790,19 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
     root_device = root.lstat().st_dev
     if quarantined_paths is not None:
         forensic_codec()["_no_mounts"](root)
+    if quarantine_mesh is not None:
+        require(quarantined_paths is not None, "mesh exception requires quarantine authority")
+        quarantine_namespace(root,quarantine_mesh)
     classify(root)
+    if quarantine_mesh is not None:
+        quarantine_namespace(root,quarantine_mesh)
     require(seen == directories, "additional evidence directory")
     require(all(count == key[2] for key, count in links.items()), "shared continuation files")
-    return {"files": files, "allocatedBytes": total + root.lstat().st_blocks * 512,
-            "inventory": fingerprint.hexdigest()}
+    result = {"files": files, "allocatedBytes": total + root.lstat().st_blocks * 512,
+              "inventory": fingerprint.hexdigest()}
+    if mesh_links:
+        result['meshLinks'] = {'count':len(mesh_links),'sha256':digest(mesh_links)}
+    return result
 
 
 def position(volume, job):
@@ -1728,13 +1853,21 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             "invalid or active execution")
     interrupted = None
     codec = None
+    mesh_context = None
     if interrupted_package is not None:
         require(not allow_interrupted and sibling is None and engine == "failed", "interrupted retirement ownership")
         interrupted = interrupted_binding([[job, assignment_signature]], interrupted_package)
         require(len(points) == interrupted["registration"]["deliveredCaseCount"], "interrupted delivered count differs")
         codec = forensic_codec()
+        mesh_context = {"volume":str(volume),"job":job,
+                        "lastIndex":interrupted["registration"]["scope"]["deliveredAngleCount"]}
     root, sub = position(volume, job)
     stage, journal = sub / STAGE, sub / JOURNAL
+    if interrupted is not None:
+        # Check both namespaces before opening any owner lock, journal or raw
+        # proof. A same-filesystem bind on jobs/submissions is still an alias.
+        quarantine_namespace(root,mesh_context,allow_missing=True)
+        quarantine_namespace(stage,mesh_context,allow_missing=True)
     with contextlib.ExitStack() as locks:
         locks.enter_context(N["locked"](sub / ".submission.lock"))
         read = N["stable_read"]
@@ -1757,6 +1890,8 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             require(current["job"] == job and current["authority"] == source and current["basis"] == RELEASE,
                     "different pending retirement")
         if os.path.lexists(root):
+            if interrupted is not None:
+                quarantine_namespace(root,mesh_context)
             owner = root.lstat()
             require(not os.path.lexists(stage) and root.resolve(strict=True) == root and root.is_dir()
                     and owner.st_dev == sub.stat().st_dev, "unsafe owner")
@@ -1830,7 +1965,8 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     last = root / "cases" / abort["case"] / ("a" + str(abort["index"])) / "evidence"
                     folders.add(last)
                     bundle = last / "engine_evidence.tar.zst"
-            plan = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths)
+            plan = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths,
+                             quarantine_mesh=mesh_context)
             if quarantine is not None:
                 plan["interruptedPackage"] = quarantine
             if abort:
@@ -1869,6 +2005,12 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     saved["createdPublicationLock"] = created_publication
                 save_journal(journal, saved)
             verify_locks(root)
+            if interrupted is not None:
+                final = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths,
+                                  quarantine_mesh=mesh_context)
+                require(all(final[k] == current[k] for k in final), "quarantine workspace changed before detach")
+                verify_locks(root)
+                require(os.path.samestat(owner, root.lstat()) and lease(), "lost worker ownership before detach")
             N["detach"](root, stage)
             detached_here = True
             require(os.path.samestat(owner, stage.lstat()), "detached owner")
@@ -1878,21 +2020,25 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             return current
         require(current["plan"] == expected and not os.path.lexists(root) and lease(), "changed retirement")
         if os.path.lexists(stage):
-            if interrupted is not None and not detached_here:
-                # A fresh call must authenticate a detached stage again. A stage
-                # detached by THIS call retains its already checked native locks.
-                # Partially unlinked forensic stages remain held for diagnosis.
+            if interrupted is not None:
+                # Authenticate even a stage detached by THIS call, before its
+                # first unlink. Absolute mesh links retain the original job ID;
+                # their targets are mapped into this exact staged owner. Never
+                # follow their now-dangling container paths. Partial stages hold.
+                quarantine_namespace(stage,mesh_context)
                 stage_owner = stage.lstat()
-                stage_locks = {}
-                for name in (".execute.lock", ".publication.lock"):
-                    locks.enter_context(N["locked"](stage / name))
-                    stage_locks[name] = lock_stat(stage / name)
+                stage_locks = owned_locks if detached_here else {}
+                if not detached_here:
+                    for name in (".execute.lock", ".publication.lock"):
+                        locks.enter_context(N["locked"](stage / name))
+                        stage_locks[name] = lock_stat(stage / name)
                 bound = codec["validate_retirement"](stage, interrupted_package, job=job,
                         signature=assignment_signature, solver=N["SOLVER"])
                 require(interrupted_plan(bound) == current["interruptedPackage"], "detached quarantine differs")
                 folder_set = {p.parent for p in stage.glob("cases/*/*/evidence/evidence_manifest.json")}
                 actual = inventory(stage, folder_set, created_publication,
-                        quarantined_paths={stage / codec["HOLD"], stage / bound["originalTmpPath"]})
+                        quarantined_paths={stage / codec["HOLD"], stage / bound["originalTmpPath"]},
+                        quarantine_mesh=mesh_context)
                 require(all(actual[k] == current[k] for k in actual), "detached workspace changed")
                 require(os.path.samestat(stage_owner, stage.lstat()) and all(
                         os.path.samestat(before, lock_stat(stage / name)) for name, before in stage_locks.items()),
