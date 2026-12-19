@@ -62,6 +62,66 @@ async function localSubmissionReady(
   );
 }
 
+/** Release only the exact reservation which never reached the engine call.
+ *
+ * A queued global-admission timeout is deterministic pre-engine backpressure.
+ * Keeping its intent would make the next tick observe a job that this caller
+ * never started, while deleting an intent after an engine call could lose
+ * uncertain ownership. The job row and intent token are locked together so a
+ * retry can claim the same assignment only after this release commits. */
+async function releaseUnstartedSubmissionIntent(
+  db: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  token: string,
+): Promise<boolean> {
+  let released = false;
+  await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DB;
+    await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+    const [owned] = await tx.execute(sql`
+      SELECT job.id
+      FROM sim_jobs job
+      JOIN progressive_worker_submission_intents intent ON intent.sim_job_id = job.id
+      WHERE job.id = ${envelope.scope.executionId}::uuid
+        AND intent.token = ${token}::uuid
+        AND intent.assignment_signature = ${envelope.contentSignature}
+        AND job.status = 'pending'
+        AND job.engine_state = 'submitting'
+        AND job.engine_job_id IS NULL
+        AND job.request_payload->>'remoteSolver' = 'true'
+        AND job.request_payload#>>'{remoteProgressiveExecution,contentSignature}' = ${envelope.contentSignature}
+      FOR UPDATE OF job, intent
+    `);
+    if (!owned) return;
+    const [deleted] = await tx.execute(sql`
+      DELETE FROM progressive_worker_submission_intents
+      WHERE sim_job_id = ${envelope.scope.executionId}::uuid
+        AND token = ${token}::uuid
+        AND assignment_signature = ${envelope.contentSignature}
+      RETURNING sim_job_id
+    `);
+    if (!deleted) return;
+    const [cleared] = await tx.execute(sql`
+      UPDATE sim_jobs
+      SET engine_state = NULL, "updatedAt" = clock_timestamp()
+      WHERE id = ${envelope.scope.executionId}::uuid
+        AND status = 'pending'
+        AND engine_state = 'submitting'
+        AND engine_job_id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM progressive_worker_submission_intents intent
+          WHERE intent.sim_job_id = sim_jobs.id
+        )
+      RETURNING id
+    `);
+    if (!cleared)
+      throw new Error("Unstarted progressive submission changed during admission release");
+    released = true;
+  });
+  return released;
+}
+
 export async function submitProgressiveRemoteJob(
   db: DB,
   engine: EngineClient,
@@ -286,7 +346,21 @@ export async function submitProgressiveRemoteJob(
       },
     },
   );
-  if (submitted.kind === "denied" || submitted.kind === "check_failed")
+  if (submitted.kind === "check_failed") {
+    try {
+      if (await releaseUnstartedSubmissionIntent(db, envelope, token))
+        return { kind: "waiting", reason: submitted.error };
+    } catch {
+      // Retain the exact intent when its release cannot be proven. The next
+      // reconciliation pass owns that durable reservation instead of risking
+      // a duplicate engine submission.
+    }
+    return {
+      kind: "observe",
+      reason: `${submitted.error}; the exact submission reservation is retained`,
+    };
+  }
+  if (submitted.kind === "denied")
     return { kind: "stop_required", reason: submitted.error };
   if (submitted.kind === "operation_error") {
     const message =
