@@ -588,6 +588,18 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, te
              AND j.strip_report#>>'{{workerRetirement,basis}}'='{RELEASE}'
              AND j.strip_report#>>'{{workerRetirement,status}}'='removed'
              AND j.strip_report#>>'{{workerRetirement,state}}'='removed'))"""
+    if not terminal_failed:
+        terminal_strip = "true"
+    elif hub:
+        # The closed-progressive receipt belongs to the HZ owner. Hub has no
+        # copy of it; admit only the unstripped Hub row with no alternate
+        # retention receipt that could authorize a different mode.
+        terminal_strip = """NOT COALESCE(j.strip_report ?| ARRAY[
+            'closedProgressiveFiles','closedProgressiveSiblingFiles','closedWorkingFileRead',
+            'historicalRawFiles','terminalRanks','postCloseRanks','closedProcessorFileRead',
+            'closedProgressiveScan','workerRetirement'],false)"""
+    else:
+        terminal_strip = "j.strip_report#>>'{closedProgressiveFiles,complete}'='true' AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' IS NULL"
     ref = "o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'"
     count_guard = terminal_failed_attempt_guard() if terminal_failed else "j.completed_cases>0"
     if interrupted is not None:
@@ -612,7 +624,7 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, te
         AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines x WHERE x.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM solver_evidence_orphan_quarantines x WHERE x.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.engine_job_id=j.id::text AND a.sim_job_id IS DISTINCT FROM j.id)
-        AND ({"true" if not terminal_failed else "j.strip_report#>>'{closedProgressiveFiles,complete}'='true' AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' IS NULL"})
+        AND ({terminal_strip})
         AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND (
              a.engine_job_id IS DISTINCT FROM j.id::text OR a.status IS DISTINCT FROM 'failed'
              OR a.valid_for_polar IS NOT FALSE OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)

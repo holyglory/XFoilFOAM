@@ -10939,17 +10939,34 @@ def test_cancelled_v1_terminal_failed_point_is_opt_in_and_keeps_scoped_checkpoin
                                 "scripts/deploy/retire-cancelled-delivered-hz.py"))
     pair = [["e07a1045-dfa6-4b93-b06a-67498a801328", "a" * 64]]
     ordinary = module["locked_sql"](pair, True)
-    terminal = module["locked_sql"](pair, True, terminal_failed=True)
+    hub_terminal = module["locked_sql"](pair, True, terminal_failed=True)
+    hz_terminal = module["locked_sql"](pair, False, terminal_failed=True)
     assert "j.completed_cases>0" in ordinary
-    assert "j.total_cases>j.completed_cases" in terminal
-    assert "=j.completed_cases+1" in terminal
-    assert "j.strip_report#>>'{closedProgressiveFiles,complete}'='true'" in terminal
-    assert "j.status='cancelled' AND j.engine_state='cancelled'" in terminal
-    assert "progressive_cfd_budget_extensions" in terminal
-    assert "FOR UPDATE OF j SKIP LOCKED" in terminal
-    assert "LOCK TABLE" not in terminal.upper()
+    assert "j.total_cases>j.completed_cases" in hub_terminal
+    assert "=j.completed_cases+1" in hub_terminal
+    assert "j.strip_report#>>'{closedProgressiveFiles,complete}'='true'" not in hub_terminal
+    assert "NOT COALESCE(j.strip_report ?| ARRAY[" in hub_terminal
+    for key in ("closedProgressiveFiles", "closedProgressiveSiblingFiles", "closedWorkingFileRead",
+                "historicalRawFiles", "terminalRanks", "postCloseRanks", "closedProcessorFileRead",
+                "closedProgressiveScan", "workerRetirement"):
+        assert f"'{key}'" in hub_terminal
+    assert "d.content_signature=c.signature" in hub_terminal
+    assert "j.status='cancelled' AND j.engine_state='cancelled'" in hub_terminal
+    assert "j.strip_report#>>'{closedProgressiveFiles,complete}'='true'" in hz_terminal
+    assert "j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' IS NULL" in hz_terminal
+    assert "i.assignment_signature=c.signature" in hz_terminal
+    assert "j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'=c.signature" in hz_terminal
+    assert "NOT EXISTS (SELECT FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)" in hz_terminal
+    assert "progressive_cfd_budget_extensions" in hz_terminal
+    assert "FOR UPDATE OF j SKIP LOCKED" in hz_terminal
+    assert "LOCK TABLE" not in hub_terminal.upper() and "LOCK TABLE" not in hz_terminal.upper()
     assert "j.completed_cases=(SELECT count(*) FROM result_attempts" in ordinary
     assert "j.total_cases>j.completed_cases" not in ordinary
+    assert "j.completed_cases+1" not in ordinary
+    assert "j.strip_report#>>'{closedProgressiveFiles,complete}'='true'" not in ordinary
+    for hub in (True, False):
+        assert "'attempt'," in module["points_sql"](pair, hub, terminal_failed=True)
+        assert "'attempt'," not in module["points_sql"](pair, hub)
     assert "resolve_progressive_report" in module["terminal_report_sql"](pair, True)
     assert "FOR SHARE OF j,latest,b,m NOWAIT" in module["terminal_report_sql"](pair, True)
     assert module["complete_inventory"](
