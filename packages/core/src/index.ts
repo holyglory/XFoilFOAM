@@ -23,6 +23,7 @@ export * from "./no-shedding-certificate";
 export * from "./aperiodic-mean-certificate";
 export * from "./precalc-recovery-policy";
 export * from "./gcs-resumable-url";
+export * from "./frame-image-custody";
 export * from "./remote-hub-url";
 export * from "./progressive-scheduling";
 export * from "./progressive-curve-metrics";

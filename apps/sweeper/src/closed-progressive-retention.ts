@@ -3,8 +3,9 @@ import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-ch
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { EngineError } from "@aerodb/engine-client";
-import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
+import { canonicalRemoteHubBaseUrl, frameImageSource, type FrameImageCustodyReceipt, type FrameImageObject } from "@aerodb/core";
 import {
+  analysisContentHash,
   canonicalAnalysisJson,
   registeredWorkerArchiveOwner,
   verifyProgressiveEvidenceCustodyReceipt,
@@ -64,8 +65,22 @@ export interface ClosedProgressiveManifest {
   receiptHmac?: string;
   historicalRaw?: HistoricalReceipt;
   keepMedia?: KeptImage[];
+  /** Separate custody for frame_image evidence excluded from the engine bundle.
+   * This is a retention proof field and never changes evidence_manifest.json. */
+  frameImages?: ClosedProgressiveFrameImage[];
   regime?: "urans";
 }
+
+export type ClosedProgressiveFrameImage = {
+  artifactId: string;
+  path: string;
+  sha256: string;
+  byteSize: number;
+  manifestSha256: string;
+  field: string;
+  frameIndex: number;
+  object: FrameImageObject;
+};
 
 export type ClosedProgressiveNativeOwner = { jobs: [string, string]; job: [string, string]; lock: [string, string] };
 export type VerifiedArchiveRestore = {
@@ -292,6 +307,7 @@ export async function assertWorkingPathsUnreferenced(
   db: DB,
   id: string,
   paths: readonly string[],
+  allowedFramePaths: readonly string[] = [],
 ) {
   if (!paths.length) return;
   if (
@@ -306,11 +322,18 @@ export async function assertWorkingPathsUnreferenced(
   // with thousands of fields. Bind the path list once instead of expanding
   // four independent lists of SQL parameters.
   const keys = sql`(SELECT key FROM planned)`;
+  const frameExclusion = allowedFramePaths.length
+    ? sql`AND NOT (kind='frame_image' AND storage_key IN (${sql.join(
+        allowedFramePaths.map((path) => sql`${"jobs/" + id + "/" + path}`),
+        sql`, `,
+      )}))`
+    : sql``;
   const [row] =
     await db.execute(sql`WITH planned AS MATERIALIZED (
       SELECT ${"jobs/" + id + "/"}::text || path AS key FROM jsonb_array_elements_text(${JSON.stringify(paths)}::jsonb) AS files(path)
     ) SELECT EXISTS (SELECT 1 FROM result_media WHERE storage_key IN ${keys})
-    OR EXISTS(SELECT 1 FROM solver_evidence_artifacts WHERE storage_key IN ${keys})
+    OR EXISTS(SELECT 1 FROM solver_evidence_artifacts WHERE storage_key IN ${keys}
+      ${frameExclusion})
     OR EXISTS(SELECT 1 FROM field_render_cache WHERE storage_key IN ${keys})
     OR EXISTS(SELECT 1 FROM remote_asset_references WHERE local_storage_key IN ${keys} OR cached_storage_key IN ${keys}) AS referenced`);
   if (row?.referenced !== false)
@@ -883,6 +906,104 @@ function pointImages(
   return kept;
 }
 
+/** Resolve the HZ frame catalog against separate immutable custody receipts.
+ * Hub result rows are intentionally absent from this query: the HZ artifact,
+ * its original manifest and the registered worker point are the source of
+ * truth for a separately stored frame. */
+async function frameImageProofs(
+  db: DB,
+  jobId: string,
+  custody: FrameImageCustodyReceipt[] | undefined,
+) {
+  if (custody === undefined) return new Map<string, ClosedProgressiveFrameImage[]>();
+  const rows = await db.execute(sql`SELECT artifact.id,artifact.result_attempt_id,artifact.storage_key,
+    artifact.sha256,artifact.byte_size,artifact.mime_type,artifact.field,artifact.role,artifact.metadata,
+    manifest.sha256 AS manifest_sha256
+    FROM solver_evidence_artifacts artifact
+    JOIN solver_evidence_artifacts manifest ON manifest.result_attempt_id=artifact.result_attempt_id
+      AND manifest.result_id=artifact.result_id AND manifest.engine_job_id=${jobId} AND manifest.kind='manifest'
+    WHERE artifact.engine_job_id=${jobId} AND artifact.kind='frame_image'
+    ORDER BY artifact.result_attempt_id,artifact.id`);
+  const receipts = new Map(custody.map((receipt) => [receipt.source.artifactId, receipt]));
+  const used = new Set<string>();
+  const grouped = new Map<string, ClosedProgressiveFrameImage[]>();
+  const missing: { byteSize: number }[] = [];
+  let bytes = 0;
+  for (const row of rows) {
+    const receipt = receipts.get(String(row.id));
+    const metadata = row.metadata as Record<string, unknown> | null;
+    const frameIndex = Number(metadata?.frameIndex);
+    if (!receipt) {
+      missing.push({ byteSize: Number(row.byte_size) });
+      continue;
+    }
+    used.add(String(row.id));
+    const source = frameImageSource(receipt.source);
+    if (receipt.sourceSha256 !== analysisContentHash(source))
+      throw Error(`registered-frame-protection-gap: frame image source receipt hash differs; artifact=${row.id}`);
+    const expected = {
+      executionId: jobId,
+      artifactId: String(row.id),
+      remoteAttemptId: String(row.result_attempt_id),
+      path: String(row.storage_key),
+      sha256: String(row.sha256),
+      byteSize: Number(row.byte_size),
+      mimeType: "image/png" as const,
+      manifestSha256: String(row.manifest_sha256),
+      field: String(row.field),
+      frameIndex,
+    };
+    if (source.executionId !== expected.executionId || source.artifactId !== expected.artifactId ||
+        source.remoteAttemptId !== expected.remoteAttemptId || source.path !== expected.path ||
+        source.sha256 !== expected.sha256 || source.byteSize !== expected.byteSize ||
+        source.mimeType !== expected.mimeType || source.manifestSha256 !== expected.manifestSha256 ||
+        source.field !== expected.field || source.frameIndex !== expected.frameIndex ||
+        row.mime_type !== "image/png" || row.role !== "frame_image")
+      throw Error(`registered-frame-protection-gap: frame image custody identity differs; artifact=${row.id}`);
+    if (receipt.object.sha256 !== source.sha256 || receipt.object.byteSize !== source.byteSize || receipt.object.mimeType !== "image/png")
+      throw Error(`registered-frame-protection-gap: frame image cloud object differs; artifact=${row.id}`);
+    const path = source.path.slice(`jobs/${jobId}/`.length);
+    const compact: ClosedProgressiveFrameImage = {
+      artifactId: source.artifactId,
+      path,
+      sha256: source.sha256,
+      byteSize: source.byteSize,
+      manifestSha256: source.manifestSha256,
+      field: source.field,
+      frameIndex: source.frameIndex,
+      object: receipt.object,
+    };
+    bytes += compact.byteSize;
+    if (bytes > 512 * 1024 * 1024) throw Error("registered-frame-protection-gap: frame custody exceeds the bounded per-job byte budget");
+    const list = grouped.get(String(row.result_attempt_id)) ?? [];
+    list.push(compact);
+    grouped.set(String(row.result_attempt_id), list);
+  }
+  if (missing.length) {
+    throw Error(`registered-frame-protection-gap: registered artifact is outside authenticated bundle members; ${JSON.stringify({
+      version: 1,
+      artifacts: missing.length,
+      byteSize: missing.reduce((total, entry) => total + entry.byteSize, 0),
+      kinds: { frame_image: missing.length },
+      reasons: { "excluded-from-bundle": missing.length },
+    })}`);
+  }
+  if (used.size !== receipts.size)
+    throw Error("registered-frame-protection-gap: custody includes a frame artifact outside the exact HZ job");
+  return grouped;
+}
+
+async function loadFrameImageCustodyReceipts(db: DB, jobId: string): Promise<FrameImageCustodyReceipt[]> {
+  const rows = await db.execute(sql`SELECT source_sha256,source,object_identity
+    FROM registered_worker_frame_images WHERE execution_id=${jobId}::uuid ORDER BY remote_frame_artifact_id`);
+  return rows.map((row) => ({
+    version: 1 as const,
+    sourceSha256: String(row.source_sha256),
+    source: frameImageSource(row.source),
+    object: row.object_identity as FrameImageObject,
+  }));
+}
+
 async function proofs(
   db: DB,
   jobId: string,
@@ -890,6 +1011,7 @@ async function proofs(
   historical?: Map<string, HistoricalReceipt>,
   inspectImages = false,
   automatic = false,
+  frameCustody?: FrameImageCustodyReceipt[],
 ) {
   const prefix = `jobs/${jobId}/`;
   const [unprotected] = await db.execute(sql`SELECT EXISTS (
@@ -965,6 +1087,7 @@ async function proofs(
   if (automatic) inspectImages = media.length > 0 || rows.every((r) => r.regime === "urans");
   if (inspectImages && !media.length && (historical || rows.some((r) => r.regime !== "urans")))
     throw Error("The named job has no registered instantaneous PNGs");
+  const frameProofs = await frameImageProofs(db, jobId, frameCustody);
   const archives: Archive[] = rows.map((row) => {
     const signed = row.receipt as {
       receipt?: ProgressiveEvidenceCustodyReceipt;
@@ -1046,6 +1169,7 @@ async function proofs(
           historicalRaw: c,
           ...(row.regime === "urans" ? { regime: "urans" as const } : {}),
           ...(inspectImages ? { keepMedia: kept } : {}),
+          ...(frameProofs.has(String(row.id)) ? { frameImages: frameProofs.get(String(row.id)) } : {}),
         },
       };
     }
@@ -1117,6 +1241,7 @@ async function proofs(
         directory,
         catalogSha256: row.catalog_sha,
         ...(inspectImages ? { keepMedia: kept } : {}),
+        ...(frameProofs.has(String(row.id)) ? { frameImages: frameProofs.get(String(row.id)) } : {}),
         ...(inspectImages && row.regime === "urans" ? { regime: "urans" as const } : {}),
         manifestSha256: receipt.remote.manifestSha256,
         manifestByteSize: receipt.remote.manifestByteSize,
@@ -1437,6 +1562,8 @@ type ClosedProgressiveOptions = {
     expectedMediaSha256?: string;
     expectedPlan?: string;
     signal?: AbortSignal;
+    frameCustody?: FrameImageCustodyReceipt[];
+    prepareFrameCustody?: (job: string, signal: AbortSignal) => Promise<FrameImageCustodyReceipt[]>;
 };
 
 function matchesEvidencePins(options: ClosedProgressiveOptions, saved: {scientificSha256?: unknown; mediaSha256?: unknown}) {
@@ -2566,6 +2693,11 @@ export async function closedProgressiveJob(
     return closedTerminalRankScratch(db, engine, id, options);
   }
   const { now, ageMs, timeoutMs } = options;
+  let frameCustody = options.prepareFrameCustody
+    ? await options.prepareFrameCustody(id, options.signal ?? AbortSignal.timeout(20 * 60_000))
+    : options.frameCustody;
+  if (frameCustody === undefined && options.automatic)
+    frameCustody = await loadFrameImageCustodyReceipts(db, id);
   if (options.registerCompletedRead && (!options.inspect || !options.verifyCompleted || !options.expectedPlan))
     throw Error("Working-file registration requires an exact completed read-only replay");
   const verifyNative = options.automatic || options.registerCompletedRead;
@@ -2627,7 +2759,7 @@ export async function closedProgressiveJob(
           (completedSibling.registeredTerminalPromiseSha256 ?? null) !== stopSha256))
         throw Error("Completed startup sibling receipt differs from the signed evidence or owner");
     }
-    return {...await proofs(tx, id, media, historical, options.keepMedia, options.automatic), completedSibling};
+    return {...await proofs(tx, id, media, historical, options.keepMedia, options.automatic, frameCustody), completedSibling};
   });
   const restoreSignal = options.signal ?? AbortSignal.timeout(20 * 60_000);
   const ordinaryAssignment = verifyNative ? await assertOrdinaryRegisteredCustody(db,id,restoreSignal) : undefined;
@@ -2745,7 +2877,7 @@ export async function closedProgressiveJob(
     throw Error("Completed startup sibling scientific evidence changed");
   let mediaSha256: string | undefined;
   if (!historical && (keptImages || verifyNative))
-    await assertWorkingPathsUnreferenced(db, id, plan.workingPaths ?? []);
+    await assertWorkingPathsUnreferenced(db, id, plan.workingPaths ?? [], frameCustody?.map((receipt) => receipt.source.path.slice(`jobs/${id}/`.length)) ?? []);
   if (keptImages) {
     mediaSha256 = await readKeptMedia(
       id,
@@ -2938,11 +3070,11 @@ export async function closedProgressiveJob(
           AND ${eligible(now, ageMs, options.expectedPlan, media, false, options.preserveSolver,
             options.preserveSolver ? hubStop : undefined, proofForReadback.kind === "automatic")}`);
         if (!ready) throw Error("Job has active ownership during completed scientific readback");
-        const fresh = await proofs(tx, id, media, undefined, options.keepMedia, proofForReadback.kind === "automatic");
+        const fresh = await proofs(tx, id, media, undefined, options.keepMedia, proofForReadback.kind === "automatic", frameCustody);
         if (fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
             JSON.stringify(fresh.archives) !== JSON.stringify(source.archives))
           throw Error("Closed job custody changed during completed scientific readback");
-        await assertWorkingPathsUnreferenced(tx, id, plan.workingPaths!);
+        await assertWorkingPathsUnreferenced(tx, id, plan.workingPaths!, frameCustody?.map((receipt) => receipt.source.path.slice(`jobs/${id}/`.length)) ?? []);
         return completedScientificPoints(tx, id, fresh.instance, fresh.archives.map(a => a.point), proofForReadback);
       });
       if (canonicalAnalysisJson(freshScience) !== canonicalAnalysisJson(scienceForReadback))
@@ -3007,9 +3139,9 @@ export async function closedProgressiveJob(
       if (local?.historical !== false || local.assignment !== ordinaryAssignment)
         throw Error("Registered retention owner changed before removal");
     }
-    const fresh = await proofs(tx, id, media, historical, options.keepMedia, options.automatic);
+    const fresh = await proofs(tx, id, media, historical, options.keepMedia, options.automatic, frameCustody);
     if ((keptImages || options.automatic) && !historical)
-      await assertWorkingPathsUnreferenced(tx, id, plan.workingPaths!);
+      await assertWorkingPathsUnreferenced(tx, id, plan.workingPaths!, frameCustody?.map((receipt) => receipt.source.path.slice(`jobs/${id}/`.length)) ?? []);
     options.signal?.throwIfAborted();
     if (
       fresh.base !== source.base ||
@@ -3398,6 +3530,7 @@ async function deferAutomaticFiles(db: DB, id: string, reason: string) {
 export async function stripClosedProgressiveJobs(
   db: DB, engine: ClosedProgressiveBackend, now: Date, ageMs: number, limit: number, timeoutMs: number,
   stop?: AbortSignal,
+  prepareFrameCustody?: (job: string, signal: AbortSignal) => Promise<FrameImageCustodyReceipt[]>,
 ) {
   if (limit <= 0 || stop?.aborted) return 0;
   const deadline = AbortSignal.timeout(20 * 60_000);
@@ -3427,7 +3560,8 @@ export async function stripClosedProgressiveJobs(
         if (automatic && await confirmAutomaticFiles(db,engine,id,receipt,now,ageMs,timeoutMs,signal)) completed++;
         continue;
       }
-      const result = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic});
+      const result = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic,
+        ...(prepareFrameCustody ? {prepareFrameCustody} : {})});
       if (!result.settled) {
         if (automatic) await deferAutomaticFiles(db,id,"owner-changed");
         continue;

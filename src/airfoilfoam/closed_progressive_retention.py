@@ -315,6 +315,25 @@ def _checked_point_manifest(root, rel, proof, reported, declared, data, stored_s
     members = {(item["path"], item["byteSize"], item["sha256"]) for item in manifest["files"]}
     member_paths = {path for path, _, _ in members}
     excluded = {_relative(part) for part in manifest.get("bundleExcludes", [])} | {PurePosixPath("frames")}
+    frame_entries = {}
+    for entry in proof.get("frameImages", []):
+        _require(isinstance(entry, dict), "invalid separate frame custody entry")
+        path = _relative(entry.get("path"))
+        _require(path.is_relative_to(rel / "frames") and path not in frame_entries and
+                 entry.get("manifestSha256") == proof["manifestSha256"] and
+                 re.fullmatch(r"[a-f0-9]{64}", entry.get("sha256", "")) and
+                 type(entry.get("byteSize")) is int and entry["byteSize"] > 0 and
+                 entry.get("sha256") == next((sha for kind, name, size, sha in reported
+                                               if kind == "frame_image" and rel / name == path and size == entry["byteSize"]), None),
+                 "separate frame custody does not match the registered frame artifact")
+        obj = entry.get("object")
+        _require(isinstance(obj, dict) and obj.get("backend") == "gcs" and
+                 re.fullmatch(r"[1-9][0-9]{0,19}", obj.get("generation", "")) and
+                 obj.get("objectKey") == "worker-frame-images/v1/sha256/" + entry["sha256"][:2] + "/" + entry["sha256"] and
+                 obj.get("mimeType") == "image/png" and obj.get("sha256") == entry["sha256"] and
+                 obj.get("byteSize") == entry["byteSize"] and re.fullmatch(r"[A-Za-z0-9+/]{6}==", obj.get("crc32c", "")),
+                 "separate frame custody object is not an immutable PNG generation")
+        frame_entries[path] = entry
     gaps = []
     for kind, name, size, sha in sorted(reported):
         if kind == "manifest":
@@ -331,6 +350,9 @@ def _checked_point_manifest(root, rel, proof, reported, declared, data, stored_s
                 # readability of bytes deliberately absent from its bundle.
                 # Neither local frame copies nor a same-looking rendered image
                 # grant independent immutable custody for a registered frame.
+                full = rel / _relative(name)
+                if kind == "frame_image" and full in frame_entries:
+                    continue
                 explicit = any(_relative(name).is_relative_to(_relative(d)) for d in manifest.get("bundleExcludes", []))
                 gaps.append((kind, size, "excluded-from-bundle" if explicit else "unsupported-frame-custody"))
     if gaps:
@@ -343,6 +365,8 @@ def _checked_point_manifest(root, rel, proof, reported, declared, data, stored_s
         code = "registered-frame-protection-gap" if set(kinds) == {"frame_image"} else "registered-artifact-protection-gap"
         raise JobRetentionRefused(code + ": registered artifact is outside authenticated bundle members; " +
                                   json.dumps(detail, sort_keys=True, separators=(",", ":")))
+    _require(set(frame_entries) == {rel / name for kind, name, _, _ in reported if kind == "frame_image"},
+             "separate frame custody does not cover the exact registered frame set")
     _require(_case_path(root.name, manifest["casePath"], case) == case, "unowned manifest case")
     post = _case_path(root.name, manifest["postPath"], case)
     if proof.get("regime") == "urans":
@@ -360,10 +384,17 @@ _RAW_DIRS = {"openfoam", "time_directories", "VTK"}
 
 
 def _checked_job_tree(root, protected, authenticated, urans_solvers, historical_dirs=(), preserve_solver=None,
-                      startup_case=None):
+                      startup_case=None, authorized_frames=None):
     """Apply the same source, media, continuation and case-ownership checks to both stock operations."""
     check_media = protected is not None
     protected = protected or {}
+    authorized_frames = authorized_frames or {}
+    frame_dirs = set()
+    for name in authorized_frames:
+        parent = PurePosixPath(name).parent
+        while "frames" in parent.parts:
+            frame_dirs.add(parent.as_posix())
+            parent = parent.parent
     owned_cases = {case for case, _, _ in authenticated.values()}
     owned_solvers = {solver for _, solver, _ in authenticated.values()}
     walked_solvers = urans_solvers | ({preserve_solver} if preserve_solver is not None else set())
@@ -420,10 +451,16 @@ def _checked_job_tree(root, protected, authenticated, urans_solvers, historical_
                              actual.parts[-2:] == ("constant", "polyMesh") and lexical == actual and actual.is_dir(),
                              "unverified shared-mesh link")
         if any(part in {"images", "frames", "scaled_media", "custom_renders"} for part in relative.parts):
-            _require(all((relative / name).as_posix() in protected for name in names), "unaccounted local media remains")
-            if protected:
-                _require(relative.as_posix() in protected_dirs and
-                         all((relative / name).as_posix() in protected_dirs for name in dirs), "unknown media directory")
+            if "frames" in relative.parts:
+                _require(all((relative / name).as_posix() in authorized_frames for name in names) and
+                         relative.as_posix() in frame_dirs and
+                         all((relative / name).as_posix() in frame_dirs for name in dirs),
+                         "unaccounted local frame remains")
+            else:
+                _require(all((relative / name).as_posix() in protected for name in names), "unaccounted local media remains")
+                if protected:
+                    _require(relative.as_posix() in protected_dirs and
+                             all((relative / name).as_posix() in protected_dirs for name in dirs), "unknown media directory")
         for name in names:
             _require(not (folder / name).is_symlink(), "unaccounted file symlink")
             if check_media or historical_dirs:
@@ -433,7 +470,9 @@ def _checked_job_tree(root, protected, authenticated, urans_solvers, historical_
                      and (name != "engine_evidence.tar.zst" or relative in historical_dirs and name in names),
                      "local package or forensic evidence remains")
             _require(not name.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg", ".mp4",
-                     ".webm", ".mov", ".avi", ".tiff", ".tif")) or (relative / name).as_posix() in protected, "local media remains")
+                     ".webm", ".mov", ".avi", ".tiff", ".tif")) or
+                     (relative / name).as_posix() in protected or (relative / name).as_posix() in authorized_frames,
+                     "local media remains")
         yield folder, relative, dirs, names
 
 
@@ -668,7 +707,8 @@ def _preserved_solver_tree(root, directory, linked_case=None, *, startup_only=Fa
             **witness}
 
 
-def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=None, *, startup_only=False):
+def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=None, *, startup_only=False,
+               frames_may_be_absent=False):
     expected = {str(_relative(p["directory"])): p for p in proofs}
     _require(expected and len(expected) == len(proofs), "empty or duplicate evidence identity")
     declared = {} if kept is not None else None
@@ -679,6 +719,19 @@ def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=N
     found = set()
     if kept is not None:
         kept.update(_kept_images(root, proofs, declared))
+    frame_files = {}
+    for proof in proofs:
+        for entry in proof.get("frameImages", []):
+            path = _relative(entry["path"])
+            _require(path not in frame_files and path.is_relative_to(_relative(proof["directory"]) / "frames"),
+                     "ambiguous separate frame path")
+            frame_files[path.as_posix()] = (entry["byteSize"], entry["sha256"])
+    frame_dirs = set()
+    for name in frame_files:
+        parent = PurePosixPath(name).parent
+        while "frames" in parent.parts:
+            frame_dirs.add(parent.as_posix())
+            parent = parent.parent
     # Authenticate the point/solver mapping before admitting its dense
     # processor and time directories. All filesystem entries are still checked.
     authenticated = {key: _local_manifest(root, root / key, expected[key], reported[key], readbacks,
@@ -701,12 +754,14 @@ def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=N
     protected_identities = {(entry["byteSize"], entry["sha256"]) for entry, _ in protected.values()}
     candidates = {}
     for folder, relative, dirs, names in _checked_job_tree(root, kept, authenticated, urans_solvers,
-                                                         preserve_solver=keep_root, startup_case=startup_case):
+                                                         preserve_solver=keep_root, startup_case=startup_case,
+                                                         authorized_frames=frame_files):
         if folder.name != "evidence" and "evidence_manifest.json" not in names:
             continue
         key = relative.as_posix()
         _require(key in expected and "evidence_manifest.json" in names, "unowned evidence directory")
-        _require(all(d == "scaled_media" and (relative / d).as_posix() in protected_dirs for d in dirs)
+        _require(all((d == "scaled_media" and (relative / d).as_posix() in protected_dirs) or
+                     (d == "frames" and (relative / d).as_posix() in frame_dirs) for d in dirs)
                  and set(names) == {"evidence_manifest.json", "brokered_hub_binding.database.json",
                  "brokered_local_reclaim.intent.json", "brokered_local_reclaim.json"}, "extra local evidence remains")
         found.add(key)
@@ -728,6 +783,16 @@ def _inventory(root, proofs, readbacks, kept=None, preserved=None, linked_case=N
                 continue
             if _size_and_sha256(path) == (info.st_size, member["sha256"]):
                 candidates[path] = (member["sha256"], info)
+    for name, (size, checksum) in frame_files.items():
+        path = root / name
+        if not path.exists() or path.is_symlink():
+            _require(frames_may_be_absent, "registered frame image disappeared before reclaim")
+            continue
+        st = path.lstat()
+        _require(st.st_nlink == 1 and stat.S_ISREG(st.st_mode) and st.st_size == size and
+                 _size_and_sha256(path) == (size, checksum) and _same_file(path, st),
+                 "separate frame image bytes differ from registered custody")
+        candidates[path] = (checksum, st)
     _require(found == set(expected), "expected evidence directory missing")
     if keep_root is not None:
         _require(all(path.relative_to(root).parts[:3] not in (keep_root.parts, startup_case.parts if startup_case else ())
@@ -941,16 +1006,18 @@ def reclaim_closed_progressive_files(job_root: Path, proofs: list[dict], expecte
             kept = {} if keep_requested else None
             samples={}
             preserved = {"directory": preserve_solver} if preserve_solver is not None else None
-            def inventory(keep, original=None):
+            def inventory(keep, original=None, frames_may_be_absent=False):
                 return (_historical_inventory(job_root, proofs, authenticated, keep, intent_file.exists(), samples)
                         if historic else _inventory(job_root, proofs, authenticated, keep, original, linked_case,
-                                                    startup_only=startup_only))
+                                                    startup_only=startup_only, frames_may_be_absent=frames_may_be_absent))
             files = inventory(kept, preserved)
             kept_rows = [entry for entry, _ in (kept or {}).values()]
             current = {path.relative_to(job_root).as_posix(): [sha, st.st_size] for path, (sha, st) in files.items()}
             rows = stored["files"] if stored is not None else [[name, *current[name]] for name in sorted(current)]
             if not historic:
-                _require(all(_ordinary_working_copy(row[0]) for row in rows),
+                frame_paths = {path.relative_to(job_root).as_posix()
+                               for path in files if "frames" in path.relative_to(job_root).parts}
+                _require(all(_ordinary_working_copy(row[0]) or row[0] in frame_paths for row in rows),
                          "ordinary plan contains cache, raw, forensic or unsupported working paths")
             fingerprint = [proofs, rows, kept_rows] if keep_requested else [proofs, rows]
             if preserved is not None:
@@ -1051,7 +1118,7 @@ def reclaim_closed_progressive_files(job_root: Path, proofs: list[dict], expecte
             if kept is not None:
                 after = {}
                 retained_after = {"directory": preserve_solver} if preserved is not None else None
-                _require(not inventory(after, retained_after) and retained_after == preserved and
+                _require(not inventory(after, retained_after, frames_may_be_absent=True) and retained_after == preserved and
                          [entry for entry, _ in after.values()] == kept_rows and
                          all(_same_file(job_root / name, st) for name, (_, st) in kept.items()),
                          "retained media or working-file set changed during reclaim")

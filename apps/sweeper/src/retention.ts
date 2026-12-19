@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { stripClosedProgressiveJobs as stripVerifiedClosedJobs, type ClosedProgressiveBackend } from "./closed-progressive-retention";
 import { configuredDeploymentRole } from "./config";
 import { RetentionFiles } from "./retention-files";
+import { prepareClosedFrameImageCustody } from "./worker-retirement";
 import { DISK_PRESSURE_CANCELLATION_MARKER } from "./disk-admission";
 
 export const DEFAULT_STRIP_MIN_AGE_MS = 30 * 60 * 1000;
@@ -223,7 +224,10 @@ export async function stripTerminalJobs(
   const fileMaintenance = options.fileMaintenance ?? native;
   const backend = options.closedProgressiveBackend ?? (configuredDeploymentRole() === "remote-solver" ? native : undefined);
   const progressiveStripped = backend
-    ? await stripVerifiedClosedJobs(db,backend,now,config.stripMinAgeMs,config.stripMaxPerTick,queryTimeoutMs,options.signal)
+    ? await stripVerifiedClosedJobs(db,backend,now,config.stripMinAgeMs,config.stripMaxPerTick,queryTimeoutMs,options.signal,
+        configuredDeploymentRole() === "remote-solver"
+          ? (job, signal) => prepareClosedFrameImageCustody(db, job, options.mediaDir ?? process.env.MEDIA_DIR ?? "/data/airfoilfoam", signal)
+          : undefined)
     : 0;
   const remainingStripMax = config.stripMaxPerTick - progressiveStripped;
   if (remainingStripMax <= 0) return progressiveStripped;

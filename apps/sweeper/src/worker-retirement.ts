@@ -47,6 +47,10 @@ import {
 import { configuredDeploymentRole } from "./config";
 import { assertRegisteredCheckpointReleased } from "./registered-retention-owner";
 import { FileRetentionHold, RetentionFiles } from "./retention-files";
+import {
+  prepareWorkerRetirementFrameImages,
+  type WorkerRetirementFrameImageRow,
+} from "./frame-image-custody-client";
 
 const sha = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -114,6 +118,27 @@ type RecordState = {
       });
   binding: string;
 };
+
+/** Prepare every separately stored HZ frame for the ordinary automatic
+ * retention lane. A missing Hub frame row is acceptable; the local artifact,
+ * its manifest and registered worker point are the exact source inventory. */
+export async function prepareClosedFrameImageCustody(
+  db: DB,
+  job: string,
+  volume: string,
+  signal: AbortSignal,
+) {
+  const rows = await db.execute<WorkerRetirementFrameImageRow>(sql`SELECT id,result_id,result_attempt_id,
+    storage_key,mime_type,sha256,byte_size,engine_case_slug,aoa_deg,field,role,metadata
+    FROM solver_evidence_artifacts WHERE engine_job_id=${job} AND kind='frame_image' ORDER BY id`);
+  if (!rows.length) return [];
+  const prepared = await prepareWorkerRetirementFrameImages(db, job, {
+    rows,
+    transfer: {mediaRoot: volume},
+    signal,
+  });
+  return prepared.map((entry) => entry.receipt);
+}
 
 function authentic(value: Receipt, job: string) {
   return (
@@ -677,6 +702,7 @@ async function retireClosedWorkerJobInternal(
         expectedMediaSha256: saved.mediaSha256,
         expectedNativeOwner: fileProof?.owner,
         expectedRestoreSha256: saved.automaticVerification?.restoreSha256,
+        prepareFrameCustody: (id, frameSignal) => prepareClosedFrameImageCustody(db, id, options.volume, frameSignal),
       },
     );
     if (

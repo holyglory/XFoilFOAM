@@ -5,7 +5,9 @@ import { expect } from "vitest";
 
 /** Cloud transport only: the production store performs hashing, full stream
  * consumption, exact decimal pinning, and create-only retry verification. */
-export function originalMediaCloudFixture() {
+export function originalMediaCloudFixture(
+  expectedBuckets: readonly string[] = ["isolated-original-media"],
+) {
   const generation = "9007199254740993123";
   const objects = new Map<
     string,
@@ -21,7 +23,7 @@ export function originalMediaCloudFixture() {
   const pins: string[] = [];
   const storage = {
     bucket(bucket: string) {
-      expect(bucket).toBe("isolated-original-media");
+      expect(expectedBuckets).toContain(bucket);
       return {
         async upload(path: string, options: Record<string, any>) {
           expect(options.preconditionOpts).toEqual({ ifGenerationMatch: 0 });
