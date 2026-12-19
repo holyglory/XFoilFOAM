@@ -21,8 +21,13 @@ BASIS = "cancelled-historical-working-files-v1"
 INTENT = "cancelled_historical_working_files.intent.json"
 DONE = "cancelled_historical_working_files.complete.json"
 SHA = re.compile(r"[a-f0-9]{64}\Z")
-DEPENDENCIES = ('closed_progressive_retention.py', 'evidence_store.py', 'evidence_runtime.py')
+DEPENDENCIES = ('__init__.py', 'closed_progressive_retention.py', 'evidence_runtime.py', 'evidence_store.py',
+                'force_coefficient_files.py', 'retention.py', 'config.py')
 COMMIT_SECONDS = 5
+RETENTION_CONTAINER = 'hz-solver2-sweeper-1'
+RETENTION_PYTHON = '/opt/airfoilfoam-retention/bin/python'
+RETENTION_VOLUME = 'hz-solver2_results'
+RETENTION_MOUNT = '/data/airfoilfoam'
 
 
 def relations(hub):
@@ -878,8 +883,9 @@ def native(root, engine, proofs, authority, expected=None, dependencies=None, lo
 
 NATIVE_ERROR_CODES = frozenset({
     'execution_lock_changed', 'historical_proof_rejected', 'lock_busy', 'missing_path',
-    'native_timeout', 'permission_denied', 'proof_deadline', 'proof_interrupted',
-    'publication_lock_changed', 'publication_lock_race',
+    'native_proof_refused', 'native_timeout', 'permission_denied', 'proof_deadline',
+    'proof_interrupted', 'publication_lock_changed', 'publication_lock_race',
+    'verifier_changed', 'verifier_unavailable',
 })
 
 
@@ -903,7 +909,7 @@ def native_error_code(error):
         return 'proof_deadline'
     if 'interrupted' in reason:
         return 'proof_interrupted'
-    return 'historical_proof_rejected'
+    return 'native_proof_refused'
 
 
 def require_native_result(response):
@@ -927,20 +933,48 @@ def remote(n, code, dependencies, pairs, hub, plans):
             require(job not in n['N']['in_use'](n['VOLUME']), 'historical execution in use')
             proofs = match(job, assignment, hub[job], worker[job])
             root, sub = n['position'](n['VOLUME'], job)
-            mount = subprocess.check_output(['docker','inspect','--format',
-                '{{range .Mounts}}{{if eq .Destination "/data/airfoilfoam"}}{{.Source}}{{end}}{{end}}',
-                'hz-solver2-worker-1'], text=True).strip()
-            require(mount == str(n['VOLUME']), 'historical worker volume changed')
+            try:
+                inspect_format = '{{.State.Running}}|{{range .Mounts}}{{if eq .Destination "' + RETENTION_MOUNT + '"}}'
+                inspect_format += '{{.Type}}|{{.Name}}|{{.Source}}|{{.RW}}{{end}}{{end}}'
+                mount = subprocess.check_output(['docker', 'inspect', '--format', inspect_format, RETENTION_CONTAINER],
+                    text=True).strip()
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError('historical native verifier_unavailable') from None
+            require(mount == f'true|volume|{RETENTION_VOLUME}|{n["VOLUME"]}|true',
+                    'historical sweeper volume changed')
             # The native child owns execute/publication locks itself. Losing
             # its observer cannot expose a still-running unlink to a writer.
             with n['N']['locked'](sub / '.submission.lock'):
                 require(n['N']['stable_read'](sub / '.submission-accepted.json', job)['state'] == 'accepted', 'acceptance missing')
                 require(n['N']['stable_read'](sub / '.submission-cancelled.json', job)['state'] == 'cancelled', 'cancellation missing')
                 authority = digest([BASIS, job, assignment, hub[job], worker[job], dependencies, hashlib.sha256(code.encode()).hexdigest()])
-                boot = """import json,sys
+                boot = """import hashlib,json,stat,sys
 from pathlib import Path
+q=json.loads(sys.stdin.readline())
+verifier_files=('__init__.py','closed_progressive_retention.py','evidence_runtime.py','evidence_store.py',
+ 'force_coefficient_files.py','retention.py','config.py')
+def verifier_error(code):
+ print(json.dumps({'op':'error','code':code}),flush=True)
+ raise SystemExit(1)
+try:
+ source_root=Path('/app/src')
+ package=source_root/'airfoilfoam'
+ if source_root.resolve(strict=True)!=source_root or not package.is_dir():verifier_error('verifier_unavailable')
+ if set(q.get('dependencies',{}))!=set(verifier_files):verifier_error('verifier_changed')
+ for name in verifier_files:
+  path=package/name
+  try:st=path.lstat()
+  except FileNotFoundError:verifier_error('verifier_unavailable')
+  if path.resolve(strict=True)!=path or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:verifier_error('verifier_changed')
+  if hashlib.sha256(path.read_bytes()).hexdigest()!=q['dependencies'][name]:verifier_error('verifier_changed')
+except SystemExit:
+ raise
+except FileNotFoundError:
+ verifier_error('verifier_unavailable')
+except Exception:
+ verifier_error('verifier_unavailable')
 sys.path.insert(0,'/app/src')
-q=json.loads(sys.stdin.readline());m={};exec(q['code'],m)
+m={};exec(q['code'],m)
 lease=[0]
 def guard(plan):
  started=m['time'].monotonic()
@@ -964,8 +998,12 @@ except Exception as error:
                 payload = dict(code=code, root='/data/airfoilfoam/jobs/' + job, engine=worker[job][0],
                                proofs=proofs, authority=authority, expected=plans[job] if plans is not None else None,
                                dependencies=dependencies, locks=identities)
-                cmd = ['docker', 'exec', '-i', 'hz-solver2-worker-1', 'python', '-IB', '-c', boot]
-                with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                cmd = ['docker', 'exec', '-i', '-w', '/app', RETENTION_CONTAINER, RETENTION_PYTHON, '-IB', '-c', boot]
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                except OSError:
+                    raise ValueError('historical native verifier_unavailable') from None
+                with proc:
                     try:
                         proc.stdin.write((encode(payload)+'\n').encode()); proc.stdin.flush()
                         response = read_line(proc.stdout, time.monotonic()+125)
@@ -978,7 +1016,7 @@ except Exception as error:
                             auth = dict(job=job, assignment=assignment, paths=[r[0] for r in response['plan']['workingFiles']],
                                         hubAuthority=authority, epoch=n['N']['CURRENT'], generation=n['GENERATION'],
                                         promise=hub[job][2], solver=source['solver_id'], instance=source['source_instance_id'])
-                            auth_cmd = ['docker','exec','-i','-w','/app','hz-solver2-sweeper-1','node','--import','tsx','--input-type=module','-e',WORKER_AUTHORITY]
+                            auth_cmd = ['docker','exec','-i','-w','/app',RETENTION_CONTAINER,'node','--import','tsx','--input-type=module','-e',WORKER_AUTHORITY]
                             checked = subprocess.run(auth_cmd,input=encode(auth),text=True,stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL,timeout=60,check=True)
                             require(json.loads(checked.stdout) == dict(assignment=assignment,unreferenced=True), 'historical registered owner differs')

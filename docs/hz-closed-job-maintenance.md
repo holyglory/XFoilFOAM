@@ -182,6 +182,8 @@ The read-only proof bypasses the local copy at the original file URL and verifie
 
 For cancelled historical working-file custody, preview remains fully read-only even when the source has no `.publication.lock`. Apply takes the existing execution lock, creates a missing publication lock with exclusive no-follow creation, records its exact identity for replay, and keeps the short final ownership fence through the unlink and receipt update. A lock race or identity change refuses the operation.
 
+The native historical verifier runs in the sweeper container's pinned retention Python on the shared read-write named volume. It hashes the fixed `/app/src` verifier and its local dependencies before import; unavailable, changed, and refused proofs return bounded diagnostic codes.
+
 ### Reading a retired working file at its original URL
 
 The HZ engine file route checks the live volume first. For a missing time field, postprocessing file, or solver log in a completed ordinary closed-file plan, the file gateway can reopen the exact member from its bound archive. The Node media route uses its existing engine fallback. The source job, file path, byte size and SHA-256 must all match the retired native inventory. The archived member is verified before the response starts. Native byte ranges use the same verified file.

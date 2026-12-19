@@ -7230,7 +7230,8 @@ def test_cancelled_historical_native_refuses_guard_time_replacement(cancelled_hi
     assert not (p['root'] / p['h']['DONE']).exists()
 
 
-@pytest.mark.parametrize('fault', [None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired'])
+@pytest.mark.parametrize('fault', [None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired',
+                                   'verifier-unavailable'])
 def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_job, monkeypatch, capsys, fault):
     """Real native archive/lock/unlink process, with only external transports stubbed.
 
@@ -7281,8 +7282,9 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
         DEVNULL = subprocess.DEVNULL
         PIPE = subprocess.PIPE
         @staticmethod
-        def check_output(*_, **__):
-            return str(root.parent.parent)
+        def check_output(command, **__):
+            assert command[-1] == h['RETENTION_CONTAINER']
+            return f"true|volume|{h['RETENTION_VOLUME']}|{root.parent.parent}|true"
         @staticmethod
         def run(command, **kwargs):
             assert command[-1] == h['WORKER_AUTHORITY']
@@ -7293,8 +7295,16 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
             return subprocess.CompletedProcess(command, 0, json.dumps(dict(assignment=p['assignment'], unreferenced=True)))
         @staticmethod
         def Popen(command, **kwargs):
+            native_processes.append(command)
             assert command[:3] == ['docker', 'exec', '-i']
-            boot = command[-1].replace("sys.path.insert(0,'/app/src')", 'sys.path.insert(0,' + repr(str(repo / 'src')) + ')')
+            assert command[3:6] == ['-w', '/app', h['RETENTION_CONTAINER']]
+            assert command[6:9] == [h['RETENTION_PYTHON'], '-IB', '-c']
+            boot = command[-1]
+            source_path = repr(str(repo / 'src'))
+            boot = boot.replace("Path('/app/src')", 'Path(' + source_path + ')')
+            if fault == 'verifier-unavailable' and len(native_processes) > 1:
+                boot = boot.replace('Path(' + source_path + ')', "Path('/missing/historical-retention-verifier')")
+            boot = boot.replace("sys.path.insert(0,'/app/src')", 'sys.path.insert(0,' + repr(str(repo / 'src')) + ')')
             process = subprocess.Popen([sys.executable, '-IB', '-c', boot], **kwargs)
             process.stdin = MountedInput(process.stdin)
             return process
@@ -7302,6 +7312,7 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     monkeypatch.setitem(globals_, 'snapshot', lambda *_, **__: ({p['job']: copy.deepcopy(p['worker'])}, {}))
     real_read = h['read_line']
     real_monotonic = time.monotonic
+    native_processes = []
     monkeypatch.setitem(globals_, 'time', SimpleNamespace(monotonic=lambda: real_monotonic()+clock_shift[0]))
     if fault == 'missing-publication':
         (root / '.publication.lock').unlink()
@@ -7329,9 +7340,10 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     if fault == 'missing-publication':
         assert not (root / '.publication.lock').exists()
     events.clear()
-    if fault in {'denied', 'hub-gone', 'late-reference', 'expired'}:
+    if fault in {'denied', 'hub-gone', 'late-reference', 'expired', 'verifier-unavailable'}:
         reason = {'denied':'hub authority not affirmed', 'hub-gone':'proof interrupted',
-                  'late-reference':'working path acquired', 'expired':'commit lease expired'}[fault]
+                  'late-reference':'working path acquired', 'expired':'commit lease expired',
+                  'verifier-unavailable':'historical native verifier_unavailable'}[fault]
         with pytest.raises(ValueError, match=reason):
             invoke({p['job']: preview})
         assert all(path.exists() for path in p['working'])
