@@ -158,6 +158,55 @@ overrides. The parent owns deployment, real Google/HZ validation and any bulk
 transfer. `docs/worker-original-media-retirement-preflight.sql` is a proposed
 exact-job read-only diagnostic for the parent; it does not prove remote custody.
 
+Successful ordinary URANS retirement also recognizes one narrowly proven
+foamToVTK export below its authenticated `transient_aN/VTK`. The complete tree
+must contain exactly the series, one time-index VTM, its internal VTU, its
+boundary VTM, and the airfoil/inlet/outlet VTP files. The internal VTU and series
+must match the independently restored `vtk_window` members byte for byte.
+Both indexes must name those exact files and repeat the same one of the two
+observed patch orders: airfoil/inlet/outlet or inlet/outlet/airfoil. The internal
+dataset must remain first. Other permutations and disagreement between the
+indexes hold the case; every named patch still requires exact mesh topology.
+Patch XML must agree on case time/index, contain valid finite arrays, and match
+the points and polygon topology of all five authenticated static polyMesh
+inputs. Every exported field must have a nonempty authenticated member at that
+same exact saved time. The authenticated `uniform/time` dictionary independently
+binds its time and index; the exact time must lie inside the retained window.
+Settled URANS (`unsteady: false`) uses this same proof.
+The saved value must be the exact `.18g` spelling of its finite double, and
+the directory/header name must be its `.12g`, `.15g`, `.16g` or `.17g` spelling.
+Series time must independently be the double's `.8g` or `.12g` value. XML TimeValue must
+match that same saved double at its declared Float32/Float64 precision, and
+collection comments must match `.6g`. There is no numeric tolerance.
+Mesh neighbour lists may contain only the interior entries, or exactly one entry
+per face with a nonnegative interior prefix and a complete `-1` boundary suffix.
+The first boundary face must match all contiguous authenticated patch ranges;
+owners must cover every face with valid cell labels. Interior sentinels, other
+negative labels, mismatched counts, gaps, overlaps and incomplete suffixes hold.
+
+Only those two unused indexes and three redundant boundary conversions become
+derived scratch; the native fields and mesh remain backed by their unchanged
+canonical bundle. The seven live path/size/SHA identities enter the physical
+retirement plan, and v2 journals seal file content as well as inode metadata for
+live and detached rechecks. Existing jobs and legacy journals retain v1 behavior;
+old readers refuse v2 before removing anything. No manifest, media pointer,
+archive generation, schema or permission changes.
+
+Declarations, entities, processing instructions, extra XML comments and CDATA
+are rejected before XML parsing; the parser also bounds depth and node count.
+The data-only mesh/time reader does not evaluate OpenFOAM directives. The current
+proof accepts ASCII mesh/time dictionaries and ASCII or uncompressed inline
+base64 VTK arrays. Multiple frames, moving mesh, unknown fields, unsupported
+encodings, missing/excluded inputs, mismatched identities or any extra export
+file hold the job. Partial and legacy retirement gain no new authority.
+
+Projected production inventories and XML prefixes alone do not prove these
+conditions. If an actual export cannot satisfy them, preserve it. A possible
+follow-up is separate immutable custody of the five noncanonical files, with
+individual exact hashes/sizes, attempt/manifest ownership, pinned object
+generations and fresh independent restore, without rewriting the canonical
+evidence or calling a boundary conversion an original field.
+
 ## Focused validation
 
 The governed `original-media-custody` graph uses a disposable PostgreSQL database,

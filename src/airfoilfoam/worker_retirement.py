@@ -28,6 +28,7 @@ from .automatic_retention import inode, manifest_identity, named_owner, regular_
 from .closed_progressive_retention import _case_path, _point_media, reclaim_closed_progressive_files
 from .evidence_store import manifest_bundle_member_set_sha256
 from .retention import JobRetentionRefused
+from .worker_retirement_vtk import verified_transient_vtk
 
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -385,6 +386,13 @@ def _scientific(root, packet):
                         (receipt["remote"]["storedSha256"], receipt["remote"]["storedByteSize"]),
                         "signed archive attempt or readback differs")
                 archive_attempts.add(source["remoteResultAttemptId"])
+                if success and not rans:
+                    exports = verified_transient_vtk(root, key, manifest)
+                    for name, identities in exports.items():
+                        require(name not in copies, "overlapping VTK scratch authority")
+                        copies[name] = identities
+                    if exports:
+                        copies["vtkContentSealed"] = True
                 media = _point_media(root.name, Path(key), attempt.get("images"), attempt.get("mean_images"),
                                      attempt.get("video"), True)
                 for (_, kind, _), path in media.items():
@@ -478,7 +486,7 @@ def _restored_extra(entry, path, st, copies):
         return (st.st_size, digest.hexdigest()) in identities
 
 
-def _entries(root, *, detached=False, copies=None):
+def _entries(root, *, detached=False, copies=None, content=False):
     """Pin each inode. Directory times change during the removal of its children."""
     device = root.lstat().st_dev
     stack = [(root, "")]
@@ -518,6 +526,16 @@ def _entries(root, *, detached=False, copies=None):
                                     _restored_extra(child, path, st, copies),
                                     "unidentified job output")
                     key.extend([st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+                    if content and stat.S_ISREG(st.st_mode):
+                        with os.fdopen(os.open(child.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                            held = os.fstat(stream.fileno())
+                            require(os.path.samestat(held, st) and held.st_size == st.st_size, "sealed file changed")
+                            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                            after = child.stat(follow_symlinks=False)
+                            require(os.path.samestat(st, after) and st.st_size == after.st_size and
+                                    st.st_mtime_ns == after.st_mtime_ns and st.st_ctime_ns == after.st_ctime_ns,
+                                    "sealed file content changed")
+                        key.append(digest)
                     files += 1
                 require(len(fingerprints) < _MAX_ENTRIES, "working tree exceeds retirement limit")
                 fingerprints.add(hashlib.sha256(_encode(key)).digest())
@@ -525,11 +543,11 @@ def _entries(root, *, detached=False, copies=None):
     return fingerprints, files, allocated + root.lstat().st_blocks * 512
 
 
-def _seal(job, owner, ordinary, fence, files, allocated, records):
+def _seal(job, owner, ordinary, fence, files, allocated, records, *, content=False):
     # No force history, solver payload or names are copied to the journal. Only
     # fixed-size file identities and optional immutable media authority are
     # retained to resume a partial unlink.
-    body = _encode([1, job, owner, ordinary, fence, files, allocated]) + b"\n" + b"".join(sorted(records))
+    body = _encode([2 if content else 1, job, owner, ordinary, fence, files, allocated]) + b"\n" + b"".join(sorted(records))
     return {"version": 1, "job": job, "plan": hashlib.sha256(body).hexdigest(),
             "files": files, "allocatedBytes": allocated, "status": "planned"}, body
 
@@ -597,20 +615,21 @@ def _read_journal(path, plan, job, owner, ordinary, fence):
             "retirement journal changed")
     header, data = body.split(b"\n", 1)
     meta = json.loads(header)
-    require(len(meta) == 7 and meta[:5] == [1, job, owner, ordinary, fence] and len(data) % 32 == 0,
+    require(len(meta) == 7 and type(meta[0]) is int and meta[0] in (1, 2) and
+            meta[1:5] == [job, owner, ordinary, fence] and len(data) % 32 == 0,
             "retirement authority changed")
-    return {data[i:i+32] for i in range(0, len(data), 32)}, meta[5], meta[6]
+    return {data[i:i+32] for i in range(0, len(data), 32)}, meta[5], meta[6], meta[0] == 2
 
 
 def _finish(root, staged, journal, packet, fence):
     require(not os.path.lexists(root) and inode(root.parent) == packet["owner"]["jobs"], "execution returned")
     if os.path.lexists(staged):
-        records, files, size = _read_journal(journal, packet["plan"], root.name, packet["owner"],
+        records, files, size, content = _read_journal(journal, packet["plan"], root.name, packet["owner"],
                                              _authority(packet), fence)
         require(files == packet["files"] and size == packet["allocatedBytes"] and
                 staged.resolve(strict=True) == staged and staged.is_dir() and
                 inode(staged) == packet["owner"]["job"], "detached owner changed")
-        remaining, _, _ = _entries(staged, detached=True)
+        remaining, _, _ = _entries(staged, detached=True, content=content)
         require(remaining <= records and shutil.rmtree.avoids_symlink_attacks, "unverified file after detach")
         require(inode(staged) == packet["owner"]["job"], "detached tree replaced")
         shutil.rmtree(staged)
@@ -659,10 +678,11 @@ def retire(volume, packet):
                 "unclassified job content")
         with named_owner(root, owner, True), _lock(root / ".publication.lock"):
             copies = _scientific(root, packet)
-            records, files, size = _entries(root, copies=copies)
+            content = bool(copies and copies.get("vtkContentSealed"))
+            records, files, size = _entries(root, copies=copies, content=content)
             if copies and "mediaAuthority" in copies:
                 records.add(copies["mediaAuthority"])
-            result, body = _seal(job, owner, authority, fence, files, size, records)
+            result, body = _seal(job, owner, authority, fence, files, size, records, content=content)
             require(inode(root) == owner["job"] and inode(root / ".execute.lock") == owner["lock"] and
                     inode(root.parent) == owner["jobs"] and _fence(submission, job, allowed) == fence,
                     "retirement owner changed")

@@ -6052,6 +6052,170 @@ def test_worker_retirement_log_ownership_uses_exact_restored_angle_and_content(t
                                  else raw + b"x" if fault == "size" else raw)
 
 
+def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_format="16g", time_kind="Float32", series_format=None,
+                                   index_order=None, neighbour_format=None):
+    """A complete seven-file export backed by real archive members, not suffixes."""
+    import struct
+    import math
+    value, index = (("0.0459919559966567512", "296430") if time_format in {"12g", "17g"} else
+                    ("1.52644822211456899", "76125") if time_format == "15g" else
+                    ("600.245785206681717", "76125"))
+    saved = float(value)
+    time = format(saved, "." + time_format)
+    frame = f"{solver.name}_{index}"
+    vertices = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+    faces = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
+    patches = {"airfoil": faces[:1], "inlet": faces[1:2], "outlet": faces[2:]}
+    owners, neighbours, interior = [0] * 4, [], 0
+    if neighbour_format in {"full", "compact-two"}:
+        # Two actual tetrahedra share the first face; six boundary faces follow.
+        vertices.append((0, 0, -1))
+        faces = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3), (0, 4, 1), (1, 4, 2), (2, 4, 0)]
+        patches = {"airfoil": faces[1:3], "inlet": faces[3:5], "outlet": faces[5:]}
+        owners, neighbours, interior = [0, 0, 0, 0, 1, 1, 1], [1], 1
+        if neighbour_format == "full":
+            neighbours += [-1] * 6
+    order = ("inlet", "outlet", "airfoil") if index_order == "inlet-first" else tuple(patches)
+    fields = {"U": 3, "p": 1, "k": 1, "nut": 1, "omega": 1, "yPlus": 1}
+    if fault == "unbacked-field":
+        fields["T"] = 1
+
+    def array(name, values, width=1, kind="Float32"):
+        if encoding == "ascii":
+            body = " ".join(map(str, values))
+            wire = "ascii"
+        else:
+            code = {"Float32": "f", "Float64": "d", "Int64": "q", "UInt8": "B"}[kind]
+            payload = struct.pack("<" + str(len(values)) + code, *values)
+            header = struct.pack("<Q", len(payload))
+            body = (base64.b64encode(header + payload).decode() if encoding == "binary" else
+                    base64.b64encode(header).decode() + base64.b64encode(payload).decode())
+            wire = "binary"
+        return (f"<DataArray type='{kind}' Name='{name}' NumberOfComponents='{width}' "
+                f"NumberOfTuples='{len(values) // width}' format='{wire}'>{body}</DataArray>")
+
+    time_value = math.nextafter(saved, math.inf) if fault == "near-float64-time" else saved
+    if fault == "rounded-float64-time":
+        time_value = float(time)
+    time_data = "<FieldData>" + array("TimeValue", [time_value], kind=time_kind) + "</FieldData>"
+    def xml(kind, identity, body):
+        return ("<?xml version='1.0'?>\n<!-- " + identity + " -->\n" +
+                f"<VTKFile type='{kind}' version='{'1.0' if kind == 'vtkMultiBlockDataSet' else '0.1'}' "
+                "byte_order='LittleEndian' header_type='UInt64'>" + body + "</VTKFile>\n").encode()
+
+    def collection(prefix, internal=False):
+        body = "<vtkMultiBlockDataSet>"
+        if internal:
+            body += f"<DataSet name='internal' file='{frame}/internal.vtu' />"
+        body += "<Block name='boundary'>" + "".join(
+            f"<DataSet name='{name}' file='{prefix}boundary/{name}.vtp' />" for name in order)
+        return xml("vtkMultiBlockDataSet", f"time='{format(saved, '.6g')}'", body + "</Block></vtkMultiBlockDataSet>" + time_data)
+
+    vtk = {f"{frame}.vtm": collection(frame + "/", True), f"{frame}/boundary.vtm": collection("")}
+    series_time = float(format(saved, "." + (series_format or ("12g" if time_format == "12g" else "8g"))))
+    if fault == "near-series":
+        series_time = math.nextafter(series_time, math.inf)
+    vtk[f"{solver.name}.vtm.series"] = json.dumps({"file-series-version": "1.0", "files": [
+        {"name": frame + ".vtm", "time": series_time}]}).encode()
+    cells = 2 if interior else 1
+    internal = ("<UnstructuredGrid>" + time_data + f"<Piece NumberOfPoints='{len(vertices)}' NumberOfCells='{cells}'>" +
+                "<Points>" + array("Points", [x for point in vertices for x in point], 3) + "</Points><Cells>" +
+                array("connectivity", [0, 1, 2, 3] + ([0, 2, 1, 4] if interior else []), kind="Int64") +
+                array("offsets", [4 * (n + 1) for n in range(cells)], kind="Int64") +
+                array("types", [10] * cells, kind="UInt8") + "</Cells></Piece></UnstructuredGrid>")
+    vtk[f"{frame}/internal.vtu"] = xml("UnstructuredGrid",
+        f"case='{solver.name}' region='region0' time='{time}' index='{index}'", internal)
+    for patch, polygons in patches.items():
+        ids = sorted({label for face in polygons for label in face})
+        local = {label: n for n, label in enumerate(ids)}
+        body = "<PolyData>" + time_data + (
+            f"<Piece NumberOfPoints='{len(ids)}' NumberOfVerts='0' NumberOfLines='0' NumberOfStrips='0' "
+            f"NumberOfPolys='{len(polygons)}'><Points>")
+        body += array("Points", [v for label in ids for v in vertices[label]], 3) + "</Points><Polys>"
+        body += array("connectivity", [local[label] for face in polygons for label in face], kind="Int64")
+        body += array("offsets", [3 * (n + 1) for n in range(len(polygons))], kind="Int64") + "</Polys>"
+        for association, count in (("PointData", len(ids)), ("CellData", len(polygons))):
+            body += f"<{association} Scalars='p' Vectors='U'>" + "".join(
+                array(name, [0.25] * count * width, width) for name, width in fields.items()) + f"</{association}>"
+        body += "</Piece></PolyData>"
+        vtk[f"{frame}/boundary/{patch}.vtp"] = xml("PolyData", f"patch='{patch}' time='{time}' index='{index}'", body)
+
+    def foam(name, kind, body, location="constant/polyMesh"):
+        return (f'FoamFile {{ version 2.0; format ascii; class {kind}; location "{location}"; object {name}; }}\n' + body).encode()
+    if fault == "neighbour-short-sentinel":
+        neighbours.pop()
+    elif fault == "neighbour-interior-minus":
+        neighbours[0:2] = [-1, 1]
+    elif fault == "neighbour-boundary-nonnegative":
+        neighbours[3] = 1
+    elif fault == "neighbour-other-negative":
+        neighbours[-1] = -2
+    elif fault == "neighbour-count-over":
+        neighbours.append(-1)
+    elif fault == "neighbour-owner-count":
+        owners.pop()
+    elif fault == "neighbour-owner-negative":
+        owners[4] = -1
+    elif fault == "neighbour-identical-owner":
+        neighbours[0] = 0
+    elif fault == "neighbour-boundary-start":
+        neighbours[0] = -1
+    entries, start = [], interior
+    for name, polygons in patches.items():
+        face_count, face_start = len(polygons), start
+        if name == "inlet" and fault in {"neighbour-boundary-gap", "neighbour-boundary-overlap"}:
+            face_start += 1 if fault == "neighbour-boundary-gap" else -1
+        if name == "outlet" and fault == "neighbour-boundary-uncovered":
+            face_count -= 1
+        entries.append(f"{name} {{ type {'wall' if name == 'airfoil' else 'patch'}; nFaces {face_count}; startFace {face_start}; }}")
+        start += len(polygons)
+    labels = lambda rows: f"{len(rows)} (" + " ".join(map(str, rows)) + ")"
+    mesh = {
+        "points": foam("points", "vectorField", f"{len(vertices)} (" + "".join("(" + " ".join(map(str, row)) + ")" for row in vertices) + ")"),
+        "faces": foam("faces", "faceList", f"{len(faces)} (" + " ".join(str(len(row)) + "(" + " ".join(map(str, row)) + ")" for row in faces) + ")"),
+        "owner": foam("owner", "labelList", labels(owners)),
+        "neighbour": foam("neighbour", "labelList", labels(neighbours)),
+        "boundary": foam("boundary", "polyBoundaryMesh", "3 (" + " ".join(entries) + ")"),
+    }
+    if fault == "neighbour-declared-count":
+        mesh["neighbour"] = mesh["neighbour"].replace(b"\n7 (", b"\n8 (")
+    if fault == "overflow-mesh":
+        mesh["points"] = mesh["points"].replace(b"(1 0 0)", b"(1e300 0 0)")
+    members = {"VTK/" + name: raw for name, raw in vtk.items() if name.endswith(("internal.vtu", ".series"))}
+    members.update({"openfoam/transient/constant/polyMesh/" + name: raw for name, raw in mesh.items()})
+    for field in ("U", "p", "k", "nut", "omega", "phi", "yPlus"):
+        members[f"time_directories/{time}/{field}"] = foam(field, "volVectorField" if field == "U" else "volScalarField",
+            "dimensions [0 0 0 0 0 0 0]; internalField uniform 0; boundaryField {}", time)
+    if fault == "near-saved-name":
+        value = format(math.nextafter(saved, math.inf), ".18g")
+    elif fault == "non-18g-saved":
+        value = time
+    time_raw = foam("time", "dictionary", f'value {value}; name "{time}"; index {index}; deltaT 0.0004; deltaT0 0.0004;', time + "/uniform")
+    if fault == "wrong-saved-index":
+        time_raw = time_raw.replace(b"index 76125", b"index 76126")
+    elif fault == "wrong-saved-name":
+        time_raw = time_raw.replace(f'name "{time}"'.encode(), b'name "600.2457852066818"')
+    members[f"time_directories/{time}/uniform/time"] = time_raw
+    for name, raw in vtk.items():
+        _write(solver / "VTK" / name, raw)
+    for name, raw in mesh.items():
+        _write(solver / "constant/polyMesh" / name, raw)
+    for name, raw in members.items():
+        if name.startswith("time_directories/"):
+            _write(solver / Path(name).relative_to("time_directories"), raw)
+    if fault == "missing-field":
+        del members[f"time_directories/{time}/omega"]
+    elif fault == "other-time-field":
+        members["time_directories/599/omega"] = members.pop(f"time_directories/{time}/omega")
+    elif fault == "missing-mesh":
+        del members["openfoam/transient/constant/polyMesh/neighbour"]
+    elif fault == "moving-mesh":
+        members[f"time_directories/{time}/polyMesh/points"] = mesh["points"]
+    elif fault == "multiple-frames":
+        members[f"VTK/{solver.name}_76124/internal.vtu"] = vtk[f"{frame}/internal.vtu"]
+    return members
+
+
 @pytest.fixture
 def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     """The native stdin/controller boundary with eight real, fully restored archives.
@@ -6072,6 +6236,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     from airfoilfoam.evidence_store import create_tar_zst
 
     options = getattr(request, "param", None)
+    vtk = options.get("vtk", False) if isinstance(options, dict) else False
+    vtk_fault = options.get("vtkFault") if isinstance(options, dict) else None
     legacy_count = options.get("legacyAccepted") if isinstance(options, dict) else None
     empty = options == "failed-no-media"
     legacy_rans = options == "closed-stripped-rans"
@@ -6135,7 +6301,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         folder = root / directory
         images = {}
         kept = []
-        success = ((rans and (not legacy_rans or index < 6)) or (not rans and index == 7)) and not empty
+        success = ((rans and (not legacy_rans or index < 6)) or (not rans and index == (3 if vtk else 7))) and not empty
         point_originals = []
         if success:
             for number, field in enumerate(fields):
@@ -6167,10 +6333,21 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
             log = f"Time = {index + 1}\nconverged steady solver\n".encode()
             members[f"openfoam/logs/{case.name}/log.simpleFoam"] = log
             _write(case / "log.simpleFoam", log)
+        if vtk and index == 3:
+            members.update(_worker_retirement_vtk_fixture(solver, options.get("vtkEncoding", "ascii"), vtk_fault,
+                options.get("vtkTime", "16g"), options.get("vtkTimeType", "Float32"), options.get("vtkSeries"),
+                options.get("vtkOrder"), options.get("vtkNeighbour")))
         manifest_path = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
             "aoaDeg": float(angle), "methodKey": "openfoam.rans" if rans else "openfoam.urans", "unsteady": False if rans else not success,
+            **({"windowStart": 0.04 if options.get("vtkTime") in {"12g", "17g"} else 1.5 if options.get("vtkTime") == "15g" else 600.1061888607696,
+                "windowEnd": 0.046 if options.get("vtkTime") in {"12g", "17g"} else 1.6 if options.get("vtkTime") == "15g" else 600.2461888607696,
+                "bundleExcludes": ["frames"]}
+               if vtk and index == 3 else {}),
             "media": {"instantaneous": images}, "files": [
-                {"path": name, "sha256": sha(raw), "byteSize": len(raw)} for name, raw in sorted(members.items())]})
+                {"path": name, "sha256": sha(raw), "byteSize": len(raw),
+                 **({"role": ("vtk_window" if name.startswith("VTK/") else "mesh" if "polyMesh" in name else "time_directory")}
+                    if vtk and index == 3 and vtk_fault != "missing-roles" else {})}
+                for name, raw in sorted(members.items())]})
         manifest_raw = manifest_path.read_bytes()
         source = tmp_path / "canonical-payloads" / str(index)
         _write(source / "evidence_manifest.json", manifest_raw)
@@ -6308,6 +6485,280 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     return SimpleNamespace(root=root, fence=fence, mesh=mesh, other=other, packet=packet, call=call,
                            originals=originals, scaled=scaled, archive_paths=archive_paths, refresh_source=refresh_source,
                            retirement=retirement, volume=tmp_path)
+
+
+@pytest.mark.parametrize("worker_retirement_job", [
+    {"vtk": True, "selected": True, "oldScale": True, "vtkEncoding": encoding}
+    for encoding in ("ascii", "binary", "binary-split")
+] + [
+    {"vtk": True, "vtkTime": "12g"},
+    {"vtk": True, "vtkTime": "12g", "vtkSeries": "8g", "vtkEncoding": "binary"},
+    {"vtk": True, "vtkTime": "12g", "vtkTimeType": "Float64"},
+    {"vtk": True, "vtkTimeType": "Float64"},
+    {"vtk": True, "vtkTime": "12g", "vtkOrder": "inlet-first"},
+    {"vtk": True, "vtkOrder": "inlet-first", "vtkEncoding": "binary-split"},
+    {"vtk": True, "vtkTime": "15g"},
+    {"vtk": True, "vtkTime": "15g", "vtkSeries": "12g", "vtkTimeType": "Float64"},
+    {"vtk": True, "vtkTime": "17g", "vtkSeries": "12g"},
+    {"vtk": True, "vtkSeries": "12g"},
+    {"vtk": True, "vtkNeighbour": "full"},
+    {"vtk": True, "vtkNeighbour": "full", "vtkTime": "15g", "vtkOrder": "inlet-first"},
+    {"vtk": True, "vtkNeighbour": "compact-two"},
+], indirect=True)
+def test_worker_retirement_authenticates_the_complete_transient_vtk_export(worker_retirement_job):
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    preview = state.call()
+    assert "result" in preview, preview
+    assert preview["result"]["status"] == "planned"
+    assert _retention_snapshot(state.root) == before
+    applied = state.call({**state.packet, **preview["result"], "action": "apply"})
+    assert applied["result"]["status"] == "removed", applied
+    assert not state.root.exists() and not (state.fence / ".retiring").exists()
+    assert not (state.fence / ".retirement-intent").exists()
+    assert all(path.is_file() for path in state.archive_paths) and state.other.is_file()
+
+
+@pytest.mark.parametrize("worker_retirement_job", [
+    {"vtk": True, "vtkFault": fault} for fault in (
+        "unbacked-field", "missing-field", "other-time-field", "missing-mesh", "missing-roles",
+        "moving-mesh", "multiple-frames", "wrong-saved-index", "near-saved-name", "non-18g-saved",
+        "wrong-saved-name", "near-series", "overflow-mesh")
+] + [
+    {"vtk": True, "vtkTimeType": "Float64", "vtkFault": "near-float64-time"},
+    {"vtk": True, "vtkTime": "12g", "vtkTimeType": "Float64", "vtkFault": "rounded-float64-time"},
+    {"vtk": True, "vtkTime": "13g"},
+    {"vtk": True, "vtkSeries": "15g"},
+] + [
+    {"vtk": True, "vtkNeighbour": "full", "vtkFault": fault} for fault in (
+        "neighbour-short-sentinel", "neighbour-interior-minus", "neighbour-boundary-nonnegative", "neighbour-other-negative",
+        "neighbour-count-over", "neighbour-declared-count", "neighbour-owner-count", "neighbour-owner-negative",
+        "neighbour-identical-owner", "neighbour-boundary-start", "neighbour-boundary-gap",
+        "neighbour-boundary-overlap", "neighbour-boundary-uncovered")
+], indirect=True)
+def test_worker_retirement_vtk_holds_incomplete_authenticated_source_sets(worker_retirement_job):
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    result = state.call()
+    assert "refused" in result, result
+    assert _retention_snapshot(state.root) == before
+    assert not (state.fence / ".retirement-intent").exists()
+    assert all(path.is_file() for path in state.archive_paths)
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True}], indirect=True)
+@pytest.mark.parametrize("fault", [
+    "extra-field", "extra-index", "extra-directory", "missing-boundary", "hardlink", "symlink",
+    "changed-internal", "changed-series", "wrong-patch", "wrong-time", "wrong-index", "unknown-field",
+    "wrong-width", "wrong-count", "wrong-geometry", "wrong-connectivity", "wrong-offsets",
+    "duplicate-field", "different-patch-fields", "traversal-index", "different-index-time", "different-index-reference",
+    "duplicate-index", "patch-index-order", "boundary-reference", "boundary-time", "boundary-patch-order",
+    "mixed-index-orders", "unapproved-index-order", "internal-last",
+    "wrong-mesh", "wrong-time-source", "running", "incomplete-count",
+    "doctype", "external-entity", "internal-entity", "processing-instruction", "cdata", "nested-xml", "malformed-xml",
+])
+def test_worker_retirement_vtk_refuses_unsafe_or_unrelated_live_exports(worker_retirement_job, monkeypatch, fault):
+    import airfoilfoam.worker_retirement_vtk as proof
+    state = worker_retirement_job
+    solver = state.root / "cases/c0p05_u166/transient_a3"
+    vtk = solver / "VTK"
+    frame = vtk / "transient_a3_76125"
+    patch = frame / "boundary/airfoil.vtp"
+    target, raw = patch, patch.read_bytes()
+    if fault == "extra-field":
+        _write(frame / "U", b"unbacked raw field, never scratch")
+    elif fault == "extra-index":
+        _write(vtk / "transient_a3_76124.vtm", b"unbacked index")
+    elif fault == "extra-directory":
+        (frame / "unrelated").mkdir()
+    elif fault == "missing-boundary":
+        patch.unlink()
+    elif fault in {"hardlink", "symlink"}:
+        preserved = _write(state.volume / "external-patch", raw)
+        patch.unlink()
+        patch.hardlink_to(preserved) if fault == "hardlink" else patch.symlink_to(preserved)
+    elif fault in {"changed-internal", "changed-series"}:
+        target = frame / "internal.vtu" if fault == "changed-internal" else vtk / "transient_a3.vtm.series"
+        raw = target.read_bytes() + b" "
+    elif fault in {"wrong-patch", "wrong-time", "wrong-index", "unknown-field", "wrong-width", "wrong-count",
+                   "wrong-geometry", "wrong-connectivity", "wrong-offsets", "duplicate-field", "different-patch-fields"}:
+        if fault == "wrong-patch":
+            raw = raw.replace(b"patch='airfoil'", b"patch='outlet'")
+        elif fault == "wrong-time":
+            raw = raw.replace(b"time='600.2457852066817'", b"time='600.2457852066818'")
+        elif fault == "wrong-index":
+            raw = raw.replace(b"index='76125'", b"index='76126'")
+        elif fault in {"unknown-field", "different-patch-fields"}:
+            raw = raw.replace(b"Name='omega'", b"Name='invented'" if fault == "unknown-field" else b"Name='T'")
+        elif fault == "wrong-width":
+            raw = raw.replace(b"Name='U' NumberOfComponents='3'", b"Name='U' NumberOfComponents='1'")
+        elif fault == "wrong-count":
+            raw = raw.replace(b"NumberOfPolys='1'", b"NumberOfPolys='2'")
+        elif fault == "wrong-geometry":
+            raw = raw.replace(b">0 0 0 1 0 0 0 1 0</DataArray>", b">0 0 0 2 0 0 0 1 0</DataArray>")
+        elif fault == "wrong-connectivity":
+            raw = raw.replace(b">0 2 1</DataArray>", b">0 1 2</DataArray>")
+        elif fault == "wrong-offsets":
+            raw = raw.replace(b">3</DataArray>", b">4</DataArray>")
+        else:
+            raw = raw.replace(b"</PointData>", b"<DataArray type='Float32' Name='p' format='ascii'>0 0 0</DataArray></PointData>")
+    elif fault in {"traversal-index", "different-index-time", "different-index-reference", "duplicate-index", "patch-index-order",
+                   "boundary-reference", "boundary-time", "boundary-patch-order"}:
+        target = frame / "boundary.vtm" if fault.startswith("boundary-") else vtk / "transient_a3_76125.vtm"
+        raw = target.read_bytes()
+        if fault == "traversal-index":
+            raw = raw.replace(b"transient_a3_76125/boundary/airfoil.vtp", b"../unrelated/airfoil.vtp")
+        elif fault in {"different-index-time", "boundary-time"}:
+            raw = raw.replace(b"600.246", b"600.247")
+        elif fault == "boundary-reference":
+            raw = raw.replace(b"boundary/inlet.vtp", b"boundary/airfoil.vtp")
+        elif fault == "different-index-reference":
+            raw = raw.replace(b"transient_a3_76125/internal.vtu", b"transient_a3_76126/internal.vtu")
+        elif fault == "duplicate-index":
+            raw = raw.replace(b"</Block>", b"<DataSet name='airfoil' file='transient_a3_76125/boundary/airfoil.vtp'/></Block>")
+        else:
+            raw = raw.replace(b"name='airfoil'", b"name='swap'").replace(b"name='inlet'", b"name='airfoil'").replace(b"name='swap'", b"name='inlet'")
+    elif fault in {"mixed-index-orders", "unapproved-index-order", "internal-last"}:
+        import re
+        def reorder(path, names):
+            body = path.read_bytes()
+            datasets = re.findall(rb"<DataSet name='(?:airfoil|inlet|outlet)' file='[^']+' />", body)
+            assert len(datasets) == 3
+            by_name = {re.search(rb"name='([^']+)'", entry)[1].decode(): entry for entry in datasets}
+            return body.replace(b"".join(datasets), b"".join(by_name[name] for name in names))
+        target = vtk / "transient_a3_76125.vtm"
+        if fault == "internal-last":
+            raw = target.read_bytes()
+            internal = re.search(rb"<DataSet name='internal' file='[^']+' />", raw)[0]
+            raw = raw.replace(internal, b"").replace(b"</Block>", b"</Block>" + internal)
+        else:
+            names = ("inlet", "outlet", "airfoil") if fault == "mixed-index-orders" else ("outlet", "inlet", "airfoil")
+            raw = reorder(target, names)
+            if fault == "unapproved-index-order":
+                boundary = frame / "boundary.vtm"
+                boundary.write_bytes(reorder(boundary, names))
+    elif fault in {"wrong-mesh", "wrong-time-source"}:
+        target = solver / ("constant/polyMesh/faces" if fault == "wrong-mesh" else "600.2457852066817/uniform/time")
+        raw = target.read_bytes() + b" "
+    elif fault in {"running", "incomplete-count"}:
+        status = json.loads((state.root / "status.json").read_bytes())
+        status.update(state="running") if fault == "running" else status.update(completed_cases=7)
+        _write_json(state.root / "status.json", status)
+    else:
+        payload = {
+            "doctype": b"<!DOCTYPE VTKFile []>",
+            "external-entity": b"<!DOCTYPE VTKFile [<!ENTITY x SYSTEM 'file:///never-read'>]>",
+            "internal-entity": b"<!DOCTYPE VTKFile [<!ENTITY x 'expanded'>]>",
+            "processing-instruction": b"<?untrusted payload?>",
+            "cdata": b"<![CDATA[payload]]>",
+            "nested-xml": b"<nested>" * 10 + b"</nested>" * 10,
+            "malformed-xml": b"<broken>",
+        }[fault]
+        raw = raw.replace(b"<PolyData>", payload + b"<PolyData>")
+        if fault in {"external-entity", "internal-entity"}:
+            raw = raw.replace(b"</VTKFile>", b"&x;</VTKFile>")
+        if fault in {"doctype", "external-entity", "internal-entity", "processing-instruction", "cdata"}:
+            original_parse = proof.ET.fromstring
+            def no_unsafe_parser(data, *args, **kwargs):
+                assert b"<!" not in data and b"<?" not in data and b"&" not in data
+                return original_parse(data, *args, **kwargs)
+            monkeypatch.setattr(proof.ET, "fromstring", no_unsafe_parser)
+    if fault not in {"extra-field", "extra-index", "extra-directory", "missing-boundary", "hardlink", "symlink", "running", "incomplete-count"}:
+        assert raw != target.read_bytes(), fault
+        target.write_bytes(raw)
+    before = _retention_snapshot(state.root)
+    result = state.call()
+    assert "refused" in result, result
+    assert _retention_snapshot(state.root) == before
+    assert not (state.fence / ".retirement-intent").exists()
+    assert all(path.is_file() for path in [*state.archive_paths, *state.originals, *state.scaled])
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True, "selected": True}], indirect=True)
+@pytest.mark.parametrize("interrupt", ["before-detach", "after-detach", "during-unlink", "after-unlink"])
+def test_worker_retirement_vtk_seals_content_and_recovers_partial_unlink(worker_retirement_job, monkeypatch, interrupt):
+    state = worker_retirement_job
+    preview = state.call()["result"]
+    apply = {**state.packet, **preview, "action": "apply"}
+    recover = {**apply, "action": "recover"}
+    staged, intent = state.fence / ".retiring", state.fence / ".retirement-intent"
+    detach, remove = state.retirement._detach, shutil.rmtree
+    def fail_detach(source, destination):
+        if interrupt == "after-detach":
+            detach(source, destination)
+        raise InterruptedError()
+    def fail_remove(folder):
+        if interrupt == "during-unlink":
+            (folder / "cases/c0p05_u166/transient_a3/VTK/transient_a3_76125/boundary/airfoil.vtp").unlink()
+        else:
+            remove(folder)
+        raise InterruptedError()
+    fail_remove.avoids_symlink_attacks = True
+    with monkeypatch.context() as invocation:
+        invocation.setattr(state.retirement, "_detach", fail_detach) if interrupt in {"before-detach", "after-detach"} else invocation.setattr(shutil, "rmtree", fail_remove)
+        assert "refused" in state.call(apply)
+    header = json.loads(intent.read_bytes().split(b"\n", 1)[0])
+    assert header[0] == 2  # A v1 reader must refuse this content-sealed journal.
+    if interrupt == "before-detach":
+        assert "refused" in state.call(recover)
+        assert state.call({**state.packet, **state.call()["result"], "action": "apply"})["result"]["status"] == "removed"
+    else:
+        assert state.call(recover)["result"]["status"] == "removed"
+    assert not state.root.exists() and not staged.exists() and not intent.exists()
+    assert all(path.is_file() for path in state.archive_paths)
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True}], indirect=True)
+@pytest.mark.parametrize("fault", ["live-content", "detached-content", "takeover"])
+def test_worker_retirement_vtk_rechecks_sealed_bytes_and_owner(worker_retirement_job, monkeypatch, fault):
+    from contextlib import contextmanager
+    from copy import deepcopy
+    state = worker_retirement_job
+    apply = {**state.packet, **state.call()["result"], "action": "apply"}
+    patch = Path("cases/c0p05_u166/transient_a3/VTK/transient_a3_76125/boundary/airfoil.vtp")
+    if fault != "live-content":
+        def interrupt(source, destination):
+            original(source, destination)
+            raise InterruptedError()
+        original = state.retirement._detach
+        with monkeypatch.context() as invocation:
+            invocation.setattr(state.retirement, "_detach", interrupt)
+            assert "refused" in state.call(apply)
+        tree = state.fence / ".retiring"
+        packet = {**apply, "action": "recover"}
+    else:
+        tree, packet = state.root, apply
+    if fault == "takeover":
+        packet = deepcopy(packet)
+        packet["owner"]["job"][1] = "1"
+    else:
+        path = tree / patch
+        st = path.stat()
+        raw = path.read_bytes()
+        changed = raw.replace(b">0.25", b">0.50", 1)
+        assert changed != raw and len(changed) == len(raw)
+        path.write_bytes(changed)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        if fault == "detached-content":
+            # Conceal metadata changes to prove the content digest itself gates
+            # recovery. Without v2's digest the old record would match and unlink.
+            original_scan = os.scandir
+            class Entry:
+                def __init__(self, value):
+                    self.value = value
+                def __getattr__(self, key):
+                    return getattr(self.value, key)
+                def stat(self, **kwargs):
+                    return st if self.value.path == str(path) else self.value.stat(**kwargs)
+            @contextmanager
+            def stable_metadata(directory):
+                with original_scan(directory) as entries:
+                    yield (Entry(entry) for entry in entries)
+            monkeypatch.setattr(os, "scandir", stable_metadata)
+    before = _retention_snapshot(tree)
+    assert "refused" in state.call(packet)
+    assert _retention_snapshot(tree) == before
+    assert all(path.is_file() for path in state.archive_paths)
 
 
 @pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 2}, {"legacyAccepted": 8}], indirect=True)
