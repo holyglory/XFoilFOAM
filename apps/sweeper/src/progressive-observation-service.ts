@@ -43,6 +43,17 @@ export async function runProgressiveRemoteObservationService(
         );
     });
   };
+  const terminalMirrorLoop = (async () => {
+    while (!signal.aborted) {
+      try {
+        await delay(5000, undefined, { signal });
+      } catch (error) {
+        if (signal.aborted) break;
+        throw error;
+      }
+      scheduleTerminalMirror();
+    }
+  })();
   try {
     while (!signal.aborted) {
       try {
@@ -64,7 +75,6 @@ export async function runProgressiveRemoteObservationService(
           error instanceof Error ? error.message : String(error),
         );
       }
-      scheduleTerminalMirror();
       if (signal.aborted) break;
       try {
         await delay(5000, undefined, { signal });
@@ -73,7 +83,11 @@ export async function runProgressiveRemoteObservationService(
       }
     }
   } finally {
-    await terminalMirror.join();
+    try {
+      await terminalMirrorLoop;
+    } finally {
+      await terminalMirror.join();
+    }
   }
 }
 
