@@ -254,11 +254,15 @@ def v1_overlap_sql():
              WHERE d.sim_job_id=j.id AND a.engine_case_slug=s.case_slug AND a.aoa_deg=s.aoa_deg)<>1)"""
 
 
-def disjoint_diagnostics_sql():
+def disjoint_diagnostics_sql(*, hard_solver_only=False):
     # This is not an overlap exception. No Hub calculation or CFD custody may
     # exist, and every completed case must have its own exact diagnostic source.
     # Jobs with even one Hub attempt retain the original all-v1 overlap rules.
-    return """j.completed_cases>0
+    allowed = """d.receipt->'version'='1'::jsonb OR
+             (d.receipt->'version'='2'::jsonb AND d.receipt->>'failureKind'='infrastructure')"""
+    if hard_solver_only:
+        allowed = "d.receipt->'version'='2'::jsonb AND d.receipt->>'failureKind'='hard_solver'"
+    return f"""j.completed_cases>0
         AND j.completed_cases=(SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
         AND NOT EXISTS (SELECT FROM results r WHERE r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
@@ -267,8 +271,7 @@ def disjoint_diagnostics_sql():
         AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads u WHERE u.engine_job_id=j.id::text)
         AND NOT EXISTS (SELECT FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id AND (
-            (d.receipt->'version'='1'::jsonb OR
-             (d.receipt->'version'='2'::jsonb AND d.receipt->>'failureKind'='infrastructure')) IS NOT TRUE
+            ({allowed}) IS NOT TRUE
             OR (SELECT count(*) FROM progressive_remote_report_sources s WHERE s.sim_job_id=d.sim_job_id
                 AND s.sequence=d.sequence AND s.point_content_signature=d.point_content_signature)<>1))"""
 
@@ -439,9 +442,11 @@ def unstaged_diagnostic_copy_sql():
     # Discovery only: the complete JSON must still match the Hub's authenticated
     # original at this exact sequence. Never infer or create an association.
     return """SELECT reported.sequence seq,reported.content_signature report,NULL::text staged,
-            NULL::text member,NULL::bigint "memberSize",reported.report "reportBody",true "rawUnstaged"
+            NULL::text member,NULL::bigint "memberSize",reported.report "reportBody",true "rawUnstaged",
+            false "archivedUnlinked"
         FROM progressive_worker_reports reported
-        WHERE reported.sim_job_id=c.id AND h.receipt->'version'='1'::jsonb
+        WHERE reported.sim_job_id=c.id AND (h.receipt->'version'='1'::jsonb OR
+            (h.receipt->'version'='2'::jsonb AND h.receipt->>'failureKind'='hard_solver'))
             AND reported.result_payload_hash IS NULL AND reported.archive_bundle_id IS NULL
             AND reported.archived_at IS NULL AND NOT (reported.report ? 'archivedReport')
             AND reported.acknowledged_at IS NOT NULL AND reported.assignment_signature=c.signature
@@ -457,10 +462,61 @@ def unstaged_diagnostic_copy_sql():
         FOR SHARE OF reported NOWAIT"""
 
 
-def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
+def archived_unlinked_diagnostic_copy_sql():
+    # Only the explicit all-v2 hard-solver path may discover compacted copies
+    # without an attempt link. Discovery is not proof of point membership:
+    # compare must match every candidate to its exact authenticated original.
+    return """SELECT reported.sequence seq,reported.content_signature report,staged.content_signature staged,
+            member.report_sha256 member,member.report_byte_size "memberSize",
+            reported.report "reportBody",false "rawUnstaged",true "archivedUnlinked"
+        FROM progressive_worker_reports reported
+        JOIN progressive_report_archive_bundles bundle ON bundle.id=reported.archive_bundle_id
+            AND bundle.sim_job_id=reported.sim_job_id AND bundle.source_kind='worker'
+            AND bundle.verified_at IS NOT NULL AND bundle.compression='gzip' AND bundle.archive_format='jsonl'
+        JOIN progressive_report_archive_members member ON member.bundle_id=bundle.id
+            AND member.sim_job_id=reported.sim_job_id AND member.sequence=reported.sequence
+            AND member.content_signature=reported.content_signature
+            AND member.source_kind='worker' AND member.member_kind='report'
+        LEFT JOIN progressive_worker_evidence_receipts staged
+            ON staged.sim_job_id=reported.sim_job_id AND staged.sequence=reported.sequence
+        WHERE reported.sim_job_id=c.id AND h.receipt->'version'='2'::jsonb
+            AND h.receipt->>'failureKind'='hard_solver'
+            AND EXISTS (SELECT FROM authenticated_copies original
+                WHERE original.job=reported.sim_job_id AND original.point=h.point_content_signature
+                    AND original.seq=reported.sequence AND original.report=reported.content_signature)
+            AND reported.archived_at IS NOT NULL AND reported.result_payload_hash IS NULL
+            AND reported.report->'archivedReport'='true'::jsonb
+            AND reported.acknowledged_at IS NOT NULL AND reported.assignment_signature=c.signature
+            AND (staged.sequence IS NULL OR staged.content_signature=reported.content_signature)
+            AND NOT EXISTS (SELECT FROM progressive_worker_evidence_attempts link
+                WHERE link.sim_job_id=reported.sim_job_id AND link.sequence=reported.sequence
+                    AND (link.result_attempt_id=a.id OR link.point_content_signature=h.point_content_signature))
+        FOR SHARE OF reported,bundle,member NOWAIT"""
+
+
+def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticated_diagnostics=None):
     """Terminal failures without coefficients get signed report receipts instead of CFD archives."""
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
+    if allow_unstaged_diagnostics and not hub:
+        originals = []
+        for job, _ in pairs:
+            for point in (authenticated_diagnostics or {}).get(job, [None, None, None, []])[3]:
+                if point.get("unstagedHardSolver") is not True:
+                    continue
+                copies = diagnostic_copy_map(point.get("verified", {}).get("copies"))
+                require(UUID.fullmatch(job) and SHA.fullmatch(point["point"]) and copies
+                        and len(copies) <= DIAGNOSTIC_MAX_COPIES, "unproved diagnostic copy inventory")
+                originals.extend({"job": job, "point": point["point"], "seq": seq, "report": copy["report"]}
+                                 for seq, copy in copies.items())
+        prefix = prefix.rstrip() + ", authenticated_copies AS (SELECT * FROM jsonb_to_recordset(" \
+            + diagnostic_json_literal(originals) + ") AS original(job uuid,point text,seq bigint,report text)) "
     if hub:
+        disjoint, hard_fields, hard_guard = disjoint_diagnostics_sql(), "", ""
+        if allow_unstaged_diagnostics:
+            hard_scope = f"j.status='cancelled' AND j.engine_state='cancelled' AND ({disjoint_diagnostics_sql(hard_solver_only=True)})"
+            disjoint = f"(({disjoint}) OR ({hard_scope}))"
+            hard_fields = f",'unstagedHardSolver',({hard_scope})"
+            hard_guard = f" AND (NOT (d.receipt->'version'='2'::jsonb AND d.receipt->>'failureKind'='hard_solver') OR ({hard_scope}))"
         return prefix + f"""
         SELECT d.sim_job_id,jsonb_build_object(
             'diagnostic',d.receipt,'point',d.point_content_signature,'seq',d.sequence,
@@ -474,7 +530,7 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
                 'memberCount',b.member_count,'firstSequence',b.first_sequence,'lastSequence',b.last_sequence,
                 'sourceKind','remote','memberKind','report','executionId',d.sim_job_id,'sequence',d.sequence,
                 'signature',r.content_signature,'reportSha256',m.report_sha256,'reportByteSize',m.report_byte_size),
-            'diagnosticOnly',({disjoint_diagnostics_sql()}),
+            'diagnosticOnly',({disjoint}){hard_fields},
             'copies',copies.items,
             'attempt',CASE WHEN a.id IS NOT NULL AND d.receipt->'version'='1'::jsonb THEN {diagnostic_attempt_json('a')} END)
         FROM chosen c JOIN progressive_remote_diagnostic_receipts d ON d.sim_job_id=c.id
@@ -515,7 +571,7 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
           AND r.report->>'assignmentSignature'=c.signature
           AND d.receipt->>'kind'='retained-progressive-diagnostic'
           AND d.receipt->>'reportContentSignature'=r.content_signature
-          AND d.receipt->>'pointContentSignature'=d.point_content_signature
+          AND d.receipt->>'pointContentSignature'=d.point_content_signature{hard_guard}
           AND (d.receipt->'version'='2'::jsonb OR (d.receipt->'version'='1'::jsonb
               AND (({v1_overlap_sql()}) OR ({disjoint_diagnostics_sql()}))))
           AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e
@@ -531,14 +587,20 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
             AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
     raw_copies, raw_fields, raw_count = "", "", ""
     raw_guard, report_inventory = "", ""
+    repeated_version = "h.receipt->'version'='1'::jsonb"
+    hard_receipt = "(h.receipt->'version'='2'::jsonb AND h.receipt->>'failureKind'='hard_solver')"
+    hard_worker_guard, hard_fields = "", ""
     linked_count = "copies.n"
     reported_association = """(h.sequence=w.sequence OR h.sequence=(SELECT max(link.sequence)
             FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
               AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature))"""
     if allow_unstaged_diagnostics:
-        raw_copies = " UNION ALL SELECT * FROM (" + unstaged_diagnostic_copy_sql() + ") raw"
-        raw_fields = ',false "rawUnstaged"'
-        raw_count = ',count(*) FILTER (WHERE proof."rawUnstaged") raw_n'
+        raw_copies = (" UNION ALL SELECT * FROM (" + unstaged_diagnostic_copy_sql() + ") raw"
+                      " UNION ALL SELECT * FROM (" + archived_unlinked_diagnostic_copy_sql() + ") archived")
+        raw_fields = ',false "rawUnstaged",false "archivedUnlinked"'
+        raw_count = ',count(*) FILTER (WHERE proof."rawUnstaged" OR proof."archivedUnlinked") raw_n'
+        repeated_version = f"({repeated_version} OR {hard_receipt})"
+        hard_fields = f",'unstagedHardSolver',{hard_receipt}"
         linked_count = "(copies.n-copies.raw_n)"
         report_inventory = """,'reportSequences',(SELECT coalesce(jsonb_agg(expected.sequence
             ORDER BY expected.sequence),'[]'::jsonb) FROM progressive_worker_reports expected
@@ -547,7 +609,7 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
         # The receipt may name a proved middle association. Independently keep
         # the latest report as a terminal, linked, staged and archived copy of
         # this exact diagnostic. Every other link still needs its whole proof.
-        raw_anchor = """h.sequence>w.sequence
+        raw_anchor = f"""(h.sequence>w.sequence OR ({hard_receipt} AND h.sequence=w.sequence))
             AND EXISTS (SELECT FROM progressive_worker_reports final
                 WHERE final.sim_job_id=c.id AND final.sequence>=h.sequence
                     AND final.sequence=(SELECT max(latest.sequence)
@@ -555,12 +617,15 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
                     AND final.stopped_engine_job_id=c.id::text
                     AND EXISTS (SELECT FROM jsonb_array_elements(copies.items) proof
                         WHERE proof->'seq'=to_jsonb(final.sequence)
-                            AND proof->'rawUnstaged'='false'::jsonb))"""
-        raw_guard = f" AND (copies.raw_n=0 OR ({raw_anchor}))"
+                            AND proof->'rawUnstaged'='false'::jsonb
+                            AND proof->'archivedUnlinked'='false'::jsonb))"""
+        raw_guard = f" AND ((copies.raw_n=0 AND NOT {hard_receipt}) OR ({raw_anchor}))"
         reported_association = f"""({reported_association} OR
-            (h.receipt->'version'='1'::jsonb AND copies.raw_n>0 AND ({raw_anchor})))"""
+            (({repeated_version}) AND (copies.raw_n>0 OR {hard_receipt}) AND ({raw_anchor})))"""
         first_association = f"""({first_association} OR (({raw_anchor})
-            AND EXISTS (SELECT FROM ({unstaged_diagnostic_copy_sql()}) raw WHERE raw.seq=w.sequence)))"""
+            AND EXISTS (SELECT FROM jsonb_array_elements(copies.items) proof
+                WHERE proof->'seq'=to_jsonb(w.sequence)
+                    AND (proof->'rawUnstaged'='true'::jsonb OR proof->'archivedUnlinked'='true'::jsonb))))"""
     copies_complete = f"""copies.n>0 AND {linked_count}=(SELECT count(*) FROM progressive_worker_evidence_attempts link
             WHERE link.sim_job_id=c.id AND (link.result_attempt_id=a.id
               OR link.point_content_signature=h.point_content_signature))
@@ -592,13 +657,15 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
                                            "THEN 'material_domain' ELSE h.receipt->>'failureKind' END")
     v1_candidate = f"({v1_candidate}) AND ({worker_associations_complete})"
     metadata_only = f"({v1_candidate}) AND ({copies_complete})"
+    if allow_unstaged_diagnostics:
+        hard_worker_guard = f" AND (NOT {hard_receipt} OR ({metadata_only}))"
     return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',w.sequence,'report',w.content_signature,
             'reportedSeq',h.sequence,'copies',copies.items,'metadataOnly',(({metadata_only}) AND ({copies_complete})),
             'releasedCell',{released_cell_quarantine_json('a')},
             'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
             'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition',
-            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)){report_inventory})
+            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)){report_inventory}{hard_fields})
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence::text=h.receipt->>'sequence'
@@ -635,9 +702,9 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
           -- both exact association ends and every intervening copy; v2 keeps
           -- the old same-sequence rule.
           AND (h.sequence=w.sequence OR
-               (h.receipt->'version'='1'::jsonb AND ({copies_complete})))
+               (({repeated_version}) AND ({copies_complete})))
           AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
-              AND ({v1_candidate})))
+              AND ({v1_candidate}))){hard_worker_guard}
           AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
           AND NOT EXISTS (SELECT FROM progressive_worker_archive_receipts l WHERE l.sim_job_id=c.id
                           AND l.point_content_signature=h.point_content_signature)
@@ -663,7 +730,8 @@ def complete_inventory(points, count, hub):
             and (hub or len({p["remote"] for p in points}) == count))
 
 
-def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None, allow_unstaged_diagnostics=False):
+def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None, allow_unstaged_diagnostics=False,
+             authenticated_diagnostics=None):
     held = {}
     ready = {}
     interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
@@ -687,7 +755,8 @@ def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=Non
             ready[job][3].append(json.loads(item))
         gaps = [p for p in selected if ready[p[0]][1] != len(ready[p[0]][3])]
         if gaps:
-            for line in query(diagnostics_sql(gaps, hub, allow_unstaged_diagnostics=allow_unstaged_diagnostics)):
+            for line in query(diagnostics_sql(gaps, hub, allow_unstaged_diagnostics=allow_unstaged_diagnostics,
+                                              authenticated_diagnostics=authenticated_diagnostics)):
                 job, item = line.split("|", 1)
                 ready[job][3].append(json.loads(item))
     for job, (_, count, _, points, _) in list(ready.items()):
@@ -710,6 +779,7 @@ const diagnosticPointFields=new Set(__DIAGNOSTIC_POINT_FIELDS__);
 export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagnostics=null) {
   const check=(ok)=>{if(!ok) throw Error("diagnostic");};
   const r=x.diagnostic, envelope=x.envelope;
+  const hard=x.unstagedHardSolver===true;
   check([1,2].includes(r?.version) && Object.keys(r).sort().join(",")===
     (r.version===1 ? "executionId,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version" :
       "executionId,failureKind,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version") &&
@@ -719,8 +789,9 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
     typeof r.receivedAt==="string" && Number.isFinite(Date.parse(r.receivedAt)) &&
     envelope?.scope.executionId===job);
   const diagnostic=(point,failure)=>Object.keys(point).every(k=>diagnosticPointFields.has(k)) &&
+    (!hard || point.method_key==="openfoam.rans") &&
     point.failure_disposition===failure && point.converged===false &&
-    (r.version!==1 || point.unsteady===false) && typeof point.error==="string" && point.error.length>0 &&
+    ((r.version!==1 && !hard) || point.unsteady===false) && typeof point.error==="string" && point.error.length>0 &&
     ["cl","cd","cm","cl_cd","cl_std","cd_std","cm_std","strouhal","force_history","steady_history","frame_track",
      "urans_cycle_certificate","aperiodic_mean_certificate","no_shedding_certificate","rans_hold_certificate"]
       .every(k=>point[k]==null) &&
@@ -728,10 +799,14 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
     ["images","mean_images","video"].every(k=>point[k]==null ||
       (typeof point[k]==="object" && !Array.isArray(point[k]) && Object.keys(point[k]).length===0));
   const disjoint=x.diagnosticOnly===true;
+  if(hard) check(disjoint && r.version===2 && r.failureKind==="hard_solver" &&
+    Array.isArray(expectedDiagnostics) && expectedDiagnostics.every(p=>p.unstagedHardSolver===true &&
+      p.diagnostic?.version===2 && p.diagnostic.failureKind==="hard_solver"));
   if(disjoint) check(Array.isArray(expectedDiagnostics) && expectedDiagnostics.length===expectedPoints.length &&
     new Set(expectedDiagnostics.map(p=>p.point)).size===expectedPoints.length &&
     expectedDiagnostics.every(p=>p.diagnosticOnly===true && p.attempt===null &&
-      (p.diagnostic?.version===1 || (p.diagnostic?.version===2 && p.diagnostic.failureKind==="infrastructure"))));
+      (hard ? p.diagnostic?.version===2 && p.diagnostic.failureKind==="hard_solver" :
+        p.diagnostic?.version===1 || (p.diagnostic?.version===2 && p.diagnostic.failureKind==="infrastructure"))));
   let original=null;
   const copies=[];
   await visitVerifiedSignedReportArchive("remote",stream,x.archiveIdentity,{
@@ -774,7 +849,7 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
     diagnostic(sources[0].point,r.version===1 ? "material_domain" : r.failureKind));
   const source=sources[0];
   const projection=progressiveRemotePointProjection({...source,envelope,report:original});
-  if(r.version===1) check(projection.regime==="rans" && projection.fidelity==="rans" &&
+  if(r.version===1 || hard) check(projection.regime==="rans" && projection.fidelity==="rans" &&
     (disjoint ? x.attempt===null : x.attempt?.id &&
       Object.entries(x.attempt.projection).every(([k,v])=>analysisContentHash(v)===analysisContentHash(projection[k]))));
   // The production projection has an explicit undefined forceHistory when no
@@ -1269,8 +1344,11 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
     if not worker_copies or not hub_copies or not signed_copies:
         return False
     terminal_sequence = max(worker_copies)
-    raw_sequences = {sequence for sequence, copy in worker_copies.items() if copy.get("rawUnstaged") is True}
-    middle_copy = allow_unstaged_diagnostics and local["diagnostic"]["version"] == 1 and bool(raw_sequences)
+    hard = (local.get("unstagedHardSolver") is True and hub.get("unstagedHardSolver") is True
+            and local["diagnostic"].get("version") == 2 and local["diagnostic"].get("failureKind") == "hard_solver")
+    raw_sequences = {sequence for sequence, copy in worker_copies.items()
+                     if copy.get("rawUnstaged") is True or copy.get("archivedUnlinked") is True}
+    middle_copy = allow_unstaged_diagnostics and (local["diagnostic"]["version"] == 1 or hard) and (bool(raw_sequences) or hard)
     if (set(worker_copies) != set(hub_copies) or set(hub_copies) != set(signed_copies)
             or local["seq"] not in worker_copies or local.get("reportedSeq") not in worker_copies
             or type(local.get("reportedSeq")) is not int or local["reportedSeq"] < local["seq"]
@@ -1285,8 +1363,10 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
         if (type(inventory) is not list or not inventory
                 or any(type(sequence) is not int or sequence <= 0 for sequence in inventory)
                 or max(inventory) != terminal_sequence or terminal.get("rawUnstaged") is not False
+                or terminal.get("archivedUnlinked") is not False
                 or terminal.get("staged") != terminal["report"]
                 or worker_copies[reported_sequence].get("rawUnstaged") is not False
+                or worker_copies[reported_sequence].get("archivedUnlinked") is not False
                 or type(body) is not dict or type(body.get("status")) is not dict
                 or body["status"].get("state") not in ("completed", "failed", "cancelled")
                 or type(stop) is not dict or stop.get("job_id") != job
@@ -1296,17 +1376,23 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
     for sequence, signed in signed_copies.items():
         worker, hub_copy = worker_copies[sequence], hub_copies[sequence]
         raw = worker.get("rawUnstaged") is True
+        archived = worker.get("archivedUnlinked") is True
         # JSONB retains the full value, not its original serialization. Prove
         # that whole value against the authenticated original; do not invent
         # local member hashes, staging receipts or compact-header authority.
-        if raw and not (allow_unstaged_diagnostics and local["diagnostic"]["version"] == 1
-                        and sequence < terminal_sequence and local["seq"] < reported_sequence
+        if raw and not (allow_unstaged_diagnostics and (local["diagnostic"]["version"] == 1 or hard)
+                        and sequence < terminal_sequence and (local["seq"] < reported_sequence or hard)
                         and worker.get("staged") is None and worker.get("member") is None
                         and worker.get("memberSize") is None
                         and same_json(worker.get("reportBody"), signed.get("reportBody"))):
             return False
+        if archived and not (allow_unstaged_diagnostics and hard and not raw
+                             and sequence < terminal_sequence
+                             and worker.get("staged") in (None, worker["report"])
+                             and same_diagnostic_member(worker, signed)):
+            return False
         if (worker["report"] != signed["report"] or hub_copy["report"] != signed["report"]
-                or (not raw and worker.get("staged") != worker["report"])
+                or (not raw and not archived and worker.get("staged") != worker["report"])
                 or (not raw and not same_diagnostic_member(worker, signed))
                 or not same_diagnostic_member(hub_copy, signed)
                 or not same_diagnostic_body(signed.get("reportBody"), hub_copy.get("reportBody"), query)
@@ -1317,8 +1403,9 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
 
 def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
     require(hub[:3] == worker[:3], "installation identity")
-    if allow_unstaged_diagnostics and any(copy.get("rawUnstaged") is True
-            for point in worker[3] for copy in point.get("copies", [])):
+    if allow_unstaged_diagnostics and (any(point.get("unstagedHardSolver") is True for point in worker[3]) or any(
+            copy.get("rawUnstaged") is True or copy.get("archivedUnlinked") is True
+            for point in worker[3] for copy in point.get("copies", []))):
         # Per-point discovery must not hide an extra raw report with different
         # case coordinates, an empty polar, or otherwise unavailable sources.
         inventories = [point.get("reportSequences") for point in worker[3]]
@@ -1359,6 +1446,14 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
                     and SHA.fullmatch(signed["point"]) and SHA.fullmatch(signed["report"]),
                     "diagnostic receipt")
             disjoint = signed.get("diagnosticOnly") is True
+            hard = signed.get("unstagedHardSolver") is True
+            if hard or (allow_unstaged_diagnostics and receipt["version"] == 2 and receipt["failureKind"] == "hard_solver"):
+                require(allow_unstaged_diagnostics and hard and disjoint
+                        and local.get("unstagedHardSolver") is True and local.get("metadataOnly") is True
+                        and all(p.get("unstagedHardSolver") is True and p.get("diagnosticOnly") is True
+                                and p.get("attempt") is None and p["diagnostic"]["version"] == 2
+                                and p["diagnostic"]["failureKind"] == "hard_solver" for p in hub[3]),
+                        "unproved v2 hard-solver diagnostic ownership")
             if receipt["version"] == 1 or disjoint:
                 verified = signed.get("verified")
                 projection_matches = verified is not None and (
@@ -2443,7 +2538,8 @@ def remote(pairs, hub, proofs, plans, allow_interrupted=False, allow_unstaged_di
         transaction, = query("SELECT txid_current()::text")
         def lease():
             return query("SELECT txid_current_if_assigned()::text") == [transaction]
-        worker, held = snapshot(query, pairs, False, allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+        worker, held = snapshot(query, pairs, False, allow_unstaged_diagnostics=allow_unstaged_diagnostics,
+                                authenticated_diagnostics=hub if allow_unstaged_diagnostics else None)
         live = N["in_use"](VOLUME)
         diagnostics = {}
         for job, signature in pairs:
@@ -2491,7 +2587,7 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False, allow_un
     query("BEGIN")
     try:
         tx, = query("SELECT txid_current()::text")
-        ready, held = snapshot(query, pairs, True)
+        ready, held = snapshot(query, pairs, True, allow_unstaged_diagnostics=allow_unstaged_diagnostics)
         cloud = cloud_check(ready) if ready else {}
         for job, checked in cloud.items():
             if checked.get("error"):
@@ -2527,7 +2623,7 @@ def controller():
     mode.add_argument("--historical-working-files", action="store_true",
                       help="retain historical originals and retire only authenticated duplicate time fields")
     mode.add_argument("--include-unstaged-diagnostics", action="store_true",
-                      help="prove earlier unlinked raw v1 diagnostics against exact cloud originals and a staged terminal copy")
+                      help="prove unlinked v1 material or cancelled diagnostic-only v2 hard-solver copies against exact cloud originals and a staged terminal copy")
     args = parser.parse_args()
     if args.confirm_removed is not None and (
             args.include_aborted or args.historical_working_files or args.include_unstaged_diagnostics):

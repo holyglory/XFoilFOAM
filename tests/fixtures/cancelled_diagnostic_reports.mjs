@@ -47,13 +47,14 @@ if (input.op === "fixture") {
     solver_active_seconds: index / 10, engine,
     failure_disposition: versions[index] === 1 ? "material_domain" : (input.failureKind ?? "hard_solver"),
     error: "isolated material-domain rejection", evidence_artifacts: [] }));
+  for (const [index, fields] of (input.pointOverrides ?? []).entries()) Object.assign(failures[index], fields);
   // The first sequence owns two points. Later reports repeat every earlier
   // source, as real cumulative worker reports do.
   const reportPoints = input.reportPointCounts ? input.reportPointCounts.map(n=>failures.slice(0,n)) :
     input.fullInitialReport ? [failures] : input.singleSource ? failures.map(p=>[p]) :
     Array.from({length:count-1},(_,i)=>failures.slice(0,i+2));
   const reports = reportPoints.map((points, index) => {
-    const state = index === reportPoints.length - 1 ? "failed" : "running";
+    const state = index === reportPoints.length - 1 ? (input.terminalState ?? "failed") : "running";
     return { version: 1, solverId: envelope.solverId, promiseId: promise, executionId: job,
       assignmentSignature: envelope.contentSignature,
       sequence: input.reportSequences?.[index] ?? index + (input.firstSequence ?? 1),
@@ -73,7 +74,7 @@ if (input.op === "fixture") {
   for(let i=0;i<(input.repeatCount??0);i++) {
     const report={...copy(reports.at(-1)),sequence:input.reportSequences?.[reports.length] ?? reports.at(-1).sequence+1};
     if(i===input.repeatCount-1) {
-      report.status.state=report.result.state="failed";
+      report.status.state=report.result.state=input.terminalState ?? "failed";
       report.stopProof=copy(finalStop);
     }
     if(input.repeatFault==="mesh") report.result.mesh_recovery_version++;
@@ -95,7 +96,8 @@ if (input.op === "fixture") {
   const workerArchiveIdentity = { ...archiveIdentity, objectKey: "fixture/worker-reports.jsonl.gz",
     storedSha256: hash(workerBytes), storedByteSize: workerBytes.length, crc32c: crc32c(workerBytes) };
   const points = failures.map((point, index) => {
-    const report = input.reportPointCounts ? reports.find(report=>report.result.polars[0].attempts.some(
+    const report = input.receiptSequences ? reports.find(report=>report.sequence===input.receiptSequences[index]) :
+      input.reportPointCounts ? reports.find(report=>report.result.polars[0].attempts.some(
       source=>source.aoa_deg===point.aoa_deg)) :
       reports[input.fullInitialReport ? 0 : input.singleSource ? index : Math.max(0, index - 1)];
     const source = progressiveReportedPointSources(report.result).find(s => s.point.aoa_deg === point.aoa_deg);
@@ -125,7 +127,7 @@ if (input.op === "fixture") {
   console.log(JSON.stringify({ job, envelope, reports, points, archiveIdentity, workerArchiveIdentity,
     diagnosticProofs,reportMembers,
     bundle: bytes.toString("base64"), workerBundle: workerBytes.toString("base64"),
-    localResult: { ...reports.at(-1).result, state: "failed",
+    localResult: { ...reports.at(-1).result, state: input.terminalState ?? "failed",
       polars:[{...reports.at(-1).result.polars[0],attempts:failures}] } }));
 } else {
   const points = input.points;
