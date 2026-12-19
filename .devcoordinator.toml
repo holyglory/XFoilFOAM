@@ -32,7 +32,7 @@ command=["/usr/bin/corepack","pnpm","-r","--filter","@aerodb/core","--filter","@
 [[test.original-media-custody.check]]
 name="custody-api"
 tier="development"
-requires=["seed"]
+requires=["retirement-compat"]
 timeout_seconds=600
 env={ORIGINAL_MEDIA_CUSTODY_DISPOSABLE_DB="1"}
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/original-media-custody.test.ts"]
