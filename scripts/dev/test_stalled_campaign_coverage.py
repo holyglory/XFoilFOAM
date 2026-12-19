@@ -1311,17 +1311,24 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
 
     archive = {check["name"]: check for check in graphs["progressive-report-archive"]["check"]}
     closed = archive["closed-job-file-verification"]
-    assert closed["command"][:2] == ["/bin/bash", "-c"]
-    assert 'scripts/dev/run-test-scratch.py --tmpfs-fallback -- "${repo_git%/*}/.venv/bin/python" -m pytest -q tests/test_retention.py' in closed["command"][2]
-    assert '--junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"' in closed["command"][2]
+    assert closed["case_command"][:2] == ["/bin/bash", "-c"]
+    assert 'scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -q tests/test_retention.py' in closed["case_command"][2]
+    assert '--junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"' in closed["case_command"][2]
+    assert closed["case_command"] == [
+        "/bin/bash",
+        "-c",
+        'python="$PWD/.venv/bin/python"; if [ ! -x "$python" ]; then repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && python="${repo_git%/*}/.venv/bin/python"; fi && export PYTHONPATH="$PWD/src" && exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -q tests/test_retention.py --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"',
+    ]
+    assert closed["cases"] == [{"id": "isolated-retirement", "args": [], "postgres": "worker-custody"}]
+    assert closed["timeout_seconds"] == 1800
     assert closed["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
     custody = archive["closed-job-custody"]
     assert custody["case_command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "custody"]
     # A full release or selection of this check runs every workload. Each case
-    # gets the original ceiling and its own diagnostics, without fake ordering.
+    # gets the configured ceiling and its own diagnostics, without fake ordering.
     assert custody["requires"] == ["workspace"]
     assert custody["tier"] == "development"
-    assert custody["timeout_seconds"] == 600
+    assert custody["timeout_seconds"] == 1200
     assert custody["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
     assert custody["cases"] == [
         {"id": "closed-job-native", "args": ["native"]},
@@ -1332,7 +1339,7 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     # Every archive-bearing invocation remains visible to this registered
     # driver check. Preserve all earlier suites and verify the additions in
     # their actual branch, including the native consumer under apps/sweeper.
-    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 6
+    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 7
     assert "scratch_name" not in closed_driver
     wrapper = '"$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- '
     engine = 'if [ "$1" = engine ]; then exec ' + wrapper + '"$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi'
@@ -1497,7 +1504,8 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
             "worker-custody": (["pg16", "locks"], [
                 ("native-report-prefix", "native-prefix-postgres"),
                 ("legacy-worker-custody-contention", "isolated-worker"),
-                ("legacy-custody", "isolated-custody")]),
+                ("legacy-custody", "isolated-custody"),
+                ("closed-job-file-verification", "isolated-retirement")]),
             "relation-retention": (["pg16", "jsonb"], [
                 ("legacy-report-storage", "empty-schema"),
                 ("closed-job-custody", "closed-job-api"),
