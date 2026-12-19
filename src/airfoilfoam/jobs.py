@@ -728,7 +728,7 @@ def execute_job(
                 solver=dialect.transient_solver_command,
                 case=spec,
             ),
-        ):
+        ) as held_cpu_tokens:
             outcome = run_case(
                 dst_case, airfoil, spec, request.fluid, request.roughness,
                 request.mesh, request.solver, mesher, runner,
@@ -745,6 +745,7 @@ def execute_job(
                 urans_budget_s=request.budget_override_s,
                 urans_mesh=request.urans_mesh,
                 urans_precalc_mesh=request.urans_precalc_mesh,
+                cpu_tokens_held=held_cpu_tokens,
             )
         record_outcome(
             spec.chord,
@@ -801,7 +802,7 @@ def execute_job(
                         else dialect.steady_solver_command
                     ),
                 ),
-            ):
+            ) as held_cpu_tokens:
                 march = solve_polar_marched(
                     polar_dir, mesh_dir, airfoil, chord, speed, request.fluid, request.roughness,
                     resolved, request.solver, mesh_mesher, runner, aoas, n_cells=n_cells,
@@ -825,6 +826,7 @@ def execute_job(
                     cache=cache,
                     media_budget_s=settings.media_budget_seconds(),
                     mesh_quality_warnings=mesh_quality_warnings,
+                    cpu_tokens_held=held_cpu_tokens,
                 )
             ensure_not_cancelled()
             set_status(JobState.running, "polar complete", phase=JobPhase.ingesting, cpu_tokens_waiting=0, cpu_tokens_held=0)
@@ -902,7 +904,7 @@ def execute_job(
                     solver=solver_name,
                     case=case,
                 ),
-            ):
+            ) as held_cpu_tokens:
                 # Pass the RESOLVED params of the shared mesh (not the raw request)
                 # so the cache keys fields by the mesh geometry actually in use.
                 outcome = run_case(
@@ -919,6 +921,7 @@ def execute_job(
                     case_slug=spec.slug,
                     media_budget_s=settings.media_budget_seconds(),
                     mesh_quality_warnings=mesh_quality_warnings,
+                    cpu_tokens_held=held_cpu_tokens,
                 )
             return spec, outcome
 
