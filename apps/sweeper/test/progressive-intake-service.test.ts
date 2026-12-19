@@ -57,7 +57,7 @@ it("observes obsolete execution independently and drains its active proof before
     () =>
       new Promise((resolve) => {
         release = () =>
-          resolve({ inspected: 0, reported: 0, stopped: 0, errors: [] });
+          resolve({ inspected: 0, reported: 0, stopped: 0, repaired: 0, errors: [] });
       }),
   );
   const owner = new AbortController();
