@@ -1266,8 +1266,9 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     // Transport fixture only: the production object store does create-only
     // upload and full generation-pinned byte readback; native verifies it again.
     app.put(route,async (req:any,reply:any) => {
-      if (req.headers.authorization !== "Bearer "+token) return reply.code(401).send();
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) return reply.code(401).send();
       const value = parseOriginalMediaSourceHeader(req.headers[ORIGINAL_MEDIA_SOURCE_HEADER]);
+      if (value.executionId !== req.params.job || value.mediaId !== req.params.media) return reply.code(400).send();
       const path = join(volume,"hub-originals",req.params.media);
       await mkdir(join(volume,"hub-originals"),{recursive:true});
       await writeFile(path,req.body);
@@ -1277,10 +1278,22 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
       receipts.set(value.mediaId,receipt);
       return receipt;
     });
-    app.get(route+"/receipt",async (req:any,reply:any) => receipts.get(req.params.media) ?? reply.code(409).send());
-    app.post(route+"/verify",async (req:any,reply:any) => {
+    // Closed workers can prove a specific upload without download privileges.
+    const matchingUpload = (req:any) => {
+      const source = parseOriginalMediaSourceHeader(req.headers[ORIGINAL_MEDIA_SOURCE_HEADER]);
       const receipt = receipts.get(req.params.media);
-      if (!receipt || req.body.generation !== receipt.object.generation || req.body.sourceSha256 !== receipt.sourceSha256)
+      return source.executionId === req.params.job && source.mediaId === req.params.media &&
+        receipt && analysisContentHash(source) === receipt.sourceSha256 && req.body.sourceSha256 === receipt.sourceSha256
+        ? receipt : undefined;
+    };
+    app.post(route+"/upload/receipt",async (req:any,reply:any) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) return reply.code(401).send();
+      return matchingUpload(req) ?? reply.code(409).send();
+    });
+    app.post(route+"/upload/verify",async (req:any,reply:any) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) return reply.code(401).send();
+      const receipt = matchingUpload(req);
+      if (!receipt || req.body.generation !== receipt.object.generation || !req.body.challengeId)
         return reply.code(409).send();
       const object = await store.verifyObject({...receipt.object,verifiedAt:new Date(receipt.object.verifiedAt)});
       return {...receipt,object:{...object,verifiedAt:object.verifiedAt.toISOString()},challengeId:req.body.challengeId};
