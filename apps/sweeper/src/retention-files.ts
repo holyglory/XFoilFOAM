@@ -106,6 +106,18 @@ export class RetentionFiles implements ClosedProgressiveBackend {
     return result;
   }
 
+  async discardClosedProgressiveRoot(job: string, expectedPlan: string, owner?: ClosedProgressiveNativeOwner,
+                                    signal?: AbortSignal) {
+    const nativeOwner = owner ?? this.owners.get(job);
+    if (!nativeOwner) throw new FileRetentionHold("Native root removal has no verified worker owner");
+    const result = await this.run<{state: "removed"; files: number; allocatedBytes: number}>({
+      action: "progressive-discard", job, plan: expectedPlan, owner: nativeOwner,
+    }, undefined, signal ?? this.signal);
+    if (!result) return {state: "absent" as const, files: 0, allocatedBytes: 0};
+    this.owners.delete(job);
+    return result;
+  }
+
   async restoreArchive(job: string, manifest: ClosedProgressiveManifest, archive: ProgressiveEvidenceCustodyReceipt["remote"],
                        body: ReadableStream<Uint8Array>, signal: AbortSignal) {
     const owner = this.owners.get(job);

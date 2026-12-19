@@ -174,6 +174,13 @@ export interface ClosedProgressiveBackend {
     signal?: AbortSignal,
     scope?: ClosedProgressiveReclaimScope,
   ): Promise<ClosedProgressiveReclaimResponse>;
+  /** Remove a fully verified remote-solver job root after its DB receipt is committed. */
+  discardClosedProgressiveRoot?(
+    jobId: string,
+    expectedPlan: string,
+    owner?: ClosedProgressiveNativeOwner,
+    signal?: AbortSignal,
+  ): Promise<{state: "removed" | "absent"; files: number; allocatedBytes: number}>;
   reclaimClosedTerminalRankScratch?(
     jobId: string,
     manifests: ClosedProgressiveManifest[],
@@ -3812,4 +3819,99 @@ export async function stripClosedProgressiveJobs(
   }
   if (lastInspected !== after) await advanceClosedCursor(db,after,lastInspected);
   return completed;
+}
+
+function closedProgressiveDirectoryRemovalReceipt(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const receipt = value as Record<string, unknown>;
+  const automatic = receipt.automaticVerification;
+  if (receipt.complete !== true || receipt.outcome !== "duplicate-files" ||
+      !isSha256(receipt.planSha256) || !automatic || typeof automatic !== "object" ||
+      Array.isArray(automatic)) return null;
+  const proof = automatic as Record<string, unknown>;
+  if (proof.state !== "verified" || !isClosedProgressiveNativeOwner(proof.owner)) return null;
+  return {receipt, plan: receipt.planSha256, owner: proof.owner};
+}
+
+/** Remove the empty terminal roots left after progressive scientific reclaim.
+ *
+ * The ordinary reclaim intentionally leaves a readback window. This lane runs
+ * only after that receipt is complete and verified. It authorizes the root in
+ * PostgreSQL before native deletion, then records the native outcome. A crash
+ * between those steps is recoverable because the authorization remains pinned
+ * to the same plan and worker lock identity.
+ */
+export async function removeClosedProgressiveRoots(
+  db: DB,
+  engine: ClosedProgressiveBackend,
+  now: Date,
+  ageMs: number,
+  limit: number,
+  timeoutMs: number,
+  stop?: AbortSignal,
+) {
+  if (limit <= 0 || stop?.aborted || !engine.discardClosedProgressiveRoot) return 0;
+  const deadline = AbortSignal.timeout(10 * 60_000);
+  const signal = stop ? AbortSignal.any([deadline, stop]) : deadline;
+  const page = await db.transaction(async (tx) => {
+    await setClosedRetentionPlanningLimits(tx as unknown as DB, timeoutMs, false);
+    return tx.execute(sql`SELECT j.id,j.strip_report->'closedProgressiveFiles' AS receipt
+      FROM sim_jobs j
+      WHERE j.status IN ('done','failed','cancelled') AND j.engine_job_id=j.id::text
+        AND j.request_payload ? 'remoteProgressiveExecution' AND j.stripped_at IS NULL
+        AND j.strip_report#>>'{closedProgressiveFiles,complete}'='true'
+        AND j.strip_report#>>'{closedProgressiveFiles,outcome}'='duplicate-files'
+        AND j.strip_report#>>'{closedProgressiveFiles,automaticVerification,state}'='verified'
+        AND j.strip_report#>>'{closedProgressiveDirectoryRemoval,state}' IS DISTINCT FROM 'removed'
+        AND j.strip_report#>>'{closedProgressiveDirectoryRemoval,state}' IS DISTINCT FROM 'absent'
+        AND coalesce((j.strip_report#>>'{closedProgressiveDirectoryRemoval,retryAfter}')::timestamptz,'-infinity')<=clock_timestamp()
+        AND coalesce(j."finishedAt",j."ingestedAt",j."updatedAt",j."createdAt")<=${now.toISOString()}::timestamptz-(${ageMs}::float8*interval '1ms')
+      ORDER BY coalesce(j."finishedAt",j."ingestedAt",j."updatedAt",j."createdAt") NULLS FIRST,j.id
+      LIMIT ${Math.min(PAGE_SIZE, Math.max(1, limit * 4))}`);
+  });
+  let removed = 0;
+  for (const row of page) {
+    if (signal.aborted || removed >= limit) break;
+    const parsed = closedProgressiveDirectoryRemovalReceipt(row.receipt);
+    if (!parsed) continue;
+    const id = String(row.id);
+    const [ready] = await db.execute(sql`SELECT j.id FROM sim_jobs j
+      WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, parsed.plan)}`);
+    if (!ready) continue;
+    const authorized = await db.transaction(async (tx) => {
+      await setClosedRetentionPlanningLimits(tx as unknown as DB, timeoutMs, false);
+      const changed = await tx.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
+        jsonb_build_object('closedProgressiveDirectoryRemoval',jsonb_build_object(
+          'state','authorized','planSha256',${parsed.plan}::text,'authorizedAt',clock_timestamp()))
+        WHERE id=${id}::uuid AND strip_report->'closedProgressiveFiles'=${JSON.stringify(parsed.receipt)}::jsonb
+          AND strip_report#>>'{closedProgressiveFiles,complete}'='true'
+          AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${parsed.plan}
+          AND strip_report#>>'{closedProgressiveDirectoryRemoval,state}' IS DISTINCT FROM 'removed'
+          AND strip_report#>>'{closedProgressiveDirectoryRemoval,state}' IS DISTINCT FROM 'absent'
+        RETURNING id`);
+      return changed.length === 1;
+    });
+    if (!authorized) continue;
+    try {
+      signal.throwIfAborted();
+      const result = await engine.discardClosedProgressiveRoot(id, parsed.plan, parsed.owner, signal);
+      const changed = await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
+        jsonb_build_object('closedProgressiveDirectoryRemoval',jsonb_build_object(
+          'state',${result.state}::text,'planSha256',${parsed.plan}::text,'files',${result.files}::int,
+          'allocatedBytes',${result.allocatedBytes}::bigint,'completedAt',clock_timestamp()))
+        WHERE id=${id}::uuid AND strip_report#>>'{closedProgressiveDirectoryRemoval,state}'='authorized'
+          AND strip_report#>>'{closedProgressiveDirectoryRemoval,planSha256}'=${parsed.plan}
+        RETURNING id`);
+      if (changed.length === 1) removed++;
+    } catch (error) {
+      const reason = holdReason(error);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
+        jsonb_build_object('closedProgressiveDirectoryRemoval',jsonb_build_object(
+          'state','held','planSha256',${parsed.plan}::text,'reason',${reason}::text,
+          'retryAfter',clock_timestamp()+interval '10 minutes','checkedAt',clock_timestamp()))
+        WHERE id=${id}::uuid AND strip_report#>>'{closedProgressiveDirectoryRemoval,state}'='authorized'
+          AND strip_report#>>'{closedProgressiveDirectoryRemoval,planSha256}'=${parsed.plan}`);
+    }
+  }
+  return removed;
 }
