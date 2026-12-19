@@ -140,7 +140,7 @@ export async function readWorkerOriginalMediaCustody(
       AbortSignal.timeout(10_000),
       ...(signal ? [signal] : []),
     ]),
-    headers: { authorization: `Bearer ${owner.authToken}` },
+    headers: { "x-xfoilfoam-solver-token": owner.authToken },
   });
   return exactReceipt(await responseReceipt(response), source);
 }
@@ -187,7 +187,7 @@ export async function putWorkerOriginalMediaCustody(
       redirect: "error",
       signal: AbortSignal.timeout(10 * 60_000),
       headers: {
-        authorization: `Bearer ${owner.authToken}`,
+        "x-xfoilfoam-solver-token": owner.authToken,
         "content-type": "application/octet-stream",
         "content-length": String(size),
         [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source),
@@ -256,7 +256,7 @@ export async function verifyWorkerOriginalMediaCustody(
       ...(signal ? [signal] : []),
     ]),
     headers: {
-      authorization: `Bearer ${owner.authToken}`,
+      "x-xfoilfoam-solver-token": owner.authToken,
       "content-type": "application/json",
     },
     body: JSON.stringify({

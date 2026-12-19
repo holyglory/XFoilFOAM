@@ -152,9 +152,7 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
   const state = { push: true, fetch: true };
   const authenticate = async (req: FastifyRequest, reply: FastifyReply) => {
     const header = req.headers["x-xfoilfoam-solver-token"];
-    const credential =
-      req.headers.authorization?.replace(/^Bearer /, "") ??
-      (typeof header === "string" ? header : "");
+    const credential = typeof header === "string" ? header : "";
     const [owner] =
       await db.execute(sql`SELECT id,instance_id,auth_token_hash FROM registered_remote_solvers
       WHERE id=${body.solverId}::uuid AND auth_token_hash=${sha(credential)} AND revoked_at IS NULL`);
@@ -182,7 +180,7 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
   const url = (s: OriginalMediaSource) =>
     `${base}/api/sync/v1/progressive-executions/${job}/original-media/${s.mediaId}`;
-  const headers = { authorization: `Bearer ${token}` };
+  const headers = { "x-xfoilfoam-solver-token": token };
   const put = (
     s: OriginalMediaSource,
     bytes: Buffer,
@@ -385,10 +383,16 @@ it("keeps all eight original media separate from scaled public media, strictly r
         const unauthenticated = await x.put(
           first.source,
           x.originals.bytes[0],
-          { authorization: "Bearer wrong-disposable-worker" },
+          { "x-xfoilfoam-solver-token": "wrong-disposable-worker" },
         );
         expect(unauthenticated.status).toBe(401);
         await unauthenticated.body?.cancel();
+        const bearerOnly = await fetch(x.url(first.source) + "/receipt", {
+          headers: { authorization: `Bearer ${x.token}` },
+          redirect: "error",
+        });
+        expect(bearerOnly.status).toBe(401);
+        await bearerOnly.body?.cancel();
         x.state.push = false;
         const denied = await x.put(first.source, x.originals.bytes[0]);
         expect(denied.status).toBe(403);
