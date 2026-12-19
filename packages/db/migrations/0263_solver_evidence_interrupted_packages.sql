@@ -20,6 +20,10 @@ CREATE TABLE public.solver_evidence_interrupted_packages (
   scope_sha256 text NOT NULL,
   proof_sha256 text NOT NULL,
   proof_byte_size bigint NOT NULL,
+  proof_object_bucket text NOT NULL,
+  proof_object_key text NOT NULL,
+  proof_object_generation text NOT NULL,
+  proof_object_crc32c text NOT NULL,
   original_manifest_sha256 text NOT NULL,
   original_manifest_byte_size bigint NOT NULL,
   truncated_original_sha256 text NOT NULL,
@@ -73,7 +77,7 @@ CREATE TABLE public.solver_evidence_interrupted_packages (
     AND object_sha256 ~ '^[a-f0-9]{64}$'
   ),
   CONSTRAINT solver_evidence_interrupted_packages_size_check CHECK (
-    proof_byte_size > 0
+    proof_byte_size BETWEEN 1 AND 262144
     AND original_manifest_byte_size > 0
     AND truncated_original_byte_size > 0
     AND object_byte_size > 0
@@ -94,6 +98,11 @@ CREATE TABLE public.solver_evidence_interrupted_packages (
     AND object_generation ~ '^[1-9][0-9]{0,19}$'
     AND object_crc32c ~ '^[A-Za-z0-9+/]{6}==$'
     AND encode(decode(object_crc32c, 'base64'), 'base64') = object_crc32c
+    AND proof_object_bucket = object_bucket
+    AND proof_object_key = 'solver-evidence-partial/v1/proofs/sha256/' || left(proof_sha256, 2) || '/' || proof_sha256 || '.json'
+    AND proof_object_generation ~ '^[1-9][0-9]{0,19}$'
+    AND proof_object_crc32c ~ '^[A-Za-z0-9+/]{6}==$'
+    AND encode(decode(proof_object_crc32c, 'base64'), 'base64') = proof_object_crc32c
   ),
   CONSTRAINT solver_evidence_interrupted_packages_verification_check CHECK (
     generation_pinned
@@ -163,8 +172,17 @@ BEGIN
     AND generation.status IN ('active', 'attention')
     AND job.completed_cases = NEW.delivered_case_count
     AND job.total_cases = jsonb_array_length(dispatch.envelope#>'{scope,units}')
-    AND job.request_payload->>'remoteSolver' = 'true'
-    AND job.request_payload->'remoteProgressiveExecution' = dispatch.envelope
+    AND job.request_payload->'engineRequest' = dispatch.envelope->'request'
+    AND jsonb_typeof(job.request_payload->'remoteStartAuthorization') = 'object'
+    AND (job.request_payload->'remoteStartAuthorization')-
+      ARRAY['kind','executionId','contentSignature','authorizedAt','expiresAt'] = '{}'::jsonb
+    AND job.request_payload#>>'{remoteStartAuthorization,kind}' = 'authorized'
+    AND job.request_payload#>>'{remoteStartAuthorization,executionId}' = job.id::text
+    AND job.request_payload#>>'{remoteStartAuthorization,contentSignature}' = dispatch.content_signature
+    AND jsonb_typeof(job.request_payload#>'{remoteStartAuthorization,authorizedAt}') = 'string'
+    AND jsonb_typeof(job.request_payload#>'{remoteStartAuthorization,expiresAt}') = 'string'
+    AND btrim(job.request_payload#>>'{remoteStartAuthorization,authorizedAt}') <> ''
+    AND btrim(job.request_payload#>>'{remoteStartAuthorization,expiresAt}') <> ''
     AND NEW.dispatch_epoch_id = epoch.id
     AND NEW.dispatch_generation_id = generation.id
     AND NEW.promise_id = dispatch.promise_id

@@ -197,6 +197,12 @@ function registrationFor(
     scopeSha256: cancelledHzScopeSha256(scope),
     proofSha256: "b".repeat(64),
     proofByteSize: 2048,
+    proofObject: {
+      bucket: "interrupted-fixture-bucket",
+      key: `solver-evidence-partial/v1/proofs/sha256/bb/${"b".repeat(64)}.json`,
+      generation: "124",
+      crc32c: "AAAAAA==",
+    },
     originalManifestSha256: "c".repeat(64),
     originalManifestByteSize: 512,
     truncatedOriginalSha256: "d".repeat(64),
@@ -255,7 +261,16 @@ async function seed(db: DB) {
   );
   await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,campaign_id,status,engine_state,total_cases,completed_cases,request_payload)
     VALUES(${fixture.simJobId}::uuid,${fixture.simJobId},${fixture.campaignId}::uuid,'failed','failed',3,1,
-      ${JSON.stringify({ remoteSolver: true, remoteProgressiveExecution: fixture.envelope })}::jsonb)`);
+      ${JSON.stringify({
+        engineRequest: fixture.envelope.request,
+        remoteStartAuthorization: {
+          kind: "authorized",
+          executionId: fixture.simJobId,
+          contentSignature: fixture.envelope.contentSignature,
+          authorizedAt: "2026-12-19T00:00:00.000Z",
+          expiresAt: "2026-12-19T01:00:00.000Z",
+        },
+      })}::jsonb)`);
   await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,content_signature,envelope)
     VALUES(${fixture.simJobId}::uuid,${fixture.promiseId}::uuid,${fixture.solverId}::uuid,
       ${fixture.envelope.contentSignature},${JSON.stringify(fixture.envelope)}::jsonb)`);
@@ -283,19 +298,49 @@ it("records one exact acknowledgement, confirms it read-only, and rejects drift 
       expect(confirmed.registration.object.key).toContain(
         "solver-evidence-partial/v1/sha256/aa/",
       );
+      const [proofObject] =
+        await transaction.execute(sql`SELECT proof_sha256,proof_byte_size::integer AS proof_byte_size,
+        proof_object_bucket,proof_object_key,proof_object_generation,proof_object_crc32c
+        FROM solver_evidence_interrupted_packages WHERE id=${first.id}::uuid`);
+      expect(proofObject).toEqual({
+        proof_sha256: registration.proofSha256,
+        proof_byte_size: registration.proofByteSize,
+        proof_object_bucket: registration.proofObject.bucket,
+        proof_object_key: registration.proofObject.key,
+        proof_object_generation: registration.proofObject.generation,
+        proof_object_crc32c: registration.proofObject.crc32c,
+      });
+      await expect(
+        confirmInterruptedPackage(transaction as unknown as DB, {
+          ...registration,
+          proofSha256: "1".repeat(64),
+          proofObject: {
+            ...registration.proofObject,
+            key: `solver-evidence-partial/v1/proofs/sha256/11/${"1".repeat(64)}.json`,
+          },
+        }),
+      ).rejects.toThrow("immutable interrupted package drift");
+      await expect(
+        confirmInterruptedPackage(transaction as unknown as DB, {
+          ...registration,
+          proofObject: { ...registration.proofObject, generation: "125" },
+        }),
+      ).rejects.toThrow("immutable interrupted package drift");
       await expect(
         insertInterruptedPackage(transaction as unknown as DB, {
           ...registration,
-          proofSha256: "1".repeat(64),
+          proofByteSize: 262145,
         }),
-      ).rejects.toThrow("immutable interrupted package drift");
+      ).rejects.toThrow("262144-byte cap");
       await expect(
         transaction.transaction(async (nested) => {
           await nested.execute(
             sql`UPDATE solver_evidence_interrupted_packages SET proof_sha256='1' WHERE id=${first.id}::uuid`,
           );
         }),
-      ).rejects.toThrow("immutable interrupted package acknowledgements");
+      ).rejects.toThrow(
+        "Interrupted HZ package acknowledgements are immutable",
+      );
       throw rollback;
     }),
   ).rejects.toBe(rollback);

@@ -4550,6 +4550,12 @@ tier = "development"
 requires = ["artifact-metadata-replay"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-object-storage-migration.test.ts"]
 [[test.solver-throughput-recovery.check]]
+name = "interrupted-package-custody"
+tier = "development"
+requires = ["schema"]
+timeout_seconds = 300
+command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "exec", "vitest", "run", "test/solver-evidence-interrupted-packages.test.ts", "--reporter=default"]
+[[test.solver-throughput-recovery.check]]
 name = "report-contracts"
 tier = "development"
 requires = ["artifact-locking"]

@@ -15,6 +15,8 @@ const BUCKET = /^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/;
 const EMPTY_MEMBER_SET_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const OBJECT_PREFIX = "solver-evidence-partial/v1/sha256/";
+const PROOF_OBJECT_PREFIX = "solver-evidence-partial/v1/proofs/sha256/";
+const MAX_PROOF_BYTES = 262_144;
 const MAX_GCS_GENERATION = 18_446_744_073_709_551_615n;
 
 export interface CancelledHzInterruptedScope {
@@ -35,6 +37,13 @@ export interface InterruptedPackageObject {
   bucket: string;
   key: string;
   generation: string;
+}
+
+export interface InterruptedPackageProofObject {
+  bucket: string;
+  key: string;
+  generation: string;
+  crc32c: string;
 }
 
 export interface InterruptedPackageVerification {
@@ -72,6 +81,7 @@ export interface InterruptedPackageRegistration {
   scopeSha256: string;
   proofSha256: string;
   proofByteSize: number;
+  proofObject: InterruptedPackageProofObject;
   originalManifestSha256: string;
   originalManifestByteSize: number;
   truncatedOriginalSha256: string;
@@ -243,7 +253,12 @@ function validateRegistration(input: InterruptedPackageRegistration): void {
   hash(input.dispatchSignature, "dispatchSignature");
   hash(input.scopeSha256, "scopeSha256");
   hash(input.proofSha256, "proofSha256");
-  positiveSafeInteger(input.proofByteSize, "proofByteSize");
+  const proofByteSize = positiveSafeInteger(
+    input.proofByteSize,
+    "proofByteSize",
+  );
+  if (proofByteSize > MAX_PROOF_BYTES)
+    fail(`proofByteSize exceeds the ${MAX_PROOF_BYTES}-byte cap`);
   hash(input.originalManifestSha256, "originalManifestSha256");
   positiveSafeInteger(
     input.originalManifestByteSize,
@@ -304,6 +319,30 @@ function validateRegistration(input: InterruptedPackageRegistration): void {
   const expectedKey = `${OBJECT_PREFIX}${object.sha256.slice(0, 2)}/${object.sha256}.tar.zst`;
   if (object.key !== expectedKey)
     fail("object key is not the content-addressed interrupted-package key");
+
+  const proofObject = input.proofObject;
+  if (
+    typeof proofObject.bucket !== "string" ||
+    !BUCKET.test(proofObject.bucket)
+  )
+    fail("proofObject.bucket is invalid");
+  if (proofObject.bucket !== object.bucket)
+    fail("proof object and archive object must use the same bucket");
+  if (
+    typeof proofObject.generation !== "string" ||
+    !GENERATION.test(proofObject.generation)
+  )
+    fail("proofObject.generation is invalid");
+  if (BigInt(proofObject.generation) > MAX_GCS_GENERATION)
+    fail("proofObject.generation exceeds the GCS uint64 range");
+  if (
+    typeof proofObject.crc32c !== "string" ||
+    !CRC32C.test(proofObject.crc32c)
+  )
+    fail("proofObject.crc32c is invalid");
+  const expectedProofKey = `${PROOF_OBJECT_PREFIX}${input.proofSha256.slice(0, 2)}/${input.proofSha256}.json`;
+  if (proofObject.key !== expectedProofKey)
+    fail("proof object key is not the content-addressed proof key");
 
   if (
     typeof input.verification.mode !== "string" ||
@@ -368,6 +407,10 @@ function storedMatches(
     ["scope_sha256", input.scopeSha256],
     ["proof_sha256", input.proofSha256],
     ["proof_byte_size", input.proofByteSize],
+    ["proof_object_bucket", input.proofObject.bucket],
+    ["proof_object_key", input.proofObject.key],
+    ["proof_object_generation", input.proofObject.generation],
+    ["proof_object_crc32c", input.proofObject.crc32c],
     ["original_manifest_sha256", input.originalManifestSha256],
     ["original_manifest_byte_size", input.originalManifestByteSize],
     ["truncated_original_sha256", input.truncatedOriginalSha256],
@@ -450,8 +493,17 @@ async function assertRegisteredOwner(
       AND generation.status IN ('active','attention')
       AND job.completed_cases=${input.deliveredCaseCount}
       AND job.total_cases=jsonb_array_length(dispatch.envelope#>'{scope,units}')
-      AND job.request_payload->>'remoteSolver'='true'
-      AND job.request_payload->'remoteProgressiveExecution'=dispatch.envelope
+      AND job.request_payload->'engineRequest'=dispatch.envelope->'request'
+      AND jsonb_typeof(job.request_payload->'remoteStartAuthorization')='object'
+      AND (job.request_payload->'remoteStartAuthorization')-
+        ARRAY['kind','executionId','contentSignature','authorizedAt','expiresAt']='{}'::jsonb
+      AND job.request_payload#>>'{remoteStartAuthorization,kind}'='authorized'
+      AND job.request_payload#>>'{remoteStartAuthorization,executionId}'=job.id::text
+      AND job.request_payload#>>'{remoteStartAuthorization,contentSignature}'=dispatch.content_signature
+      AND jsonb_typeof(job.request_payload#>'{remoteStartAuthorization,authorizedAt}')='string'
+      AND jsonb_typeof(job.request_payload#>'{remoteStartAuthorization,expiresAt}')='string'
+      AND btrim(job.request_payload#>>'{remoteStartAuthorization,authorizedAt}')<>''
+      AND btrim(job.request_payload#>>'{remoteStartAuthorization,expiresAt}')<>''
       AND dispatch.promise_id=${input.promiseId}::uuid
       AND dispatch.solver_id=${input.registeredSolverId}::uuid
       AND dispatch.content_signature=${input.dispatchSignature}
@@ -531,6 +583,7 @@ export async function insertInterruptedPackage(
         sim_job_id,dispatch_epoch_id,dispatch_generation_id,promise_id,registered_solver_id,
         source_instance_id,engine_job_id,engine_case_slug,scope_cases_path,interrupted_aoa_deg,
         delivered_case_count,dispatch_signature,scope_sha256,proof_sha256,proof_byte_size,
+        proof_object_bucket,proof_object_key,proof_object_generation,proof_object_crc32c,
         original_manifest_sha256,original_manifest_byte_size,truncated_original_sha256,
         truncated_original_byte_size,declared_member_set_sha256,declared_member_count,
         retained_member_set_sha256,retained_member_count,missing_member_set_sha256,
@@ -543,7 +596,8 @@ export async function insertInterruptedPackage(
         ${input.promiseId}::uuid,${input.registeredSolverId}::uuid,${input.sourceInstanceId},
         ${input.engineJobId},${input.engineCaseSlug},${input.scopeCasesPath},${input.interruptedAoaDeg},
         ${input.deliveredCaseCount},${input.dispatchSignature},${input.scopeSha256},${input.proofSha256},
-        ${input.proofByteSize},${input.originalManifestSha256},${input.originalManifestByteSize},
+        ${input.proofByteSize},${input.proofObject.bucket},${input.proofObject.key},
+        ${input.proofObject.generation},${input.proofObject.crc32c},${input.originalManifestSha256},${input.originalManifestByteSize},
         ${input.truncatedOriginalSha256},${input.truncatedOriginalByteSize},${input.declaredMemberSetSha256},
         ${input.declaredMemberCount},${input.retainedMemberSetSha256},${input.retainedMemberCount},
         ${input.missingMemberSetSha256},${input.missingMemberCount},${input.siblingDerivedMemberCount},
