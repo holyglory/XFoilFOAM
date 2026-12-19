@@ -11347,7 +11347,7 @@ def _terminal_failed_deployed_status(job, cpu_held=4, active_solver=None):
 
 
 @contextlib.contextmanager
-def _terminal_failed_zero_count_peer(sql, tmp_path, status_shape=None):
+def _terminal_failed_zero_count_peer(sql, tmp_path, status_shape=None, *, authenticated=False):
     import copy
     import re
     import runpy
@@ -11379,23 +11379,60 @@ import {readFileSync} from 'node:fs';
 import {analysisContentHash} from '@aerodb/db/analysis-target';
 import {progressiveRemotePointProjection} from '@aerodb/db/progressive-remote-point-projection';
 import {progressiveReportedPointSources} from '@aerodb/db/progressive-remote-report';
-const {report,envelope}=JSON.parse(readFileSync(0,'utf8'));
+import {sealProgressiveRemoteExecution} from '@aerodb/db/progressive-remote-execution';
+import {randomUUID} from 'node:crypto';
+let {report,envelope,authenticated}=JSON.parse(readFileSync(0,'utf8'));
 const polar=report.result.polars[0],point=polar.attempts[0];
+if(authenticated) {
+  const units=Array.from({length:report.status.total_cases},(_,i)=>({
+    unitId:randomUUID(),token:randomUUID(),alpha:point.aoa_deg+i,activeBudgetSeconds:900}));
+  envelope=sealProgressiveRemoteExecution({solverId:envelope.solverId,promiseId:envelope.promiseId,
+    scope:{...envelope.scope,executionContract:'progressive-cfd-v1',targetId:'a'.repeat(64),
+      recipeId:'b'.repeat(64),stage:2,tokens:units.map(u=>u.token),units},
+    request:{execution_id:report.executionId,expected_engine:report.status.requested_engine,
+      expected_execution_pool:report.status.execution_pool,expected_solver_budget_version:2,
+      expected_mesh_recovery_version:3,airfoil:{name:'isolated-terminal-fixture'},chord_lengths:[1],speeds:[30],
+      aoa:{angles:units.map(u=>u.alpha)},solver:{flow_solver_family:'simpleFoam',force_transient:false,warm_start:true},
+      resources:{case_concurrency:1,case_solver_budget_seconds:900}}});
+  report.assignmentSignature=envelope.contentSignature;
+  Object.assign(report.result,{engine:report.status.engine,execution_pool:report.status.execution_pool,
+    requested_engine:report.status.requested_engine,requested_execution_pool:report.status.execution_pool,
+    mesh_recovery_version:3});
+  Object.assign(point,{engine:report.status.engine,solver_active_seconds:0.1});
+  report.stopProof.ownership_basis='recorded_execution_namespace';
+}
 console.log(JSON.stringify({signature:analysisContentHash(report),text:JSON.stringify(report),
+  report,envelope,
   pointSignature:progressiveReportedPointSources(report.result)[0].contentSignature,
   projection:progressiveRemotePointProjection({report,envelope,polar,point})}));
 """
     node = subprocess.run(["node", "--import", "tsx", "--input-type=module", "-e", source],
                           cwd=Path(__file__).parents[1] / "apps/api", capture_output=True, text=True,
-                          input=json.dumps({"report": full, "envelope": envelope}), timeout=30)
+                          input=json.dumps({"report": full, "envelope": envelope, "authenticated": authenticated}), timeout=30)
     assert node.returncode == 0, node.stderr[-1200:]
     generated = json.loads(node.stdout)
+    full, envelope = generated["report"], generated["envelope"]
+    _write_json(root / "result.json", full["result"])
+    proof["assignmentSignature"] = envelope["contentSignature"]
     raw = generated["text"].encode()
     proof.update(envelope=envelope, contentSignature=generated["signature"],
                  member=hashlib.sha256(raw).hexdigest(), memberSize=len(raw))
     proof["archiveIdentity"].update(signature=proof["contentSignature"], reportSha256=proof["member"],
                                      reportByteSize=len(raw), compression="gzip", archiveFormat="jsonl",
                                      mimeType="application/gzip")
+    objects = {}
+    if authenticated:
+        import gzip
+        import google_crc32c
+        for kind in ("remote", "worker"):
+            line = json.dumps({"sourceKind": kind, "kind": "report", "executionId": job,
+                "sequence": proof["sequence"], "contentSignature": proof["contentSignature"],
+                "reportSha256": proof["member"], "reportByteSize": len(raw)}, separators=(",", ":"))
+            bundle = gzip.compress((line[:-1] + ',"report":' + generated["text"] + '}\n').encode(), mtime=0)
+            objects[kind] = {"bytes": base64.b64encode(bundle).decode(), "identity": {
+                **proof["archiveIdentity"], "sourceKind": kind, "objectKey": f"reports/{kind}.jsonl.gz",
+                "storedByteSize": len(bundle), "storedSha256": hashlib.sha256(bundle).hexdigest(),
+                "crc32c": base64.b64encode(google_crc32c.value(bundle).to_bytes(4, "big")).decode()}}
     manifest = (folder / "evidence_manifest.json").read_bytes()
     p.update(id=str(uuid.uuid4()), remote=str(uuid.uuid4()), rid=str(uuid.uuid4()),
              result=str(uuid.uuid4()), archive=str(uuid.uuid4()), artifact=str(uuid.uuid4()),
@@ -11439,12 +11476,14 @@ console.log(JSON.stringify({signature:analysisContentHash(report),text:JSON.stri
                 f"NULL::{schema}.{table},{literal(row)});")
     try:
         for hub, schema in zip((True, False), schemas):
-            sql(f"CREATE SCHEMA {schema};" + "".join(
+            sql(f"BEGIN; CREATE SCHEMA {schema};" + "".join(
                 f"CREATE TABLE {schema}.{table} AS SELECT * FROM public.{table} WITH NO DATA;"
-                for table in tables))
+                for table in tables) + "COMMIT;")
             attempt_id = p["id"] if hub else p["remote"]
             bundle = str(uuid.uuid4())
             archive = {**proof["archiveIdentity"], "sourceKind": "remote" if hub else "worker"}
+            if authenticated:
+                archive = objects[archive["sourceKind"]]["identity"]
             stored = json.loads(sql(f"SELECT progressive_report_compact_header({literal(full)});"))
             rows = {
                 "sim_jobs": [{"id": job, "engine_job_id": job, "status": "cancelled", "engine_state": "cancelled",
@@ -11516,9 +11555,11 @@ console.log(JSON.stringify({signature:analysisContentHash(report),text:JSON.stri
                     "progressive_worker_archive_reclaims": [{"sim_job_id": job, "point_content_signature": p["point"],
                                                              "completed_at": instant}],
                 })
-            sql("".join(insert(schema, table, row) for table, records in rows.items() for row in records))
+            sql("BEGIN;" + "".join(insert(schema, table, row)
+                for table, records in rows.items() for row in records) + "COMMIT;")
         yield {"module": m, "data": {"job": job}, "pairs": pairs, "schemas": schemas, "sql": sql,
-               "root": root, "sub": sub, "full": full, "projection": generated["projection"], "tables": tables}
+               "root": root, "sub": sub, "full": full, "projection": generated["projection"], "tables": tables,
+               "objects": objects}
     finally:
         for schema in schemas:
             sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
@@ -11534,7 +11575,7 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         m, job = peer["module"], peer["data"]["job"]
         snapshots = []
         for hub in (True, False):
-            with _cancelled_diagnostic_transaction(peer, hub) as query:
+            with _terminal_failed_transaction(peer, hub) as query:
                 ordinary, held = m["snapshot"](query, peer["pairs"], hub)
                 assert ordinary == {} and held == {job: "hub-owner" if hub else "worker-owner"}
                 ready, held = m["snapshot"](query, peer["pairs"], hub, terminal_failed=True)
@@ -11549,7 +11590,7 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
                 "UPDATE result_attempts SET valid_for_polar=true",
                 f"INSERT INTO progressive_cfd_budget_extensions(source_engine_job_id,state) VALUES('{job}','pending')",
             ):
-                with _cancelled_diagnostic_transaction(peer, hub, change) as query:
+                with _terminal_failed_transaction(peer, hub, change) as query:
                     ready, held = m["snapshot"](query, peer["pairs"], hub, terminal_failed=True)
                     assert ready == {} and held == {job: "hub-owner" if hub else "worker-owner"}
         hub_row, worker_row = snapshots
@@ -11615,7 +11656,7 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         @contextlib.contextmanager
         def database(hub):
             assert hub is False
-            with _cancelled_diagnostic_transaction(peer, False) as query:
+            with _terminal_failed_transaction(peer, False) as query:
                 yield query
         namespace = m["confirm_committed"].__globals__
         with monkeypatch.context() as patch:
@@ -11627,7 +11668,7 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         assert not (peer["sub"] / m["JOURNAL"]).exists()
         assert (peer["sub"] / ".submission-cancelled.json").is_file()
         assert '"confirmed":1' in capsys.readouterr().out
-        with _cancelled_diagnostic_transaction(peer, False) as query:
+        with _terminal_failed_transaction(peer, False) as query:
             ready, held = m["snapshot"](query, peer["pairs"], False, terminal_failed=True)
             assert ready == {} and held == {job: "worker-owner"}
 
@@ -11676,3 +11717,287 @@ def test_cancelled_v1_terminal_failed_point_deployed_status_requires_exact_signe
     changed["stopProof"]["observed_at"] = "2026-12-19T00:01:00Z"
     with pytest.raises(ValueError, match="terminal compact stop differs from signed report"):
         m["validate_terminal_failed_report"](job, points, proof, 0, 8, full_report=changed)
+
+
+@contextlib.contextmanager
+def _terminal_failed_transaction(peer, hub, change=""):
+    # Match database() in the operator; large custody predicates otherwise
+    # compile unnecessary JIT programs for each disposable connection.
+    with _cancelled_diagnostic_transaction(peer, hub, "SET LOCAL jit=off;" + change) as query:
+        yield query
+
+
+@contextlib.contextmanager
+def _terminal_staged_database(peer, hub, trace=None):
+    import subprocess
+
+    schema = peer["schemas"][0 if hub else 1]
+    with subprocess.Popen(["psql", "-X", "-qAtw", "-v", "ON_ERROR_STOP=1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as db:
+        def query(text):
+            if trace is not None:
+                with Path(trace).open("a") as out:
+                    out.write(json.dumps({"hub": hub, "sql": text}) + "\n")
+            db.stdin.write(text + ";\n\\echo END-TERMINAL-FIXTURE\n")
+            db.stdin.flush()
+            rows = []
+            while True:
+                row = db.stdout.readline()
+                if not row:
+                    raise ValueError(db.stderr.read()[-1200:])
+                if row == "END-TERMINAL-FIXTURE\n":
+                    return rows
+                rows.append(row.rstrip("\n"))
+        try:
+            query(f"SET search_path={schema},public; SET statement_timeout='30s'; SET lock_timeout='1s'; SET jit=off")
+            yield query
+        finally:
+            if db.poll() is None:
+                query("ROLLBACK")
+            db.stdin.close()
+            db.wait(timeout=10)
+
+
+@contextlib.contextmanager
+def _terminal_staged_transport(peer, tmp_path, monkeypatch):
+    """Run the actual bootstrap/remote child and actual cloud JS; replace external transports only."""
+    import copy
+    import inspect
+    import shlex
+    import subprocess
+    import sys
+
+    m = peer["module"]
+    source = Path(__file__).parents[1].joinpath("scripts/deploy/retire-cancelled-delivered-hz.py").read_text()
+    source = source.split("# operator entry point\n")[0].replace(
+        "exec(shared_code(), N)", "exec(" + repr(m["shared_code"]()) + ", N)", 1)
+    source = source.replace("def checkpoint_hold():", "def checkpoint_hold():\n    return " + repr(m["checkpoint_hold"]()), 1)
+    trace = tmp_path / "worker-transactions.jsonl"
+    # The worker child has no Hub transport. Any accidental reader call in
+    # transported remote() fails before it can touch another host.
+    source += "\n" + inspect.getsource(_terminal_staged_database) + f'''
+@contextlib.contextmanager
+def database(hub):
+    require(hub is False, "worker must not connect to Hub")
+    with _terminal_staged_database({{"schemas":{peer["schemas"]!r}}}, False, {str(trace)!r}) as query:
+        yield query
+VOLUME = Path({str(tmp_path)!r})
+def check_volume():
+    require(VOLUME.is_dir(), "fixture volume missing")
+N["in_use"] = lambda volume: set()
+def forbidden_ssh(*args):
+    raise ValueError("nested SSH forbidden")
+N["ssh"] = forbidden_ssh
+'''
+    original_run, original_popen = subprocess.run, subprocess.Popen
+    state = {"fault": None, "cloud": [], "hz": [], "leases": 0}
+
+    def offline_popen(command, *args, **kwargs):
+        if command[:2] == ["terminal-fixture-ssh", "hz-solver2"]:
+            invocation = shlex.split(command[-1])
+            assert invocation == ["ionice", "-c3", "nice", "-n19", "python3", "-IB", "-c", m["TERMINAL_BOOTSTRAP"]]
+            state["hz"].append(True)
+            if len(state["hz"]) % 2 == 0 and state.get("before_action"):
+                state["before_action"]()
+            return original_popen([sys.executable, "-IB", "-c", invocation[-1]], *args, **kwargs)
+        return original_popen(command, *args, **kwargs)
+
+    def offline_run(command, *args, **kwargs):
+        if command[:2] != ["terminal-fixture-ssh", "airfoils.pro"]:
+            return original_run(command, *args, **kwargs)
+        parsed = shlex.split(command[-1])
+        assert parsed[:8] == ["docker", "exec", "-i", "-w", "/app/apps/api", "app-node-api-1", "node", "--import"]
+        script = parsed[-1]
+        assert script in (m["CLOUD"], m["TERMINAL_REPORT_CLOUD"])
+        terminal = script == m["TERMINAL_REPORT_CLOUD"]
+        groups = json.loads(kwargs["input"])
+        # Discovery has released both DB transactions before either cloud read.
+        assert peer["sql"]("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation "
+            f"WHERE c.relnamespace IN ('{peer['schemas'][0]}'::regnamespace,'{peer['schemas'][1]}'::regnamespace) "
+            "AND l.mode IN ('RowShareLock','RowExclusiveLock')") == "0"
+        objects = {}
+        if terminal:
+            assert [p["sourceKind"] for p in groups[peer["data"]["job"]]] == ["remote", "worker"]
+            assert len(groups) == 1
+            for value in peer["objects"].values():
+                item = copy.deepcopy(value)
+                objects[item["identity"]["objectKey"]] = item
+            worker = objects[peer["objects"]["worker"]["identity"]["objectKey"]]
+            if state["fault"] == "worker-truncated":
+                worker["bytes"] = base64.b64encode(base64.b64decode(worker["bytes"])[:-4]).decode()
+            if state["fault"] == "worker-generation":
+                worker["identity"]["generation"] = "1797638400000002"
+        else:
+            for points in groups.values():
+                for p in points:
+                    objects[p["key"]] = {"identity": {"bucket": p["bucket"], "objectKey": p["key"],
+                        "generation": p["generation"], "crc32c": p["crc"], "storedByteSize": p["size"]},
+                        "metadata": {name: str(p[key]) for name, key in (
+                            ("stored-sha256", "sha"), ("stored-size", "size"), ("tar-sha256", "tarSha"),
+                            ("tar-size", "tarSize"), ("manifest-sha256", "manifest"),
+                            ("manifest-size", "manifestSize"), ("bundled-file-count", "members"))}}
+        storage = '''
+import {Readable as FixtureReadable} from 'node:stream';
+const objects=FIXTURE;
+process.env.AIRFOILFOAM_EVIDENCE_BUCKET='terminal-fixture';
+process.env.AIRFOILFOAM_DEPLOYMENT_ROLE='hub';
+class Storage {
+  bucket(bucket) { return {file(key,options) {
+    const x=objects[key], a=x?.identity;
+    if(!a || bucket!==a.bucket) throw Error('foreign object');
+    return {
+      async getMetadata() {return [{bucket,name:key,generation:a.generation,crc32c:a.crc32c,
+        size:String(a.storedByteSize),metadata:x.metadata}];},
+      createReadStream(opts) {
+        if(options.generation!==a.generation || opts.validation!=='crc32c' || opts.decompress!==false)
+          throw Error('unpinned read');
+        return FixtureReadable.from(Buffer.from(x.bytes,'base64'));
+      },
+      async download() {throw Error('must stream original reports');},
+    };
+  }};}
+}
+'''.replace("FIXTURE", json.dumps(objects))
+        script = script.replace('import {Storage} from "@google-cloud/storage";', storage)
+        run = original_run(["node", "--import", "tsx", "--input-type=module", "-e", script],
+            input=kwargs["input"], capture_output=True, text=True,
+            cwd=Path(__file__).parents[1] / "apps/api", timeout=60)
+        assert run.returncode == 0, run.stderr[-1200:]
+        state["cloud"].append("both-originals" if terminal else "evidence")
+        if terminal:
+            output = json.loads(run.stdout)
+            entry = output[peer["data"]["job"]]
+            if state["fault"] == "one-receipt":
+                entry["checked"] = 1
+                entry["receipts"].pop()
+            if state["fault"] == "swapped-receipts":
+                entry["receipts"].reverse()
+            if state["fault"] == "byte-count":
+                entry["bytes"] += 1
+            run.stdout = json.dumps(output)
+            if state.get("after_cloud"):
+                state["after_cloud"]()
+        return run
+
+    with monkeypatch.context() as scoped:
+        scoped.setitem(m["N"], "ssh", lambda host: ["terminal-fixture-ssh", host])
+        scoped.setattr(subprocess, "Popen", offline_popen)
+        scoped.setattr(subprocess, "run", offline_run)
+        yield source, state, trace
+
+
+@pytest.mark.parametrize("media", [None, "canonical-empty"], ids=["null-media", "signed-empty-media"])
+def test_cancelled_v1_terminal_failed_point_transported_action_verifies_both_originals(
+        obsolete_attempt_database, tmp_path, monkeypatch, media):
+    with _terminal_failed_zero_count_peer(obsolete_attempt_database, tmp_path, (4, "rhoPimpleFoam"),
+                                         authenticated=True) as peer:
+        m, job = peer["module"], peer["data"]["job"]
+        assert m["TERMINAL_EMPTY_MEDIA_SHA256"] == m["digest"]({"files": [], "media": []})
+        if media:
+            peer["sql"](f"UPDATE {peer['schemas'][1]}.sim_jobs SET strip_report=jsonb_set(strip_report,"
+                f"'{{closedProgressiveFiles,mediaSha256}}','\"{m['TERMINAL_EMPTY_MEDIA_SHA256']}\"')")
+        originals = json.dumps(peer["objects"], sort_keys=True)
+        with _terminal_staged_transport(peer, tmp_path, monkeypatch) as (source, state, trace):
+            with _terminal_staged_database(peer, True) as query:
+                preview = m["inspect_group"](query, peer["pairs"], None, source, terminal_failed=True)
+                assert preview["held"] == {} and set(preview["ok"]) == {job}
+                assert preview["operation"] == "preview" and preview["terminalReportObjects"] == 2
+                assert preview["objects"] == 1 and peer["root"].is_dir()
+                again = m["inspect_group"](query, peer["pairs"], None, source, terminal_failed=True)
+                assert again["ok"] == preview["ok"]  # Staging contributes no clock or nonce to the plan.
+                applied = m["inspect_group"](query, peer["pairs"], {job: preview["ok"][job][0]}, source,
+                                              terminal_failed=True)
+                assert applied["held"] == {} and applied["operation"] == "apply"
+                assert applied["ok"] == preview["ok"] and applied["terminalReportObjects"] == 2
+        assert state["cloud"] == ["evidence", "both-originals"] * 3 and len(state["hz"]) == 6
+        assert json.dumps(peer["objects"], sort_keys=True) == originals
+        assert not peer["root"].exists() and not (peer["sub"] / m["JOURNAL"]).exists()
+        assert (peer["sub"] / ".submission-cancelled.json").is_file()
+        statements = [json.loads(line)["sql"] for line in trace.read_text().splitlines()]
+        assert statements.count("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY") == 3
+        assert any("FOR UPDATE OF j SKIP LOCKED" in sql for sql in statements)
+        for schema in peer["schemas"]:
+            assert peer["sql"](f"SELECT completed_cases||'|'||total_cases FROM {schema}.sim_jobs") == "0|8"
+            assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == "1"
+            assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_report_archive_members") == "1"
+
+
+def test_cancelled_v1_terminal_failed_point_staged_transport_refuses_stale_or_partial_proofs(
+        obsolete_attempt_database, tmp_path, monkeypatch):
+    with _terminal_failed_zero_count_peer(obsolete_attempt_database, tmp_path, (2, None), authenticated=True) as peer:
+        m, job = peer["module"], peer["data"]["job"]
+        before = _inventory_snapshot(peer["root"])
+        with _terminal_staged_transport(peer, tmp_path, monkeypatch) as (source, state, _):
+            with _terminal_staged_database(peer, True) as query:
+                for fault in ("one-receipt", "swapped-receipts", "byte-count", "worker-truncated", "worker-generation"):
+                    state["fault"] = fault
+                    with pytest.raises(ValueError, match="terminal report cloud (custody differs|receipts differ)"):
+                        m["inspect_group"](query, peer["pairs"], None, source, terminal_failed=True)
+                    assert _inventory_snapshot(peer["root"]) == before
+                    assert not (peer["sub"] / m["JOURNAL"]).exists()
+                state["fault"] = None
+                with (peer["root"] / ".execute.lock").open("rb") as running_preview:
+                    fcntl.flock(running_preview, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = m["inspect_group"](query, peer["pairs"], None, source, terminal_failed=True)
+                    assert not result["ok"] and job in result["held"]
+                    assert _inventory_snapshot(peer["root"]) == before
+                for hub in (True, False):
+                    schema = peer["schemas"][0 if hub else 1]
+                    state["after_cloud"] = lambda: peer["sql"](
+                        f"UPDATE {schema}.progressive_report_archive_bundles SET generation='1797638400000002'")
+                    state["hz"].clear()
+                    result = m["inspect_group"](query, peer["pairs"], None, source, terminal_failed=True)
+                    assert not result["ok"] and job in result["held"]
+                    assert result["held"][job] == ("hub-stage-changed" if hub else "worker terminal authority changed")
+                    assert _inventory_snapshot(peer["root"]) == before
+                    peer["sql"](f"UPDATE {schema}.progressive_report_archive_bundles SET generation='1797638400000001'")
+                    state.pop("after_cloud")
+                # The Hub loses authority after final handoff but before the
+                # native detach. The child must use its same-channel lease.
+                state["hz"].clear()
+                state["before_action"] = lambda: peer["sql"](
+                    f"UPDATE {peer['schemas'][0]}.calculation_epochs SET current=false")
+                try:
+                    with pytest.raises(ValueError, match="Hub terminal authority changed"):
+                        m["inspect_group"](query, peer["pairs"], None, source, terminal_failed=True)
+                    assert _inventory_snapshot(peer["root"]) == before
+                    assert not (peer["sub"] / m["JOURNAL"]).exists()
+                finally:
+                    peer["sql"](f"UPDATE {peer['schemas'][0]}.calculation_epochs SET current=true")
+
+
+def test_cancelled_v1_terminal_failed_point_media_guard_runs_in_read_only_postgres(
+        obsolete_attempt_database, tmp_path):
+    with _terminal_failed_zero_count_peer(obsolete_attempt_database, tmp_path, (2, None)) as peer:
+        m, job = peer["module"], peer["data"]["job"]
+        schema = peer["schemas"][1]
+        for value, accepted in ((None, True), (m["TERMINAL_EMPTY_MEDIA_SHA256"], True),
+                                ("f" * 64, False), ("", False), ("null", False), ({}, False)):
+            peer["sql"](f"UPDATE {schema}.sim_jobs SET strip_report=jsonb_set(strip_report,"
+                f"'{{closedProgressiveFiles,mediaSha256}}',{m['diagnostic_json_literal'](value)})")
+            with _terminal_staged_database(peer, False) as query:
+                ready, held = m["terminal_read_snapshot"](query, peer["pairs"], False)
+                assert (job in ready) is accepted
+                assert held == ({} if accepted else {job: "worker-owner"})
+        for hub in (True, False):
+            for builder in (m["locked_sql"], m["points_sql"]):
+                assert "FOR UPDATE" not in builder(peer["pairs"], hub, terminal_failed=True, read_only=True)
+                assert "FOR SHARE" not in builder(peer["pairs"], hub, terminal_failed=True, read_only=True)
+            assert "FOR SHARE" not in m["terminal_report_sql"](peer["pairs"], hub, read_only=True)
+
+
+def test_cancelled_v1_terminal_failed_point_transport_pins_content_size_and_request():
+    import copy
+    import runpy
+
+    m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    request = "a" * 64
+    packet = m["terminal_packet"]("proof", request, {"ready": {}, "held": {}})
+    assert m["terminal_unpack"](packet, "proof", request) == packet["payload"]
+    for fields in ({"kind": "action"}, {"requestSha256": "b" * 64}, {"payloadByteSize": True},
+                   {"payloadByteSize": packet["payloadByteSize"] + 1}, {"payloadSha256": "b" * 64},
+                   {"payload": {"ready": {"extra": []}, "held": {}}}, {"extra": True}):
+        changed = copy.deepcopy(packet)
+        changed.update(fields)
+        with pytest.raises(ValueError, match="terminal response"):
+            m["terminal_unpack"](changed, "proof", request)

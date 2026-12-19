@@ -40,6 +40,7 @@ STAGE = ".retiring-" + RELEASE
 JOURNAL = STAGE + ".json"
 TERMINAL_HISTORY_MAX_SAMPLES = 2000
 TERMINAL_HISTORY_SOURCE_SAMPLE_CAP = 1_000_000
+TERMINAL_EMPTY_MEDIA_SHA256 = "09d66b249b30a78740904f87a29f1087be2d7649b01bca4fec798c37fc4616a0"
 MISSING_FRAME_TRACK = {"missing": True, "stationary": False, "periods_retained": None,
                        "reason": "engine shipped no frame_track for a shedding URANS point"}
 COMPACT_TERMINAL_HEADER_KEYS = frozenset((
@@ -314,7 +315,7 @@ def terminal_failed_attempt_guard():
             OR EXISTS (SELECT FROM result_media_repairs t WHERE t.result_attempt_id=a.id)))"""
 
 
-def terminal_report_sql(pairs, hub):
+def terminal_report_sql(pairs, hub, *, read_only=False):
     """Read the exact immutable latest report for terminal-failed-point mode."""
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
     archive = """jsonb_build_object('bucket',b.bucket,'objectKey',b.object_key,'generation',b.generation,
@@ -349,7 +350,7 @@ def terminal_report_sql(pairs, hub):
           AND latest.report->>'executionId'=j.id::text
           AND latest.report->>'assignmentSignature'=c.signature
           AND b.compression='gzip' AND b.archive_format='jsonl'
-        ORDER BY j.id FOR SHARE OF j,latest,b,m NOWAIT"""
+        ORDER BY j.id {"" if read_only else "FOR SHARE OF j,latest,b,m NOWAIT"}"""
     return prefix + f"""
         SELECT j.id,jsonb_build_object(
             'sequence',latest.sequence,'contentSignature',latest.content_signature,
@@ -374,7 +375,7 @@ def terminal_report_sql(pairs, hub):
           AND latest.assignment_signature=c.signature
           AND latest.report->>'executionId'=j.id::text
           AND b.compression='gzip' AND b.archive_format='jsonl'
-        ORDER BY j.id FOR SHARE OF j,latest,b,m NOWAIT"""
+        ORDER BY j.id {"" if read_only else "FOR SHARE OF j,latest,b,m NOWAIT"}"""
 
 
 def terminal_failed_report_summary(proof):
@@ -668,11 +669,12 @@ def compare_terminal_failed(job, hub, worker, cloud=None):
             "reportSha256": summary["reportSha256"], "reportByteSize": summary["reportByteSize"]}
 
 
-def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, terminal_failed=False):
+def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, terminal_failed=False, read_only=False):
     # Terminal jobs are allowed to keep their already delivered attempts.
     # An expired/cancelled promise alone is never permission to discard work.
     require(not (terminal_failed and (interrupted_package is not None or retirement_plan is not None)),
             "terminal failed mode cannot replay another retirement mode")
+    require(not read_only or terminal_failed, "read-only discovery requires terminal failed mode")
     interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
     require(retirement_plan is None or (not hub and interrupted is not None and type(retirement_plan) is str
             and SHA.fullmatch(retirement_plan)), "invalid interrupted replay")
@@ -734,7 +736,9 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, te
             'historicalRawFiles','terminalRanks','postCloseRanks','closedProcessorFileRead',
             'closedProgressiveScan','workerRetirement'],false)"""
     else:
-        terminal_strip = "j.strip_report#>>'{closedProgressiveFiles,complete}'='true' AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' IS NULL"
+        terminal_strip = f"""j.strip_report#>>'{{closedProgressiveFiles,complete}}'='true' AND
+            (j.strip_report#>>'{{closedProgressiveFiles,mediaSha256}}' IS NULL OR
+             j.strip_report#>>'{{closedProgressiveFiles,mediaSha256}}'='{TERMINAL_EMPTY_MEDIA_SHA256}')"""
     ref = "o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'"
     count_guard = terminal_failed_attempt_guard() if terminal_failed else "j.completed_cases>0"
     if interrupted is not None:
@@ -767,10 +771,11 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, te
         AND ((j.completed_cases=(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)
             {"+ (SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id) OR (" + v1_overlap_sql() + ")" if hub else ""})
             {"OR ((SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)=j.completed_cases+1)" if terminal_failed else ""})
-        ORDER BY j.id FOR UPDATE OF j SKIP LOCKED"""
+        ORDER BY j.id {"" if read_only else "FOR UPDATE OF j SKIP LOCKED"}"""
 
 
-def points_sql(pairs, hub, terminal_failed=False):
+def points_sql(pairs, hub, terminal_failed=False, *, read_only=False):
+    require(not read_only or terminal_failed, "read-only discovery requires terminal failed mode")
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
     attempt_projection = ", 'attempt'," + diagnostic_attempt_json("a") if terminal_failed else ""
     if hub:
@@ -805,7 +810,7 @@ def points_sql(pairs, hub, terminal_failed=False):
                  (a.evidence_archive_id IS NULL AND COALESCE(a.evidence_payload->>'force_history',
                      a.evidence_payload->>'steady_history') IS NULL AND (a.evidence_payload->>'frame_track' IS NULL
                      OR a.evidence_payload#>>'{{frame_track,missing}}'='true')))
-        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,u,s,b NOWAIT"""
+        ORDER BY a.sim_job_id,a.id {"" if read_only else "FOR SHARE OF a,u,s,b NOWAIT"}"""
     return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'rid',a.result_id,'seq',h.sequence,
             'point',h.point_content_signature,'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
@@ -819,7 +824,7 @@ def points_sql(pairs, hub, terminal_failed=False):
         WHERE t.completed_at IS NOT NULL AND h.delivered_at IS NOT NULL AND l.received_at IS NOT NULL
             AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
             AND w.content_signature=l.receipt#>>'{{receipt,source,progressiveEvidence,reportContentSignature}}'
-        ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h,l,t NOWAIT"""
+        ORDER BY a.sim_job_id,a.id {"" if read_only else "FOR SHARE OF a,h,l,t NOWAIT"}"""
 
 
 @contextlib.contextmanager
@@ -1027,14 +1032,15 @@ def complete_inventory(points, count, hub, terminal_failed=False):
             and (hub or len({p["remote"] for p in points}) == count))
 
 
-def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None, terminal_failed=False):
+def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=None, terminal_failed=False, read_only=False):
     held = {}
     ready = {}
     interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
     require(not (terminal_failed and (interrupted_package is not None or retirement_plan is not None)),
             "terminal failed mode cannot replay another retirement mode")
+    require(not read_only or terminal_failed, "read-only discovery requires terminal failed mode")
     for line in query(locked_sql(pairs, hub, interrupted_package=interrupted_package,
-                                retirement_plan=retirement_plan, terminal_failed=terminal_failed)):
+                                retirement_plan=retirement_plan, terminal_failed=terminal_failed, read_only=read_only)):
         job, engine, count, promise, sibling = line.split("|", 4)
         require(job not in ready and (0 < int(count) <= 64 or
                 (terminal_failed and engine == "cancelled" and int(count) == 0) or
@@ -1050,7 +1056,7 @@ def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=Non
             held[j] = "hub-owner" if hub else "worker-owner"
     selected = [p for p in pairs if p[0] in ready]
     if selected:
-        for line in query(points_sql(selected, hub, terminal_failed=terminal_failed)):
+        for line in query(points_sql(selected, hub, terminal_failed=terminal_failed, read_only=read_only)):
             job, item = line.split("|", 1)
             ready[job][3].append(json.loads(item))
         expected = lambda job: ready[job][1] + (1 if terminal_failed else 0)
@@ -1060,7 +1066,7 @@ def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=Non
                 job, item = line.split("|", 1)
                 ready[job][3].append(json.loads(item))
     if terminal_failed and selected:
-        for line in query(terminal_report_sql(selected, hub)):
+        for line in query(terminal_report_sql(selected, hub, read_only=read_only)):
             job, item = line.split("|", 1)
             ready[job][5] = json.loads(item)
     for job, (_, count, _, points, _, terminal_report) in list(ready.items()):
@@ -1240,7 +1246,7 @@ if(!bucket || process.env.AIRFOILFOAM_DEPLOYMENT_ROLE==="remote-solver") process
 const output={};
 function check(ok,reason){if(!ok)throw Error(reason);}
 for(const [id,proofs] of Object.entries(groups)) {
-  output[id]={checked:0,bytes:0,projections:[],reports:[]};
+  output[id]={checked:0,bytes:0,projections:[],reports:[],receipts:[]};
   for(const x of proofs) {
     try {
       const a=x.archiveIdentity;
@@ -1268,6 +1274,8 @@ for(const [id,proofs] of Object.entries(groups)) {
       const points=progressiveReportedPointSources(original.result);
       check(Array.isArray(original.result?.polars),"report");
       output[id].reports.push(original);
+      output[id].receipts.push({sourceKind:x.sourceKind,archiveIdentity:a,
+        member:x.member,memberSize:x.memberSize,sequence:x.sequence,contentSignature:x.contentSignature});
       output[id].projections.push({sourceKind:x.sourceKind,points:points.map(source=>({
         case:source.point.case_slug,alpha:source.point.aoa_deg,point:source.point,
         projection:progressiveRemotePointProjection({...source,envelope:x.envelope,report:original}),
@@ -1320,12 +1328,23 @@ def terminal_cloud_check(groups):
     result = json.loads(proc.stdout)
     require(set(result) == set(groups), "terminal report cloud reader incomplete")
     for job, proofs in groups.items():
-        require(not result[job].get("error") and result[job].get("checked") == len(proofs)
-                and result[job].get("bytes") == sum(p["archiveIdentity"]["storedByteSize"] for p in proofs)
-                and type(result[job].get("reports")) is list
-                and len(result[job]["reports"]) == len(proofs),
-                "terminal report cloud custody differs")
+        validate_terminal_cloud(proofs, result[job])
     return result
+
+
+def validate_terminal_cloud(proofs, value):
+    """Bind every transported original to its exact source, member and generation."""
+    require(type(value) is dict and set(value) == {"checked", "bytes", "reports", "projections", "receipts"}
+            and type(value["checked"]) is int and value["checked"] == len(proofs)
+            and type(value["bytes"]) is int
+            and value["bytes"] == sum(p["archiveIdentity"]["storedByteSize"] for p in proofs)
+            and all(type(value[k]) is list and len(value[k]) == len(proofs)
+                    for k in ("reports", "projections", "receipts")), "terminal report cloud custody differs")
+    expected = [{k: p[k] for k in (
+        "sourceKind", "archiveIdentity", "member", "memberSize", "sequence", "contentSignature")} for p in proofs]
+    require(same_json(value["receipts"], expected) and all(
+        item.get("sourceKind") == proof["sourceKind"]
+        for item, proof in zip(value["projections"], proofs)), "terminal report cloud receipts differ")
 
 
 def same_json(a, b):
@@ -2873,7 +2892,178 @@ def retire_interrupted_package(package, expected_plan=None, *, python_module_roo
             query("ROLLBACK")
 
 
-def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, terminal_failed=False):
+TERMINAL_BOOTSTRAP = r'''
+import hashlib,json,sys
+raw=sys.stdin.buffer.readline(16*1024**2+1)
+if not raw.endswith(b"\n") or len(raw)>16*1024**2: raise ValueError("terminal transfer limit")
+p=json.loads(raw)
+canonical=lambda v: json.dumps(v,separators=(",",":"),sort_keys=True,allow_nan=False).encode()
+if set(p)!={"kind","source","sourceSha256","args","argsSha256","argsByteSize"}: raise ValueError("terminal transfer keys")
+if p["kind"] not in ("proof","action"): raise ValueError("terminal transfer kind")
+if hashlib.sha256(p["source"].encode()).hexdigest()!=p["sourceSha256"]: raise ValueError("terminal source changed")
+args=canonical(p["args"])
+if len(args)!=p["argsByteSize"] or hashlib.sha256(args).hexdigest()!=p["argsSha256"]: raise ValueError("terminal arguments changed")
+n={"__name__":"hz_terminal_retirement","__file__":"retire-cancelled-delivered-hz.py"}
+exec(compile(p["source"],n["__file__"],"exec"),n)
+result=n["terminal_worker_preview"](*p["args"]) if p["kind"]=="proof" else n["remote"](*p["args"])
+n["_wire_write"](sys.stdout,n["terminal_packet"](p["kind"],p["argsSha256"],result))
+'''
+
+
+def terminal_packet(kind, request, payload):
+    raw = encode(payload).encode()
+    require(len(raw) < DRIVER_MAX_WIRE, "terminal payload limit")
+    return {"kind": kind, "requestSha256": request, "payload": payload,
+            "payloadSha256": hashlib.sha256(raw).hexdigest(), "payloadByteSize": len(raw)}
+
+
+def terminal_unpack(message, kind, request):
+    require(type(message) is dict and set(message) == {
+        "kind", "requestSha256", "payload", "payloadSha256", "payloadByteSize"}
+        and message["kind"] == kind and message["requestSha256"] == request,
+        "terminal response identity")
+    raw = encode(message["payload"]).encode()
+    require(type(message["payloadByteSize"]) is int and len(raw) == message["payloadByteSize"]
+            and len(raw) < DRIVER_MAX_WIRE
+            and hashlib.sha256(raw).hexdigest() == message["payloadSha256"], "terminal response content differs")
+    return message["payload"]
+
+
+def terminal_read_snapshot(query, pairs, hub):
+    """Discovery has no row locks and is never authority to remove files."""
+    query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    try:
+        return snapshot(query, pairs, hub, terminal_failed=True, read_only=True)
+    finally:
+        query("ROLLBACK")
+
+
+def terminal_worker_preview(pairs):
+    pairs = roster(pairs)
+    require(len(pairs) == 1, "terminal proof batch limit")
+    with database(False) as query:
+        ready, held = terminal_read_snapshot(query, pairs, False)
+    return {"ready": ready, "held": held}
+
+
+def terminal_hz_call(source, kind, args, alive=None):
+    """One bounded operator-to-HZ channel; HZ has no cloud reader or credentials."""
+    packet = {"kind": kind, "source": source, "sourceSha256": hashlib.sha256(source.encode()).hexdigest(),
+              "args": args, "argsSha256": digest(args), "argsByteSize": len(encode(args).encode())}
+    require(kind in ("proof", "action") and len(encode(packet).encode()) + 1 <= DRIVER_MAX_WIRE,
+            "terminal request limit")
+    command = N["ssh"]("hz-solver2") + [shlex.join([
+        "ionice", "-c3", "nice", "-n19", "python3", "-IB", "-c", TERMINAL_BOOTSTRAP])]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, bufsize=1) as proc:
+        try:
+            _wire_write(proc.stdin, packet)
+            deadline, sequence = time.monotonic() + 145, 0
+            while True:
+                require(time.monotonic() < deadline, "terminal worker deadline")
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    readable = selector.select(min(15, max(0, deadline - time.monotonic())))
+                if not readable:
+                    if alive is not None:
+                        alive()
+                    continue
+                message = _wire_read(proc.stdout, timeout=1)
+                if type(message) is dict and message.get("kind") == "lease":
+                    require(kind == "action" and alive is not None and set(message) == {"kind", "sequence"}
+                            and type(message["sequence"]) is int and message["sequence"] == sequence + 1,
+                            "terminal lease sequence differs")
+                    sequence += 1
+                    _wire_write(proc.stdin, {"kind": "lease", "sequence": sequence, "alive": alive() is True})
+                    continue
+                result = terminal_unpack(message, kind, packet["argsSha256"])
+                proc.stdin.close()
+                require(proc.wait(timeout=12) == 0, "terminal worker exit")
+                if alive is not None:
+                    require(alive(), "lost Hub terminal authority")
+                return result
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
+def inspect_terminal_failed_group(query, pairs, plans, source):
+    """Read both receipts first, authenticate on the operator, then reacquire authority."""
+    pairs = roster(pairs)
+    require(len(pairs) == 1, "terminal proof batch limit")
+    operation = "apply" if plans is not None else "preview"
+    empty = {"mode": "terminal-failed-point-" + operation, "operation": operation,
+             "ok": {}, "held": {}, "objects": 0, "terminalReportObjects": 0}
+    hub, held = terminal_read_snapshot(query, pairs, True)
+    if not hub:
+        return {**empty, "held": held}
+    selected = [p for p in pairs if p[0] in hub]
+    stage = terminal_hz_call(source, "proof", [selected])
+    require(type(stage) is dict and set(stage) == {"ready", "held"}
+            and type(stage["ready"]) is dict and type(stage["held"]) is dict
+            and set(stage["ready"]).isdisjoint(stage["held"])
+            and set(stage["ready"]) | set(stage["held"]) == set(hub), "terminal worker proof count differs")
+    worker = stage["ready"]
+    held.update(stage["held"])
+    hub = {j: row for j, row in hub.items() if j in worker}
+    if not hub:
+        return {**empty, "held": held}
+    # Neither database transaction remains open during the generation-pinned
+    # cloud reads. Only the operator can reach the trusted Hub reader.
+    cloud = cloud_check(hub)
+    for job in list(hub):
+        if cloud[job].get("error"):
+            held[job] = "cloud-" + cloud[job]["error"]
+            del hub[job]
+    if not hub:
+        return {**empty, "held": held}
+    terminal_cloud = terminal_cloud_check({j: [row[5], worker[j][5]] for j, row in hub.items()})
+    selected = [p for p in pairs if p[0] in hub]
+    query("BEGIN")
+    try:
+        tx, = query("SELECT txid_current()::text")
+        current, unavailable = snapshot(query, selected, True, terminal_failed=True)
+        for job in list(hub):
+            if job not in current or not same_json(current[job], hub[job]):
+                held[job] = unavailable.get(job, "hub-stage-changed")
+                del hub[job]
+                continue
+            require(same_diagnostic_body(terminal_cloud[job]["reports"][0], hub[job][5]["report"], query),
+                    "terminal compact header protocol differs")
+        if not hub:
+            return {**empty, "held": held}
+        selected = [p for p in pairs if p[0] in hub]
+        def alive():
+            require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost Hub terminal ownership")
+            fresh, refused = snapshot(query, selected, True, terminal_failed=True)
+            require(not refused and same_json(fresh, hub), "Hub terminal authority changed")
+            return True
+        require(alive(), "lost Hub terminal authority")
+        out = terminal_hz_call(source, "action", [selected, hub,
+            {j: cloud[j] for j in hub}, {j: terminal_cloud[j] for j in hub}, plans, False, True,
+            {j: digest(worker[j]) for j in hub}], alive)
+        require(type(out) is dict and out.get("mode") == empty["mode"] and out.get("operation") == operation
+                and type(out.get("ok")) is dict and type(out.get("held")) is dict
+                and set(out["ok"]).isdisjoint(out["held"])
+                and set(out["ok"]) | set(out["held"]) == set(hub), "incomplete terminal confirmation")
+        out["held"].update(held)
+        out["objects"] = sum(cloud[j]["checked"] for j in out["ok"])
+        out["terminalReportObjects"] = sum(terminal_cloud[j]["checked"] for j in out["ok"])
+        return out
+    finally:
+        query("ROLLBACK")
+
+
+def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, terminal_failed=False, terminal_stage=None):
+    require((terminal_failed and not allow_interrupted and type(terminal_stage) is dict
+             and set(terminal_stage) == {p[0] for p in pairs} and set(terminal_cloud) == set(terminal_stage)
+             and all(type(pin) is str and SHA.fullmatch(pin) for pin in terminal_stage.values()))
+            or (not terminal_failed and terminal_stage is None), "terminal staged authority required")
     check_volume()
     apply = plans is not None
     good = {}
@@ -2881,8 +3071,10 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
     with database(False) as query:
         query("BEGIN")
         transaction, = query("SELECT txid_current()::text")
+        parent = _DriverPeer() if terminal_failed else None
         def lease():
-            return query("SELECT txid_current_if_assigned()::text") == [transaction]
+            return query("SELECT txid_current_if_assigned()::text") == [transaction] and (
+                parent is None or parent.alive())
         worker, held = snapshot(query, pairs, False, terminal_failed=terminal_failed)
         live = N["in_use"](VOLUME)
         diagnostics = {}
@@ -2903,9 +3095,10 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
                 terminal_full_report = None
                 if terminal_failed:
-                    terminal_cloud = terminal_cloud_check({job: [hub[job][5], worker[job][5]]})
-                    require(job in terminal_cloud and not terminal_cloud[job].get("error")
-                            and terminal_cloud[job].get("checked", 0) == 2, "terminal report cloud unavailable")
+                    require(digest(worker[job]) == terminal_stage[job], "worker terminal authority changed")
+                    require(hub[job][5]["sourceKind"] == "remote" and worker[job][5]["sourceKind"] == "worker",
+                            "terminal report source differs")
+                    validate_terminal_cloud([hub[job][5], worker[job][5]], terminal_cloud[job])
                     reports = terminal_cloud[job].get("reports")
                     require(type(reports) is list and len(reports) == 2, "terminal full report missing")
                     require(all(same_diagnostic_body(report, row[5]["report"], query)
@@ -2942,26 +3135,27 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
             for job, item in good.items():
                 confirm_retirement(VOLUME, job, item)
     after = os.statvfs(VOLUME)
-    print(encode({"mode": (("terminal-failed-point-" + ("apply" if apply else "preview"))
+    out = {"mode": (("terminal-failed-point-" + ("apply" if apply else "preview"))
                            if terminal_failed else ("discard" if apply else "preview")),
                   "operation": "apply" if apply else "preview",
                   "ok": {j: [x["plan"], x["allocatedBytes"], x["files"]] for j, x in good.items()},
                   "held": held, "diagnostics": diagnostics, "free": after.f_bavail * after.f_frsize,
-                  "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}), flush=True)
+                  "delta": (after.f_bavail-before.f_bavail) * after.f_frsize}
+    if terminal_failed:
+        return out
+    print(encode(out), flush=True)
 
 
 def inspect_group(query, pairs, plans, source, allow_interrupted=False, terminal_failed=False):
+    if terminal_failed:
+        require(not allow_interrupted, "terminal failed mode cannot mix interrupted retirement")
+        return inspect_terminal_failed_group(query, pairs, plans, source)
     query("BEGIN")
     try:
         tx, = query("SELECT txid_current()::text")
         ready, held = snapshot(query, pairs, True, terminal_failed=terminal_failed)
         cloud = cloud_check(ready) if ready else {}
-        terminal_cloud = terminal_cloud_check({job: [ready[job][5]] for job in ready}
-                                              ) if terminal_failed and ready else {}
-        if terminal_failed:
-            for job in ready:
-                require(same_diagnostic_body(terminal_cloud[job]["reports"][0], ready[job][5]["report"], query),
-                        "terminal compact header protocol differs")
+        terminal_cloud = {}
         for job, checked in cloud.items():
             if checked.get("error"):
                 held[job] = "cloud-" + checked["error"]

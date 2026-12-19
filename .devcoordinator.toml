@@ -6308,3 +6308,14 @@ timeout_seconds=900
 env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1",npm_config_offline="true",COREPACK_ENABLE_NETWORK="0"}
 command=["/bin/bash","-c","exec .venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- .venv/bin/python -m pytest -q tests/test_retention.py -k 'fast_v2 or obsolete_generation' --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
 diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[test.cancelled-terminal.postgres]
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
+[[test.cancelled-terminal.check]]
+name="proof"
+tier="development"
+timeout_seconds=540
+command=["/bin/sh","scripts/dev/check-cancelled-v1.sh","terminal_failed_point","-vv","-o","faulthandler_timeout=90"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
