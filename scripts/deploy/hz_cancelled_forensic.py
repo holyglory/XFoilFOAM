@@ -663,21 +663,13 @@ def _download_identity(path):
     return {"sha256": sha.hexdigest(), "byteSize": size, "crc32c": base64.b64encode(crc.digest()).decode()}
 
 
-def validate_retirement(job_root, package, *, job, signature, solver):
-    """Read-only validation inside retirement's execute/publication/submission locks.
-
-    The driver owns DB authority and generation-pinned cloud downloads. Native
-    code rechecks BOTH downloads, the complete restored envelope and exact local
-    originals. Paths and restore times are deliberately absent from the returned
-    binding so a second fresh post-ack restore produces the same preview plan.
-    """
+def validate_readback(package, *, job, signature, solver):
+    """Authenticate the exact post-ack downloads even on committed replay."""
     binding = retirement_binding(package, job=job, signature=signature, solver=solver)
     r, readback = binding["registration"], package["readback"]
-    root = _directory(job_root)
-    _no_mounts(root)
     for name in ("archivePath", "proofPath", "restoreDirectory"):
         path = Path(readback[name]).absolute()
-        require(not path.is_relative_to(root) and all(p.name != job for p in (path, *path.parents)),
+        require(all(p.name != job for p in (path, *path.parents)),
                 "cloud readback must remain outside the solver job")
     proof_path = Path(readback["proofPath"]).absolute()
     proof_raw = _read(_directory(proof_path.parent), proof_path.name)
@@ -695,6 +687,21 @@ def validate_retirement(job_root, package, *, job, signature, solver):
             and proof["packageMemberSetSha256"] == r["packageMemberSetSha256"]
             and len(proof["packageMembers"]) == r["packageMemberCount"]
             and proof["report"]["scope"] == r["scope"], "restored registration differs")
+    return binding, proof
+
+
+def validate_retirement(job_root, package, *, job, signature, solver):
+    """Read-only validation inside retirement's execute/publication/submission locks.
+
+    The driver owns DB authority and generation-pinned cloud downloads. Native
+    code rechecks BOTH downloads, the complete restored envelope and exact local
+    originals. Paths and restore times are deliberately absent from the returned
+    binding so a second fresh post-ack restore produces the same preview plan.
+    """
+    root = _directory(job_root)
+    _no_mounts(root)
+    binding, proof = validate_readback(package, job=job, signature=signature, solver=solver)
+    r = binding["registration"]
     scope = r["scope"]
     require(_read(root, HOLD) == canonical({"schemaVersion": 1, "preservationKind": KIND,
                                           "scope": scope, "cleanupAuthorized": False}), "bound retention hold differs")

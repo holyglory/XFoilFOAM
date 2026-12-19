@@ -5607,3 +5607,437 @@ def test_cancelled_forensic_retirement_rechecks_lease_after_detached_verificatio
     assert (stage / j.case.module.HOLD).exists()
     assert j.check(preview["plan"]) == preview
     assert not stage.exists()
+
+
+@pytest.fixture
+def cancelled_forensic_driver(cancelled_forensic, tmp_path, monkeypatch):
+    import contextlib
+    def create(*, delivered=0):
+        requested = 7 if delivered else 4
+        j = _interrupted_retirement(cancelled_forensic(requested=requested, delivered=delivered, retirement=True),
+                                   tmp_path, monkeypatch)
+        volume = tmp_path / "volume"
+        volume.mkdir()
+        for name in ("jobs", "submissions"):
+            (tmp_path / name).rename(volume / name)
+        j.case.root = volume / "jobs" / j.case.root.name
+        j.case.evidence = j.case.root / j.case.scope["evidencePath"]
+        j.case.interrupted = j.case.evidence / j.case.interrupted.name
+        j.sub = volume / "submissions" / j.case.root.name
+        g = j.native["retire"].__globals__
+        monkeypatch.setitem(g, "VOLUME", volume)
+        hub_points, worker_points = [], []
+        def uid(number):
+            return f"{number:08x}-1111-4111-8111-111111111111"
+        for i, ((slug, angle), p) in enumerate(j.points.items()):
+            h = {**{k: p[k] for k in ("manifestSize", "manifest", "sha", "size", "method", "history")},
+                 "case": slug, "alpha": angle, "id": uid(100 + i), "remote": uid(200 + i), "rid": uid(300 + i),
+                 "seq": i + 1, "point": _sha(f"point {i}".encode()), "upload": uid(400 + i), "result": uid(500 + i),
+                 "archive": uid(600 + i), "artifact": uid(700 + i), "bucket": "fixture", "key": f"bundle/{i}",
+                 "generation": "123456", "crc": "AAAAAA==", "tarSize": 10240, "tarSha": "f" * 64, "members": 0}
+            receipt = {"kind": "hub-progressive-evidence-custody", "brokeredUploadId": h["upload"],
+                "canonical": {"resultId": h["result"], "resultAttemptId": h["id"], "archiveId": h["archive"], "artifactId": h["artifact"]},
+                "remote": {a: h[b] for a, b in (("generation", "generation"), ("objectKey", "key"), ("bucket", "bucket"),
+                    ("crc32c", "crc"), ("storedSha256", "sha"), ("storedByteSize", "size"), ("manifestSha256", "manifest"),
+                    ("manifestByteSize", "manifestSize"), ("bundledFileCount", "members"), ("tarSha256", "tarSha"), ("tarByteSize", "tarSize"))},
+                "source": {"engineJobId": j.case.root.name, "engineCaseSlug": slug, "aoaDeg": angle,
+                    "remoteResultAttemptId": h["remote"], "remoteResultId": h["rid"], "promiseId": j.registration["promiseId"],
+                    "solverId": j.native["N"]["SOLVER"], "progressiveEvidence": {"pointContentSignature": h["point"], "sequence": h["seq"]}}}
+            p["receipt"] = receipt
+            folder = j.case.root / f"cases/{slug}/a{i}/evidence"
+            auth = {"caseSlug": slug, "jobId": j.case.root.name, "evidenceBase": f"a{i}/evidence",
+                    "receiptHmac": p["hmac"], "receipt": receipt}
+            intent = {"kind": "brokered-local-evidence-reclaim-intent", "authorization": auth, "plannedBytes": p["size"],
+                      "paths": [{"name": "engine_evidence.tar.zst", "byteSize": p["size"]}]}
+            j.write(folder / "brokered_hub_binding.database.json", {"authorization": auth, "state": "hub_progressive_custody"})
+            j.write(folder / "brokered_local_reclaim.intent.json", intent)
+            j.write(folder / "brokered_local_reclaim.json", {"authorization": auth, "intentSha256": j.native["digest"](intent),
+                "state": "complete", "deletedPaths": ["engine_evidence.tar.zst"], "bytesDeleted": p["size"]})
+            hub_points.append(h)
+            worker_points.append({**{k: h[k] for k in ("remote", "rid", "seq", "point", "case", "alpha", "method", "id", "upload")},
+                                  "receipt": receipt, "hmac": p["hmac"]})
+        job = j.case.root.name
+        state = SimpleNamespace(record=None, pending=None, tx=None, counter=0, events=[], worker=True, hub=True,
+                                active=False, failure=None)
+        def row():
+            return f"{job}|failed|{delivered}|{j.registration['promiseId']}|null"
+        def worker_query(sql):
+            state.events.append(sql)
+            if sql == "BEGIN":
+                state.counter += 1
+                state.tx = f"worker-{state.counter}"
+                state.pending = deepcopy(state.record)
+                return []
+            if sql == "COMMIT":
+                if state.failure == "commit": raise ValueError("worker commit failed")
+                state.record = deepcopy(state.pending)
+                state.tx = None
+                return []
+            if sql == "ROLLBACK":
+                state.pending, state.tx = deepcopy(state.record), None
+                return []
+            if "txid_current_if_assigned" in sql: return [state.tx] if state.worker and state.tx else []
+            if "txid_current()" in sql: return [state.tx]
+            if "FOR UPDATE OF j SKIP LOCKED" in sql:
+                if state.pending and "ARRAY['workerRetirement'," in sql: return []
+                return [row()] if state.worker else []
+            if sql.startswith("SELECT strip_report->'workerRetirement'"):
+                return [json.dumps(state.pending)] if state.pending else [""]
+            if sql.startswith("UPDATE sim_jobs SET strip_report"):
+                if state.failure == "record": raise ValueError("worker record failed")
+                raw = sql.split("jsonb_build_object('workerRetirement','", 1)[1].split("'::jsonb", 1)[0]
+                state.pending = dict(json.loads(raw), authorizedAt="2026-12-19T00:02:00Z", removedAt="2026-12-19T00:02:01Z")
+                return [job]
+            if "SELECT a.sim_job_id,jsonb_build_object" in sql:
+                return [job + "|" + json.dumps(p) for p in worker_points]
+            raise AssertionError(sql[:100])
+        @contextlib.contextmanager
+        def database(hub):
+            assert hub is False
+            try:
+                yield worker_query
+            finally:
+                if state.tx is not None:
+                    worker_query("ROLLBACK")
+        class Peer:
+            def alive(self): return state.hub
+        monkeypatch.setitem(g, "database", database)
+        monkeypatch.setitem(g, "check_volume", lambda: None)
+        monkeypatch.setitem(g, "_driver_live", lambda unused: state.active)
+        monkeypatch.setitem(g, "_DriverPeer", Peer)
+        frames = []
+        monkeypatch.setitem(g, "_wire_write", lambda stream, value: frames.append(deepcopy(value)))
+        cloud = {"checked": delivered, "bytes": sum(p["size"] for p in hub_points)}
+        payload = {"package": j.package, "expectedPlan": None, "pythonModuleRoot": None,
+                   "hub": {job: ["failed", delivered, j.registration["promiseId"], hub_points, None]}, "cloud": {job: cloud}}
+        def run(plan=None):
+            payload["expectedPlan"] = plan
+            j.native["_interrupted_worker"](deepcopy(payload))
+            assert frames[-1]["kind"] == "result"
+            return frames[-1]["result"]
+        j.driver = SimpleNamespace(state=state, run=run, payload=payload, globals=g, frames=frames, volume=volume,
+                                   hub_points=hub_points, worker_points=worker_points, row=row)
+        return j
+    return create
+
+
+@pytest.mark.parametrize("delivered", [0, 6])
+def test_cancelled_forensic_driver_preview_apply_and_committed_replay(cancelled_forensic_driver, delivered):
+    j = cancelled_forensic_driver(delivered=delivered)
+    preview = j.driver.run()
+    assert preview["mode"] == "preview" and j.driver.state.record is None
+    assert j.case.interrupted.exists() and not (j.sub / j.native["JOURNAL"]).exists()
+    j.refresh(2)
+    applied = j.driver.run(preview["plan"])
+    assert applied["receipt"] == preview["receipt"] and applied["mode"] == "removed"
+    assert not j.case.root.exists() and not (j.sub / j.native["JOURNAL"]).exists()
+    assert j.driver.state.record["plan"] == preview["plan"]
+    assert j.driver.run(preview["plan"]) == applied
+    with pytest.raises(ValueError):
+        j.driver.run("0" * 64)
+
+
+@pytest.mark.parametrize("failure", ["record", "commit", "confirm"])
+def test_cancelled_forensic_driver_recovers_unrecorded_and_unconfirmed_removal(cancelled_forensic_driver, monkeypatch, failure):
+    j = cancelled_forensic_driver()
+    preview = j.driver.run()
+    j.driver.state.failure = failure
+    with monkeypatch.context() as patch:
+        if failure == "confirm":
+            patch.setitem(j.driver.globals, "confirm_retirement", lambda *a, **k: (_ for _ in ()).throw(InterruptedError("confirm crash")))
+        with pytest.raises((ValueError, InterruptedError)):
+            j.driver.run(preview["plan"])
+    assert not j.case.root.exists() and (j.sub / j.native["JOURNAL"]).exists()
+    assert (j.driver.state.record is not None) == (failure == "confirm")
+    j.driver.state.failure = None
+    assert j.driver.run(preview["plan"])["mode"] == "removed"
+    assert not (j.sub / j.native["JOURNAL"]).exists()
+
+
+@pytest.mark.parametrize("failure", ["hub", "worker", "active", "cloud", "plan"])
+def test_cancelled_forensic_driver_holds_sources_without_both_live_authorities(cancelled_forensic_driver, failure):
+    j = cancelled_forensic_driver()
+    preview = j.driver.run()
+    if failure in {"hub", "worker"}: setattr(j.driver.state, failure, False)
+    elif failure == "active": j.driver.state.active = True
+    elif failure == "cloud": j.driver.payload["cloud"][j.case.root.name]["error"] = "missing"
+    plan = "0" * 64 if failure == "plan" else preview["plan"]
+    with pytest.raises(ValueError):
+        j.driver.run(plan)
+    assert j.case.interrupted.exists() and (j.case.root / j.case.module.HOLD).exists()
+    assert j.driver.state.record is None
+
+
+def test_cancelled_forensic_driver_checks_private_readback_and_large_proof(cancelled_forensic_driver):
+    j = cancelled_forensic_driver()
+    rb = j.package["readback"]
+    proof_path = Path(rb["proofPath"])
+    raw = proof_path.read_bytes()
+    raw += b" " * (5_570_000 - len(raw))
+    proof_path.write_bytes(raw)
+    j.registration["proofSha256"], j.registration["proofByteSize"] = _sha(raw), len(raw)
+    j.registration["proofObject"]["crc32c"] = base64.b64encode(google_crc32c.Checksum(raw).digest()).decode()
+    rb["proofObject"] = deepcopy(j.registration["proofObject"])
+    rb["acknowledgementSha256"] = _sha(j.case.module.canonical(j.package["acknowledgement"]))
+    assert j.driver.run()["plan"]
+    proof_path.parent.chmod(0o755)
+    with pytest.raises(ValueError, match="not private"):
+        j.driver.run()
+    proof_path.parent.chmod(0o700)
+    assert j.case.interrupted.exists()
+
+
+def test_cancelled_forensic_driver_ack_sql_matches_all_0263_columns(interrupted_retirement):
+    import re
+    j = interrupted_retirement
+    sql = j.native["interrupted_ack_sql"](j.package)
+    migration = (Path(__file__).parents[1] / "packages/db/migrations/0263_solver_evidence_interrupted_packages.sql").read_text()
+    columns = set(re.findall(r"^  ([a-z_0-9]+) (?:uuid|text|integer|bigint|double|boolean|jsonb|timestamptz)", migration.split("--> statement-breakpoint", 1)[0], re.M))
+    assert set(re.findall(r"\bq\.([a-z_0-9]+)", sql)) == columns
+    assert "FOR SHARE OF q,d,p NOWAIT" in sql and "FOR SHARE OF solver" not in sql
+    assert "FOR SHARE OF campaign" not in sql and "FOR UPDATE OF campaign" not in sql
+    assert "remoteStartAuthorization" in sql and "jsonb_array_length" in sql
+    assert "result_attempts" in sql and "solver_evidence_artifacts" in sql
+    assert "date_trunc('milliseconds'" in sql
+    assert not re.search(r"\b(?:UPDATE|INSERT|DELETE|TRUNCATE)\b", sql)
+    acknowledgement = deepcopy(j.package["acknowledgement"])
+    acknowledgement["createdAt"] = "2026-12-19T00:00:00.000+00:00"
+    assert j.native["confirm_interrupted_ack"](lambda _: [json.dumps(acknowledgement)], j.package)
+    for key in j.registration:
+        changed = deepcopy(acknowledgement)
+        changed["registration"][key] = None
+        with pytest.raises(ValueError, match="acknowledgement differs"):
+            j.native["confirm_interrupted_ack"](lambda _: [json.dumps(changed)], j.package)
+    with pytest.raises(ValueError, match="unavailable"):
+        j.native["confirm_interrupted_ack"](lambda _: [], j.package)
+
+
+@pytest.mark.parametrize("fault", [None, "modules", "codec", "hub", "sequence", "result"])
+def test_cancelled_forensic_driver_stdin_bundle_uses_live_hub_and_no_installed_sources(
+        cancelled_forensic, tmp_path, monkeypatch, fault):
+    import contextlib
+    import subprocess
+    j = _interrupted_retirement(cancelled_forensic(requested=4, delivered=0, retirement=True), tmp_path, monkeypatch)
+    g = j.native["retire"].__globals__
+    (tmp_path / "volume").mkdir()
+    calls, events = [], []
+    alive_count = 0
+    @contextlib.contextmanager
+    def database(hub):
+        assert hub is True
+        def query(sql):
+            nonlocal alive_count
+            calls.append(sql)
+            if sql in ("BEGIN", "ROLLBACK"): return []
+            if "txid_current_if_assigned" in sql:
+                alive_count += 1
+                return [] if fault == "hub" and alive_count >= 2 else ["hub-transaction"]
+            if "txid_current()" in sql: return ["hub-transaction"]
+            if "FROM solver_evidence_interrupted_packages q" in sql:
+                return [json.dumps(j.package["acknowledgement"])]
+            if "FOR UPDATE OF j SKIP LOCKED" in sql:
+                return [f"{j.case.root.name}|failed|0|{j.registration['promiseId']}|null"]
+            if "SELECT a.sim_job_id,jsonb_build_object" in sql: return []
+            raise AssertionError(sql[:100])
+        yield query
+    monkeypatch.setitem(g, "database", database)
+    def cloud_check(groups):
+        events.append("cloud")
+        assert set(groups) == {j.case.root.name} and groups[j.case.root.name][3] == []
+        return {j.case.root.name: {"checked": 0, "bytes": 0}}
+    monkeypatch.setitem(g, "cloud_check", cloud_check)
+    original_sources = g["_driver_sources"]
+    worker = '''
+def _interrupted_worker(payload):
+    require(__file__ == "retire-cancelled-delivered-hz.py", "stdin file identity")
+    if payload["pythonModuleRoot"] is not None:
+        require(sys.path[0] == payload["pythonModuleRoot"], "scoped imports were not prepared")
+        import driver_module_fixture
+        require(driver_module_fixture.value == 313, "scoped module import")
+    require(forensic_codec()["MANIFEST"] == "evidence_manifest.json", "codec loader")
+    require(checkpoint_hold().startswith("(checkpoint.state"), "policy loader")
+    global VOLUME
+    VOLUME = Path(payload["package"]["readback"]["restoreDirectory"]).parent / "volume"
+    subprocess.check_output = lambda *a, **k: "local " + str(VOLUME)
+    check_volume()
+    _private_hz_readback(payload["package"])
+    peer = _DriverPeer()
+    require(peer.alive(), "hub unavailable")
+    require(peer.alive(), "hub unavailable")
+    job = payload["package"]["acknowledgement"]["registration"]["engineJobId"]
+    info = {"job":job,"basis":RELEASE,"authority":"a"*64,"inventory":"b"*64,"files":5,"allocatedBytes":100,
+            "interruptedPackage":{"acknowledgementSha256":payload["package"]["readback"]["acknowledgementSha256"]}}
+    info["plan"] = digest(info)
+    _wire_write(sys.stdout,{"kind":"result","result":{"job":job,"plan":info["plan"],"mode":"preview","receipt":info}})
+'''
+    if fault == "modules":
+        module_root = tmp_path / "python"
+        module_root.mkdir(mode=0o700)
+        (module_root / "driver_module_fixture.py").write_text("value = 313\n")
+        # Emulate root's metadata in the otherwise real isolated subprocess.
+        worker += "\n_original_lstat = Path.lstat\ndef _root_owned(path, *args, **kwargs):\n    values = list(_original_lstat(path, *args, **kwargs))\n    values[4] = 0\n    return os.stat_result(values)\nPath.lstat = _root_owned\nos.geteuid = lambda: 0\n"
+    if fault == "sequence":
+        worker = worker.replace('require(peer.alive(), "hub unavailable")', '_wire_write(sys.stdout,{"kind":"lease","sequence":999})', 1)
+    if fault == "result":
+        worker = worker.replace('"mode":"preview"', '"mode":"removed"')
+    def sources(payload):
+        packet = original_sources(payload)
+        packet["source"] += worker
+        packet["sourceSha256"] = _sha(packet["source"].encode())
+        if fault == "codec": packet["sources"]["hz_cancelled_forensic.py"] += "\n# altered codec\n"
+        assert str(Path(__file__).resolve().parents[1]) not in json.dumps(packet)
+        events.append("transfer")
+        return packet
+    monkeypatch.setitem(g, "_driver_sources", sources)
+    popen = subprocess.Popen
+    def local_pipe(command, **kwargs):
+        assert command[0] == "ssh" and "hz-solver2" in command
+        assert "-c" in command[-1] and "python3" in command[-1]
+        return popen([sys.executable, "-IB", "-c", g["DRIVER_BOOTSTRAP"]], **kwargs)
+    monkeypatch.setattr(subprocess, "Popen", local_pipe)
+    if fault in (None, "modules"):
+        result = j.native["retire_interrupted_package"](j.package,
+                    python_module_root=str(tmp_path / "python") if fault == "modules" else None)
+        assert result["mode"] == "preview" and result["job"] == j.case.root.name
+        assert alive_count >= 4
+    else:
+        with pytest.raises(ValueError):
+            j.native["retire_interrupted_package"](j.package)
+    assert events == ["cloud", "transfer"] and calls[0] == "BEGIN" and calls[-1] == "ROLLBACK"
+    assert not any(sql.startswith(("UPDATE", "INSERT", "DELETE")) for sql in calls)
+    assert j.case.interrupted.exists() and not (j.sub / j.native["JOURNAL"]).exists()
+
+
+def test_cancelled_forensic_driver_refuses_operations_host_path_before_transport(interrupted_retirement, monkeypatch):
+    j = interrupted_retirement
+    j.package["readback"]["proofPath"] = str(Path(__file__).resolve())
+    def forbidden(*args, **kwargs): raise AssertionError("must not connect")
+    monkeypatch.setitem(j.native["retire"].__globals__, "database", forbidden)
+    with pytest.raises(ValueError, match="operations-host source"):
+        j.native["retire_interrupted_package"](j.package)
+
+
+def test_cancelled_forensic_driver_background_heartbeat_preserves_and_reports_authority(interrupted_retirement, monkeypatch):
+    import threading
+    j = interrupted_retirement
+    g = j.native["retire"].__globals__
+    monkeypatch.setitem(g, "DRIVER_HEARTBEAT", 0.01)
+    pulse = threading.Event()
+    def lost():
+        pulse.set()
+        return False
+    with pytest.raises(ValueError, match="heartbeat failed"):
+        with j.native["_driver_heartbeat"](lost):
+            assert pulse.wait(2)
+
+
+@pytest.mark.parametrize("fault", [None, "owner", "public-session", "public-root", "symlink-root", "symlink-file",
+                                   "hardlink", "writable", "fifo", "mount"])
+def test_cancelled_forensic_driver_scoped_python_module_root_before_imports(interrupted_retirement, tmp_path, monkeypatch, fault):
+    import importlib.util
+    j = interrupted_retirement
+    g = j.native["retire"].__globals__
+    module_root = tmp_path / "python"
+    module_root.mkdir(mode=0o700)
+    fixture_module = module_root / "driver_scope_fixture.py"
+    fixture_module.write_text("value = 313\n")
+    payload = {"package": j.package, "pythonModuleRoot": str(module_root)}
+    # The governed executor is unprivileged. Emulate only root ownership of
+    # real fixture inodes; every path, mode, link and mount check uses real IO.
+    original_lstat = Path.lstat
+    def owned(path, *args, **kwargs):
+        st = original_lstat(path, *args, **kwargs)
+        values = list(st)
+        values[4] = 1000 if fault == "owner" and path == module_root else 0
+        return os.stat_result(values)
+    monkeypatch.setattr(Path, "lstat", owned)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    if fault == "public-session": tmp_path.chmod(0o755)
+    elif fault == "public-root": module_root.chmod(0o755)
+    elif fault == "symlink-root":
+        other = tmp_path / "real-python"
+        module_root.rename(other)
+        module_root.symlink_to(other, target_is_directory=True)
+    elif fault == "symlink-file":
+        fixture_module.unlink()
+        fixture_module.symlink_to(tmp_path / "proof.json")
+    elif fault == "hardlink": (tmp_path / "other-copy").hardlink_to(fixture_module)
+    elif fault == "writable": fixture_module.chmod(0o666)
+    elif fault == "fifo":
+        fixture_module.unlink()
+        os.mkfifo(fixture_module)
+    elif fault == "mount":
+        original_text = Path.read_text
+        def mount_table(path, *args, **kwargs):
+            if path == Path("/proc/self/mountinfo"):
+                return f"1 0 0:1 / / rw - tmpfs tmpfs rw\n2 1 0:1 /source {module_root} rw - tmpfs tmpfs rw\n"
+            return original_text(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "read_text", mount_table)
+    if fault is None:
+        j.native["_driver_python_modules"](payload)
+        assert sys.path[0] == str(module_root)
+        assert importlib.util.find_spec("driver_scope_fixture").origin == str(fixture_module)
+    else:
+        with pytest.raises((ValueError, OSError)):
+            j.native["_driver_python_modules"](payload)
+        assert str(module_root) not in sys.path
+    tmp_path.chmod(0o700)
+
+
+def test_cancelled_forensic_driver_python_module_keyword_stays_scoped(interrupted_retirement, tmp_path, monkeypatch):
+    import inspect
+    j = interrupted_retirement
+    public = j.native["retire_interrupted_package"]
+    assert inspect.signature(public).parameters["python_module_root"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert inspect.signature(public).parameters["python_module_root"].default is None
+    assert j.native["_driver_module_path"](j.package, str(tmp_path / "python")) == tmp_path / "python"
+    for path in (str(tmp_path / "other/python"), str(tmp_path / "restore-1"), str(tmp_path / "../python"), "python"):
+        with pytest.raises(ValueError):
+            j.native["_driver_module_path"](j.package, path)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    before = list(sys.path)
+    j.native["_driver_python_modules"]({"package": j.package, "pythonModuleRoot": None})
+    assert sys.path == before
+
+
+def test_cancelled_forensic_driver_live_scan_distinguishes_own_reads_and_real_users(interrupted_retirement, tmp_path, monkeypatch):
+    j = interrupted_retirement
+    g = j.native["retire"].__globals__
+    monkeypatch.setitem(g, "VOLUME", tmp_path)
+    original_glob = Path.glob
+    processes = [Path("/proc") / str(os.getpid())]
+    def scoped_proc(path, pattern):
+        if path == Path("/proc"):
+            return iter(processes)
+        return original_glob(path, pattern)
+    monkeypatch.setattr(Path, "glob", scoped_proc)
+    before = j.case.interrupted.read_bytes()
+    with j.case.interrupted.open("rb"):
+        assert not j.native["_driver_live"](j.case.root.name)
+    with j.case.interrupted.open("r+b"):
+        assert j.native["_driver_live"](j.case.root.name)
+    other = tmp_path / "foreign-process"
+    (other / "fd").mkdir(parents=True)
+    (other / "fd/7").symlink_to(j.case.interrupted)
+    processes.append(other)
+    assert j.native["_driver_live"](j.case.root.name)
+    assert j.case.interrupted.read_bytes() == before
+
+
+@pytest.mark.parametrize("authority", ["hub", "worker"])
+def test_cancelled_forensic_driver_lost_authority_after_detach_retains_exact_stage(cancelled_forensic_driver, monkeypatch, authority):
+    j = cancelled_forensic_driver()
+    preview = j.driver.run()
+    detach = j.native["N"]["detach"]
+    def lose(root, stage):
+        detach(root, stage)
+        setattr(j.driver.state, authority, False)
+    with monkeypatch.context() as patch:
+        patch.setitem(j.native["N"], "detach", lose)
+        with pytest.raises(ValueError):
+            j.driver.run(preview["plan"])
+    stage = j.sub / j.native["STAGE"]
+    assert (stage / j.case.scope["evidencePath"] / j.case.interrupted.name).exists()
+    assert (stage / j.case.module.HOLD).exists() and j.driver.state.record is None
+    setattr(j.driver.state, authority, True)
+    assert j.driver.run(preview["plan"])["mode"] == "removed"
