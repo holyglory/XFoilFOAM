@@ -1476,7 +1476,9 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
     assert not any('pytest' in command for command in node_commands)
     retention = {check["name"]: check for check in graphs["closed-progressive-retention"]["check"]}
     for name, mode in (("engine-retention", "engine"), ("retention", "node")):
-        assert retention[name]["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", mode]
+        assert retention[name]["case_command" if name == "engine-retention" else "command"] == [
+            "/bin/sh", "scripts/dev/check-closed-retention.sh", mode,
+        ]
 
     commands = {
         ("local-steady-startup", "startup-and-adjacent-contracts"): [
