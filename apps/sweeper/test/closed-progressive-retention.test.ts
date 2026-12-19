@@ -873,7 +873,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },180_000);
 
-it.each(["read","release","automatic","first-read-legacy","first-read-automatic","excluded-frames","custodied-frames"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+it.each(["read","release","automatic","first-read-legacy","first-read-automatic","excluded-frames","custodied-frames","prepared-frames"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
   const firstRead = mode.startsWith("first-read-");
   const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
   const schema = "reverification_" + randomUUID().replaceAll("-","");
@@ -943,7 +943,7 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const generate = (action: string,signed?: unknown) => JSON.parse(execFileSync(python,["-B",
       fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url)),volume,id,action],
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:signed?JSON.stringify(signed):""}).toString());
-    const remote = generate(mode === "excluded-frames" || mode === "custodied-frames" ? "excluded-frames" : mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const remote = generate(mode === "excluded-frames" || mode === "custodied-frames" || mode === "prepared-frames" ? "excluded-frames" : mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
     // The historical non-media plan predates the named-URANS uniform-link
     // contract. Keep that legacy fixture representable without weakening the
     // native reader's refusal of unaccounted links. Both rank trees remain.
@@ -951,7 +951,7 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const solverLog = join(volume,"jobs",id,"cases/foil/transient_a0/log.pimpleFoam");
     const solverLogBytes = await readFile(solverLog);
     const [point] = await fixture(db,id,1,{remote,base});
-    if (mode === "excluded-frames" || mode === "custodied-frames") {
+    if (mode === "excluded-frames" || mode === "custodied-frames" || mode === "prepared-frames") {
       const generated = JSON.parse(await readFile(join(volume,"jobs",id,"result.json"),"utf8"));
       const result = (await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${point!.attempt}`))[0]!.result_id;
       for (const [frameIndex, artifact] of generated.polars[0].attempts[0].evidence_artifacts
@@ -1008,17 +1008,19 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       expect(existsSync(join(volume,"jobs",id,"closed_progressive_files.intent.json"))).toBe(false);
       return;
     }
-    if (mode === "custodied-frames") {
+    if (mode === "custodied-frames" || mode === "prepared-frames") {
       const frameRows = await db.execute(sql`SELECT a.id,a.result_id,a.result_attempt_id,a.storage_key,a.sha256,a.byte_size,a.field,a.metadata,m.sha256 AS manifest_sha256
         FROM solver_evidence_artifacts a JOIN solver_evidence_artifacts m ON m.result_attempt_id=a.result_attempt_id AND m.result_id=a.result_id
           AND m.engine_job_id=${id} AND m.kind='manifest'
         WHERE a.engine_job_id=${id} AND a.kind='frame_image' ORDER BY a.id`);
+      const [binding] = await db.execute<{ point_content_signature: string }>(sql`SELECT point_content_signature
+        FROM progressive_worker_evidence_attempts WHERE sim_job_id=${id}::uuid AND result_attempt_id=${point!.attempt}::uuid`);
       const frameCustody: FrameImageCustodyReceipt[] = frameRows.map((row) => {
         const metadata = row.metadata as Record<string, unknown>;
         const source = {
           version: 1 as const, solverId: solver, sourceInstanceId: "fixture-instance", promiseId,
           executionId: id, assignmentSignature: sha("assignment"), sequence: 1, reportSignature: sha("report"),
-          pointSignature: sha("point"), remoteResultId: String(row.result_id), remoteAttemptId: String(row.result_attempt_id),
+          pointSignature: String(binding!.point_content_signature), remoteResultId: String(row.result_id), remoteAttemptId: String(row.result_attempt_id),
           artifactId: String(row.id), caseSlug: "foil", aoaDeg: 0, manifestSha256: String(row.manifest_sha256),
           path: String(row.storage_key), field: String(row.field), frameIndex: Number(metadata.frameIndex), role: "frame_image" as const,
           mimeType: "image/png" as const, sha256: String(row.sha256), byteSize: Number(row.byte_size),
@@ -1030,7 +1032,19 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       const artifactsBefore = await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`);
       const resultBefore = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
       const removed = await closedProgressiveJob(db,new RetentionFiles(volume,AbortSignal.timeout(150_000)),id,
-        {now:new Date(),ageMs:0,timeoutMs:10000,automatic:true,keepMedia:true,frameCustody});
+        mode === "prepared-frames"
+          ? {
+              now:new Date(),ageMs:0,timeoutMs:10000,automatic:true,keepMedia:true,
+              prepareFrameCustody: async (_job, points) => {
+                expect(points).toEqual([{
+                  attemptId: String(point!.attempt),
+                  resultId: String(frameRows[0]!.result_id),
+                  pointSignature: String(binding!.point_content_signature),
+                }]);
+                return frameCustody;
+              },
+            }
+          : {now:new Date(),ageMs:0,timeoutMs:10000,automatic:true,keepMedia:true,frameCustody});
       expect(removed.settled).toBe(true);
       expect(frameRows).toHaveLength(3);
       for (const row of frameRows) expect(existsSync(join(volume,id,"cases/foil",String(row.storage_key).split("/cases/foil/")[1]))).toBe(false);

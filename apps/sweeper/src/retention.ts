@@ -226,7 +226,13 @@ export async function stripTerminalJobs(
   const progressiveStripped = backend
     ? await stripVerifiedClosedJobs(db,backend,now,config.stripMinAgeMs,config.stripMaxPerTick,queryTimeoutMs,options.signal,
         configuredDeploymentRole() === "remote-solver"
-          ? (job, signal) => prepareClosedFrameImageCustody(db, job, options.mediaDir ?? process.env.MEDIA_DIR ?? "/data/airfoilfoam", signal)
+          ? (job, points, signal) => prepareClosedFrameImageCustody(
+              db,
+              job,
+              options.mediaDir ?? process.env.MEDIA_DIR ?? "/data/airfoilfoam",
+              points,
+              signal,
+            )
           : undefined)
     : 0;
   const remainingStripMax = config.stripMaxPerTick - progressiveStripped;
