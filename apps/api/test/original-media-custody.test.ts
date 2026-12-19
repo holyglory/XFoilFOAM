@@ -38,7 +38,10 @@ import {
 import { retainedAttemptContourSourceFixture } from "../../../packages/db/test/retained-attempt-contours-fixture";
 import { registerOriginalMediaCustodyRoutes } from "../src/original-media-custody-routes";
 import { registerFrameImageCustodyRoutes } from "../src/frame-image-custody-routes";
-import { ResultMediaObjectStore } from "../../sweeper/src/media-object-store";
+import {
+  ResultMediaObjectStore,
+  type StoredResultMediaObject,
+} from "../../sweeper/src/media-object-store";
 import { originalMediaCloudFixture } from "./original-media-cloud-fixture";
 import {
   putWorkerOriginalMediaCustody,
@@ -59,6 +62,7 @@ import { retireNextWorkerJob } from "../../sweeper/src/worker-retirement";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
 import { installSyncAdmission, syncRequestSignal } from "../src/sync-admission";
+import { env } from "../src/env";
 import { CRC32C } from "@google-cloud/storage";
 import { archiveProgressiveReportBatch } from "../../sweeper/src/progressive-report-archive-service";
 import {
@@ -138,6 +142,7 @@ async function fixture(
   f: ArchiveFixture,
   nativeWorkerIds = false,
   setup?: (app: FastifyInstance) => void,
+  useDefaultOriginalStore = false,
 ) {
   const { db, executionId: job } = f;
   const report = f.reports[1]!;
@@ -272,11 +277,13 @@ async function fixture(
   };
   await registerOriginalMediaCustodyRoutes(app, {
     db,
-    store: new ResultMediaObjectStore(
-      "isolated-original-media",
-      "worker-original-media/v1",
-      cloud.storage,
-    ),
+    store: useDefaultOriginalStore
+      ? undefined
+      : new ResultMediaObjectStore(
+          "isolated-original-media",
+          "worker-original-media/v1",
+          cloud.storage,
+        ),
     permit: async (direction) => state[direction],
     authenticate,
   });
@@ -1985,6 +1992,78 @@ it("expires proof, evicts failed preparations and refuses changed report storage
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
   );
 }, 120_000);
+
+it("lazily reuses the default original media store per route registration", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const previousBucket = env.evidenceBucket;
+      const x = await fixture(f, false, undefined, true);
+      const source = x.sources[0]!;
+      const instances = new Set<ResultMediaObjectStore>();
+      const verifiedAt = new Date("2026-12-19T13:00:00.000Z");
+      const object: StoredResultMediaObject = {
+        backend: "gcs",
+        bucket: "isolated-original-media",
+        objectKey: `worker-original-media/v1/sha256/${source.sha256.slice(0, 2)}/${source.sha256}`,
+        generation: "9007199254740993123",
+        mimeType: source.mimeType,
+        sha256: source.sha256,
+        byteSize: source.byteSize,
+        crc32c: "AAAAAA==",
+        verifiedAt,
+      };
+      const put = vi
+        .spyOn(ResultMediaObjectStore.prototype, "putFile")
+        .mockImplementation(function (this: ResultMediaObjectStore, input) {
+          instances.add(this);
+          expect(this.bucketName).toBe("isolated-original-media");
+          expect(this.objectKey(input.sha256)).toBe(object.objectKey);
+          expect(input.private).toBe(true);
+          expect(input.signal).toBeInstanceOf(AbortSignal);
+          return Promise.resolve(object);
+        });
+      const verify = vi
+        .spyOn(ResultMediaObjectStore.prototype, "verifyObject")
+        .mockImplementation(function (
+          this: ResultMediaObjectStore,
+          identity,
+          _outputPath,
+          signal,
+        ) {
+          instances.add(this);
+          expect(this.bucketName).toBe("isolated-original-media");
+          expect(this.objectKey(identity.sha256)).toBe(object.objectKey);
+          expect(signal).toBeInstanceOf(AbortSignal);
+          return Promise.resolve({ ...identity, verifiedAt });
+        });
+      try {
+        env.evidenceBucket = null;
+        const missing = await x.put(source, x.originals.bytes[0]!);
+        expect(missing.status).toBe(503);
+        await missing.body?.cancel();
+        expect(put).not.toHaveBeenCalled();
+
+        env.evidenceBucket = "isolated-original-media";
+        const uploaded = await x.put(source, x.originals.bytes[0]!);
+        expect(uploaded.status).toBe(200);
+        const receipt = (await uploaded.json()) as OriginalMediaCustodyReceipt;
+        const verified = await x.verify(receipt);
+        expect(verified.status).toBe(200);
+        await verified.body?.cancel();
+        expect(put).toHaveBeenCalledTimes(1);
+        expect(verify).toHaveBeenCalledTimes(1);
+        expect(instances).toHaveLength(1);
+      } finally {
+        env.evidenceBucket = previousBucket;
+        await x.app.close();
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+});
 
 it("uploads and freshly verifies through the real worker client using only its existing sync authority", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
