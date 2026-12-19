@@ -26,6 +26,7 @@ import {
 import {
   prepareWorkerRetirementOriginalMedia,
   allowsWorkerOriginalMediaPreparation,
+  WorkerOriginalMediaTransferBudget,
   type WorkerRetirementMediaRow,
   type WorkerRetirementOriginalMedia,
 } from "./worker-retirement-original-media";
@@ -54,6 +55,7 @@ const main =
   "import sys; sys.path.insert(0,sys.argv.pop(1)); from airfoilfoam.worker_retirement import main; main()";
 const installed = "/opt/airfoilfoam-retention/bin/python";
 const live = sql`('pending','submitted','running','ingesting')`;
+const boundedTransferRetryReason = "bounded original media transfer";
 
 type Options = {
   action: "preview" | "apply" | "recover";
@@ -929,6 +931,10 @@ async function findNextWorkerRetirement(db: DB) {
         AND COALESCE(j.strip_report#>>'{workerRetirement,state}','authorized')='authorized'
         AND COALESCE((j.strip_report#>>'{workerRetirementRetry,after}')::timestamptz,'-infinity')<=now()
       ORDER BY (j.strip_report ? 'workerRetirement') DESC,
+        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}'=${boundedTransferRetryReason}
+          THEN 1 ELSE 0 END,
+        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}'=${boundedTransferRetryReason}
+          THEN (j.strip_report#>>'{workerRetirementRetry,attemptedAt}')::timestamptz END ASC NULLS LAST,
         (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint DESC NULLS LAST,j.id LIMIT 1`);
   });
 }
@@ -987,16 +993,30 @@ export async function retireNextWorkerJob(
       } catch (error) {
         if (signal.aborted) return { selected: true, receipt: null };
         const message = error instanceof Error ? error.message : "";
-        const reason = deadline.aborted
-          ? "timeout"
-          : error instanceof FileRetentionHold
-            ? "local ownership or content"
-            : /checkpoint|continuation|custody|authority/i.test(message)
-              ? "custody or checkpoint"
-              : "archive or database";
+        const boundedTransferProgress =
+          !candidate.authorization &&
+          error instanceof WorkerOriginalMediaTransferBudget &&
+          Number.isSafeInteger(error.successfulFiles) &&
+          error.successfulFiles > 0 &&
+          Number.isSafeInteger(error.successfulBytes) &&
+          error.successfulBytes > 0;
+        const reason = boundedTransferProgress
+          ? boundedTransferRetryReason
+          : deadline.aborted
+            ? "timeout"
+            : error instanceof FileRetentionHold
+              ? "local ownership or content"
+              : /checkpoint|continuation|custody|authority/i.test(message)
+                ? "custody or checkpoint"
+                : "archive or database";
+        const retryInterval = boundedTransferProgress
+          ? sql`interval '1 minute'`
+          : sql`interval '30 minutes'`;
         await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
           jsonb_build_object('workerRetirementRetry',jsonb_build_object('reason',${reason}::text,
-            'after',clock_timestamp()+interval '30 minutes'))
+            'after',clock_timestamp()+${retryInterval},'attemptedAt',clock_timestamp(),
+            'progressFiles',${boundedTransferProgress ? error.successfulFiles : null}::int,
+            'progressBytes',${boundedTransferProgress ? error.successfulBytes : null}::bigint))
           WHERE id=${job}::uuid AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${candidate.ordinary}
             AND strip_report#>>'{workerRetirement,state}' IS DISTINCT FROM 'removed'`);
         console.warn(

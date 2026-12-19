@@ -39,6 +39,7 @@ import {
   readWorkerOriginalMediaCustody,
 } from "../../sweeper/src/original-media-custody-client";
 import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
+import { retireNextWorkerJob } from "../../sweeper/src/worker-retirement";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
 import { installSyncAdmission } from "../src/sync-admission";
@@ -1483,6 +1484,145 @@ it("automatically prepares only missing originals on a new ordinary APPLY, resum
             }
             expect(puts).toBe(completePuts);
             expect(x.cloud.state.uploads).toBe(9);
+          },
+        });
+      } finally {
+        vi.unstubAllGlobals();
+        await x.app.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 120_000);
+
+it("gives only proven bounded transfer progress a short automatic retry and completes the held tail without preview transfer", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const x = await fixture(f, true);
+      const root = await mkdtemp(
+        join(tmpdir(), "original-media-automatic-retry-test-"),
+      );
+      const sources = x.sources.map((s) => ({
+        ...s,
+        path: s.path.replace(
+          /\/evidence\/scaled_media\/default_v1_zoom2\/v16\//,
+          "/images/",
+        ),
+      }));
+      const extraBytes = Buffer.from(x.originals.bytes[0]!);
+      extraBytes[0] = extraBytes[0]! ^ 0xff;
+      const extra = {
+        ...sources[0]!,
+        mediaId: randomUUID(),
+        path: sources[0]!.path.replace(/\.png$/, "-extra.png"),
+        sha256: sha(extraBytes),
+        byteSize: extraBytes.length,
+      };
+      sources.push(extra);
+      x.originals.images.push({
+        ...x.originals.images[0]!,
+        field: "pressure-extra",
+      });
+      const bytes = [...x.originals.bytes, extraBytes];
+      try {
+        await configureWorker(x, sources);
+        for (const [index, original] of sources.entries()) {
+          const path = join(root, original.path);
+          await mkdir(dirname(path), { recursive: true });
+          await writeFile(path, bytes[index]!);
+        }
+        const nativeFetch = globalThis.fetch;
+        let puts = 0,
+          verifies = 0;
+        workerHttp(
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            if (init?.method === "PUT") puts++;
+            if (String(input).endsWith("/verify")) verifies++;
+            return await nativeFetch(input, init);
+          },
+        );
+        await verifyRetirementMediaConsumer(x.db, sources[0]!, root, () => {}, {
+          sources,
+          async exercise(run, plan, ordinary, capture) {
+            const saved = async () =>
+              (
+                await x.db.execute(
+                  sql`SELECT strip_report FROM sim_jobs WHERE id=${f.executionId}::uuid`,
+                )
+              )[0]!.strip_report as any;
+            const automatic = () =>
+              retireNextWorkerJob(x.db, AbortSignal.timeout(45_000), root);
+            await x.db.execute(
+              sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${f.promiseId}::uuid`,
+            );
+
+            // Start the automatic lane from the fresh fixture. The neighboring
+            // ordinary-APPLY journey preserves the manual CLI hold/message.
+            expect(await automatic()).toBeNull();
+            expect(puts).toBe(8);
+            expect(verifies).toBe(0);
+            expect(await saved()).toMatchObject({
+              closedProgressiveFiles: ordinary.closedProgressiveFiles,
+              workerRetirementRetry: {
+                reason: "bounded original media transfer",
+                progressFiles: 8,
+                progressBytes: expect.any(Number),
+              },
+            });
+            expect((await saved()).workerRetirement).toBeUndefined();
+            const [shortRetry] = await x.db.execute(sql`SELECT
+              (strip_report#>>'{workerRetirementRetry,after}')::timestamptz-
+              (strip_report#>>'{workerRetirementRetry,attemptedAt}')::timestamptz BETWEEN interval '59 seconds' AND interval '61 seconds' AS bounded
+              FROM sim_jobs WHERE id=${f.executionId}::uuid`);
+            expect(shortRetry!.bounded).toBe(true);
+
+            // Preview and recovery cannot turn a held partial into a transfer.
+            const partialPuts = puts;
+            await expect(run("preview")).rejects.toThrow(/409/);
+            await expect(
+              run("recover", sha("no authorization")),
+            ).rejects.toThrow();
+            expect(puts).toBe(partialPuts);
+
+            // Restore the exact source identity and finish the bounded tail
+            // through the real authenticated receipt and verifier path.
+            await x.db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(
+              strip_report,'{workerRetirementRetry,after}',
+              to_jsonb((clock_timestamp()-interval '1 second')::text))
+              WHERE id=${f.executionId}::uuid`);
+            const result = await run("apply");
+            expect(result).toMatchObject({
+              job: f.executionId,
+              status: "removed",
+            });
+            expect(puts).toBe(9);
+            expect(verifies).toBe(9);
+            expect(x.cloud.objects.size).toBe(9);
+            expect((await saved()).workerRetirement.state).toBe("removed");
+            expect((await saved()).workerRetirementRetry).toBeUndefined();
+            const packet = JSON.parse(
+              (await readFile(capture, "utf8")).trim().split("\n").at(-1)!,
+            );
+            expect(packet.originalMedia).toHaveLength(9);
+            expect(
+              new Set(packet.originalMedia.map((p: any) => p.challengeId)).size,
+            ).toBe(9);
+            for (const [index, original] of sources.entries()) {
+              await expect(
+                readFile(join(root, original.path)),
+              ).rejects.toMatchObject({ code: "ENOENT" });
+              const response = await fetch(x.url(original), {
+                headers: x.headers,
+              });
+              expect(response.status).toBe(200);
+              expect(Buffer.from(await response.arrayBuffer())).toEqual(
+                bytes[index],
+              );
+            }
           },
         });
       } finally {

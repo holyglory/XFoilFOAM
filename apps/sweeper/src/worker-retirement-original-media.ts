@@ -27,6 +27,18 @@ export type WorkerRetirementOriginalMedia = {
   challengeId: string;
   readback: OriginalMediaCustodyReceipt & { challengeId: string };
 };
+/** A bounded ordinary APPLY made real authenticated progress but still has a
+ * missing tail. The caller may schedule one later bounded pass; it must not
+ * turn this into retirement authority or a native deletion. */
+export class WorkerOriginalMediaTransferBudget extends Error {
+  constructor(
+    readonly successfulFiles: number,
+    readonly successfulBytes: number,
+  ) {
+    super("Original media preparation reached its transfer budget");
+    this.name = "WorkerOriginalMediaTransferBudget";
+  }
+}
 type Point = {
   attemptId: string;
   resultId: string | null;
@@ -186,8 +198,10 @@ export async function prepareWorkerRetirementOriginalMedia(
     sources.push(source);
   }
   const receipts: OriginalMediaCustodyReceipt[] = [];
-  let copied = 0,
-    bytes = 0;
+  let reservedFiles = 0,
+    reservedBytes = 0,
+    successfulFiles = 0,
+    successfulBytes = 0;
   for await (const wave of originalMediaWaves(
     sources,
     (source) => source,
@@ -212,19 +226,30 @@ export async function prepareWorkerRetirementOriginalMedia(
       let receipt = acknowledged;
       if (!receipt) {
         if (!transfer) throw Error("Missing original media acknowledgement");
-        if (copied >= transferFiles || bytes + source.byteSize > transferBytes)
+        if (
+          reservedFiles >= transferFiles ||
+          reservedBytes + source.byteSize > transferBytes
+        ) {
+          if (successfulFiles > 0)
+            throw new WorkerOriginalMediaTransferBudget(
+              successfulFiles,
+              successfulBytes,
+            );
           throw Error("Original media preparation reached its transfer budget");
+        }
         signal.throwIfAborted();
         // PUT has no caller-signal contract. Keep it serialized and wait for its
         // cleanup even on abort. Reserve before dispatch, including failed PUTs.
-        copied++;
-        bytes += source.byteSize;
+        reservedFiles++;
+        reservedBytes += source.byteSize;
         receipt = await putWorkerOriginalMediaCustody(
           db,
           transfer.mediaRoot,
           job,
           source.mediaId,
         );
+        successfulFiles++;
+        successfulBytes += source.byteSize;
         signal.throwIfAborted();
       }
       const pinned = prior?.find((p) => p.source.mediaId === source.mediaId);
