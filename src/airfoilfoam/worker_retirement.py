@@ -227,16 +227,43 @@ def _scientific(root, packet):
     if packet.get("kind") == "legacy-closed-rans-retirement":
         from .legacy_closed_rans import verify
         return verify(root, packet)
+    partial_cancelled = packet.get("kind") == "cancelled-partial-retirement"
+    adoption = packet.get("adoption") if partial_cancelled else None
+    if partial_cancelled:
+        require(isinstance(adoption, dict) and set(adoption) == {
+            "version", "assignment", "terminalSha256", "scientificSha256", "mediaSha256",
+            "planSha256", "mediaAuthoritySha256", "totalCases", "completedCases", "attempts"
+        } and adoption["version"] == 1 and
+                all(isinstance(adoption[k], str) and _SHA.fullmatch(adoption[k]) for k in
+                    ("assignment", "terminalSha256", "scientificSha256", "mediaSha256", "planSha256",
+                     "mediaAuthoritySha256")) and
+                all(type(adoption[k]) is int and adoption[k] > 0 for k in ("totalCases", "completedCases", "attempts")) and
+                adoption["totalCases"] > adoption["completedCases"] == adoption["attempts"],
+                "invalid cancelled partial adoption authority")
     proofs = packet["manifests"]
     reads = packet["readbacks"]
     require(isinstance(proofs, list) and 1 <= len(proofs) == len(reads) <= 256, "incomplete source list")
     by_upload = {r["brokeredUploadId"]: r for r in reads}
     require(len(by_upload) == len(reads), "duplicate archive readback")
-    plan = packet["ordinaryPlan"]
+    plan = adoption["planSha256"] if partial_cancelled else packet["ordinaryPlan"]
     require(_SHA.fullmatch(plan), "missing completed file plan")
     replay = reclaim_closed_progressive_files(root, proofs, include_working_paths=True)
-    require(replay.get("replayed") is True and replay["plan"] == plan and replay["job_id"] == root.name,
+    require((replay.get("replayed") is True or partial_cancelled) and replay["plan"] == plan and replay["job_id"] == root.name,
             "completed working-file plan changed")
+    if partial_cancelled:
+        points = packet.get("scientificPoints")
+        require(isinstance(points, list) and len(points) == len(proofs) and
+                hashlib.sha256(_encode(points)).hexdigest() == adoption["scientificSha256"],
+                "cancelled partial scientific authority changed")
+        require(all(isinstance(point, dict) and isinstance(point.get("attemptId"), str) and
+                    _UUID.fullmatch(point["attemptId"]) and isinstance(point.get("resultId"), str) and
+                    _UUID.fullmatch(point["resultId"]) and isinstance(point.get("pointSignature"), str) and
+                    _SHA.fullmatch(point["pointSignature"]) and
+                    point.get("regime") == "urans" and point.get("status") in ("done", "failed")
+                    for point in points) and
+                len({point["attemptId"] for point in points}) == len(points),
+                "cancelled partial scientific point inventory is invalid")
+        points_by_attempt = {point["attemptId"]: point for point in points}
     media_rows = packet.get("originalMedia", [])
     require(isinstance(media_rows, list), "invalid original media inventory")
     with_media = bool(media_rows)
@@ -289,11 +316,21 @@ def _scientific(root, packet):
     _, request = regular_json(root / "request.json", 2 * 1024**2)
     _, status = regular_json(root / "status.json", 1024**2)
     _, result = regular_json(root / "result.json", 128 * 1024**2)
-    require(request.get("execution_id") == status["job_id"] == result["job_id"] == root.name and
-            status["state"] == status["phase"] == result["state"] == ("completed" if with_media else "failed") and
-            status["completed_cases"] == status["total_cases"] == len(proofs) and
-            status["active_pids"] == [] and status["cpu_tokens_held"] == status["cpu_tokens_waiting"] == 0 and
-            status["active_solver"] is None and status["active_case_slug"] is None, "execution is not terminal")
+    if partial_cancelled:
+        require(request.get("execution_id") == status["job_id"] == result["job_id"] == root.name and
+                status["state"] == status["phase"] == result["state"] == "cancelled" and
+                status["total_cases"] == adoption["totalCases"] and
+                status["completed_cases"] == adoption["completedCases"] == len(proofs) and
+                status["total_cases"] > status["completed_cases"] and
+                status["active_pids"] == [] and status["cpu_tokens_held"] == status["cpu_tokens_waiting"] == 0 and
+                status["active_solver"] is None and status["active_case_slug"] is None,
+                "cancelled partial execution is not terminal")
+    else:
+        require(request.get("execution_id") == status["job_id"] == result["job_id"] == root.name and
+                status["state"] == status["phase"] == result["state"] == ("completed" if with_media else "failed") and
+                status["completed_cases"] == status["total_cases"] == len(proofs) and
+                status["active_pids"] == [] and status["cpu_tokens_held"] == status["cpu_tokens_waiting"] == 0 and
+                status["active_solver"] is None and status["active_case_slug"] is None, "execution is not terminal")
     successful = 0
     archive_attempts, archive_origins = set(), set()
     for polar in result["polars"]:
@@ -313,6 +350,11 @@ def _scientific(root, packet):
                        attempt["unsteady"] is True and not attempt["converged"] and attempt.get("error")))) and
                     (with_media or not any(attempt.get(k) for k in ("images", "mean_images", "video"))),
                     "unaccounted solver output")
+            if partial_cancelled:
+                require(attempt["method_key"] == "openfoam.urans" and
+                        ((success and type(attempt["unsteady"]) is bool) or
+                         (attempt["unsteady"] is True and not attempt["converged"] and attempt.get("error"))),
+                        "cancelled partial contains non-URANS or unclassified output")
             records = [a for a in attempt["evidence_artifacts"] if a["kind"] == "manifest"]
             require(len(records) == 1, "missing or ambiguous engine manifest")
             record = records[0]
@@ -342,6 +384,12 @@ def _scientific(root, packet):
                         (read["storedSha256"], read["storedByteSize"]) ==
                         (receipt["remote"]["storedSha256"], receipt["remote"]["storedByteSize"]),
                         "signed archive attempt or readback differs")
+                if partial_cancelled:
+                    point = points_by_attempt.pop(source["remoteResultAttemptId"], None)
+                    require(point is not None and point["resultId"] == source["remoteResultId"] and
+                            point["pointSignature"] == source["progressiveEvidence"]["pointContentSignature"] and
+                            point["status"] == ("done" if success else "failed"),
+                            "cancelled partial archive is not bound to its scientific point")
                 archive_attempts.add(source["remoteResultAttemptId"])
                 media = _point_media(root.name, Path(key), attempt.get("images"), attempt.get("mean_images"),
                                      attempt.get("video"), True)
@@ -352,6 +400,12 @@ def _scientific(root, packet):
     if with_media:
         require(successful > 0 and len(archive_origins) == 1, "completed job has no single successful solver scope")
         copies["mediaAuthority"] = _originals(root, media_rows, declared, media_files)
+        if partial_cancelled:
+            require(copies["mediaAuthority"].hex() == adoption["mediaAuthoritySha256"],
+                    "cancelled partial original media authority changed")
+    if partial_cancelled:
+        require(not points_by_attempt and successful > 0 and len(archive_attempts) == len(proofs) and
+                status["completed_cases"] == len(proofs), "cancelled partial evidence is incomplete")
     for path in (root / "continuation-metadata").glob("*"):
         require(_SHA.fullmatch(path.stem) and path.suffix == ".json", "unidentified continuation metadata")
         _, data = regular_json(path, 128 * 1024**2)
@@ -501,6 +555,19 @@ def _authority(packet):
                 isinstance(adoption["strippedAt"], str) and bool(adoption["strippedAt"]),
                 "invalid distinct legacy adoption authority")
         return {"kind": "legacy-closed-rans-retirement", **adoption}
+    if packet.get("kind") == "cancelled-partial-retirement":
+        adoption = packet["adoption"]
+        require("ordinaryPlan" not in packet and isinstance(adoption, dict) and
+                set(adoption) == {"version", "assignment", "terminalSha256", "scientificSha256", "mediaSha256",
+                                  "planSha256", "mediaAuthoritySha256", "totalCases", "completedCases", "attempts"} and
+                adoption["version"] == 1 and
+                all(isinstance(adoption[k], str) and _SHA.fullmatch(adoption[k]) for k in
+                    ("assignment", "terminalSha256", "scientificSha256", "mediaSha256", "planSha256",
+                     "mediaAuthoritySha256")) and
+                all(type(adoption[k]) is int and adoption[k] > 0 for k in ("totalCases", "completedCases", "attempts")) and
+                adoption["totalCases"] > adoption["completedCases"] == adoption["attempts"],
+                "invalid cancelled partial adoption authority")
+        return {"kind": "cancelled-partial-retirement", **adoption}
     require("kind" not in packet and "adoption" not in packet and
             isinstance(packet.get("ordinaryPlan"), str) and _SHA.fullmatch(packet["ordinaryPlan"]),
             "missing completed file plan")

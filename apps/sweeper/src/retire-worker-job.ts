@@ -2,12 +2,15 @@
 import { createClient } from "@aerodb/db";
 import { retireClosedWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
 import { retireLegacyClosedRansJob } from "./legacy-closed-rans-retirement";
+import { retireCancelledPartialJob } from "./cancelled-partial-retirement";
 import { FileRetentionHold } from "./retention-files";
 import { channel } from "node:diagnostics_channel";
 import { ArchiveAdmissionBusy } from "./registered-retention-owner";
 
 const [mode, job, plan, ...other] = process.argv.slice(2);
 const legacyAction = /^--legacy-rans-(preview|prepare|apply|recover)$/.exec(mode ?? "")?.[1] as
+  "preview" | "prepare" | "apply" | "recover" | undefined;
+const partialAction = /^--cancelled-partial-(preview|prepare|apply|recover)$/.exec(mode ?? "")?.[1] as
   "preview" | "prepare" | "apply" | "recover" | undefined;
 const empty = mode === "--unstarted-preview" || mode === "--unstarted-apply";
 if (empty) {
@@ -27,14 +30,14 @@ if (empty) {
     process.exitCode = 1;
   } finally { await client.sql.end(); }
 } else {
-if (!job || (!legacyAction && !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "")) ||
+if (!job || (!legacyAction && !partialAction && !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "")) ||
     other.length || (mode === "--preview" || legacyAction === "preview" || legacyAction === "prepare"
-      ? plan !== undefined : !/^[0-9a-f]{64}$/.test(plan ?? ""))) {
-  throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN | --legacy-rans-preview/--legacy-rans-prepare UUID | --legacy-rans-apply/--legacy-rans-recover UUID PLAN");
+      || partialAction === "preview" || partialAction === "prepare" ? plan !== undefined : !/^[0-9a-f]{64}$/.test(plan ?? ""))) {
+  throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN | --legacy-rans-preview/--legacy-rans-prepare UUID | --legacy-rans-apply/--legacy-rans-recover UUID PLAN | --cancelled-partial-preview/--cancelled-partial-prepare UUID | --cancelled-partial-apply/--cancelled-partial-recover UUID PLAN");
 }
 const ordinaryAction = mode === "--preview" ? "preview" : mode === "--recover" ? "recover" : "apply";
-const action = legacyAction ?? ordinaryAction;
-const client = createClient({ max: 2, connection: { application_name: "closed-worker-retirement",
+const action = partialAction ?? legacyAction ?? ordinaryAction;
+const client = createClient({ max: 2, connection: { application_name: partialAction ? "cancelled-partial-retirement" : "closed-worker-retirement",
   ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } });
 // Only retain fixed categories. Never retain signed URLs, stack traces or request objects.
 const started = performance.now();
@@ -56,7 +59,10 @@ const requestChannel = channel("undici:request:create"), headerChannel = channel
 requestChannel.subscribe(onRequest);
 headerChannel.subscribe(onResponse);
 try {
-  const receipt = legacyAction ? await retireLegacyClosedRansJob(client.db,job,{
+  const receipt = partialAction ? await retireCancelledPartialJob(client.db,job,{
+    action: partialAction,plan,volume:process.env.MEDIA_DIR ?? "/data/airfoilfoam",
+    timeoutMs:60_000,signal:AbortSignal.timeout(30 * 60_000),
+  }) : legacyAction ? await retireLegacyClosedRansJob(client.db,job,{
     action:legacyAction,plan,volume:process.env.MEDIA_DIR ?? "/data/airfoilfoam",
     timeoutMs:60_000,signal:AbortSignal.timeout(30 * 60_000),
   }) : await retireClosedWorkerJob(client.db, job, {
