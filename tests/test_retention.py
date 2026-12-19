@@ -10885,6 +10885,30 @@ def _terminal_failed_point_fixture(module, completed, total):
     return job, points, proof
 
 
+def _terminal_failed_compact_fixture(module, completed=0, total=8):
+    import copy
+
+    job, points, proof = _terminal_failed_point_fixture(module, completed, total)
+    stop = {"version": 1, "job_id": job, "execution_stopped": True,
+            "producer_stopped": True, "namespace_verified": True, "remaining": [],
+            "observed_at": "2026-12-19T00:00:00Z", "error": None, "fence": "terminal_result"}
+    full = copy.deepcopy(proof["report"])
+    full.update({"version": 1, "solverId": proof["solverId"], "promiseId": proof["promiseId"],
+                 "sequence": proof["sequence"], "assignmentSignature": proof["assignmentSignature"],
+                 "stopProof": stop})
+    compact = copy.deepcopy(proof)
+    compact["report"] = {
+        "archivedReport": True, "assignmentSignature": proof["assignmentSignature"],
+        "executionId": job, "promiseId": proof["promiseId"], "result": {"state": "cancelled"},
+        "sequence": proof["sequence"], "solverId": proof["solverId"],
+        "status": {"job_id": job, "state": "cancelled", "total_cases": total,
+                   "completed_cases": completed}, "stopProof": stop, "version": 1,
+    }
+    compact["dbStatus"] = {"jobId": job, "status": "cancelled", "engineState": "cancelled",
+                            "completedCases": completed, "totalCases": total}
+    return job, points, compact, full
+
+
 @pytest.mark.parametrize("completed,total", [(0, 8), (1, 2)])
 def test_cancelled_v1_terminal_failed_point_proof_accepts_only_the_exact_off_by_one_report(
     completed, total,
@@ -10932,6 +10956,31 @@ def test_cancelled_v1_terminal_failed_point_proof_accepts_only_the_exact_off_by_
         module["compare_terminal_failed"](job, hub_row, changed)
 
 
+def test_cancelled_v1_terminal_failed_point_compact_header_requires_exact_full_archive_report():
+    import copy
+    import runpy
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, compact, full = _terminal_failed_compact_fixture(module)
+    assert module["validate_terminal_failed_header"](job, compact, 0, 8)["sequence"] == 9
+    assert module["validate_terminal_failed_report"](
+        job, points, compact, 0, 8, full_report=full)["sequence"] == 9
+    with pytest.raises(ValueError, match="terminal full report missing"):
+        module["validate_terminal_failed_report"](job, points, compact, 0, 8)
+
+    for mutate in (
+        lambda value: value["report"].update(extra=True),
+        lambda value: value["report"].pop("stopProof"),
+        lambda value: value["report"].update(result={"state": "cancelled", "job_id": job}),
+        lambda value: value["dbStatus"].update(completedCases=1),
+    ):
+        candidate = copy.deepcopy(compact)
+        mutate(candidate)
+        with pytest.raises(ValueError, match="terminal (compact header|DB status)"):
+            module["validate_terminal_failed_header"](job, candidate, 0, 8)
+
+
 def test_cancelled_v1_terminal_failed_point_is_opt_in_and_keeps_scoped_checkpoint_locks():
     import runpy
 
@@ -10969,6 +11018,8 @@ def test_cancelled_v1_terminal_failed_point_is_opt_in_and_keeps_scoped_checkpoin
         assert "'attempt'," not in module["points_sql"](pair, hub)
     assert "resolve_progressive_report" in module["terminal_report_sql"](pair, True)
     assert "FOR SHARE OF j,latest,b,m NOWAIT" in module["terminal_report_sql"](pair, True)
+    assert "'dbStatus',jsonb_build_object" in module["terminal_report_sql"](pair, True)
+    assert "'dbStatus',jsonb_build_object" in module["terminal_report_sql"](pair, False)
     assert module["complete_inventory"](
         [{"point": "a", "remote": "r", "id": "i", "upload": "u"}], 1, False,
         terminal_failed=True,
@@ -11024,7 +11075,7 @@ def test_cancelled_v1_terminal_failed_point_retirement_never_changes_completed_c
 
     module = runpy.run_path(str(Path(__file__).parents[1] /
                                 "scripts/deploy/retire-cancelled-delivered-hz.py"))
-    job, points, proof = _terminal_failed_point_fixture(module, 0, 8)
+    job, points, compact, full = _terminal_failed_compact_fixture(module)
     root, sub = _terminal_failed_workspace(tmp_path, module, points[0], job)
     args = (tmp_path, job, "cancelled", {
         (points[0]["case"], points[0]["alpha"]): {
@@ -11039,12 +11090,16 @@ def test_cancelled_v1_terminal_failed_point_retirement_never_changes_completed_c
     }, "a" * 64, set(), lambda: True)
     with pytest.raises(ValueError, match="unsettled engine"):
         module["retire"](*args, False, None)
+    with pytest.raises(ValueError, match="terminal full report missing"):
+        module["retire"](*args, False, None, terminal_failed_proof=compact)
     before = json.loads((root / "status.json").read_text())
-    preview = module["retire"](*args, False, None, terminal_failed_proof=proof)
+    preview = module["retire"](*args, False, None, terminal_failed_proof=compact,
+                                 terminal_failed_full_report=full)
     assert preview["terminalFailedPoint"]["sequence"] == 9
     assert json.loads((root / "status.json").read_text()) == before
     assert preview["terminalFailedPoint"]["archiveByteSize"] == 4096
-    assert module["retire"](*args, True, preview["plan"], terminal_failed_proof=proof) == preview
+    assert module["retire"](*args, True, preview["plan"], terminal_failed_proof=compact,
+                             terminal_failed_full_report=full) == preview
     assert not root.exists()
     module["confirm_retirement"](tmp_path, job, preview)
     assert not (sub / module["JOURNAL"]).exists()
@@ -11133,7 +11188,7 @@ def test_cancelled_v1_terminal_failed_point_compares_both_normalized_host_projec
         {"sourceKind": "worker", "points": [{"case": points[0]["case"], "alpha": points[0]["alpha"],
                                                "point": {"case_slug": points[0]["case"], "aoa_deg": points[0]["alpha"]},
                                                "projection": normalized}]},
-    ]}
+    ], "reports": [proof["report"], proof["report"]]}
     module["compare_terminal_failed"](job, hub, worker_row, cloud)
     changed = copy.deepcopy(cloud)
     changed["projections"][1]["points"][0]["projection"]["evidencePayload"]["error"] = "changed"
