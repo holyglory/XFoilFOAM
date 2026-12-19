@@ -5412,6 +5412,7 @@ name="science-duplicate-reclamation"
 tier="development"
 timeout_seconds=1200
 requires=["workspace"]
+after=["worker-replay","closed-job-custody"]
 env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
 case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-worker-report-science-duplicates.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
 cases=[{id="isolated-owner",args=[],postgres="science-reclamation"}]

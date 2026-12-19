@@ -1493,6 +1493,11 @@ def test_r14_graph_keeps_separate_database_cases_and_complete_suites(tmp_path):
     assert replay["command"] == ["/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh",
                                  "@aerodb/sweeper", "test/progressive-worker-outbox-replay.test.ts"]
     assert "seed" in replay["requires"]
+    reclamation = next(
+        check for check in graphs["progressive-report-archive"]["check"]
+        if check["name"] == "science-duplicate-reclamation"
+    )
+    assert reclamation["after"] == ["worker-replay", "closed-job-custody"]
 
 
 def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema():
