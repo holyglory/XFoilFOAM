@@ -11812,6 +11812,8 @@ def database(hub):
         finally:
             if proc.poll() is None:proc.communicate('ROLLBACK;'+chr(10),timeout=5)
 def verify_aborted_bundle(root,folder,sha):
+    import sys
+    sys.path.insert(0, SOURCE_PATH)
     from airfoilfoam.evidence_store import verify_local_archive_manifest_members
     manifest=(folder/'evidence_manifest.json').read_bytes()
     if hashlib.sha256(manifest).hexdigest()!=sha:raise ValueError('fixture manifest differs')
@@ -11819,7 +11821,8 @@ def verify_aborted_bundle(root,folder,sha):
     with database(False) as writer:writer('UPDATE sim_jobs SET completed_cases=completed_cases')
     result,count=verify_local_archive_manifest_members(folder/'engine_evidence.tar.zst',expected_manifest=manifest)
     return [result.stored_sha256,result.stored_size,result.tar_sha256,result.tar_size,count]
-'''.replace('VOLUME_PATH', repr(str(p['root'].parents[1]))).replace('SCHEMAS', repr(p['schemas']))
+'''.replace('VOLUME_PATH', repr(str(p['root'].parents[1]))).replace('SCHEMAS', repr(p['schemas'])).replace(
+        'SOURCE_PATH', repr(str(repo / 'src')))
     real_source = n['source_bytes']
     def sources(name):
         original = real_source(name)
