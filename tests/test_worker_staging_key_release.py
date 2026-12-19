@@ -167,6 +167,10 @@ else: sys.exit(2)
 
 if __name__ == "__main__":
     from tempfile import TemporaryDirectory
+    from test_original_coverage import run_suite
 
-    with TemporaryDirectory(prefix="worker-staging-key-release-") as temp:
+    scratch = ROOT / ".codex-artifacts"
+    scratch.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="worker-staging-key-release-", dir=scratch) as temp:
         test_staging_operator_and_deployment_lock_boundaries(Path(temp))
+    run_suite()

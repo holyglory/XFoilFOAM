@@ -1,5 +1,8 @@
 # Original attempt backups on a registered worker
 
+The durable coverage launcher's versioned source and guarded manual update are
+documented in [Manual original-history coverage launcher rollout](hz-original-coverage.md).
+
 The controller archives the exact PostgreSQL text of settled worker attempts under the worker's own 0207 identity. It uses the existing SSH aliases, the hub's confirmed metadata workload account and the canonical evidence bucket. The worker stores the immutable catalog receipt. The attempt payload, current result, interpretation, dispatch and delivery state remain available through their normal paths.
 
 ## Freeze and copy
