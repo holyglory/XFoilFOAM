@@ -18,13 +18,14 @@ import {
   type OriginalMediaOwner,
 } from "@aerodb/db/original-media-custody";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, rm, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
   ResultMediaObjectStore,
@@ -194,16 +195,65 @@ export async function registerOriginalMediaCustodyRoutes(
       source: OriginalMediaSource,
       prepared: Awaited<ReturnType<typeof prepareOriginalMediaCustody>>,
       action: (db: DB) => Promise<T>,
-    ) =>
-      access.db.transaction(async (transaction) => {
-        const db = transaction as unknown as DB;
-        const { sql } = await import("drizzle-orm");
-        await db.execute(sql`SET LOCAL lock_timeout='2s'`);
-        await db.execute(sql`SET LOCAL statement_timeout='15s'`);
+      retrySignal?: AbortSignal,
+    ) => {
+      const { sql } = await import("drizzle-orm");
+      const deadline = performance.now() + 8_000;
+      for (let attempt = 1; ; attempt++) {
+        retrySignal?.throwIfAborted();
         assertSyncClientActive();
-        await recheckOriginalMediaCustody(db, owner, source, prepared);
-        return action(db);
-      });
+        let ownerLockError: unknown;
+        try {
+          return await access.db.transaction(async (transaction) => {
+            const db = transaction as unknown as DB;
+            if (retrySignal && performance.now() >= deadline)
+              throw new Error("Original media owner recheck deadline exceeded");
+            const remaining = retrySignal
+              ? Math.max(1, Math.floor(deadline - performance.now()))
+              : 15_000;
+            await db.execute(sql`SELECT
+              set_config('lock_timeout', ${`${Math.min(2_000, remaining)}ms`}, true),
+              set_config('statement_timeout', ${`${remaining}ms`}, true)`);
+            retrySignal?.throwIfAborted();
+            assertSyncClientActive();
+            try {
+              // Each attempt reacquires every owner lock and repins the exact
+              // prepared report. A changed owner is a conflict, never a retry.
+              await recheckOriginalMediaCustody(db, owner, source, prepared);
+            } catch (error) {
+              if (
+                !(error instanceof OriginalMediaCustodyConflict) &&
+                putFailureCode(error).sqlState === "55P03"
+              )
+                ownerLockError = error;
+              throw error;
+            }
+            retrySignal?.throwIfAborted();
+            assertSyncClientActive();
+            if (retrySignal && performance.now() >= deadline)
+              throw new Error("Original media owner recheck deadline exceeded");
+            return action(db);
+          });
+        } catch (error) {
+          // postgres-js finishes ROLLBACK before rejecting. Identity excludes
+          // rollback failures, writes and unknown commit outcomes from retry.
+          if (
+            !retrySignal ||
+            !ownerLockError ||
+            error !== ownerLockError ||
+            attempt >= 3
+          )
+            throw error;
+          retrySignal.throwIfAborted();
+          assertSyncClientActive();
+          const waitMs = randomInt(25, 101);
+          if (performance.now() + waitMs >= deadline) throw error;
+          // No transaction or owner locks survive into this cancellable wait.
+          await delay(waitMs, undefined, { signal: retrySignal });
+          if (performance.now() >= deadline) throw error;
+        }
+      }
+    };
     const readReceipt = async (
       owner: OriginalMediaOwner,
       executionId: string,
@@ -255,10 +305,15 @@ export async function registerOriginalMediaCustodyRoutes(
         owner,
         receipt.source,
       );
-      const object = await withMediaRequest(req, reply, (signal) =>
-        store().verifyObject(storedObject(receipt.object), undefined, signal),
-      );
-      await locked(owner, receipt.source, prepared, async () => {});
+      const object = await withMediaRequest(req, reply, async (signal) => {
+        const object = await store().verifyObject(
+          storedObject(receipt.object),
+          undefined,
+          signal,
+        );
+        await locked(owner, receipt.source, prepared, async () => {}, signal);
+        return object;
+      });
       return {
         ...receipt,
         object: wireObject(object),
@@ -287,7 +342,9 @@ export async function registerOriginalMediaCustodyRoutes(
             owner,
             receipt.source,
           );
-          await locked(owner, receipt.source, prepared, async () => {});
+          await withMediaRequest(req, reply, (signal) =>
+            locked(owner, receipt.source, prepared, async () => {}, signal),
+          );
           return reply.send(receipt);
         } catch (error) {
           return fail(reply, error);
@@ -374,8 +431,8 @@ export async function registerOriginalMediaCustodyRoutes(
             );
           stage = "store";
           const storage = store();
-          const object = await withMediaRequest(req, reply, (signal) =>
-            prior
+          const receipt = await withMediaRequest(req, reply, async (signal) => {
+            const object = await (prior
               ? storage.verifyObject(
                   storedObject(prior.object),
                   undefined,
@@ -386,13 +443,24 @@ export async function registerOriginalMediaCustodyRoutes(
                   ...source,
                   private: true,
                   signal,
-                }),
-          );
-          stage = "locked";
-          const receipt = await locked(owner, source, prepared, (db) =>
-            recordOriginalMediaCustody(db, owner, source, wireObject(object)),
-          );
-          return reply.send({ ...receipt, object: wireObject(object) });
+                }));
+            stage = "locked";
+            const receipt = await locked(
+              owner,
+              source,
+              prepared,
+              (db) =>
+                recordOriginalMediaCustody(
+                  db,
+                  owner,
+                  source,
+                  wireObject(object),
+                ),
+              signal,
+            );
+            return { ...receipt, object: wireObject(object) };
+          });
+          return reply.send(receipt);
         } catch (error) {
           // Use the app logger to avoid a request child logger's identity fields.
           // Never serialize the error, message, request, source or cloud object.
@@ -430,7 +498,9 @@ export async function registerOriginalMediaCustodyRoutes(
             owner,
             source,
           );
-          await locked(owner, source, prepared, async () => {});
+          await withMediaRequest(req, reply, (signal) =>
+            locked(owner, source, prepared, async () => {}, signal),
+          );
           return reply.send(receipt);
         } catch (error) {
           return fail(reply, error);
