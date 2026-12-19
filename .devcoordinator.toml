@@ -4472,12 +4472,12 @@ user = "aerodb"
 [[test.solver-throughput-recovery.check]]
 name = "schema"
 tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.solver-throughput-recovery.check]]
 name = "seed"
 tier = "development"
 requires = ["schema"]
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
 [[test.solver-throughput-recovery.check]]
 name = "terminal-ingestion"
 tier = "development"
@@ -4496,7 +4496,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 [[test.solver-throughput-recovery.check]]
 name = "report-selection"
 tier = "development"
-requires = ["mixed-delivery", "stage-progress", "outbox-replay", "admission-and-leases", "progressive-orphans"]
+requires=["mixed-delivery","stage-progress","outbox-replay","admission-and-leases","progressive-orphans"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-delivery-selection.test.ts"]
 [[test.solver-throughput-recovery.check]]
 name = "report-policy"
@@ -4521,7 +4521,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest"
 [[test.solver-throughput-recovery.check]]
 name = "retry-selection"
 tier = "development"
-requires = ["mixed-delivery", "stage-progress", "report-selection", "report-policy", "outbox-replay", "admission-and-leases", "progressive-orphans"]
+requires=["mixed-delivery","stage-progress","report-selection","report-policy","outbox-replay","admission-and-leases","progressive-orphans"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","--no-file-parallelism","test/progressive-attempt-selection.test.ts","test/progressive-precise-attempt-selection.test.ts"]
 [[test.solver-throughput-recovery.check]]
 name = "retry-recovery-integration"
@@ -4554,7 +4554,7 @@ name = "interrupted-package-custody"
 tier = "development"
 requires = ["schema"]
 timeout_seconds = 300
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "exec", "vitest", "run", "test/solver-evidence-interrupted-packages.test.ts", "--reporter=default"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-interrupted-packages.test.ts","--reporter=default"]
 [[test.solver-throughput-recovery.check]]
 name = "report-contracts"
 tier = "development"
@@ -4577,114 +4577,119 @@ requires = ["cumulative-evidence-reuse"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]
 [[test.solver-throughput-recovery.check]]
 name = "quarantine-schema-recovery"
-tier = "development"
-requires = ["stored-media-recovery"]
+tier="development"
+requires=["stored-media-recovery"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","--no-file-parallelism","test/evidence-orphan-quarantine.test.ts","test/evidence-incomplete-quarantine.test.ts"]
 [[test.solver-throughput-recovery.check]]
-name = "preview-contracts"
-tier = "development"
-command = ["node", "--test", "scripts/dev/progressive-preview-origin.test.mjs", "scripts/dev/prepare-progressive-tsconfig.test.mjs", "scripts/dev/verify-progressive-web-delivery.test.mjs"]
+name="preview-contracts"
+tier="development"
+command=["node","--test","scripts/dev/progressive-preview-origin.test.mjs","scripts/dev/prepare-progressive-tsconfig.test.mjs","scripts/dev/verify-progressive-web-delivery.test.mjs"]
 [[test.solver-throughput-recovery.check]]
-name = "database-types"
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "typecheck"]
+name="database-types"
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","typecheck"]
 [[test.solver-throughput-recovery.check]]
-name = "sweeper-types"
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typecheck"]
+name="sweeper-types"
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
 [[test.solver-throughput-recovery.check]]
-name = "api-types"
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/api", "typecheck"]
+name="api-types"
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]
 
 [test.artifact-metadata-replay]
-timeout_seconds = 28800
+timeout_seconds=28800
 
 [test.artifact-metadata-replay.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
 [[test.artifact-metadata-replay.check]]
-name = "schema"
-tier = "development"
-timeout_seconds = 3600
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
+name="normal-migration-upgrade"
+tier="development"
+timeout_seconds=600
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-object-storage-migration.test.ts","-t","normal migrate prepares 0223 online","--reporter=default"]
 [[test.artifact-metadata-replay.check]]
-name = "seed"
-tier = "development"
-timeout_seconds = 3600
-requires = ["schema"]
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
+name="schema"
+tier="development"
+timeout_seconds=3600
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.artifact-metadata-replay.check]]
-name = "replay"
-tier = "development"
-timeout_seconds = 3600
-requires = ["seed"]
+name="seed"
+tier="development"
+timeout_seconds=3600
+requires=["schema"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
+[[test.artifact-metadata-replay.check]]
+name="replay"
+tier="development"
+timeout_seconds=3600
+requires=["seed"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/evidence-object-storage-ingest.test.ts"]
 [[test.artifact-metadata-replay.check]]
-name = "artifact-locking"
-tier = "development"
-timeout_seconds = 3600
-requires = ["replay"]
+name="artifact-locking"
+tier="development"
+timeout_seconds=3600
+requires=["replay"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-object-storage-migration.test.ts"]
 [[test.artifact-metadata-replay.check]]
-name = "types"
-tier = "development"
-timeout_seconds = 3600
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typecheck"]
+name="types"
+tier="development"
+timeout_seconds=3600
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
 
 [test.solver-tail-acceptance]
-timeout_seconds = 1800
+timeout_seconds=1800
 
 [test.stored-media-recovery]
 # Includes admission between phases.
-timeout_seconds = 28800
+timeout_seconds=28800
 
 [test.quarantine-schema-recovery]
-timeout_seconds = 1800
+timeout_seconds=1800
 
 [test.quarantine-schema-recovery.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
 [[test.quarantine-schema-recovery.check]]
-name = "schema"
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
+name="schema"
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.quarantine-schema-recovery.check]]
-name = "seed"
-tier = "development"
-requires = ["schema"]
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
+name="seed"
+tier="development"
+requires=["schema"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
 [[test.quarantine-schema-recovery.check]]
-name = "quarantine-contracts"
-tier = "development"
-requires = ["seed"]
+name="quarantine-contracts"
+tier="development"
+requires=["seed"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","--no-file-parallelism","test/evidence-orphan-quarantine.test.ts","test/evidence-incomplete-quarantine.test.ts"]
 [[test.quarantine-schema-recovery.check]]
-name = "media-recovery"
-tier = "development"
-requires = ["quarantine-contracts"]
+name="media-recovery"
+tier="development"
+requires=["quarantine-contracts"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]
 [[test.quarantine-schema-recovery.check]]
-name = "types"
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typecheck"]
+name="types"
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
 
 [test.stored-media-recovery.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
 [[test.stored-media-recovery.check]]
-name = "schema"
-requires = ["workspace"]
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
+name="schema"
+requires=["workspace"]
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.stored-media-recovery.check]]
-name = "seed"
-tier = "development"
-requires = ["schema"]
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
+name="seed"
+tier="development"
+requires=["schema"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
 [[test.stored-media-recovery.check]]
 name="recorded-diagnostics"
 tier="development"
@@ -4693,18 +4698,18 @@ timeout_seconds=900
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","--no-file-parallelism","test/recorded-diagnostic-proof.test.ts","test/recorded-diagnostic-registration.test.ts","test/retained-attempt-contours.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.stored-media-recovery.check]]
-name = "media-recovery"
-timeout_seconds = 1200
-tier = "development"
-requires = ["seed"]
+name="media-recovery"
+timeout_seconds=1200
+tier="development"
+requires=["seed"]
 # Keep lease contention out of suite hooks; still run after diagnostic failures.
-after = ["recorded-diagnostics", "saved-points"]
+after=["recorded-diagnostics","saved-points"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]
 [[test.stored-media-recovery.check]]
-name = "types"
-requires = ["workspace"]
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/sweeper", "typecheck"]
+name="types"
+requires=["workspace"]
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
 [[test.stored-media-recovery.check]]
 name="workspace"
 tier="development"
@@ -4734,22 +4739,22 @@ command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.solver-tail-acceptance.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
 [[test.solver-tail-acceptance.check]]
-name = "schema"
-tier = "development"
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "migrate"]
+name="schema"
+tier="development"
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.solver-tail-acceptance.check]]
-name = "seed"
-tier = "development"
-requires = ["schema"]
-command = ["/usr/bin/corepack", "pnpm", "--filter", "@aerodb/db", "seed"]
+name="seed"
+tier="development"
+requires=["schema"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
 [[test.solver-tail-acceptance.check]]
-name = "canonical-journeys"
-tier = "development"
-requires = ["seed"]
+name="canonical-journeys"
+tier="development"
+requires=["seed"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","retains exact stopped failed attempts without canonical publication|bounded completion retry eligibility|reconciles a stranded terminal retry before normal admission|recovers later terminal gaps through canonical admission after a saturated recovery prefix"]
 
 [test.initial-fast-coverage]

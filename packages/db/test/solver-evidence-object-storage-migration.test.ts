@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { terminalRankReferenceIndexes } from "../../../apps/sweeper/src/terminal-rank-reference-contracts";
 import { databaseUrl } from "../src/env";
 import type { DB } from "../src/client";
 import { prepareSolverEvidenceOwnerIndexes } from "../src/solver-evidence-owner-indexes";
@@ -1144,16 +1145,24 @@ it("normal migrate prepares 0223 online, recovers an interrupted build and prese
   });
   const worker = "progressive_worker_reports_result_payload_hash_idx",
     remote = "progressive_remote_reports_result_payload_hash_idx";
-  const normal = () =>
+  const runScript = (script: string, args: string[] = []) =>
     promisify(execFile)(
       process.execPath,
-      ["--import", "tsx", resolve(here, "../src/migrate.ts")],
+      ["--import", "tsx", resolve(here, "../../..", script), ...args],
       {
         cwd: resolve(here, "../../.."),
         env: { ...process.env, DATABASE_URL: url.toString() },
         timeout: 90_000,
       },
     );
+  const normal = () => runScript("packages/db/src/migrate.ts");
+  const prepareRanks = () => runScript("scripts/deploy/prepare-terminal-rank-reference-indexes.ts", ["--apply"]);
+  const rankIndexes = () => db`SELECT c.oid::text AS oid,c.relname AS name,
+    pg_get_indexdef(c.oid) AS definition,i.indisvalid AND i.indisready AND i.indislive AS usable
+    FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid
+    WHERE c.relnamespace='public'::regnamespace
+      AND c.relname=ANY(${terminalRankReferenceIndexes.map(spec => spec.name)}::text[])
+    ORDER BY c.relname`;
   const countJournal = async () =>
     Number(
       (await db`SELECT count(*) AS n FROM drizzle.__drizzle_migrations`)[0].n,
@@ -1242,7 +1251,34 @@ it("normal migrate prepares 0223 online, recovers an interrupted build and prese
       )[0].indisvalid,
     ).toBe(false);
     expect(await countJournal()).toBe(n);
+    // 0261 deliberately requires explicit online preparation on populated
+    // heaps. The ordinary migrator must not turn that maintenance into startup
+    // work, even though it repairs the interrupted 0223 index automatically.
+    const beforeRankJournal = await readJournal();
+    await expect(normal()).rejects.toThrow(
+      /Prepare terminal-rank index sim_jobs_rank_registrations_idx CONCURRENTLY before migrating populated sim_jobs/,
+    );
+    expect(await readJournal()).toEqual(beforeRankJournal);
+    expect(await identity()).toEqual(before);
+    expect(await rankIndexes()).toEqual([]);
+    // A name alone is not preparation. Both entry points must refuse drift
+    // without replacing that index, adding peers or advancing the journal.
+    await db.unsafe("CREATE INDEX CONCURRENTLY sim_jobs_rank_registrations_idx ON public.sim_jobs USING btree(id)");
+    const mismatchedRanks = await rankIndexes();
+    await expect(normal()).rejects.toThrow(/Terminal-rank index sim_jobs_rank_registrations_idx is unusable, protected or differs/);
+    await expect(prepareRanks()).rejects.toThrow(/Existing public.sim_jobs_rank_registrations_idx differs/);
+    expect(await rankIndexes()).toEqual(mismatchedRanks);
+    expect(await readJournal()).toEqual(beforeRankJournal);
+    await db.unsafe("DROP INDEX CONCURRENTLY public.sim_jobs_rank_registrations_idx");
+    const preparedRanks = JSON.parse((await prepareRanks()).stdout);
+    expect(preparedRanks).toEqual({migration: 261, indexes: terminalRankReferenceIndexes.map(spec => ({name: spec.name, action: "created"}))});
+    const installedRanks = await rankIndexes();
+    expect(installedRanks).toHaveLength(terminalRankReferenceIndexes.length);
+    expect(installedRanks.every(index => index.usable)).toBe(true);
+    expect(await readJournal()).toEqual(beforeRankJournal);
+    expect(await identity()).toEqual(before);
     await normal();
+    expect(await rankIndexes()).toEqual(installedRanks);
     const [pointLookup] = await db`
       SELECT i.indisvalid AND i.indisready AND i.indislive AS usable,
         pg_get_expr(i.indpred, i.indrelid) AS predicate,
@@ -1302,6 +1338,7 @@ it("normal migrate prepares 0223 online, recovers an interrupted build and prese
     ).rejects.toThrow(/referenced|foreign key/i);
     expect(await identity()).toEqual(before);
     await normal();
+    expect(await rankIndexes()).toEqual(installedRanks);
     expect(await readJournal()).toEqual(installedJournal);
     console.info(JSON.stringify({ component:"normal-migration-repeat", count:installedJournal.length,
       retentionIndex:cursorMigration,deliveryIndex:cursorMigration+1,fullOrderedHashesAndTimestampsUnchanged:true }));
