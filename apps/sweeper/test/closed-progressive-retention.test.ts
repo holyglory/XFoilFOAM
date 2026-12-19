@@ -50,6 +50,7 @@ import {
 import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
+import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -187,7 +188,8 @@ async function insertWorkerSettings(db: DB, upstreamBaseUrl = root) {
 }
 
 async function fixture(db: DB, id: string, points: number, opts: {
-  remote?: ProgressiveEvidenceCustodyReceipt["remote"]; base?: string;
+  remote?: ProgressiveEvidenceCustodyReceipt["remote"]; remotes?: ProgressiveEvidenceCustodyReceipt["remote"][];
+  base?: string; reportedResult?: JobResult;
 } = {}) {
   const unit = {unitId:randomUUID(),token:randomUUID(),alpha:0,activeBudgetSeconds:900};
   const assignment = opts.base ? sealProgressiveRemoteExecution({solverId:solver,promiseId,
@@ -213,7 +215,7 @@ async function fixture(db: DB, id: string, points: number, opts: {
       bundle = randomUUID(),
       caseSlug = "foil",
       base = `a${n}/evidence`;
-    const remote = opts.remote ?? {
+    const remote = opts.remotes?.[n] ?? opts.remote ?? {
       bucket: "bucket",
       objectKey: `evidence/${upload}`,
       generation: "18446744073709551614",
@@ -227,7 +229,8 @@ async function fixture(db: DB, id: string, points: number, opts: {
       zstdLevel: 12,
       bundledFileCount: 3,
     };
-    const signature = sha(attempt);
+    const signature = opts.reportedResult ? progressiveReportedPointSignature(opts.reportedResult,
+      opts.reportedResult.polars[0]!,opts.reportedResult.polars[0]!.points[n]!) : sha(attempt);
     const receipt: ProgressiveEvidenceCustodyReceipt = {
       schemaVersion: 1,
       kind: "hub-progressive-evidence-custody",
@@ -1210,6 +1213,222 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
   }
 },180000);
 
+it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption verifies every survivor (%i accepted attempts)", async count => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
+  const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
+  const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
+  const connection = createClient({max:2,connection:{search_path:schema+",public"}});
+  const db = connection.db, job = randomUUID(), campaign = randomUUID(), revision = randomUUID();
+  const rootPath = fileURLToPath(new URL("../../../",import.meta.url));
+  const python = process.env.AIRFOILFOAM_RETENTION_PYTHON || join(rootPath,".venv/bin/python");
+  const source = fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url));
+  const generate = (action:string,input?:unknown) => JSON.parse(execFileSync(python,["-B",source,volume,job,action,String(count)],
+    {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:input?JSON.stringify(input):""}).toString());
+  const Fastify = createRequire(new URL("../../api/package.json",import.meta.url))("fastify");
+  const app = Fastify();
+  const {registerRetentionOwnerRead} = await import("../../api/src/registered-retention-owner");
+  const {originalMediaCloudFixture} = await import("../../api/test/original-media-cloud-fixture");
+  const {ResultMediaObjectStore} = await import("../src/media-object-store");
+  const {parseOriginalMediaSourceHeader,ORIGINAL_MEDIA_SOURCE_HEADER} = await import("@aerodb/core/original-media-custody");
+  const cloud = originalMediaCloudFixture();
+  const store = new ResultMediaObjectStore("isolated-original-media","worker-original-media/v1",cloud.storage);
+  const receipts = new Map<string,import("@aerodb/core/original-media-custody").OriginalMediaCustodyReceipt>();
+  const archiveIndex = new Map<string,number>();
+  let archiveReads = 0;
+  let archiveFault: "generation" | "corrupt" | null = null;
+  let afterArchive: (() => Promise<void>) | undefined;
+  try {
+    await client.db.execute(sql.raw("CREATE SCHEMA "+schema));
+    for (const def of tableDefinitions) await db.execute(sql.raw("CREATE TABLE "+def));
+    for (const def of tableDefinitions) {
+      const table = def.slice(0,def.indexOf("("));
+      const columns = await db.execute(sql`SELECT p.attname AS name,format_type(p.atttypid,p.atttypmod) AS type
+        FROM pg_attribute p WHERE p.attrelid=to_regclass(${"public."+table}) AND p.attnum>0 AND NOT p.attisdropped
+        AND NOT EXISTS(SELECT FROM pg_attribute f WHERE f.attrelid=to_regclass(${schema+"."+table})
+          AND f.attnum>0 AND NOT f.attisdropped AND f.attname=p.attname)`);
+      for (const column of columns) await db.execute(sql`ALTER TABLE ${sql.identifier(table)} ADD COLUMN
+        ${sql.identifier(String(column.name))} ${sql.raw(String(column.type))}`);
+    }
+    for (const table of ["result_classifications","progressive_worker_evidence_delivery_claims","solver_evidence_orphan_quarantines",
+      "solver_evidence_incomplete_quarantines","progressive_historical_raw_archives","progressive_cfd_budget_extensions",
+      "progressive_cfd_evidence","result_media_repairs","result_interpretation_recovery_actions",
+      "legacy_urans_archive_gap_recovery_actions","progressive_cfd_recovery_plans","progressive_cfd_units",
+      "progressive_work","progressive_generations","calculation_epochs","sim_campaigns","progressive_cfd_execution_stops",
+      "progressive_remote_dispatches","registered_remote_solvers"])
+      await db.execute(sql`CREATE TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS)`);
+    const [instance] = await db.execute(sql`SELECT instance_id FROM public.sync_api_settings WHERE id=1`);
+    registerRetentionOwnerRead(app,db,async (req,reply) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) { reply.code(401).send();return null; }
+      return {id:solver,instanceId:String(instance!.instance_id),authTokenHash:sha(token)};
+    });
+    app.addContentTypeParser("application/octet-stream",{parseAs:"buffer"},(_req:unknown,body:Buffer,done:(e:Error|null,b:Buffer)=>void)=>done(null,body));
+    const route = "/api/sync/v1/progressive-executions/:job/original-media/:media";
+    // Transport fixture only: the production object store does create-only
+    // upload and full generation-pinned byte readback; native verifies it again.
+    app.put(route,async (req:any,reply:any) => {
+      if (req.headers.authorization !== "Bearer "+token) return reply.code(401).send();
+      const value = parseOriginalMediaSourceHeader(req.headers[ORIGINAL_MEDIA_SOURCE_HEADER]);
+      const path = join(volume,"hub-originals",req.params.media);
+      await mkdir(join(volume,"hub-originals"),{recursive:true});
+      await writeFile(path,req.body);
+      const object = await store.putFile({localPath:path,mimeType:value.mimeType,sha256:value.sha256,byteSize:value.byteSize,private:true});
+      const receipt = {version:1 as const,source:value,sourceSha256:analysisContentHash(value),
+        object:{...object,verifiedAt:object.verifiedAt.toISOString()}};
+      receipts.set(value.mediaId,receipt);
+      return receipt;
+    });
+    app.get(route+"/receipt",async (req:any,reply:any) => receipts.get(req.params.media) ?? reply.code(409).send());
+    app.post(route+"/verify",async (req:any,reply:any) => {
+      const receipt = receipts.get(req.params.media);
+      if (!receipt || req.body.generation !== receipt.object.generation || req.body.sourceSha256 !== receipt.sourceSha256)
+        return reply.code(409).send();
+      const object = await store.verifyObject({...receipt.object,verifiedAt:new Date(receipt.object.verifiedAt)});
+      return {...receipt,object:{...object,verifiedAt:object.verifiedAt.toISOString()},challengeId:req.body.challengeId};
+    });
+    app.get("/api/sync/v1/evidence-uploads/:upload/download",async (req:any,reply:any) => {
+      archiveReads++;
+      await afterArchive?.();
+      const index = archiveIndex.get(req.params.upload)!;
+      const bytes = await readFile(join(volume,`${job}-a${index}.tar.zst`));
+      if (archiveFault === "corrupt") bytes[bytes.length-1]^=1;
+      return reply.header("content-type","application/zstd").header("content-length",bytes.length)
+        .header("x-content-sha256",generated.remotes[index]!.storedSha256)
+        .header("x-gcs-generation",archiveFault === "generation"?"17":generated.remotes[index]!.generation).send(bytes);
+    });
+    const base = await app.listen({host:"127.0.0.1",port:0})+"/api/sync/v1";
+    await insertWorkerSettings(db,base);
+    await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
+    await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+      VALUES(${promiseId},${base},${solver},'cancelled')`);
+    const generated = generate("legacy-create") as {remotes:ProgressiveEvidenceCustodyReceipt["remote"][];
+      originals:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>};
+    const reportedResult = JSON.parse(await readFile(join(volume,"jobs",job,"result.json"),"utf8")) as JobResult;
+    const points = await fixture(db,job,count,{remotes:generated.remotes,base,reportedResult});
+    for (const [index,p] of points.entries()) archiveIndex.set(p.upload,index);
+    generate("legacy-bind",points.map(p=>p.signed));
+    const envelope = points[0]!.assignment!;
+    const old = {job_id:job,no_op:false,kept_case_state:false,marker_path:`/data/airfoilfoam/jobs/${job}/.stripped.json`,
+      unknown_entries_count:24,unknown_entries:["original historical observation"],bytes_freed:0,
+      closedProgressiveScan:{reason:"media-ownership",attemptedAt:"2025-01-03T00:00:00Z"}};
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='completed',"ingestedAt"=clock_timestamp(),
+      stripped_at='2025-01-02T00:00:00Z',strip_report=${JSON.stringify(old)}::jsonb,campaign_id=${campaign}::uuid,
+      request_payload=request_payload || ${JSON.stringify({progressive:envelope.scope,engineRequest:envelope.request})}::jsonb WHERE id=${job}`);
+    await db.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${envelope.scope.epochId},true,'test-only')`);
+    await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,current_plan_revision_id)
+      VALUES(${campaign},'legacy-adoption','legacy-adoption',${job},${revision})`);
+    await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature)
+      VALUES(${envelope.scope.generationId},${envelope.scope.epochId},${campaign},${revision},'test',${sha("scope")})`);
+    await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,auth_token_hash,cpu_capacity)
+      VALUES(${solver},${instance!.instance_id},'legacy-adoption',${sha(token)},1)`);
+    await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+      VALUES(${job},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+    await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("r")},assignment_signature=${envelope.contentSignature}`);
+    const foil = randomUUID(), scale = randomUUID();
+    await db.execute(sql`INSERT INTO airfoils(id,slug) VALUES(${foil},'legacy-rans-adoption')`);
+    await db.execute(sql`INSERT INTO field_color_scales(id,vmin,vmax,scale_policy,version,status) VALUES(${scale},-1,1,'linear',1,'active')`);
+    for (const [index,p] of points.entries()) {
+      const result = p.signed.receipt.source.remoteResultId;
+      await db.execute(sql`UPDATE result_attempts SET regime='rans',status='done',valid_for_polar=true,converged=true,
+        source='solved',method_key='openfoam.rans',stalled=false,unsteady=false,error=NULL,airfoil_id=${foil},
+        aoa_deg=${index},cl=0.43,cd=0.018,cm=-0.03,evidence_payload='{}'::jsonb WHERE id=${p.attempt}`);
+      await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug,status)
+        VALUES(${result},${job},${p.attempt},${job},'foil','done')`);
+      await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
+        simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
+        VALUES(${randomUUID()},${result},${p.attempt},${foil},${randomUUID()},${index},'rans','legacy-adoption-fixture','accepted')`);
+      await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE result_attempt_id=${p.attempt}`);
+      await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt || ${JSON.stringify({version:1,
+        kind:"retained-progressive-attempt",executionId:job,sequence:1,pointContentSignature:p.signed.receipt.source.progressiveEvidence.pointContentSignature,
+        remoteResultId:result,remoteResultAttemptId:p.attempt,storageOnly:false})}::jsonb WHERE result_attempt_id=${p.attempt}`);
+      for (const image of generated.originals.filter(f=>f.index===index))
+        await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,mime_type,
+          sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${p.attempt},${`jobs/${job}/${image.path}`},
+          'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${p.remote.manifestSha256},${scale})`);
+    }
+    const opts = {volume,timeoutMs:10000,signal:AbortSignal.timeout(180000)};
+    const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
+    const original = await snapshot();
+    for (const [bad,restore] of [
+      [sql`UPDATE sim_jobs SET engine_state='running' WHERE id=${job}`,sql`UPDATE sim_jobs SET engine_state='completed' WHERE id=${job}`],
+      [sql`UPDATE result_attempts SET status='failed' WHERE id=${points[count-1]!.attempt}`,sql`UPDATE result_attempts SET status='done' WHERE id=${points[count-1]!.attempt}`],
+      [sql`UPDATE result_attempts SET stalled=true WHERE id=${points[count-1]!.attempt}`,sql`UPDATE result_attempts SET stalled=false WHERE id=${points[count-1]!.attempt}`],
+      [sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`,sql`UPDATE progressive_worker_reports SET acknowledged_at=now()`],
+      [sql`UPDATE sync_sweep_promises SET status='active'`,sql`UPDATE sync_sweep_promises SET status='cancelled'`],
+    ]) {
+      const before = archiveReads;
+      await db.execute(bad!);
+      await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+      expect(archiveReads).toBe(before);
+      await db.execute(restore!);
+    }
+    await expect(retireClosedWorkerJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+    expect(await retireNextWorkerJob(db,opts.signal,volume)).toBeNull();
+    await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/409/);
+    expect(await snapshot()).toEqual(original);
+    for (let turn=0;turn<count;turn++) {
+      const preparation = retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"});
+      if (turn<count-1) await expect(preparation).rejects.toThrow(/transfer budget/);
+      else expect(await preparation).toMatchObject({status:"prepared",originals:count*8});
+    }
+    expect(cloud.state.uploads).toBe(count*8);
+    expect(await snapshot()).toEqual(original);
+    archiveFault="generation";
+    await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
+    archiveFault=null;
+    cloud.state.failTail=true;
+    await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
+    cloud.state.failTail=false;
+    const preview = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
+    expect(preview).toMatchObject({kind:"legacy-closed-rans-retirement",status:"planned"});
+    if (!("plan" in preview)) throw Error("Missing legacy preview plan");
+    expect(await snapshot()).toEqual(original);
+    expect(existsSync(join(volume,"jobs",job,".stripped.json"))).toBe(false);
+    const reads = archiveReads;
+    afterArchive = async () => {afterArchive=undefined;await db.execute(sql`UPDATE result_attempts SET converged=false WHERE id=${points[count-1]!.attempt}`);};
+    await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"apply",plan:preview.plan})).rejects.toThrow();
+    expect(await snapshot()).toEqual(original);
+    expect(existsSync(join(volume,"jobs",job))).toBe(true);
+    await db.execute(sql`UPDATE result_attempts SET converged=true WHERE id=${points[count-1]!.attempt}`);
+    if (count === 2) {
+      let transactions = 0;
+      const crashDb = new Proxy(db,{get(target,key) {
+        if (key !== "transaction") return Reflect.get(target,key);
+        return (callback:(tx:DB)=>Promise<unknown>) => target.transaction(async raw => {
+          const number = ++transactions;
+          const result = await callback(raw as unknown as DB);
+          const held = await raw.execute(sql`SELECT mode FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+            AND locktype='relation' AND mode IN ('ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')`);
+          expect(held).toEqual([]);
+          if (number === 3) throw Error("interrupted after native unlink");
+          return result;
+        });
+      }});
+      await expect(retireLegacyClosedRansJob(crashDb,job,{...opts,action:"apply",plan:preview.plan}))
+        .rejects.toThrow("interrupted after native unlink");
+      expect(existsSync(join(volume,"jobs",job))).toBe(false);
+      expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized",originalStrip:{report:old}}});
+      expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan})).toMatchObject({status:"removed",plan:preview.plan});
+    } else {
+      expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"apply",plan:preview.plan})).toMatchObject({status:"removed",plan:preview.plan});
+    }
+    const removed = await snapshot() as {at:string;report:Record<string,unknown>};
+    expect(removed.at).toBe(original.at);
+    const {legacyClosedRansRetirement:receipt,...history} = removed.report;
+    expect(history).toEqual(old);
+    expect(receipt).toMatchObject({kind:"legacy-closed-rans-retirement",state:"removed",originalStrip:{report:old},
+      inventory:{kind:"legacy-closed-rans-inventory",files:expect.any(Array)}});
+    expect(existsSync(join(volume,"jobs",job))).toBe(false);
+    expect(existsSync(join(volume,"submissions",job,".submission-accepted.json"))).toBe(true);
+    expect(archiveReads).toBeGreaterThan(reads);
+    expect((await db.execute(sql`SELECT count(*)::int AS n FROM result_attempts WHERE sim_job_id=${job}`))[0]!.n).toBe(count);
+    expect((await db.execute(sql`SELECT count(*)::int AS n FROM result_media WHERE storage_key LIKE ${`jobs/${job}/%`}`))[0]!.n).toBe(count*8);
+  } finally {
+    await app.close();await connection.sql.end();
+    await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS "+schema+" CASCADE"));
+    await rm(volume,{recursive:true,force:true});
+  }
+},240000);
+
 it.each(["legacy-strip", "historical-raw"] as const)("keeps closed stripped RANS evidence and all 48 original media without a current retirement proof (%s)", async mode => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
   await client.db.transaction(async transaction => {
@@ -1278,6 +1497,10 @@ it.each(["legacy-strip", "historical-raw"] as const)("keeps closed stripped RANS
     for (const action of ["preview","apply"] as const)
       await expect(retireClosedWorkerJob(db,job,{...options,volume:tmpdir(),action}))
         .rejects.toThrow("No settled worker retirement authority");
+    for (const action of ["preview","apply"] as const)
+      await expect(retireLegacyClosedRansJob(db,job,{...options,volume:tmpdir(),action,
+        ...(action === "apply" ? {plan:sha("unproved legacy plan")} : {})}))
+        .rejects.toThrow("No settled legacy RANS adoption authority");
     expect(fetch).not.toHaveBeenCalled();
     expect(engine.reclaimClosedProgressiveFiles).not.toHaveBeenCalled();
     expect(engine.restoreArchive).not.toHaveBeenCalled();

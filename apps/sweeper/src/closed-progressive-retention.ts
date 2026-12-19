@@ -27,6 +27,7 @@ import {
   preflightProgressiveArchive,
   verifyProgressiveArchiveResponse,
 } from "./progressive-archive-reclaim";
+import { progressiveReportedPointSources } from "@aerodb/db/progressive-remote-report";
 
 type HistoricalReceipt = {
   sim_job_id: string;
@@ -2479,6 +2480,65 @@ async function closedPostCloseRankScratch(db: DB, engine: ClosedProgressiveBacke
     return done;
   });
   return {...result,plan:applied,allocation:applied.allocation ?? null,settled:true};
+}
+
+/** Reuse the signed scientific roster and exhaustive native restore without an
+ * ordinary completion, strip write, or working-file registration. Admission and
+ * final row fences belong to the explicit legacy retirement controller. */
+export async function inspectLegacyClosedRansCustody(
+  db: DB,
+  engine: Pick<ClosedProgressiveBackend, "restoreArchive"> & {
+    inspectLegacyClosedRans: import("./retention-files").RetentionFiles["inspectLegacyClosedRans"];
+  },
+  id: string,
+  signal: AbortSignal,
+) {
+  if (!engine.restoreArchive) throw Error("Legacy adoption requires the native all-member reader");
+  const load = async () => {
+    const media = await registeredImages(db,id,false,true);
+    const source = await proofs(db,id,media,undefined,true,false);
+    if (!source.archives.length || source.archives.length > 32 || source.archives.some(a =>
+      a.point.regime !== "rans" || a.point.status !== "done" || a.manifest.historicalRaw ||
+      a.manifest.regime !== undefined || a.manifest.keepMedia?.length !== 8))
+      throw Error("Legacy adoption requires only fully accepted RANS attempts");
+    return source;
+  };
+  const source = await load();
+  const assignment = await assertOrdinaryRegisteredCustody(db,id,signal);
+  if (await assertRegisteredCheckpointReleased(db,id,signal) !== assignment)
+    throw Error("Legacy checkpoint authority changed");
+  const manifests = source.archives.map(a => a.manifest);
+  const {scientificResult,...inventory} = await engine.inspectLegacyClosedRans(id,manifests,signal);
+  if (!isClosedProgressiveNativeOwner(inventory.nativeOwner)) throw Error("Legacy native owner is incomplete");
+  // The trusted scientific reader hashes the complete original point, including
+  // its physical condition, coefficients, histories and evidence references.
+  // Keep the full payload out of the adoption receipt; result.json itself is
+  // pinned by the exact native file inventory and re-read before detach.
+  const reported = progressiveReportedPointSources(scientificResult);
+  const signedPoints = new Set(source.archives.map(a => a.point.pointSignature));
+  if (reported.length !== signedPoints.size || reported.some(p => !signedPoints.has(p.contentSignature)))
+    throw Error("Legacy native scientific points differ from signed custody");
+  const readbacks: ClosedProgressiveReadback[] = [];
+  for (const archive of source.archives) {
+    signal.throwIfAborted();
+    const url = new URL(`/api/sync/v1/evidence-uploads/${archive.manifest.brokeredUploadId}/download`,source.base);
+    const body = await openProgressiveArchive(url.toString(),source.token,archive.remote,signal);
+    let restored: VerifiedArchiveRestore;
+    try { restored = await engine.restoreArchive(id,archive.manifest,archive.remote,body,signal); }
+    finally { await body.cancel().catch(() => undefined); }
+    readbacks.push({brokeredUploadId:archive.manifest.brokeredUploadId,generation:archive.remote.generation,
+      storedSha256:archive.remote.storedSha256,storedByteSize:archive.remote.storedByteSize,
+      verifiedAt:new Date().toISOString(),restored});
+  }
+  if (await assertOrdinaryRegisteredCustody(db,id,signal) !== assignment ||
+      await assertRegisteredCheckpointReleased(db,id,signal) !== assignment)
+    throw Error("Legacy registered owner changed during restore");
+  const fresh = await load();
+  if (canonicalAnalysisJson(fresh) !== canonicalAnalysisJson(source))
+    throw Error("Legacy scientific custody changed during restore");
+  const points = source.archives.map(a => a.point);
+  return {assignment,manifests,inventory,readbacks,points,
+    scientificSha256:createHash("sha256").update(canonicalAnalysisJson(points)).digest("hex")};
 }
 
 export async function closedProgressiveJob(

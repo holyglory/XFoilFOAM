@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import type { ProgressiveEvidenceCustodyReceipt } from "@aerodb/db";
+import type { JobResult } from "@aerodb/engine-client";
 import type {
   ClosedProgressiveBackend, ClosedProgressiveManifest, ClosedProgressiveReadback,
   ClosedProgressiveReclaimResponse, ClosedProgressiveNativeOwner, VerifiedArchiveRestore,
@@ -14,6 +15,18 @@ const sourceRoot = fileURLToPath(new URL("../../../src/", import.meta.url));
 const installed = "/opt/airfoilfoam-retention/bin/python";
 const main = "import sys; sys.path.insert(0, sys.argv.pop(1)); from airfoilfoam.automatic_retention import main; main()";
 type Packet = { action: string; job: string; [key: string]: unknown };
+
+export type LegacyClosedRansInventory = {
+  version: 1;
+  kind: "legacy-closed-rans-inventory";
+  job: string;
+  nativeOwner: ClosedProgressiveNativeOwner;
+  inventorySha256: string;
+  files: Array<{path: string; byteSize: number; sha256: string}>;
+  mediaFiles: Array<{path: string; byteSize: number; sha256: string}>;
+  bytes: number;
+  allocatedBytes: number;
+};
 
 export class FileRetentionHold extends Error {}
 
@@ -101,6 +114,20 @@ export class RetentionFiles implements ClosedProgressiveBackend {
     if (!result || result.manifestSha256 !== manifest.manifestSha256 || result.memberCount !== archive.bundledFileCount + 1 ||
         !/^[0-9a-f]{64}$/.test(result.memberSetSha256) || !result.sample || !/^[0-9a-f]{64}$/.test(result.sample.sha256))
       throw new Error("Native restored member inventory differs from signed custody");
+    return result;
+  }
+
+  /** Read the actual legacy survivors; never call the ordinary planner. */
+  async inspectLegacyClosedRans(job: string, manifests: ClosedProgressiveManifest[], signal: AbortSignal) {
+    const result = await this.run<LegacyClosedRansInventory & {scientificResult:JobResult}>({action:"legacy-rans-inventory",job,manifests,
+      owner:this.owners.get(job)},undefined,signal);
+    if (!result || result.version !== 1 || result.kind !== "legacy-closed-rans-inventory" || result.job !== job ||
+        !result.nativeOwner || !/^[a-f0-9]{64}$/.test(result.inventorySha256) ||
+        !Array.isArray(result.files) || !result.files.length || result.files.length > 16384 ||
+        new Set(result.files.map(f => f.path)).size !== result.files.length ||
+        !Array.isArray(result.mediaFiles) || result.scientificResult?.job_id !== job ||
+        !Array.isArray(result.scientificResult.polars)) throw new FileRetentionHold("Invalid legacy native inventory");
+    this.owners.set(job,result.nativeOwner);
     return result;
   }
 

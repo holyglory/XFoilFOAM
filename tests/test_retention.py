@@ -1626,8 +1626,9 @@ def test_api_running_guard_and_delete_status_codes(tmp_path):
 
 @pytest.mark.parametrize("first_import", [
     "automatic_retention", "closed_progressive_retention", "working_file_recovery", "working_file_restore",
+    "worker_retirement", "legacy_closed_rans",
 ])
-def test_sweeper_retention_imports_only_docker_copy_sources(tmp_path, first_import):
+def test_worker_retirement_sweeper_retention_imports_only_docker_copy_sources(tmp_path, first_import):
     import shlex
     import subprocess
     import sys
@@ -6070,9 +6071,10 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     from airfoilfoam.evidence_store import create_tar_zst
 
     options = getattr(request, "param", None)
+    legacy_count = options.get("legacyAccepted") if isinstance(options, dict) else None
     empty = options == "failed-no-media"
     legacy_rans = options == "closed-stripped-rans"
-    rans = options == "accepted-rans" or legacy_rans
+    rans = options == "accepted-rans" or legacy_rans or bool(legacy_count)
     job = "8810be0c-7dae-4539-9024-a738a4950e7b"
     root = tmp_path / "jobs" / job
     fence = tmp_path / "submissions" / job
@@ -6094,7 +6096,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         angle = source["aoaDeg"]
         value = {**source, "aoaDeg": int(angle) if angle == int(angle) else angle}
         wire = json.dumps(value, sort_keys=True, separators=(",", ":"))
-        if isinstance(options, dict):
+        if isinstance(options, dict) and "wireAngle" in options:
             # Explicit JavaScript wire literals exercise both sides of its 1e-6
             # exponent boundary independently of the native source serializer.
             wire = wire.replace('"aoaDeg":' + json.dumps(value["aoaDeg"]), '"aoaDeg":' + options["wireAngle"], 1)
@@ -6113,7 +6115,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     _write_json(root / "request.json", {"execution_id": job})
     state = "failed" if empty else "completed"
     _write_json(root / "status.json", {"job_id": job, "state": state, "phase": state,
-                "completed_cases": 8, "total_cases": 8, "active_pids": [], "cpu_tokens_held": 0,
+                "completed_cases": legacy_count or 8, "total_cases": legacy_count or 8, "active_pids": [], "cpu_tokens_held": 0,
                 "cpu_tokens_waiting": 0, "active_solver": None, "active_case_slug": None})
     mesh = _write(root / "cases/c0p05_u166/constant/polyMesh/points", b"shared original mesh")
     other = _write(root.parent / "unrelated/keep", b"another execution")
@@ -6122,8 +6124,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     archive_paths = []
     fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
               "pressure", "pressure_coefficient", "velocity_magnitude")
-    for index, angle in enumerate(range(-5, 3)):
-        if index == 7 and isinstance(options, dict):
+    for index, angle in enumerate(range(-5, -5 + (legacy_count or 8))):
+        if index == 7 and isinstance(options, dict) and "angle" in options:
             angle = options["angle"]
         case = root / "cases/c0p05_u166"
         solver = case if rans else case / f"transient_a{index}"
@@ -6136,16 +6138,27 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         if success:
             for number, field in enumerate(fields):
                 original = _write(case / f"a{index}/images/{field}.png", png(32, 24, number + 1))
-                thumb = _write(folder / f"scaled_media/default_v1_zoom2/v8/{field}.png", png(8, 6, number + 1))
+                thumb = original if legacy_count else _write(folder / f"scaled_media/default_v1_zoom2/v8/{field}.png", png(8, 6, number + 1))
                 originals.append(original)
                 point_originals.append(original)
-                scaled.append(thumb)
+                if not legacy_count:
+                    scaled.append(thumb)
                 images[field] = f"a{index}/images/{field}.png"
                 kept.append({"path": thumb.relative_to(root).as_posix(), "field": field,
                              "sha256": sha(thumb.read_bytes()), "byteSize": thumb.stat().st_size})
         members = {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
         for name, raw in members.items():
             _write(solver / Path(name).relative_to("time_directories"), raw)
+        if legacy_count:
+            members["openfoam/constant/polyMesh/points"] = mesh.read_bytes()
+            initializer = f"attempt-{index:032x}"
+            for name in ("pXfoilfoamInitial", "U.auxiliary", "U.applied", "pressure-initialization.json", "log.potentialFoam",
+                         "U.potential", "U.freestream", "system/fvSolution", "system/fvSchemes", "system/controlDict",
+                         "system/ransHold/exact/request.json", "system/ransHold/exact/fvSolution", "system/ransHold/exact/controlDict",
+                         "original/0/p", "original/0/T", "original/constant/thermophysicalProperties"):
+                body = f"exact initializer {index} {name}".encode()
+                _write(case / "pressure_initialization" / initializer / name, body)
+                members[f"openfoam/pressure_initialization/{case.name}/{initializer}/{name}"] = body
         if rans:
             log = f"Time = {index + 1}\nconverged steady solver\n".encode()
             members[f"openfoam/logs/{case.name}/log.simpleFoam"] = log
@@ -6198,6 +6211,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         attempts.append({"case_slug": case.name, "aoa_deg": float(angle), "method_key": "openfoam.rans" if rans else "openfoam.urans",
                          "unsteady": False if rans else not success, "converged": success, "error": None if success else "retained failed attempt",
                          "images": images, "mean_images": {}, "video": {}, "evidence_artifacts": artifacts})
+        if legacy_count:
+            attempts[-1].update(cl=0.43, cd=0.018, cm=-0.03)
         restored = restore_archive(root, {"archive": archive, "manifest": proof}, io.BytesIO(record.path.read_bytes()))
         reads.append({"brokeredUploadId": upload, "generation": archive["generation"], "storedSha256": record.stored_sha256,
                       "storedByteSize": record.stored_size, "verifiedAt": now(), "restored": restored})
@@ -6229,12 +6244,13 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                 artifact["mime_type"] = "application/json" if artifact["kind"] == "manifest" else "application/zstd"
         attempts = [PolarPoint.model_validate(attempt).model_dump(mode="json") for attempt in attempts]
     _write_json(root / "result.json", {"job_id": job, "state": state, "polars": [{"points": attempts, "attempts": attempts}]})
-    if legacy_rans:
+    if legacy_rans or legacy_count:
         # The old generic cleanup removed case state, without creating an
         # ordinary point-by-point working-file receipt. Keep that distinction;
         # this fixture must never manufacture a successful prerequisite.
         shutil.rmtree(root / "cases/c0p05_u166/1")
-        _write_json(root / ".stripped.json", {"schemaVersion": 2, "complete": True,
+        if legacy_rans:
+            _write_json(root / ".stripped.json", {"schemaVersion": 2, "complete": True,
                     "timestamp": now(), "mode": "full", "keep_case_state": False,
                     "bytes_freed": 4096, "files_removed": 2, "dirs_removed": 1})
         ordinary = None
@@ -6249,6 +6265,16 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         packet["ordinaryPlan"] = ordinary["plan"]
     if not empty:
         packet["originalMedia"] = media
+    if legacy_count:
+        from airfoilfoam.legacy_closed_rans import inventory
+        packet["kind"] = "legacy-closed-rans-retirement"
+        current = inventory(root, proofs)
+        packet["scientificPoints"] = [{"attemptId": uuid(300 + i), "resultId": uuid(200 + i),
+            "pointSignature": str(i + 1) * 64, "regime": "rans", "status": "done", "aoa": str(point["aoa_deg"]),
+            "cl": str(point["cl"]), "cd": str(point["cd"]), "cm": str(point["cm"])} for i, point in enumerate(attempts)]
+        packet["adoption"] = {"inventorySha256": current["inventorySha256"],
+            "scientificSha256": sha(json.dumps(packet["scientificPoints"], sort_keys=True, separators=(",", ":")).encode()),
+            "originalStripSha256": sha(b"preserved original strip report"), "strippedAt": "2025-01-02T00:00:00Z"}
 
     def call(value=None):
         with monkeypatch.context() as invocation:
@@ -6260,6 +6286,118 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     return SimpleNamespace(root=root, fence=fence, mesh=mesh, other=other, packet=packet, call=call,
                            originals=originals, scaled=scaled, archive_paths=archive_paths, refresh_source=refresh_source,
                            retirement=retirement, volume=tmp_path)
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 2}, {"legacyAccepted": 8}], indirect=True)
+def test_worker_retirement_explicit_legacy_rans_uses_actual_inventory_and_keeps_ordinary_refusal(worker_retirement_job):
+    from copy import deepcopy
+    state = worker_retirement_job
+    count = len(state.packet["manifests"])
+    assert len(state.originals) == count * 8 and not state.scaled
+    assert not (state.root / ".stripped.json").exists()
+    assert not any(state.root.glob("closed_progressive_*"))
+    original = {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
+    fences = {p.name: p.read_bytes() for p in state.fence.iterdir()}
+    ordinary = deepcopy(state.packet)
+    ordinary.pop("kind")
+    ordinary.pop("adoption")
+    ordinary["ordinaryPlan"] = "1" * 64
+    assert "refused" in state.call(ordinary)
+    preview = state.call()["result"]
+    assert preview["files"] == len(original) and preview["files"] > count * 8
+    assert original == {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
+    assert not any(state.root.glob("closed_progressive_*"))
+    removed = state.call({**state.packet, "action": "apply", "plan": preview["plan"]})["result"]
+    assert removed == {**preview, "status": "removed"}
+    assert not state.root.exists() and state.other.read_bytes() == b"another execution"
+    assert fences == {p.name: p.read_bytes() for p in state.fence.iterdir()}
+    assert all(p.is_file() for p in state.archive_paths)
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 8}], indirect=True)
+@pytest.mark.parametrize("fault", ["original", "initializer", "unknown-dictionary", "scaled", "missing-attempt",
+    "failed-attempt", "false-urans", "missing-read", "missing-original-receipt", "science", "owner", "stale-read"])
+def test_worker_retirement_legacy_rans_holds_every_unverified_survivor(worker_retirement_job, fault):
+    from copy import deepcopy
+    state = worker_retirement_job
+    packet = deepcopy(state.packet)
+    preview = state.call()["result"]
+    if fault == "original":
+        state.originals[-1].write_bytes(state.originals[-1].read_bytes() + b"changed")
+    elif fault == "initializer":
+        path = next(state.root.glob("cases/*/pressure_initialization/*/original/0/T"))
+        path.write_bytes(b"not the archived original")
+    elif fault == "unknown-dictionary":
+        _write(state.root / "cases/c0p05_u166/system/new/controlDict", b"unarchived")
+    elif fault == "scaled":
+        for version in (16, 22):
+            _write(state.root / f"cases/c0p05_u166/a0/evidence/scaled_media/default_v1_zoom2/v{version}/pressure.png",
+                   state.originals[5].read_bytes() + bytes([version]))
+    elif fault in {"missing-attempt", "missing-read", "missing-original-receipt"}:
+        packet[{"missing-attempt": "manifests", "missing-read": "readbacks",
+                "missing-original-receipt": "originalMedia"}[fault]].pop()
+    elif fault in {"failed-attempt", "false-urans"}:
+        path = state.root / "result.json"
+        value = json.loads(path.read_bytes())
+        point = value["polars"][0]["attempts"][-1]
+        point.update(converged=False, error="retained failed attempt") if fault == "failed-attempt" else point.update(method_key="openfoam.urans")
+        value["polars"][0]["points"] = value["polars"][0]["attempts"]
+        _write_json(path, value)
+    elif fault == "science":
+        packet["scientificPoints"][-1]["cl"] = "99"
+    elif fault == "owner":
+        packet["owner"]["job"][1] = "1"
+    elif fault == "stale-read":
+        packet["readbacks"][-1]["verifiedAt"] = "2025-01-01T00:00:00Z"
+    before = {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
+    for action in ("preview", "apply"):
+        value = {**packet, "action": action, **({"plan": preview["plan"]} if action == "apply" else {})}
+        assert "refused" in state.call(value)
+    assert before == {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
+    assert not (state.fence / ".retirement-intent").exists() and not (state.fence / ".retiring").exists()
+    assert not any(state.root.glob("closed_progressive_*"))
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 2}], indirect=True)
+@pytest.mark.parametrize("interrupt", ["before-detach", "after-detach", "during-unlink", "after-unlink"])
+def test_worker_retirement_legacy_rans_recovers_its_distinct_journal(worker_retirement_job, monkeypatch, interrupt):
+    state = worker_retirement_job
+    preview = state.call()["result"]
+    apply = {**state.packet, **preview, "action": "apply"}
+    recover = {**apply, "action": "recover"}
+    staged = state.fence / ".retiring"
+    intent = state.fence / ".retirement-intent"
+    detach, remove = state.retirement._detach, shutil.rmtree
+    def fail_detach(source, destination):
+        if interrupt == "after-detach":
+            detach(source, destination)
+        raise InterruptedError()
+    def fail_remove(folder):
+        if interrupt == "during-unlink":
+            (folder / "cases/c0p05_u166/a1/images/pressure.png").unlink()
+        else:
+            remove(folder)
+        raise InterruptedError()
+    fail_remove.avoids_symlink_attacks = True
+    with monkeypatch.context() as invocation:
+        invocation.setattr(state.retirement, "_detach", fail_detach) if interrupt in {"before-detach", "after-detach"} else invocation.setattr(shutil, "rmtree", fail_remove)
+        assert "refused" in state.call(apply)
+    assert intent.exists()
+    header = json.loads(intent.read_bytes().split(b"\n", 1)[0])
+    assert header[3] == {"kind": "legacy-closed-rans-retirement", **state.packet["adoption"]}
+    if interrupt == "before-detach":
+        assert "refused" in state.call(recover)
+        assert state.call()["result"] == preview
+        result = state.call(apply)
+    else:
+        if staged.exists():
+            added = _write(staged / "unverified-new-evidence", b"preserve")
+            assert "refused" in state.call(recover) and added.is_file()
+            added.unlink()
+        result = state.call(recover)
+    assert result["result"] == {**preview, "status": "removed"}
+    assert not state.root.exists() and not staged.exists() and not intent.exists()
+    assert state.other.is_file() and all(path.is_file() for path in state.archive_paths)
 
 
 @pytest.mark.parametrize("worker_retirement_job", ["closed-stripped-rans"], indirect=True)
