@@ -3,10 +3,13 @@ import {
   canonicalReportJson,
   parseReportJson,
   readProgressiveReportArchiveText,
+  readWithWorkerDecode,
   reportTextIdentity,
+  reportValidationValue,
   validatedProgressiveReportArchiveLines,
   verifyProgressiveReportArchive,
   visitProgressiveReportArchive,
+  visitVerifiedWorkerReportArchive,
   type ProgressiveReportArchiveReadIdentity,
 } from "@aerodb/db/progressive-report-archive";
 import { createHash, randomUUID } from "node:crypto";
@@ -659,6 +662,42 @@ it("visits exact reconstructed entries in order and enforces every broker limit"
       },
     ),
   ).rejects.toThrow("fixture visitor failed");
+});
+
+it("reuses only the exact signed worker member after the complete gzip has verified", async () => {
+  const owner = { executionId, solverId: randomUUID(), promiseId: randomUUID(), assignmentSignature: "7".repeat(64) };
+  const body = `${JSON.stringify({ version: 1, sequence: 1, ...owner }).slice(0, -1)},"result":${first},"huge":1e400}`;
+  const signature = reportTextIdentity(canonicalReportJson(parseReportJson(body))).sha256;
+  const line = inline(body, 1, "worker").replace(reportTextIdentity(body).sha256, signature);
+  const bytes = gzipSync(line + "\n");
+  const pin = Object.freeze(storedIdentity(bytes, body, { sourceKind: "worker", signature, memberCount: 1 }));
+  const restore = async (target = pin, returned = body) => {
+    let seen: string | undefined;
+    await visitVerifiedWorkerReportArchive(Readable.from([bytes]), target, owner, entry => {
+      seen = entry.reportText;
+    }, {});
+    expect(seen).toBe(body);
+    return returned;
+  };
+  const full = await readWithWorkerDecode(pin, () => restore());
+  expect(full.body).toBe(body);
+  expect(full.decoded).toBeTypeOf("function");
+  expect(full.decoded!()).toEqual(reportValidationValue(parseReportJson(body)));
+  expect(full.decoded!()).not.toBe(full.decoded!());
+  // No reuse through another invocation, copied pin or changed adapter text.
+  expect((await readWithWorkerDecode(pin, async () => body)).decoded).toBeUndefined();
+  expect((await readWithWorkerDecode(pin, () => restore({ ...pin }))).decoded).toBeUndefined();
+  expect((await readWithWorkerDecode(pin, () => restore(pin, body + " "))).decoded).toBeUndefined();
+  const other = Object.freeze({ ...pin, signature: "c".repeat(64) });
+  expect((await readWithWorkerDecode(other, () => restore(other))).decoded).toBeUndefined();
+  const truncated = Object.freeze({ ...pin, memberCount: 2 });
+  // An adapter that catches a late integrity error must not receive the
+  // verified shortcut for the first member.
+  const incomplete = await readWithWorkerDecode(truncated, async () => {
+    await expect(restore(truncated)).rejects.toThrow();
+    return body;
+  });
+  expect(incomplete.decoded).toBeUndefined();
 });
 
 it("canonicalizes ordinary PostgreSQL number spellings without rounding precise or enormous tokens", () => {
