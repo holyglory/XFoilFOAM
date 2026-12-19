@@ -833,9 +833,14 @@ def remote(n, gates, pair, hub, cloud, plans, code_sha):
             def lease():
                 return active is None or (time.monotonic() < active.deadline
                     and active('SELECT txid_current_if_assigned()::text') == [active.transaction])
-            info = n['retire'](n['VOLUME'], job, worker[job][0], points, proof, live, lease, apply,
-                               plans[job] if apply else None, alias_mode=globals(), final_guard=guard,
-                               preservation=cloud[job].get('preservation'))
+            try:
+                info = n['retire'](n['VOLUME'], job, worker[job][0], points, proof, live, lease, apply,
+                                   plans[job] if apply else None, alias_mode=globals(), final_guard=guard,
+                                   preservation=cloud[job].get('preservation'))
+            except n['WorkspacePreservationError'] as error:
+                print(n['encode'](dict(op='result', result=dict(ok={}, held={job: str(error)},
+                      diagnostics={job: error.diagnostics}))), flush=True)
+                return
             if apply:
                 settle_pending_reclaims(n, active, pair, getattr(active, 'worker_points', points))
                 require(active is not None and active(n['record_sql'](job, info)) == [job], 'historical alias record mismatch')

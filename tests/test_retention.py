@@ -11668,6 +11668,10 @@ def _cancelled_alias_standard_openfoam(p):
     def field(name, time):
         return (f'FoamFile\n{{\nformat ascii;\nclass {n["OPENFOAM_WORKING_FIELDS"][name]};\n'
                 f'location "{time}";\nobject {name};\n}}\ninternalField uniform 0;\n').encode()
+    archived('openfoam/pressure_initialization/' + post.name + '/' + init + '/U.freestream',
+             field('U', '0'), post / 'pressure_initialization' / init / 'U.freestream')
+    archived('openfoam/pressure_initialization/' + post.name + '/' + init + '/original/0/p',
+             field('p', '0'), post / 'pressure_initialization' / init / 'original/0/p')
     for rank in (0, 1):
         rank_root = post / f'processor{rank}'
         for name in addressing:
@@ -11756,6 +11760,126 @@ def test_cancelled_historical_aliases_standard_openfoam_refuses_unproved_sources
         else:
             p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
                             False, None, preservation=p['preservation'])
+    assert _retention_snapshot(p['root']) == before
+    assert not (p['sub'] / p['n']['JOURNAL']).exists() and not (p['sub'] / p['n']['STAGE']).exists()
+
+
+def _cancelled_alias_generated_inputs(p, monkeypatch, family='rhoPimpleFoam'):
+    from types import SimpleNamespace
+    import subprocess
+    import sys
+    from airfoilfoam.meshing import get_mesher
+    from airfoilfoam.models import PolarRequest
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606
+    from airfoilfoam.openfoam.execution import configure_flow_execution
+    from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
+
+    paths = _cancelled_alias_standard_openfoam(p)
+    gas = GasThermodynamics(gas_constant=287.05, heat_capacity_cp=1005, transport_model='constant',
+        reference_dynamic_viscosity=1.82e-5, reference_temperature_k=298, prandtl=0.71,
+        provenance='isolated alias native-input regression')
+    state = ThermodynamicState(temperature_k=298, pressure_pa=100000)
+    coordinates = (Path(__file__).parents[1] / 'packages/db/seed/selig-database/ag24.dat').read_text()
+    request = PolarRequest(execution_id=p['job'], airfoil=dict(name='AG24', coordinates=coordinates),
+        chord_lengths=[1], speeds=[20], aoa=dict(angles=[1, 2]), expected_engine=OPENCFD_2606.identity,
+        **(dict(flow_state=state,
+            fluid=dict(gas=gas, density=gas.density(state), dynamic_viscosity=gas.dynamic_viscosity(298)),
+            solver=dict(flow_solver_family=family, force_transient=True, turbulent_prandtl=0.85)) if family else {}))
+    runner = SimpleNamespace(flow_dialect=OPENCFD_2606)
+    configure_flow_execution(runner, request)
+    builder = pipeline._case_builder(runner, None, get_mesher(request.mesh.mesher).patches(request.mesh),
+        request.mesh, request.cases()[0], request.fluid, request.roughness, request.solver,
+        dialect=OPENCFD_2606)
+    source = p['root'].parent / 'generated-input-fixture'
+    builder.write(source)
+    for path in (source / '0').iterdir():
+        for origin in (paths['case'], paths['post']):
+            _write(origin / '0' / path.name, path.read_bytes())
+    folder, post = paths['folder'], paths['post']
+    manifest_path = folder / 'evidence_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(chordM=1, speedMps=20)
+    # Latest exports and ordinary uniform copies require exact native members.
+    extra = {
+        'time_directories/2/yPlus': b'original measured latest-time yPlus export\n',
+        'time_directories/2/uniform/time': b'original latest time-index metadata\n',
+        'openfoam/transient/processor0/0.5/uniform/cumulativeContErr': b'original continuity counter\n',
+        'openfoam/transient/processor0/0.5/uniform/functionObjects/functionObjectProperties': b'original function state\n',
+    }
+    current = {row['path']: row for row in manifest['files']}
+    for name, body in extra.items():
+        _write(folder / name, body)
+        relative = name.removeprefix('time_directories/').removeprefix('openfoam/transient/')
+        _write(post / relative, body)
+        if '/uniform/' in relative and relative.startswith('processor0/'):
+            _write(post / relative.removeprefix('processor0/'), body)
+        current[name] = dict(path=name, byteSize=len(body), sha256=hashlib.sha256(body).hexdigest())
+    manifest['files'] = list(current.values())
+    _write_json(manifest_path, manifest)
+    _cancelled_alias_refresh_native(p)
+    p['preservation']['pin']['envelope'] = dict(request=request.model_dump(mode='json'))
+    _write_json(p['root'] / 'request.json', request.model_dump(mode='json'))
+    real_run = subprocess.run
+    calls = []
+    def native_generator(command, **kwargs):
+        if command[:4] != ['docker', 'exec', '-i', 'hz-solver2-worker-1']:
+            return real_run(command, **kwargs)
+        assert command[4:-1] == ['nice', '-n', '19', '/opt/airfoilfoam-venv/bin/python', '-IB', '-c']
+        assert command[-1] == p['n']['GENERATED_ZERO'] and kwargs['timeout'] == 30
+        calls.append(json.loads(kwargs['input']))
+        prefix = 'import sys;sys.path.insert(0,' + repr(str(Path(__file__).parents[1] / 'src')) + ');'
+        return real_run([sys.executable, '-IB', '-c', prefix + command[-1]], **kwargs)
+    monkeypatch.setattr(subprocess, 'run', native_generator)
+    return paths, calls
+
+
+@pytest.mark.parametrize('family', [None, 'rhoPimpleFoam'])
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_exact_generated_inputs_and_latest_exports(
+    cancelled_discard_alias_job, monkeypatch, family, mode,
+):
+    import time
+    p = cancelled_discard_alias_job
+    paths, calls = _cancelled_alias_generated_inputs(p, monkeypatch, family)
+    points = (_cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else
+              p['n']['compare'](p['job'], json.loads(p['n']['encode'](p['hub'])), p['worker']))
+    before = _retention_snapshot(p['root'])
+    def invoke(plan=None):
+        return p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+            plan is not None, plan, preservation=p['preservation'],
+            **(dict(alias_mode=p['a'], final_guard=lambda _: time.monotonic()+5) if mode == 'alias' else {}))
+    preview = invoke()
+    assert _retention_snapshot(p['root']) == before and calls
+    assert invoke(preview['plan']) == preview and not p['root'].exists()
+
+
+@pytest.mark.parametrize('fault', ['initial-value', 'initial-extra', 'latest-export', 'uniform-copy',
+                                  'signed-request', 'generator-unavailable'])
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_generated_inputs_remain_exact(
+    cancelled_discard_alias_job, monkeypatch, fault, mode,
+):
+    p = cancelled_discard_alias_job
+    paths, calls = _cancelled_alias_generated_inputs(p, monkeypatch)
+    if fault == 'initial-value':
+        path = paths['case'] / '0/p'
+        path.write_text(path.read_text().replace('uniform 100000', 'uniform 99999'))
+    elif fault == 'initial-extra':
+        with (paths['post'] / '0/k').open('ab') as stream: stream.write(b'\nuniqueResult 9;\n')
+    elif fault == 'latest-export': _write(paths['post'] / '2/yPlus', b'unpreserved new export')
+    elif fault == 'uniform-copy': _write(paths['post'] / '0.5/uniform/cumulativeContErr', b'unpreserved counter')
+    elif fault == 'signed-request':
+        p['preservation']['pin']['envelope']['request']['flow_state']['pressure_pa'] = 99999
+    elif fault == 'generator-unavailable':
+        monkeypatch.setitem(p['n'], 'generated_zero_fields', lambda *_: (_ for _ in ()).throw(ValueError('generator unavailable')))
+    points = _cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else None
+    before = _retention_snapshot(p['root'])
+    with pytest.raises(p['n']['WorkspacePreservationError']) as error:
+        if mode == 'alias': p['invoke']()
+        else:
+            p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+                            False, None, preservation=p['preservation'])
+    assert error.value.diagnostics['unprovedFiles'] > 0
     assert _retention_snapshot(p['root']) == before
     assert not (p['sub'] / p['n']['JOURNAL']).exists() and not (p['sub'] / p['n']['STAGE']).exists()
 
@@ -12116,7 +12240,8 @@ def test_cancelled_historical_aliases_cli_modes_remain_disjoint(other):
     assert result.returncode == 2 and 'Traceback' not in result.stderr and not result.stdout
 
 
-def test_cancelled_historical_aliases_full_local_cli(cancelled_discard_alias_database, monkeypatch, capsys):
+@pytest.mark.parametrize('unproved_files', [0, 79])
+def test_cancelled_historical_aliases_full_local_cli(cancelled_discard_alias_database, monkeypatch, capsys, unproved_files):
     """Real parser, framing, two database gates, archive streams, removal and ACK.
 
     Only SSH/cloud/container transports are replaced. No credentials, remote
@@ -12191,7 +12316,20 @@ def verify_aborted_bundle(root,folder,sha):
         monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(values)))
         n['controller']()
         return [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    for index in range(unproved_files):
+        _write(p['root'] / f'cases/c1/transient_a0/unmatched/note{index:03d}.json', b'{"unique":true}\n')
+    before = _retention_snapshot(p['root'])
     preview = cli(p['pairs'])
+    if unproved_files:
+        assert preview[-1]['count'] == 0 and not preview[0]['ok']
+        diagnostic = preview[0]['diagnostics'][job]
+        assert diagnostic['kind'] == 'workspace-preservation' and diagnostic['complete'] is True
+        assert diagnostic['unprovedFiles'] == 79 and diagnostic['omittedFiles'] == 15
+        assert len(diagnostic['examples']) == 64
+        assert all(set(row) == {'path', 'byteSize', 'reason'} for row in diagnostic['examples'])
+        assert _retention_snapshot(p['root']) == before and transports == ['local-worker']
+        assert not (p['sub'] / n['JOURNAL']).exists() and not (p['sub'] / n['STAGE']).exists()
+        return
     assert preview[-1]['count'] == 1, preview
     reviewed = [[job,p['assignment'],preview[0]['ok'][job][0]]]
     assert preview[-1]['sha'] == n['digest'](reviewed)
