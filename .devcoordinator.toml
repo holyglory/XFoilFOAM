@@ -6290,7 +6290,6 @@ timeout_seconds=540
 command=["/bin/sh","scripts/dev/check-cancelled-interrupted-retirement.sh"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
-# Local-only Fast-v2 scratch operator acceptance.
 [test.fast-v2-hz-scratch]
 timeout_seconds=1800
 
@@ -6300,18 +6299,20 @@ database="aerodb"
 user="aerodb"
 
 [[test.fast-v2-hz-scratch.check]]
+name="workspace"
+tier="development"
+command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]
+
+[[test.fast-v2-hz-scratch.check]]
 name="python-dependencies"
 tier="development"
-timeout_seconds=600
-env={UV_PYTHON_DOWNLOADS="never"}
 command=["/home/holyglory/.local/bin/uv","sync","--offline","--frozen","--extra","dev","--no-install-project"]
 
 [[test.fast-v2-hz-scratch.check]]
 name="operator-regression"
 tier="development"
-requires=["python-dependencies"]
-timeout_seconds=900
-env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1",npm_config_offline="true",COREPACK_ENABLE_NETWORK="0"}
+requires=["workspace","python-dependencies"]
+env={PYTHONPATH="src",COREPACK_ENABLE_NETWORK="0"}
 command=["/bin/bash","-c","exec .venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- .venv/bin/python -m pytest -q tests/test_retention.py -k 'fast_v2 or obsolete_generation' --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 

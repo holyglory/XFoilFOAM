@@ -13142,6 +13142,26 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
             query("EXPLAIN (FORMAT JSON, COSTS OFF) " + prefix + " SELECT count(*) FROM locked_artifacts")
         finally:
             query("ROLLBACK")
+    worker_sql = op["worker_locked_sql"](p["scope"])
+    assert "locked_attempt_ids AS MATERIALIZED" in worker_sql
+    assert "job_child_refs AS MATERIALIZED" in worker_sql
+    chosen = ",".join(f"('{row['id']}'::uuid)" for row in p["scope"])
+    with op["database"](False) as query:
+        query(op["READ_ONLY_BEGIN"])
+        try:
+            actual = query(worker_sql)
+            legacy = query(f"""WITH chosen(id) AS (VALUES {chosen})
+              SELECT a.sim_job_id,count(*) FROM result_attempts a
+              WHERE a.sim_job_id IN (SELECT id FROM chosen)
+                 OR a.engine_job_id IN (SELECT id::text FROM chosen)
+              GROUP BY a.sim_job_id ORDER BY a.sim_job_id""")
+            expected_counts = dict(line.split("|") for line in legacy)
+            observed_counts = {line.split("|")[0]: line.split("|")[5] for line in actual}
+            assert observed_counts == {
+                row["id"]: expected_counts.get(row["id"], "0") for row in p["scope"]
+            }
+        finally:
+            query("ROLLBACK")
     assert sql(f"""SELECT count(*) FROM {hub}.results WHERE sim_job_id IS NOT NULL
       AND current_result_attempt_id IS NOT NULL""") == "0"
     # A new attempt on the SAME benchmark job is still outside the retained

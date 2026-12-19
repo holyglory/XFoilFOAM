@@ -1319,6 +1319,22 @@ def verify_gcs_blob(blob):
         client.close()
 
 
+def _worker_path_job_sql(column: str) -> str:
+    require(re.fullmatch(r"[a-z_]+(?:\.[a-z_]+)?", column), "unsafe HZ path column")
+    volume_prefix = str(VOLUME) + "/jobs/"
+    data_prefix = "/data/airfoilfoam/jobs/"
+    return f"""CASE
+    WHEN starts_with({column},'jobs/')
+      AND position('/' IN substring({column} FROM 6)) > 0 THEN split_part({column},'/',2)
+    WHEN starts_with({column},'{volume_prefix}')
+      AND position('/' IN substring({column} FROM {len(volume_prefix) + 1})) > 0 THEN
+      split_part(substring({column} FROM {len(volume_prefix) + 1}), '/', 1)
+    WHEN starts_with({column},'{data_prefix}')
+      AND position('/' IN substring({column} FROM {len(data_prefix) + 1})) > 0 THEN
+      split_part(substring({column} FROM {len(data_prefix) + 1}), '/', 1)
+  END"""
+
+
 def worker_locked_sql(scope: list[dict]) -> str:
     require(type(scope) is list and len(scope) == EXPECTED_JOBS, "HZ scope must contain 61 jobs")
     _pair_roster([[row["id"], row["signature"]] for row in scope])
@@ -1333,11 +1349,86 @@ def worker_locked_sql(scope: list[dict]) -> str:
         f"'{r['epoch_id']}'::uuid,'{r['promise_id']}'::uuid,'{r['solver_id']}'::uuid)"
         for r in scope
     ) + ")"
+    artifact_path_job = _worker_path_job_sql("a.storage_key")
+    blob_path_job = _worker_path_job_sql("b.object_key")
+    media_path_job = _worker_path_job_sql("m.storage_key")
+    binding_path_job = _worker_path_job_sql("binding.local_storage_key")
     return f"""WITH chosen(id,signature,completed_cases,generation_id,epoch_id,promise_id,solver_id) AS {chosen},
-locked_attempts AS MATERIALIZED (
-  SELECT a.* FROM result_attempts a WHERE a.sim_job_id IN (SELECT id FROM chosen)
-    OR a.engine_job_id IN (SELECT id::text FROM chosen)
+locked_attempt_ids AS MATERIALIZED (
+  SELECT attempt.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT a.id FROM result_attempts a WHERE a.sim_job_id=c.id
+  ) attempt
+  UNION
+  SELECT attempt.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT a.id FROM result_attempts a WHERE a.engine_job_id=c.id::text
+  ) attempt
+), locked_attempts AS MATERIALIZED (
+  SELECT a.* FROM locked_attempt_ids target JOIN result_attempts a ON a.id=target.id
   ORDER BY a.id
+), locked_result_ids AS MATERIALIZED (
+  SELECT DISTINCT a.result_id AS id FROM locked_attempts a WHERE a.result_id IS NOT NULL
+), job_result_ids AS MATERIALIZED (
+  SELECT result.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT r.id FROM results r WHERE r.sim_job_id=c.id
+  ) result
+  UNION
+  SELECT result.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT r.id FROM results r WHERE r.engine_job_id=c.id::text
+  ) result
+), job_results AS MATERIALIZED (
+  SELECT r.* FROM job_result_ids target JOIN results r ON r.id=target.id
+), attempts_for_locked_results AS MATERIALIZED (
+  SELECT attempt.* FROM locked_result_ids target CROSS JOIN LATERAL (
+    SELECT a.* FROM result_attempts a WHERE a.result_id=target.id
+  ) attempt
+), locked_media_ids AS MATERIALIZED (
+  SELECT media.id FROM locked_attempts attempt CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media m WHERE m.result_attempt_id=attempt.id
+  ) media
+  UNION
+  SELECT media.id FROM locked_result_ids result CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media m WHERE m.result_id=result.id
+  ) media
+), locked_media AS MATERIALIZED (
+  SELECT m.* FROM locked_media_ids target JOIN result_media m ON m.id=target.id
+), locked_media_repair_ids AS MATERIALIZED (
+  SELECT repair.id FROM locked_attempts attempt CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media_repairs m WHERE m.result_attempt_id=attempt.id
+  ) repair
+), locked_media_repairs AS MATERIALIZED (
+  SELECT m.* FROM locked_media_repair_ids target JOIN result_media_repairs m ON m.id=target.id
+), job_child_refs AS MATERIALIZED (
+  SELECT c.id AS job_id, child.id AS child_id, true AS parent_ref
+  FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child WHERE child.parent_job_id=c.id
+  ) child
+  UNION ALL
+  SELECT c.id, child.id, false FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child WHERE child.engine_job_id=c.id::text
+  ) child
+  UNION ALL
+  SELECT c.id, child.id, false FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child
+    WHERE child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=c.id::text
+  ) child
+  UNION ALL
+  SELECT c.id, child.id, false FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child
+    WHERE child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=c.id::text
+  ) child
+), artifact_path_refs AS MATERIALIZED (
+  SELECT a.id, a.sim_job_id, c.id AS job_id
+  FROM solver_evidence_artifacts a JOIN chosen c ON c.id::text={artifact_path_job}
+), blob_path_refs AS MATERIALIZED (
+  SELECT b.id, c.id AS job_id
+  FROM solver_evidence_blobs b JOIN chosen c ON c.id::text={blob_path_job}
+  WHERE b.backend='volume'
+), media_path_refs AS MATERIALIZED (
+  SELECT m.id, c.id AS job_id
+  FROM result_media m JOIN chosen c ON c.id::text={media_path_job}
+), binding_path_refs AS MATERIALIZED (
+  SELECT binding.result_media_id, c.id AS job_id
+  FROM result_media_storage_bindings binding JOIN chosen c ON c.id::text={binding_path_job}
 )
 SELECT j.id,j.engine_state,j.completed_cases,p.id,
   encode(sha256(convert_to(jsonb_build_object('job',to_jsonb(j),'intent',to_jsonb(i),'promise',to_jsonb(p),
@@ -1351,10 +1442,8 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
   AND j.ingest_lease_token IS NULL AND j.ingest_lease_expires_at IS NULL
   AND p.status IN ('cancelled','expired')
   AND j.parent_job_id IS NULL
-  AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.parent_job_id=j.id)
-  AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id AND
-    (child.engine_job_id=j.id::text OR child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=j.id::text
-      OR child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=j.id::text))
+  AND NOT EXISTS (SELECT FROM job_child_refs child WHERE child.job_id=j.id
+                  AND (child.parent_ref OR child.child_id<>j.id))
   AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions x WHERE x.source_engine_job_id=j.id::text)
   AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.sim_job_id=j.id
                   AND (a.outcome='running' OR a.finished_at IS NULL))
@@ -1379,30 +1468,19 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
   AND NOT EXISTS (SELECT FROM locked_attempts a WHERE
     (a.engine_job_id=j.id::text OR a.sim_job_id=j.id)
       AND (a.sim_job_id IS DISTINCT FROM j.id OR a.engine_job_id IS DISTINCT FROM j.id::text))
-  AND NOT EXISTS (SELECT FROM results r WHERE (r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
-                  AND NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.result_id=r.id))
-  AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id IS DISTINCT FROM j.id
+  AND NOT EXISTS (SELECT FROM job_results r
+                  WHERE NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.result_id=r.id))
+  AND NOT EXISTS (SELECT FROM attempts_for_locked_results a WHERE a.sim_job_id IS DISTINCT FROM j.id
                   AND a.result_id IN (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id))
-  AND NOT EXISTS (SELECT FROM solver_evidence_blobs b WHERE b.backend='volume' AND
-                  (b.object_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR b.object_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR b.object_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%'))
-  AND NOT EXISTS (SELECT FROM solver_evidence_artifacts a WHERE
-                  (a.storage_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR a.storage_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR a.storage_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%')
-                  AND a.sim_job_id IS DISTINCT FROM j.id)
-  AND NOT EXISTS (SELECT FROM result_media m LEFT JOIN locked_attempts a ON a.id=m.result_attempt_id
+  AND NOT EXISTS (SELECT FROM blob_path_refs path WHERE path.job_id=j.id)
+  AND NOT EXISTS (SELECT FROM artifact_path_refs path
+                  WHERE path.job_id=j.id AND path.sim_job_id IS DISTINCT FROM j.id)
+  AND NOT EXISTS (SELECT FROM locked_media m LEFT JOIN locked_attempts a ON a.id=m.result_attempt_id
                   WHERE a.sim_job_id=j.id OR m.result_id IN
-                    (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id)
-                    OR m.storage_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR m.storage_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR m.storage_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%')
-  AND NOT EXISTS (SELECT FROM result_media_storage_bindings binding
-                  WHERE binding.local_storage_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR binding.local_storage_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR binding.local_storage_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%')
-  AND NOT EXISTS (SELECT FROM result_media_repairs m JOIN locked_attempts a ON a.id=m.result_attempt_id
+                    (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id))
+  AND NOT EXISTS (SELECT FROM media_path_refs path WHERE path.job_id=j.id)
+  AND NOT EXISTS (SELECT FROM binding_path_refs path WHERE path.job_id=j.id)
+  AND NOT EXISTS (SELECT FROM locked_media_repairs m JOIN locked_attempts a ON a.id=m.result_attempt_id
                   WHERE a.sim_job_id=j.id AND NOT coalesce(m.result_id=a.result_id
                     AND m.claim_token IS NULL AND m.claim_expires_at IS NULL AND m.selected_recovery_receipt_id IS NULL
                     AND ((m.state='done' AND m.downstream_finalized_at IS NOT NULL)
