@@ -1274,9 +1274,12 @@ it("prepares 64 missing native PNGs with 64 retained selected PNGs through regis
     );
     try {
       await configureWorker(x, selected);
-      await x.db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
+      await x.db.execute(sql`UPDATE sim_jobs SET strip_report=coalesce(strip_report,'{}'::jsonb) ||
         jsonb_build_object('closedProgressiveFiles',${JSON.stringify(aggregate)}::jsonb)
         WHERE id=${f.executionId}::uuid`);
+      const [aggregateRow] = await x.db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS aggregate
+        FROM sim_jobs WHERE id=${f.executionId}::uuid`);
+      expect(aggregateRow!.aggregate).toEqual(aggregate);
       for (const [index, source] of selected.entries()) {
         const bytes = selectedBytes[index % selectedBytes.length]!;
         await mkdir(dirname(join(root, source.path)), { recursive: true });
