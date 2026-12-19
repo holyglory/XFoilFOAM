@@ -9970,7 +9970,8 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     assert {"retained_fast_v2_benchmarks", "progressive_remote_dispatches"} <= set(tables)
     for schema in (hub, hz):
         sql(f"CREATE SCHEMA {schema};" + "\n".join(
-            f"CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL);" for table in tables))
+            f"CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL) "
+            "WITH (autovacuum_enabled=false, toast.autovacuum_enabled=false);" for table in tables))
 
     def doc(value):
         return "'" + json.dumps(value).replace("'", "''") + "'::jsonb"
