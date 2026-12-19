@@ -20,6 +20,7 @@ import {
   type ClosedProgressiveReadback,
   type ClosedWorkingFileReverification,
   lockClosedWorkingFileReverification,
+  registeredMediaIds,
   assertWorkingPathsUnreferenced,
   isClosedProgressiveNativeOwner,
 } from "./closed-progressive-retention";
@@ -266,9 +267,9 @@ async function readState(
     );
     await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}
       ORDER BY id FOR UPDATE NOWAIT`);
-    await db.execute(sql`SELECT m.id FROM result_media m WHERE m.result_attempt_id IN
-      (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job})
-      OR m.storage_key LIKE ${`jobs/${job}/%`} ORDER BY m.id FOR UPDATE NOWAIT`);
+    const selectedMediaIds = registeredMediaIds(job);
+    await db.execute(sql`SELECT m.id FROM ${selectedMediaIds} owned_ids
+      JOIN result_media m ON m.id=owned_ids.id ORDER BY m.id FOR UPDATE OF m NOWAIT`);
     await db.execute(sql`SELECT r.id FROM results r WHERE r.id IN
       (SELECT result_id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) ORDER BY r.id FOR UPDATE NOWAIT`);
     await db.execute(sql`SELECT c.id FROM result_classifications c WHERE c.result_attempt_id IN
@@ -276,13 +277,14 @@ async function readState(
       OR c.result_id IN (SELECT result_id FROM result_attempts
         WHERE (sim_job_id=${job}::uuid OR engine_job_id=${job}) AND regime='rans') ORDER BY c.id FOR UPDATE NOWAIT`);
   }
-  const mediaScope = sql`(m.result_attempt_id IN (SELECT id FROM owned) OR m.storage_key LIKE ${`jobs/${job}/%`})`;
-  const hasMedia = sql`EXISTS(SELECT FROM result_media m WHERE ${mediaScope})`;
+  const selectedMediaIds = registeredMediaIds(job, sql`(SELECT id FROM owned)`);
+  const selectedMediaRows = sql`(selected_media selected_ids JOIN result_media m ON m.id=selected_ids.id)`;
+  const hasMedia = sql`EXISTS(SELECT FROM ${selectedMediaRows})`;
   const [row] = await db.execute<RecordState>(sql`WITH owned AS MATERIALIZED (
       SELECT a.id,a.result_id,a.sim_job_id,a.engine_job_id,a.regime,a.status,a.engine_case_slug,a.aoa_deg,a.cl,a.cd,a.cm,
         encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex') AS payload_sha
       FROM result_attempts a WHERE a.sim_job_id=${job}::uuid OR a.engine_job_id=${job}
-    ), accepted_pair AS MATERIALIZED (
+    ), selected_media AS MATERIALIZED ${selectedMediaIds}, accepted_pair AS MATERIALIZED (
       -- A result and its selected attempt can have separate classifications.
       -- Both records are locked and included in the binding below. A lone row,
       -- another owner or disagreement at either level must still prevent cleanup.
@@ -313,14 +315,14 @@ async function readState(
       j.strip_report->'closedWorkingFileReverification' AS reverification,
       ${legacy ? sql`jsonb_build_object('strippedAt',j.stripped_at::text,'report',j.strip_report-'legacyClosedRansRetirement') AS "originalStrip",
         j.request_payload#>>'{remoteProgressiveExecution,contentSignature}' AS assignment,` : sql``}
-      COALESCE((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m WHERE ${mediaScope}),'[]'::jsonb) AS media,
+      COALESCE((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM ${selectedMediaRows}),'[]'::jsonb) AS media,
       encode(sha256(convert_to((jsonb_build_array(j.request_payload,p.id,p.status,s.instance_id,p.registered_solver_id,
         s.upstream_base_url,(SELECT jsonb_agg(to_jsonb(o) ORDER BY o.id) FROM owned o),
         (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.point_content_signature) FROM original a),
         (SELECT jsonb_agg(jsonb_build_array(w.sequence,w.content_signature,w.assignment_signature,
           w.stopped_engine_job_id) ORDER BY w.sequence) FROM progressive_worker_reports w WHERE w.sim_job_id=j.id)
       ) || CASE WHEN ${hasMedia} THEN jsonb_build_array(
-        (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m WHERE ${mediaScope}),
+        (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM ${selectedMediaRows}),
         (SELECT jsonb_agg((jsonb_build_array(raw.id,to_jsonb(raw)->'valid_for_polar',to_jsonb(raw)->'converged',to_jsonb(raw)->'source')
           || CASE WHEN raw.regime='rans' THEN jsonb_build_array(to_jsonb(raw)->'method_key',to_jsonb(raw)->'stalled',
             to_jsonb(raw)->'unsteady',to_jsonb(raw)->'error',
@@ -336,15 +338,15 @@ async function readState(
     WHERE j.id=${job}::uuid AND ${legacy ? legacyRansEligible : eligible} AND p.status IN ('cancelled','expired')
       AND NOT s.remote_solver_transfer_paused
       ${legacy ? sql`AND EXISTS(SELECT FROM owned)
-        AND NOT EXISTS(SELECT FROM result_media_storage_bindings b JOIN result_media m ON m.id=b.result_media_id WHERE ${mediaScope})
-        AND NOT EXISTS(SELECT FROM result_media_storage_uploads u JOIN result_media m ON m.id=u.result_media_id WHERE ${mediaScope})
+        AND NOT EXISTS(SELECT FROM result_media_storage_bindings b JOIN ${selectedMediaRows} ON b.result_media_id=m.id)
+        AND NOT EXISTS(SELECT FROM result_media_storage_uploads u JOIN ${selectedMediaRows} ON u.result_media_id=m.id)
         AND NOT EXISTS(SELECT FROM owned a WHERE a.regime IS DISTINCT FROM 'rans' OR a.status IS DISTINCT FROM 'done'
           OR (NOT EXISTS(SELECT FROM accepted_pair p WHERE p.id=a.id)
             AND NOT EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id
               AND c.result_id=a.result_id AND c.state='accepted'))
           OR (SELECT count(*) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8
           OR (SELECT count(DISTINCT m.field) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8)
-        AND NOT EXISTS(SELECT FROM result_media m WHERE ${mediaScope} AND
+        AND NOT EXISTS(SELECT FROM ${selectedMediaRows} WHERE
           (m.kind IS DISTINCT FROM 'image' OR m.role IS DISTINCT FROM 'instantaneous'
            OR m.mime_type IS DISTINCT FROM 'image/png' OR m.storage_key LIKE '%/scaled_media/%'
            OR m.field IS NULL OR m.field NOT IN ('vorticity','turbulent_viscosity','turbulent_kinetic_energy','velocity_x',
@@ -388,7 +390,7 @@ async function readState(
         WHERE o.result_attempt_id IN (SELECT id FROM owned) AND v.state IN ('pending','running'))
       AND NOT EXISTS(SELECT FROM sim_urans_verify_queue v WHERE v.latest_result_attempt_id IN (SELECT id FROM owned)
         AND v.state IN ('pending','running'))
-      AND NOT EXISTS(SELECT FROM result_media m WHERE ${mediaScope} AND NOT EXISTS
+      AND NOT EXISTS(SELECT FROM ${selectedMediaRows} WHERE NOT EXISTS
         (SELECT FROM owned a WHERE a.id=m.result_attempt_id AND a.result_id=m.result_id))
       AND (NOT ${hasMedia} OR (j.engine_state='completed'
         AND (${legacy} OR j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$')
