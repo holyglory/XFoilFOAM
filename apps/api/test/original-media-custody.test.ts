@@ -42,7 +42,7 @@ import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-r
 import { retireNextWorkerJob } from "../../sweeper/src/worker-retirement";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
-import { installSyncAdmission } from "../src/sync-admission";
+import { installSyncAdmission, syncRequestSignal } from "../src/sync-admission";
 import { CRC32C } from "@google-cloud/storage";
 import { archiveProgressiveReportBatch } from "../../sweeper/src/progressive-report-archive-service";
 import {
@@ -53,6 +53,7 @@ import {
 import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 import { prepareOriginalMediaCustody } from "@aerodb/db/original-media-custody";
 import * as remoteReport from "@aerodb/db/progressive-remote-report";
+import * as custody from "@aerodb/db/original-media-custody";
 
 const client = createClient({ max: 1 });
 const sha = (bytes: string | Buffer) =>
@@ -399,6 +400,421 @@ function deferred() {
   });
   return { promise, resolve };
 }
+
+/** Contention needs committed owners visible to independent PostgreSQL sessions.
+ * Only the governed graph's disposable DB may retain this fixture; its container
+ * cleanup owns these rows. Route transactions use the real root DB, not the
+ * ordinary fixture's savepoints or a mocked database. */
+async function committedCustodyFixture() {
+  expect(process.env.ORIGINAL_MEDIA_CUSTODY_DISPOSABLE_DB).toBe("1");
+  let seeded: ArchiveFixture | undefined;
+  const db = new Proxy(client.db, {
+    get(target, property) {
+      if (property === "transaction")
+        return (run: Parameters<DB["transaction"]>[0]) =>
+          target.transaction(async (tx) => {
+            try {
+              return await run(tx);
+            } catch (error) {
+              if (
+                seeded &&
+                error instanceof Error &&
+                error.message ===
+                  "Rollback disposable progressive report archive fixture"
+              )
+                return;
+              throw error;
+            }
+          });
+      return Reflect.get(target, property, target);
+    },
+  });
+  await withArchiveFixture(
+    { ...client, db },
+    "remote",
+    async (f) => {
+      seeded = f;
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+  return fixture({ ...seeded!, db: client.db }, false, (app) => {
+    installSyncAdmission(app);
+  });
+}
+
+it("retries only rolled-back owner lock timeouts with fresh transactions, bounded waits and no cloud replay", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  const priorEpochs =
+    await client.sql`SELECT id FROM calculation_epochs WHERE current`;
+  const x = await committedCustodyFixture();
+  const blocker = createClient({ max: 1 }),
+    observer = createClient({ max: 1 });
+  const transaction = x.db.transaction.bind(x.db);
+  const warnings = vi.spyOn(x.app.log, "warn");
+  let release = deferred(),
+    holding: Promise<unknown> | undefined;
+  try {
+    for (const [index, mode] of [
+      "transient",
+      "permanent",
+      "changed",
+      "deadline",
+      "cancelled",
+    ].entries()) {
+      const source = x.sources[index]!;
+      release = deferred();
+      const ready = deferred();
+      const txids: string[] = [],
+        failures: string[] = [];
+      const now = performance.now.bind(performance);
+      let offset = 0,
+        signal: AbortSignal | undefined;
+      const clock = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => now() + offset);
+      const stop = new AbortController();
+      const reads = x.cloud.state.reads,
+        uploads = x.cloud.state.uploads;
+      x.cloud.state.afterRead = async () => {
+        x.cloud.state.afterRead = undefined;
+        holding = blocker.db.transaction(async (tx) => {
+          if (mode === "transient")
+            await tx.execute(sql`SELECT id FROM progressive_generations
+              WHERE id=${x.envelope.scope.generationId}::uuid FOR NO KEY UPDATE`);
+          else
+            await tx.execute(sql`SELECT id FROM sim_campaigns
+              WHERE id=${x.campaign}::uuid FOR NO KEY UPDATE`);
+          ready.resolve();
+          await release.promise;
+          if (mode === "changed")
+            await tx.execute(
+              sql`UPDATE sim_campaigns SET status='cancelled' WHERE id=${x.campaign}::uuid`,
+            );
+        });
+        await Promise.race([
+          ready.promise,
+          holding.then(() => {
+            throw Error("Missing fixture lock");
+          }),
+        ]);
+      };
+      const transactions = vi
+        .spyOn(x.db, "transaction")
+        .mockImplementation(async (run) => {
+          let pid = 0;
+          try {
+            return await transaction(async (tx) => {
+              signal = syncRequestSignal();
+              const [session] = await tx.execute(
+                sql`SELECT pg_backend_pid() AS pid,txid_current()::text AS txid`,
+              );
+              pid = Number(session!.pid);
+              txids.push(String(session!.txid));
+              return run(tx);
+            });
+          } catch (error) {
+            const code = (error as { code?: string }).code;
+            if (code === "55P03") {
+              failures.push(code);
+              const [session] =
+                await observer.sql`SELECT state,xact_start FROM pg_stat_activity WHERE pid=${pid}`;
+              expect(session).toMatchObject({
+                state: "idle",
+                xact_start: null,
+              });
+              // Earlier ownership locks must have gone with the failed tx.
+              await observer.db.transaction(async (tx) => {
+                await tx.execute(
+                  sql`SELECT id FROM registered_remote_solvers WHERE id=${source.solverId}::uuid FOR UPDATE NOWAIT`,
+                );
+              });
+              if (mode === "deadline") offset = 8_001;
+              if (mode === "cancelled") {
+                stop.abort();
+                await expect
+                  .poll(() => signal?.aborted, { timeout: 2_000, interval: 5 })
+                  .toBe(true);
+              }
+              if (mode !== "permanent") {
+                release.resolve();
+                await holding;
+              }
+            }
+            throw error;
+          }
+        });
+      const started = now();
+      try {
+        const request = fetch(x.url(source), {
+          method: "PUT",
+          signal: stop.signal,
+          headers: {
+            ...x.headers,
+            "content-type": "application/octet-stream",
+            [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source),
+          },
+          body: x.originals.bytes[index],
+        });
+        if (mode === "cancelled") {
+          await expect(request).rejects.toThrow();
+          await expect
+            .poll(() => warnings.mock.lastCall?.[0], {
+              timeout: 2_000,
+              interval: 5,
+            })
+            .toMatchObject({
+              event: "original_media_put_failed",
+              stage: "locked",
+            });
+        } else {
+          const response = await request;
+          expect(response.status).toBe(
+            mode === "transient" ? 200 : mode === "changed" ? 409 : 503,
+          );
+          const body = await response.json();
+          if (mode === "transient")
+            expect(body.sourceSha256).toBe(analysisContentHash(source));
+          else
+            expect(body).toEqual({
+              error:
+                "Original media custody or exact cloud verification failed",
+            });
+        }
+        expect(now() - started).toBeLessThan(8_000);
+        expect(txids).toHaveLength(
+          mode === "permanent"
+            ? 3
+            : mode === "transient" || mode === "changed"
+              ? 2
+              : 1,
+        );
+        expect(new Set(txids).size).toBe(txids.length);
+        expect(failures).toHaveLength(mode === "permanent" ? 3 : 1);
+        expect(x.cloud.state.uploads - uploads).toBe(1);
+        expect(x.cloud.state.reads - reads).toBe(1);
+        const rows = await x.db
+          .execute(sql`SELECT source_sha256 FROM registered_worker_original_media
+          WHERE execution_id=${source.executionId}::uuid AND remote_media_id=${source.mediaId}::uuid`);
+        expect(rows).toHaveLength(mode === "transient" ? 1 : 0);
+        if (mode === "permanent")
+          expect(warnings.mock.lastCall).toEqual([
+            {
+              event: "original_media_put_failed",
+              stage: "locked",
+              sqlState: "55P03",
+            },
+          ]);
+      } finally {
+        transactions.mockRestore();
+        clock.mockRestore();
+        release.resolve();
+        await holding;
+        x.cloud.state.afterRead = undefined;
+        await x.db.execute(
+          sql`UPDATE sim_campaigns SET status='completed' WHERE id=${x.campaign}::uuid`,
+        );
+      }
+    }
+    const source = x.sources[0]!;
+    const [stored] = await x.db
+      .execute(sql`SELECT source_sha256,source,object_identity FROM registered_worker_original_media
+      WHERE execution_id=${source.executionId}::uuid AND remote_media_id=${source.mediaId}::uuid`);
+    const receipt: OriginalMediaCustodyReceipt = {
+      version: 1,
+      sourceSha256: String(stored!.source_sha256),
+      source: stored!.source as OriginalMediaSource,
+      object: stored!.object_identity as OriginalMediaCustodyReceipt["object"],
+    };
+    for (const kind of [
+      "uploadVerify",
+      "verify",
+      "uploadReceipt",
+      "receipt",
+    ] as const) {
+      release = deferred();
+      const ready = deferred();
+      holding = blocker.db.transaction(async (tx) => {
+        await tx.execute(
+          sql`SELECT id FROM sim_campaigns WHERE id=${x.campaign}::uuid FOR NO KEY UPDATE`,
+        );
+        ready.resolve();
+        await release.promise;
+      });
+      await Promise.race([
+        ready.promise,
+        holding.then(() => {
+          throw Error("Missing fixture lock");
+        }),
+      ]);
+      let attempts = 0;
+      const transactions = vi
+        .spyOn(x.db, "transaction")
+        .mockImplementation(async (run) => {
+          attempts++;
+          try {
+            return await transaction(run);
+          } catch (error) {
+            expect((error as { code?: string }).code).toBe("55P03");
+            release.resolve();
+            await holding;
+            throw error;
+          }
+        });
+      const challengeId = randomUUID(),
+        reads = x.cloud.state.reads;
+      try {
+        const response =
+          kind === "receipt"
+            ? await fetch(x.url(source) + "/receipt", { headers: x.headers })
+            : kind === "uploadReceipt"
+              ? await x.uploadReceipt(source)
+              : await x[kind](receipt, { challengeId });
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.sourceSha256).toBe(receipt.sourceSha256);
+        expect(body.object.generation).toBe(receipt.object.generation);
+        const verifying = kind === "verify" || kind === "uploadVerify";
+        if (verifying) expect(body.challengeId).toBe(challengeId);
+        expect(x.cloud.state.reads - reads).toBe(verifying ? 1 : 0);
+        expect(attempts).toBe(2);
+      } finally {
+        transactions.mockRestore();
+        release.resolve();
+        await holding;
+      }
+    }
+  } finally {
+    release.resolve();
+    await holding;
+    await x.app.close();
+    await Promise.all([blocker.sql.end(), observer.sql.end()]);
+    await client.sql`UPDATE calculation_epochs SET current=false WHERE current`;
+    for (const epoch of priorEpochs)
+      await client.sql`UPDATE calculation_epochs SET current=true WHERE id=${epoch.id}`;
+  }
+}, 60_000);
+
+it("does not retry cloud failures, non-lock errors, conflicts, writes or an uncertain commit", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const x = await fixture(f),
+        source = x.sources[0]!;
+      const transaction = x.db.transaction.bind(x.db);
+      const transactions = vi.spyOn(x.db, "transaction");
+      try {
+        const uploaded = await x.put(source, x.originals.bytes[0]);
+        expect(uploaded.status).toBe(200);
+        await uploaded.body?.cancel();
+        transactions.mockClear();
+        const sqlError = () =>
+          Object.assign(Error("private SQL and credentials"), {
+            code: "55P03",
+          });
+        const cloud = vi
+          .spyOn(ResultMediaObjectStore.prototype, "verifyObject")
+          .mockRejectedValueOnce(sqlError());
+        expect((await x.put(source, x.originals.bytes[0])).status).toBe(503);
+        expect(transactions).not.toHaveBeenCalled();
+        cloud.mockRestore();
+        const recheck = vi.spyOn(custody, "recheckOriginalMediaCustody");
+        for (const error of [
+          Error("55P03 is only text"),
+          ...["57014", "40P01", "40001", "08006"].map((code) =>
+            Object.assign(Error("private"), { code }),
+          ),
+          Object.assign(new custody.OriginalMediaCustodyConflict("private"), {
+            cause: sqlError(),
+          }),
+        ]) {
+          transactions.mockClear();
+          recheck.mockRejectedValueOnce(error);
+          const response = await x.put(source, x.originals.bytes[0]);
+          expect(response.status).toBe(
+            error instanceof custody.OriginalMediaCustodyConflict ? 409 : 503,
+          );
+          await response.body?.cancel();
+          expect(transactions).toHaveBeenCalledTimes(1);
+        }
+        recheck.mockRestore();
+        transactions.mockClear();
+        const record = vi
+          .spyOn(custody, "recordOriginalMediaCustody")
+          .mockRejectedValueOnce(sqlError());
+        expect((await x.put(source, x.originals.bytes[0])).status).toBe(503);
+        expect(transactions).toHaveBeenCalledTimes(1);
+        record.mockRestore();
+        transactions.mockClear();
+        transactions.mockImplementationOnce(async (run) => {
+          await transaction(run);
+          throw sqlError(); // An acknowledgement lost after commit cannot be replayed.
+        });
+        const uncertain = await x.put(source, x.originals.bytes[0]);
+        expect(uncertain.status).toBe(503);
+        expect(await uncertain.json()).toEqual({
+          error: "Original media custody or exact cloud verification failed",
+        });
+        expect(transactions).toHaveBeenCalledTimes(1);
+        expect(x.cloud.state.uploads).toBe(1);
+        transactions.mockClear();
+        const rollback = vi
+          .spyOn(custody, "recheckOriginalMediaCustody")
+          .mockRejectedValueOnce(sqlError());
+        transactions.mockImplementationOnce(async (run) => {
+          try {
+            return await transaction(run);
+          } catch {
+            throw sqlError();
+          } // A different rollback/connection error is not proof of rollback.
+        });
+        const rollbackFailure = await x.put(source, x.originals.bytes[0]);
+        expect(rollbackFailure.status).toBe(503);
+        await rollbackFailure.body?.cancel();
+        expect(transactions).toHaveBeenCalledTimes(1);
+        rollback.mockRestore();
+        transactions.mockClear();
+        const now = performance.now.bind(performance);
+        let offset = 0;
+        const clock = vi
+          .spyOn(performance, "now")
+          .mockImplementation(() => now() + offset);
+        let restoreSettings: unknown;
+        const restore = vi
+          .spyOn(custody, "recheckOriginalMediaCustody")
+          .mockImplementationOnce(async (db) => {
+            const [settings] =
+              await db.execute(sql`SELECT current_setting('lock_timeout') AS lock,
+            current_setting('statement_timeout') AS statement`);
+            restoreSettings = settings;
+            throw sqlError();
+          });
+        try {
+          transactions.mockImplementationOnce((run) =>
+            transaction(async (tx) => {
+              offset = 8_001; // Pool wait must not change a restore's single-attempt limits.
+              return run(tx);
+            }),
+          );
+          const response = await fetch(x.url(source), { headers: x.headers });
+          expect(response.status).toBe(503);
+          await response.body?.cancel();
+          expect(transactions).toHaveBeenCalledTimes(1);
+          expect(restore).toHaveBeenCalledTimes(1);
+          expect(restoreSettings).toEqual({ lock: "2s", statement: "15s" });
+        } finally {
+          restore.mockRestore();
+          clock.mockRestore();
+        }
+      } finally {
+        transactions.mockRestore();
+        await x.app.close();
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+});
 
 type OriginalMediaRequestKind = "receipt" | "verify" | "put";
 function originalMediaRequestKind(
