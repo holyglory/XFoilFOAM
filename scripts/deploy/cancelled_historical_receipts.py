@@ -68,22 +68,34 @@ def fence(n, query, pairs, hub):
     require_foreign_keys(query, hub)
     chosen = n['selection'](pairs)
     def lock(table, predicate, mode='UPDATE'):
-        query(f'WITH chosen(id,signature) AS {chosen} SELECT r.ctid::text FROM {table} r '
-              f'WHERE {predicate} ORDER BY r.ctid FOR {mode} OF r NOWAIT')
+        # Drain the ordered locking subquery on the server. No caller needs a
+        # ctid for every matching file over the operator connection.
+        query(f'WITH chosen(id,signature) AS {chosen} SELECT count(*) FROM ('
+              f'SELECT r.ctid FROM {table} r WHERE {predicate} '
+              f'ORDER BY r.ctid FOR {mode} OF r NOWAIT) AS matched')
     jobs = 'SELECT id FROM chosen'
-    attempts = f'SELECT id FROM result_attempts WHERE sim_job_id IN ({jobs}) OR engine_job_id IN (SELECT id::text FROM chosen)'
+    # IN subqueries under OR were scanning every artifact while the parent
+    # locks were held. The same small ID arrays use the three ownership indexes.
+    # Retain both forms of job identity, including engine-only associations.
+    def job_match(prefix):
+        return (f'({prefix}sim_job_id IS NOT NULL AND {prefix}sim_job_id = ANY(ARRAY({jobs}))) '
+                f'OR ({prefix}engine_job_id IS NOT NULL AND '
+                f'{prefix}engine_job_id = ANY(ARRAY(SELECT id::text FROM chosen)))')
+    attempts = f"SELECT id FROM result_attempts WHERE {job_match('')}"
     results = f'SELECT result_id FROM result_attempts WHERE id IN ({attempts})'
     lock('sim_jobs', f'r.id IN ({jobs})')
-    lock('results', f'r.sim_job_id IN ({jobs}) OR r.engine_job_id IN (SELECT id::text FROM chosen) OR r.id IN ({results})')
+    lock('results', f"{job_match('r.')} OR r.id = ANY(ARRAY({results}))")
     lock('result_attempts', f'r.id IN ({attempts})')
     promise = (f'SELECT promise_id FROM progressive_remote_dispatches WHERE sim_job_id IN ({jobs})' if hub else
                f"SELECT p.id FROM sync_sweep_promises p JOIN sim_jobs j ON p.id={promise_key()} WHERE j.id IN ({jobs})")
     lock('sync_sweep_promises', f'r.id IN ({promise})')
     lock('sync_sweep_promise_points', f'r.promise_id IN ({promise})')
     lock('progressive_cfd_attempts', f'r.sim_job_id IN ({jobs})')
-    lock('progressive_cfd_evidence', f'r.result_attempt_id IN ({attempts}) OR r.attempt_token IN (SELECT token FROM progressive_cfd_attempts WHERE sim_job_id IN ({jobs}))')
+    lock('progressive_cfd_evidence', f'r.result_attempt_id = ANY(ARRAY({attempts})) OR '
+         f'r.attempt_token = ANY(ARRAY(SELECT token FROM progressive_cfd_attempts WHERE sim_job_id IN ({jobs})))')
     lock('progressive_cfd_units', f'r.id IN (SELECT unit_id FROM progressive_cfd_attempts WHERE sim_job_id IN ({jobs}))')
-    lock('solver_evidence_artifacts', f'r.result_attempt_id IN ({attempts}) OR r.sim_job_id IN ({jobs}) OR r.engine_job_id IN (SELECT id::text FROM chosen)')
+    lock('solver_evidence_artifacts', f'(r.result_attempt_id IS NOT NULL AND '
+         f"r.result_attempt_id = ANY(ARRAY({attempts}))) OR {job_match('r.')}")
     lock('result_media_repairs', f'r.result_attempt_id IN ({attempts})')
     lock('sim_urans_verify_queue', f'r.latest_result_attempt_id IN ({attempts})')
     lock('sim_urans_requests', f'r.continue_from_result_id IN ({results})')

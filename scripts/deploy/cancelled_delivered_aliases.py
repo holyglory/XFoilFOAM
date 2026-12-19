@@ -146,15 +146,22 @@ def reference_projection(alias='ref'):
         'metadata',{alias}.metadata)'''
 
 
+# Discovery and the four ownership locks must select the same references.
+# Keep malformed storage prefixes in scope when the embedded job ID matches.
+REFERENCE_MATCH = """ref.result_attempt_id = ANY(ARRAY(
+          SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id))
+        OR ref.result_id = ANY(ARRAY(
+          SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id))
+        OR split_part(ref.local_storage_key,'/',2) = ANY(ARRAY(SELECT id::text FROM chosen))
+        OR split_part(ref.cached_storage_key,'/',2) = ANY(ARRAY(SELECT id::text FROM chosen))"""
+
+
 def reference_rows_sql(n, pairs):
     chosen = n['selection'](pairs)
     return f'''WITH chosen(id,signature) AS {chosen}
       SELECT ref.id,{reference_projection()}::text
       FROM remote_asset_references ref
-      WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-        OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-        OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
-        OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+      WHERE {REFERENCE_MATCH}
       ORDER BY ref.id'''
 
 
@@ -649,37 +656,25 @@ def final_gate(n, gates, query, pair, hub, pinned, *, until=None):
         else:
             chosen = n['selection']([pair])
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT ref.id FROM remote_asset_references ref
-              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
-                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              WHERE {REFERENCE_MATCH}
               ORDER BY ref.id FOR UPDATE OF ref NOWAIT''')
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT attempt.id
               FROM remote_asset_references ref
               JOIN result_attempts attempt ON attempt.id=ref.result_attempt_id
                 AND attempt.result_id=ref.result_id
-              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
-                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              WHERE {REFERENCE_MATCH}
               ORDER BY attempt.id FOR SHARE OF attempt NOWAIT''')
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT owner_job.id
               FROM remote_asset_references ref
               JOIN result_attempts attempt ON attempt.id=ref.result_attempt_id
                 AND attempt.result_id=ref.result_id
               JOIN sim_jobs owner_job ON owner_job.id=attempt.sim_job_id
-              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
-                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              WHERE {REFERENCE_MATCH}
               ORDER BY owner_job.id FOR SHARE OF owner_job NOWAIT''')
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT bundle.id
               FROM remote_asset_references ref
               JOIN solver_evidence_artifacts bundle ON bundle.id=ref.local_row_id
-              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
-                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
-                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              WHERE {REFERENCE_MATCH}
               ORDER BY bundle.id FOR SHARE OF bundle NOWAIT''')
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT bundle.id FROM solver_evidence_artifacts bundle
               WHERE bundle.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
