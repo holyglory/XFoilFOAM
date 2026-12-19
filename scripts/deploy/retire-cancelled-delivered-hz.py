@@ -986,6 +986,7 @@ def snapshot(query, pairs, hub, *, interrupted_package=None, retirement_plan=Non
                                 retirement_plan=retirement_plan, terminal_failed=terminal_failed)):
         job, engine, count, promise, sibling = line.split("|", 4)
         require(job not in ready and (0 < int(count) <= 64 or
+                (terminal_failed and engine == "cancelled" and int(count) == 0) or
                 (interrupted is not None and job == interrupted["registration"]["simJobId"]
                  and int(count) == interrupted["registration"]["deliveredCaseCount"] == 0)), "unexpected execution")
         if interrupted is not None:
@@ -1745,7 +1746,10 @@ def compare(job, hub, worker, query=None):
             "upload", "seq", "id", "remote", "rid", "method", "point")), "attempt identity")
         if "attempt" in p or "attempt" in local:
             require(type(p.get("attempt")) is dict and type(local.get("attempt")) is dict
-                    and same_json(p["attempt"], local["attempt"]),
+                    and p["attempt"].get("id") == p["id"]
+                    and local["attempt"].get("id") == p["remote"]
+                    and type(p["attempt"].get("projection")) is dict
+                    and same_json(p["attempt"]["projection"], local["attempt"].get("projection")),
                     "terminal attempt projection differs between hosts")
         r = local["receipt"]
         canonical, remote, source = r["canonical"], r["remote"], r["source"]
@@ -1799,6 +1803,7 @@ def scientific(root, state, points, terminal_failed=False):
         # shape; ordinary evidence keeps the exact points == attempts contract.
         require(type(useful) is list and type(attempts) is list and
                 (same_json(useful, attempts) or (not useful and attempts)), "additional point data")
+        require(not terminal_failed or not useful, "terminal local published point")
         for a in polar["attempts"]:
             require(type(a) is dict, "malformed scientific attempt")
             case, angle = key = (a["case_slug"], a["aoa_deg"])

@@ -11323,3 +11323,270 @@ console.log(JSON.stringify(projectSignedProgressivePoint(input.point,
         module["compare_terminal_failed"](job, *rows, changed)
     with pytest.raises(ValueError, match="terminal full report missing"):
         module["validate_terminal_failed_report"](job, points, compact, 0, 8)
+
+
+@contextlib.contextmanager
+def _terminal_failed_zero_count_peer(sql, tmp_path):
+    import copy
+    import re
+    import runpy
+    import subprocess
+    import uuid
+
+    m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, proof, full = _terminal_failed_compact_fixture(m)
+    p = points[0]
+    root, sub = _terminal_failed_workspace(tmp_path, m, p, job)
+    folder = root / "cases" / p["case"] / "a0/evidence"
+    local = json.loads((root / "result.json").read_text())
+    full["result"]["polars"][0]["attempts"][0].update(local["polars"][0]["attempts"][0])
+    attempt = full["result"]["polars"][0]["attempts"][0]
+    attempt.update(unsteady=False, first_order_fallback=False, fidelity="rans")
+    full["result"]["polars"][0].update(chord=1, speed=30, reynolds=2000000, mach=None)
+    full["solverId"] = proof["solverId"] = m["N"]["SOLVER"]
+    _write_json(root / "result.json", full["result"])
+    envelope = {"contentSignature": proof["assignmentSignature"], "solverId": proof["solverId"],
+                "promiseId": proof["promiseId"], "request": {"solver": {"force_transient": False}},
+                "scope": {"executionId": job, "generationId": m["GENERATION"], "epochId": m["N"]["CURRENT"]}}
+    source = """
+import {readFileSync} from 'node:fs';
+import {analysisContentHash} from '@aerodb/db/analysis-target';
+import {progressiveRemotePointProjection} from '@aerodb/db/progressive-remote-point-projection';
+import {progressiveReportedPointSources} from '@aerodb/db/progressive-remote-report';
+const {report,envelope}=JSON.parse(readFileSync(0,'utf8'));
+const polar=report.result.polars[0],point=polar.attempts[0];
+console.log(JSON.stringify({signature:analysisContentHash(report),text:JSON.stringify(report),
+  pointSignature:progressiveReportedPointSources(report.result)[0].contentSignature,
+  projection:progressiveRemotePointProjection({report,envelope,polar,point})}));
+"""
+    node = subprocess.run(["node", "--import", "tsx", "--input-type=module", "-e", source],
+                          cwd=Path(__file__).parents[1] / "apps/api", capture_output=True, text=True,
+                          input=json.dumps({"report": full, "envelope": envelope}), timeout=30)
+    assert node.returncode == 0, node.stderr[-1200:]
+    generated = json.loads(node.stdout)
+    raw = generated["text"].encode()
+    proof.update(envelope=envelope, contentSignature=generated["signature"],
+                 member=hashlib.sha256(raw).hexdigest(), memberSize=len(raw))
+    proof["archiveIdentity"].update(signature=proof["contentSignature"], reportSha256=proof["member"],
+                                     reportByteSize=len(raw), compression="gzip", archiveFormat="jsonl",
+                                     mimeType="application/gzip")
+    manifest = (folder / "evidence_manifest.json").read_bytes()
+    p.update(id=str(uuid.uuid4()), remote=str(uuid.uuid4()), rid=str(uuid.uuid4()),
+             result=str(uuid.uuid4()), archive=str(uuid.uuid4()), artifact=str(uuid.uuid4()),
+             upload=str(uuid.uuid4()), point=generated["pointSignature"], seq=proof["sequence"], history=None,
+             bucket="terminal-fixture", key="evidence/zero", generation="1797638400000001",
+             crc="AAAAAA==", size=475, sha="e" * 64, tarSize=512, tarSha="1" * 64,
+             manifest=hashlib.sha256(manifest).hexdigest(), manifestSize=len(manifest), members=1)
+    receipt = {"kind": "hub-progressive-evidence-custody", "brokeredUploadId": p["upload"],
+        "canonical": {"resultId": p["result"], "resultAttemptId": p["id"],
+                      "archiveId": p["archive"], "artifactId": p["artifact"]},
+        "remote": {original: p[field] for original, field in (
+            ("generation", "generation"), ("objectKey", "key"), ("bucket", "bucket"), ("crc32c", "crc"),
+            ("storedSha256", "sha"), ("storedByteSize", "size"), ("manifestSha256", "manifest"),
+            ("manifestByteSize", "manifestSize"), ("bundledFileCount", "members"),
+            ("tarSha256", "tarSha"), ("tarByteSize", "tarSize"))},
+        "source": {"engineJobId": job, "engineCaseSlug": p["case"], "aoaDeg": p["alpha"],
+            "remoteResultAttemptId": p["remote"], "remoteResultId": p["rid"],
+            "promiseId": proof["promiseId"], "solverId": proof["solverId"],
+            "progressiveEvidence": {"pointContentSignature": p["point"], "sequence": p["seq"],
+                                    "reportContentSignature": proof["contentSignature"]}}}
+    for name in ("brokered_hub_binding.database.json", "brokered_local_reclaim.intent.json",
+                 "brokered_local_reclaim.json"):
+        document = json.loads((folder / name).read_text())
+        document["authorization"]["receipt"] = receipt
+        if name == "brokered_local_reclaim.json":
+            document["intentSha256"] = m["digest"](json.loads(
+                (folder / "brokered_local_reclaim.intent.json").read_text()))
+        _write_json(folder / name, document)
+    pairs = [[job, proof["assignmentSignature"]]]
+    queries = "\n".join(m[name](pairs, hub, **options) for hub in (True, False)
+        for name, options in (("locked_sql", {"terminal_failed": True}),
+                              ("points_sql", {"terminal_failed": True}), ("terminal_report_sql", {})))
+    relations = re.sub(r"\bIS\s+(?:NOT\s+)?DISTINCT\s+FROM\b", "", queries, flags=re.I)
+    tables = sorted(set(re.findall(r"\b(?:FROM|JOIN)\s+([a-z_]\w*)", relations, re.I)) -
+                    {"chosen", "LATERAL", "unnest"})
+    schemas = ["terminal_zero_" + uuid.uuid4().hex for _ in range(2)]
+    literal = m["diagnostic_json_literal"]
+    instant = "2026-12-19T00:00:00Z"
+    def insert(schema, table, row):
+        return (f"INSERT INTO {schema}.{table} SELECT * FROM jsonb_populate_record("
+                f"NULL::{schema}.{table},{literal(row)});")
+    try:
+        for hub, schema in zip((True, False), schemas):
+            sql(f"CREATE SCHEMA {schema};" + "".join(
+                f"CREATE TABLE {schema}.{table} AS SELECT * FROM public.{table} WITH NO DATA;"
+                for table in tables))
+            attempt_id = p["id"] if hub else p["remote"]
+            bundle = str(uuid.uuid4())
+            archive = {**proof["archiveIdentity"], "sourceKind": "remote" if hub else "worker"}
+            stored = json.loads(sql(f"SELECT progressive_report_compact_header({literal(full)});"))
+            rows = {
+                "sim_jobs": [{"id": job, "engine_job_id": job, "status": "cancelled", "engine_state": "cancelled",
+                    "campaign_id": m["N"]["CAMPAIGN"], "completed_cases": 0, "total_cases": 8,
+                    "request_payload": {"remoteSolver": True, "syncPromiseId": proof["promiseId"],
+                                        "remoteProgressiveExecution": envelope},
+                    "finishedAt": instant, "ingestedAt": instant,
+                    "strip_report": {} if hub else {"closedProgressiveFiles": {"complete": True}}}],
+                "sync_sweep_promises": [{"id": proof["promiseId"], "registered_solver_id": proof["solverId"],
+                                         "status": "cancelled"}],
+                "progressive_remote_dispatches": [{"sim_job_id": job, "promise_id": proof["promiseId"],
+                    "solver_id": proof["solverId"], "content_signature": proof["assignmentSignature"], "envelope": envelope}],
+                "calculation_epochs": [{"id": m["N"]["CURRENT"], "current": True}],
+                "progressive_generations": [{"id": m["GENERATION"], "epoch_id": m["N"]["CURRENT"],
+                    "campaign_id": m["N"]["CAMPAIGN"], "status": "active", "benchmark_only": False}],
+                "progressive_worker_submission_intents": [{"sim_job_id": job, "assignment_signature": proof["assignmentSignature"]}],
+                "result_attempts": [{"id": attempt_id, "sim_job_id": job, "engine_job_id": job,
+                    "result_id": p["result"] if hub else p["rid"], "engine_case_slug": p["case"],
+                    "aoa_deg": p["alpha"], "method_key": p["method"], "status": "failed", "source": "queued",
+                    "regime": "rans", "converged": False, "valid_for_polar": False, "unsteady": False,
+                    "stalled": True, "first_order_fallback": False, "error": attempt["error"],
+                    "evidence_payload": generated["projection"]["evidencePayload"]}],
+                "progressive_remote_reports" if hub else "progressive_worker_reports": [{
+                    "sim_job_id": job, "sequence": proof["sequence"], "content_signature": proof["contentSignature"],
+                    "report": stored, "archive_bundle_id": bundle, "archived_at": instant,
+                    **({} if hub else {"acknowledged_at": instant, "stopped_engine_job_id": job,
+                                       "assignment_signature": proof["assignmentSignature"]})}],
+                "progressive_report_archive_bundles": [{"id": bundle, "sim_job_id": job,
+                    "source_kind": archive["sourceKind"], "bucket": archive["bucket"], "object_key": archive["objectKey"],
+                    "generation": archive["generation"], "mime_type": "application/gzip", "compression": "gzip",
+                    "archive_format": "jsonl", "stored_sha256": archive["storedSha256"],
+                    "stored_byte_size": archive["storedByteSize"], "crc32c": archive["crc32c"], "member_count": 1,
+                    "first_sequence": proof["sequence"], "last_sequence": proof["sequence"], "verified_at": instant}],
+                "progressive_report_archive_members": [{"bundle_id": bundle, "source_kind": archive["sourceKind"],
+                    "sim_job_id": job, "member_kind": "report", "sequence": proof["sequence"],
+                    "content_signature": proof["contentSignature"], "report_sha256": proof["member"],
+                    "report_byte_size": proof["memberSize"]}],
+            }
+            if hub:
+                blob = str(uuid.uuid4())
+                rows.update({
+                    "progressive_remote_evidence_receipts": [{"sim_job_id": job, "result_attempt_id": p["id"],
+                        "remote_result_attempt_id": p["remote"], "remote_result_id": p["rid"],
+                        "sequence": p["seq"], "point_content_signature": p["point"]}],
+                    "sync_brokered_evidence_uploads": [{"id": p["upload"], "engine_job_id": job,
+                        "canonical_result_attempt_id": p["id"], "canonical_result_id": p["result"],
+                        "canonical_artifact_id": p["artifact"], "promise_id": proof["promiseId"], "solver_id": proof["solverId"],
+                        "engine_case_slug": p["case"], "remote_result_attempt_id": p["remote"], "remote_result_id": p["rid"],
+                        "aoa_deg": p["alpha"], "bucket": p["bucket"], "object_key": p["key"], "generation": p["generation"],
+                        "crc32c": p["crc"], "stored_byte_size": p["size"], "stored_sha256": p["sha"],
+                        "tar_byte_size": p["tarSize"], "tar_sha256": p["tarSha"], "manifest_sha256": p["manifest"],
+                        "manifest_byte_size": p["manifestSize"], "bundled_file_count": 1, "state": "bound",
+                        "bound_at": instant, "verified_at": instant}],
+                    "solver_evidence_archives": [{"id": p["archive"], "result_attempt_id": p["id"],
+                        "source_artifact_id": p["artifact"], "blob_id": blob, "state": "current"}],
+                    "solver_evidence_blobs": [{"id": blob, "bucket": p["bucket"], "object_key": p["key"],
+                        "generation": p["generation"], "crc32c": p["crc"], "sha256": p["sha"], "byte_size": p["size"],
+                        "backend": "gcs", "compression": "zstd", "uncompressed_tar_sha256": p["tarSha"],
+                        "uncompressed_tar_byte_size": p["tarSize"], "verifiedAt": instant}],
+                })
+            else:
+                rows.update({
+                    "progressive_worker_hub_receipts": [{"sim_job_id": job, "result_attempt_id": p["remote"],
+                        "sequence": p["seq"], "point_content_signature": p["point"], "delivered_at": instant,
+                        "receipt": {"resultAttemptId": p["id"]}}],
+                    "progressive_worker_archive_receipts": [{"sim_job_id": job, "point_content_signature": p["point"],
+                        "brokered_upload_id": p["upload"], "received_at": instant,
+                        "receipt": {"receipt": receipt, "receiptHmac": "f" * 64}}],
+                    "progressive_worker_archive_reclaims": [{"sim_job_id": job, "point_content_signature": p["point"],
+                                                             "completed_at": instant}],
+                })
+            sql("".join(insert(schema, table, row) for table, records in rows.items() for row in records))
+        yield {"module": m, "data": {"job": job}, "pairs": pairs, "schemas": schemas, "sql": sql,
+               "root": root, "sub": sub, "full": full, "projection": generated["projection"], "tables": tables}
+    finally:
+        for schema in schemas:
+            sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
+
+
+def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_confirmation(
+        obsolete_attempt_database, tmp_path, monkeypatch, capsys):
+    import copy
+
+    with _terminal_failed_zero_count_peer(obsolete_attempt_database, tmp_path) as peer:
+        m, job = peer["module"], peer["data"]["job"]
+        snapshots = []
+        for hub in (True, False):
+            with _cancelled_diagnostic_transaction(peer, hub) as query:
+                ordinary, held = m["snapshot"](query, peer["pairs"], hub)
+                assert ordinary == {} and held == {job: "hub-owner" if hub else "worker-owner"}
+                ready, held = m["snapshot"](query, peer["pairs"], hub, terminal_failed=True)
+                assert not held and ready[job][1] == 0 and len(ready[job][3]) == 1
+                snapshots.append(ready[job])
+            for change in (
+                "DELETE FROM result_attempts",
+                "INSERT INTO result_attempts SELECT * FROM result_attempts",
+                "UPDATE sim_jobs SET total_cases=0",
+                "UPDATE sim_jobs SET engine_state='failed'",
+                "UPDATE result_attempts SET valid_for_polar=true",
+                f"INSERT INTO progressive_cfd_budget_extensions(source_engine_job_id,state) VALUES('{job}','pending')",
+            ):
+                with _cancelled_diagnostic_transaction(peer, hub, change) as query:
+                    ready, held = m["snapshot"](query, peer["pairs"], hub, terminal_failed=True)
+                    assert ready == {} and held == {job: "hub-owner" if hub else "worker-owner"}
+        hub_row, worker_row = snapshots
+        assert hub_row[3][0]["attempt"]["id"] != worker_row[3][0]["attempt"]["id"]
+        cloud = {"reports": [peer["full"], peer["full"]], "projections": [
+            {"sourceKind": kind, "points": [{"case": row[3][0]["case"], "alpha": row[3][0]["alpha"],
+              "point": peer["full"]["result"]["polars"][0]["attempts"][0], "projection": peer["projection"]}]}
+            for kind, row in zip(("remote", "worker"), snapshots)]}
+        for row in snapshots:
+            m["validate_terminal_failed_report"](job, row[3], row[5], 0, 8, full_report=peer["full"])
+        m["compare_terminal_failed"](job, hub_row, worker_row, cloud)
+        for fault in ("id", "remote", "case", "alpha", "attempt"):
+            changed = copy.deepcopy(worker_row)
+            if fault == "attempt":
+                changed[3][0]["attempt"]["id"] = hub_row[3][0]["attempt"]["id"]
+            else:
+                changed[3][0][fault] = "different" if fault != "alpha" else 99
+            with pytest.raises((ValueError, KeyError)):
+                m["compare"](job, copy.deepcopy(hub_row), changed)
+        points = m["compare"](job, copy.deepcopy(hub_row), worker_row)
+        assert len(points) == 1 and not peer["full"]["result"]["polars"][0]["points"]
+        kwargs = {"terminal_failed_proof": worker_row[5], "terminal_failed_full_report": peer["full"]}
+        args = (tmp_path, job, "cancelled", points, m["digest"]([hub_row, worker_row, cloud]), set(), lambda: True)
+        before = (peer["root"] / "status.json").read_bytes()
+        result = json.loads((peer["root"] / "result.json").read_text())
+        result["polars"][0]["points"] = copy.deepcopy(result["polars"][0]["attempts"])
+        _write_json(peer["root"] / "result.json", result)
+        with pytest.raises(ValueError, match="terminal local published point"):
+            m["retire"](*args, False, None, **kwargs)
+        _write_json(peer["root"] / "result.json", peer["full"]["result"])
+        preview = m["retire"](*args, False, None, **kwargs)
+        assert m["retire"](*args, False, None, **kwargs) == preview
+        assert (peer["root"] / "status.json").read_bytes() == before
+        with pytest.raises(ValueError, match="workspace changed since preview"):
+            m["retire"](*args, True, "0" * 64, **kwargs)
+        def interrupted_unlink(path):
+            raise OSError("isolated unlink interruption")
+        interrupted_unlink.avoids_symlink_attacks = m["shutil"].rmtree.avoids_symlink_attacks
+        with monkeypatch.context() as patch:
+            patch.setattr(m["shutil"], "rmtree", interrupted_unlink)
+            with pytest.raises(OSError, match="isolated unlink interruption"):
+                m["retire"](*args, True, preview["plan"], **kwargs)
+        assert not peer["root"].exists() and (peer["sub"] / m["STAGE"]).is_dir()
+        assert m["retire"](*args, True, preview["plan"], **kwargs) == preview
+        assert not peer["root"].exists() and not (peer["sub"] / m["STAGE"]).exists()
+        sql, hz = peer["sql"], peer["schemas"][1]
+        assert sql(f"SET search_path={hz},public;" + m["record_sql"](job, preview)) == job
+        assert sql(f"SELECT completed_cases FROM {hz}.sim_jobs WHERE id='{job}'") == "0"
+        assert sql(f"SELECT count(*) FROM {hz}.result_attempts WHERE status='failed' AND NOT valid_for_polar") == "1"
+        assert sql(f"SELECT count(*) FROM {peer['schemas'][0]}.solver_evidence_archives") == "1"
+        assert sql(f"SELECT count(*) FROM {hz}.progressive_report_archive_members") == "1"
+        @contextlib.contextmanager
+        def database(hub):
+            assert hub is False
+            with _cancelled_diagnostic_transaction(peer, False) as query:
+                yield query
+        namespace = m["confirm_committed"].__globals__
+        with monkeypatch.context() as patch:
+            patch.setitem(namespace, "database", database)
+            patch.setitem(namespace, "VOLUME", tmp_path)
+            patch.setitem(namespace, "check_volume", lambda: None)
+            m["confirm_committed"](peer["pairs"], {job: preview["plan"]})
+            m["confirm_committed"](peer["pairs"], {job: preview["plan"]})
+        assert not (peer["sub"] / m["JOURNAL"]).exists()
+        assert (peer["sub"] / ".submission-cancelled.json").is_file()
+        assert '"confirmed":1' in capsys.readouterr().out
+        with _cancelled_diagnostic_transaction(peer, False) as query:
+            ready, held = m["snapshot"](query, peer["pairs"], False, terminal_failed=True)
+            assert ready == {} and held == {job: "worker-owner"}
