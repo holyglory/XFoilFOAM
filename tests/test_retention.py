@@ -8909,8 +8909,18 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed(monkeypatch)
 
 def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_replays(
     tmp_path,
+    monkeypatch,
 ):
     import runpy
+
+    # This fixture owns only the current process. The live-reader test below
+    # exercises the real census against a separate process holding staged bytes.
+    original_glob = Path.glob
+    def only_owned_process(path, pattern, *args, **kwargs):
+        if path == Path("/proc") and pattern == "[0-9]*":
+            return iter([path / str(os.getpid())])
+        return original_glob(path, pattern, *args, **kwargs)
+    monkeypatch.setattr(Path, "glob", only_owned_process)
 
     module = runpy.run_path(str(Path(__file__).parents[1] /
                                "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
@@ -8977,13 +8987,13 @@ def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_re
     assert module["retire"](
         volume, jobs[0], "cancelled", False, set(), lambda: True,
         expected_root=snapshots[jobs[0]]["root"], expected_tree=snapshots[jobs[0]]["tree"],
-                plan=plan, fenced=True,
+        plan=plan, fenced=True,
     ) == "planned"
     leases = iter([True, True, True, True])
     assert module["retire"](
         volume, jobs[0], "cancelled", True, set(), lambda: next(leases),
         expected_root=snapshots[jobs[0]]["root"], expected_tree=snapshots[jobs[0]]["tree"],
-                plan=plan, fenced=True,
+        plan=plan, fenced=True,
     ) == "retired"
     root, submission = roots[jobs[0]]
     tombstone = submission / (".retired-fast-v2-" + module["PROOF_HASH"])
@@ -8993,7 +9003,7 @@ def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_re
     assert module["retire"](
         volume, jobs[0], "cancelled", True, set(), lambda: True,
         expected_root=snapshots[jobs[0]]["root"], expected_tree=snapshots[jobs[0]]["tree"],
-                plan=plan, fenced=True,
+        plan=plan, fenced=True,
     ) == "already-retired"
     assert (volume / "jobs" / "unrelated" / "keep").read_bytes() == b"keep"
 
