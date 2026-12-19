@@ -6247,3 +6247,12 @@ requires=["seed"]
 timeout_seconds=300
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/campaign-submit-lifecycle.test.ts","-t","progressive batch retry claims|progressive RANS compensation|stale RANS batch|claims the pending job|does not release claims when another submitter"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[test.cancelled-interrupted-retirement]
+timeout_seconds=600
+[[test.cancelled-interrupted-retirement.check]]
+name="native-quarantine-retirement"
+tier="development"
+timeout_seconds=540
+command=["/bin/sh","scripts/dev/check-cancelled-interrupted-retirement.sh"]
+diagnostic_sources=[{format="junit",path="report.xml"}]

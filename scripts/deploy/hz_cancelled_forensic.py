@@ -38,12 +38,19 @@ Neither local verification nor upload authorizes cleanup. This module NEVER
 deletes source bytes, clears its persistent retention hold, writes a database
 acknowledgement, or creates attempt/result/export records. Exclude the whole job
 from cleanup until exact DB acknowledgement and a fresh generation-pinned full
-restore; use cleanup_guard with generic retention. The unchanged HZ retirement
-inventory also refuses the forensic hold and original .tmp archive.
+restore; use cleanup_guard with generic retention. Ordinary HZ retirement
+inventory also refuses the forensic hold and original .tmp archive unless the
+internal retire(..., interrupted_package=..., assignment_signature=...) path
+validates the exact 0263 DB acknowledgement and matching post-ack cloud restore.
+This opt-in is structured data from the server driver, never a new CLI flag.
+retirement_binding documents the acknowledgement/readback contract;
+validate_retirement is read-only and requires the caller's existing job locks.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+from datetime import datetime, timezone
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
@@ -58,6 +65,7 @@ import tempfile
 import uuid
 
 import zstandard
+import google_crc32c
 
 MANIFEST = "evidence_manifest.json"
 HOLD = "hz_cancelled_forensic.retention-hold.json"
@@ -79,7 +87,7 @@ def require(condition, message):
 
 
 def canonical(value):
-    return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode()
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode()
 
 
 def _json(raw):
@@ -397,7 +405,7 @@ def encode(job_root, scope, destination):
             scratch.unlink(missing_ok=True)  # Only this invocation's private scratch.
 
 
-def verify(archive, proof, restore_directory):
+def verify(archive, proof, restore_directory, *, existing_restore=False):
     """Authenticate a separately pinned envelope and restore all blobs to EOF.
 
     A parent may call this on a generation-pinned hub download; this function
@@ -427,7 +435,13 @@ def verify(archive, proof, restore_directory):
     require(all(p.name != report["scope"]["engineJobId"] for p in (restore, *restore.parents)),
             "restore must remain outside the solver job")
     _directory(restore.parent)
-    restore.mkdir(mode=0o700)  # Exclusive new destination, never a live case.
+    if existing_restore:
+        _directory(restore)
+        tree = _retirement_tree(restore)
+        require({p for p, st in tree.items() if stat.S_ISREG(st[2])} == set(expected),
+                "restored file set differs")
+    else:
+        restore.mkdir(mode=0o700)  # Exclusive new destination, never a live case.
     with tempfile.TemporaryFile(dir=restore) as decoded:
         with _regular(parent, archive.name) as (source, _):
             size, digest = _decode(source, decoded)
@@ -441,15 +455,27 @@ def verify(archive, proof, restore_directory):
                 require(info.size == expected[name]["byteSize"], "tar member size differs")
                 seen.add(name)
                 target = restore / name
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with tar.extractfile(info) as source, target.open("xb") as output:
+                if not existing_restore:
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with ExitStack() as stack:
+                    source = stack.enter_context(tar.extractfile(info))
+                    if existing_restore:
+                        output, _ = stack.enter_context(_regular(restore, name))
+                    else:
+                        output = stack.enter_context(target.open("xb"))
                     digest, size = hashlib.sha256(), 0
                     while chunk := source.read(CHUNK):
                         digest.update(chunk)
                         size += len(chunk)
-                        output.write(chunk)
+                        if existing_restore:
+                            require(output.read(len(chunk)) == chunk, "restored blob differs")
+                        else:
+                            output.write(chunk)
+                    if existing_restore:
+                        require(output.read(1) == b"", "restored blob size differs")
                 require(size == info.size and digest.hexdigest() == expected[name]["sha256"], "restored blob differs")
-                target.chmod(0o400)
+                if not existing_restore:
+                    target.chmod(0o400)
         require(seen == set(expected), "envelope omits required members")
     require(_json(_read(restore, "recovery_report.json")) == report, "detached report differs")
     wrapper = _json(_read(restore, MANIFEST))
@@ -480,6 +506,238 @@ def verify(archive, proof, restore_directory):
             "databaseRegistrationCompatible": False, "restoredMemberCount": len(seen),
             "verificationMode": f"archive+manifest+all-members-restore:{len(members)}",
             "proofSha256": hashlib.sha256(canonical(proof)).hexdigest()}
+
+
+# Deliberately incident-scoped. This does not authorize any generic hold bypass.
+RETIREMENT_SCOPES = {
+    "c299b38e-39f9-4f0c-8d76-e14e8ae6406b": (7, 6, 8427),
+    "3450ac74-5852-4237-9f37-96d2ab485cc7": (4, 0, 9179),
+}
+
+
+def _timestamp(value):
+    require(type(value) is str, "timestamp must be an ISO string")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(parsed.utcoffset() is not None, "timestamp requires timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _object(value, *, proof=False):
+    keys = {"bucket", "key", "generation", "crc32c"} | (set() if proof else {"sha256", "byteSize"})
+    require(type(value) is dict and set(value) == keys, "cloud object keys differ")
+    for key in ("bucket", "key", "generation", "crc32c"):
+        require(type(value[key]) is str and value[key] and all(32 <= ord(c) < 127 for c in value[key]),
+                "invalid cloud object identity")
+    require(re.fullmatch(r"[1-9][0-9]*", value["generation"]), "cloud generation is not pinned")
+    require(len(base64.b64decode(value["crc32c"], validate=True)) == 4, "invalid cloud CRC32C")
+    if not proof:
+        require(type(value["sha256"]) is str and SHA.fullmatch(value["sha256"])
+                and _size(value["byteSize"]) > 0, "invalid cloud digest/size")
+    return value
+
+
+def retirement_binding(package, *, job, signature, solver):
+    """Validate driver-supplied 0263 structured data; no IO or DB/cloud authority.
+
+    Call only after the driver has read the immutable authoritative DB row under
+    its ownership locks. The Python CLI never accepts this opt-in.
+
+    package = {"acknowledgement": exact_0263_row, "readback": {...}}. Dates in
+    that row are ISO strings, as serialized by the TypeScript driver. readback
+    has EXACT keys acknowledgementId, acknowledgementSha256, restoredAt,
+    object, proofObject, archivePath, proofPath, restoreDirectory. object and
+    proofObject copy the generation/CRC pins from registration. The three paths
+    are private LOCAL downloads and a complete restore made after BOTH row
+    timestamps, outside every solver job. The driver owns the authoritative DB
+    read and GCS generation provenance; Python cannot manufacture either.
+
+    acknowledgementSha256 is SHA256(canonical(exact_0263_row)); scopeSha256 is
+    SHA256(canonical(registration.scope)). canonical includes its trailing LF.
+    For apply, the driver freshly downloads/restores both same generations to
+    NEW paths and replaces readback, retaining the exact immutable row. Native
+    plan binding omits those local paths and restoredAt to allow that refresh.
+    """
+    require(type(package) is dict and set(package) == {"acknowledgement", "readback"}, "invalid retirement opt-in")
+    ack = package["acknowledgement"]
+    require(type(ack) is dict and set(ack) == {"id", "registration", "verifiedAt", "createdAt"},
+            "acknowledgement keys differ")
+    require(str(uuid.UUID(ack["id"])) == ack["id"], "invalid acknowledgement id")
+    _timestamp(ack["verifiedAt"])
+    _timestamp(ack["createdAt"])
+    r = ack["registration"]
+    fields = {"simJobId", "engineJobId", "dispatchEpochId", "dispatchGenerationId", "promiseId", "registeredSolverId",
+              "sourceInstanceId", "engineCaseSlug", "scopeCasesPath", "interruptedAoaDeg", "deliveredCaseCount",
+              "dispatchSignature", "scope", "scopeSha256", "proofSha256", "proofByteSize", "proofObject",
+              "originalManifestSha256", "originalManifestByteSize", "truncatedOriginalSha256", "truncatedOriginalByteSize",
+              "declaredMemberSetSha256", "declaredMemberCount", "retainedMemberSetSha256", "retainedMemberCount",
+              "missingMemberSetSha256", "missingMemberCount", "siblingDerivedMemberCount", "packageMemberSetSha256",
+              "packageMemberCount", "object", "verification", "provenance"}
+    require(type(r) is dict and set(r) == fields, "registration keys differ")
+    require(job in RETIREMENT_SCOPES and r["simJobId"] == r["engineJobId"] == job
+            and r["registeredSolverId"] == solver and r["dispatchSignature"] == signature
+            and type(signature) is str and SHA.fullmatch(signature), "assignment differs")
+    for field in ("dispatchEpochId", "dispatchGenerationId", "promiseId", "registeredSolverId"):
+        require(str(uuid.UUID(r[field])) == r[field], "invalid assignment UUID")
+    scope = _scope(r["scope"])
+    requested, delivered, count = RETIREMENT_SCOPES[job]
+    require(scope == {"engineJobId": job, "engineCaseSlug": "c2_u166",
+                      "evidencePath": f"cases/c2_u166/a{delivered}/evidence", "hzJobStatus": "cancelled",
+                      "engineState": "failed", "hubJobStatus": "failed", "requestedAngleCount": requested,
+                      "deliveredAngleCount": delivered} and r["engineCaseSlug"] == "c2_u166"
+            and r["scopeCasesPath"] == scope["evidencePath"] and _size(r["deliveredCaseCount"]) == delivered,
+            "incident scope differs")
+    require(type(r["interruptedAoaDeg"]) in (int, float)
+            and -180 <= r["interruptedAoaDeg"] <= 180, "invalid interrupted angle")
+    for name in fields:
+        if name.endswith("Sha256"):
+            require(type(r[name]) is str and SHA.fullmatch(r[name]), "invalid registration digest")
+        elif name.endswith(("Count", "ByteSize")):
+            _size(r[name])
+    require(r["scopeSha256"] == hashlib.sha256(canonical(scope)).hexdigest()
+            and r["declaredMemberCount"] == r["retainedMemberCount"] == count
+            and r["declaredMemberSetSha256"] == r["retainedMemberSetSha256"]
+            and r["missingMemberCount"] == r["siblingDerivedMemberCount"] == 0
+            and r["missingMemberSetSha256"] == _member_set([])
+            and r["packageMemberCount"] == count + 3, "registration conservation differs")
+    require(type(r["verification"]) is dict and r["verification"].get("generationPinned") is True
+            and r["verification"].get("allMembersRestored") is True
+            and r["verification"] == {"mode": f"archive+manifest+all-members-restore:{count + 3}",
+                                 "restoredMemberCount": count + 4, "generationPinned": True, "allMembersRestored": True},
+            "registration verification differs")
+    provenance = r["provenance"]
+    require(type(provenance) is dict and set(provenance) == {"codec", "codecVersion", "operationId", "actor", "reason", "sourceInstanceId"}
+            and provenance["codec"] == "hz_cancelled_forensic" and type(provenance["codecVersion"]) is int
+            and provenance["codecVersion"] == 1 and provenance["sourceInstanceId"] == r["sourceInstanceId"]
+            and all(type(provenance[k]) is str and provenance[k].strip() for k in ("operationId", "actor", "reason", "sourceInstanceId")),
+            "registration provenance differs")
+    obj, proof_obj = _object(r["object"]), _object(r["proofObject"], proof=True)
+    require((obj["bucket"], obj["key"]) != (proof_obj["bucket"], proof_obj["key"]), "proof must be independently pinned")
+    readback = package["readback"]
+    require(type(readback) is dict and set(readback) == {"acknowledgementId", "acknowledgementSha256", "restoredAt",
+                "object", "proofObject", "archivePath", "proofPath", "restoreDirectory"}, "readback keys differ")
+    ack_sha = hashlib.sha256(canonical(ack)).hexdigest()
+    require(readback["acknowledgementId"] == ack["id"] and readback["acknowledgementSha256"] == ack_sha
+            and _timestamp(readback["restoredAt"]) > max(_timestamp(ack["verifiedAt"]), _timestamp(ack["createdAt"]))
+            and readback["object"] == obj and readback["proofObject"] == proof_obj, "post-ack generation readback differs")
+    return {"acknowledgementId": ack["id"], "acknowledgementSha256": ack_sha, "registration": r}
+
+
+def _no_mounts(root):
+    """Device IDs/ismount miss bind mounts on the same filesystem."""
+    root = Path(root).absolute()
+    escapes = {"040": " ", "011": "\t", "012": "\n", "134": chr(92)}
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, separator, _ = line.partition(" - ")
+        fields = left.split()
+        require(separator and len(fields) >= 6, "unreadable mount identity")
+        name = re.sub(r"\\(040|011|012|134)", lambda m: escapes[m[1]], fields[4])
+        mount = Path(name)
+        require(mount.is_absolute() and not mount.is_relative_to(root), "mounted quarantine path")
+
+
+def _retirement_tree(root):
+    root = _directory(root)
+    device = root.stat().st_dev
+    _no_mounts(root)
+    tree = _tree(root)
+    for name, st in tree.items():
+        path = root / name
+        require(st[0] == device, "mounted evidence entry")
+        require(not stat.S_ISREG(st[2]) or path.lstat().st_nlink == 1, "hard-linked evidence entry")
+    return tree
+
+
+def _download_identity(path):
+    path = Path(path).absolute()
+    parent = _directory(path.parent)
+    _no_mounts(path)
+    crc = google_crc32c.Checksum()
+    with _regular(parent, path.name) as (source, before):
+        require(before.st_nlink == 1 and not os.path.ismount(path), "linked/mounted download")
+        sha, size = hashlib.sha256(), 0
+        while chunk := source.read(CHUNK):
+            sha.update(chunk)
+            crc.update(chunk)
+            size += len(chunk)
+    require(size == before.st_size, "download changed")
+    return {"sha256": sha.hexdigest(), "byteSize": size, "crc32c": base64.b64encode(crc.digest()).decode()}
+
+
+def validate_retirement(job_root, package, *, job, signature, solver):
+    """Read-only validation inside retirement's execute/publication/submission locks.
+
+    The driver owns DB authority and generation-pinned cloud downloads. Native
+    code rechecks BOTH downloads, the complete restored envelope and exact local
+    originals. Paths and restore times are deliberately absent from the returned
+    binding so a second fresh post-ack restore produces the same preview plan.
+    """
+    binding = retirement_binding(package, job=job, signature=signature, solver=solver)
+    r, readback = binding["registration"], package["readback"]
+    root = _directory(job_root)
+    _no_mounts(root)
+    for name in ("archivePath", "proofPath", "restoreDirectory"):
+        path = Path(readback[name]).absolute()
+        require(not path.is_relative_to(root) and all(p.name != job for p in (path, *path.parents)),
+                "cloud readback must remain outside the solver job")
+    proof_path = Path(readback["proofPath"]).absolute()
+    proof_raw = _read(_directory(proof_path.parent), proof_path.name)
+    require(_download_identity(proof_path) == {"sha256": r["proofSha256"], "byteSize": r["proofByteSize"],
+                                             "crc32c": r["proofObject"]["crc32c"]}, "proof download differs")
+    require(hashlib.sha256(proof_raw).hexdigest() == r["proofSha256"], "detached proof changed while reading")
+    proof = _json(proof_raw)
+    require(_download_identity(readback["archivePath"]) == {k: r["object"][k] for k in ("sha256", "byteSize", "crc32c")},
+            "envelope download differs")
+    receipt = verify(readback["archivePath"], proof, readback["restoreDirectory"], existing_restore=True)
+    require(receipt["restoredMemberCount"] == r["verification"]["restoredMemberCount"]
+            and receipt["verificationMode"] == r["verification"]["mode"]
+            and proof["archive"]["sha256"] == r["object"]["sha256"]
+            and proof["archive"]["byteSize"] == r["object"]["byteSize"]
+            and proof["packageMemberSetSha256"] == r["packageMemberSetSha256"]
+            and len(proof["packageMembers"]) == r["packageMemberCount"]
+            and proof["report"]["scope"] == r["scope"], "restored registration differs")
+    scope = r["scope"]
+    require(_read(root, HOLD) == canonical({"schemaVersion": 1, "preservationKind": KIND,
+                                          "scope": scope, "cleanupAuthorized": False}), "bound retention hold differs")
+    evidence = _directory(root / scope["evidencePath"])
+    before = _retirement_tree(evidence)
+    manifest_raw = _read(evidence, MANIFEST)
+    expected = _members(manifest_raw)
+    originals = proof["report"]["sourceArchives"]
+    require(len(originals) == 1 and TMP.fullmatch(originals[0]["path"]), "interrupted original differs")
+    original = originals[0]["path"]
+    require({p for p, st in before.items() if stat.S_ISREG(st[2])} == {MANIFEST, original, *(row["path"] for row in expected)},
+            "local interrupted file set differs")
+    require(_row(MANIFEST, manifest_raw)["sha256"] == r["originalManifestSha256"]
+            and len(manifest_raw) == r["originalManifestByteSize"]
+            and len(expected) == r["declaredMemberCount"]
+            and _member_set(expected) == r["declaredMemberSetSha256"], "local manifest differs")
+    for row in expected:
+        require(_identity(evidence, row["path"]) == row, "local raw member differs")
+    original_row = _identity(evidence, original)
+    require(original_row["sha256"] == r["truncatedOriginalSha256"]
+            and original_row["byteSize"] == r["truncatedOriginalByteSize"], "local truncated original differs")
+    with _regular(evidence, original) as (source, _):
+        readable, _ = _decode(source, interrupted=True)
+    require(proof["report"] == _report(scope, manifest_raw, expected, original_row, readable), "local forensic proof differs")
+    manifest = _json(manifest_raw)
+    request, state = _json(_read(root, "request.json")), _json(_read(root, "status.json"))
+    angles = request["aoa"]["angles"]
+    index = scope["deliveredAngleCount"]
+    require(type(angles) is list and len(angles) == scope["requestedAngleCount"]
+            and all(type(a) in (int, float) and -180 <= a <= 180 for a in angles)
+            and len(set(angles)) == len(angles) and angles[index] == r["interruptedAoaDeg"] == manifest["aoaDeg"],
+            "requested/interrupted angles differ")
+    case = f"/data/airfoilfoam/jobs/{job}/cases/c2_u166"
+    require(manifest["casePath"] == case and manifest["postPath"] == case + f"/transient_a{index}"
+            and manifest["methodKey"] == "openfoam.urans"
+            and not any((manifest.get("media") or {}).get(k) for k in ("instantaneous", "mean", "video", "requestedFields")),
+            "interrupted solver/media differs")
+    require(request["execution_id"] == job and state["job_id"] == job and state["state"] == "failed"
+            and state["active_pids"] == [] and type(state["completed_cases"]) is int
+            and state["completed_cases"] == index and type(state["total_cases"]) is int
+            and state["total_cases"] == len(angles), "local interrupted job differs")
+    require(_retirement_tree(evidence) == before, "local evidence changed during validation")
+    return {**binding, "originalTmpPath": scope["evidencePath"] + "/" + original}
 
 
 def main():

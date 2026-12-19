@@ -104,9 +104,41 @@ def released_child_sql(ref):
              AND ({settled}) IS NOT TRUE)"""
 
 
-def locked_sql(pairs, hub):
+def forensic_codec():
+    path = Path(__file__).with_name("hz_cancelled_forensic.py")
+    source = path.read_bytes()
+    require(hashlib.sha256(source).hexdigest() == FORENSIC_SHA, "forensic codec changed")
+    namespace = {"__name__": "hz_native_forensic", "__file__": str(path)}
+    exec(compile(source, str(path), "exec"), namespace)
+    return namespace
+
+
+FORENSIC_SHA = "5d01aaa98ef163d8f5911b4b713cd0ab17aebd1da851fde0765cf49f9c4e215d"
+
+
+def interrupted_binding(pairs, package):
+    pairs = roster(pairs)
+    require(len(pairs) == 1, "interrupted retirement requires one exact assignment")
+    job, signature = pairs[0]
+    binding = forensic_codec()["retirement_binding"](package, job=job, signature=signature, solver=N["SOLVER"])
+    r = binding["registration"]
+    require(r["dispatchEpochId"] == N["CURRENT"] and r["dispatchGenerationId"] == GENERATION,
+            "interrupted assignment epoch/generation differs")
+    return binding
+
+
+def interrupted_plan(binding):
+    r = binding["registration"]
+    return {"acknowledgementId": binding["acknowledgementId"],
+            "acknowledgementSha256": binding["acknowledgementSha256"], "scope": r["scope"],
+            "proofSha256": r["proofSha256"], "proofObject": r["proofObject"], "object": r["object"],
+            "originalTmpPath": binding["originalTmpPath"]}
+
+
+def locked_sql(pairs, hub, *, interrupted_package=None):
     # Terminal jobs are allowed to keep their already delivered attempts.
     # An expired/cancelled promise alone is never permission to discard work.
+    interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
     if hub:
         joins = """JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id
             JOIN sync_sweep_promises p ON p.id=d.promise_id"""
@@ -145,10 +177,19 @@ def locked_sql(pairs, hub):
             AND NOT EXISTS (SELECT FROM progressive_worker_archive_reclaims t WHERE t.sim_job_id=j.id AND
                 (t.completed_at IS NULL OR t.claim_expires_at>now()))"""
     ref = "o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'"
+    count_guard = "j.completed_cases>0"
+    if interrupted is not None:
+        r = interrupted["registration"]
+        # Every ordinary live/checkpoint/result/media guard below still applies.
+        # Zero is admitted only for this exact acknowledged unpublished package.
+        count_guard = (f"j.completed_cases={r['deliveredCaseCount']} AND j.id='{r['simJobId']}' "
+                       f"AND c.signature='{r['dispatchSignature']}' AND p.id='{r['promiseId']}' "
+                       "AND p.status='cancelled' AND j.engine_state='failed' "
+                       + ("AND j.status='failed'" if hub else "AND j.status='cancelled'"))
     return f"""WITH chosen(id,signature) AS {selection(pairs)}
         SELECT j.id,j.engine_state,j.completed_cases,p.id,
             COALESCE(j.strip_report->'closedProgressiveSiblingFiles', 'null'::jsonb) FROM chosen c JOIN sim_jobs j ON j.id=c.id {joins}
-        WHERE {status} AND {role} AND j.engine_job_id=j.id::text AND j.completed_cases>0
+        WHERE {status} AND {role} AND j.engine_job_id=j.id::text AND {count_guard}
         AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL AND j.ingest_lease_token IS NULL
         AND p.registered_solver_id='{N["SOLVER"]}' AND p.status IN ('cancelled','expired')
         AND NOT EXISTS (SELECT FROM sim_jobs o WHERE o.id<>j.id AND o.engine_job_id=j.id::text)
@@ -301,12 +342,19 @@ def complete_inventory(points, count, hub):
             and (hub or len({p["remote"] for p in points}) == count))
 
 
-def snapshot(query, pairs, hub):
+def snapshot(query, pairs, hub, *, interrupted_package=None):
     held = {}
     ready = {}
-    for line in query(locked_sql(pairs, hub)):
+    interrupted = interrupted_binding(pairs, interrupted_package) if interrupted_package is not None else None
+    for line in query(locked_sql(pairs, hub, interrupted_package=interrupted_package)):
         job, engine, count, promise, sibling = line.split("|", 4)
-        require(job not in ready and 0 < int(count) <= 64, "unexpected execution")
+        require(job not in ready and (0 < int(count) <= 64 or
+                (interrupted is not None and job == interrupted["registration"]["simJobId"]
+                 and int(count) == interrupted["registration"]["deliveredCaseCount"] == 0)), "unexpected execution")
+        if interrupted is not None:
+            r = interrupted["registration"]
+            require(engine == "failed" and int(count) == r["deliveredCaseCount"] and promise == r["promiseId"],
+                    "interrupted database scope differs")
         ready[job] = [engine, int(count), promise, [], json.loads(sibling)]
     for j, _ in pairs:
         if j not in ready:
@@ -642,7 +690,7 @@ def interrupted_angle(root, folders, points, state):
             "archive": archive, "bytes": size, "tar": tar, "members": count}
 
 
-def inventory(root, directories, created_publication=None, interrupted_bundle=None):
+def inventory(root, directories, created_publication=None, interrupted_bundle=None, *, quarantined_paths=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -657,7 +705,7 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                 if created_publication is not None and directory == root and name == ".publication.lock":
                     require(publication_identity(st) == created_publication, "publication lock changed")
                     continue
-                require(path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
+                require((quarantined_paths is not None and path in quarantined_paths) or path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
                                       r"\.(?:png|webp|mp4|mov|avi|mkv|vtu|vtk|vti|vtp)$)", name, re.I),
                         "local archive, diagnostic or media")
                 if name == "evidence_manifest.json":
@@ -665,6 +713,9 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                 fingerprint.update(encode([str(path.relative_to(root)), st.st_dev, st.st_ino,
                                            st.st_size, st.st_mtime_ns, st.st_ctime_ns]).encode())
                 require(st.st_dev == root_device, "foreign mount")
+                if quarantined_paths is not None:
+                    require(not stat.S_ISLNK(st.st_mode)
+                            and (not stat.S_ISREG(st.st_mode) or st.st_nlink == 1), "linked or mounted quarantine workspace")
                 if stat.S_ISLNK(st.st_mode):
                     require(name in ("polyMesh", "uniform") and st.st_nlink == 1, "unknown link")
                     raw = Path(os.readlink(path))
@@ -693,6 +744,8 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                             continue
                     total += st.st_blocks * 512
     root_device = root.lstat().st_dev
+    if quarantined_paths is not None:
+        forensic_codec()["_no_mounts"](root)
     classify(root)
     require(seen == directories, "additional evidence directory")
     require(all(count == key[2] for key, count in links.items()), "shared continuation files")
@@ -733,9 +786,26 @@ def publication_identity(value):
     return [value.st_dev, value.st_ino, value.st_ctime_ns, value.st_mtime_ns]
 
 
-def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False):
+def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False,
+           *, interrupted_package=None, assignment_signature=None):
+    """Preview/apply local retirement; caller retains the existing DB/live leases.
+
+    The internal interrupted_package opt-in is the codec's exact acknowledgement
+    plus post-ack readback. Supply the immutable assignment_signature separately.
+    Preview uses apply=False, expected=None; apply uses apply=True and the exact
+    preview["plan"] after a fresh second restore. Do not wrap this call in the
+    codec's locked_job: this function owns submission/execute/publication locks.
+    No DB or cloud writes, generic hold release, or evidence edits occur here.
+    """
     require(UUID.fullmatch(job) and job not in live and engine in ("cancelled", "failed"),
             "invalid or active execution")
+    interrupted = None
+    codec = None
+    if interrupted_package is not None:
+        require(not allow_interrupted and sibling is None and engine == "failed", "interrupted retirement ownership")
+        interrupted = interrupted_binding([[job, assignment_signature]], interrupted_package)
+        require(len(points) == interrupted["registration"]["deliveredCaseCount"], "interrupted delivered count differs")
+        codec = forensic_codec()
     root, sub = position(volume, job)
     stage, journal = sub / STAGE, sub / JOURNAL
     with contextlib.ExitStack() as locks:
@@ -745,10 +815,18 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
         if engine == "cancelled":
             require(read(sub / ".submission-cancelled.json", job)["state"] == "cancelled", "cancellation missing")
         current = None
+        detached_here = False
         created_publication = None
         if os.path.lexists(journal):
             current = json.loads(checked_bytes(journal, 8192))
+            require(("interruptedPackage" in current) == (interrupted is not None), "pending quarantine authority differs")
+            if interrupted is not None:
+                require(current["interruptedPackage"]["acknowledgementSha256"] == interrupted["acknowledgementSha256"],
+                        "pending quarantine acknowledgement differs")
             created_publication = current.pop("createdPublicationLock", None)
+            if interrupted is not None:
+                require(current["plan"] == digest({k: v for k, v in current.items() if k != "plan"}),
+                        "quarantine journal digest differs")
             require(current["job"] == job and current["authority"] == source and current["basis"] == RELEASE,
                     "different pending retirement")
         if os.path.lexists(root):
@@ -783,11 +861,37 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                 require(done["plan"] == sibling["planSha256"] and done["files"] == sibling["files"]
                         and done["bytes"] == sibling["bytes"] and done["preservedSolver"] == sibling["preservedSolver"]
                         and "linkedContinuation" not in done["preservedSolver"], "changed sibling proof")
+            if interrupted is not None:
+                extra.add(codec["HOLD"])
             require(set(os.listdir(root)) <= extra | {"cases", "meshes", "cancelled", ".execute.lock", ".execution-owner.json",
                     ".publication.lock", ".stripped.json", "request.json", "runtime.json", "status.json", "result.json",
                     "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
                     "closed_progressive_duplicate_files.intent.json"}, "unknown top-level source")
+            # Generic retirement never borrows quarantine authority.
+            require(not os.path.lexists(root / "hz_cancelled_forensic.retention-hold.json") or interrupted is not None,
+                    "forensic retention hold requires exact interrupted authority")
+            if interrupted is not None:
+                require(set(os.listdir(root / "cases")) == {"c2_u166"}, "foreign interrupted case")
+                require(not extra - {codec["HOLD"]} and not any(os.path.lexists(root / name) for name in (
+                        "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
+                        "closed_progressive_duplicate_files.intent.json")), "protected interrupted workspace")
             folders = scientific(root, engine, points)
+            quarantine = None
+            quarantine_paths = None
+            if interrupted is not None:
+                bound = codec["validate_retirement"](root, interrupted_package, job=job,
+                        signature=assignment_signature, solver=N["SOLVER"])
+                quarantine = interrupted_plan(bound)
+                r = bound["registration"]
+                request = read(root / "request.json", job)
+                angles = request["aoa"]["angles"]
+                count = r["deliveredCaseCount"]
+                require(set(points) == {("c2_u166", a) for a in angles[:count]}
+                        and all(p["method"] == "openfoam.urans" for p in points.values())
+                        and folders == {root / f"cases/c2_u166/a{i}/evidence" for i in range(count)},
+                        "prior delivered interrupted scope differs")
+                folders.add(root / r["scopeCasesPath"])
+                quarantine_paths = {root / codec["HOLD"], root / bound["originalTmpPath"]}
             abort = None
             bundle = None
             if allow_interrupted:
@@ -797,7 +901,9 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     last = root / "cases" / abort["case"] / ("a" + str(abort["index"])) / "evidence"
                     folders.add(last)
                     bundle = last / "engine_evidence.tar.zst"
-            plan = inventory(root, folders, created_publication, bundle)
+            plan = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths)
+            if quarantine is not None:
+                plan["interruptedPackage"] = quarantine
             if abort:
                 plan["unpublishedCancelledAngle"] = abort
             info = {"version": 1, "basis": RELEASE, "job": job, "authority": source, **plan}
@@ -835,6 +941,7 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                 save_journal(journal, saved)
             verify_locks(root)
             N["detach"](root, stage)
+            detached_here = True
             require(os.path.samestat(owner, stage.lstat()), "detached owner")
             verify_locks(stage)
         require(current is not None, "absent or previously retired")
@@ -842,8 +949,29 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             return current
         require(current["plan"] == expected and not os.path.lexists(root) and lease(), "changed retirement")
         if os.path.lexists(stage):
+            if interrupted is not None and not detached_here:
+                # A fresh call must authenticate a detached stage again. A stage
+                # detached by THIS call retains its already checked native locks.
+                # Partially unlinked forensic stages remain held for diagnosis.
+                stage_owner = stage.lstat()
+                stage_locks = {}
+                for name in (".execute.lock", ".publication.lock"):
+                    locks.enter_context(N["locked"](stage / name))
+                    stage_locks[name] = lock_stat(stage / name)
+                bound = codec["validate_retirement"](stage, interrupted_package, job=job,
+                        signature=assignment_signature, solver=N["SOLVER"])
+                require(interrupted_plan(bound) == current["interruptedPackage"], "detached quarantine differs")
+                folder_set = {p.parent for p in stage.glob("cases/*/*/evidence/evidence_manifest.json")}
+                actual = inventory(stage, folder_set, created_publication,
+                        quarantined_paths={stage / codec["HOLD"], stage / bound["originalTmpPath"]})
+                require(all(actual[k] == current[k] for k in actual), "detached workspace changed")
+                require(os.path.samestat(stage_owner, stage.lstat()) and all(
+                        os.path.samestat(before, lock_stat(stage / name)) for name, before in stage_locks.items()),
+                        "detached quarantine lock/owner changed")
             require(stage.resolve(strict=True) == stage and stage.is_dir() and
                     stage.stat().st_dev == sub.stat().st_dev and shutil.rmtree.avoids_symlink_attacks, "unsafe stage")
+            if interrupted is not None:
+                require(lease(), "lost worker ownership before quarantine unlink")
             shutil.rmtree(stage)
             N["sync_directory"](sub)
         require(not os.path.lexists(root) and not os.path.lexists(stage), "workspace remains")
