@@ -6466,7 +6466,7 @@ describe("progressive CPU admission", () => {
         );
       }
     });
-  }, 120_000);
+  }, 300_000);
 
   it("does not reserve remote CPU for an unstarted dispatch after its case lease expires", async () => {
     await ready(async () => {

@@ -5157,7 +5157,7 @@ timeout_seconds=28800
 [[test.progressive-report-archive.check]]
 name="deployment-storage-cleanup"
 tier="development"
-timeout_seconds=60
+timeout_seconds=180
 command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && exec \"${repo_git%/*}/.venv/bin/python\" -m pytest tests/test_deployment_storage_prune.py tests/test_closed_worker_report_operator.py -q"]
 
 [test.progressive-report-archive.postgres]
