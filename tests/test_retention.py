@@ -12002,6 +12002,17 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed(monkeypatch)
         "progressive_cfd_evidence_reuses",
     ):
         assert required in sql
+    for required in (
+        "target_work AS MATERIALIZED",
+        "target_units AS MATERIALIZED",
+        "target_cfd_attempts AS MATERIALIZED",
+        "target_media_repair_ids AS MATERIALIZED",
+        "generation_units AS MATERIALIZED",
+        "generation_cfd_attempts AS MATERIALIZED",
+        "CROSS JOIN LATERAL",
+    ):
+        assert required in sql
+    assert "WHERE (m.result_id IN (SELECT id FROM proof_results)" not in sql
     signed_jobs = [*jobs[:60], module["HELD_JOB"]]
     pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate(signed_jobs)]
     for generated in (sql, module["hub_scope_sql"](pairs)):
@@ -12036,6 +12047,55 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed(monkeypatch)
         monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
         with pytest.raises(ValueError, match=message):
             module["controller"]([])
+
+
+def test_fast_v2_database_pipe_failure_reports_sanitized_stderr(monkeypatch):
+    import runpy
+    from types import SimpleNamespace
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                               "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+
+    class ClosedInput:
+        def write(self, _):
+            raise BrokenPipeError("pipe closed")
+
+        def close(self):
+            return None
+
+    class ClosedDatabase:
+        def __init__(self):
+            self.stdin = ClosedInput()
+            self.stdout = io.StringIO()
+            self.stderr = io.StringIO(
+                "psql: ERROR: canceling statement due to statement timeout "
+                "password=super-secret /private/operator/diagnostic"
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def wait(self, timeout=None):
+            return 1
+
+    op = module["controller"].__globals__
+    monkeypatch.setitem(op, "subprocess", SimpleNamespace(
+        Popen=lambda *args, **kwargs: ClosedDatabase(),
+        PIPE=object(),
+        TimeoutExpired=TimeoutError,
+    ))
+    with pytest.raises(ValueError) as error:
+        with module["database"](False):
+            pass
+    message = str(error.value)
+    assert "database check pipe closed" in message
+    assert "statement timeout" in message
+    assert "super-secret" not in message
+    assert "/private/operator/diagnostic" not in message
+    assert "BrokenPipeError" not in message
 
 
 def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_replays(
