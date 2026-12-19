@@ -2600,6 +2600,11 @@ def test_closed_progressive_exact_duplicates_require_whole_job_proof(tmp_path, m
     lines = sorted(f"{'mesh' if a['kind'] == 'mesh_evidence' else a['kind']}\tjobs/{job}/cases/foil/{a['path']}\t{a['byte_size']}\t{a['sha256']}" for a in all_artifacts)
     declared_frame = refused([{**proofs[0], "catalogSha256": sha("\n".join(lines).encode())}, proofs[1]])
     assert "outside authenticated bundle" in declared_frame
+    assert declared_frame.startswith("registered-frame-protection-gap:")
+    assert json.loads(declared_frame.split("; ", 1)[1]) == {
+        "version": 1, "artifacts": 1, "byteSize": 3,
+        "kinds": {"frame_image": 1}, "reasons": {"missing-from-manifest": 1},
+    }
     _write_json(root / "result.json", {"job_id": job, "state": "completed", "polars": [{"points": points}]})
     plan = request()
     assert plan["state"] == "planned" and plan["files"] == len(duplicates)

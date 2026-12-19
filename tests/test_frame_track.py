@@ -4293,27 +4293,40 @@ def test_frame_artifacts_carry_field_and_index_and_tar_excludes_frames(tmp_path)
     frame volume; frames ship as individual artifacts)."""
     import tarfile as _tarfile
     import zstandard as _zstandard
+    import hashlib
 
-    case_dir = tmp_path / "case"
+    from airfoilfoam.closed_progressive_retention import _checked_point_manifest
+    from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+    from airfoilfoam.retention import JobRetentionRefused
+
+    job = "54d6ee02-397a-4ffb-9778-9f2d5947c95e"
+    root = tmp_path / "jobs" / job
+    case_dir = root / "cases" / "foil"
     (case_dir / "system").mkdir(parents=True)
     (case_dir / "system" / "controlDict").write_text("application pimpleFoam;\n")
-    frames = case_dir / "frames" / "vorticity"
+    post_dir = case_dir / "transient_a0"
+    post_dir.mkdir()
+    frames = case_dir / "a0" / "frames" / "vorticity"
     frames.mkdir(parents=True)
     (frames / "f0007.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
     outcome = CaseOutcome(
-        spec=CaseSpec(chord=1.0, speed=10.0, aoa_deg=12.0), reynolds=666_666, unsteady=True
+        spec=CaseSpec(chord=1.0, speed=10.0, aoa_deg=12.0), reynolds=666_666, unsteady=True,
+        method_key="openfoam.urans",
     )
 
-    _archive_case_evidence(case_dir, case_dir, outcome)
+    _archive_case_evidence(case_dir, post_dir, outcome, image_subdir="a0")
 
     frame_artifacts = [a for a in outcome.evidence_artifacts if a.kind == FRAME_IMAGE_ARTIFACT_KIND]
     assert len(frame_artifacts) == 1
     art = frame_artifacts[0]
     assert art.field == "vorticity"
     assert art.metadata["frameIndex"] == 7
-    manifest = json.loads((case_dir / "evidence" / "evidence_manifest.json").read_text())
+    evidence = case_dir / "a0" / "evidence"
+    raw = (evidence / "evidence_manifest.json").read_bytes()
+    manifest = json.loads(raw)
     assert manifest["bundleExcludes"] == ["frames"]
-    with (case_dir / "evidence" / "engine_evidence.tar.zst").open("rb") as compressed:
+    archive = evidence / "engine_evidence.tar.zst"
+    with archive.open("rb") as compressed:
         with _zstandard.ZstdDecompressor().stream_reader(
             compressed, read_across_frames=True
         ) as raw_tar:
@@ -4322,3 +4335,31 @@ def test_frame_artifacts_carry_field_and_index_and_tar_excludes_frames(tmp_path)
     assert not any(n == "frames" or n.startswith("frames/") for n in names)
     # The manifest itself still ships in the bundle.
     assert "evidence_manifest.json" in names
+    # This archive is complete for its declared exclusions, yet it cannot
+    # restore the registered frame. Classify that protection gap distinctly
+    # from a missing declaration or changed registered bytes; never unlink.
+    record, _ = verify_local_archive_manifest_members(archive, expected_manifest=raw)
+    relative = Path("cases/foil/a0/evidence")
+    before = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    for reason in ("excluded-from-bundle", "missing-from-manifest", "identity-mismatch"):
+        reported = set()
+        for artifact in outcome.evidence_artifacts:
+            name = Path(artifact.path).relative_to("a0/evidence").as_posix()
+            digest = artifact.sha256
+            if artifact.kind == FRAME_IMAGE_ARTIFACT_KIND:
+                if reason == "missing-from-manifest":
+                    name = name.replace("f0007.png", "f0008.png")
+                elif reason == "identity-mismatch":
+                    digest = "f" * 64
+            reported.add((artifact.kind, name, artifact.byte_size, digest))
+        catalog = sorted(f"{'mesh' if kind == 'mesh_evidence' else kind}\tjobs/{job}/{relative.as_posix()}/{name}\t{size}\t{digest}"
+                         for kind, name, size, digest in reported)
+        proof = {"regime": "urans", "manifestSha256": hashlib.sha256(raw).hexdigest(),
+                 "catalogSha256": hashlib.sha256("\n".join(catalog).encode()).hexdigest()}
+        with pytest.raises(JobRetentionRefused, match="^registered-frame-protection-gap:") as held:
+            _checked_point_manifest(root, relative, proof, reported, {}, raw, record.stored_size, record.stored_sha256)
+        assert json.loads(str(held.value).split("; ", 1)[1]) == {
+            "version": 1, "artifacts": 1, "byteSize": art.byte_size,
+            "kinds": {"frame_image": 1}, "reasons": {reason: 1},
+        }
+        assert {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before

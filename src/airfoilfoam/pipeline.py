@@ -8411,7 +8411,9 @@ def _archive_case_evidence(
         _copy_tree_files(time_dir, time_dir_root / time_dir.name, entries, "time_directory", manifest_base=evidence_dir)
 
     # frame_track PNG sequence (contract: frames/{field}/f{i04}.png under the
-    # case dir) ships inside the evidence bundle with the pinned artifact kind.
+    # case dir) is registered with its pinned artifact kind. The manifest below
+    # excludes these PNGs from the tar: its receipt alone cannot authorize
+    # removing their original files or retiring their worker directory.
     frames_src = (case_dir / image_subdir / "frames") if image_subdir else (case_dir / "frames")
     _copy_tree_files(frames_src, evidence_dir / "frames", entries, FRAME_IMAGE_ARTIFACT_KIND, manifest_base=evidence_dir)
 
