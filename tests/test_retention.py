@@ -6278,7 +6278,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
             row[key]["sourceSha256"] = source_hash(row[key]["source"])
 
     _write(root / ".execute.lock", b"")
-    _write(root / ".publication.lock", b"")
+    if not (isinstance(options, dict) and options.get("missingPublication")):
+        _write(root / ".publication.lock", b"")
     _write(fence / ".submission.lock", b"")
     for state in ("accepted", "dispatching"):
         _write_json(fence / f".submission-{state}.json", {"version": 1, "job_id": job, "state": state,
@@ -6431,7 +6432,17 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
             for artifact in attempt["evidence_artifacts"]:
                 artifact["mime_type"] = "application/json" if artifact["kind"] == "manifest" else "application/zstd"
         attempts = [PolarPoint.model_validate(attempt).model_dump(mode="json") for attempt in attempts]
-    _write_json(root / "result.json", {"job_id": job, "state": state, "polars": [{"points": attempts, "attempts": attempts}]})
+    polar_attempts = attempts
+    if legacy_count:
+        # Legacy HZ producers publish accepted points in AoA order while their
+        # retained attempts stay in the march order used by the solver.
+        by_aoa = {point["aoa_deg"]: point for point in attempts}
+        march = (0, 1, 2, -1, -2, -3, -4, -5)
+        ordered_aoas = [aoa for aoa in march if aoa in by_aoa]
+        ordered_aoas.extend(point["aoa_deg"] for point in attempts if point["aoa_deg"] not in ordered_aoas)
+        polar_attempts = [by_aoa[aoa] for aoa in ordered_aoas]
+    _write_json(root / "result.json", {"job_id": job, "state": state,
+                "polars": [{"points": attempts, "attempts": polar_attempts}]})
     if legacy_rans or legacy_count or cancelled_partial:
         # The old generic cleanup removed case state, without creating an
         # ordinary point-by-point working-file receipt. Keep that distinction;
@@ -6798,6 +6809,10 @@ def test_worker_retirement_explicit_legacy_rans_uses_actual_inventory_and_keeps_
     assert len(state.originals) == count * 8 and not state.scaled
     assert not (state.root / ".stripped.json").exists()
     assert not any(state.root.glob("closed_progressive_*"))
+    if count == 8:
+        result = json.loads((state.root / "result.json").read_bytes())
+        assert [point["aoa_deg"] for point in result["polars"][0]["points"]] == list(range(-5, 3))
+        assert [point["aoa_deg"] for point in result["polars"][0]["attempts"]] == [0, 1, 2, -1, -2, -3, -4, -5]
     original = {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
     fences = {p.name: p.read_bytes() for p in state.fence.iterdir()}
     ordinary = deepcopy(state.packet)
@@ -6816,9 +6831,23 @@ def test_worker_retirement_explicit_legacy_rans_uses_actual_inventory_and_keeps_
     assert all(p.is_file() for p in state.archive_paths)
 
 
+@pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 8, "missingPublication": True}], indirect=True)
+def test_worker_retirement_legacy_rans_holds_old_roots_without_a_publication_lock(worker_retirement_job):
+    state = worker_retirement_job
+    before = {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
+    result = state.call()
+    assert "refused" in result, result
+    assert before == {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
+    assert not (state.root / ".publication.lock").exists()
+    assert not (state.fence / ".retirement-intent").exists()
+    assert not (state.fence / ".retiring").exists()
+
+
 @pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 8}], indirect=True)
 @pytest.mark.parametrize("fault", ["original", "initializer", "unknown-dictionary", "scaled", "missing-attempt",
-    "failed-attempt", "false-urans", "missing-read", "missing-original-receipt", "science", "owner", "stale-read"])
+    "failed-attempt", "false-urans", "missing-read", "missing-original-receipt", "science", "owner", "stale-read",
+    "duplicate-point-aoa", "duplicate-attempt-aoa", "missing-point-record", "missing-attempt-record",
+    "nonfinite-aoa", "wrong-aoa-type", "point-attempt-aoa-differ", "point-attempt-field-differ", "invalid-record-type"])
 def test_worker_retirement_legacy_rans_holds_every_unverified_survivor(worker_retirement_job, fault):
     from copy import deepcopy
     state = worker_retirement_job
@@ -6851,6 +6880,29 @@ def test_worker_retirement_legacy_rans_holds_every_unverified_survivor(worker_re
         packet["owner"]["job"][1] = "1"
     elif fault == "stale-read":
         packet["readbacks"][-1]["verifiedAt"] = "2025-01-01T00:00:00Z"
+    elif fault.startswith(("duplicate-", "missing-", "nonfinite-", "wrong-aoa", "point-attempt-", "invalid-record")):
+        path = state.root / "result.json"
+        value = json.loads(path.read_bytes())
+        polar = value["polars"][0]
+        if fault == "duplicate-point-aoa":
+            polar["points"][1]["aoa_deg"] = polar["points"][0]["aoa_deg"]
+        elif fault == "duplicate-attempt-aoa":
+            polar["attempts"][1]["aoa_deg"] = polar["attempts"][0]["aoa_deg"]
+        elif fault == "missing-point-record":
+            polar["points"].pop()
+        elif fault == "missing-attempt-record":
+            polar["attempts"].pop()
+        elif fault == "nonfinite-aoa":
+            polar["points"][0]["aoa_deg"] = float("nan")
+        elif fault == "wrong-aoa-type":
+            polar["points"][0]["aoa_deg"] = str(polar["points"][0]["aoa_deg"])
+        elif fault == "point-attempt-aoa-differ":
+            polar["points"][0]["aoa_deg"] = 42
+        elif fault == "point-attempt-field-differ":
+            polar["points"][0]["cl"] = 0.44
+        else:
+            polar["points"][0] = list(polar["points"][0].values())
+        _write_json(path, value)
     before = {p.relative_to(state.root).as_posix(): p.read_bytes() for p in state.root.rglob("*") if p.is_file()}
     for action in ("preview", "apply"):
         value = {**packet, "action": action, **({"plan": preview["plan"]} if action == "apply" else {})}
