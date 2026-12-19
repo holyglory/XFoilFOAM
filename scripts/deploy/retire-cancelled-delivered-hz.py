@@ -227,6 +227,31 @@ def diagnostic_attempt_json(a):
             f"jsonb_build_object('qualityWarnings',to_jsonb({a}.quality_warnings)))")
 
 
+def terminal_attempt_json(a, read_only=False):
+    # Keep the original compact body and expand the established short-facts
+    # protocol through its installed PostgreSQL reader, never a Python codec.
+    return diagnostic_attempt_json(a) + f""" || CASE WHEN {a}.evidence_archive_id IS NULL THEN '{{}}'::jsonb
+        ELSE jsonb_build_object('evidenceArchiveId',{a}.evidence_archive_id,
+          'evidenceStorageEventId',{a}.evidence_storage_event_id,'historyStorage',(
+          SELECT jsonb_build_object('compactText',{a}.evidence_payload::text,
+            'archive',jsonb_build_object('id',ar.id,'attempt',ar.result_attempt_id,'result',ar.result_id,
+              'job',ar.sim_job_id,'sourceSha256',ar.source_sha256,'sourceByteSize',ar.source_byte_size,
+              'bucket',ar.bucket,'key',ar.object_key,'generation',ar.generation,'crc',ar.crc32c,
+              'sha',ar.stored_sha256,'size',ar.stored_byte_size),
+            'projection',attempt_evidence_expand_projection(hp.projection,
+              jsonb_populate_record(NULL::public.attempt_evidence_archives,to_jsonb(ar))),
+            'event',jsonb_build_object('id',ev.id,'archive',ev.archive_id,'attempt',ev.result_attempt_id,
+              'action',ev.action,'completed',ev.completed))
+          FROM attempt_evidence_archives ar JOIN attempt_evidence_history_projections hp
+            ON hp.archive_id=ar.id AND hp.result_attempt_id=ar.result_attempt_id
+          JOIN attempt_evidence_storage_events ev ON ev.id={a}.evidence_storage_event_id
+            AND ev.archive_id=ar.id AND ev.result_attempt_id=ar.result_attempt_id
+          WHERE ar.id={a}.evidence_archive_id AND ar.result_attempt_id={a}.id
+            AND ar.result_id IS NOT DISTINCT FROM {a}.result_id AND ar.sim_job_id={a}.sim_job_id
+            AND ar.verified_at IS NOT NULL AND ev.completed AND ev.action='shorten'
+          {"" if read_only else "FOR SHARE OF ar,hp,ev NOWAIT"})) END"""
+
+
 def released_cell_quarantine_sql(a):
     # A released-cell warning is valid only when the exact failed attempt was
     # retained as noncurrent history after the canonical cell stayed with a
@@ -430,6 +455,20 @@ def _validate_terminal_point_shape(attempt):
             "terminal point has output or media")
 
 
+def _terminal_redundant_points(polar):
+    require(type(polar) is dict and type(polar.get("points")) is list
+            and type(polar.get("attempts")) is list, "terminal report point shape")
+    seen = set()
+    for point in polar["points"]:
+        require(type(point) is dict and point.get("converged") is False
+                and type(point.get("error")) is str and point["error"], "terminal redundant point is productive")
+        _validate_terminal_point_shape(point)
+        body = encode(point)
+        matches = [index for index, attempt in enumerate(polar["attempts"]) if encode(attempt) == body]
+        require(len(matches) == 1 and matches[0] not in seen, "terminal redundant point differs from failed attempt")
+        seen.add(matches[0])
+
+
 def _compare_terminal_db_projection(attempt, point):
     stored = point.get("attempt", {}).get("projection") if type(point.get("attempt")) is dict else None
     if stored is None:
@@ -599,9 +638,7 @@ def validate_terminal_failed_report(job, points, proof, completed, total, *, ful
     require(type(polars) is list and polars, "terminal report polars")
     attempts = []
     for polar in polars:
-        require(type(polar) is dict and type(polar.get("points")) is list
-                and not polar["points"] and type(polar.get("attempts")) is list,
-                "terminal report point shape")
+        _terminal_redundant_points(polar)
         attempts.extend(polar["attempts"])
     point_values = list(points.values()) if type(points) is dict else points
     expected = {(p["case"], p["alpha"]): p for p in point_values}
@@ -620,6 +657,76 @@ def validate_terminal_failed_report(job, points, proof, completed, total, *, ful
         _compare_terminal_db_projection(attempt, expected[key])
     require(seen == set(expected), "terminal report point membership")
     return terminal_failed_report_summary(proof)
+
+
+def terminal_rehydrated_rows(job, hub, worker, cloud, query):
+    """Restore only four proved force arrays into copies; retain both stored bodies."""
+    rows = json.loads(encode([hub, worker]))
+    entries = cloud.get("projections")
+    require(type(entries) is list and len(entries) == 2
+            and [entry.get("sourceKind") for entry in entries] == ["remote", "worker"],
+            "terminal normalized projections missing")
+    reports = cloud.get("reports")
+    require(type(reports) is list and len(reports) == 2 and same_json(reports[0], reports[1]),
+            "terminal full reports differ between hosts")
+    for row, entry in zip(rows, entries):
+        reported = {(p["case"], p["alpha"]): p for p in entry["points"]}
+        require(len(reported) == len(entry["points"]) == len(row[3])
+                and set(reported) == {(p["case"], p["alpha"]) for p in row[3]},
+                "terminal normalized projection membership")
+        for point in row[3]:
+            item = reported[(point["case"], point["alpha"])]
+            stored = point["attempt"]["projection"]
+            candidate = item["projection"]
+            if same_json(stored["evidencePayload"], candidate["evidencePayload"]):
+                continue
+            _validate_terminal_point_shape(item["point"])
+            original = stored["evidencePayload"]
+            full = candidate["evidencePayload"]
+            history = full.get("force_history")
+            require(type(original.get("force_history")) is dict and type(history) is dict
+                    and all(key not in original["force_history"] for key in ("t", "cl", "cd", "cm")),
+                    "terminal compact force arrays differ")
+            _validate_terminal_force_history(history)
+            restored = json.loads(encode(original))
+            restored["force_history"].update({key: history[key] for key in ("t", "cl", "cd", "cm")})
+            require(same_json(restored, full), "terminal compact force metadata differs")
+            storage = point["attempt"].get("historyStorage")
+            require(type(storage) is dict and type(storage.get("archive")) is dict
+                    and type(storage.get("projection")) is dict and type(storage.get("event")) is dict,
+                    "terminal force history storage proof missing")
+            ar, projection, event = storage["archive"], storage["projection"], storage["event"]
+            require(all(type(ar.get(key)) is str and UUID.fullmatch(ar[key]) for key in ("id", "attempt"))
+                    and type(ar.get("sourceSha256")) is str and SHA.fullmatch(ar["sourceSha256"])
+                    and type(ar.get("sourceByteSize")) is int and 0 < ar["sourceByteSize"] <= 33554432,
+                    "terminal force history archive identity")
+            require(ar["attempt"] == event["attempt"] == projection["attemptId"] == point["attempt"]["id"]
+                    and ar["id"] == event["archive"] == projection["archiveId"] == point["attempt"]["evidenceArchiveId"]
+                    and event["id"] == point["attempt"]["evidenceStorageEventId"]
+                    and event["action"] == "shorten" and event["completed"] is True and ar["job"] == job
+                    and ar["result"] == point.get("result", point["rid"])
+                    and type(projection["version"]) is int and projection["version"] == 1
+                    and projection["sourceSha256"] == ar["sourceSha256"]
+                    and projection["sourceByteSize"] == ar["sourceByteSize"]
+                    and projection["removedPaths"] == [["force_history", key] for key in ("t", "cl", "cd", "cm")]
+                    and type(storage["compactText"]) is str and same_json(json.loads(storage["compactText"]), original)
+                    and hashlib.sha256(storage["compactText"].encode()).hexdigest() == projection["compactSha256"],
+                    "terminal force history storage identity differs")
+            require(query is not None, "terminal force history roundtrip unavailable")
+            # Reconstruct the exact archived PostgreSQL body, not merely its
+            # four leaves. make_projection authenticates every original fact.
+            sql = f"""WITH full_body AS (SELECT {diagnostic_json_literal(restored)} AS body)
+                SELECT coalesce(attempt_evidence_compact(body)={diagnostic_json_literal(original)}
+                  AND attempt_evidence_compact(body)::text={diagnostic_json_literal(storage['compactText'])}#>>'{{}}'
+                  AND encode(sha256(convert_to(body::text,'UTF8')),'hex')='{ar['sourceSha256']}'
+                  AND octet_length(body::text)={int(ar['sourceByteSize'])}
+                  AND attempt_evidence_make_projection(body,'{ar['attempt']}'::uuid,'{ar['id']}'::uuid)
+                    ={diagnostic_json_literal(projection)},false)::text FROM full_body"""
+            require(query(sql) == ["true"], "terminal force history exact roundtrip differs")
+            point["attempt"]["storedProjection"] = json.loads(encode(stored))
+            stored["evidencePayload"] = restored
+    compare_terminal_failed_projections(job, rows[0], rows[1], cloud)
+    return rows
 
 
 def compare_terminal_failed_projections(job, hub, worker, cloud):
@@ -777,8 +884,10 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, te
 def points_sql(pairs, hub, terminal_failed=False, *, read_only=False):
     require(not read_only or terminal_failed, "read-only discovery requires terminal failed mode")
     prefix = f"WITH chosen(id,signature) AS {selection(pairs)} "
-    attempt_projection = ", 'attempt'," + diagnostic_attempt_json("a") if terminal_failed else ""
+    attempt_projection = ", 'attempt',(" + terminal_attempt_json("a", read_only) + ")" if terminal_failed else ""
     if hub:
+        inline_history = ("a.evidence_payload->>'steady_history' IS NULL" if terminal_failed else
+            "COALESCE(a.evidence_payload->>'force_history',a.evidence_payload->>'steady_history') IS NULL")
         return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object(
             'id',a.id,'remote',r.remote_result_attempt_id,'rid',r.remote_result_id,'seq',r.sequence,
@@ -807,8 +916,7 @@ def points_sql(pairs, hub, terminal_failed=False, *, read_only=False):
         WHERE u.state='bound' AND u.bound_at IS NOT NULL AND u.verified_at IS NOT NULL
             AND u.revoked_at IS NULL AND b."verifiedAt" IS NOT NULL AND a.evidence_payload IS NOT NULL
             AND ((h.verified_at IS NOT NULL AND h.sim_job_id=a.sim_job_id) OR
-                 (a.evidence_archive_id IS NULL AND COALESCE(a.evidence_payload->>'force_history',
-                     a.evidence_payload->>'steady_history') IS NULL AND (a.evidence_payload->>'frame_track' IS NULL
+                 (a.evidence_archive_id IS NULL AND {inline_history} AND (a.evidence_payload->>'frame_track' IS NULL
                      OR a.evidence_payload#>>'{{frame_track,missing}}'='true')))
         ORDER BY a.sim_job_id,a.id {"" if read_only else "FOR SHARE OF a,u,s,b NOWAIT"}"""
     return prefix + f"""
@@ -1233,7 +1341,7 @@ console.log(JSON.stringify(output));
 
 
 TERMINAL_REPORT_CLOUD = r"""
-import {visitVerifiedSignedReportArchive,reportTextIdentity} from "@aerodb/db/progressive-report-archive";
+import {visitVerifiedSignedReportArchive,reportTextIdentity,parseReportJson,ReportJsonNumber} from "@aerodb/db/progressive-report-archive";
 import {validateProgressiveRemoteReport} from "@aerodb/db/progressive-remote-report";
 import {progressiveReportedPointSources} from "@aerodb/db/progressive-remote-report";
 import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-point-projection";
@@ -1245,6 +1353,26 @@ const bucket=process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim();
 if(!bucket || process.env.AIRFOILFOAM_DEPLOYMENT_ROLE==="remote-solver") process.exit(2);
 const output={};
 function check(ok,reason){if(!ok)throw Error(reason);}
+// Retain numeric tokens and member order when comparing redundant bodies.
+function exactBody(value) {
+  if(value instanceof ReportJsonNumber) return value.text;
+  if(Array.isArray(value)) return '['+value.map(exactBody).join(',')+']';
+  if(value!==null && typeof value==='object') return '{'+Object.entries(value)
+    .map(([k,v])=>JSON.stringify(k)+':'+exactBody(v)).join(',')+'}';
+  return JSON.stringify(value);
+}
+function redundantBodies(text) {
+  const report=parseReportJson(text);
+  for(const polar of report.result?.polars??[]) {
+    check(Array.isArray(polar.points) && Array.isArray(polar.attempts),'redundant-point');
+    const seen=new Set();
+    for(const point of polar.points) {
+      const body=exactBody(point), matches=polar.attempts.map((a,i)=>[exactBody(a),i]).filter(([a])=>a===body);
+      check(matches.length===1 && !seen.has(matches[0][1]),'redundant-point');
+      seen.add(matches[0][1]);
+    }
+  }
+}
 for(const [id,proofs] of Object.entries(groups)) {
   output[id]={checked:0,bytes:0,projections:[],reports:[],receipts:[]};
   for(const x of proofs) {
@@ -1268,6 +1396,7 @@ for(const [id,proofs] of Object.entries(groups)) {
         const validated=validateProgressiveRemoteReport(report,x.envelope);
         check(validated.contentSignature===x.contentSignature,"report");
         check(original===null,"duplicate");
+        redundantBodies(entry.reportText);
         original=report;
       },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
       check(original!==null && original.archivedReport!==true,"missing");
@@ -1283,7 +1412,7 @@ for(const [id,proofs] of Object.entries(groups)) {
       output[id].checked++;
       output[id].bytes+=a.storedByteSize;
     } catch(e) {
-      output[id].error=String(e.message).match(/^(source|identity|generation|member|report|duplicate|missing)$/)?.[0] ?? "storage";
+      output[id].error=String(e.message).match(/^(source|identity|generation|member|report|duplicate|missing|redundant-point)$/)?.[0] ?? "storage";
     }
   }
 }
@@ -1854,7 +1983,7 @@ def checked_bytes(path, limit):
         return data
 
 
-def scientific(root, state, points, terminal_failed=False):
+def scientific(root, state, points, terminal_failed=False, terminal_report=None):
     def unique_fields(items):
         value = {}
         for key, item in items:
@@ -1864,6 +1993,8 @@ def scientific(root, state, points, terminal_failed=False):
 
     data = json.loads(checked_bytes(root / "result.json", 192 * 1024**2), object_pairs_hook=unique_fields)
     require(data["job_id"] == root.name and data["state"] == state, "terminal result identity")
+    if terminal_failed and terminal_report is not None:
+        require(same_json(data, terminal_report["result"]), "terminal local result differs from signed report")
     remaining = set(points)
     directories = set()
     for polar in data["polars"]:
@@ -1872,8 +2003,10 @@ def scientific(root, state, points, terminal_failed=False):
         # no useful points. Only authenticated metadata diagnostics may use this
         # shape; ordinary evidence keeps the exact points == attempts contract.
         require(type(useful) is list and type(attempts) is list and
-                (same_json(useful, attempts) or (not useful and attempts)), "additional point data")
-        require(not terminal_failed or not useful, "terminal local published point")
+                (terminal_failed or same_json(useful, attempts) or (not useful and attempts)), "additional point data")
+        if terminal_failed:
+            _terminal_redundant_points(polar)
+            require(not useful or terminal_report is not None, "terminal redundant points lack signed original")
         for a in polar["attempts"]:
             require(type(a) is dict, "malformed scientific attempt")
             case, angle = key = (a["case_slug"], a["aoa_deg"])
@@ -1905,7 +2038,7 @@ def scientific(root, state, points, terminal_failed=False):
                         f"v{version} diagnostic local result differs")
                 continue
             if a.get("force_history") or a.get("steady_history"):
-                require(p["history"], "history not archived")
+                require(p["history"] or (terminal_failed and terminal_report is not None), "history not archived")
             artifacts = a["evidence_artifacts"]
             names = [entry["path"] for entry in artifacts if entry["kind"] == "manifest"]
             require(len(names) == 1 and re.fullmatch(r"a[0-9]+/evidence/evidence_manifest\.json", names[0]),
@@ -2261,7 +2394,8 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                 require(not extra - {codec["HOLD"]} and not any(os.path.lexists(root / name) for name in (
                         "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
                         "closed_progressive_duplicate_files.intent.json")), "protected interrupted workspace")
-            folders = scientific(root, engine, points, terminal_failed=terminal_failed)
+            folders = scientific(root, engine, points, terminal_failed=terminal_failed,
+                terminal_report=(terminal_failed_full_report or terminal_failed_proof["report"]) if terminal_failed else None)
             quarantine = None
             quarantine_paths = None
             if interrupted is not None:
@@ -3094,6 +3228,7 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
             try:
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
                 terminal_full_report = None
+                compared_hub, compared_worker = hub[job], worker[job]
                 if terminal_failed:
                     require(digest(worker[job]) == terminal_stage[job], "worker terminal authority changed")
                     require(hub[job][5]["sourceKind"] == "remote" and worker[job][5]["sourceKind"] == "worker",
@@ -3104,17 +3239,19 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
                     require(all(same_diagnostic_body(report, row[5]["report"], query)
                                 for report, row in zip(reports, (hub[job], worker[job]))),
                             "terminal compact header protocol differs")
-                    validate_terminal_failed_report(job, hub[job][3], hub[job][5], hub[job][1],
+                    compared_hub, compared_worker = terminal_rehydrated_rows(
+                        job, hub[job], worker[job], terminal_cloud[job], query)
+                    validate_terminal_failed_report(job, compared_hub[3], hub[job][5], hub[job][1],
                                                     hub[job][5]["jobTotalCases"], full_report=reports[0])
-                    validate_terminal_failed_report(job, worker[job][3], worker[job][5], worker[job][1],
+                    validate_terminal_failed_report(job, compared_worker[3], worker[job][5], worker[job][1],
                                                     worker[job][5]["jobTotalCases"], full_report=reports[1])
                     terminal_full_report = reports[1]
-                    terminal = compare_terminal_failed(job, hub[job], worker[job], terminal_cloud[job])
+                    terminal = compare_terminal_failed(job, compared_hub, compared_worker, terminal_cloud[job])
                 else:
                     terminal = None
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job],
                                 terminal_cloud.get(job) if terminal_failed else None])
-                points = compare(job, hub[job], worker[job], query)
+                points = compare(job, compared_hub, compared_worker, query)
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
                               apply, plans[job] if apply else None, worker[job][4], allow_interrupted,
                               terminal_failed_proof=worker[job][5] if terminal_failed else None,

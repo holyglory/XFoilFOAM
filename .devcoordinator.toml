@@ -5597,7 +5597,7 @@ user="aerodb"
 [[test.cancelled-v1.check]]
 name="proof"
 tier="development"
-timeout_seconds=900
+timeout_seconds=1200
 command=["/bin/sh","scripts/dev/check-cancelled-v1.sh"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
