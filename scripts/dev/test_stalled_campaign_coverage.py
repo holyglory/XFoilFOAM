@@ -1311,15 +1311,14 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
 
     archive = {check["name"]: check for check in graphs["progressive-report-archive"]["check"]}
     closed = archive["closed-job-file-verification"]
-    assert closed["case_command"][:2] == ["/bin/bash", "-c"]
-    assert 'scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -q tests/test_retention.py' in closed["case_command"][2]
-    assert '--junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"' in closed["case_command"][2]
-    assert closed["case_command"] == [
-        "/bin/bash",
-        "-c",
-        'python="$PWD/.venv/bin/python"; if [ ! -x "$python" ]; then repo_git=$(git rev-parse --path-format=absolute --git-common-dir) && python="${repo_git%/*}/.venv/bin/python"; fi && export PYTHONPATH="$PWD/src" && exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -q tests/test_retention.py --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"',
-    ]
-    assert closed["cases"] == [{"id": "isolated-retirement", "args": [], "postgres": "worker-custody"}]
+    assert closed["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "retirement"]
+    assert "cases" not in closed and "case_command" not in closed
+    runner = DRIVER.with_name("isolated-retirement.py").read_text()
+    assert 'if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py; fi' in DRIVER.with_name("check-closed-retention.sh").read_text()
+    assert 'sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",' in runner
+    assert 'sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",' in runner
+    assert 'for check in ("pg16", "locks")' in runner
+    assert 'pg_read_all_stats' in runner and 'GRANT ' not in runner
     assert closed["timeout_seconds"] == 1800
     assert closed["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
     custody = archive["closed-job-custody"]
@@ -1504,8 +1503,7 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
             "worker-custody": (["pg16", "locks"], [
                 ("native-report-prefix", "native-prefix-postgres"),
                 ("legacy-worker-custody-contention", "isolated-worker"),
-                ("legacy-custody", "isolated-custody"),
-                ("closed-job-file-verification", "isolated-retirement")]),
+                ("legacy-custody", "isolated-custody")]),
             "relation-retention": (["pg16", "jsonb"], [
                 ("legacy-report-storage", "empty-schema"),
                 ("closed-job-custody", "closed-job-api"),
