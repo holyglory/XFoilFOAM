@@ -31,10 +31,22 @@ import { assertSyncClientActive, syncRequestSignal } from "./sync-admission";
 
 const route = "/api/sync/v1/progressive-executions/:executionId/frame-images/:artifactId";
 const paramsSchema = z.object({ executionId: z.string().uuid(), artifactId: z.string().uuid() }).strict();
-const verifySchema = z.object({ sourceSha256: z.string().regex(/^[a-f0-9]{64}$/), generation: z.string().regex(/^[1-9][0-9]{0,19}$/), challengeId: z.string().uuid() }).strict();
+const emptyQuerySchema = z.object({}).strict();
+const sourceSha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+const uploadReceiptSchema = z.object({ sourceSha256: sourceSha256Schema }).strict();
+const verifySchema = z.object({ sourceSha256: sourceSha256Schema, generation: z.string().regex(/^[1-9][0-9]{0,19}$/), challengeId: z.string().uuid() }).strict();
 const prefix = "worker-frame-images/v1";
 const wireObject = (o: StoredResultMediaObject): FrameImageObject => ({ ...o, mimeType: "image/png", verifiedAt: o.verifiedAt.toISOString() });
 const storedObject = (o: FrameImageObject): StoredResultMediaObject => ({ ...o, mimeType: "image/png", verifiedAt: new Date(o.verifiedAt) });
+
+function uploadSource(req: FastifyRequest): FrameImageSource | null {
+  const params = paramsSchema.safeParse(req.params);
+  if (!params.success || !emptyQuerySchema.safeParse(req.query).success) return null;
+  try {
+    const source = parseFrameImageSourceHeader(req.headers[FRAME_IMAGE_SOURCE_HEADER]);
+    return params.data.executionId === source.executionId && params.data.artifactId === source.artifactId ? source : null;
+  } catch { return null; }
+}
 
 async function stagingSpace(byteSize: number) {
   const space = await statfs(tmpdir());
@@ -96,9 +108,32 @@ export async function registerFrameImageCustodyRoutes(
       if (!receipt) throw new FrameImageCustodyConflict("No frame image receipt");
       return receipt;
     };
+    const readReceipt = (owner: FrameImageOwner, executionId: string, artifactId: string) =>
+      readFrameImageCustody(access.db, owner, executionId, artifactId);
+    const exactReceipt = async (owner: FrameImageOwner, source: FrameImageSource) => {
+      const receipt = await readReceipt(owner, source.executionId, source.artifactId);
+      const digest = analysisContentHash(source);
+      if (!receipt || receipt.sourceSha256 !== digest || analysisContentHash(receipt.source) !== digest)
+        throw new FrameImageCustodyConflict("No acknowledgement for the exact frame image source");
+      return receipt;
+    };
+    const verifyReceipt = async (
+      req: FastifyRequest,
+      reply: FastifyReply,
+      owner: FrameImageOwner,
+      receipt: FrameImageCustodyReceipt,
+      request: z.infer<typeof verifySchema>,
+    ) => {
+      if (request.sourceSha256 !== receipt.sourceSha256 || request.generation !== receipt.object.generation)
+        throw new FrameImageCustodyConflict("Verification differs from the original acknowledgement");
+      const prepared = await prepareFrameImageCustody(access.db, owner, receipt.source);
+      const object = await withFrameRequest(req, reply, (signal) => store().verifyObject(storedObject(receipt.object), undefined, signal));
+      await locked(owner, receipt.source, prepared, async () => {});
+      return { ...receipt, object: wireObject(object), challengeId: request.challengeId };
+    };
     routes.get(route + "/receipt", { onRequest: guard("fetch") }, async (req, reply) => {
       const owner = owners.get(req); if (!owner) return;
-      if (!paramsSchema.safeParse(req.params).success || !z.object({}).strict().safeParse(req.query).success)
+      if (!paramsSchema.safeParse(req.params).success || !emptyQuerySchema.safeParse(req.query).success)
         return reply.code(400).send({ error: "An exact frame image identity is required" });
       try {
         const receipt = await existing(req, owner);
@@ -114,7 +149,7 @@ export async function registerFrameImageCustodyRoutes(
         const p = paramsSchema.parse(req.params);
         source = parseFrameImageSourceHeader(req.headers[FRAME_IMAGE_SOURCE_HEADER]);
         if (p.executionId !== source.executionId || p.artifactId !== source.artifactId ||
-            !z.object({}).strict().safeParse(req.query).success || req.headers["content-encoding"] ||
+            !emptyQuerySchema.safeParse(req.query).success || req.headers["content-encoding"] ||
             req.headers["content-length"] !== String(source.byteSize) || !(req.body instanceof Readable)) throw Error();
       } catch { return reply.code(400).send({ error: "An exact bounded frame image upload is required" }); }
       let directory: string | undefined;
@@ -141,24 +176,41 @@ export async function registerFrameImageCustodyRoutes(
       } catch (error) { return fail(reply, error); }
       finally { if (directory) await rm(directory, { recursive: true, force: true }); }
     });
+    routes.post(route + "/upload/receipt", { bodyLimit: 1024, onRequest: guard("push") }, async (req, reply) => {
+      const owner = owners.get(req); if (!owner) return;
+      const source = uploadSource(req), request = uploadReceiptSchema.safeParse(req.body);
+      if (!source || !request.success || request.data.sourceSha256 !== analysisContentHash(source))
+        return reply.code(400).send({ error: "An exact frame image upload acknowledgement is required" });
+      try {
+        const receipt = await exactReceipt(owner, source);
+        const prepared = await prepareFrameImageCustody(access.db, owner, source);
+        await locked(owner, source, prepared, async () => {});
+        return reply.send(receipt);
+      } catch (error) { return fail(reply, error); }
+    });
+    routes.post(route + "/upload/verify", { bodyLimit: 1024, onRequest: guard("push") }, async (req, reply) => {
+      const owner = owners.get(req); if (!owner) return;
+      const source = uploadSource(req), request = verifySchema.safeParse(req.body);
+      if (!source || !request.success || request.data.sourceSha256 !== analysisContentHash(source))
+        return reply.code(400).send({ error: "An exact frame image verification challenge is required" });
+      try {
+        const receipt = await exactReceipt(owner, source);
+        return reply.send(await verifyReceipt(req, reply, owner, receipt, request.data));
+      } catch (error) { return fail(reply, error); }
+    });
     routes.post(route + "/verify", { bodyLimit: 1024, onRequest: guard("fetch") }, async (req, reply) => {
       const owner = owners.get(req); if (!owner) return;
       const request = verifySchema.safeParse(req.body);
-      if (!request.success || !paramsSchema.safeParse(req.params).success || !z.object({}).strict().safeParse(req.query).success)
+      if (!request.success || !paramsSchema.safeParse(req.params).success || !emptyQuerySchema.safeParse(req.query).success)
         return reply.code(400).send({ error: "An exact frame image verification challenge is required" });
       try {
         const receipt = await existing(req, owner);
-        if (request.data.sourceSha256 !== receipt.sourceSha256 || request.data.generation !== receipt.object.generation)
-          throw new FrameImageCustodyConflict("Verification differs from the original acknowledgement");
-        const prepared = await prepareFrameImageCustody(access.db, owner, receipt.source);
-        const object = await withFrameRequest(req, reply, (signal) => store().verifyObject(storedObject(receipt.object), undefined, signal));
-        await locked(owner, receipt.source, prepared, async () => {});
-        return reply.send({ ...receipt, object: wireObject(object), challengeId: request.data.challengeId });
+        return reply.send(await verifyReceipt(req, reply, owner, receipt, request.data));
       } catch (error) { return fail(reply, error); }
     });
     routes.get(route, { onRequest: guard("fetch") }, async (req, reply) => {
       const owner = owners.get(req); if (!owner) return;
-      if (!paramsSchema.safeParse(req.params).success || !z.object({}).strict().safeParse(req.query).success)
+      if (!paramsSchema.safeParse(req.params).success || !emptyQuerySchema.safeParse(req.query).success)
         return reply.code(400).send({ error: "An exact frame image identity is required" });
       let directory: string | undefined;
       try {

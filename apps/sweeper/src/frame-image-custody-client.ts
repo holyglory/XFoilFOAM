@@ -153,10 +153,16 @@ export async function readWorkerFrameImageCustody(db: DB, source: FrameImageSour
     throw Error("Frame image acknowledgement requires the registered worker");
   frameImageSource(source);
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
-  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/receipt", {
+  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/upload/receipt", {
+    method: "POST",
     redirect: "error",
     signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]),
-    headers: { authorization: `Bearer ${owner.authToken}` },
+    headers: {
+      "x-xfoilfoam-solver-token": owner.authToken,
+      "content-type": "application/json",
+      [FRAME_IMAGE_SOURCE_HEADER]: frameImageSourceHeader(source),
+    },
+    body: JSON.stringify({ sourceSha256: analysisContentHash(source) }),
   });
   return exactReceipt(await responseReceipt(response), source);
 }
@@ -187,7 +193,7 @@ export async function putWorkerFrameImageCustody(db: DB, mediaRoot: string, exec
     const response = await fetch(custodyUrl(owner.baseUrl, source), {
       method: "PUT", redirect: "error", signal: AbortSignal.timeout(10 * 60_000),
       headers: {
-        authorization: `Bearer ${owner.authToken}`,
+        "x-xfoilfoam-solver-token": owner.authToken,
         "content-type": "image/png", "content-length": String(size),
         [FRAME_IMAGE_SOURCE_HEADER]: frameImageSourceHeader(source),
       }, body: body.stream as unknown as RequestInit["body"], duplex: "half",
@@ -213,9 +219,13 @@ export async function verifyWorkerFrameImageCustody(db: DB, prior: FrameImageCus
   const source = await workerFrameImageSource(db, prior.source.executionId, prior.source.artifactId);
   if (analysisContentHash(source) !== prior.sourceSha256) throw Error("Frame image source differs from its acknowledgement");
   const owner = await registeredWorkerArchiveOwner(db, source.executionId), challengeId = randomUUID(), started = Date.now();
-  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/verify", {
+  const response = await fetch(custodyUrl(owner.baseUrl, source) + "/upload/verify", {
     method: "POST", redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(10 * 60_000), ...(signal ? [signal] : [])]),
-    headers: { authorization: `Bearer ${owner.authToken}`, "content-type": "application/json" },
+    headers: {
+      "x-xfoilfoam-solver-token": owner.authToken,
+      "content-type": "application/json",
+      [FRAME_IMAGE_SOURCE_HEADER]: frameImageSourceHeader(source),
+    },
     body: JSON.stringify({ sourceSha256: prior.sourceSha256, generation: prior.object.generation, challengeId }),
   });
   const raw = await responseReceipt(response) as FrameImageCustodyReceipt & { challengeId: string };

@@ -23,6 +23,8 @@ import {
   type OriginalMediaCustodyReceipt,
 } from "@aerodb/core/original-media-custody";
 import {
+  FRAME_IMAGE_SOURCE_HEADER,
+  frameImageSourceHeader,
   type FrameImageCustodyReceipt,
   type FrameImageSource,
 } from "@aerodb/core/frame-image-custody";
@@ -183,6 +185,20 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
       authTokenHash: String(owner.auth_token_hash),
     };
   };
+  const frameAuthenticate = async (req: FastifyRequest, reply: FastifyReply) => {
+    const credential = req.headers["x-xfoilfoam-solver-token"];
+    const [owner] = await db.execute(sql`SELECT id,instance_id,auth_token_hash FROM registered_remote_solvers
+      WHERE id=${body.solverId}::uuid AND auth_token_hash=${sha(typeof credential === "string" ? credential : "")} AND revoked_at IS NULL`);
+    if (!owner) {
+      reply.code(401).send({ error: "invalid registered worker" });
+      return null;
+    }
+    return {
+      id: String(owner.id),
+      instanceId: String(owner.instance_id),
+      authTokenHash: String(owner.auth_token_hash),
+    };
+  };
   await registerOriginalMediaCustodyRoutes(app, {
     db,
     store: new ResultMediaObjectStore(
@@ -201,13 +217,14 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
       cloud.storage,
     ),
     permit: async (direction) => state[direction],
-    authenticate,
+    authenticate: frameAuthenticate,
   });
   registerRetentionOwnerRead(app, db, authenticate);
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
   const url = (s: OriginalMediaSource) =>
     `${base}/api/sync/v1/progressive-executions/${job}/original-media/${s.mediaId}`;
   const headers = { authorization: `Bearer ${token}` };
+  const frameHeaders = { "x-xfoilfoam-solver-token": token };
   const put = (
     s: OriginalMediaSource,
     bytes: Buffer,
@@ -246,6 +263,7 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
     state,
     url,
     headers,
+    frameHeaders,
     put,
     verify,
     envelope,
@@ -1042,6 +1060,51 @@ it("custodies frame_image originals through the separate GCS prefix and restores
         expect((await readWorkerFrameImageCustody(x.db, source)).object).toEqual(receipt.object);
         const verified = await verifyWorkerFrameImageCustody(x.db, receipt);
         expect(verified.sourceSha256).toBe(receipt.sourceSha256);
+        const frameBearerOnly = await nativeFetch(
+          `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}`,
+          {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${x.token}`,
+              "content-type": "image/png",
+              [FRAME_IMAGE_SOURCE_HEADER]: frameImageSourceHeader(source),
+            },
+            body: frameBytes,
+          },
+        );
+        expect(frameBearerOnly.status).toBe(401);
+        await frameBearerOnly.body?.cancel();
+        x.state.fetch = false;
+        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        expect((await readWorkerFrameImageCustody(x.db, source)).object).toEqual(receipt.object);
+        expect((await verifyWorkerFrameImageCustody(x.db, receipt)).sourceSha256).toBe(receipt.sourceSha256);
+        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+        const readsBeforeDeniedFetch = x.cloud.state.reads;
+        const pushOnlyReceipt = await nativeFetch(
+          `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}/receipt`,
+          { headers: x.frameHeaders },
+        );
+        expect(pushOnlyReceipt.status).toBe(403);
+        await pushOnlyReceipt.body?.cancel();
+        const pushOnlyVerify = await nativeFetch(
+          `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}/verify`,
+          {
+            method: "POST",
+            headers: { ...x.frameHeaders, "content-type": "application/json" },
+            body: JSON.stringify({ sourceSha256: receipt.sourceSha256, generation: receipt.object.generation, challengeId: randomUUID() }),
+          },
+        );
+        expect(pushOnlyVerify.status).toBe(403);
+        await pushOnlyVerify.body?.cancel();
+        const pushOnlyRestore = await nativeFetch(
+          `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}`,
+          { headers: x.frameHeaders },
+        );
+        expect(pushOnlyRestore.status).toBe(403);
+        await pushOnlyRestore.body?.cancel();
+        expect(x.cloud.state.reads).toBe(readsBeforeDeniedFetch);
+        x.state.fetch = true;
+        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
         const prepared = await prepareWorkerRetirementFrameImages(x.db, f.executionId, {
           rows: [{
             id: frameId,
@@ -1075,11 +1138,12 @@ it("custodies frame_image originals through the separate GCS prefix and restores
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
         const restored = await nativeFetch(
           `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}`,
-          { headers: x.headers },
+          { headers: x.frameHeaders },
         );
         expect(restored.status).toBe(200);
         expect(Buffer.from(await restored.arrayBuffer())).toEqual(frameBytes);
         expect(restored.headers.get("x-gcs-generation")).toBe(receipt.object.generation);
+        expect(x.cloud.pins.every((generation) => generation === x.cloud.generation)).toBe(true);
         expect([
           ...(await x.db.execute(
             sql`SELECT to_jsonb(m)::text AS row FROM result_media m WHERE m.result_attempt_id=${f.attemptId}::uuid ORDER BY m.id`,
