@@ -1,5 +1,5 @@
 import Fastify from "fastify";
-import type { FastifyRequest, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createReadStream } from "node:fs";
@@ -13,6 +13,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import { createClient, type DB } from "@aerodb/db";
@@ -39,6 +41,7 @@ import {
 import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
+import { installSyncAdmission } from "../src/sync-admission";
 
 const client = createClient({ max: 1 });
 const sha = (bytes: string | Buffer) =>
@@ -52,7 +55,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
+async function fixture(
+  f: ArchiveFixture,
+  nativeWorkerIds = false,
+  setup?: (app: FastifyInstance) => void,
+) {
   const { db, executionId: job } = f;
   const report = f.reports[1]!;
   const body = JSON.parse(report.text);
@@ -149,6 +156,7 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
   }
   const cloud = originalMediaCloudFixture();
   const app = Fastify();
+  setup?.(app);
   const state = { push: true, fetch: true };
   const authenticate = async (req: FastifyRequest, reply: FastifyReply) => {
     const header = req.headers["x-xfoilfoam-solver-token"];
@@ -287,6 +295,638 @@ async function configureWorker(
         ${original.path},${original.mimeType},${original.sha256},${original.byteSize})`);
   }
 }
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+// These rollback fixtures host worker and hub schemas in one process. A whole
+// HTTP wave owns the simulated hub role; an early response must not restore it
+// while another registered request is still in flight.
+function workerHttp(request: typeof fetch = globalThis.fetch) {
+  const nativeFetch = globalThis.fetch;
+  let active = 0;
+  let role: string | undefined;
+  vi.stubGlobal(
+    "fetch",
+    async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      if (active++ === 0) role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+      process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+      try {
+        return await request(input, init);
+      } finally {
+        if (--active === 0) process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = role;
+      }
+    },
+  );
+  process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+  return nativeFetch;
+}
+
+function retirementInventory(sources: OriginalMediaSource[]) {
+  return {
+    rows: sources.map((s) => ({
+      id: s.mediaId,
+      result_id: s.remoteResultId,
+      result_attempt_id: s.remoteAttemptId,
+      storage_key: s.path,
+      mime_type: s.mimeType,
+      sha256: s.sha256,
+      byte_size: s.byteSize,
+    })),
+    files: sources.map((s) => ({
+      path: s.path.slice(`jobs/${s.executionId}/`.length),
+      sha256: s.sha256,
+      byteSize: s.byteSize,
+    })),
+    points: sources.map((s) => ({
+      attemptId: s.remoteAttemptId,
+      resultId: s.remoteResultId,
+      pointSignature: s.pointSignature,
+    })),
+  };
+}
+
+function mediaProbe() {
+  type Request = {
+    kind: "receipt" | "verify" | "put";
+    mediaId: string;
+    peers: string[];
+  };
+  const started: Request[] = [],
+    finished: Request[] = [];
+  const active = new Set<Request>();
+  const idle: (() => void)[] = [];
+  const requests = new WeakMap<FastifyRequest, Request>();
+  const state = {
+    peak: 0,
+    refusePuts: false,
+    respond: undefined as
+      | ((
+          req: FastifyRequest,
+          reply: FastifyReply,
+          payload: string,
+        ) => Promise<string | Readable>)
+      | undefined,
+  };
+  return {
+    started,
+    finished,
+    active,
+    state,
+    idle: () =>
+      active.size
+        ? new Promise<void>((done) => idle.push(done))
+        : Promise.resolve(),
+    reset() {
+      started.length = finished.length = state.peak = 0;
+    },
+    setup(app: FastifyInstance) {
+      installSyncAdmission(app);
+      // Real admission lanes, with no fixture solver work behind these probes.
+      app.get("/api/sync/v1/status", async () => ({ probe: true }));
+      app.post(
+        "/api/sync/v1/progressive-executions/:executionId/reports",
+        async () => ({ probe: true }),
+      );
+      app.addHook("onRequest", async (req, reply) => {
+        const match = /\/original-media\/([^/]+)(?:\/(receipt|verify))?$/.exec(
+          req.url,
+        );
+        if (!match) return;
+        const request: Request = {
+          kind: (match[2] ?? "put") as Request["kind"],
+          mediaId: match[1]!,
+          peers: [...active].map((r) => r.mediaId).concat(match[1]!),
+        };
+        requests.set(req, request);
+        started.push(request);
+        active.add(request);
+        state.peak = Math.max(state.peak, active.size);
+        let closed = false;
+        const finish = () => {
+          if (closed) return;
+          closed = true;
+          finished.push(request);
+          active.delete(request);
+          if (!active.size) for (const done of idle.splice(0)) done();
+        };
+        reply.raw.once("finish", finish);
+        reply.raw.once("close", finish);
+        if (state.refusePuts && req.method === "PUT")
+          return reply.code(503).send({ error: "fixture peer pressure" });
+      });
+      app.addHook("onSend", async (req, reply, payload) => {
+        if (!requests.has(req) || !state.respond) return payload;
+        return state.respond(req, reply, String(payload));
+      });
+    },
+  };
+}
+
+it("overlaps two small original readbacks in deterministic waves while keeping signed proof and sync fairness", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const probe = mediaProbe();
+      const x = await fixture(f, true, probe.setup);
+      const root = await mkdtemp(join(tmpdir(), "original-media-overlap-"));
+      const sources = x.sources.map((s) => ({
+        ...s,
+        path: s.path.replace(
+          /\/evidence\/scaled_media\/default_v1_zoom2\/v16\//,
+          "/images/",
+        ),
+      }));
+      const release = deferred(),
+        overlapping = deferred();
+      let pending:
+        | ReturnType<typeof prepareWorkerRetirementOriginalMedia>
+        | undefined;
+      try {
+        await configureWorker(x, sources);
+        for (const [index, source] of sources.entries()) {
+          await mkdir(dirname(join(root, source.path)), { recursive: true });
+          await writeFile(join(root, source.path), x.originals.bytes[index]!);
+        }
+        const nativeFetch = workerHttp();
+        const inventory = retirementInventory(sources);
+        const run = (signal = AbortSignal.timeout(30_000)) =>
+          prepareWorkerRetirementOriginalMedia(x.db, f.executionId, {
+            ...inventory,
+            transfer: { mediaRoot: root },
+            signal,
+          });
+        const prepared = await run();
+        expect(x.cloud.state.uploads).toBe(8);
+        expect(prepared.map((p) => p.receipt.source)).toEqual(sources);
+        probe.reset();
+        let hold = false,
+          fault = "",
+          premature = false;
+        const receiptDone = new Set<string>();
+        probe.state.respond = async (req, reply, payload) => {
+          const receipt = req.url.endsWith("/receipt"),
+            verify = req.url.endsWith("/verify");
+          if (verify && receiptDone.size !== sources.length) premature = true;
+          if (
+            hold &&
+            receipt &&
+            probe.started.filter((r) => r.kind === "receipt").length === 2
+          )
+            overlapping.resolve();
+          const id = /\/original-media\/([^/]+)/.exec(req.url)![1]!;
+          const index = sources.findIndex((s) => s.mediaId === id);
+          if (hold && receipt && index < 2) await release.promise;
+          // The slow first member keeps its wave occupied after the second ends.
+          const stop = new AbortController();
+          const close = () => stop.abort();
+          reply.raw.once("close", close);
+          try {
+            await delay(index % 2 ? 80 : 120, undefined, {
+              signal: stop.signal,
+            });
+          } catch (error) {
+            if (!stop.signal.aborted) throw error;
+          } finally {
+            reply.raw.off("close", close);
+          }
+          if (receipt) receiptDone.add(id);
+          if (id !== sources[1]!.mediaId) return payload;
+          if (fault === "busy" && receipt) {
+            reply.code(503);
+            return "{}";
+          }
+          if (fault === "oversize" && receipt) return " ".repeat(16 * 1024 + 1);
+          const value = JSON.parse(payload);
+          if (fault === "identity" && receipt)
+            value.source.assignmentSignature = "f".repeat(64);
+          if (fault === "challenge" && verify) value.challengeId = randomUUID();
+          if (fault === "generation" && verify)
+            value.object.generation = "9007199254740993124";
+          if (fault === "stale" && verify)
+            value.object.verifiedAt = new Date(0).toISOString();
+          return JSON.stringify(value);
+        };
+        // Same production clients and delayed loopback endpoints, first serial,
+        // then through the helper; include its full source-inventory validation.
+        const serialStart = performance.now();
+        const serialReceipts: OriginalMediaCustodyReceipt[] = [];
+        for (const source of sources)
+          serialReceipts.push(
+            await readWorkerOriginalMediaCustody(x.db, source),
+          );
+        for (const receipt of serialReceipts)
+          await verifyWorkerOriginalMediaCustody(x.db, receipt);
+        const serialMs = performance.now() - serialStart;
+        await probe.idle();
+        probe.reset();
+        receiptDone.clear();
+        hold = true;
+        const parallelStart = performance.now();
+        pending = run();
+        await Promise.race([
+          overlapping.promise,
+          pending.then(() => {
+            throw Error("No HTTP overlap");
+          }),
+        ]);
+        expect(probe.active.size).toBe(2);
+        const traffic = await Promise.all([
+          nativeFetch(x.base + "/api/sync/v1/status"),
+          nativeFetch(
+            x.base +
+              `/api/sync/v1/progressive-executions/${f.executionId}/reports`,
+            { method: "POST" },
+          ),
+        ]);
+        for (const response of traffic) {
+          expect(response.status).toBe(200);
+          await response.json();
+        }
+        expect(probe.started).toHaveLength(2);
+        release.resolve();
+        const result = await pending;
+        const parallelMs = performance.now() - parallelStart;
+        await probe.idle();
+        hold = false;
+        expect(probe.state.peak).toBe(2);
+        expect(premature).toBe(false);
+        expect(result.map((p) => p.receipt.source)).toEqual(sources);
+        expect(result.map((p) => p.readback.sourceSha256)).toEqual(
+          prepared.map((p) => p.receipt.sourceSha256),
+        );
+        expect(new Set(result.map((p) => p.challengeId)).size).toBe(8);
+        expect(
+          result.every(
+            (p) =>
+              p.challengeId === p.readback.challengeId &&
+              p.readback.object.generation === x.cloud.generation,
+          ),
+        ).toBe(true);
+        expect(
+          probe.finished
+            .filter((r) => r.kind === "verify")
+            .slice(0, 2)
+            .map((r) => r.mediaId),
+        ).toEqual([sources[1]!.mediaId, sources[0]!.mediaId]);
+        expect(parallelMs).toBeLessThan(serialMs * 0.85);
+        console.info("original-media delayed HTTP throughput", {
+          serialMs: Math.round(serialMs),
+          parallelMs: Math.round(parallelMs),
+          peakRequests: probe.state.peak,
+        });
+        expect(x.cloud.state.uploads).toBe(8);
+        // Admission refusal, bounded body parsing, source identity, generation,
+        // freshness and challenge failures must cancel/drain the current wave.
+        for (const [mode, message, kind] of [
+          ["busy", /503/, "receipt"],
+          ["oversize", /byte limit/, "receipt"],
+          ["identity", /exact source/, "receipt"],
+          ["challenge", /challenge/, "verify"],
+          ["generation", /generation/, "verify"],
+          ["stale", /fresh readback/, "verify"],
+        ] as const) {
+          fault = mode;
+          probe.reset();
+          receiptDone.clear();
+          await expect(run()).rejects.toThrow(message);
+          await probe.idle();
+          expect(probe.started.filter((r) => r.kind === kind)).toHaveLength(2);
+          expect(probe.started.some((r) => r.kind === "put")).toBe(false);
+          if (kind === "receipt")
+            expect(probe.started.some((r) => r.kind === "verify")).toBe(false);
+          expect(probe.active.size).toBe(0);
+          expect(probe.state.peak).toBeLessThanOrEqual(2);
+        }
+        fault = "";
+        probe.reset();
+        await expect(
+          run(AbortSignal.abort(Error("already stopped"))),
+        ).rejects.toThrow("already stopped");
+        expect(probe.started).toHaveLength(0);
+        const pinned = prepared.map((p) => structuredClone(p.receipt));
+        pinned[1]!.object.generation = "9007199254740993124";
+        probe.reset();
+        await expect(
+          prepareWorkerRetirementOriginalMedia(x.db, f.executionId, {
+            rows: inventory.rows,
+            prior: pinned,
+            signal: AbortSignal.timeout(30_000),
+          }),
+        ).rejects.toThrow(/retirement authority/);
+        expect(probe.started.some((r) => r.kind === "verify")).toBe(false);
+      } finally {
+        release.resolve();
+        await pending?.catch(() => {});
+        vi.unstubAllGlobals();
+        await x.app.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 120_000);
+
+it("keeps videos, large images and PUTs exclusive, drains aborts and does not refill a blocked response body", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const probe = mediaProbe();
+      const x = await fixture(f, true, probe.setup);
+      const root = await mkdtemp(join(tmpdir(), "original-media-exclusive-"));
+      const putReady = deferred(),
+        putRelease = deferred();
+      let pending:
+        | ReturnType<typeof prepareWorkerRetirementOriginalMedia>
+        | undefined;
+      try {
+        const largePath = join(root, "large.png"),
+          videoPath = join(root, "small.mp4");
+        execFileSync(
+          "ffmpeg",
+          [
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=1280x1280:rate=1,format=rgb24",
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            "-compression_level",
+            "0",
+            largePath,
+          ],
+          { stdio: "pipe" },
+        );
+        execFileSync(
+          "ffmpeg",
+          [
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=16x16:rate=1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "mpeg4",
+            videoPath,
+          ],
+          { stdio: "pipe" },
+        );
+        const bytes = [...x.originals.bytes];
+        bytes[2] = await readFile(largePath);
+        bytes[5] = await readFile(videoPath);
+        expect(bytes[2]!.length).toBeGreaterThan(4 * 1024 ** 2);
+        const sources = x.sources.map((s, index) => ({
+          ...s,
+          path: s.path
+            .replace(
+              /\/evidence\/scaled_media\/default_v1_zoom2\/v16\//,
+              "/images/",
+            )
+            .replace(/\.png$/, index === 5 ? ".mp4" : ".png"),
+          mimeType: index === 5 ? "video/mp4" : "image/png",
+          sha256: sha(bytes[index]!),
+          byteSize: bytes[index]!.length,
+        }));
+        await configureWorker(x, sources);
+        for (const [index, source] of sources.entries()) {
+          await mkdir(dirname(join(root, source.path)), { recursive: true });
+          await writeFile(join(root, source.path), bytes[index]!);
+        }
+        workerHttp();
+        const inventory = retirementInventory(sources);
+        const run = (signal = AbortSignal.timeout(30_000)) =>
+          prepareWorkerRetirementOriginalMedia(x.db, f.executionId, {
+            ...inventory,
+            transfer: { mediaRoot: root },
+            signal,
+          });
+        let held = false;
+        probe.state.respond = async (req, _reply, payload) => {
+          if (req.method === "PUT" && !held) {
+            held = true;
+            putReady.resolve();
+            await putRelease.promise;
+          }
+          return payload;
+        };
+        const abort = new AbortController();
+        let settled = false;
+        pending = run(abort.signal);
+        void pending.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+        await Promise.race([
+          putReady.promise,
+          pending.then(() => {
+            throw Error("No PUT");
+          }),
+        ]);
+        abort.abort(Error("stop during PUT"));
+        await delay(20);
+        expect(settled).toBe(false);
+        expect(probe.started.filter((r) => r.kind === "put")).toHaveLength(1);
+        putRelease.resolve();
+        await expect(pending).rejects.toThrow("stop during PUT");
+        await probe.idle();
+        expect(x.cloud.state.uploads).toBe(1);
+        expect(probe.started.some((r) => r.kind === "verify")).toBe(false);
+        probe.reset();
+        probe.state.respond = async (_req, _reply, payload) => {
+          await delay(25);
+          return payload;
+        };
+        const result = await run();
+        await probe.idle();
+        expect(result.map((r) => r.receipt.source)).toEqual(sources);
+        expect(x.cloud.state.uploads).toBe(8);
+        expect(probe.state.peak).toBe(2);
+        const exclusive = new Set([sources[2]!.mediaId, sources[5]!.mediaId]);
+        for (const request of probe.started) {
+          if (
+            request.kind === "put" ||
+            request.peers.some((id) => exclusive.has(id))
+          )
+            expect(request.peers).toHaveLength(1);
+        }
+        for (const kind of ["receipt", "verify"] as const)
+          expect(
+            probe.started.filter((r) => r.kind === kind).map((r) => r.mediaId),
+          ).toEqual(sources.map((s) => s.mediaId));
+        expect(x.cloud.pins.every((g) => g === x.cloud.generation)).toBe(true);
+        // An incomplete JSON response keeps the wave occupied, even after its
+        // peer finishes. Abort must close/drain it before returning to the owner.
+        for (const kind of ["receipt", "verify"] as const) {
+          const bodyReady = deferred(),
+            bodyRelease = deferred(),
+            bodyClosed = deferred(),
+            peerFinished = deferred();
+          probe.reset();
+          probe.state.respond = async (req, reply, payload) => {
+            if (
+              req.url.endsWith(`/${kind}`) &&
+              req.url.includes(sources[1]!.mediaId)
+            )
+              reply.raw.once("finish", peerFinished.resolve);
+            if (
+              !req.url.endsWith(`/${kind}`) ||
+              !req.url.includes(sources[0]!.mediaId)
+            )
+              return payload;
+            reply.removeHeader("content-length");
+            return Readable.from(
+              (async function* () {
+                const close = () => bodyClosed.resolve();
+                reply.raw.once("close", close);
+                try {
+                  yield payload.slice(0, 10);
+                  bodyReady.resolve();
+                  await Promise.race([bodyRelease.promise, bodyClosed.promise]);
+                  yield payload.slice(10);
+                } finally {
+                  reply.raw.off("close", close);
+                  bodyClosed.resolve();
+                }
+              })(),
+            );
+          };
+          const controller = new AbortController();
+          pending = run(controller.signal);
+          try {
+            await Promise.race([
+              bodyReady.promise,
+              pending.then(() => {
+                throw Error("No blocked body");
+              }),
+            ]);
+            await Promise.race([
+              peerFinished.promise,
+              pending.then(() => {
+                throw Error("No completed peer");
+              }),
+            ]);
+            expect(probe.started.filter((r) => r.kind === kind)).toHaveLength(
+              2,
+            );
+            expect(probe.active.size).toBe(1);
+            controller.abort(Error(`stop ${kind} body`));
+            await expect(pending).rejects.toThrow(`stop ${kind} body`);
+            await bodyClosed.promise;
+            await probe.idle();
+            expect(probe.active.size).toBe(0);
+            expect(probe.started.filter((r) => r.kind === kind)).toHaveLength(
+              2,
+            );
+            expect(probe.started.some((r) => r.kind === "put")).toBe(false);
+            if (kind === "receipt")
+              expect(probe.started.some((r) => r.kind === "verify")).toBe(
+                false,
+              );
+          } finally {
+            controller.abort();
+            bodyRelease.resolve();
+            await pending.catch(() => {});
+          }
+        }
+        // Every original and every row still exists; this helper grants no local
+        // destructive authority, including after partially prepared/aborted work.
+        for (const [index, source] of sources.entries())
+          expect(await readFile(join(root, source.path))).toEqual(bytes[index]);
+        const [count] = await x.db.execute(
+          sql`SELECT count(*)::int AS n FROM result_media WHERE result_attempt_id=${sources[0]!.remoteAttemptId}::uuid`,
+        );
+        expect(count!.n).toBe(8);
+      } finally {
+        putRelease.resolve();
+        await pending?.catch(() => {});
+        vi.unstubAllGlobals();
+        await x.app.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 120_000);
+
+it("reserves the byte budget before dispatch and stops after a failed PUT without challenges", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const probe = mediaProbe();
+      const x = await fixture(f, true, probe.setup);
+      const root = await mkdtemp(join(tmpdir(), "original-media-byte-budget-"));
+      try {
+        const sources = x.sources.slice(0, 2).map((s, index) => ({
+          ...s,
+          path: s.path.replace(
+            /\/evidence\/scaled_media\/default_v1_zoom2\/v16\//,
+            "/images/",
+          ),
+          byteSize: index === 1 ? 1024 ** 3 : s.byteSize,
+        }));
+        await configureWorker(x, sources);
+        const path = join(root, sources[0]!.path);
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, x.originals.bytes[0]!);
+        workerHttp();
+        const inventory = retirementInventory(sources);
+        const run = () =>
+          prepareWorkerRetirementOriginalMedia(x.db, f.executionId, {
+            ...inventory,
+            transfer: { mediaRoot: root },
+            signal: AbortSignal.timeout(30_000),
+          });
+        probe.state.refusePuts = true;
+        await expect(run()).rejects.toThrow(/503/);
+        await probe.idle();
+        expect(probe.started.filter((r) => r.kind === "put")).toHaveLength(1);
+        expect(probe.started.some((r) => r.kind === "verify")).toBe(false);
+        expect(x.cloud.state.uploads).toBe(0);
+        // Refuse the failed PUT before effects, then use the real endpoint.
+        // No GiB file is needed: its transfer budget must refuse before open.
+        probe.state.refusePuts = false;
+        probe.reset();
+        await expect(run()).rejects.toThrow(/transfer budget/);
+        await probe.idle();
+        expect(
+          probe.started.filter((r) => r.kind === "put").map((r) => r.mediaId),
+        ).toEqual([sources[0]!.mediaId]);
+        expect(probe.started.some((r) => r.kind === "verify")).toBe(false);
+        expect(x.cloud.state.uploads).toBe(1);
+        expect(x.cloud.objects.size).toBe(1);
+      } finally {
+        vi.unstubAllGlobals();
+        await x.app.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 120_000);
 
 it("keeps all eight original media separate from scaled public media, strictly replays, freshly verifies and restores without worker files", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
@@ -650,26 +1290,18 @@ it("automatically prepares only missing originals on a new ordinary APPLY, resum
         let puts = 0,
           verifies = 0,
           missingReceipt = false;
-        vi.stubGlobal(
-          "fetch",
+        workerHttp(
           async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-            const role = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
-            process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
-            try {
-              if (init?.method === "PUT") puts++;
-              if (String(input).endsWith("/verify")) verifies++;
-              if (missingReceipt && String(input).endsWith("/receipt"))
-                return new Response("{}", {
-                  status: 409,
-                  headers: { "content-type": "application/json" },
-                });
-              return await nativeFetch(input, init);
-            } finally {
-              process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = role;
-            }
+            if (init?.method === "PUT") puts++;
+            if (String(input).endsWith("/verify")) verifies++;
+            if (missingReceipt && String(input).endsWith("/receipt"))
+              return new Response("{}", {
+                status: 409,
+                headers: { "content-type": "application/json" },
+              });
+            return await nativeFetch(input, init);
           },
         );
-        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
         await verifyRetirementMediaConsumer(x.db, sources[0]!, root, () => {}, {
           sources,
           async exercise(run, plan, ordinary, capture) {

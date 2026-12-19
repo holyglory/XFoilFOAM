@@ -3,6 +3,7 @@ import { analysisContentHash } from "@aerodb/db";
 import {
   ORIGINAL_MEDIA_MAX_BYTES,
   type OriginalMediaCustodyReceipt,
+  type OriginalMediaSource,
 } from "@aerodb/core/original-media-custody";
 import { isAbsolute } from "node:path";
 import {
@@ -52,6 +53,60 @@ export function allowsWorkerOriginalMediaPreparation(error: unknown) {
 // The byte budget must accommodate the protocol's largest supported original.
 const transferFiles = 8;
 const transferBytes = ORIGINAL_MEDIA_MAX_BYTES;
+
+// The hub admits two non-report sync requests (four data DB connections),
+// leaving its report/control lanes available. Receipts are capped at 16 KiB;
+// challenges stream the entire pinned object. Keep videos and >4 MiB images
+// exclusive so neither their bandwidth nor their lifetime is multiplied.
+const smallImageBytes = 4 * 1024 ** 2;
+const smallImage = (source: OriginalMediaSource) =>
+  source.mimeType === "image/png" && source.byteSize <= smallImageBytes;
+
+async function* originalMediaWaves<T, R>(
+  items: T[],
+  source: (item: T) => OriginalMediaSource,
+  signal: AbortSignal,
+  action: (item: T, signal: AbortSignal) => Promise<R>,
+): AsyncGenerator<{ item: T; value: R }[]> {
+  for (let index = 0; index < items.length; ) {
+    signal.throwIfAborted();
+    const count =
+      smallImage(source(items[index]!)) &&
+      index + 1 < items.length &&
+      smallImage(source(items[index + 1]!))
+        ? 2
+        : 1;
+    const abort = new AbortController();
+    const batchSignal = AbortSignal.any([signal, abort.signal]);
+    let failure: { error: unknown } | undefined;
+    // A wave does not refill around a slow peer. On failure cancel siblings,
+    // drain every started operation, and preserve the original error. Never
+    // return partial proof or leave work running after the caller releases locks.
+    const batch = items.slice(index, index + count);
+    const settled = await Promise.allSettled(
+      batch.map(async (item) => {
+        try {
+          batchSignal.throwIfAborted();
+          const value = await action(item, batchSignal);
+          batchSignal.throwIfAborted();
+          return value;
+        } catch (error) {
+          failure ??= { error };
+          abort.abort(error);
+          throw error;
+        }
+      }),
+    );
+    signal.throwIfAborted();
+    if (failure) throw failure.error;
+    const result = settled.map((value, offset) => {
+      if (value.status === "rejected") throw value.reason;
+      return { item: batch[offset]!, value: value.value };
+    });
+    yield result;
+    index += count;
+  }
+}
 
 /** The native peer independently checks signed image/video paths. Here every
  * original must first match the real worker row, native file inventory and the
@@ -133,56 +188,76 @@ export async function prepareWorkerRetirementOriginalMedia(
   const receipts: OriginalMediaCustodyReceipt[] = [];
   let copied = 0,
     bytes = 0;
-  for (const source of sources) {
-    signal.throwIfAborted();
-    let receipt: OriginalMediaCustodyReceipt;
-    try {
-      receipt = await readWorkerOriginalMediaCustody(db, source, signal);
-    } catch (error) {
-      // The existing receipt API uses 409 for an absent acknowledgement as
-      // well as an authority refusal. Never retry transport/verification faults.
-      // The create-only PUT rechecks current authority and rejects conflicting
-      // bindings; an acknowledged but lost generation takes the readback path
-      // below and is never recreated here.
-      if (!transfer || !allowsWorkerOriginalMediaPreparation(error))
-        throw error;
-      if (copied >= transferFiles || bytes + source.byteSize > transferBytes)
-        throw Error("Original media preparation reached its transfer budget");
+  for await (const wave of originalMediaWaves(
+    sources,
+    (source) => source,
+    signal,
+    async (source, requestSignal) => {
+      try {
+        return await readWorkerOriginalMediaCustody(db, source, requestSignal);
+      } catch (error) {
+        requestSignal.throwIfAborted();
+        // A 409 may also be an authority refusal. Only the existing create-only
+        // PUT may decide whether a new binding is allowed; never retry faults.
+        if (!transfer || !allowsWorkerOriginalMediaPreparation(error))
+          throw error;
+        return undefined;
+      }
+    },
+  )) {
+    // Finish this wave's missing uploads before reading the next one. A bounded
+    // preparation turn must not scan the whole missing tail on every attempt.
+    for (const { item: source, value: acknowledged } of wave) {
       signal.throwIfAborted();
-      receipt = await putWorkerOriginalMediaCustody(
-        db,
-        transfer.mediaRoot,
-        job,
-        source.mediaId,
-      );
-      signal.throwIfAborted();
-      copied++;
-      bytes += source.byteSize;
+      let receipt = acknowledged;
+      if (!receipt) {
+        if (!transfer) throw Error("Missing original media acknowledgement");
+        if (copied >= transferFiles || bytes + source.byteSize > transferBytes)
+          throw Error("Original media preparation reached its transfer budget");
+        signal.throwIfAborted();
+        // PUT has no caller-signal contract. Keep it serialized and wait for its
+        // cleanup even on abort. Reserve before dispatch, including failed PUTs.
+        copied++;
+        bytes += source.byteSize;
+        receipt = await putWorkerOriginalMediaCustody(
+          db,
+          transfer.mediaRoot,
+          job,
+          source.mediaId,
+        );
+        signal.throwIfAborted();
+      }
+      const pinned = prior?.find((p) => p.source.mediaId === source.mediaId);
+      if (
+        prior &&
+        (!pinned ||
+          pinned.sourceSha256 !== receipt.sourceSha256 ||
+          analysisContentHash(content(pinned.object)) !==
+            analysisContentHash(content(receipt.object)))
+      )
+        throw Error("Original media custody differs from retirement authority");
+      receipts.push(receipt);
     }
-    const pinned = prior?.find((p) => p.source.mediaId === source.mediaId);
-    if (
-      prior &&
-      (!pinned ||
-        pinned.sourceSha256 !== receipt.sourceSha256 ||
-        analysisContentHash(content(pinned.object)) !==
-          analysisContentHash(content(receipt.object)))
-    )
-      throw Error("Original media custody differs from retirement authority");
-    receipts.push(receipt);
   }
   // Challenge only when the complete job can proceed. Partial preparation is
   // durable at the hub but never becomes local retirement authorization.
   const result: WorkerRetirementOriginalMedia[] = [];
-  for (const receipt of receipts) {
-    signal.throwIfAborted();
-    const readback = await verifyWorkerOriginalMediaCustody(
-      db,
-      receipt,
-      signal,
-    );
-    signal.throwIfAborted();
-    result.push({ receipt, challengeId: readback.challengeId, readback });
+  for await (const wave of originalMediaWaves(
+    receipts,
+    (receipt) => receipt.source,
+    signal,
+    async (receipt, requestSignal): Promise<WorkerRetirementOriginalMedia> => {
+      const readback = await verifyWorkerOriginalMediaCustody(
+        db,
+        receipt,
+        requestSignal,
+      );
+      return { receipt, challengeId: readback.challengeId, readback };
+    },
+  )) {
+    result.push(...wave.map((entry) => entry.value));
   }
+  signal.throwIfAborted();
   if (new Set(result.map((p) => p.challengeId)).size !== result.length)
     throw Error("Original media challenges were repeated");
   return result;
