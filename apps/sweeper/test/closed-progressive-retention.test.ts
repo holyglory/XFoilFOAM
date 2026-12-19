@@ -805,7 +805,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },90000);
 
-it.each(["read","release","automatic","first-read-legacy","first-read-automatic"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+it.each(["read","release","automatic","first-read-legacy","first-read-automatic","excluded-frames"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
   const firstRead = mode.startsWith("first-read-");
   const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
   const schema = "reverification_" + randomUUID().replaceAll("-","");
@@ -875,7 +875,7 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const generate = (action: string,signed?: unknown) => JSON.parse(execFileSync(python,["-B",
       fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url)),volume,id,action],
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:signed?JSON.stringify(signed):""}).toString());
-    const remote = generate(mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const remote = generate(mode === "excluded-frames" ? mode : mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
     // The historical non-media plan predates the named-URANS uniform-link
     // contract. Keep that legacy fixture representable without weakening the
     // native reader's refusal of unaccounted links. Both rank trees remain.
@@ -883,6 +883,15 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const solverLog = join(volume,"jobs",id,"cases/foil/transient_a0/log.pimpleFoam");
     const solverLogBytes = await readFile(solverLog);
     const [point] = await fixture(db,id,1,{remote,base});
+    if (mode === "excluded-frames") {
+      const generated = JSON.parse(await readFile(join(volume,"jobs",id,"result.json"),"utf8"));
+      const result = (await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${point!.attempt}`))[0]!.result_id;
+      for (const artifact of generated.polars[0].attempts[0].evidence_artifacts.filter((a: {kind:string}) => a.kind === "frame_image")) {
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,engine_job_id,storage_key,metadata,sha256,byte_size,mime_type)
+          VALUES(${randomUUID()},'frame_image',${result},${point!.attempt},${id},${`jobs/${id}/cases/foil/${artifact.path}`},
+            '{"evidenceBase":"a0/evidence"}',${artifact.sha256},${artifact.byte_size},'image/png')`);
+      }
+    }
     generate("bind",point!.signed);
     const envelope = point!.assignment!;
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='failed',"ingestedAt"=clock_timestamp(),
@@ -907,6 +916,29 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:JSON.stringify({job,manifests,plan,readbacks})}).toString());
     }};
     const automatic = mode === "first-read-automatic";
+    if (mode === "excluded-frames") {
+      await db.execute(sql`INSERT INTO sweeper_state(id) VALUES(1)`);
+      const peer = new RetentionFiles(volume,AbortSignal.timeout(150_000));
+      const science = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
+      const artifacts = await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`);
+      const statusBefore = await readFile(join(volume,"jobs",id,"status.json"));
+      const frame = join(volume,"jobs",id,"cases/foil/a0/evidence/frames/pressure/f0000.png");
+      const frameBytes = await readFile(frame);
+      const before = archiveReads;
+      await expect(closedProgressiveJob(db,peer,id,{now:new Date(),ageMs:0,timeoutMs:10000,automatic:true,keepMedia:true}))
+        .rejects.toThrow(/registered-frame-protection-gap:.*"artifacts":3.*"excluded-from-bundle":3/);
+      expect(await stripClosedProgressiveJobs(db,peer,new Date(),0,1,10000)).toBe(0);
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report)
+        .toMatchObject({closedProgressiveScan:{reason:"registered-frame-protection-gap"}});
+      expect(archiveReads).toBe(before);
+      expect(await readFile(frame)).toEqual(frameBytes);
+      expect(await readFile(solverLog)).toEqual(solverLogBytes);
+      expect(await readFile(join(volume,"jobs",id,"status.json"))).toEqual(statusBefore);
+      expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+      expect(await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`)).toEqual(artifacts);
+      expect(existsSync(join(volume,"jobs",id,"closed_progressive_files.intent.json"))).toBe(false);
+      return;
+    }
     await closedProgressiveJob(db,automatic ? new RetentionFiles(volume,AbortSignal.timeout(150_000)) : nativePilot,id,
       {now:new Date(),ageMs:0,timeoutMs:10000,...(firstRead ? {keepMedia:true,automatic} : {})});
     const report = async () => (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${id}`))[0]!.strip_report;
