@@ -1835,6 +1835,13 @@
       "when": 1797507300000,
       "tag": "0261_terminal_rank_reader_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1797645300000,
+      "tag": "0262_retired_fast_v2_scratch_fence",
+      "breakpoints": true
     }
   ]
 }

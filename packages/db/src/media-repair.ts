@@ -64,6 +64,7 @@ export async function requeueRestoredProgressiveMediaRepair(
         AND bundle.metadata->>'manifestSha256'=manifest.sha256 AND bundle.metadata->>'manifestByteSize'=manifest.byte_size::text
         AND coalesce(bundle.metadata->>'evidenceBase','')<>''
       WHERE repair.result_id=${resultId}::uuid AND repair.result_attempt_id=${attemptId}::uuid
+        AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
         AND repair.selected_recovery_receipt_id IS NULL AND repair.state='blocked' AND repair.claim_token IS NULL AND repair.claim_expires_at IS NULL
         AND repair.attempt_count=repair.max_attempts
         AND repair.last_error='media-repair result '||cell.id::text||' has no usable stored evidence manifest'
@@ -1095,6 +1096,7 @@ export async function requeueLegacyResultMediaRenderTimeouts(
       SELECT repair.id
       FROM result_media_repairs repair
       WHERE repair.state = 'blocked'
+        AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
         AND repair.selected_recovery_receipt_id IS NULL
         AND repair.last_error LIKE ${`%${LEGACY_RESULT_MEDIA_RENDER_TIMEOUT_MARKER}%`}
       ORDER BY repair."updatedAt", repair.id
@@ -1691,6 +1693,7 @@ export async function discoverMissingResultMediaRepairs(
     DELETE FROM result_media_repairs repair
     USING sync_remote_result_deliveries delivery
     WHERE delivery.result_id = repair.result_id
+      AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
       AND delivery.result_attempt_id = repair.result_attempt_id
       AND delivery.state IN ('delivered', 'superseded')
       AND repair.state <> 'running'
@@ -2142,7 +2145,8 @@ export async function discoverMissingResultMediaRepairs(
           AND current_cell.current_result_attempt_id IS NULL AND current_cell.sim_job_id IS NULL
         FOR UPDATE OF current_cell SKIP LOCKED
       ) locked_initial ON true
-      WHERE (existing.id IS NULL
+      WHERE NOT retired_fast_v2_scratch_contains('results',repair_source.result_id::text)
+        AND (existing.id IS NULL
          OR existing.result_attempt_id IS DISTINCT FROM repair_source.result_attempt_id
          OR existing.evidence_signature IS DISTINCT FROM repair_source.evidence_signature
          OR existing.state = 'done'
@@ -2297,6 +2301,7 @@ export async function claimNextResultMediaRepair(
           AND campaign.status IN ('active', 'attention', 'paused')
       ) live_campaign ON true
       WHERE repair.state IN ('pending', 'retry_wait')
+        AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
         AND repair.selected_recovery_receipt_id IS NULL
         AND (${opts.resultId ?? null}::uuid IS NULL OR repair.result_id = ${opts.resultId ?? null}::uuid)
         AND ${resultFilter}
@@ -2420,6 +2425,7 @@ export async function healExpiredResultMediaRepairClaims(
           END,
           "updatedAt" = ${nowIso}::timestamptz
       WHERE repair.state = 'running'
+        AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
         AND repair.selected_recovery_receipt_id IS NULL
         AND repair.claim_expires_at IS NOT NULL
         AND repair.claim_expires_at <= ${nowIso}::timestamptz
@@ -2585,6 +2591,7 @@ export async function reconcileBlockedFinalMediaRepairVerifications(
        AND queue.state = 'pending'
        AND queue.last_outcome = ${FINAL_MEDIA_REPAIR_PENDING_OUTCOME}
       WHERE repair.state = 'blocked'
+        AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
         AND repair.selected_recovery_receipt_id IS NULL
         AND (
           ${opts.resultId ?? null}::uuid IS NULL
@@ -2634,6 +2641,7 @@ export async function satisfiedResultMediaRepairs(
   const page = cursor ? await readResultMediaRepairScanPage(db, sql`
     SELECT repair.result_id AS id FROM result_media_repairs repair
     WHERE (repair.state <> 'done' OR repair.downstream_finalized_at IS NULL) ${resultScope}
+      AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
   `, cursor, limit) : undefined;
   if (cursor && page && !page.resultIds.length) {
     advanceResultMediaRepairScan(cursor, page);
@@ -2673,6 +2681,7 @@ export async function satisfiedResultMediaRepairs(
       ON attempt.id = repair.result_attempt_id
      AND attempt.result_id = r.id
     WHERE (repair.state <> 'done' OR repair.downstream_finalized_at IS NULL)
+      AND NOT retired_fast_v2_scratch_contains('results',repair.result_id::text)
       AND repair.selected_recovery_receipt_id IS NULL
       AND (${opts.resultId ?? null}::uuid IS NULL OR repair.result_id = ${opts.resultId ?? null}::uuid)
       ${resultScope}
