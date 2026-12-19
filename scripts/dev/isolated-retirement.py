@@ -1,4 +1,4 @@
-"""Run the complete native retirement suite in its own disposable database.
+"""Run each governed native retention check in its own disposable database.
 
 The benchmark guard must see every open transaction. A pooled case role
 cannot see other writers, so use the check's ordinary PostgreSQL service.
@@ -18,7 +18,9 @@ def test_cluster(env):
     port = env["PGPORT"]
     if not (
         re.fullmatch(r"t[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}", env["DEVCOORDINATOR_RUN_ID"])
-        and env["DEVCOORDINATOR_CHECK_NAME"] == "closed-job-file-verification"
+        and env["DEVCOORDINATOR_CHECK_NAME"] in {
+            "closed-job-file-verification", "engine-retention", "cancelled-historical-release",
+        }
         and env["NODE_ENV"] == "test"
         and env["PGHOST"] == url.hostname == "127.0.0.1"
         and port.isdecimal() and 1024 < int(port) == url.port <= 65535
@@ -57,10 +59,20 @@ def main():
             raise RuntimeError("Retirement database identity changed")
         for check in ("pg16", "locks"):
             sql(private, Path(f"scripts/dev/postgres/{check}.sql").read_text())
-        return subprocess.run([
+        command = [
             sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",
             sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",
-        ], env=private).returncode
+        ]
+        check = env["DEVCOORDINATOR_CHECK_NAME"]
+        if check == "engine-retention":
+            command.extend([
+                "tests/test_hz_processor_custody.py", "apps/sweeper/test/test_processor_working_file_probe.py",
+            ])
+        elif check == "cancelled-historical-release":
+            command.extend(["-k", "cancelled_historical"])
+        if check != "closed-job-file-verification":
+            command.extend(["-o", "tmp_path_retention_policy=failed"])
+        return subprocess.run(command, env=private).returncode
     finally:
         sql(env, f'DROP DATABASE "{name}";')
 

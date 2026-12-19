@@ -1279,7 +1279,7 @@ def test_both_official_suites_select_all_registered_targeted_short_work_cases(tm
             assert re.search(pattern, "progressive CPU admission > " + name), (pattern, name)
 
 
-def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
+def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, monkeypatch):
     graphs = tomllib.loads((ROOT / ".devcoordinator.toml").read_text())["test"]
     checks = {check["name"]: check for check in graphs["stalled-campaign-recovery"]["check"]}
     driver = ["/bin/bash", str(DRIVER.relative_to(ROOT))]
@@ -1339,11 +1339,71 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     # Every archive-bearing invocation remains visible to this registered
     # driver check. Preserve all earlier suites and verify the additions in
     # their actual branch, including the native consumer under apps/sweeper.
-    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 7
+    assert closed_driver.count("scripts/dev/run-test-scratch.py") == 5
     assert "scratch_name" not in closed_driver
     wrapper = '"$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- '
-    engine = 'if [ "$1" = engine ]; then exec ' + wrapper + '"$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi'
+    engine = 'if [ "$1" = engine ]; then exec "$python" scripts/dev/isolated-retirement.py; fi'
     assert engine in closed_driver
+    assert closed_driver.count('"$python" scripts/dev/isolated-retirement.py') == 3
+    retention = {check["name"]: check for check in graphs["closed-progressive-retention"]["check"]}
+    for name, mode, timeout in (
+        ("engine-retention", "engine", 1800),
+        ("cancelled-historical-release", "historical", 1500),
+    ):
+        check = retention[name]
+        assert check["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", mode]
+        assert check["requires"] == ["workspace", "driver-contract"]
+        assert check["env"] == {"NODE_ENV": "test"}
+        assert check["timeout_seconds"] == timeout
+        assert check["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
+
+    spec = importlib.util.spec_from_file_location("isolated_retention_runner", DRIVER.with_name("isolated-retirement.py"))
+    retirement_runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(retirement_runner)
+    environment = {
+        "DEVCOORDINATOR_RUN_ID": "t20260101T000000Z-abcdef",
+        "DEVCOORDINATOR_CHECK_NAME": "engine-retention", "NODE_ENV": "test",
+        "DEVCOORDINATOR_DIAGNOSTICS_DIR": str(tmp_path / "diagnostics"),
+        "DATABASE_URL": "postgresql://aerodb:fixture@127.0.0.1:65432/aerodb",
+        "PGHOST": "127.0.0.1", "PGPORT": "65432", "PGDATABASE": "aerodb",
+        "PGUSER": "aerodb", "PGPASSWORD": "fixture",
+    }
+    statements, commands = [], []
+
+    def database(env, statement):
+        statements.append((env["PGDATABASE"], statement))
+        if statement.startswith("SELECT current_database()='aerodb'"):
+            return "t"
+        if statement == "SELECT current_database()":
+            return env["PGDATABASE"]
+        return ""
+
+    def pytest_command(command, *, env):
+        commands.append((env["PGDATABASE"], env["DATABASE_URL"], command))
+        return SimpleNamespace(returncode=0)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(retirement_runner, "os", SimpleNamespace(environ=environment))
+        patched.setattr(retirement_runner, "sql", database)
+        patched.setattr(retirement_runner, "subprocess", SimpleNamespace(run=pytest_command))
+        for name in ("engine-retention", "cancelled-historical-release"):
+            environment["DEVCOORDINATOR_CHECK_NAME"] = name
+            assert retirement_runner.main() == 0
+        for key, value in (("NODE_ENV", "production"), ("PGPORT", "5544"),
+                           ("DEVCOORDINATOR_CHECK_NAME", "unregistered-check")):
+            with pytest.raises(RuntimeError, match="Coordinator run PostgreSQL fixture"):
+                retirement_runner.test_cluster({**environment, key: value})
+    databases = [name for name, _, _ in commands]
+    assert len(set(databases)) == 2 and "aerodb" not in databases
+    for name, url, command in commands:
+        assert url.endswith("/" + name)
+        assert command[:4] == [sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--"]
+        assert "--junitxml=" + str(tmp_path / "diagnostics/report.xml") in command
+    assert "tests/test_hz_processor_custody.py" in commands[0][2]
+    assert "apps/sweeper/test/test_processor_working_file_probe.py" in commands[0][2]
+    assert commands[1][2][-4:] == ["-k", "cancelled_historical", "-o", "tmp_path_retention_policy=failed"]
+    assert len([query for _, query in statements if query.startswith("CREATE DATABASE ")]) == 2
+    assert len([query for _, query in statements if query.startswith("DROP DATABASE ")]) == 2
     custody_marker = '    if [ "$1" = custody ]; then\n'
     assert closed_driver.count(custody_marker) == 1
     custody, node = closed_driver.split(custody_marker, 1)[1].split("\n    fi\n", 1)

@@ -5614,6 +5614,12 @@ image = "postgres:16-alpine"
 database = "aerodb"
 user = "aerodb"
 [[test.closed-progressive-retention.check]]
+name = "driver-contract"
+tier = "development"
+timeout_seconds = 120
+command = ["/bin/bash","scripts/dev/check-stalled-campaign-recovery.sh","driver"]
+diagnostic_sources = [{format="junit",path="report.xml"}]
+[[test.closed-progressive-retention.check]]
 name = "workspace"
 tier = "development"
 timeout_seconds = 600
@@ -5645,12 +5651,17 @@ command = ["/bin/sh","scripts/dev/check-closed-retention.sh","node"]
 [[test.closed-progressive-retention.check]]
 name = "engine-retention"
 tier = "development"
+requires = ["workspace","driver-contract"]
+env = {NODE_ENV="test"}
 timeout_seconds=1800
 command = ["/bin/sh","scripts/dev/check-closed-retention.sh","engine"]
+diagnostic_sources = [{format="junit",path="report.xml"}]
 
 [[test.closed-progressive-retention.check]]
 name="cancelled-historical-release"
 tier="development"
+requires=["workspace","driver-contract"]
+env={NODE_ENV="test"}
 timeout_seconds=1500
 command=["/bin/sh","scripts/dev/check-closed-retention.sh","historical"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
