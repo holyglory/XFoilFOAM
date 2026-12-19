@@ -6859,10 +6859,40 @@ def test_cancelled_historical_directory_holds_native_barriers_until_removal(canc
     ('attempt-readback', 'attempt Google readback failed', ['terminal', 'attempt']),
     ('verified', 'raw archive read reached', ['terminal', 'attempt']),
     ('working-inline', 'raw archive read reached', []),
+    ('working-archived', 'raw archive read reached', ['terminal', 'attempt']),
+    ('equal-terminal', 'raw archive read reached', ['terminal']),
+    ('equal-terminal-signature', 'attempt report owner or bytes changed', ['terminal']),
+    ('equal-terminal-point', 'attempt report point changed', ['terminal']),
+    ('attempt-bytes', 'attempt report owner or bytes changed', ['terminal']),
+    ('attempt-result', 'attempt report owner or bytes changed', ['terminal']),
+    ('attempt-point', 'attempt report point changed', ['terminal']),
+    ('source-signature', 'attempt report point changed', ['terminal']),
+    ('source-point', 'attempt report point changed', ['terminal']),
+    ('source-polar', 'attempt report point changed', ['terminal']),
+    ('missing-point', 'reported point is not unique', ['terminal']),
+    ('competing-point', 'reported point is not unique', ['terminal']),
+    ('attempt-resolve', 'attempt report restore failed', ['terminal']),
+    ('terminal-bytes', 'terminal report bytes changed', []),
+    ('terminal-count', 'terminal report bytes changed', []),
+] + [
+    (role + '-row-' + field, role + ' report owner changed', [] if role == 'terminal' else ['terminal'])
+    for role in ('terminal', 'attempt') for field in ('missing', 'job', 'sequence', 'signature')
+] + [
+    (role + '-owner-' + field,
+     'terminal report owner changed' if role == 'terminal' else 'attempt report owner or bytes changed',
+     [] if role == 'terminal' else ['terminal'])
+    for role in ('terminal', 'attempt')
+    for field in ('executionId', 'solverId', 'promiseId', 'assignmentSignature', 'sequence')
+] + [
+    (role + '-member-' + field, role + ' archived report member changed', [] if role == 'terminal' else ['terminal'])
+    for role in ('terminal', 'attempt')
+    for field in ('sourceKind', 'memberKind', 'executionId', 'sequence', 'signature')
 ])
 def test_cancelled_historical_google_report_gate(cancelled_historical_job, fault, reason, reads):
     """Exercise the actual hub custody script with offline transport stubs.
 
+    Only exact restored originals enter the WeakMap. Both validation and
+    preparation return unpinned clones, as the real database helpers do.
     This covers report admission before raw archive download; native archive
     verification and the held worker commit are exercised in the journey below.
     No credentials, real Google client, or production endpoint is used.
@@ -6870,29 +6900,108 @@ def test_cancelled_historical_google_report_gate(cancelled_historical_job, fault
     import subprocess
     p = cancelled_historical_job
     entry = p['hub'][3][0]
-    payload = dict(groups={p['job']: p['hub']}, requireGcsReports=fault != 'working-inline')
+    payload = dict(groups={p['job']: p['hub']}, requireGcsReports=not fault.startswith('working-'))
     result = json.loads((p['root'] / 'result.json').read_bytes())
     setup = f"""
+import {{createHash}} from 'node:crypto';
 const payload={json.dumps(payload)}, fault={json.dumps(fault)}, savedResult={json.dumps(result)};
-const entry=Object.values(payload.groups)[0][3][0], reads=[];
+const entry=Object.values(payload.groups)[0][3][0], h=entry.historicalRaw, reads=[], restored=[];
+const job=Object.keys(payload.groups)[0];
 const process={{env:{{AIRFOILFOAM_EVIDENCE_BUCKET:'fixture',AIRFOILFOAM_DEPLOYMENT_ROLE:'hub'}}}};
 const readFileSync=()=>JSON.stringify(payload);
-const terminalReport={{sequence:entry.terminal.sequence,status:{{completed_cases:2}},
- stopProof:entry.stop,result:savedResult}}, attemptReport={{}};
-const createClient=()=>({{db:{{execute:async()=>[{{sequence:entry.terminal.sequence,
- content_signature:entry.terminal.signature,report:{{}}}}]}},sql:{{end:async()=>{{}}}}}});
-const querySql=()=>null, installApiReportArchiveReader=async()=>{{}};
-const prepareProgressiveRemoteEvidence=async()=>({{envelope:{{contentSignature:entry.historicalRaw.assignment_signature}},
- report:attemptReport,point:entry.signedPoint,polar:entry.polar}});
-const resolveStoredProgressiveReport=async()=>terminalReport;
-const validateProgressiveRemoteReport=report=>({{report,contentSignature:entry.terminal.signature}});
-const validateProgressiveExecutionStopProof=()=>{{}};
-const analysisContentHash=value=>JSON.stringify(value)===JSON.stringify(entry.stop)
- ? entry.historicalRaw.stop_signature : JSON.stringify(value);
-const verifiedProgressiveReportMember=report=>{{
- const role=report===terminalReport?'terminal':'attempt';
- return fault===role+'-inline'||fault==='working-inline'?null:{{identity:{{role}}}};
+const analysisContentHash=value=>createHash('sha256').update(JSON.stringify(value,(_key,v)=>
+ v && typeof v==='object' && !Array.isArray(v)
+ ? Object.fromEntries(Object.keys(v).sort().map(key=>[key,v[key]])) : v)).digest('hex');
+const resolveProgressiveReportedPoint=(result,selector)=>{{
+ const candidates=new Map();
+ for(const polar of result.polars) for(const point of [...polar.points,...(polar.attempts??[])]) {{
+  if(polar.speed!==selector.speed || polar.chord!==selector.chord || point.aoa_deg!==selector.alpha ||
+   (point.case_slug??null)!==selector.caseSlug) continue;
+  const contentSignature=analysisContentHash({{kind:'progressive-reported-point-v1',executionId:result.job_id,
+   chord:polar.chord,speed:polar.speed,reynolds:polar.reynolds,mach:polar.mach??null,point}});
+  candidates.set(contentSignature,{{point,polar,contentSignature}});
+ }}
+ if(candidates.size!==1)throw Error('reported point is not unique');
+ return [...candidates.values()][0];
 }};
+const owner={{executionId:job,solverId:h.solver_id,promiseId:h.promise_id,assignmentSignature:h.assignment_signature}};
+const terminalReport={{...owner,sequence:entry.terminal.sequence,status:{{completed_cases:2}},
+ stopProof:entry.stop,result:structuredClone(savedResult)}};
+const attemptReport={{...owner,sequence:h.sequence,status:{{completed_cases:1}},
+ stopProof:entry.stop,result:structuredClone(savedResult)}};
+const equalTerminal=fault.startsWith('equal-terminal');
+if(equalTerminal) h.sequence=terminalReport.sequence;
+const requiredReport=equalTerminal?terminalReport:attemptReport;
+const selector={{alpha:entry.alpha,caseSlug:entry.case,speed:entry.polar.speed,chord:entry.polar.chord}};
+const preparedPoint=structuredClone(resolveProgressiveReportedPoint(requiredReport.result,selector));
+const preparedReport=structuredClone(requiredReport);
+h.stop_signature=analysisContentHash(entry.stop);
+h.point_content_signature=preparedPoint.contentSignature;
+entry.terminal.signature=analysisContentHash(terminalReport);
+h.report_signature=analysisContentHash(requiredReport);
+const row=(report,signature)=>({{sim_job_id:job,sequence:String(report.sequence),content_signature:signature,
+ report:{{archivedReport:true,...owner,sequence:report.sequence}}}});
+const terminalRow=row(terminalReport,entry.terminal.signature), attemptRow=row(attemptReport,h.report_signature);
+const archivedMembers=new WeakMap();
+for(const [role,report,stored] of [['terminal',terminalReport,terminalRow],['attempt',attemptReport,attemptRow]]) {{
+ if(fault===role+'-inline' || fault==='working-inline')continue;
+ const identity={{role,sourceKind:'remote',memberKind:'report',executionId:job,
+  sequence:report.sequence,signature:stored.content_signature}};
+ for(const key of ['sourceKind','memberKind','executionId','sequence','signature'])
+  if(fault===role+'-member-'+key)identity[key]=key==='sequence'?999:'foreign';
+ archivedMembers.set(report,{{identity}});
+}}
+for(const [role,report,stored] of [['terminal',terminalReport,terminalRow],['attempt',attemptReport,attemptRow]]) {{
+ for(const key of ['executionId','solverId','promiseId','assignmentSignature','sequence'])
+  if(fault===role+'-owner-'+key)report[key]=key==='sequence'?999:'foreign';
+ if(fault===role+'-row-job')stored.sim_job_id='foreign';
+ if(fault===role+'-row-sequence')stored.sequence='999';
+ if(fault===role+'-row-signature')stored.content_signature='foreign';
+ if(fault===role+'-bytes')report.result.state='different';
+}}
+if(fault==='terminal-count')terminalReport.status.completed_cases=999;
+if(fault==='attempt-result')attemptReport.result=null;
+if(fault==='equal-terminal-signature')h.report_signature='f'.repeat(64);
+if(fault==='equal-terminal-point')h.point_content_signature='f'.repeat(64);
+if(fault==='source-signature')preparedPoint.contentSignature='f'.repeat(64);
+if(fault==='source-point')preparedPoint.point.force_history={{retained:[999]}};
+if(fault==='source-polar')preparedPoint.polar.reynolds=999;
+if(['attempt-point','missing-point','competing-point'].includes(fault)) {{
+ const polar=attemptReport.result.polars[0];
+ if(fault==='attempt-point') {{
+  for(const point of [...polar.points,...polar.attempts])point.force_history={{retained:[999]}};
+ }}
+ if(fault==='missing-point') {{polar.points=[];polar.attempts=[];}}
+ if(fault==='competing-point')polar.attempts.push({{...structuredClone(polar.points[0]),error:'competing attempt'}});
+ h.report_signature=attemptRow.content_signature=analysisContentHash(attemptReport);
+ archivedMembers.get(attemptReport).identity.signature=h.report_signature;
+}}
+const querySql=(parts,...params)=>({{text:parts.join('?'),params}}), installApiReportArchiveReader=async()=>{{}};
+const db={{execute:async query=>{{
+ const role=query.text.includes('ORDER BY sequence DESC LIMIT 1')?'terminal':'attempt';
+ if(query.params[0]!==job || (role==='attempt' && (query.params.length!==2 || query.params[1]!==h.sequence)))
+  throw Error('query did not select the exact report');
+ return fault===role+'-row-missing'?[]:[role==='terminal'?terminalRow:attemptRow];
+}}}};
+const createClient=()=>({{db,sql:{{end:async()=>{{}}}}}});
+const validateProgressiveRemoteReport=report=>({{report:structuredClone(report),contentSignature:analysisContentHash(report)}});
+const prepareProgressiveRemoteEvidence=async()=>{{
+ const report=structuredClone(preparedReport);
+ if(archivedMembers.has(report) || archivedMembers.has(validateProgressiveRemoteReport(terminalReport).report))
+  throw Error('validated clone unexpectedly has an archive pin');
+ return {{envelope:{{...owner,contentSignature:h.assignment_signature,
+  request:{{speeds:[selector.speed],chord_lengths:[selector.chord]}}}},report,...structuredClone(preparedPoint)}};
+}};
+const resolveStoredProgressiveReport=async(connection,kind,stored,executionId)=>{{
+ if(connection!==db || kind!=='remote' || executionId!==job)throw Error('report resolver owner changed');
+ const role=stored===terminalRow?'terminal':stored===attemptRow?'attempt':null;
+ if(!role)throw Error('report resolver did not receive the stored row');
+ restored.push(role);
+ if(fault===role+'-resolve')throw Error(role+' report restore failed');
+ return role==='terminal'?terminalReport:attemptReport;
+}};
+const validateProgressiveExecutionStopProof=()=>{{}};
+const verifiedProgressiveReportMember=report=>archivedMembers.get(report);
 const verifyRetainedReportGeneration=async identity=>{{
  reads.push(identity.role);
  if(fault===identity.role+'-readback')throw Error(identity.role+' Google readback failed');
@@ -6904,12 +7013,17 @@ const stageBrokerArchive=()=>{{throw Error('unexpected archive staging')}};
     source = '\n'.join(line for line in p['h']['AUTHORITY'].splitlines() if not line.startswith('import '))
     script = setup + '\nasync function verify(){\n' + source + '\n}\n' + """
 try {await verify();throw Error('unexpected success');}
-catch(error) {console.log(JSON.stringify({error:error.message,reads}));}
+catch(error) {console.log(JSON.stringify({error:error.message,reads,restored}));}
 """
     checked = subprocess.run(['node', '--input-type=module', '-e', script],
                              capture_output=True, text=True, timeout=15, check=True)
     actual = json.loads(checked.stdout)
-    assert actual == {'error': reason, 'reads': reads}, actual
+    assert actual['error'] == reason, actual
+    assert actual['reads'] == reads, actual
+    if fault in ('verified', 'working-inline', 'working-archived'):
+        assert actual['restored'] == ['terminal', 'attempt'], actual
+    if fault.startswith('equal-terminal'):
+        assert actual['restored'] == ['terminal'], actual
 
 
 @pytest.mark.parametrize('fault', ['rank', 'unknown', 'missing-archive', 'corrupt-archive', 'hardlink',
