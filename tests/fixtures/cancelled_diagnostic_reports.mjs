@@ -39,10 +39,10 @@ if (input.op === "fixture") {
   });
   const engine = { ...OPENCFD_2606_ENGINE, build_id: "isolated-retirement-fixture",
     application_source_sha256: "c".repeat(64) };
-  const failures = units.map(u => ({ case_slug: "condition", aoa_deg: u.alpha,
+  const failures = units.map((u, index) => ({ case_slug: "condition", aoa_deg: u.alpha,
     cl: null, cd: null, cm: null, converged: false, unsteady: false,
     first_order_fallback: false, method_key: "openfoam.rans", images: {},
-    solver_active_seconds: 0, engine, failure_disposition: "material_domain",
+    solver_active_seconds: index / 10, engine, failure_disposition: "material_domain",
     error: "isolated material-domain rejection", evidence_artifacts: [] }));
   // The first sequence owns two points. Later reports repeat every earlier
   // source, as real cumulative worker reports do.
@@ -66,10 +66,13 @@ if (input.op === "fixture") {
       reportSha256: member.sha256, reportByteSize: member.byteSize, report });
   });
   const bytes = gzipSync(lines.join("\n") + "\n");
+  const workerBytes = gzipSync(lines.map(line => JSON.stringify({ ...JSON.parse(line), sourceKind: "worker" })).join("\n") + "\n");
   const archiveIdentity = { bucket: "isolated-report-fixture", objectKey: "fixture/reports.jsonl.gz",
     generation: "1797638400000001", mimeType: "application/gzip", compression: "gzip", archiveFormat: "jsonl",
     storedSha256: hash(bytes), storedByteSize: bytes.length, crc32c: crc32c(bytes),
     memberCount: 7, firstSequence: 1, lastSequence: 7 };
+  const workerArchiveIdentity = { ...archiveIdentity, objectKey: "fixture/worker-reports.jsonl.gz",
+    storedSha256: hash(workerBytes), storedByteSize: workerBytes.length, crc32c: crc32c(workerBytes) };
   const points = failures.map((point, index) => {
     const report = reports[Math.max(0, index - 1)];
     const source = progressiveReportedPointSources(report.result).find(s => s.point.aoa_deg === point.aoa_deg);
@@ -82,8 +85,9 @@ if (input.op === "fixture") {
         receivedAt: "2026-12-18T00:00:00.000Z", executionId: job,
         pointContentSignature: source.contentSignature, reportContentSignature: analysisContentHash(report) } };
   });
-  console.log(JSON.stringify({ job, envelope, reports, points, archiveIdentity,
-    bundle: bytes.toString("base64"), localResult: { ...reports.at(-1).result, state: "failed" } }));
+  console.log(JSON.stringify({ job, envelope, reports, points, archiveIdentity, workerArchiveIdentity,
+    bundle: bytes.toString("base64"), workerBundle: workerBytes.toString("base64"),
+    localResult: { ...reports.at(-1).result, state: "failed" } }));
 } else {
   const points = input.points;
   const bytes = Buffer.from(input.bundle, "base64");

@@ -104,8 +104,22 @@ def released_child_sql(ref):
              AND ({settled}) IS NOT TRUE)"""
 
 
-def diagnostic_attempt_sql(a):
-    """The v1 exception owns metadata-only material failures, never raw evidence."""
+def diagnostic_attempt_sql(a, hub=False):
+    """The v1 exception owns metadata-only material failures, never raw evidence.
+
+    Only the hub may retain terminal billing provenance. It must name this
+    exact failed job/attempt and agree on its measured runtime. The worker
+    still requires no progressive accounting at all.
+    """
+    accounting = (f"""NOT EXISTS (SELECT FROM progressive_cfd_evidence x
+        LEFT JOIN progressive_cfd_attempts billed ON billed.token=x.attempt_token
+        WHERE x.result_attempt_id={a}.id AND (
+            billed.sim_job_id={a}.sim_job_id AND billed.outcome='failed' AND billed.finished_at IS NOT NULL
+            AND billed.active_seconds=x.solver_active_seconds
+            AND x.solver_active_seconds>=0 AND x.solver_active_seconds<'Infinity'::double precision
+            AND x.evidence_signature ~ '^[a-f0-9]{{64}}$' AND x.budget_guard_exhausted IS FALSE
+            AND x.created_at IS NOT NULL) IS NOT TRUE)""" if hub else
+        f"NOT EXISTS (SELECT FROM progressive_cfd_evidence x WHERE x.result_attempt_id={a}.id)")
     return f"""{a}.status='failed' AND {a}.valid_for_polar IS FALSE AND {a}.converged IS FALSE
         AND {a}.regime='rans' AND {a}.unsteady IS FALSE AND {a}.evidence_archive_id IS NULL
         AND {a}.evidence_storage_event_id IS NULL
@@ -120,7 +134,7 @@ def diagnostic_attempt_sql(a):
         AND NOT EXISTS (SELECT FROM solver_evidence_archives x WHERE x.result_attempt_id={a}.id)
         AND NOT EXISTS (SELECT FROM attempt_evidence_archives x WHERE x.result_attempt_id={a}.id)
         AND NOT EXISTS (SELECT FROM force_history x WHERE x.result_attempt_id={a}.id)
-        AND NOT EXISTS (SELECT FROM progressive_cfd_evidence x WHERE x.result_attempt_id={a}.id)
+        AND {accounting}
         AND NOT EXISTS (SELECT FROM result_media x WHERE x.result_attempt_id={a}.id)"""
 
 
@@ -151,7 +165,7 @@ def v1_overlap_sql():
         AND j.completed_cases=(SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads u WHERE u.engine_job_id=j.id::text)
-        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND ({diagnostic_attempt_sql('a')}) IS NOT TRUE)
+        AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id=j.id AND ({diagnostic_attempt_sql('a', hub=True)}) IS NOT TRUE)
         AND NOT EXISTS (SELECT FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=j.id AND (
             d.receipt->'version' IS DISTINCT FROM '1'::jsonb
             OR (SELECT count(*) FROM progressive_remote_report_sources s JOIN result_attempts a
@@ -563,7 +577,34 @@ def same_json(a, b):
     return a == b
 
 
-def compare(job, hub, worker):
+def same_diagnostic_report(job, local, original, query):
+    body = local.get("reportBody")
+    if same_json(original, body):
+        return True
+    if query is None or type(body) is not dict or body.get("archivedReport") is not True:
+        return False
+    require(UUID.fullmatch(job) and SHA.fullmatch(local["report"])
+            and type(local["seq"]) is int and local["seq"] > 0, "invalid compacted diagnostic identity")
+    # The hub has authenticated the complete original through archive EOF.
+    # A worker header is comparable only as the database's exact compaction
+    # of that original, with its own immutable verified archive membership.
+    # Never substitute a latest report, trust the marker alone, or hand-code
+    # a reduced set of header fields. Keep these rows pinned until discard.
+    literal = lambda value: "'" + encode(value).replace("'", "''") + "'::jsonb"
+    return query(f"""SELECT w.content_signature FROM progressive_worker_reports w
+        JOIN progressive_report_archive_bundles b ON b.id=w.archive_bundle_id
+            AND b.sim_job_id=w.sim_job_id AND b.source_kind='worker' AND b.verified_at IS NOT NULL
+        JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=w.sim_job_id
+            AND m.source_kind='worker' AND m.member_kind='report' AND m.sequence=w.sequence
+            AND m.content_signature=w.content_signature
+        WHERE w.sim_job_id='{job}'::uuid AND w.sequence={local['seq']}
+            AND w.content_signature='{local['report']}' AND w.archived_at IS NOT NULL
+            AND w.result_payload_hash IS NULL AND w.report->'archivedReport'='true'::jsonb
+            AND w.report={literal(body)} AND w.report=progressive_report_compact_header({literal(original)})
+        FOR SHARE OF w,b,m NOWAIT""") == [local["report"]]
+
+
+def compare(job, hub, worker, query=None):
     require(hub[:3] == worker[:3], "installation identity")
     points = {}
     diagnostic = {}
@@ -598,7 +639,7 @@ def compare(job, hub, worker):
                 verified = signed.get("verified")
                 require(verified is not None and signed.get("attempt", {}).get("id")
                         and local.get("attempt", {}).get("id") == local["remote"]
-                        and same_json(verified["report"], local.get("reportBody"))
+                        and same_diagnostic_report(job, local, verified["report"], query)
                         and same_json(verified["projection"], signed["attempt"]["projection"])
                         and same_json(verified["projection"], local["attempt"]["projection"])
                         and (verified["point"]["case_slug"], verified["point"]["aoa_deg"]) == key,
@@ -1016,7 +1057,7 @@ def remote(pairs, hub, proofs, plans):
             try:
                 require(proofs[job]["checked"] > 0 and not proofs[job].get("error"), "cloud not checked")
                 proof = digest([RELEASE, job, signature, hub[job], worker[job], proofs[job]])
-                points = compare(job, hub[job], worker[job])
+                points = compare(job, hub[job], worker[job], query)
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
                               apply, plans[job] if apply else None, worker[job][4])
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:

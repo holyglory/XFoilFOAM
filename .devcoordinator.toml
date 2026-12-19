@@ -5575,6 +5575,19 @@ requires = ["seed"]
 timeout_seconds = 300
 command = ["/bin/sh", "scripts/dev/check-closed-working-file-reverification.sh"]
 
+[test.cancelled-v1]
+timeout_seconds=1800
+[test.cancelled-v1.postgres]
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
+[[test.cancelled-v1.check]]
+name="proof"
+tier="development"
+timeout_seconds=900
+command=["/bin/sh","scripts/dev/check-cancelled-v1.sh"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
 [test.closed-progressive-retention]
 timeout_seconds = 28800
 [test.closed-progressive-retention.postgres]
