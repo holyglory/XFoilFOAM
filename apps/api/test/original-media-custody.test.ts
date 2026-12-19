@@ -60,7 +60,10 @@ import {
 import { prepareWorkerRetirementDualMedia } from "../../sweeper/src/worker-retirement-dual-media";
 import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
 import { nativeOriginalSource } from "../../sweeper/src/native-original-media-custody-client";
-import { retireNextWorkerJob } from "../../sweeper/src/worker-retirement";
+import {
+  prepareClosedFrameImageCustody,
+  retireNextWorkerJob,
+} from "../../sweeper/src/worker-retirement";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
 import { installSyncAdmission, syncRequestSignal } from "../src/sync-admission";
@@ -1559,6 +1562,97 @@ it("overlaps two small original readbacks in deterministic waves while keeping s
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
   );
 }, 120_000);
+
+it("advances closed-job frame custody past the 512-file window from immutable hub receipts", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const x = await fixture(f, true);
+      const root = await mkdtemp(join(tmpdir(), "frame-image-window-test-"));
+      const frameCount = 513;
+      const frameRows: { id: string; path: string; bytes: Buffer }[] = [];
+      try {
+        await configureWorker(x, x.sources);
+        const [attempt] = await x.db.execute(
+          sql`SELECT result_id,airfoil_id FROM result_attempts WHERE id=${f.attemptId}::uuid`,
+        );
+        const point = x.sources[0]!;
+        for (let frameIndex = 0; frameIndex < frameCount; frameIndex++) {
+          const id = randomUUID();
+          const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, frameIndex >> 8, frameIndex & 0xff]);
+          const path = `jobs/${f.executionId}/cases/archive-case/frames/pressure/f${String(frameIndex).padStart(4, "0")}.png`;
+          await x.db.execute(sql`INSERT INTO solver_evidence_artifacts
+            (id,result_id,result_attempt_id,airfoil_id,sim_job_id,engine_job_id,engine_case_slug,method_key,aoa_deg,kind,field,role,storage_key,mime_type,sha256,byte_size,metadata)
+            VALUES(${id}::uuid,${attempt!.result_id}::uuid,${f.attemptId}::uuid,${attempt!.airfoil_id}::uuid,${f.executionId}::uuid,${f.executionId},'archive-case','openfoam.urans',0,'frame_image','pressure','frame_image',${path},'image/png',${sha(bytes)},${bytes.length},${JSON.stringify({ frameIndex })}::jsonb)`);
+          frameRows.push({ id, path, bytes });
+        }
+        await mkdir(join(root, `jobs/${f.executionId}/cases/archive-case/frames/pressure`), { recursive: true });
+        for (const row of frameRows) await writeFile(join(root, row.path), row.bytes);
+        const points = [{
+          attemptId: point.remoteAttemptId,
+          resultId: point.remoteResultId,
+          pointSignature: point.pointSignature,
+        }];
+        const nativeFetch = globalThis.fetch;
+        let puts = 0;
+        let activePuts = 0;
+        let maxActivePuts = 0;
+        workerHttp(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+          if (init?.method !== "PUT") return nativeFetch(input, init);
+          puts++;
+          activePuts++;
+          maxActivePuts = Math.max(maxActivePuts, activePuts);
+          try {
+            return await nativeFetch(input, init);
+          } finally {
+            activePuts--;
+          }
+        });
+        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        await expect(
+          prepareClosedFrameImageCustody(
+            x.db,
+            f.executionId,
+            root,
+            points,
+            AbortSignal.timeout(120_000),
+          ),
+        ).rejects.toThrow(/transfer budget/);
+        expect(puts).toBe(512);
+        expect(maxActivePuts).toBe(1);
+        const [partial] = await x.db.execute(
+          sql`SELECT count(*)::int AS n FROM registered_worker_frame_images WHERE execution_id=${f.executionId}::uuid`,
+        );
+        expect(partial!.n).toBe(512);
+        await expect(readFile(join(root, frameRows[0]!.path))).resolves.toEqual(frameRows[0]!.bytes);
+        await expect(readFile(join(root, frameRows.at(-1)!.path))).resolves.toEqual(frameRows.at(-1)!.bytes);
+
+        const prepared = await prepareClosedFrameImageCustody(
+          x.db,
+          f.executionId,
+          root,
+          points,
+          AbortSignal.timeout(120_000),
+        );
+        expect(prepared).toHaveLength(frameCount);
+        expect(puts).toBe(frameCount);
+        expect(maxActivePuts).toBe(1);
+        const [complete] = await x.db.execute(
+          sql`SELECT count(*)::int AS n FROM registered_worker_frame_images WHERE execution_id=${f.executionId}::uuid`,
+        );
+        expect(complete!.n).toBe(frameCount);
+      } finally {
+        vi.unstubAllGlobals();
+        await x.app.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 180_000);
+
 it("keeps videos, large images and PUTs exclusive, drains aborts and does not refill a blocked response body", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(
@@ -3251,12 +3345,36 @@ it("custodies frame_image originals through the separate GCS prefix and restores
           },
         );
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
-        const receipt = await putWorkerFrameImageCustody(
-          x.db,
-          root,
-          f.executionId,
-          frameId,
+        const points = [{
+          attemptId: source.remoteAttemptId,
+          resultId: source.remoteResultId,
+          pointSignature: source.pointSignature,
+        }];
+        x.state.push = false;
+        await expect(
+          prepareClosedFrameImageCustody(
+            x.db,
+            f.executionId,
+            root,
+            points,
+            AbortSignal.timeout(30_000),
+          ),
+        ).rejects.toThrow(/403/);
+        await expect(readFile(join(root, source.path))).resolves.toEqual(frameBytes);
+        const [notRegistered] = await x.db.execute(
+          sql`SELECT count(*)::int AS n FROM registered_worker_frame_images WHERE execution_id=${f.executionId}::uuid`,
         );
+        expect(notRegistered!.n).toBe(0);
+        x.state.push = true;
+        const prepared = await prepareClosedFrameImageCustody(
+          x.db,
+          f.executionId,
+          root,
+          points,
+          AbortSignal.timeout(30_000),
+        );
+        expect(prepared).toHaveLength(1);
+        const receipt = prepared[0]!;
         expect(receipt.source).toEqual(source);
         expect(receipt.object.objectKey).toBe(
           `worker-frame-images/v1/sha256/${source.sha256.slice(0, 2)}/${source.sha256}`,

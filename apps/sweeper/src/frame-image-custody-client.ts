@@ -47,11 +47,32 @@ export type WorkerRetirementFrameImage = {
   readback: FrameImageCustodyReceipt & { challengeId: string };
 };
 
-type File = { path: string; sha256: string; byteSize: number };
-type Point = { attemptId: string; resultId: string | null; pointSignature: string };
+export type WorkerRetirementFrameImageFile = {
+  path: string;
+  sha256: string;
+  byteSize: number;
+};
+export type WorkerRetirementFrameImagePoint = {
+  attemptId: string;
+  resultId: string | null;
+  pointSignature: string;
+};
 const MAX_TRANSFER_FILES = 512;
 const MAX_TRANSFER_BYTES = 256 * 1024 * 1024;
 const content = ({ verifiedAt: _at, ...object }: FrameImageCustodyReceipt["object"]) => object;
+
+/** A bounded turn made authenticated progress but still has a missing tail.
+ * Existing hub receipts make the next turn idempotent and allow it to advance
+ * without authorizing local deletion from a partial set. */
+export class WorkerFrameImageTransferBudget extends Error {
+  constructor(
+    readonly successfulFiles: number,
+    readonly successfulBytes: number,
+  ) {
+    super("Frame image custody preparation reached its transfer budget");
+    this.name = "WorkerFrameImageTransferBudget";
+  }
+}
 
 export async function workerFrameImageSource(
   db: DB,
@@ -245,8 +266,8 @@ export async function prepareWorkerRetirementFrameImages(
   job: string,
   input: {
     rows: WorkerRetirementFrameImageRow[];
-    files?: File[];
-    points?: Point[];
+    files?: WorkerRetirementFrameImageFile[];
+    points?: WorkerRetirementFrameImagePoint[];
     prior?: FrameImageCustodyReceipt[];
     transfer?: { mediaRoot: string };
     signal: AbortSignal;
@@ -257,6 +278,29 @@ export async function prepareWorkerRetirementFrameImages(
       new Set(rows.map((r) => r.storage_key)).size !== rows.length ||
       (!files && !prior) || (transfer && (prior !== undefined || !files || !points || !isAbsolute(transfer.mediaRoot))))
     throw Error("Incomplete exact frame image retirement inventory");
+  if (
+    files &&
+    (new Set(files.map((file) => file.path)).size !== files.length ||
+      files.some(
+        (file) =>
+          !file.path ||
+          !/^[a-f0-9]{64}$/.test(file.sha256) ||
+          !Number.isSafeInteger(file.byteSize) ||
+          file.byteSize <= 0,
+      ))
+  )
+    throw Error("Invalid frame image native file inventory");
+  if (
+    points &&
+    (new Set(points.map((point) => point.attemptId)).size !== points.length ||
+      points.some(
+        (point) =>
+          !point.attemptId ||
+          (point.resultId !== null && !point.resultId) ||
+          !/^[a-f0-9]{64}$/.test(point.pointSignature),
+      ))
+  )
+    throw Error("Invalid frame image scientific point inventory");
   const originals = files?.filter((f) => f.path.includes("/frames/"));
   if (originals && (originals.length !== rows.length || new Set(originals.map((f) => f.path)).size !== rows.length))
     throw Error("Frame image inventory differs from native files");
@@ -284,8 +328,12 @@ export async function prepareWorkerRetirementFrameImages(
     try { receipt = await readWorkerFrameImageCustody(db, source, signal); }
     catch (error) {
       if (!transfer || !allowsPreparation(error)) throw error;
-      if (copied >= MAX_TRANSFER_FILES || bytes + source.byteSize > MAX_TRANSFER_BYTES)
+      if (copied >= MAX_TRANSFER_FILES || bytes + source.byteSize > MAX_TRANSFER_BYTES) {
+        if (copied > 0) {
+          throw new WorkerFrameImageTransferBudget(copied, bytes);
+        }
         throw Error("Frame image custody preparation reached its transfer budget");
+      }
       receipt = await putWorkerFrameImageCustody(db, transfer.mediaRoot, job, source.artifactId);
       copied++; bytes += source.byteSize;
     }

@@ -24,6 +24,7 @@ import {
 } from "./terminal-rank-reference-contracts";
 import { configuredControlPlaneToken } from "./config";
 import { affirmClosedWorkingFileEpoch } from "./closed-working-file-epoch";
+import { WorkerFrameImageTransferBudget } from "./frame-image-custody-client";
 import {
   openProgressiveArchive,
   preflightProgressiveArchive,
@@ -1722,7 +1723,17 @@ type ClosedProgressiveOptions = {
     cancelledPartial?: boolean;
     signal?: AbortSignal;
     frameCustody?: FrameImageCustodyReceipt[];
-    prepareFrameCustody?: (job: string, signal: AbortSignal) => Promise<FrameImageCustodyReceipt[]>;
+    prepareFrameCustody?: (
+      job: string,
+      points: FrameImagePointBinding[],
+      signal: AbortSignal,
+    ) => Promise<FrameImageCustodyReceipt[]>;
+};
+
+type FrameImagePointBinding = {
+  attemptId: string;
+  resultId: string | null;
+  pointSignature: string;
 };
 
 function matchesEvidencePins(options: ClosedProgressiveOptions, saved: {scientificSha256?: unknown; mediaSha256?: unknown}) {
@@ -2858,10 +2869,8 @@ export async function closedProgressiveJob(
     return closedTerminalRankScratch(db, engine, id, options);
   }
   const { now, ageMs, timeoutMs } = options;
-  let frameCustody = options.prepareFrameCustody
-    ? await options.prepareFrameCustody(id, options.signal ?? AbortSignal.timeout(20 * 60_000))
-    : options.frameCustody;
-  if (frameCustody === undefined && options.automatic)
+  let frameCustody = options.frameCustody;
+  if (frameCustody === undefined && !options.prepareFrameCustody && options.automatic)
     frameCustody = await loadFrameImageCustodyReceipts(db, id);
   if (options.registerCompletedRead && (!options.inspect || !options.verifyCompleted || !options.expectedPlan))
     throw Error("Working-file registration requires an exact completed read-only replay");
@@ -2890,7 +2899,8 @@ export async function closedProgressiveJob(
   if ((options.expectedRegisteredStopSha256 !== undefined && options.expectedRegisteredStopSha256 !== stopSha256) ||
       (!options.inspect && hubStop && !options.expectedRegisteredStopSha256))
     throw Error("Registered terminal source differs from the pinned read-only proof");
-  const source = await db.transaction(async (raw) => {
+  const restoreSignal = options.signal ?? AbortSignal.timeout(20 * 60_000);
+  const loadSource = async (frameProof: FrameImageCustodyReceipt[] | undefined) => db.transaction(async (raw) => {
     const tx = raw as unknown as DB;
     await setClosedRetentionPlanningLimits(tx, timeoutMs);
     if (options.linkedContinuation !== undefined)
@@ -2925,8 +2935,26 @@ export async function closedProgressiveJob(
           (completedSibling.registeredTerminalPromiseSha256 ?? null) !== stopSha256))
         throw Error("Completed startup sibling receipt differs from the signed evidence or owner");
     }
-    return {...await proofs(tx, id, media, historical, options.keepMedia, options.automatic, frameCustody), completedSibling};
+    return {...await proofs(tx, id, media, historical, options.keepMedia, options.automatic, frameProof), completedSibling};
   });
+  // Frame images are separate from the engine bundle. The first pass binds the
+  // exact signed point set without authorizing any local deletion. The worker
+  // callback then validates the complete local frame inventory and transfers
+  // only a serialized bounded window. A second proof pass adds the immutable
+  // receipts before the native planner is allowed to inspect or remove files.
+  let source = await loadSource(frameCustody);
+  if (options.prepareFrameCustody && frameCustody === undefined) {
+    frameCustody = await options.prepareFrameCustody(
+      id,
+      source.archives.map(({ point }) => ({
+        attemptId: point.attemptId,
+        resultId: point.resultId,
+        pointSignature: point.pointSignature,
+      })),
+      restoreSignal,
+    );
+    source = await loadSource(frameCustody);
+  }
   if (cancelledPartial) {
     const [state] = await db.execute(sql`SELECT status,engine_state,total_cases,completed_cases
       FROM sim_jobs WHERE id=${id}::uuid`);
@@ -2944,7 +2972,6 @@ export async function closedProgressiveJob(
         source.media.length !== successful * 8)
       throw Error("Cancelled partial job is not a complete proven URANS prefix");
   }
-  const restoreSignal = options.signal ?? AbortSignal.timeout(20 * 60_000);
   const ordinaryAssignment = verifyNative ? await assertOrdinaryRegisteredCustody(db,id,restoreSignal) : undefined;
   const checkpointOptions = { legacyAssignment: !verifyNative, historical: Boolean(options.historicalRaw) };
   const manifests = source.archives.map((a) => a.manifest);
@@ -3688,6 +3715,7 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
 
 function holdReason(error: unknown) {
   const message = error instanceof Error ? error.message : "";
+  if (error instanceof WorkerFrameImageTransferBudget) return "bounded frame image transfer";
   if (message.startsWith("registered-frame-protection-gap:")) return "registered-frame-protection-gap";
   if (message.startsWith("registered-artifact-protection-gap:")) return "registered-artifact-protection-gap";
   if (error instanceof EngineError) return `engine-${error.status ?? "unavailable"}`;
@@ -3702,19 +3730,32 @@ function holdReason(error: unknown) {
   return "custody-proof-failed";
 }
 
-async function deferAutomaticFiles(db: DB, id: string, reason: string) {
+async function deferAutomaticFiles(
+  db: DB,
+  id: string,
+  reason: string,
+  progress?: { files: number; bytes: number },
+) {
   const repeats = sql`CASE WHEN strip_report#>>'{closedProgressiveScan,reason}'=${reason}
     THEN least(7,coalesce((strip_report#>>'{closedProgressiveScan,attempts}')::int,0)+1) ELSE 1 END`;
+  const retrySeconds = reason === "bounded frame image transfer"
+    ? sql`60`
+    : sql`least(21600,300*power(2,(${repeats})-1))`;
   await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(coalesce(strip_report,'{}'::jsonb),'{closedProgressiveScan}',
     jsonb_build_object('checkedAt',clock_timestamp(),'reason',${reason}::text,'attempts',${repeats},
-      'retryAfter',clock_timestamp()+make_interval(secs=>least(21600,300*power(2,(${repeats})-1))::float8)))
+      'retryAfter',clock_timestamp()+make_interval(secs=>${retrySeconds}::float8)
+      ${progress ? sql`, 'progressFiles',${progress.files}::int,'progressBytes',${progress.bytes}::bigint` : sql``}))
     WHERE id=${id}::uuid AND stripped_at IS NULL AND strip_report#>>'{closedProgressiveFiles,complete}' IS DISTINCT FROM 'true'`);
 }
 
 export async function stripClosedProgressiveJobs(
   db: DB, engine: ClosedProgressiveBackend, now: Date, ageMs: number, limit: number, timeoutMs: number,
   stop?: AbortSignal,
-  prepareFrameCustody?: (job: string, signal: AbortSignal) => Promise<FrameImageCustodyReceipt[]>,
+  prepareFrameCustody?: (
+    job: string,
+    points: FrameImagePointBinding[],
+    signal: AbortSignal,
+  ) => Promise<FrameImageCustodyReceipt[]>,
 ) {
   if (limit <= 0 || stop?.aborted) return 0;
   const deadline = AbortSignal.timeout(20 * 60_000);
@@ -3757,7 +3798,15 @@ export async function stripClosedProgressiveJobs(
       } else completed++;
     } catch (error) {
       const reason = holdReason(error);
-      if (automatic) await deferAutomaticFiles(db,id,reason);
+      if (automatic)
+        await deferAutomaticFiles(
+          db,
+          id,
+          reason,
+          error instanceof WorkerFrameImageTransferBudget
+            ? { files: error.successfulFiles, bytes: error.successfulBytes }
+            : undefined,
+        );
       else await record(db,id,false,reason);
     }
   }

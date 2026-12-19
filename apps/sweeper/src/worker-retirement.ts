@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { createReadStream, existsSync } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -50,6 +51,9 @@ import { assertRegisteredCheckpointReleased } from "./registered-retention-owner
 import { FileRetentionHold, RetentionFiles } from "./retention-files";
 import {
   prepareWorkerRetirementFrameImages,
+  WorkerFrameImageTransferBudget,
+  type WorkerRetirementFrameImageFile,
+  type WorkerRetirementFrameImagePoint,
   type WorkerRetirementFrameImageRow,
 } from "./frame-image-custody-client";
 
@@ -61,6 +65,7 @@ const main =
 const installed = "/opt/airfoilfoam-retention/bin/python";
 const live = sql`('pending','submitted','running','ingesting')`;
 const boundedTransferRetryReason = "bounded original media transfer";
+const boundedFrameTransferRetryReason = "bounded frame image transfer";
 
 type Options = {
   action: "preview" | "apply" | "recover";
@@ -127,6 +132,81 @@ type RecordState = {
   binding: string;
 };
 
+async function readClosedFrameImageFiles(
+  volume: string,
+  job: string,
+  rows: WorkerRetirementFrameImageRow[],
+  signal: AbortSignal,
+): Promise<WorkerRetirementFrameImageFile[]> {
+  const prefix = `jobs/${job}/`;
+  const expected = new Map<string, { sha256: string; byteSize: number }>();
+  for (const row of rows) {
+    const path = row.storage_key.startsWith(prefix)
+      ? row.storage_key.slice(prefix.length)
+      : "";
+    if (
+      !path.startsWith("cases/") ||
+      !path.includes("/frames/") ||
+      path.split("/").some((part) => !part || part === "." || part === ".." || part.includes("\\")) ||
+      !/^[a-f0-9]{64}$/.test(row.sha256) ||
+      !Number.isSafeInteger(Number(row.byte_size)) ||
+      Number(row.byte_size) <= 0 ||
+      expected.has(path)
+    )
+      throw Error("Frame image inventory differs from its closed job source");
+    expected.set(path, { sha256: row.sha256, byteSize: Number(row.byte_size) });
+  }
+
+  const rootPath = resolve(volume, "jobs", job);
+  const root = await lstat(rootPath);
+  if (!root.isDirectory() || root.isSymbolicLink())
+    throw Error("Frame image inventory has no exact local job directory");
+
+  const actual = new Map<string, WorkerRetirementFrameImageFile>();
+  const hashFile = async (path: string, fullPath: string) => {
+    const hash = createHash("sha256");
+    let byteSize = 0;
+    for await (const chunk of createReadStream(fullPath)) {
+      signal.throwIfAborted();
+      byteSize += chunk.length;
+      hash.update(chunk);
+    }
+    actual.set(path, { path, sha256: hash.digest("hex"), byteSize });
+  };
+  const visit = async (directory: string, insideFrames: boolean): Promise<void> => {
+    signal.throwIfAborted();
+    const entries = await readdir(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      signal.throwIfAborted();
+      const fullPath = join(directory, entry.name);
+      const stat = await lstat(fullPath);
+      if (stat.isSymbolicLink()) {
+        if (insideFrames) throw Error("Frame image inventory contains a symlink");
+        continue;
+      }
+      const frameDirectory = insideFrames || entry.name === "frames";
+      if (stat.isDirectory()) {
+        await visit(fullPath, frameDirectory);
+      } else if (frameDirectory) {
+        if (!stat.isFile()) throw Error("Frame image inventory contains a non-file");
+        const path = relative(rootPath, fullPath).split(sep).join("/");
+        await hashFile(path, fullPath);
+      }
+    }
+  };
+  await visit(join(rootPath, "cases"), false);
+
+  if (
+    actual.size !== expected.size ||
+    [...expected].some(([path, identity]) => {
+      const file = actual.get(path);
+      return !file || file.sha256 !== identity.sha256 || file.byteSize !== identity.byteSize;
+    })
+  )
+    throw Error("Frame image inventory differs from native files");
+  return [...actual.values()].sort((left, right) => left.path.localeCompare(right.path));
+}
+
 /** Prepare every separately stored HZ frame for the ordinary automatic
  * retention lane. A missing Hub frame row is acceptable; the local artifact,
  * its manifest and registered worker point are the exact source inventory. */
@@ -134,14 +214,18 @@ export async function prepareClosedFrameImageCustody(
   db: DB,
   job: string,
   volume: string,
+  points: WorkerRetirementFrameImagePoint[],
   signal: AbortSignal,
 ) {
   const rows = await db.execute<WorkerRetirementFrameImageRow>(sql`SELECT id,result_id,result_attempt_id,
     storage_key,mime_type,sha256,byte_size,engine_case_slug,aoa_deg,field,role,metadata
     FROM solver_evidence_artifacts WHERE engine_job_id=${job} AND kind='frame_image' ORDER BY id`);
   if (!rows.length) return [];
+  const files = await readClosedFrameImageFiles(volume, job, rows, signal);
   const prepared = await prepareWorkerRetirementFrameImages(db, job, {
     rows,
+    files,
+    points,
     transfer: {mediaRoot: volume},
     signal,
   });
@@ -744,7 +828,8 @@ async function retireClosedWorkerJobInternal(
         expectedMediaSha256: saved.mediaSha256,
         expectedNativeOwner: fileProof?.owner,
         expectedRestoreSha256: saved.automaticVerification?.restoreSha256,
-        prepareFrameCustody: (id, frameSignal) => prepareClosedFrameImageCustody(db, id, options.volume, frameSignal),
+        prepareFrameCustody: (id, points, frameSignal) =>
+          prepareClosedFrameImageCustody(db, id, options.volume, points, frameSignal),
       },
     );
     if (
@@ -1012,9 +1097,9 @@ async function findNextWorkerRetirement(db: DB) {
         AND COALESCE(j.strip_report#>>'{workerRetirement,state}','authorized')='authorized'
         AND COALESCE((j.strip_report#>>'{workerRetirementRetry,after}')::timestamptz,'-infinity')<=now()
       ORDER BY (j.strip_report ? 'workerRetirement') DESC,
-        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}'=${boundedTransferRetryReason}
+        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
           THEN 1 ELSE 0 END,
-        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}'=${boundedTransferRetryReason}
+        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
           THEN (j.strip_report#>>'{workerRetirementRetry,attemptedAt}')::timestamptz END ASC NULLS LAST,
         (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint DESC NULLS LAST,j.id LIMIT 1`);
   });
@@ -1072,15 +1157,26 @@ export async function retireNextWorkerJob(
       } catch (error) {
         if (signal.aborted) return { selected: true, receipt: null };
         const message = error instanceof Error ? error.message : "";
+        const transferBudget =
+          error instanceof WorkerOriginalMediaTransferBudget ||
+          error instanceof WorkerFrameImageTransferBudget
+            ? error
+            : undefined;
+        const boundedOriginalTransfer =
+          transferBudget instanceof WorkerOriginalMediaTransferBudget;
+        const boundedFrameTransfer =
+          transferBudget instanceof WorkerFrameImageTransferBudget;
         const boundedTransferProgress =
           !candidate.authorization &&
-          error instanceof WorkerOriginalMediaTransferBudget &&
-          Number.isSafeInteger(error.successfulFiles) &&
-          error.successfulFiles > 0 &&
-          Number.isSafeInteger(error.successfulBytes) &&
-          error.successfulBytes > 0;
+          transferBudget !== undefined &&
+          Number.isSafeInteger(transferBudget.successfulFiles) &&
+          transferBudget.successfulFiles > 0 &&
+          Number.isSafeInteger(transferBudget.successfulBytes) &&
+          transferBudget.successfulBytes > 0;
         const reason = boundedTransferProgress
-          ? boundedTransferRetryReason
+          ? boundedFrameTransfer
+            ? boundedFrameTransferRetryReason
+            : boundedTransferRetryReason
           : deadline.aborted
             ? "timeout"
             : error instanceof FileRetentionHold
@@ -1094,8 +1190,8 @@ export async function retireNextWorkerJob(
         await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
           jsonb_build_object('workerRetirementRetry',jsonb_build_object('reason',${reason}::text,
             'after',clock_timestamp()+${retryInterval},'attemptedAt',clock_timestamp(),
-            'progressFiles',${boundedTransferProgress ? error.successfulFiles : null}::int,
-            'progressBytes',${boundedTransferProgress ? error.successfulBytes : null}::bigint))
+            'progressFiles',${boundedTransferProgress ? transferBudget!.successfulFiles : null}::int,
+            'progressBytes',${boundedTransferProgress ? transferBudget!.successfulBytes : null}::bigint))
           WHERE id=${job}::uuid AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${candidate.ordinary}
             AND strip_report#>>'{workerRetirement,state}' IS DISTINCT FROM 'removed'`);
         console.warn(
