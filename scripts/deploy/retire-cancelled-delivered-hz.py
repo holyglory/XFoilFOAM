@@ -532,6 +532,9 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
     raw_copies, raw_fields, raw_count = "", "", ""
     raw_guard, report_inventory = "", ""
     linked_count = "copies.n"
+    reported_association = """(h.sequence=w.sequence OR h.sequence=(SELECT max(link.sequence)
+            FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
+              AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature))"""
     if allow_unstaged_diagnostics:
         raw_copies = " UNION ALL SELECT * FROM (" + unstaged_diagnostic_copy_sql() + ") raw"
         raw_fields = ',false "rawUnstaged"'
@@ -541,15 +544,21 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
             ORDER BY expected.sequence),'[]'::jsonb) FROM progressive_worker_reports expected
             WHERE expected.sim_job_id=c.id AND (expected.result_payload_hash IS NOT NULL
                 OR expected.report->'result' IS DISTINCT FROM 'null'::jsonb))"""
-        # A missing original association is eligible only with an unstaged raw
-        # original and a later terminal, linked, staged and archived anchor.
-        # Missing staging on any existing link remains a hard rejection.
-        raw_anchor = """h.sequence>w.sequence AND h.sequence=(SELECT max(final.sequence)
-                FROM progressive_worker_reports final WHERE final.sim_job_id=c.id)
+        # The receipt may name a proved middle association. Independently keep
+        # the latest report as a terminal, linked, staged and archived copy of
+        # this exact diagnostic. Every other link still needs its whole proof.
+        raw_anchor = """h.sequence>w.sequence
             AND EXISTS (SELECT FROM progressive_worker_reports final
-                WHERE final.sim_job_id=c.id AND final.sequence=h.sequence
-                    AND final.stopped_engine_job_id=c.id::text)"""
+                WHERE final.sim_job_id=c.id AND final.sequence>=h.sequence
+                    AND final.sequence=(SELECT max(latest.sequence)
+                        FROM progressive_worker_reports latest WHERE latest.sim_job_id=c.id)
+                    AND final.stopped_engine_job_id=c.id::text
+                    AND EXISTS (SELECT FROM jsonb_array_elements(copies.items) proof
+                        WHERE proof->'seq'=to_jsonb(final.sequence)
+                            AND proof->'rawUnstaged'='false'::jsonb))"""
         raw_guard = f" AND (copies.raw_n=0 OR ({raw_anchor}))"
+        reported_association = f"""({reported_association} OR
+            (h.receipt->'version'='1'::jsonb AND copies.raw_n>0 AND ({raw_anchor})))"""
         first_association = f"""({first_association} OR (({raw_anchor})
             AND EXISTS (SELECT FROM ({unstaged_diagnostic_copy_sql()}) raw WHERE raw.seq=w.sequence)))"""
     copies_complete = f"""copies.n>0 AND {linked_count}=(SELECT count(*) FROM progressive_worker_evidence_attempts link
@@ -560,9 +569,7 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False):
               ((link.result_attempt_id=a.id AND link.point_content_signature IS DISTINCT FROM h.point_content_signature)
                OR (link.point_content_signature=h.point_content_signature AND link.result_attempt_id IS DISTINCT FROM a.id)))
         AND h.sequence>=w.sequence
-        AND (h.sequence=w.sequence OR h.sequence=(SELECT max(link.sequence)
-            FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
-              AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature))
+        AND {reported_association}
         AND EXISTS (SELECT FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
             AND link.sequence=h.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)
         AND {first_association}{raw_guard}"""
@@ -1261,12 +1268,31 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
     reported_sequence = local.get("reportedSeq")
     if not worker_copies or not hub_copies or not signed_copies:
         return False
+    terminal_sequence = max(worker_copies)
+    raw_sequences = {sequence for sequence, copy in worker_copies.items() if copy.get("rawUnstaged") is True}
+    middle_copy = allow_unstaged_diagnostics and local["diagnostic"]["version"] == 1 and bool(raw_sequences)
     if (set(worker_copies) != set(hub_copies) or set(hub_copies) != set(signed_copies)
             or local["seq"] not in worker_copies or local.get("reportedSeq") not in worker_copies
             or type(local.get("reportedSeq")) is not int or local["reportedSeq"] < local["seq"]
-            or (reported_sequence != local["seq"] and reported_sequence != max(worker_copies))
+            or (reported_sequence != local["seq"] and reported_sequence != terminal_sequence and not middle_copy)
             or local["metadataOnly"] is not True):
         return False
+    if middle_copy:
+        inventory = local.get("reportSequences")
+        terminal = worker_copies[terminal_sequence]
+        body = signed_copies[terminal_sequence].get("reportBody")
+        stop = body.get("stopProof") if type(body) is dict else None
+        if (type(inventory) is not list or not inventory
+                or any(type(sequence) is not int or sequence <= 0 for sequence in inventory)
+                or max(inventory) != terminal_sequence or terminal.get("rawUnstaged") is not False
+                or terminal.get("staged") != terminal["report"]
+                or worker_copies[reported_sequence].get("rawUnstaged") is not False
+                or type(body) is not dict or type(body.get("status")) is not dict
+                or body["status"].get("state") not in ("completed", "failed", "cancelled")
+                or type(stop) is not dict or stop.get("job_id") != job
+                or any(stop.get(field) is not True for field in
+                       ("execution_stopped", "producer_stopped", "namespace_verified"))):
+            return False
     for sequence, signed in signed_copies.items():
         worker, hub_copy = worker_copies[sequence], hub_copies[sequence]
         raw = worker.get("rawUnstaged") is True
@@ -1274,7 +1300,7 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
         # that whole value against the authenticated original; do not invent
         # local member hashes, staging receipts or compact-header authority.
         if raw and not (allow_unstaged_diagnostics and local["diagnostic"]["version"] == 1
-                        and sequence < reported_sequence and local["seq"] < reported_sequence
+                        and sequence < terminal_sequence and local["seq"] < reported_sequence
                         and worker.get("staged") is None and worker.get("member") is None
                         and worker.get("memberSize") is None
                         and same_json(worker.get("reportBody"), signed.get("reportBody"))):

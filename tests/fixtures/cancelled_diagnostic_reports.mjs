@@ -49,7 +49,8 @@ if (input.op === "fixture") {
     error: "isolated material-domain rejection", evidence_artifacts: [] }));
   // The first sequence owns two points. Later reports repeat every earlier
   // source, as real cumulative worker reports do.
-  const reportPoints = input.fullInitialReport ? [failures] : input.singleSource ? failures.map(p=>[p]) :
+  const reportPoints = input.reportPointCounts ? input.reportPointCounts.map(n=>failures.slice(0,n)) :
+    input.fullInitialReport ? [failures] : input.singleSource ? failures.map(p=>[p]) :
     Array.from({length:count-1},(_,i)=>failures.slice(0,i+2));
   const reports = reportPoints.map((points, index) => {
     const state = index === reportPoints.length - 1 ? "failed" : "running";
@@ -94,7 +95,9 @@ if (input.op === "fixture") {
   const workerArchiveIdentity = { ...archiveIdentity, objectKey: "fixture/worker-reports.jsonl.gz",
     storedSha256: hash(workerBytes), storedByteSize: workerBytes.length, crc32c: crc32c(workerBytes) };
   const points = failures.map((point, index) => {
-    const report = reports[input.fullInitialReport ? 0 : input.singleSource ? index : Math.max(0, index - 1)];
+    const report = input.reportPointCounts ? reports.find(report=>report.result.polars[0].attempts.some(
+      source=>source.aoa_deg===point.aoa_deg)) :
+      reports[input.fullInitialReport ? 0 : input.singleSource ? index : Math.max(0, index - 1)];
     const source = progressiveReportedPointSources(report.result).find(s => s.point.aoa_deg === point.aoa_deg);
     const projection = progressiveRemotePointProjection({ ...source, envelope, report });
     const member = reportTextIdentity(JSON.stringify(report));

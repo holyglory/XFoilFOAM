@@ -7133,7 +7133,7 @@ def _cancelled_diagnostic_peer(sql, **options):
               INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,reference_chord_m,campaign_id,
                 status,engine_state,completed_cases,request_payload,"finishedAt","ingestedAt")
               VALUES('{job}','{job}','{airfoil}','[]',1,'{module['N']['CAMPAIGN']}',
-                '{'failed' if hub else 'cancelled'}','failed',8,{literal(request)},now(),now());
+                '{'failed' if hub else 'cancelled'}','failed',{len(data['points'])},{literal(request)},now(),now());
               INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,
                 status,"expiresAt") VALUES('{promise}','{envelope['solverId']}','{airfoil}','{revision}','cancelled',now());
               INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
@@ -7332,7 +7332,7 @@ def _cancelled_checked_pattern(peer):
     assert held == {}
     cloud = _cancelled_diagnostic_cloud(peer["module"], peer["data"], hub[job][3])
     assert not cloud.get("error"), cloud.get("error")
-    assert cloud["checked"] == len(cloud["diagnostics"]) == 8
+    assert cloud["checked"] == len(cloud["diagnostics"]) == len(peer["data"]["points"])
     for point in hub[job][3]:
         point["verified"] = cloud["diagnostics"][point["point"]]
     return {**peer, "hub": hub, "cloud": cloud}
@@ -7371,6 +7371,32 @@ def cancelled_unstaged_contract(obsolete_attempt_database):
             firstSequence=3, repeatCount=2, fullInitialReport=True, cumulativeCopies=True,
             receiptAtFirst=True, lateOnlyStaging=True, compactHub=True) as peer:
         yield _cancelled_checked_pattern(peer)
+
+
+@contextlib.contextmanager
+def _cancelled_middle_receipt_peer(sql, sequences, reported, staged):
+    # Two real failed diagnostics: the first is repeated around a middle HZ
+    # receipt; the second first appears in the final, staged terminal report.
+    with _cancelled_diagnostic_peer(sql, **_cancelled_producer_defaults(), count=2,
+            reportSequences=sequences, reportPointCounts=[1] * (len(sequences) - 1) + [2],
+            cumulativeCopies=True, receiptAtFirst=True, compactHub=True) as peer:
+        selected = ",".join(str(sequence) for sequence in staged)
+        sql(f"""SET search_path={peer['schemas'][1]},public;
+          UPDATE progressive_worker_hub_receipts SET sequence={reported}
+            WHERE point_content_signature='{peer['data']['points'][0]['signature']}';
+          DELETE FROM progressive_worker_evidence_attempts WHERE sequence NOT IN ({selected});
+          DELETE FROM progressive_worker_evidence_receipts WHERE sequence NOT IN ({selected});
+          DELETE FROM progressive_report_archive_members WHERE sequence NOT IN ({selected});
+          {peer['compact']} AND w.sequence IN ({selected});""")
+        yield _cancelled_checked_pattern(peer)
+
+
+@pytest.fixture(scope="module")
+def cancelled_middle_receipt_contract(obsolete_attempt_database):
+    # Both raw and fully proved linked copies occur before AND after h.sequence.
+    with _cancelled_middle_receipt_peer(obsolete_attempt_database,
+            [3, 4, 5, 6, 7, 8, 9], 6, [4, 6, 8, 9]) as peer:
+        yield peer
 
 
 @pytest.fixture(scope="module")
@@ -7434,6 +7460,142 @@ def test_cancelled_v1_late_receipt_sequence_accepts_only_exact_repeated_copies(
             f"WHERE point_content_signature='{point['signature']}' AND sequence={point['sequence']}") as query:
         worker, held = m["snapshot"](query, peer["pairs"], False)
         assert worker == {} and set(held) == {job}
+
+
+@pytest.mark.parametrize("sequences,reported,staged", [
+    ([4, 5, 8], 5, [5, 8]),
+    ([5, 7, 9], 7, [7, 9]),
+    ([45, 55, 80], 55, [55, 80]),
+    ([3, 4, 5, 6, 7, 8, 9], 6, [4, 6, 8, 9]),
+], ids=["4-5-8", "5-7-9", "45-55-80", "raw-and-linked-before-and-after"])
+def test_cancelled_v1_unstaged_middle_receipt_keeps_exact_terminal_copies(
+        obsolete_attempt_database, tmp_path, sequences, reported, staged):
+    from types import SimpleNamespace
+
+    with _cancelled_middle_receipt_peer(obsolete_attempt_database, sequences, reported, staged) as peer:
+        m, job = peer["module"], peer["data"]["job"]
+        with _cancelled_diagnostic_transaction(peer, False) as query:
+            worker, held = m["snapshot"](query, peer["pairs"], False)
+            assert worker == {} and set(held) == {job}
+            worker, held = m["snapshot"](query, peer["pairs"], False, allow_unstaged_diagnostics=True)
+            assert held == {} and len(worker[job][3]) == 2
+            by_sequence = {point["seq"]: point for point in worker[job][3]}
+            first, final = by_sequence[sequences[0]], by_sequence[sequences[-1]]
+            assert first["diagnostic"]["sequence"] == first["seq"] == sequences[0]
+            assert first["reportedSeq"] == reported < sequences[-1]
+            assert [copy["seq"] for copy in first["copies"]] == sequences
+            assert [copy["seq"] for copy in first["copies"] if copy["rawUnstaged"] is False] == staged
+            assert final["reportedSeq"] == final["diagnostic"]["sequence"] == sequences[-1]
+            assert [copy["seq"] for copy in final["copies"]] == [sequences[-1]]
+            for point in (first, final):
+                terminal = point["copies"][-1]
+                assert terminal["rawUnstaged"] is False and terminal["staged"] == terminal["report"]
+                assert terminal["member"] and terminal["memberSize"] > 0
+            with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+                m["compare"](job, peer["hub"][job], worker[job], query)
+            points = m["compare"](job, peer["hub"][job], worker[job], query,
+                                  allow_unstaged_diagnostics=True)
+            assert len(points) == 2
+            authority = m["digest"]([peer["hub"][job], worker[job], peer["cloud"]])
+            state = _cancelled_native_workspace(tmp_path,
+                SimpleNamespace(module=m, data=peer["data"], points=points, count=2))
+            args = (*state.args[:4], authority, *state.args[5:])
+            plan = m["retire"](*args, False, None)
+            assert state.result["polars"][0]["points"] == []
+            assert m["retire"](*args, True, plan["plan"]) == plan
+            m["confirm_retirement"](tmp_path, job, plan)
+            assert not state.root.exists()
+
+
+def _cancelled_middle_receipt_refused(peer, change):
+    m, job = peer["module"], peer["data"]["job"]
+    with _cancelled_diagnostic_transaction(peer, False, change) as query:
+        worker, held = m["snapshot"](query, peer["pairs"], False, allow_unstaged_diagnostics=True)
+        if held:
+            assert worker == {} and set(held) == {job}
+        else:
+            with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs|diagnostic receipt|unproved worker report copy"):
+                m["compare"](job, peer["hub"][job], worker[job], query, allow_unstaged_diagnostics=True)
+
+
+@pytest.mark.parametrize("sequence", range(3, 10))
+def test_cancelled_v1_unstaged_middle_receipt_requires_every_report(cancelled_middle_receipt_contract, sequence):
+    _cancelled_middle_receipt_refused(cancelled_middle_receipt_contract,
+                                    f"DELETE FROM progressive_worker_reports WHERE sequence={sequence}")
+
+
+@pytest.mark.parametrize("sequence", [4, 6, 8, 9], ids=["linked-before", "receipt", "linked-after", "terminal"])
+@pytest.mark.parametrize("fault", ["link", "staging", "staging-signature", "member", "member-hash", "archive-pointer", "body"])
+def test_cancelled_v1_unstaged_middle_receipt_requires_every_staged_proof(
+        cancelled_middle_receipt_contract, sequence, fault):
+    if fault == "link":
+        change = f"DELETE FROM progressive_worker_evidence_attempts WHERE sequence={sequence}"
+    elif fault == "staging":
+        change = f"DELETE FROM progressive_worker_evidence_receipts WHERE sequence={sequence}"
+    elif fault == "staging-signature":
+        change = f"UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('d',64) WHERE sequence={sequence}"
+    elif fault == "member":
+        change = f"DELETE FROM progressive_report_archive_members WHERE sequence={sequence}"
+    elif fault == "member-hash":
+        change = f"UPDATE progressive_report_archive_members SET report_sha256=repeat('d',64) WHERE sequence={sequence}"
+    elif fault == "archive-pointer":
+        change = f"UPDATE progressive_worker_reports SET archive_bundle_id=NULL WHERE sequence={sequence}"
+    else:
+        # Keep protocol v1 valid so the proof, not the table check, rejects the drift.
+        change = f"UPDATE progressive_worker_reports SET report=jsonb_set(report,'{{status,total_cases}}','3') WHERE sequence={sequence}"
+    _cancelled_middle_receipt_refused(cancelled_middle_receipt_contract, change)
+
+
+@pytest.mark.parametrize("sequence", [5, 7], ids=["raw-before", "raw-after"])
+@pytest.mark.parametrize("fault", ["body", "signature", "staging", "unproven-link"])
+def test_cancelled_v1_unstaged_middle_receipt_authenticates_raw_copies_on_both_sides(
+        cancelled_middle_receipt_contract, sequence, fault):
+    if fault == "body":
+        change = f"""UPDATE progressive_worker_reports SET report=jsonb_set(report,
+            '{{result,polars,0,attempts,0,error}}','"changed raw copy"') WHERE sequence={sequence}"""
+    elif fault == "signature":
+        change = f"UPDATE progressive_worker_reports SET content_signature=repeat('d',64) WHERE sequence={sequence}"
+    elif fault == "staging":
+        change = f"""INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+            SELECT sim_job_id,sequence,content_signature FROM progressive_worker_reports WHERE sequence={sequence}"""
+    else:
+        change = f"""INSERT INTO progressive_worker_evidence_attempts(sim_job_id,sequence,result_attempt_id,point_content_signature)
+            SELECT sim_job_id,{sequence},result_attempt_id,point_content_signature FROM progressive_worker_hub_receipts
+            WHERE sequence=6"""
+    _cancelled_middle_receipt_refused(cancelled_middle_receipt_contract, change)
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE progressive_worker_hub_receipts SET sequence=7 WHERE sequence=6",
+    "UPDATE progressive_worker_hub_receipts SET sequence=2 WHERE sequence=6",
+    "UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{reportContentSignature}',to_jsonb(repeat('d',64))) WHERE sequence=6",
+    "UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof}','null') WHERE sequence=9",
+    """DELETE FROM progressive_worker_evidence_attempts WHERE sequence=9 AND result_attempt_id IN
+        (SELECT result_attempt_id FROM progressive_worker_hub_receipts WHERE sequence=6)""",
+    """INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+        SELECT sim_job_id,10,repeat('d',64),jsonb_set(report,'{sequence}','10'),now()
+        FROM progressive_worker_reports WHERE sequence=7""",
+], ids=["receipt-raw", "receipt-missing", "changed-receipt", "no-terminal-stop", "no-terminal-point", "later-unproved-report"])
+def test_cancelled_v1_unstaged_middle_receipt_never_substitutes_another_anchor(cancelled_middle_receipt_contract, change):
+    _cancelled_middle_receipt_refused(cancelled_middle_receipt_contract, change)
+
+
+@pytest.mark.parametrize("fault", ["missing", "generation", "truncated"])
+def test_cancelled_v1_unstaged_middle_receipt_requires_fresh_cloud_originals(cancelled_middle_receipt_contract, fault):
+    import copy
+
+    peer = cancelled_middle_receipt_contract
+    m, job = peer["module"], peer["data"]["job"]
+    cloud = _cancelled_diagnostic_cloud(m, peer["data"], peer["hub"][job][3], fault)
+    assert cloud.get("error") and cloud["checked"] == 0 and not cloud.get("diagnostics")
+    hub = copy.deepcopy(peer["hub"][job])
+    for point in hub[3]:
+        point.pop("verified")
+    with _cancelled_diagnostic_transaction(peer, False) as query:
+        worker, held = m["snapshot"](query, peer["pairs"], False, allow_unstaged_diagnostics=True)
+        assert held == {}
+        with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+            m["compare"](job, hub, worker[job], query, allow_unstaged_diagnostics=True)
 
 
 @pytest.mark.parametrize("compacted_anchor", [False, True], ids=["raw-anchor", "compacted-anchor"])
