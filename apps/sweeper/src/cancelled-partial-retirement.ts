@@ -5,6 +5,8 @@ import { canonicalAnalysisJson, type DB } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 import {
   closedProgressiveJob,
+  assertCancelledPartialAuthority,
+  assertCancelledPartialLocalAuthority,
   lockClosedWorkingFileReverification,
   registeredMediaIds,
   type ClosedProgressiveBackend,
@@ -170,6 +172,8 @@ async function inspect(
     !result.mediaSha256 ||
     !sha.test(result.mediaSha256) ||
     !result.registeredTerminalPromise ||
+    !result.registeredTerminalPromiseSha256 ||
+    !sha.test(result.registeredTerminalPromiseSha256) ||
     result.registeredTerminalPromise.jobState !== "cancelled" ||
     result.registeredTerminalPromise.engineState !== "cancelled" ||
     !["cancelled", "expired"].includes(result.registeredTerminalPromise.promiseState)
@@ -325,8 +329,10 @@ export async function retireCancelledPartialJob(
 
   if (action === "recover") {
     if (!saved || saved.state !== "authorized" || saved.plan !== options.plan ||
-        !saved.nativeOwner || !Array.isArray(saved.originalMedia))
+        !saved.nativeOwner || !Array.isArray(saved.originalMedia) ||
+        !saved.adoption || saved.adoption.version !== 1 || !sha.test(saved.adoption.terminalSha256))
       throw Error("Missing durable cancelled partial retirement authorization");
+    await assertCancelledPartialAuthority(db, job, signal, saved.adoption.terminalSha256);
     const rows = await readMediaRows(db, job);
     const media: WorkerRetirementMediaRow[] = rows;
     const receiptRows = media.length ? await prepareWorkerRetirementOriginalMedia(db, job, {
@@ -336,7 +342,11 @@ export async function retireCancelledPartialJob(
     }) : [];
     if (!receiptRows.length || digest(receiptRows.map((row) => row.receipt)) !== digest(saved.originalMedia))
       throw Error("Cancelled partial original media authority changed");
+    const finalRecoveryAuthority = await assertCancelledPartialAuthority(
+      db, job, signal, saved.adoption.terminalSha256,
+    );
     const removed = await fenced(db, job, initial!.strip_report, timeoutMs, async (tx) => {
+      await assertCancelledPartialLocalAuthority(tx, job, finalRecoveryAuthority);
       const result = await native(options, job, "recover", undefined, receiptRows, saved, saved.nativeOwner);
       const value: Authorization = { ...saved, ...result, state: "removed", removedAt: new Date().toISOString() };
       const updated = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||
@@ -348,6 +358,9 @@ export async function retireCancelledPartialJob(
   }
 
   const inspected = await inspect(db, job, options.volume, signal);
+  const inspectedAuthority = await assertCancelledPartialAuthority(
+    db, job, signal, inspected.registeredTerminalPromiseSha256,
+  );
   const originals = await prepareOriginals(
     db,
     job,
@@ -356,10 +369,14 @@ export async function retireCancelledPartialJob(
     saved?.originalMedia,
     action === "prepare" && !saved ? options.volume : undefined,
   );
+  await assertCancelledPartialAuthority(
+    db, job, signal, inspected.registeredTerminalPromiseSha256,
+  );
   if (action === "prepare") return { kind, job, status: "prepared" as const, originals: originals.length };
   const proof = await adoption(db, job, inspected, originals);
   if (saved && !isDeepStrictEqual(saved.adoption, proof))
     throw Error("Cancelled partial scientific or filesystem authority changed");
+  await assertCancelledPartialAuthority(db, job, signal, proof.terminalSha256);
   const preview = await native(options, job, "preview", inspected, originals,
     saved ?? { adoption: proof, plan: proof.planSha256, files: inspected.plan.files, allocatedBytes: 1 }, inspected.plan.nativeOwner!);
   // The closed-file proof and the native detach receipt intentionally count
@@ -387,6 +404,7 @@ export async function retireCancelledPartialJob(
   if (!saved) {
     const intent = { ...authority, state: "authorized" as const };
     await fenced(db, job, initial!.strip_report, timeoutMs, async (tx) => {
+      await assertCancelledPartialLocalAuthority(tx, job, inspectedAuthority);
       const intentRows = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||
         jsonb_build_object('cancelledPartialRetirement',${JSON.stringify(intent)}::jsonb)) WHERE id=${job}::uuid
         AND strip_report=${JSON.stringify(initial!.strip_report)}::jsonb RETURNING id`);
@@ -395,7 +413,11 @@ export async function retireCancelledPartialJob(
     });
     authorizedReport = { ...initial!.strip_report, cancelledPartialRetirement: intent };
   }
+  const finalAuthority = await assertCancelledPartialAuthority(
+    db, job, signal, authority.adoption.terminalSha256,
+  );
   const removed = await fenced(db, job, authorizedReport, timeoutMs, async (tx) => {
+    await assertCancelledPartialLocalAuthority(tx, job, finalAuthority);
     const result = await native(options, job, "apply", inspected, originals, authority, authority.nativeOwner);
     const value: Authorization = { ...authority, ...result, state: "removed", removedAt: new Date().toISOString() };
     const updated = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||

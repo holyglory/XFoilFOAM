@@ -11,6 +11,7 @@ import {
   verifyProgressiveEvidenceCustodyReceipt,
   verifyProgressiveRemoteExecution,
   type DB,
+  type ProgressiveCancelledPartialAuthority,
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
 import { sql, type SQL } from "drizzle-orm";
@@ -668,6 +669,7 @@ export type RegisteredStop = {
   baseUrl: string; solverId: string; promiseId: string; executionId: string;
   assignmentSignature: string; localEnvelopeSha256: string; stoppedReportSignature: string; receivedSequence: number;
   promiseState: "cancelled" | "expired"; jobState: string; engineState: string;
+  cancelledPartial?: ProgressiveCancelledPartialAuthority;
 };
 
 /** A stopped worker need not receive another assignment poll after its hub cancels the promise. */
@@ -675,7 +677,13 @@ function terminalPromiseSha256(stop: RegisteredStop | undefined) {
   return stop ? createHash("sha256").update(canonicalAnalysisJson(stop)).digest("hex") : null;
 }
 
-async function registeredTerminalPromise(db: DB, id: string, signal?: AbortSignal, pin = false): Promise<RegisteredStop | undefined> {
+async function registeredTerminalPromise(
+  db: DB,
+  id: string,
+  signal?: AbortSignal,
+  pin = false,
+  cancelledPartial = false,
+): Promise<RegisteredStop | undefined> {
   const [mirror] = await db.execute(sql`SELECT p.status,s.remote_solver_transfer_paused AS paused FROM sim_jobs j
     JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
     JOIN sync_api_settings s ON s.id=1 AND p.registered_solver_id=s.remote_solver_registered_id AND p.source_base_url=s.upstream_base_url
@@ -696,7 +704,9 @@ async function registeredTerminalPromise(db: DB, id: string, signal?: AbortSigna
       !Number.isSafeInteger(sequence) || sequence < 1)
     throw Error("Job has active ownership or lacks an exact acknowledged stop");
   const { readRegisteredArchive } = await import("@aerodb/core/registered-archive-read");
-  const r = await readRegisteredArchive(`${baseUrl}/progressive-executions/${id}`, authToken,
+  const r = await readRegisteredArchive(
+    `${baseUrl}/progressive-executions/${id}${cancelledPartial ? "?cancelledPartial=1" : ""}`,
+    authToken,
     signal ?? AbortSignal.timeout(30_000), "application/json");
   if (r.status !== 200 || !r.body || r.headers.get("content-type")?.split(";")[0] !== "application/json") {
     await r.body?.cancel();
@@ -717,8 +727,10 @@ async function registeredTerminalPromise(db: DB, id: string, signal?: AbortSigna
   if (declared !== null && Number(declared) !== length) throw Error("Incomplete registered assignment");
   const observed = JSON.parse(Buffer.concat(bytes).toString("utf8")) as {
     assignment?: { envelope?: unknown; executionStopped?: boolean; receivedSequence?: number;
+      terminalReceipt?: { reportSignature?: string; stopProofSignature?: string };
       promise?: { id?: string; status?: string }; job?: { status?: string; engineState?: string } };
     continuation?: { kind?: string };
+    cancelledPartial?: ProgressiveCancelledPartialAuthority;
   };
   const a = observed?.assignment;
   verifyProgressiveRemoteExecution(a?.envelope, {
@@ -729,9 +741,27 @@ async function registeredTerminalPromise(db: DB, id: string, signal?: AbortSigna
       !a.job?.status || !["cancelled", "done", "failed"].includes(a.job.status) ||
       !a.job.engineState || !["cancelled", "completed", "failed"].includes(a.job.engineState))
     throw Error("Registered hub has active ownership or lacks the matching terminal job, promise and report");
+  const partial = observed.cancelledPartial;
+  if (cancelledPartial) {
+    if (!partial || partial.version !== 1 || partial.executionId !== id ||
+        partial.solverId !== envelope.solverId || partial.promiseId !== envelope.promiseId ||
+        partial.assignmentSignature !== envelope.contentSignature ||
+        partial.epochId !== envelope.scope.epochId || partial.generationId !== envelope.scope.generationId ||
+        canonicalAnalysisJson(partial.scope) !== canonicalAnalysisJson(envelope.scope) ||
+        canonicalAnalysisJson(partial.request) !== canonicalAnalysisJson(envelope.request) ||
+        !partial.campaignId || !/^[a-f0-9-]{36}$/.test(partial.campaignId) ||
+        !partial.planRevisionId || !/^[a-f0-9-]{36}$/.test(partial.planRevisionId) ||
+        !partial.terminal || partial.terminal.sequence !== sequence ||
+        partial.terminal.reportSignature !== stop.content_signature ||
+        !/^[a-f0-9]{64}$/.test(partial.terminal.stopProofSignature) ||
+        a.terminalReceipt?.reportSignature !== partial.terminal.reportSignature ||
+        a.terminalReceipt?.stopProofSignature !== partial.terminal.stopProofSignature)
+      throw Error("Registered hub has no complete cancelled partial authority");
+  }
   return { baseUrl, solverId: envelope.solverId, promiseId: envelope.promiseId, executionId: id,
     assignmentSignature: envelope.contentSignature, localEnvelopeSha256: stop.local_envelope_sha, stoppedReportSignature: stop.content_signature, receivedSequence: sequence,
-    promiseState: a.promise.status, jobState: a.job.status, engineState: a.job.engineState };
+    promiseState: a.promise.status, jobState: a.job.status, engineState: a.job.engineState,
+    ...(cancelledPartial && partial ? { cancelledPartial: partial } : {}) };
 }
 
 const LIVE = sql`('pending','submitted','running','ingesting')`;
@@ -763,6 +793,8 @@ function eligible(
   cancelledPartial = false,
 ) {
   if (cancelledPartial) {
+    const authority = hubStop?.cancelledPartial;
+    if (!hubStop || !authority) return sql`FALSE`;
     return sql`j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id=j.id::text
       AND j.request_payload ? 'remoteProgressiveExecution' AND j.request_payload->>'remoteSolver'='true'
       AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL AND j.stripped_at IS NULL
@@ -775,29 +807,30 @@ function eligible(
         j.strip_report#>>'{cancelledPartialRetirement,state}'='authorized')
       AND EXISTS(SELECT FROM sync_sweep_promises p
         JOIN sync_api_settings s ON s.id=1
-        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id::text=j.id::text
-          AND dispatch.promise_id::text=p.id::text AND dispatch.solver_id::text=s.remote_solver_registered_id::text
-        JOIN progressive_generations generation ON generation.id::text=(j.request_payload#>>'{remoteProgressiveExecution,scope,generationId}')
-        JOIN calculation_epochs epoch ON epoch.id::text=generation.epoch_id::text AND epoch.current
-        JOIN sim_campaigns campaign ON campaign.id::text=generation.campaign_id::text AND campaign.id::text=j.campaign_id::text
         WHERE p.id::text=j.request_payload->>'syncPromiseId'
           AND p.registered_solver_id::text=s.remote_solver_registered_id::text
           AND p.source_base_url=s.upstream_base_url
-          AND p.status IN ('cancelled','expired') AND NOT s.remote_solver_transfer_paused
-          AND dispatch.content_signature=j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
-          AND dispatch.envelope=j.request_payload->'remoteProgressiveExecution'
-          AND j.request_payload->'progressive'=dispatch.envelope->'scope'
-          AND j.request_payload->'engineRequest'=dispatch.envelope->'request'
-          AND generation.status='active' AND NOT generation.benchmark_only
-          AND generation.retained_benchmark_campaign_id IS NULL
-          AND generation.plan_revision_id=campaign.current_plan_revision_id
-          AND campaign.status IN ('active','attention','paused'))
+          AND p.status=${hubStop.promiseState} AND NOT s.remote_solver_transfer_paused
+          AND p.id::text=${hubStop.promiseId}
+          AND p.registered_solver_id::text=${hubStop.solverId}
+          AND p.source_base_url=${hubStop.baseUrl})
+      AND j.request_payload->>'upstreamBaseUrl'=${hubStop.baseUrl}
+      AND j.request_payload#>>'{syncPromiseId}'=${hubStop.promiseId}
+      AND j.request_payload#>>'{remoteProgressiveExecution,solverId}'=${hubStop.solverId}
+      AND j.request_payload#>>'{remoteProgressiveExecution,promiseId}'=${hubStop.promiseId}
+      AND j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'=${hubStop.assignmentSignature}
+      AND j.request_payload#>>'{remoteProgressiveExecution,scope,epochId}'=${authority.epochId}
+      AND j.request_payload#>>'{remoteProgressiveExecution,scope,generationId}'=${authority.generationId}
+      AND encode(sha256(convert_to((j.request_payload->'remoteProgressiveExecution')::text,'UTF8')),'hex')=${hubStop.localEnvelopeSha256}
+      AND j.request_payload->'progressive'=${JSON.stringify(authority.scope)}::jsonb
+      AND j.request_payload->'engineRequest'=${JSON.stringify(authority.request)}::jsonb
       AND EXISTS(SELECT FROM progressive_worker_reports stop
         WHERE stop.sim_job_id::text=j.id::text AND stop.stopped_engine_job_id=j.engine_job_id
-          AND stop.acknowledged_at IS NOT NULL
-          ${hubStop ? sql`AND stop.sequence=${hubStop.receivedSequence}
-            AND stop.content_signature=${hubStop.stoppedReportSignature}
-            AND stop.assignment_signature=${hubStop.assignmentSignature}` : sql``})
+          AND stop.acknowledged_at IS NOT NULL AND stop.sequence=${hubStop.receivedSequence}
+          AND stop.content_signature=${hubStop.stoppedReportSignature}
+          AND stop.assignment_signature=${hubStop.assignmentSignature}
+          AND NOT EXISTS(SELECT FROM progressive_worker_reports later
+            WHERE later.sim_job_id=stop.sim_job_id AND later.sequence>stop.sequence))
       AND NOT EXISTS(SELECT FROM sim_jobs child WHERE child.status IN ${LIVE} AND
         (child.parent_job_id=j.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.engine_job_id))
       AND NOT ${progressiveCheckpointRetentionHoldSql(sql`j.id`, sql`j.engine_job_id`)}
@@ -874,6 +907,41 @@ function eligible(
       LEFT JOIN result_media_blobs blob ON blob.id=b.blob_id AND blob.backend='gcs' AND blob."verifiedAt" IS NOT NULL
        AND b.local_storage_key=m.storage_key AND blob.sha256=m.sha256 AND blob.byte_size=m.byte_size AND blob.mime_type=m.mime_type
       WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.engine_job_id) AND blob.id IS NULL ${unaccountedMedia(media)})`;
+}
+
+/** Re-read the authenticated hub proof and the HZ-only side of the same
+ * cancelled-partial eligibility predicate before a destructive phase. */
+export async function assertCancelledPartialLocalAuthority(
+  db: DB,
+  id: string,
+  stop: RegisteredStop,
+) {
+  if (!stop.cancelledPartial)
+    throw Error("Cancelled partial retention has no complete hub authority");
+  const [ready] = await db.execute(sql`SELECT j.id FROM sim_jobs j
+    WHERE j.id=${id}::uuid AND ${eligible(new Date(),0,undefined,[],false,undefined,stop,false,true)}`);
+  if (!ready)
+    throw Error("Cancelled partial HZ ownership, retention hold or terminal state changed");
+}
+
+export async function assertCancelledPartialAuthority(
+  db: DB,
+  id: string,
+  signal: AbortSignal,
+  expectedTerminalSha256?: string,
+) {
+  const stop = await registeredTerminalPromise(db, id, signal, true, true);
+  if (!stop?.cancelledPartial)
+    throw Error("Cancelled partial retention has no complete hub authority");
+  const actualTerminalSha256 = terminalPromiseSha256(stop);
+  if (expectedTerminalSha256 !== undefined && actualTerminalSha256 !== expectedTerminalSha256)
+    throw Error("Cancelled partial terminal ownership changed");
+  await db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    await setClosedRetentionPlanningLimits(tx, 60_000, false);
+    await assertCancelledPartialLocalAuthority(tx, id, stop);
+  });
+  return stop;
 }
 
 type ScientificPoint = {
@@ -2815,7 +2883,8 @@ export async function closedProgressiveJob(
     : undefined;
   if (options.linkedContinuation !== undefined && !options.preserveSolver) throw Error("Continuation links require a preserved solver");
   const hubStop = options.preserveSolver || cancelledPartial
-    ? await registeredTerminalPromise(db, id, options.signal, cancelledPartial || Boolean(options.expectedRegisteredStopSha256))
+    ? await registeredTerminalPromise(db, id, options.signal,
+      cancelledPartial || Boolean(options.expectedRegisteredStopSha256), cancelledPartial)
     : undefined;
   const stopSha256 = terminalPromiseSha256(hubStop);
   if ((options.expectedRegisteredStopSha256 !== undefined && options.expectedRegisteredStopSha256 !== stopSha256) ||

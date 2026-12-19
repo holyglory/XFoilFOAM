@@ -17,6 +17,7 @@ import {
   canonicalAnalysisJson,
   createClient,
   analysisContentHash,
+  readProgressiveCancelledPartialAuthority,
   signProgressiveEvidenceCustodyReceipt,
   sealProgressiveRemoteExecution,
   type DB,
@@ -1599,8 +1600,11 @@ it("operates the manual cancelled partial retirement path through signed PG cust
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
   const volume = await mkdtemp(join(tmpdir(), "cancelled-partial-retirement-"));
   const schema = "cancelled_partial_" + randomUUID().replaceAll("-", "");
+  const hubSchema = "cancelled_partial_hub_" + randomUUID().replaceAll("-", "");
   const connection = createClient({ max: 2, connection: { search_path: schema + ",public" } });
+  const hubConnection = createClient({ max: 2, connection: { search_path: hubSchema + ",public" } });
   const db = connection.db, job = randomUUID(), campaign = randomUUID(), revision = randomUUID();
+  const hubDb = hubConnection.db;
   const rootPath = fileURLToPath(new URL("../../../", import.meta.url));
   const python = process.env.AIRFOILFOAM_RETENTION_PYTHON || join(rootPath, ".venv/bin/python");
   const source = fileURLToPath(new URL("../test-support/automatic-retention-source.py", import.meta.url));
@@ -1647,8 +1651,23 @@ it("operates the manual cancelled partial retirement path through signed PG cust
       "progressive_work", "progressive_generations", "calculation_epochs", "sim_campaigns", "progressive_cfd_execution_stops",
       "progressive_remote_dispatches", "registered_remote_solvers"])
       await db.execute(sql`CREATE TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS)`);
+    await client.db.execute(sql.raw("CREATE SCHEMA " + hubSchema));
+    for (const def of tableDefinitions) await hubDb.execute(sql.raw("CREATE TABLE " + def));
+    for (const def of tableDefinitions) {
+      const table = def.slice(0, def.indexOf("("));
+      const columns = await hubDb.execute(sql`SELECT p.attname AS name,format_type(p.atttypid,p.atttypmod) AS type
+        FROM pg_attribute p WHERE p.attrelid=to_regclass(${"public." + table}) AND p.attnum>0 AND NOT p.attisdropped
+        AND NOT EXISTS(SELECT FROM pg_attribute f WHERE f.attrelid=to_regclass(${hubSchema + "." + table})
+          AND f.attnum>0 AND NOT f.attisdropped AND f.attname=p.attname)`);
+      for (const column of columns) await hubDb.execute(sql`ALTER TABLE ${sql.identifier(table)} ADD COLUMN
+        ${sql.identifier(String(column.name))} ${sql.raw(String(column.type))}`);
+    }
+    for (const table of ["progressive_generations", "calculation_epochs", "sim_campaigns", "progressive_historical_raw_archives",
+      "progressive_cfd_execution_stops", "progressive_remote_dispatches", "progressive_remote_reports",
+      "registered_remote_solvers"])
+      await hubDb.execute(sql`CREATE TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS)`);
     const [instance] = await db.execute(sql`SELECT instance_id FROM public.sync_api_settings WHERE id=1`);
-    registerRetentionOwnerRead(app, db, async (req, reply) => {
+    registerRetentionOwnerRead(app, hubDb, async (req, reply) => {
       if (req.headers["x-xfoilfoam-solver-token"] !== token) { reply.code(401).send(); return null; }
       return { id: solver, instanceId: String(instance!.instance_id), authTokenHash: sha(token) };
     });
@@ -1684,11 +1703,30 @@ it("operates the manual cancelled partial retirement path through signed PG cust
       const object = await store.verifyObject({ ...receipt.object, verifiedAt: new Date(receipt.object.verifiedAt) });
       return { ...receipt, object: { ...object, verifiedAt: object.verifiedAt.toISOString() }, challengeId: req.body.challengeId };
     });
-    app.get("/api/sync/v1/progressive-executions/:execution", async (req: any) => ({
-      assignment: { envelope: executionEnvelope!, receivedSequence: 1, executionStopped: true,
-        job: { status: "cancelled", engineState: "cancelled" }, promise: { id: promiseId, status: "cancelled" } },
-      continuation: { kind: "stop" },
-    }));
+    app.get("/api/sync/v1/progressive-executions/:execution", async (req: any, reply: any) => {
+      if (!executionEnvelope) return reply.code(409).send({ error: "missing fixture assignment" });
+      const authority = await readProgressiveCancelledPartialAuthority(hubDb, {
+        solverId: solver,
+        executionId: req.params.execution,
+        envelope: executionEnvelope,
+      });
+      if (!authority) return reply.code(409).send({ error: "hub authority unavailable" });
+      return {
+        assignment: {
+          envelope: executionEnvelope,
+          receivedSequence: authority.terminal.sequence,
+          executionStopped: true,
+          terminalReceipt: {
+            reportSignature: authority.terminal.reportSignature,
+            stopProofSignature: authority.terminal.stopProofSignature,
+          },
+          job: { status: "cancelled", engineState: "cancelled" },
+          promise: { id: promiseId, status: "cancelled" },
+        },
+        continuation: { kind: "stop" },
+        cancelledPartial: authority,
+      };
+    });
     app.get("/api/sync/v1/evidence-uploads/:upload/download", async (req: any, reply: any) => {
       archiveReads++;
       await broadLocks();
@@ -1714,18 +1752,30 @@ it("operates the manual cancelled partial retirement path through signed PG cust
     const envelope = points[0]!.assignment!;
     executionEnvelope = envelope;
     const epoch = envelope.scope.epochId, generation = envelope.scope.generationId;
-    await db.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${epoch},true,'cancelled-partial-test')`);
-    await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,current_plan_revision_id,status)
-      VALUES(${campaign},'cancelled-partial','cancelled-partial',${job},${revision},'active')`);
-    await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,status,benchmark_only)
-      VALUES(${generation},${epoch},${campaign},${revision},'cancelled-partial',${sha("cancelled-partial-scope")},'active',false)`);
-    await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,auth_token_hash,cpu_capacity)
-      VALUES(${solver},${instance!.instance_id},'cancelled-partial',${sha(token)},1)`);
-    await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
-      VALUES(${job},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',total_cases=5,completed_cases=3,
-      "finishedAt"=now(),"ingestedAt"=now(),campaign_id=${campaign},strip_report='{}'::jsonb,
+      "finishedAt"=now(),"ingestedAt"=now(),campaign_id=NULL,strip_report='{}'::jsonb,
       request_payload=request_payload || ${JSON.stringify({ progressive: envelope.scope, engineRequest: envelope.request })}::jsonb WHERE id=${job}`);
+    await hubDb.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+      VALUES(${promiseId},${base},${solver},'cancelled')`);
+    await hubDb.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${epoch},true,'cancelled-partial-test')`);
+    await hubDb.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,current_plan_revision_id,status)
+      VALUES(${campaign},'cancelled-partial','cancelled-partial',${job},${revision},'active')`);
+    await hubDb.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,status,benchmark_only)
+      VALUES(${generation},${epoch},${campaign},${revision},'cancelled-partial',${sha("cancelled-partial-scope")},'active',false)`);
+    await hubDb.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,auth_token_hash,cpu_capacity)
+      VALUES(${solver},${instance!.instance_id},'cancelled-partial',${sha(token)},1)`);
+    await hubDb.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+      VALUES(${job},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+    await hubDb.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,engine_state,request_payload,total_cases,completed_cases,
+      "finishedAt","ingestedAt",campaign_id,strip_report)
+      VALUES(${job},${job},'cancelled','cancelled',${JSON.stringify({
+        remoteSolver:true, remoteProgressiveExecution:envelope, syncPromiseId:promiseId, upstreamBaseUrl:base,
+        progressive:envelope.scope, engineRequest:envelope.request,
+      })}::jsonb,5,3,now(),now(),${campaign},'{}'::jsonb)`);
+    await hubDb.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+      VALUES(${job},${job},${epoch},${JSON.stringify({ execution_stopped:true })}::jsonb,${sha("stop")},now())`);
+    await hubDb.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+      VALUES(${job},1,${sha("r")},${JSON.stringify({ version:1, executionId:job, sequence:1 })}::jsonb)`);
     await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("r")},
       assignment_signature=${envelope.contentSignature},stopped_engine_job_id=${job},acknowledged_at=now() WHERE sim_job_id=${job}`);
     await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE sim_job_id=${job}`);
@@ -1807,6 +1857,11 @@ it("operates the manual cancelled partial retirement path through signed PG cust
     });
     const options = { volume, timeoutMs: 10_000, signal: AbortSignal.timeout(180_000) };
     const before = await snapshot(), filesBefore = await fileSnapshot();
+    await expect(retireCancelledPartialJob(db, job, {
+      ...options, signal: AbortSignal.abort(), action:"preview",
+    })).rejects.toThrow(/aborted|cancelled/i);
+    expect(await snapshot()).toEqual(before);
+    expect(await fileSnapshot()).toEqual(filesBefore);
     await expect(retireCancelledPartialJob(db, job, { ...options, action:"preview" })).rejects.toThrow(/409|acknowledgement|original media|custody/);
     expect(cloud.state.uploads).toBe(0);
     const prepared = await retireCancelledPartialJob(db, job, { ...options, action:"prepare" });
@@ -1850,6 +1905,36 @@ it("operates the manual cancelled partial retirement path through signed PG cust
       async () => { await db.execute(sql`UPDATE progressive_worker_reports SET assignment_signature=${sha("changed ownership")} WHERE sim_job_id=${job}`); },
       async () => { await db.execute(sql`UPDATE progressive_worker_reports SET assignment_signature=${envelope.contentSignature} WHERE sim_job_id=${job}`); }, /acknowledged stop|ownership/,
     );
+    const [hubJob] = await hubDb.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${job}`);
+    const hubPayload = hubJob!.request_payload as Record<string, unknown>;
+    await refuse(
+      async () => { await hubDb.execute(sql`UPDATE progressive_remote_dispatches SET envelope=${JSON.stringify({
+        ...envelope, request:{...envelope.request, expected_execution_pool:"changed-scope"},
+      })}::jsonb WHERE sim_job_id=${job}`); },
+      async () => { await hubDb.execute(sql`UPDATE progressive_remote_dispatches SET envelope=${JSON.stringify(envelope)}::jsonb WHERE sim_job_id=${job}`); }, /409|authority|ownership|unavailable/,
+    );
+    await refuse(
+      async () => { await hubDb.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify({
+        ...hubPayload, engineRequest:{...(hubPayload.engineRequest as Record<string, unknown>), expected_execution_pool:"changed-scope"},
+      })}::jsonb WHERE id=${job}`); },
+      async () => { await hubDb.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify(hubPayload)}::jsonb WHERE id=${job}`); }, /409|authority|ownership|unavailable/,
+    );
+    await refuse(
+      async () => { await hubDb.execute(sql`UPDATE calculation_epochs SET current=false WHERE id=${epoch}`); },
+      async () => { await hubDb.execute(sql`UPDATE calculation_epochs SET current=true WHERE id=${epoch}`); }, /409|authority|ownership|unavailable/,
+    );
+    await refuse(
+      async () => { await hubDb.execute(sql`UPDATE sim_campaigns SET status='archived' WHERE id=${campaign}`); },
+      async () => { await hubDb.execute(sql`UPDATE sim_campaigns SET status='active' WHERE id=${campaign}`); }, /409|authority|ownership|unavailable/,
+    );
+    const [claimSource] = await db.execute(sql`SELECT result_attempt_id,point_content_signature
+      FROM progressive_worker_evidence_attempts WHERE sim_job_id=${job} LIMIT 1`);
+    await refuse(
+      async () => { await db.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+        (sim_job_id,sequence,result_attempt_id,point_content_signature,claim_token,claim_expires_at)
+        VALUES(${job},1,${claimSource!.result_attempt_id},${claimSource!.point_content_signature},${randomUUID()},now()+interval '10 minutes')`); },
+      async () => { await db.execute(sql`DELETE FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=${job}`); }, /claim|hold|ownership|retention/i,
+    );
     const stablePreview = await retireCancelledPartialJob(db, job, { ...options, action:"preview" });
     if (!("plan" in stablePreview)) throw Error("Missing stable cancelled partial plan");
     let crashed = false;
@@ -1881,7 +1966,9 @@ it("operates the manual cancelled partial retirement path through signed PG cust
   } finally {
     await app.close();
     await connection.sql.end();
+    await hubConnection.sql.end();
     await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS " + schema + " CASCADE"));
+    await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS " + hubSchema + " CASCADE"));
     await rm(volume, { recursive:true, force:true });
     vi.unstubAllEnvs();
   }

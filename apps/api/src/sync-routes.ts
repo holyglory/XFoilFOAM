@@ -37,6 +37,7 @@ import {
   storeProgressiveRemoteReport,
   listProgressiveRemoteAssignments,
   readProgressiveRemoteAssignment,
+  readProgressiveCancelledPartialAuthority,
   readProgressiveRemoteContinuation,
   authorizeProgressiveRemoteStart,
   remoteAssetReferences,
@@ -7338,6 +7339,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
           failedRenderReceipts: z.literal("1").optional(),
           lateStopStorageSequences: z.string().regex(/^[1-9][0-9]{0,15}(?:,[1-9][0-9]{0,15}){0,7}$/).optional(),
           failedContinuationReceipts: z.literal("1").optional(),
+          cancelledPartial: z.literal("1").optional(),
         })
         .strict()
         // A read can request one custody check, or the ordinary assignment.
@@ -7387,6 +7389,19 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
         executionId: params.data.executionId,
         contentSignature: assignment.envelope.contentSignature,
       });
+      if (query.data.cancelledPartial === "1") {
+        const authority = await readProgressiveCancelledPartialAuthority(db, {
+          solverId: solver.id,
+          executionId: params.data.executionId,
+          envelope: assignment.envelope,
+        });
+        if (!authority)
+          return reply.code(409).send({
+            code: "cancelled_partial_authority_unavailable",
+            error: "The hub cannot affirm the exact cancelled partial retention scope",
+          });
+        return { assignment, continuation, cancelledPartial: authority };
+      }
       return { assignment, continuation };
     },
   );
