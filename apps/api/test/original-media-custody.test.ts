@@ -1579,6 +1579,11 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           sql`SELECT result_id,airfoil_id FROM result_attempts WHERE id=${f.attemptId}::uuid`,
         );
         const point = x.sources[0]!;
+        const manifestBytes = Buffer.from("immutable frame manifest");
+        const manifestPath = `jobs/${f.executionId}/cases/archive-case/evidence/evidence_manifest.json`;
+        await x.db.execute(sql`INSERT INTO solver_evidence_artifacts
+          (id,result_id,result_attempt_id,airfoil_id,sim_job_id,engine_job_id,engine_case_slug,method_key,aoa_deg,kind,field,role,storage_key,mime_type,sha256,byte_size,metadata)
+          VALUES(${randomUUID()}::uuid,${attempt!.result_id}::uuid,${f.attemptId}::uuid,${attempt!.airfoil_id}::uuid,${f.executionId}::uuid,${f.executionId},'archive-case','openfoam.urans',0,'manifest',NULL,NULL,${manifestPath},'application/json',${sha(manifestBytes)},${manifestBytes.length},'{}'::jsonb)`);
         for (let frameIndex = 0; frameIndex < frameCount; frameIndex++) {
           const id = randomUUID();
           const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, frameIndex >> 8, frameIndex & 0xff]);
