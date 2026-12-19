@@ -6067,11 +6067,13 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     import google_crc32c
     import airfoilfoam.worker_retirement as retirement
     from airfoilfoam.automatic_retention import restore_archive
-    from airfoilfoam.closed_progressive_retention import reclaim_closed_progressive_files
+    from airfoilfoam.closed_progressive_retention import reclaim_closed_progressive_files, _result_manifests
     from airfoilfoam.evidence_store import create_tar_zst
 
     options = getattr(request, "param", None)
     legacy_count = options.get("legacyAccepted") if isinstance(options, dict) else None
+    partial_count = options.get("cancelledPartial") if isinstance(options, dict) else None
+    cancelled_partial = isinstance(partial_count, int) and partial_count > 0
     empty = options == "failed-no-media"
     legacy_rans = options == "closed-stripped-rans"
     rans = options == "accepted-rans" or legacy_rans or bool(legacy_count)
@@ -6113,9 +6115,11 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         _write_json(fence / f".submission-{state}.json", {"version": 1, "job_id": job, "state": state,
                     "recorded_at": "2026-01-01", "request_sha256": "1" * 64})
     _write_json(root / "request.json", {"execution_id": job})
-    state = "failed" if empty else "completed"
+    state = "cancelled" if cancelled_partial else ("failed" if empty else "completed")
+    case_count = partial_count or legacy_count or 8
+    total_cases = 5 if cancelled_partial else case_count
     _write_json(root / "status.json", {"job_id": job, "state": state, "phase": state,
-                "completed_cases": legacy_count or 8, "total_cases": legacy_count or 8, "active_pids": [], "cpu_tokens_held": 0,
+                "completed_cases": case_count, "total_cases": total_cases, "active_pids": [], "cpu_tokens_held": 0,
                 "cpu_tokens_waiting": 0, "active_solver": None, "active_case_slug": None})
     mesh = _write(root / "cases/c0p05_u166/constant/polyMesh/points", b"shared original mesh")
     other = _write(root.parent / "unrelated/keep", b"another execution")
@@ -6124,7 +6128,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     archive_paths = []
     fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
               "pressure", "pressure_coefficient", "velocity_magnitude")
-    for index, angle in enumerate(range(-5, -5 + (legacy_count or 8))):
+    for index, angle in enumerate(range(-5, -5 + case_count)):
         if index == 7 and isinstance(options, dict) and "angle" in options:
             angle = options["angle"]
         case = root / "cases/c0p05_u166"
@@ -6133,7 +6137,9 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         folder = root / directory
         images = {}
         kept = []
-        success = ((rans and (not legacy_rans or index < 6)) or (not rans and index == 7)) and not empty
+        success = ((rans and (not legacy_rans or index < 6)) or
+                   (cancelled_partial and index == 0) or
+                   (not rans and not cancelled_partial and index == 7)) and not empty
         point_originals = []
         if success:
             for number, field in enumerate(fields):
@@ -6244,16 +6250,17 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                 artifact["mime_type"] = "application/json" if artifact["kind"] == "manifest" else "application/zstd"
         attempts = [PolarPoint.model_validate(attempt).model_dump(mode="json") for attempt in attempts]
     _write_json(root / "result.json", {"job_id": job, "state": state, "polars": [{"points": attempts, "attempts": attempts}]})
-    if legacy_rans or legacy_count:
+    if legacy_rans or legacy_count or cancelled_partial:
         # The old generic cleanup removed case state, without creating an
         # ordinary point-by-point working-file receipt. Keep that distinction;
         # this fixture must never manufacture a successful prerequisite.
-        shutil.rmtree(root / "cases/c0p05_u166/1")
+        if not cancelled_partial:
+            shutil.rmtree(root / "cases/c0p05_u166/1")
         if legacy_rans:
             _write_json(root / ".stripped.json", {"schemaVersion": 2, "complete": True,
                     "timestamp": now(), "mode": "full", "keep_case_state": False,
                     "bytes_freed": 4096, "files_removed": 2, "dirs_removed": 1})
-        ordinary = None
+        ordinary = reclaim_closed_progressive_files(root, proofs) if cancelled_partial else None
     else:
         ordinary = reclaim_closed_progressive_files(root, proofs)
         reclaim_closed_progressive_files(root, proofs, ordinary["plan"], reads)
@@ -6261,7 +6268,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     packet = {"action": "preview", "job": job, "manifests": proofs, "readbacks": reads,
               "owner": {"jobs": retirement.inode(root.parent), "job": retirement.inode(root),
                         "lock": retirement.inode(root / ".execute.lock")}}
-    if ordinary is not None:
+    if ordinary is not None and not cancelled_partial:
         packet["ordinaryPlan"] = ordinary["plan"]
     if not empty:
         packet["originalMedia"] = media
@@ -6275,6 +6282,27 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         packet["adoption"] = {"inventorySha256": current["inventorySha256"],
             "scientificSha256": sha(json.dumps(packet["scientificPoints"], sort_keys=True, separators=(",", ":")).encode()),
             "originalStripSha256": sha(b"preserved original strip report"), "strippedAt": "2025-01-02T00:00:00Z"}
+    if cancelled_partial:
+        from pathlib import PurePosixPath
+        declared = {}
+        original_media_rows = media
+        for proof, attempt in zip(proofs, attempts):
+            media = retirement._point_media(job, PurePosixPath(proof["directory"]), attempt.get("images"),
+                                            attempt.get("mean_images"), attempt.get("video"), True)
+            source = json.loads((root / proof["directory"] / "brokered_hub_binding.database.json").read_bytes())
+            source = source["authorization"]["receipt"]["source"]
+            for (_, media_kind, _), path in media.items():
+                declared[path] = (source, "video/mp4" if media_kind == "video" else "image/png")
+        media_files = {row["path"]: row for row in ordinary["mediaFiles"]}
+        originals_authority = retirement._originals(root, original_media_rows, declared, media_files).hex()
+        packet["kind"] = "cancelled-partial-retirement"
+        packet["scientificPoints"] = [{"attemptId": uuid(300 + i), "resultId": uuid(200 + i),
+            "pointSignature": str(i + 1) * 64, "regime": "urans", "status": "done" if i == 0 else "failed",
+            "aoa": str(point["aoa_deg"]), "cl": None, "cd": None, "cm": None} for i, point in enumerate(attempts)]
+        packet["adoption"] = {"version": 1, "assignment": "a" * 64, "terminalSha256": "b" * 64,
+            "scientificSha256": sha(retirement._encode(packet["scientificPoints"])), "mediaSha256": "c" * 64,
+            "planSha256": ordinary["plan"], "mediaAuthoritySha256": originals_authority,
+            "totalCases": total_cases, "completedCases": case_count, "attempts": case_count}
 
     def call(value=None):
         with monkeypatch.context() as invocation:
@@ -6448,6 +6476,53 @@ def test_worker_retirement_closed_stripped_rans_keeps_all_attempts_and_originals
     assert not (state.fence / ".retirement-intent").exists()
     assert not (state.root / "closed_progressive_duplicate_files.intent.json").exists()
     assert not (state.root / "closed_progressive_duplicate_files.complete.json").exists()
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"cancelledPartial": 3}], indirect=True)
+def test_worker_retirement_cancelled_partial_urans_retains_failed_attempts_and_removes_only_after_full_proof(worker_retirement_job):
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    fence = _retention_snapshot(state.fence)
+    preview = state.call()["result"]
+    assert preview["status"] == "planned" and preview["files"] > 0 and preview["allocatedBytes"] > 0
+    assert _retention_snapshot(state.root) == before
+    assert len(state.packet["manifests"]) == len(state.packet["readbacks"]) == 3
+    assert len(state.packet["originalMedia"]) == 8
+    applied = {**state.packet, **preview, "action": "apply"}
+    removed = state.call(applied)["result"]
+    assert removed == {**preview, "status": "removed"}
+    assert not state.root.exists() and not (state.fence / ".retiring").exists()
+    assert _retention_snapshot(state.fence) == fence
+    assert state.other.read_bytes() == b"another execution"
+    assert all(path.is_file() for path in state.archive_paths)
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"cancelledPartial": 3}], indirect=True)
+@pytest.mark.parametrize("fault", ["missing-attempt", "missing-original", "false-count", "point-status"])
+def test_worker_retirement_cancelled_partial_holds_incomplete_evidence(worker_retirement_job, fault):
+    from copy import deepcopy
+
+    state = worker_retirement_job
+    packet = deepcopy(state.packet)
+    if fault == "missing-attempt":
+        packet["manifests"].pop()
+        packet["readbacks"].pop()
+    elif fault == "missing-original":
+        packet["originalMedia"].pop()
+    elif fault == "false-count":
+        status = json.loads((state.root / "status.json").read_bytes())
+        status["completed_cases"] = 2
+        _write_json(state.root / "status.json", status)
+    else:
+        packet["scientificPoints"][0]["status"] = "failed"
+        packet["adoption"]["scientificSha256"] = hashlib.sha256(
+            state.retirement._encode(packet["scientificPoints"])
+        ).hexdigest()
+    before = _retention_snapshot(state.root)
+    result = state.call(packet)
+    assert "refused" in result and "result" not in result
+    assert _retention_snapshot(state.root) == before
+    assert state.other.read_bytes() == b"another execution"
 
 
 @pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",

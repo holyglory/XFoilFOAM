@@ -635,7 +635,7 @@ async function checkPreservedSolver(id: string, directory: string, plan: ClosedP
   await readStoredFile(new URL(`/api/media/jobs/${id}/${path}`, "http://node-api:4000"), sample, signal, "");
 }
 
-type RegisteredStop = {
+export type RegisteredStop = {
   baseUrl: string; solverId: string; promiseId: string; executionId: string;
   assignmentSignature: string; localEnvelopeSha256: string; stoppedReportSignature: string; receivedSequence: number;
   promiseState: "cancelled" | "expired"; jobState: string; engineState: string;
@@ -731,7 +731,66 @@ function eligible(
   preserveSolver?: string,
   hubStop?: RegisteredStop,
   verifyingApplied = false,
+  cancelledPartial = false,
 ) {
+  if (cancelledPartial) {
+    return sql`j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id=j.id::text
+      AND j.request_payload ? 'remoteProgressiveExecution' AND j.request_payload->>'remoteSolver'='true'
+      AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL AND j.stripped_at IS NULL
+      AND j.total_cases > j.completed_cases AND j.completed_cases > 0
+      AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
+      AND NOT (j.strip_report ?| ARRAY['closedProgressiveFiles','closedProgressiveSiblingFiles','historicalRawFiles',
+        'closedWorkingFileRead','closedWorkingFileReverification','workerRetirement',
+        'terminalRanks','postCloseRanks','closedProcessorFileRead'])
+      AND (NOT (j.strip_report ? 'cancelledPartialRetirement') OR
+        j.strip_report#>>'{cancelledPartialRetirement,state}'='authorized')
+      AND EXISTS(SELECT FROM sync_sweep_promises p
+        JOIN sync_api_settings s ON s.id=1
+        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=j.id
+          AND dispatch.promise_id=p.id AND dispatch.solver_id=s.remote_solver_registered_id
+        JOIN progressive_generations generation ON generation.id=(j.request_payload#>>'{remoteProgressiveExecution,scope,generationId}')::uuid
+        JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+        JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id AND campaign.id=j.campaign_id
+        WHERE p.id::text=j.request_payload->>'syncPromiseId'
+          AND p.registered_solver_id=s.remote_solver_registered_id
+          AND p.source_base_url=s.upstream_base_url
+          AND p.status IN ('cancelled','expired') AND NOT s.remote_solver_transfer_paused
+          AND dispatch.content_signature=j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
+          AND dispatch.envelope=j.request_payload->'remoteProgressiveExecution'
+          AND j.request_payload->'progressive'=dispatch.envelope->'scope'
+          AND j.request_payload->'engineRequest'=dispatch.envelope->'request'
+          AND generation.status='active' AND NOT generation.benchmark_only
+          AND generation.retained_benchmark_campaign_id IS NULL
+          AND generation.plan_revision_id=campaign.current_plan_revision_id
+          AND campaign.status IN ('active','attention','paused'))
+      AND EXISTS(SELECT FROM progressive_worker_reports stop
+        WHERE stop.sim_job_id=j.id AND stop.stopped_engine_job_id=j.engine_job_id
+          AND stop.acknowledged_at IS NOT NULL
+          ${hubStop ? sql`AND stop.sequence=${hubStop.receivedSequence}
+            AND stop.content_signature=${hubStop.stoppedReportSignature}
+            AND stop.assignment_signature=${hubStop.assignmentSignature}` : sql``})
+      AND NOT EXISTS(SELECT FROM sim_jobs child WHERE child.status IN ${LIVE} AND
+        (child.parent_job_id=j.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.engine_job_id))
+      AND NOT ${progressiveCheckpointRetentionHoldSql(sql`j.id`, sql`j.engine_job_id`)}
+      AND NOT EXISTS(SELECT FROM progressive_cfd_attempts ca WHERE ca.sim_job_id=j.id AND ca.outcome='running')
+      AND NOT EXISTS(SELECT FROM progressive_worker_reports wr WHERE wr.sim_job_id=j.id AND wr.acknowledged_at IS NULL)
+      AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c
+        WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
+      AND NOT EXISTS(SELECT FROM sync_remote_result_deliveries d
+        WHERE d.sim_job_id=j.id AND d.state NOT IN ('delivered','superseded'))
+      AND NOT EXISTS(SELECT FROM progressive_ingestion_ownership_recoveries recovery WHERE recovery.sim_job_id=j.id)
+      AND NOT EXISTS(SELECT FROM progressive_publication_recoveries recovery WHERE recovery.sim_job_id=j.id)
+      AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans recovery WHERE recovery.parent_job_id=j.id)
+      AND NOT EXISTS(SELECT FROM sim_urans_requests u JOIN results r ON r.id=u.continue_from_result_id
+        WHERE u.state IN ${LIVE} AND r.sim_job_id=j.id)
+      AND NOT EXISTS(SELECT FROM sim_precalc_obligation_attempts o JOIN sim_precalc_obligations v ON v.id=o.obligation_id
+        JOIN result_attempts a ON a.id=o.result_attempt_id WHERE a.sim_job_id=j.id AND v.state IN ('pending','running'))
+      AND NOT EXISTS(SELECT FROM sim_urans_verify_queue v JOIN result_attempts a ON a.id=v.latest_result_attempt_id
+        WHERE a.sim_job_id=j.id AND v.state IN ('pending','running'))
+      AND NOT EXISTS(SELECT FROM solver_evidence_incomplete_quarantines q WHERE q.engine_job_id=j.id)
+      AND NOT EXISTS(SELECT FROM solver_evidence_orphan_quarantines q WHERE q.engine_job_id=j.id)
+      AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives h WHERE h.sim_job_id=j.id)`;
+  }
   const saved = closedFileReceipt(historical, preserveSolver);
   return sql`j.status IN ('done','failed','cancelled') AND j.engine_job_id=j.id::text
     AND j.request_payload ? 'remoteProgressiveExecution'
@@ -1561,6 +1620,9 @@ type ClosedProgressiveOptions = {
     linkedContinuation?: string;
     expectedMediaSha256?: string;
     expectedPlan?: string;
+    /** Manual operator proof for a cancelled job with a complete published
+     * prefix and remaining unattempted cases. It never writes a strip receipt. */
+    cancelledPartial?: boolean;
     signal?: AbortSignal;
     frameCustody?: FrameImageCustodyReceipt[];
     prepareFrameCustody?: (job: string, signal: AbortSignal) => Promise<FrameImageCustodyReceipt[]>;
@@ -2675,6 +2737,12 @@ export async function closedProgressiveJob(
   options: ClosedProgressiveOptions,
 ) {
   const startupOnly = options.startupOnly === true;
+  const cancelledPartial = options.cancelledPartial === true;
+  if (cancelledPartial && (options.automatic || options.historicalRaw || options.preserveSolver ||
+      options.startupOnly || options.terminalRanks || options.postCloseRanks || options.ordinaryPlan ||
+      options.registerCompletedRead || options.verifyCompleted || options.linkedContinuation !== undefined ||
+      options.expectedPlan !== undefined))
+    throw Error("Cancelled-partial adoption requires its isolated read-only scope");
   if ("startupOnly" in options && (!startupOnly || options.standaloneSibling !== true || options.keepMedia !== true ||
       options.historicalRaw || options.linkedContinuation !== undefined || "terminalRanks" in options ||
       "postCloseRanks" in options || "ordinaryPlan" in options ||
@@ -2700,10 +2768,10 @@ export async function closedProgressiveJob(
     frameCustody = await loadFrameImageCustodyReceipts(db, id);
   if (options.registerCompletedRead && (!options.inspect || !options.verifyCompleted || !options.expectedPlan))
     throw Error("Working-file registration requires an exact completed read-only replay");
-  const verifyNative = options.automatic || options.registerCompletedRead;
+  const verifyNative = options.automatic || options.registerCompletedRead || cancelledPartial;
   if (verifyNative && (!engine.restoreArchive || options.preserveSolver || options.historicalRaw))
     throw Error("Automatic retention requires its verified native archive reader");
-  const inspectMedia = options.keepMedia || options.automatic;
+  const inspectMedia = options.keepMedia || options.automatic || cancelledPartial;
   if (options.preserveSolver !== undefined &&
       (!options.keepMedia || options.historicalRaw || !/^cases\/[a-zA-Z0-9_.-]+\/transient_a[0-9]+$/.test(options.preserveSolver) ||
         options.preserveSolver.split("/").some(p => p === "." || p === "..")))
@@ -2717,8 +2785,8 @@ export async function closedProgressiveJob(
     ? await historicalCustody(db, id, options.signal)
     : undefined;
   if (options.linkedContinuation !== undefined && !options.preserveSolver) throw Error("Continuation links require a preserved solver");
-  const hubStop = options.preserveSolver
-    ? await registeredTerminalPromise(db, id, options.signal, Boolean(options.expectedRegisteredStopSha256))
+  const hubStop = options.preserveSolver || cancelledPartial
+    ? await registeredTerminalPromise(db, id, options.signal, cancelledPartial || Boolean(options.expectedRegisteredStopSha256))
     : undefined;
   const stopSha256 = terminalPromiseSha256(hubStop);
   if ((options.expectedRegisteredStopSha256 !== undefined && options.expectedRegisteredStopSha256 !== stopSha256) ||
@@ -2736,7 +2804,7 @@ export async function closedProgressiveJob(
     const [ready] = await tx.execute<{id: string; scientificSha256?: unknown; mediaSha256?: unknown}>(
       sql`SELECT j.id${options.verifyCompleted ? sql`,
         (${saved})->'scientificSha256' AS "scientificSha256", (${saved})->'mediaSha256' AS "mediaSha256"` : sql``}
-        FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, options.verifyCompleted ? options.expectedPlan : undefined, media, options.historicalRaw, options.preserveSolver, hubStop, options.automatic)}`,
+        FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, options.verifyCompleted ? options.expectedPlan : undefined, media, options.historicalRaw, options.preserveSolver, hubStop, options.automatic, cancelledPartial)}`,
     );
     if (!ready)
       throw new Error(
@@ -2761,6 +2829,23 @@ export async function closedProgressiveJob(
     }
     return {...await proofs(tx, id, media, historical, options.keepMedia, options.automatic, frameCustody), completedSibling};
   });
+  if (cancelledPartial) {
+    const [state] = await db.execute(sql`SELECT status,engine_state,total_cases,completed_cases
+      FROM sim_jobs WHERE id=${id}::uuid`);
+    const points = source.archives.map((archive) => archive.point);
+    const successful = points.filter((point) => point.status === "done").length;
+    const mediaByAttempt = new Map<string, number>();
+    for (const media of source.media)
+      mediaByAttempt.set(String(media.attemptId), (mediaByAttempt.get(String(media.attemptId)) ?? 0) + 1);
+    if (!hubStop || hubStop.promiseState === undefined || hubStop.jobState !== "cancelled" ||
+        hubStop.engineState !== "cancelled" || state?.status !== "cancelled" || state?.engine_state !== "cancelled" ||
+        !Number.isSafeInteger(Number(state.total_cases)) || !Number.isSafeInteger(Number(state.completed_cases)) ||
+        Number(state.total_cases) <= Number(state.completed_cases) || Number(state.completed_cases) !== points.length ||
+        !points.length || !successful || points.some((point) => point.regime !== "urans" || !["done", "failed"].includes(String(point.status))) ||
+        points.some((point) => (point.status === "done" ? mediaByAttempt.get(point.attemptId) !== 8 : mediaByAttempt.has(point.attemptId))) ||
+        source.media.length !== successful * 8)
+      throw Error("Cancelled partial job is not a complete proven URANS prefix");
+  }
   const restoreSignal = options.signal ?? AbortSignal.timeout(20 * 60_000);
   const ordinaryAssignment = verifyNative ? await assertOrdinaryRegisteredCustody(db,id,restoreSignal) : undefined;
   const checkpointOptions = { legacyAssignment: !verifyNative, historical: Boolean(options.historicalRaw) };
