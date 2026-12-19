@@ -10581,7 +10581,7 @@ def cancelled_discard_alias_database(cancelled_discard_alias_job, obsolete_attem
                 f'CREATE TABLE {table} AS SELECT * FROM public.{table} WITH NO DATA;' for table in tables)
             scope = dict(executionId=job, epochId=n['N']['CURRENT'], generationId=n['GENERATION'])
             envelope = dict(contentSignature=p['assignment'], scope=scope, solverId=n['N']['SOLVER'], promiseId=job)
-            request = dict(remoteSolver=True, upstreamBaseUrl='https://hub.invalid', syncPromiseId=job,
+            request = dict(remoteSolver=True, upstreamBaseUrl='https://hub.invalid/api/sync/v1', syncPromiseId=job,
                            remoteProgressiveExecution=envelope)
             setup += insert('sim_jobs', id=job, engine_job_id=job, status='cancelled', engine_state='cancelled',
                 completed_cases=2, campaign_id=n['N']['CAMPAIGN'], request_payload=request,
@@ -10589,11 +10589,11 @@ def cancelled_discard_alias_database(cancelled_discard_alias_job, obsolete_attem
             setup += insert('sim_campaigns', id=n['N']['CAMPAIGN'])
             promise = dict(id=job, registered_solver_id=n['N']['SOLVER'],
                 status='cancelled' if hub else 'expired', expiresAt='2026-12-18T00:00:00Z',
-                source_base_url='https://hub.invalid', source_instance_id='isolated-fixture')
+                source_base_url='https://hub.invalid/api/sync/v1', source_instance_id='isolated-fixture')
             promise['cancelledAt' if hub else 'expiredAt'] = '2026-12-18T00:00:00Z'
             setup += insert('sync_sweep_promises', **promise)
             setup += insert('registered_remote_solvers', id=n['N']['SOLVER'], instance_id='isolated-fixture')
-            setup += insert('sync_api_settings', id=1, remote_solver_registered_id=n['N']['SOLVER'], upstream_base_url='https://hub.invalid')
+            setup += insert('sync_api_settings', id=1, remote_solver_registered_id=n['N']['SOLVER'], upstream_base_url='https://hub.invalid/api/sync/v1')
             setup += insert('calculation_epochs', id=n['N']['CURRENT'], current=True)
             setup += insert('progressive_generations', id=n['GENERATION'], epoch_id=n['N']['CURRENT'],
                 campaign_id=n['N']['CAMPAIGN'], status='active', benchmark_only=False)
@@ -10917,7 +10917,7 @@ def _insert_cancelled_worker_remote_references(p):
             'bucket': remote['bucket'], 'crc32c': remote['crc32c'],
             'source': 'remote-solver-hub', 'authMode': 'remote_solver_token',
             'objectKey': remote['objectKey'], 'generation': remote['generation'],
-            'hubBaseUrl': 'https://hub.invalid',
+            'hubBaseUrl': 'https://hub.invalid/api/sync/v1',
             'brokeredUploadId': receipt['brokeredUploadId'],
             'registeredSolverId': n['N']['SOLVER'],
         }
@@ -10937,6 +10937,90 @@ def _insert_cancelled_worker_remote_references(p):
             {quote(json.dumps(metadata))}::jsonb)''')
     statements.append('UPDATE progressive_worker_archive_reclaims SET completed_at=NULL,reclaimed_bytes=NULL')
     p['sql'](';'.join(statements))
+
+
+def _insert_cancelled_worker_external_sibling_reference(p):
+    import copy
+    import uuid
+    n, job, schema = p['n'], p['job'], p['schemas'][1]
+    point = p['worker'][3][0]
+    receipt = copy.deepcopy(point['receipt'])
+    external_job = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-job/{job}'))
+    external_attempt = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-attempt/{job}'))
+    external_bundle = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-bundle/{job}'))
+    external_reference = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-reference/{job}'))
+    external_upload = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-upload/{job}'))
+    external_remote_result = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-remote-result/{job}'))
+    external_remote_attempt = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-remote-attempt/{job}'))
+    external_artifact = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-artifact/{job}'))
+    external_report_signature = 'd' * 64
+    receipt['brokeredUploadId'] = external_upload
+    receipt['canonical'] = {
+        'resultId': external_remote_result,
+        'resultAttemptId': external_remote_attempt,
+        'archiveId': str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-archive/{job}')),
+        'artifactId': external_artifact,
+    }
+    receipt['source']['engineJobId'] = external_job
+    receipt['source']['remoteResultAttemptId'] = external_remote_attempt
+    receipt['source']['remoteResultId'] = external_remote_result
+    receipt['source']['promiseId'] = external_job
+    receipt['source']['progressiveEvidence']['reportContentSignature'] = external_report_signature
+    path = f'jobs/{external_job}/cases/{point["case"]}/a0/evidence/engine_evidence.tar.zst'
+    metadata = {
+        'bucket': receipt['remote']['bucket'], 'crc32c': receipt['remote']['crc32c'],
+        'source': 'remote-solver-hub', 'authMode': 'remote_solver_token',
+        'objectKey': receipt['remote']['objectKey'], 'generation': receipt['remote']['generation'],
+        'hubBaseUrl': 'https://hub.invalid/api/sync/v1',
+        'brokeredUploadId': external_upload, 'registeredSolverId': n['N']['SOLVER'],
+    }
+    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    json_value = lambda value: quote(json.dumps(value)) + '::jsonb'
+    statements = [f'SET search_path={schema},public']
+    statements.append(f'''INSERT INTO sim_jobs
+      (id,engine_job_id,status,engine_state,completed_cases,campaign_id,request_payload,"finishedAt","ingestedAt")
+      VALUES({quote(external_job)}::uuid,{quote(external_job)},'done','done',1,{quote(n['N']['CAMPAIGN'])}::uuid,'{{}}'::jsonb,
+        '2026-12-18T00:00:00Z','2026-12-18T00:00:00Z')''')
+    statements.append(f'''INSERT INTO result_attempts
+      (id,result_id,sim_job_id,engine_job_id,status,valid_for_polar,converged,method_key,aoa_deg,engine_case_slug,evidence_payload)
+      VALUES({quote(external_attempt)}::uuid,{quote(point['rid'])}::uuid,{quote(external_job)}::uuid,{quote(external_job)},
+        'failed',false,false,{quote(point['method'])},{point['alpha']},{quote(point['case'])},'{{}}'::jsonb)''')
+    statements.append(f'''INSERT INTO progressive_worker_reports
+      (sim_job_id,sequence,content_signature,report,acknowledged_at)
+      VALUES({quote(external_job)}::uuid,{point['seq']},{quote(external_report_signature)},
+        {json_value({'version': 1, 'executionId': external_job, 'sequence': point['seq'],
+                     'assignmentSignature': p['assignment'], 'result': {}})},'2026-12-18T00:00:00Z')''')
+    statements.append(f'''INSERT INTO progressive_worker_evidence_receipts
+      (sim_job_id,sequence,content_signature)
+      VALUES({quote(external_job)}::uuid,{point['seq']},{quote(external_report_signature)})''')
+    statements.append(f'''INSERT INTO progressive_worker_evidence_attempts
+      (sim_job_id,sequence,result_attempt_id,point_content_signature)
+      VALUES({quote(external_job)}::uuid,{point['seq']},{quote(external_attempt)}::uuid,{quote(point['point'])})''')
+    statements.append(f'''INSERT INTO progressive_worker_hub_receipts
+      (sim_job_id,sequence,result_attempt_id,point_content_signature,receipt,delivered_at)
+      VALUES({quote(external_job)}::uuid,{point['seq']},{quote(external_attempt)}::uuid,{quote(point['point'])},
+        {json_value({'resultAttemptId': external_attempt})},'2026-12-18T00:00:00Z')''')
+    statements.append(f'''INSERT INTO progressive_worker_archive_receipts
+      (sim_job_id,point_content_signature,brokered_upload_id,receipt,received_at)
+      VALUES({quote(external_job)}::uuid,{quote(point['point'])},{quote(external_upload)}::uuid,
+        {json_value({'receipt': receipt, 'receiptHmac': 'e' * 64})},'2026-12-18T00:00:00Z')''')
+    statements.append(f'''INSERT INTO solver_evidence_artifacts
+      (id,result_id,result_attempt_id,sim_job_id,engine_job_id,engine_case_slug,kind,storage_key,mime_type,sha256,byte_size,metadata)
+      VALUES({quote(external_bundle)}::uuid,{quote(point['rid'])}::uuid,{quote(external_attempt)}::uuid,
+        {quote(external_job)}::uuid,{quote(external_job)},{quote(point['case'])},'engine_bundle',{quote(path)},'application/zstd',
+        {quote(receipt['remote']['storedSha256'])},{receipt['remote']['storedByteSize']},{json_value({'evidenceBase': 'a0/evidence'})})''')
+    statements.append(f'''INSERT INTO remote_asset_references
+      (id,local_kind,local_row_id,result_id,result_attempt_id,local_storage_key,sha256,byte_size,mime_type,
+       availability,remote_result_id,remote_artifact_id,remote_download_url,metadata)
+      VALUES({quote(external_reference)}::uuid,'evidence_artifact',{quote(external_bundle)}::uuid,
+        {quote(point['rid'])}::uuid,{quote(external_attempt)}::uuid,{quote(path)},
+        {quote(receipt['remote']['storedSha256'])},{receipt['remote']['storedByteSize']},'application/zstd','remote_only',
+        {quote(external_remote_result)},{quote(external_artifact)},
+        {quote('https://hub.invalid/api/sync/v1/evidence-uploads/' + external_upload + '/download')},
+        {json_value(metadata)})''')
+    p['sql'](';'.join(statements))
+    return dict(job=external_job, attempt=external_attempt, reference=external_reference,
+                path=path, upload=external_upload)
 
 
 def test_cancelled_historical_aliases_prove_uncached_worker_references_and_settle_pending_reclaims(
@@ -10967,6 +11051,66 @@ def test_cancelled_historical_aliases_prove_uncached_worker_references_and_settl
         assert not held and job in ready
         assert all(point['reclaim']['completedAt'] is not None for point in ready[job][3])
         assert all(point['reclaim']['reclaimedBytes'] > 0 for point in ready[job][3])
+
+
+def test_cancelled_historical_aliases_worker_download_url_is_exact(
+    cancelled_discard_alias_database,
+):
+    p = cancelled_discard_alias_database
+    _insert_cancelled_worker_remote_references(p)
+    n, job = p['n'], p['job']
+    with p['database'](False) as query:
+        ready, held = p['a']['read_only'](n, query, p['pairs'], False)
+        assert not held and job in ready
+        point = ready[job][3][0]
+        good = point['refs'][0]
+    upload = point['receipt']['brokeredUploadId']
+    bad_urls = [
+        f'https://hub.invalid/api/sync/v1/api/sync/v1/evidence-uploads/{upload}/download',
+        f'https://hub.invalid/api/sync/v1/unapproved/evidence-uploads/{upload}/download',
+        f'https://hub.invalid/api/sync/v1/evidence-uploads/{upload}/download?x=1',
+        f'https://hub.invalid/api/sync/v1/evidence-uploads/{upload}/download#fragment',
+        f'https://user:pass@hub.invalid/api/sync/v1/evidence-uploads/{upload}/download',
+        f'https://other.invalid/api/sync/v1/evidence-uploads/{upload}/download',
+    ]
+    for bad in bad_urls:
+        candidate = dict(good, remoteDownloadUrl=bad)
+        with pytest.raises(ValueError, match='worker reference download identity|worker reference hub origin'):
+            p['a']['validate_worker_reference'](n, job, point, candidate)
+
+
+def test_cancelled_historical_aliases_accept_independent_external_sibling_reference(
+    cancelled_discard_alias_database,
+):
+    p = cancelled_discard_alias_database
+    _insert_cancelled_worker_remote_references(p)
+    sibling = _insert_cancelled_worker_external_sibling_reference(p)
+    with p['database'](False) as query:
+        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], False)
+    assert not held and p['job'] in ready
+    assert len(ready[p['job']][4]) == 1
+    assert ready[p['job']][4][0]['reference']['id'] == sibling['reference']
+    assert ready[p['job']][4][0]['owner']['ownerJob'] == sibling['job']
+
+
+@pytest.mark.parametrize('fault', ['path', 'binding'])
+def test_cancelled_historical_aliases_hold_unproved_external_sibling_reference(
+    cancelled_discard_alias_database, fault,
+):
+    p = cancelled_discard_alias_database
+    _insert_cancelled_worker_remote_references(p)
+    sibling = _insert_cancelled_worker_external_sibling_reference(p)
+    if fault == 'path':
+        p['sql'](f'''SET search_path={p['schemas'][1]},public;
+          UPDATE remote_asset_references SET local_storage_key='jobs/{p['job']}/cases/c1/a9/evidence/engine_evidence.tar.zst'
+          WHERE id='{sibling['reference']}' ''')
+    else:
+        p['sql'](f'''SET search_path={p['schemas'][1]},public;
+          DELETE FROM progressive_worker_archive_receipts
+          WHERE sim_job_id='{sibling['job']}' ''')
+    with p['database'](False) as query:
+        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], False)
+    assert not ready and p['job'] in held and held[p['job']] == 'worker-reference-alias'
 
 
 @pytest.mark.parametrize('drift', ['cached', 'metadata', 'path'])

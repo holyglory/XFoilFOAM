@@ -50,8 +50,18 @@ for the matching local engine bundle and attempt, with `application/zstd`, the
 signed result and artifact IDs, the actual SHA/byte size, and exactly the
 metadata keys `bucket`, `crc32c`, `source`, `authMode`, `objectKey`,
 `generation`, `hubBaseUrl`, `brokeredUploadId`, and `registeredSolverId`.
-The row's download URL and metadata are checked against the signed receipt and
-the fresh GCS generation read; duplicate or path-only aliases reject the job.
+`hubBaseUrl` must end at the exact `/api/sync/v1` path. Its download URL must be
+the exact `hubBaseUrl/evidence-uploads/<brokeredUploadId>/download` URL produced
+from that origin, with no second sync prefix, subpath, query, fragment,
+credential, or origin change. The row's download URL and metadata are checked
+against the signed receipt and the fresh GCS generation read; duplicate or
+path-only aliases reject the job.
+References found through a shared result ID may be retained only when they are
+outside the selected job directory and independently bound to a different
+terminal job, attempt, engine bundle, and signed archive receipt. The complete
+external reference set is included in the repeat snapshot and final row locks;
+an alias into the selected directory or an incomplete sibling binding keeps
+the job held.
 The worker promise must be expired with its expiry timestamp settled. A pending
 archive reclaim is eligible only after this complete proof and the final locked
 postproof; its acknowledgement is atomic with the worker retirement record, and

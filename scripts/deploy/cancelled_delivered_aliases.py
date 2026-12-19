@@ -13,6 +13,7 @@ import shlex
 import stat
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 SECONDS = 5
 
@@ -157,9 +158,88 @@ def reference_rows_sql(n, pairs):
       ORDER BY ref.id'''
 
 
+def external_reference_rows_sql(n, reference_ids):
+    require(reference_ids and all(n['UUID'].fullmatch(str(value)) for value in reference_ids),
+            'worker external reference id shape')
+    ids = ','.join("'" + str(value) + "'::uuid" for value in sorted(reference_ids))
+    return f'''SELECT ref.id,jsonb_build_object(
+        'ownerJob',owner_job.id,'ownerAttempt',owner.id,'ownerResult',owner.result_id,
+        'ownerEngineJobId',owner.engine_job_id,'ownerStatus',owner_job.status,
+        'ownerEngineState',owner_job.engine_state,'ownerFinishedAt',owner_job."finishedAt",
+        'ownerIngestedAt',owner_job."ingestedAt",'ownerIngestLeaseToken',owner_job.ingest_lease_token,
+        'ownerBundles',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'id',bundle.id,'kind',bundle.kind,'storageKey',bundle.storage_key,
+            'mimeType',bundle.mime_type,'sha256',bundle.sha256,'byteSize',bundle.byte_size)
+            ORDER BY bundle.id)
+          FROM solver_evidence_artifacts bundle
+          WHERE bundle.result_attempt_id=owner.id AND bundle.result_id=owner.result_id
+            AND bundle.kind='engine_bundle'), '[]'::jsonb),
+        'ownerArchives',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'job',archive.sim_job_id,'point',archive.point_content_signature,
+            'brokeredUploadId',archive.brokered_upload_id,'receipt',archive.receipt->'receipt',
+            'receiptHmac',archive.receipt->>'receiptHmac','receivedAt',archive.received_at,
+            'deliveredAt',hub.delivered_at) ORDER BY archive.point_content_signature)
+          FROM progressive_worker_hub_receipts hub
+          JOIN progressive_worker_archive_receipts archive
+            ON archive.sim_job_id=hub.sim_job_id
+           AND archive.point_content_signature=hub.point_content_signature
+          WHERE hub.sim_job_id=owner.sim_job_id AND hub.result_attempt_id=owner.id), '[]'::jsonb)
+      )::text
+      FROM remote_asset_references ref
+      LEFT JOIN result_attempts owner
+        ON owner.id=ref.result_attempt_id AND owner.result_id=ref.result_id
+      LEFT JOIN sim_jobs owner_job ON owner_job.id=owner.sim_job_id
+      WHERE ref.id IN ({ids})
+      ORDER BY ref.id'''
+
+
 REFERENCE_METADATA_KEYS = frozenset((
     'bucket', 'crc32c', 'source', 'authMode', 'objectKey', 'generation',
     'hubBaseUrl', 'brokeredUploadId', 'registeredSolverId'))
+
+
+REMOTE_HUB_SYNC_PATH = '/api/sync/v1'
+LOOPBACK_HOSTNAMES = frozenset(('localhost', '127.0.0.1', '::1'))
+
+
+def canonical_worker_hub_base_url(value):
+    require(type(value) is str and value and value == value.strip(),
+            'worker reference hub origin')
+    try:
+        parsed = urlsplit(value)
+        hostname, port = parsed.hostname, parsed.port
+    except ValueError:
+        raise ValueError('worker reference hub origin')
+    scheme = parsed.scheme.lower()
+    require(scheme in ('http', 'https') and hostname and parsed.username is None
+            and parsed.password is None and not parsed.query and not parsed.fragment
+            and parsed.path == REMOTE_HUB_SYNC_PATH, 'worker reference hub origin')
+    hostname = hostname.lower()
+    if scheme == 'http':
+        require(hostname in LOOPBACK_HOSTNAMES, 'worker reference hub origin')
+    host = '[' + hostname + ']' if ':' in hostname else hostname
+    authority = host
+    if port is not None and not ((scheme == 'http' and port == 80) or
+                                 (scheme == 'https' and port == 443)):
+        authority += ':' + str(port)
+    canonical = f'{scheme}://{authority}{REMOTE_HUB_SYNC_PATH}'
+    require(value == canonical, 'worker reference hub origin')
+    return canonical
+
+
+def exact_worker_download_url(n, metadata, brokered_upload_id, supplied):
+    base = canonical_worker_hub_base_url(metadata.get('hubBaseUrl'))
+    require(n['UUID'].fullmatch(str(brokered_upload_id)) and type(supplied) is str,
+            'worker reference download identity')
+    expected = f'{base}/evidence-uploads/{brokered_upload_id}/download'
+    try:
+        parsed = urlsplit(supplied)
+    except ValueError:
+        raise ValueError('worker reference download identity')
+    require(parsed.username is None and parsed.password is None and not parsed.query
+            and not parsed.fragment and supplied == expected,
+            'worker reference download identity')
+    return expected
 
 
 def validate_worker_reference(n, job, point, reference):
@@ -198,9 +278,7 @@ def validate_worker_reference(n, job, point, reference):
             and bundle.get('sha256') == remote.get('storedSha256')
             and bundle.get('byteSize') == remote.get('storedByteSize'),
             'worker reference evidence artifact differs')
-    base = metadata.get('hubBaseUrl')
-    require(type(base) is str and re.fullmatch(r'https?://[^/\s]+(?:/[^/\s]+)*', base),
-            'worker reference hub origin')
+    base = canonical_worker_hub_base_url(metadata.get('hubBaseUrl'))
     require(metadata == {
         'bucket': remote.get('bucket'), 'crc32c': remote.get('crc32c'),
         'source': 'remote-solver-hub', 'authMode': 'remote_solver_token',
@@ -208,9 +286,81 @@ def validate_worker_reference(n, job, point, reference):
         'hubBaseUrl': base, 'brokeredUploadId': receipt.get('brokeredUploadId'),
         'registeredSolverId': n['N']['SOLVER']},
         'worker reference remote metadata differs')
-    require(reference.get('remoteDownloadUrl') ==
-            base.rstrip('/') + '/api/sync/v1/evidence-uploads/' + str(receipt.get('brokeredUploadId')) + '/download',
-            'worker reference download identity')
+    exact_worker_download_url(n, metadata, receipt.get('brokeredUploadId'),
+                              reference.get('remoteDownloadUrl'))
+
+
+def validate_external_sibling_reference(n, target_jobs, reference, owner):
+    metadata = reference.get('metadata')
+    require(type(metadata) is dict and set(metadata) == REFERENCE_METADATA_KEYS,
+            'worker external reference metadata shape')
+    owner_job = owner.get('ownerJob')
+    owner_attempt = owner.get('ownerAttempt')
+    owner_result = owner.get('ownerResult')
+    require(n['UUID'].fullmatch(str(owner_job)) and owner_job not in target_jobs
+            and owner_attempt == reference.get('resultAttemptId')
+            and owner_result == reference.get('resultId')
+            and owner.get('ownerEngineJobId') == owner_job
+            and owner.get('ownerStatus') in ('cancelled', 'failed', 'done')
+            and owner.get('ownerEngineState') in ('cancelled', 'failed', 'done')
+            and owner.get('ownerFinishedAt') is not None
+            and owner.get('ownerIngestedAt') is not None
+            and owner.get('ownerIngestLeaseToken') is None,
+            'worker external reference owner')
+    local = reference.get('localStorageKey')
+    require(type(local) is str and re.fullmatch(
+        re.escape(f'jobs/{owner_job}/') + r'cases/[A-Za-z0-9._-]+/a[0-9]+/evidence/engine_evidence\.tar\.zst',
+        local) is not None, 'worker external reference path')
+    require(reference.get('cachedStorageKey') is None and reference.get('sourceInstanceId') is None
+            and reference.get('remoteRenderUrl') is None
+            and reference.get('localKind') == 'evidence_artifact'
+            and n['UUID'].fullmatch(str(reference.get('id')))
+            and n['UUID'].fullmatch(str(reference.get('localRowId')))
+            and reference.get('mimeType') == 'application/zstd'
+            and reference.get('availability') == 'remote_only',
+            'worker external reference local identity')
+    bundles = owner.get('ownerBundles')
+    require(type(bundles) is list and len(bundles) == 1, 'worker external reference bundle')
+    bundle = bundles[0]
+    require(bundle.get('id') == reference.get('localRowId')
+            and bundle.get('kind') == 'engine_bundle'
+            and bundle.get('storageKey') == local
+            and bundle.get('mimeType') == 'application/zstd'
+            and bundle.get('sha256') == reference.get('sha256')
+            and type(bundle.get('byteSize')) is int
+            and bundle.get('byteSize') == reference.get('byteSize'),
+            'worker external reference bundle identity')
+    archives = owner.get('ownerArchives')
+    require(type(archives) is list and len(archives) == 1, 'worker external reference archive binding')
+    archive = archives[0]
+    receipt = archive.get('receipt')
+    require(archive.get('job') == owner_job and archive.get('receivedAt') is not None
+            and archive.get('deliveredAt') is not None
+            and type(archive.get('receiptHmac')) is str and len(archive['receiptHmac']) >= 32
+            and type(receipt) is dict and receipt.get('kind') == 'hub-progressive-evidence-custody'
+            and receipt.get('brokeredUploadId') == archive.get('brokeredUploadId'),
+            'worker external reference signed archive')
+    remote, canonical, source = receipt.get('remote'), receipt.get('canonical'), receipt.get('source')
+    require(type(remote) is dict and type(canonical) is dict and type(source) is dict
+            and source.get('engineJobId') == owner_job
+            and source.get('solverId') == n['N']['SOLVER']
+            and reference.get('remoteResultId') == canonical.get('resultId')
+            and reference.get('remoteArtifactId') == canonical.get('artifactId')
+            and reference.get('sha256') == remote.get('storedSha256')
+            and type(reference.get('byteSize')) is int
+            and reference.get('byteSize') == remote.get('storedByteSize'),
+            'worker external reference signed identity')
+    require(metadata == {
+        'bucket': remote.get('bucket'), 'crc32c': remote.get('crc32c'),
+        'source': 'remote-solver-hub', 'authMode': 'remote_solver_token',
+        'objectKey': remote.get('objectKey'), 'generation': remote.get('generation'),
+        'hubBaseUrl': metadata.get('hubBaseUrl'),
+        'brokeredUploadId': receipt.get('brokeredUploadId'),
+        'registeredSolverId': n['N']['SOLVER']},
+        'worker external reference metadata identity')
+    exact_worker_download_url(n, metadata, receipt.get('brokeredUploadId'),
+                              reference.get('remoteDownloadUrl'))
+    return archive
 
 
 def validate_worker_references(n, job, points):
@@ -278,17 +428,17 @@ def pending_reclaim_postproof_sql(n, pair):
           'source','remote-solver-hub','authMode','remote_solver_token',
           'objectKey',archive.receipt#>>'{{receipt,remote,objectKey}}',
           'generation',archive.receipt#>>'{{receipt,remote,generation}}',
-          'hubBaseUrl',rtrim(settings.upstream_base_url,'/'),
+          'hubBaseUrl',settings.upstream_base_url,
           'brokeredUploadId',archive.receipt#>>'{{receipt,brokeredUploadId}}',
           'registeredSolverId',settings.remote_solver_registered_id::text)
-        AND ref.remote_download_url=rtrim(settings.upstream_base_url,'/') ||
-          '/api/sync/v1/evidence-uploads/' || (archive.receipt#>>'{{receipt,brokeredUploadId}}') || '/download'
+        AND ref.remote_download_url=settings.upstream_base_url ||
+          '/evidence-uploads/' || (archive.receipt#>>'{{receipt,brokeredUploadId}}') || '/download'
         AND bundle.mime_type='application/zstd'
         AND bundle.sha256=ref.sha256 AND bundle.byte_size=ref.byte_size
         AND NOT EXISTS (SELECT FROM solver_evidence_artifacts other
           WHERE other.result_attempt_id=attempt.id AND other.kind='engine_bundle' AND other.id<>bundle.id)
         AND (SELECT count(*) FROM remote_asset_references other
-          WHERE other.result_attempt_id=attempt.id OR other.result_id=attempt.result_id)=1
+          WHERE other.result_attempt_id=attempt.id)=1
         AND NOT EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims claim
           WHERE claim.sim_job_id=job.id AND claim.claim_expires_at>clock_timestamp())
         AND NOT EXISTS (SELECT FROM progressive_worker_archive_deliveries delivery
@@ -352,17 +502,63 @@ def snapshot(n, query, pairs, hub):
             ready[job][3].append(json.loads(item))
         if not hub:
             try:
-                referenced = set()
+                referenced = {}
                 for line in query(reference_rows_sql(n, selected)):
                     reference_id, item = line.split('|', 1)
                     value = json.loads(item)
                     value_id = str(value.get('id'))
-                    require(reference_id and value_id not in referenced,
+                    require(reference_id == value_id and value_id not in referenced,
                             'worker reference inventory ambiguous')
-                    referenced.add(value_id)
-                listed = {ref['id'] for group in ready.values() for point in group[3]
-                          for ref in point.get('refs', [])}
-                require(listed == referenced, 'worker reference inventory changed')
+                    referenced[value_id] = value
+                target_refs = {str(ref['id']) for group in ready.values() for point in group[3]
+                               for ref in point.get('refs', [])}
+                target_attempts = {}
+                target_result_jobs = {}
+                for job, group in ready.items():
+                    for point in group[3]:
+                        attempt, result = str(point['remote']), str(point['rid'])
+                        require(attempt not in target_attempts,
+                                'worker reference target attempt ambiguous')
+                        target_attempts[attempt] = (job, result)
+                        target_result_jobs.setdefault(result, set()).add(job)
+                external_ids = set()
+                for value_id, value in referenced.items():
+                    attempt = value.get('resultAttemptId')
+                    result = value.get('resultId')
+                    attempt = str(attempt) if attempt is not None else None
+                    result = str(result) if result is not None else None
+                    if value_id in target_refs:
+                        require(attempt in target_attempts and target_attempts[attempt][1] == result,
+                                'worker reference target identity changed')
+                        continue
+                    require(attempt not in target_attempts,
+                            'worker reference target attempt alias')
+                    path_jobs = {job for job in target_result_jobs.get(result, ())
+                                 if any(str(value.get(key) or '').split('/')[:2] == ['jobs', job]
+                                        for key in ('localStorageKey', 'cachedStorageKey'))}
+                    require(not path_jobs and result in target_result_jobs and attempt,
+                            'worker reference selected directory alias')
+                    external_ids.add(value_id)
+                proofs = {}
+                if external_ids:
+                    for line in query(external_reference_rows_sql(n, external_ids)):
+                        reference_id, item = line.split('|', 1)
+                        require(reference_id not in proofs, 'worker external reference proof ambiguous')
+                        proofs[reference_id] = json.loads(item)
+                    require(set(proofs) == external_ids, 'worker external reference proof incomplete')
+                external_by_job = {job: [] for job, _ in selected}
+                for value_id in external_ids:
+                    value = referenced[value_id]
+                    owner = proofs[value_id]
+                    validate_external_sibling_reference(n, {job for job, _ in selected}, value, owner)
+                    for job in target_result_jobs[str(value.get('resultId'))]:
+                        require(owner.get('ownerJob') != job,
+                                'worker external reference belongs to selected job')
+                        external_by_job[job].append({'reference': value, 'owner': owner})
+                require(target_refs | external_ids == set(referenced),
+                        'worker reference inventory changed')
+                for job in list(ready):
+                    ready[job][4] = external_by_job.get(job, [])
             except (KeyError, TypeError, ValueError):
                 for job, _ in selected:
                     held[job] = 'worker-reference-alias'
@@ -458,6 +654,33 @@ def final_gate(n, gates, query, pair, hub, pinned, *, until=None):
                 OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
                 OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
               ORDER BY ref.id FOR UPDATE OF ref NOWAIT''')
+            active(f'''WITH chosen(id,signature) AS {chosen} SELECT attempt.id
+              FROM remote_asset_references ref
+              JOIN result_attempts attempt ON attempt.id=ref.result_attempt_id
+                AND attempt.result_id=ref.result_id
+              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              ORDER BY attempt.id FOR SHARE OF attempt NOWAIT''')
+            active(f'''WITH chosen(id,signature) AS {chosen} SELECT owner_job.id
+              FROM remote_asset_references ref
+              JOIN result_attempts attempt ON attempt.id=ref.result_attempt_id
+                AND attempt.result_id=ref.result_id
+              JOIN sim_jobs owner_job ON owner_job.id=attempt.sim_job_id
+              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              ORDER BY owner_job.id FOR SHARE OF owner_job NOWAIT''')
+            active(f'''WITH chosen(id,signature) AS {chosen} SELECT bundle.id
+              FROM remote_asset_references ref
+              JOIN solver_evidence_artifacts bundle ON bundle.id=ref.local_row_id
+              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              ORDER BY bundle.id FOR SHARE OF bundle NOWAIT''')
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT bundle.id FROM solver_evidence_artifacts bundle
               WHERE bundle.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
                 AND bundle.kind='engine_bundle'

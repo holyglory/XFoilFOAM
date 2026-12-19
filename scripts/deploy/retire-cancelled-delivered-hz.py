@@ -412,7 +412,7 @@ def points_sql(pairs, hub):
                 'availability',ref.availability,'cachedStorageKey',ref.cached_storage_key,
                 'metadata',ref.metadata) ORDER BY ref.id)
               FROM remote_asset_references ref
-              WHERE ref.result_attempt_id=a.id OR ref.result_id=a.result_id), '[]'::jsonb),
+              WHERE ref.result_attempt_id=a.id AND ref.result_id=a.result_id), '[]'::jsonb),
             'bundles',COALESCE((SELECT jsonb_agg(jsonb_build_object(
                 'id',bundle.id,'kind',bundle.kind,'storageKey',bundle.storage_key,
                 'mimeType',bundle.mime_type,'sha256',bundle.sha256,'byteSize',bundle.byte_size)
