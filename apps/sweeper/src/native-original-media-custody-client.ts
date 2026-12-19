@@ -1,0 +1,206 @@
+/** Private native originals have their own identities, never rendition UUIDs.
+ * The ordinary native replay authenticates the complete file roster against
+ * the saved aggregate before constructing these bindings. No media row is
+ * inserted or changed, and the existing registered custody API remains owner. */
+import {
+  originalMediaSource,
+  originalMediaSourceHeader,
+  ORIGINAL_MEDIA_SOURCE_HEADER,
+  type OriginalMediaSource,
+  type OriginalMediaCustodyReceipt,
+} from "@aerodb/core/original-media-custody";
+import { analysisContentHash, registeredWorkerArchiveOwner, simJobs, type DB } from "@aerodb/db";
+import { eq } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { resolve, sep } from "node:path";
+import { workerOriginalMediaSource, readWorkerOriginalMediaCustody } from "./original-media-custody-client";
+import { ownReadable } from "./owned-readable";
+import { readArchiveBrokerResponse } from "./report-archive-broker-client";
+
+export type NativeMediaAggregate = {
+  planSha256: string;
+  scientificSha256: string;
+  mediaSha256: string;
+};
+export type NativeMediaFile = { path: string; sha256: string; byteSize: number };
+export type NativeOriginalBinding = {
+  aggregate: NativeMediaAggregate;
+  representativeMediaId: string;
+  file: NativeMediaFile;
+  source: OriginalMediaSource;
+};
+
+export function nativeOriginalSource(
+  point: OriginalMediaSource,
+  file: NativeMediaFile,
+  aggregate: NativeMediaAggregate,
+): OriginalMediaSource {
+  const prefix = "jobs/" + point.executionId + "/";
+  const angle = /^(.*\/a[0-9]+)\/(?:images\/|evidence\/scaled_media\/)/.exec(point.path)?.[1];
+  if (!angle || !file.path.startsWith("cases/") ||
+      !/^[a-f0-9]{64}$/.test(file.sha256) ||
+      Object.keys(aggregate).sort().join(",") !== "mediaSha256,planSha256,scientificSha256" ||
+      Object.values(aggregate).some(value => typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)) ||
+      prefix + file.path !== angle + "/images/" + point.path.split("/").at(-1))
+    throw Error("Native original is outside its exact signed point image");
+  const identity = {
+    ...point, path: prefix + file.path, sha256: file.sha256, byteSize: file.byteSize,
+  };
+  // An aggregate-bound artifact namespace, distinct from every registered
+  // rendition UUID. The full aggregate also remains in the durable authority.
+  const { mediaId: _rendition, ...native } = identity;
+  const digest = analysisContentHash({ kind: "native-worker-original-v1", aggregate, source: native });
+  const mediaId = digest.slice(0, 8) + "-" + digest.slice(8, 12) + "-8" + digest.slice(13, 16) +
+    "-a" + digest.slice(17, 20) + "-" + digest.slice(20, 32);
+  return originalMediaSource({ ...native, mediaId });
+}
+
+export async function assertNativeOriginalBinding(db: DB, binding: NativeOriginalBinding) {
+  const source = originalMediaSource(binding.source);
+  const [job] = await db.select({ strip: simJobs.stripReport }).from(simJobs)
+    .where(eq(simJobs.id, source.executionId)).limit(1);
+  const saved = (job?.strip as { closedProgressiveFiles?: NativeMediaAggregate } | undefined)?.closedProgressiveFiles;
+  if (!saved || Object.entries(binding.aggregate).some(([key, value]) =>
+    saved[key as keyof NativeMediaAggregate] !== value))
+    throw Error("Native original replay aggregate changed");
+  const point = await workerOriginalMediaSource(db, source.executionId, binding.representativeMediaId);
+  const expected = nativeOriginalSource(point, binding.file, binding.aggregate);
+  if (analysisContentHash(expected) !== analysisContentHash(source) || source.mediaId === point.mediaId)
+    throw Error("Native original differs from its aggregate and scientific identity");
+  return source;
+}
+
+function url(base: string, source: OriginalMediaSource) {
+  return base + "/progressive-executions/" + source.executionId + "/original-media/" + source.mediaId;
+}
+const pin = (receipt: OriginalMediaCustodyReceipt) => {
+  const { verifiedAt: _at, ...object } = receipt.object;
+  return analysisContentHash({ ...receipt, object });
+};
+async function response(response: Response) {
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Error("Original media custody request failed (" + response.status + ")");
+  }
+  return await readArchiveBrokerResponse(response) as OriginalMediaCustodyReceipt & { challengeId?: string };
+}
+function fresh(
+  value: OriginalMediaCustodyReceipt,
+  acknowledged: OriginalMediaCustodyReceipt,
+  source: OriginalMediaSource,
+  started: number,
+) {
+  if (value.version !== 1 || analysisContentHash(originalMediaSource(value.source)) !== analysisContentHash(source) ||
+      value.sourceSha256 !== analysisContentHash(source) || pin(value) !== pin(acknowledged) ||
+      !Number.isFinite(Date.parse(value.object.verifiedAt)) ||
+      Date.parse(value.object.verifiedAt) < started - 60_000 ||
+      Date.parse(value.object.verifiedAt) > Date.now() + 60_000)
+    throw Error("Native original custody changed its source, generation or fresh readback");
+  return value;
+}
+
+/** Authenticate the physical file before a roster transfer and again before PUT. */
+async function openNativeOriginal(mediaRoot: string, source: OriginalMediaSource, signal?: AbortSignal) {
+  const root = await realpath(mediaRoot), path = resolve(root, source.path);
+  if (!path.startsWith(root + sep) || await realpath(path) !== path)
+    throw Error("Native original path leaves its exact local root");
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || before.nlink !== 1 || before.size !== source.byteSize)
+      throw Error("Native original file identity changed");
+    const digest = createHash("sha256");
+    let size = 0;
+    for await (const chunk of file.createReadStream({ start: 0, autoClose: false })) {
+      signal?.throwIfAborted();
+      size += chunk.length;
+      if (size > source.byteSize) throw Error("Native original grew during verification");
+      digest.update(chunk);
+    }
+    const current = await lstat(path);
+    if (size !== source.byteSize || digest.digest("hex") !== source.sha256)
+      throw Error("Native original SHA-256 differs");
+    if (!current.isFile() || current.nlink !== 1 || before.dev !== current.dev || before.ino !== current.ino ||
+        before.size !== current.size || before.mtimeMs !== current.mtimeMs || before.ctimeMs !== current.ctimeMs ||
+        await realpath(path) !== path)
+      throw Error("Native original changed during verification");
+    return { file, before, path };
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+export async function preflightNativeOriginalMedia(
+  mediaRoot: string, binding: NativeOriginalBinding, signal: AbortSignal,
+) {
+  const { file } = await openNativeOriginal(mediaRoot, binding.source, signal);
+  await file.close();
+}
+
+/** One create-only transfer. Admission/retries stay with the existing custody
+ * protocol and its caller; this interface never retries or retargets a receipt. */
+export async function putNativeOriginalMediaCustody(
+  db: DB, mediaRoot: string, binding: NativeOriginalBinding, signal?: AbortSignal,
+) {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
+    throw Error("Native original custody requires the registered worker");
+  const source = await assertNativeOriginalBinding(db, binding);
+  const owner = await registeredWorkerArchiveOwner(db, source.executionId);
+  const { file, before, path } = await openNativeOriginal(mediaRoot, source, signal);
+  let body: ReturnType<typeof ownReadable> | undefined;
+  try {
+    const size = source.byteSize;
+    const started = Date.now();
+    body = ownReadable(file.createReadStream({ start: 0, end: size - 1, autoClose: false }));
+    const raw = await response(await fetch(url(owner.baseUrl, source), {
+      method: "PUT", redirect: "error", signal: AbortSignal.timeout(10 * 60_000),
+      headers: { "x-xfoilfoam-solver-token": owner.authToken, "content-type": "application/octet-stream",
+        "content-length": String(size), [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source) },
+      body: body.stream as unknown as RequestInit["body"], duplex: "half",
+    } as RequestInit & { duplex: "half" }));
+    body.throwIfFailed();
+    // Reuse the existing receipt reader's complete source/object validation.
+    const acknowledged = await readWorkerOriginalMediaCustody(db, source, signal);
+    const receipt = fresh(raw, acknowledged, source, started);
+    const after = await file.stat(), current = await lstat(path);
+    if (!current.isFile() || current.nlink !== 1 || before.dev !== current.dev || before.ino !== current.ino ||
+        before.size !== after.size || before.size !== current.size ||
+        before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
+        before.mtimeMs !== current.mtimeMs || before.ctimeMs !== current.ctimeMs ||
+        await realpath(path) !== path ||
+        analysisContentHash(await assertNativeOriginalBinding(db, binding)) !== receipt.sourceSha256)
+      throw Error("Native original source changed during custody");
+    return receipt;
+  } finally {
+    try { await body?.close(); } finally { await file.close(); }
+  }
+}
+
+export async function verifyNativeOriginalMediaCustody(
+  db: DB, binding: NativeOriginalBinding, prior: OriginalMediaCustodyReceipt, signal: AbortSignal,
+) {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
+    throw Error("Native original custody requires the registered worker");
+  const source = await assertNativeOriginalBinding(db, binding);
+  if (analysisContentHash(source) !== prior.sourceSha256)
+    throw Error("Native original differs from its acknowledgement");
+  const owner = await registeredWorkerArchiveOwner(db, source.executionId);
+  const challengeId = randomUUID(), started = Date.now();
+  const raw = await response(await fetch(url(owner.baseUrl, source) + "/upload/verify", {
+    method: "POST", redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60_000)]),
+    headers: { "x-xfoilfoam-solver-token": owner.authToken, "content-type": "application/json",
+      [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source) },
+    body: JSON.stringify({ sourceSha256: prior.sourceSha256, generation: prior.object.generation, challengeId }),
+  }));
+  // The challenge is outside the immutable receipt pin.
+  const { challengeId: observed, ...receipt } = raw;
+  fresh(receipt, prior, source, started);
+  if (observed !== challengeId ||
+      analysisContentHash(await assertNativeOriginalBinding(db, binding)) !== prior.sourceSha256)
+    throw Error("Native original changed its source or fresh challenge");
+  return { ...receipt, challengeId };
+}

@@ -24,6 +24,9 @@ export async function verifyRetirementMediaConsumer(
   failOriginalRead: (value: boolean) => void,
   preparation?: {
     sources: OriginalMediaSource[];
+    selectedSources?: OriginalMediaSource[];
+    extraFiles?: { path: string; sha256: string; byteSize: number }[];
+    regime?: "rans" | "urans";
     exercise: (
       run: (
         action?: "preview" | "apply" | "recover",
@@ -38,6 +41,7 @@ export async function verifyRetirementMediaConsumer(
   },
 ) {
   const sources = preparation?.sources ?? [source];
+  const selectedSources = preparation?.selectedSources ?? [];
   const owner = {
     jobs: ["1", "2"] as [string, string],
     job: ["1", "3"] as [string, string],
@@ -65,7 +69,7 @@ export async function verifyRetirementMediaConsumer(
   const manifests: closed.ClosedProgressiveManifest[] = [
     {
       directory:
-        source.path
+        sources[0]!.path
           .slice(`jobs/${source.executionId}/`.length)
           .split("/images/")[0] + "/evidence",
       catalogSha256: hash("catalog"),
@@ -105,11 +109,11 @@ export async function verifyRetirementMediaConsumer(
     files: 1,
     bytes: 64,
     nativeOwner: owner,
-    mediaFiles: sources.map((original) => ({
+    mediaFiles: [...sources, ...selectedSources].map((original) => ({
       path: original.path.slice(`jobs/${source.executionId}/`.length),
       sha256: original.sha256,
       byteSize: original.byteSize,
-    })),
+    })).concat(preparation?.extraFiles ?? []),
     workingPaths: [],
   };
   const previous = (
@@ -146,7 +150,7 @@ export async function verifyRetirementMediaConsumer(
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   await writeFile(
     join(volume, "retirement-science.json"),
-    JSON.stringify({ sources, retirementPlan: hash("physical retirement") }),
+    JSON.stringify({ sources, selectedSources, retirementPlan: hash("physical retirement") }),
   );
   await writeFile(
     peer,
@@ -194,9 +198,14 @@ export async function verifyRetirementMediaConsumer(
       timeoutMs: 10_000,
       signal: AbortSignal.timeout(45_000),
     });
-  let regime: "urans" | "rans" = "urans";
+  let regime: "urans" | "rans" = preparation?.regime ?? "urans";
   try {
     if (preparation) {
+      if (regime === "rans") {
+        delete manifests[0]!.regime;
+        await db.execute(sql`UPDATE result_attempts SET regime='rans',method_key='openfoam.rans',
+          stalled=false,unsteady=false,error=NULL WHERE id=${source.remoteAttemptId}::uuid`);
+      }
       const report = {
         closedProgressiveFiles: saved,
         closedWorkingFileRead: indexed,

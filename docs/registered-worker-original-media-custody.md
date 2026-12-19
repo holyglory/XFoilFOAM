@@ -113,6 +113,27 @@ sources/generations and challenges them again. Preview creates no retirement
 intent or cloud copy. Missing acknowledgements, provisional points or changed
 owners retain the originals.
 
+Ordinary jobs whose registered rows select scaled renditions use two inventories.
+The exact native replay and its saved plan/scientific/media aggregates supply the
+unregistered native file hashes; hashes are not guessed from a rendition or
+required to appear individually in legacy JSON. Each such original gets a
+distinct aggregate-bound private artifact UUID and its own immutable custody
+receipt and fresh challenge. No native `result_media` rows are invented, and no
+registered UUID, storage key, selected bytes or existing GCS generation is
+repointed. Mixed raw and selected rosters use the same path.
+
+The private `ordinary-native-selected-media-v1` retirement packet carries native
+and selected receipts separately, plus the exhaustive registered selected-row
+inventory. The native peer requires all signed originals and every registered
+selected rendition, verifies each file's own SHA/size/CRC and pinned object, and
+includes both sets in its physical plan. Old helpers reject this distinct kind.
+Both sets share the existing eight-file/1-GiB preparation turn. The unregistered
+native original roster is preflighted before transfer. Durable retirement authority
+pins both receipt sets. Recovery only reads and freshly challenges those same
+sources and generations; it cannot create missing custody or substitute another
+scale. Missing native files, changed aggregate/owner/epoch, unknown paths,
+conflicting refs or an unspent checkpoint continue to hold the job.
+
 Completed RANS retirement additionally requires the exact selected result and
 attempt IDs to belong to this execution and case, typed accepted/converged
 flags, `openfoam.rans`, steady non-stalled output, and no solver error. Any

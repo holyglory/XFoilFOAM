@@ -197,18 +197,52 @@ export async function prepareWorkerRetirementOriginalMedia(
       );
     sources.push(source);
   }
-  const receipts: OriginalMediaCustodyReceipt[] = [];
+  return prepareWorkerRetirementMediaSources(db, sources.map(source => ({
+    source,
+    put: () => putWorkerOriginalMediaCustody(db, transfer!.mediaRoot, job, source.mediaId),
+    verify: (receipt: OriginalMediaCustodyReceipt, requestSignal: AbortSignal) =>
+      verifyWorkerOriginalMediaCustody(db, receipt, requestSignal),
+  })), { prior, transfer: Boolean(transfer), signal });
+}
+
+export type WorkerRetirementMediaSource = {
+  source: OriginalMediaSource;
+  put(): Promise<OriginalMediaCustodyReceipt>;
+  verify(receipt: OriginalMediaCustodyReceipt, signal: AbortSignal):
+    Promise<OriginalMediaCustodyReceipt & { challengeId: string }>;
+};
+
+/** Both native originals and registered renditions share this single bounded
+ * turn. Every source is authenticated before IO, and no partial set authorizes
+ * retirement. The existing row-only entry point retains its strict contract. */
+export async function prepareWorkerRetirementMediaSources(
+  db: DB,
+  entries: WorkerRetirementMediaSource[],
+  { prior, transfer, signal }: {
+    prior?: OriginalMediaCustodyReceipt[];
+    transfer: boolean;
+    signal: AbortSignal;
+  },
+): Promise<WorkerRetirementOriginalMedia[]> {
+  if (!entries.length || entries.length > 512 ||
+      new Set(entries.map(entry => entry.source.mediaId)).size !== entries.length ||
+      new Set(entries.map(entry => entry.source.path)).size !== entries.length ||
+      (prior && (prior.length !== entries.length ||
+        new Set(prior.map(receipt => receipt.source.mediaId)).size !== prior.length ||
+        prior.some(receipt => !entries.some(entry => analysisContentHash(entry.source) === receipt.sourceSha256)))))
+    throw Error("Incomplete exact media retirement authority");
+  const receipts: { receipt: OriginalMediaCustodyReceipt; entry: WorkerRetirementMediaSource }[] = [];
   let reservedFiles = 0,
     reservedBytes = 0,
     successfulFiles = 0,
     successfulBytes = 0;
   for await (const wave of originalMediaWaves(
-    sources,
-    (source) => source,
+    entries,
+    (entry) => entry.source,
     signal,
-    async (source, requestSignal) => {
+    async (entry, requestSignal) => {
       try {
-        return await readWorkerOriginalMediaCustody(db, source, requestSignal);
+        return await readWorkerOriginalMediaCustody(db, entry.source, requestSignal);
       } catch (error) {
         requestSignal.throwIfAborted();
         // A 409 may also be an authority refusal. Only the existing create-only
@@ -221,8 +255,9 @@ export async function prepareWorkerRetirementOriginalMedia(
   )) {
     // Finish this wave's missing uploads before reading the next one. A bounded
     // preparation turn must not scan the whole missing tail on every attempt.
-    for (const { item: source, value: acknowledged } of wave) {
+    for (const { item: entry, value: acknowledged } of wave) {
       signal.throwIfAborted();
+      const source = entry.source;
       let receipt = acknowledged;
       if (!receipt) {
         if (!transfer) throw Error("Missing original media acknowledgement");
@@ -242,12 +277,7 @@ export async function prepareWorkerRetirementOriginalMedia(
         // cleanup even on abort. Reserve before dispatch, including failed PUTs.
         reservedFiles++;
         reservedBytes += source.byteSize;
-        receipt = await putWorkerOriginalMediaCustody(
-          db,
-          transfer.mediaRoot,
-          job,
-          source.mediaId,
-        );
+        receipt = await entry.put();
         successfulFiles++;
         successfulBytes += source.byteSize;
         signal.throwIfAborted();
@@ -261,7 +291,7 @@ export async function prepareWorkerRetirementOriginalMedia(
             analysisContentHash(content(receipt.object)))
       )
         throw Error("Original media custody differs from retirement authority");
-      receipts.push(receipt);
+      receipts.push({ receipt, entry });
     }
   }
   // Challenge only when the complete job can proceed. Partial preparation is
@@ -269,14 +299,10 @@ export async function prepareWorkerRetirementOriginalMedia(
   const result: WorkerRetirementOriginalMedia[] = [];
   for await (const wave of originalMediaWaves(
     receipts,
-    (receipt) => receipt.source,
+    ({ receipt }) => receipt.source,
     signal,
-    async (receipt, requestSignal): Promise<WorkerRetirementOriginalMedia> => {
-      const readback = await verifyWorkerOriginalMediaCustody(
-        db,
-        receipt,
-        requestSignal,
-      );
+    async ({ receipt, entry }, requestSignal): Promise<WorkerRetirementOriginalMedia> => {
+      const readback = await entry.verify(receipt, requestSignal);
       return { receipt, challengeId: readback.challengeId, readback };
     },
   )) {
