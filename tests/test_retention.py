@@ -75,7 +75,7 @@ def obsolete_attempt_database(request):
       WITH flow AS (
       INSERT INTO flow_conditions(slug,name,medium_id,speed_mps) SELECT
         'retirement-fixture-flow','Retirement fixture',medium_id,21.672369
-        FROM boundary_conditions ORDER BY id LIMIT 1 RETURNING id),
+        FROM boundary_conditions WHERE slug='retirement-fixture-bc' RETURNING id),
       geometry AS (INSERT INTO reference_geometry_profiles(slug,name,reference_length_m)
         VALUES('retirement-fixture-geometry','Retirement fixture',0.7312387) RETURNING id),
       sweep AS (INSERT INTO sweep_definitions(slug,name)
@@ -92,22 +92,29 @@ def obsolete_attempt_database(request):
     yield sql
 
 
-@pytest.fixture
-def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path):
+@pytest.fixture(params=["ascending", "descending"])
+def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path, request):
     import runpy
     import uuid
 
     sql = obsolete_attempt_database
     module = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-obsolete-hz-results.py"))
     namespace = module["stale_sql"].__globals__
-    job, promise, fresh, result, attempt, sibling = [str(uuid.uuid4()) for _ in range(6)]
+    # Keep every case reproducible and independent of random UUID ordering.
+    # Reverse job/attempt order as well as retained-sibling order; the two-old
+    # case also exercises insertion order opposite to the signed manifest.
+    suffix = uuid.uuid5(uuid.NAMESPACE_URL, "xfoilfoam/obsolete-attempt/" + request.node.nodeid).int & ((1 << 96) - 1)
+    ranks = range(1, 11) if request.param == "ascending" else range(10, 0, -1)
+    identities = [str(uuid.UUID(int=(rank << 96) | suffix)) for rank in ranks]
+    job, promise, fresh, result, attempt, sibling = identities[:6]
     bindings = {job: f"{job}|{'a' * 64}|{promise}"}
     row = (attempt, job, result, job)
     roster = {attempt: row}
     historical = []
     airfoil, bc, revision = sql("""SELECT a.id,b.id,r.id FROM airfoils a CROSS JOIN boundary_conditions b
-      CROSS JOIN simulation_preset_revisions r ORDER BY a.id,b.id,r.id LIMIT 1""").split("|")
-    request = json.dumps({"syncPromiseId": promise, "remoteProgressiveExecution": {
+      CROSS JOIN simulation_preset_revisions r WHERE b.slug='retirement-fixture-bc'
+        AND r.signature_hash='retirement-fixture' ORDER BY a.slug LIMIT 1""").split("|")
+    payload = json.dumps({"syncPromiseId": promise, "remoteProgressiveExecution": {
         "contentSignature": "a" * 64, "scope": {"epochId": module["reset"]["OLD"],
         "generationId": module["reset"]["GENERATION"], "executionId": job}}})
     sql(f"""BEGIN;
@@ -116,7 +123,7 @@ def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path):
       remote_solver_enabled=true,remote_solver_transfer_paused=false,remote_solver_registered_id=EXCLUDED.remote_solver_registered_id;
       INSERT INTO sim_jobs(id,engine_job_id,airfoil_id,bc_ids,reference_chord_m,status,engine_state,
         request_payload,"createdAt","finishedAt","ingestedAt") VALUES
-        ('{job}','{job}','{airfoil}','[]',1,'cancelled','cancelled','{request}','2026-10-01','2026-10-02','2026-10-02'),
+        ('{job}','{job}','{airfoil}','[]',1,'cancelled','cancelled','{payload}','2026-10-01','2026-10-02','2026-10-02'),
         ('{fresh}','{fresh}','{airfoil}','[]',1,'done','completed','{{}}','2026-12-01','2026-12-02','2026-12-02');
       INSERT INTO results(id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status,"createdAt")
         VALUES('{result}','{airfoil}','{bc}',123.456789,'{job}','{job}','pending','2026-10-01');
@@ -124,9 +131,9 @@ def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path):
         status,evidence_payload,"createdAt") VALUES
         ('{attempt}','{result}','{airfoil}','{bc}',123.456789,'{job}','{job}','failed','{{}}','2026-10-01'),
         ('{sibling}','{result}','{airfoil}','{bc}',123.456789,'{fresh}','{fresh}','done','{{}}','2026-12-01');
-      INSERT INTO result_classifications(result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,
+      INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,
         aoa_deg,classifier_version,state) VALUES
-        ('{result}','{attempt}','{airfoil}','{revision}',123.456789,'retirement-fixture','rejected');
+        ('{identities[9]}','{result}','{attempt}','{airfoil}','{revision}',123.456789,'retirement-fixture','rejected');
       INSERT INTO result_attempt_ingest_completions(result_attempt_id,result_id,projection_version,payload_signature)
         VALUES('{attempt}','{result}',1,'{'b' * 64}');
       CREATE SCHEMA hz_retirement_test_hub;
@@ -135,7 +142,7 @@ def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path):
       CREATE TABLE hz_retirement_test_hub.progressive_remote_evidence_receipts (LIKE public.progressive_remote_evidence_receipts);
       CREATE TABLE hz_retirement_test_hub.sync_brokered_evidence_uploads (LIKE public.sync_brokered_evidence_uploads);
       COMMIT;""")
-    auth_calls, transactions, remote_calls = [], [], []
+    auth_calls, transactions, remote_calls, snapshots = [], [], [], []
 
     def authenticate(args):
         auth_calls.append(True)
@@ -143,7 +150,9 @@ def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path):
 
     def database(text):
         transactions.append(text)
-        return sql(text)
+        raw = sql(text)
+        snapshots.append(json.loads(raw))
+        return raw
 
     def remote_database(host, text):
         remote_calls.append(host)
@@ -159,7 +168,8 @@ def obsolete_attempt_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     peer = dict(module=module, sql=sql, bindings=bindings, roster=roster, historical=historical, row=row, job=job, fresh=fresh,
                 result=result, attempt=attempt, sibling=sibling, revision=revision,
                 airfoil=airfoil, bc=bc, auth_calls=auth_calls, transactions=transactions,
-                remote_calls=remote_calls, manifest=tmp_path / "stale.json", namespace=namespace)
+                remote_calls=remote_calls, snapshots=snapshots, additional_ids=identities[6:9],
+                manifest=tmp_path / "stale.json", namespace=namespace)
     yield peer
     # All rows are owned by this fixture. Remove references in dependency order;
     # current attempts remain untouched until the fixture itself is disposed.
@@ -183,7 +193,17 @@ def _obsolete_attempt_cli(peer, monkeypatch, capsys, phase, **overrides):
         discard = peer["module"]["digest"](peer["module"]["STALE_VERSION"] + peer["module"]["SEAL"] + sha)
         argv.extend(["--manifest-sha256", overrides.get("sha", sha), "--discard", overrides.get("discard", discard)])
     monkeypatch.setattr(sys, "argv", argv)
-    peer["module"]["main"]()
+    try:
+        peer["module"]["main"]()
+    except ValueError as exc:
+        if phase == "preview":
+            # Only fixture IDs, hashes and blocker reasons: never evidence
+            # bodies. Preserve the refusal instead of retrying a failed guard.
+            exc.add_note("preview snapshots: " + json.dumps(peer["snapshots"][-2:], sort_keys=True))
+        raise
+    if phase == "preview":
+        manifest = json.loads(peer["manifest"].read_bytes())
+        assert [row["id"] for row in manifest["rows"]] == sorted(peer["roster"])[:peer.get("limit", 1)]
     return json.loads(capsys.readouterr().out)
 
 
@@ -191,12 +211,10 @@ def _obsolete_attempt_cli(peer, monkeypatch, capsys, phase, **overrides):
 def test_obsolete_shared_attempt_cli_rolls_back_then_removes_only_the_old_leaf(
     obsolete_attempt_peer, monkeypatch, capsys, old_count,
 ):
-    import uuid
-
     p = obsolete_attempt_peer
     sql, rid, aid = p["sql"], p["result"], p["attempt"]
     if old_count == 2:
-        another, job, promise = [str(uuid.uuid4()) for _ in range(3)]
+        another, job, promise = p["additional_ids"]
         signature = "d" * 64
         request = json.dumps({"syncPromiseId": promise, "remoteProgressiveExecution": {
             "contentSignature": signature, "scope": {"epochId": p["module"]["reset"]["OLD"],
