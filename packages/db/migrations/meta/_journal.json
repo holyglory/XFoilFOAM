@@ -1849,6 +1849,13 @@
       "when": 1797637199423,
       "tag": "0263_solver_evidence_interrupted_packages",
       "breakpoints": true
+    },
+    {
+      "idx": 264,
+      "version": "7",
+      "when": 1797647846000,
+      "tag": "0265_registered_worker_frame_images",
+      "breakpoints": true
     }
   ]
 }

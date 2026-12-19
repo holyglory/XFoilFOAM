@@ -23,12 +23,17 @@ import {
   type OriginalMediaCustodyReceipt,
 } from "@aerodb/core/original-media-custody";
 import {
+  type FrameImageCustodyReceipt,
+  type FrameImageSource,
+} from "@aerodb/core/frame-image-custody";
+import {
   withArchiveFixture,
   archiveSnapshot,
   type ArchiveFixture,
 } from "../../sweeper/test/progressive-report-archive-fixture";
 import { retainedAttemptContourSourceFixture } from "../../../packages/db/test/retained-attempt-contours-fixture";
 import { registerOriginalMediaCustodyRoutes } from "../src/original-media-custody-routes";
+import { registerFrameImageCustodyRoutes } from "../src/frame-image-custody-routes";
 import { ResultMediaObjectStore } from "../../sweeper/src/media-object-store";
 import { originalMediaCloudFixture } from "./original-media-cloud-fixture";
 import {
@@ -36,6 +41,13 @@ import {
   verifyWorkerOriginalMediaCustody,
   readWorkerOriginalMediaCustody,
 } from "../../sweeper/src/original-media-custody-client";
+import {
+  putWorkerFrameImageCustody,
+  readWorkerFrameImageCustody,
+  verifyWorkerFrameImageCustody,
+  prepareWorkerRetirementFrameImages,
+  workerFrameImageSource,
+} from "../../sweeper/src/frame-image-custody-client";
 import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
 import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
@@ -147,7 +159,10 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
       VALUES(${attempt!.result_id}::uuid,${f.attemptId}::uuid,'image',${image.field},'instantaneous',
         ${"sync/scaled/" + image.remoteMediaId + ".png"},'image/png',${sha("scaled:" + index)},123)`);
   }
-  const cloud = originalMediaCloudFixture();
+  const cloud = originalMediaCloudFixture([
+    "isolated-original-media",
+    "isolated-frame-images",
+  ]);
   const app = Fastify();
   const state = { push: true, fetch: true };
   const authenticate = async (req: FastifyRequest, reply: FastifyReply) => {
@@ -173,6 +188,16 @@ async function fixture(f: ArchiveFixture, nativeWorkerIds = false) {
     store: new ResultMediaObjectStore(
       "isolated-original-media",
       "worker-original-media/v1",
+      cloud.storage,
+    ),
+    permit: async (direction) => state[direction],
+    authenticate,
+  });
+  await registerFrameImageCustodyRoutes(app, {
+    db,
+    store: new ResultMediaObjectStore(
+      "isolated-frame-images",
+      "worker-frame-images/v1",
       cloud.storage,
     ),
     permit: async (direction) => state[direction],
@@ -943,6 +968,142 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
         await valid.body?.cancel();
       } finally {
         await x.app.close();
+      }
+    },
+    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+  );
+}, 120_000);
+
+it("custodies frame_image originals through the separate GCS prefix and restores the exact PNG without Hub media rows", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  await withArchiveFixture(
+    client,
+    "remote",
+    async (f) => {
+      const x = await fixture(f, true);
+      const root = await mkdtemp(join(tmpdir(), "frame-image-custody-test-"));
+      const frameId = randomUUID();
+      const frameBytes = Buffer.from("\x89PNG\r\n\x1a\nframe-original");
+      try {
+        await configureWorker(x, x.sources);
+        const [attempt] = await x.db.execute(
+          sql`SELECT result_id,airfoil_id FROM result_attempts WHERE id=${f.attemptId}::uuid`,
+        );
+        const manifestBytes = Buffer.from("immutable frame manifest");
+        const manifestPath = `jobs/${f.executionId}/cases/archive-case/evidence/evidence_manifest.json`;
+        const framePath = `jobs/${f.executionId}/cases/archive-case/frames/pressure/f0000.png`;
+        await x.db.execute(sql`INSERT INTO solver_evidence_artifacts
+          (id,result_id,result_attempt_id,airfoil_id,sim_job_id,engine_job_id,engine_case_slug,method_key,aoa_deg,kind,field,role,storage_key,mime_type,sha256,byte_size,metadata)
+          VALUES(${randomUUID()},${attempt!.result_id}::uuid,${f.attemptId}::uuid,${attempt!.airfoil_id}::uuid,${f.executionId}::uuid,${f.executionId},'archive-case','openfoam.urans',0,'manifest',NULL,NULL,${manifestPath},'application/json',${sha(manifestBytes)},${manifestBytes.length},'{}'::jsonb),
+          (${frameId}::uuid,${attempt!.result_id}::uuid,${f.attemptId}::uuid,${attempt!.airfoil_id}::uuid,${f.executionId}::uuid,${f.executionId},'archive-case','openfoam.urans',0,'frame_image','pressure','frame_image',${framePath},'image/png',${sha(frameBytes)},${frameBytes.length},${JSON.stringify({ frameIndex: 0 })}::jsonb)`);
+        const source: FrameImageSource = await workerFrameImageSource(
+          x.db,
+          f.executionId,
+          frameId,
+        );
+        await mkdir(dirname(join(root, source.path)), { recursive: true });
+        await writeFile(join(root, source.path), frameBytes);
+        const mediaBefore = [
+          ...(await x.db.execute(
+            sql`SELECT to_jsonb(m)::text AS row FROM result_media m WHERE m.result_attempt_id=${f.attemptId}::uuid ORDER BY m.id`,
+          )),
+        ];
+        const artifactsBefore = [
+          ...(await x.db.execute(
+            sql`SELECT to_jsonb(a)::text AS row FROM solver_evidence_artifacts a WHERE a.result_attempt_id=${f.attemptId}::uuid ORDER BY a.id`,
+          )),
+        ];
+        const nativeFetch = globalThis.fetch;
+        vi.stubGlobal(
+          "fetch",
+          async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+            const previous = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+            process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+            try {
+              return await nativeFetch(input, init);
+            } finally {
+              if (previous === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+              else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = previous;
+            }
+          },
+        );
+        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        const receipt = await putWorkerFrameImageCustody(
+          x.db,
+          root,
+          f.executionId,
+          frameId,
+        );
+        expect(receipt.source).toEqual(source);
+        expect(receipt.object.objectKey).toBe(
+          `worker-frame-images/v1/sha256/${source.sha256.slice(0, 2)}/${source.sha256}`,
+        );
+        expect(Array.from(x.cloud.objects.keys())).toContain(receipt.object.objectKey);
+        expect((await readWorkerFrameImageCustody(x.db, source)).object).toEqual(receipt.object);
+        const verified = await verifyWorkerFrameImageCustody(x.db, receipt);
+        expect(verified.sourceSha256).toBe(receipt.sourceSha256);
+        const prepared = await prepareWorkerRetirementFrameImages(x.db, f.executionId, {
+          rows: [{
+            id: frameId,
+            result_id: source.remoteResultId,
+            result_attempt_id: source.remoteAttemptId,
+            storage_key: source.path,
+            mime_type: source.mimeType,
+            sha256: source.sha256,
+            byte_size: source.byteSize,
+            engine_case_slug: source.caseSlug,
+            aoa_deg: source.aoaDeg,
+            field: source.field,
+            role: source.role,
+            metadata: { frameIndex: source.frameIndex },
+          }],
+          files: [{
+            path: source.path.slice(`jobs/${f.executionId}/`.length),
+            sha256: source.sha256,
+            byteSize: source.byteSize,
+          }],
+          points: [{
+            attemptId: source.remoteAttemptId,
+            resultId: source.remoteResultId,
+            pointSignature: source.pointSignature,
+          }],
+          prior: [receipt],
+          signal: AbortSignal.timeout(30_000),
+        });
+        expect(prepared).toHaveLength(1);
+        expect(prepared[0]!.readback.challengeId).toBe(prepared[0]!.challengeId);
+        process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+        const restored = await nativeFetch(
+          `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}`,
+          { headers: x.headers },
+        );
+        expect(restored.status).toBe(200);
+        expect(Buffer.from(await restored.arrayBuffer())).toEqual(frameBytes);
+        expect(restored.headers.get("x-gcs-generation")).toBe(receipt.object.generation);
+        expect([
+          ...(await x.db.execute(
+            sql`SELECT to_jsonb(m)::text AS row FROM result_media m WHERE m.result_attempt_id=${f.attemptId}::uuid ORDER BY m.id`,
+          )),
+        ]).toEqual(mediaBefore);
+        expect([
+          ...(await x.db.execute(
+            sql`SELECT to_jsonb(a)::text AS row FROM solver_evidence_artifacts a WHERE a.result_attempt_id=${f.attemptId}::uuid ORDER BY a.id`,
+          )),
+        ]).toEqual(artifactsBefore);
+        const [custody] = await x.db.execute(
+          sql`SELECT count(*)::int AS n FROM registered_worker_frame_images WHERE execution_id=${f.executionId}::uuid`,
+        );
+        expect(custody!.n).toBe(1);
+        await expect(
+          x.db.transaction(async (tx) => {
+            await tx.execute(sql`UPDATE registered_worker_frame_images
+              SET original_path=original_path||'.changed' WHERE execution_id=${f.executionId}::uuid`);
+          }),
+        ).rejects.toThrow(/immutable/);
+      } finally {
+        vi.unstubAllGlobals();
+        await x.app.close();
+        await rm(root, { recursive: true, force: true });
       }
     },
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },

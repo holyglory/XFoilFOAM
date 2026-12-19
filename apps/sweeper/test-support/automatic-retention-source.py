@@ -45,7 +45,6 @@ else:
               for i in range(3)} if action == "excluded-frames" else {}
     for name, data in frames.items():
         write(evidence/name, data)
-        write(case/"a0"/name, data)
     if action == "retiring":
         archived["openfoam/transient/urans_impulse_recovery.json"] = b'{"restarted":true}'
         archived["openfoam/transient/constant/polyMesh/faceZones"] = b"mesh faces"

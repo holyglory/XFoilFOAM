@@ -23,6 +23,7 @@ import {
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
 import { EngineError, OPENCFD_2606_ENGINE, type EngineClient, type JobResult, type Polar, type PolarPoint } from "@aerodb/engine-client";
+import type { FrameImageCustodyReceipt } from "@aerodb/core/frame-image-custody";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
@@ -91,7 +92,8 @@ const tableDefinitions = [
   "progressive_worker_hub_receipts(sim_job_id uuid,result_attempt_id uuid,point_content_signature text,receipt jsonb)",
   "progressive_worker_archive_receipts(sim_job_id uuid,point_content_signature text,brokered_upload_id uuid,receipt jsonb)",
   "progressive_worker_archive_reclaims(sim_job_id uuid,point_content_signature text,completed_at timestamptz)",
-  "solver_evidence_artifacts(id uuid,kind text,result_id uuid,result_attempt_id uuid,engine_job_id text,storage_key text,metadata jsonb,sha256 text,byte_size bigint,mime_type text)",
+  "solver_evidence_artifacts(id uuid,kind text,result_id uuid,result_attempt_id uuid,engine_job_id text,storage_key text,metadata jsonb,sha256 text,byte_size bigint,mime_type text,field text,role text)",
+  "registered_worker_frame_images(remote_frame_artifact_id uuid,execution_id uuid,source_sha256 text,source jsonb,object_identity jsonb)",
   "remote_asset_references(local_row_id uuid,local_kind text,result_attempt_id uuid,result_id uuid,local_storage_key text,sha256 text,byte_size bigint,mime_type text,availability text,metadata jsonb,remote_result_id text,remote_artifact_id text,remote_download_url text,cached_storage_key text)",
   "airfoils(id uuid,slug text)",
   "field_color_scales(id uuid,vmin float8,vmax float8,scale_policy text,version int,status text)",
@@ -272,8 +274,8 @@ async function fixture(db: DB, id: string, points: number, opts: {
     await db.execute(
       sql`INSERT INTO progressive_worker_archive_reclaims VALUES(${id},${signature},now())`,
     );
-    await db.execute(sql`INSERT INTO solver_evidence_artifacts VALUES(${bundle},'engine_bundle',${result},${attempt},${id},${storage},${JSON.stringify({ evidenceBase: base })}::jsonb,${remote.storedSha256},${remote.storedByteSize},'application/zstd'),
-      (${randomUUID()},'manifest',${result},${attempt},${id},${storage.replace("engine_evidence.tar.zst", "evidence_manifest.json")},'{}',${remote.manifestSha256},${remote.manifestByteSize},'application/json')`);
+    await db.execute(sql`INSERT INTO solver_evidence_artifacts VALUES(${bundle},'engine_bundle',${result},${attempt},${id},${storage},${JSON.stringify({ evidenceBase: base })}::jsonb,${remote.storedSha256},${remote.storedByteSize},'application/zstd',NULL,NULL),
+      (${randomUUID()},'manifest',${result},${attempt},${id},${storage.replace("engine_evidence.tar.zst", "evidence_manifest.json")},'{}',${remote.manifestSha256},${remote.manifestByteSize},'application/json',NULL,NULL)`);
     await db.execute(
       sql`INSERT INTO remote_asset_references VALUES(${bundle},'evidence_artifact',${attempt},${result},${storage},${remote.storedSha256},${remote.storedByteSize},'application/zstd','remote_only',${JSON.stringify({ ...remote, brokeredUploadId: upload })}::jsonb,${receipt.canonical.resultId},${receipt.canonical.artifactId},${(opts.base ?? root) + "/evidence-uploads/" + upload + "/download"})`,
     );
@@ -805,7 +807,7 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
   }
 },90000);
 
-it.each(["read","release","automatic","first-read-legacy","first-read-automatic","excluded-frames"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
+it.each(["read","release","automatic","first-read-legacy","first-read-automatic","excluded-frames","custodied-frames"] as const)("reverifies historical working-file receipts through the real hub, database and native archive reader (%s)", async mode => {
   const firstRead = mode.startsWith("first-read-");
   const volume = await mkdtemp(join(tmpdir(),"historical-working-file-reverification-"));
   const schema = "reverification_" + randomUUID().replaceAll("-","");
@@ -875,7 +877,7 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const generate = (action: string,signed?: unknown) => JSON.parse(execFileSync(python,["-B",
       fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url)),volume,id,action],
       {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:signed?JSON.stringify(signed):""}).toString());
-    const remote = generate(mode === "excluded-frames" ? mode : mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const remote = generate(mode === "excluded-frames" || mode === "custodied-frames" ? "excluded-frames" : mode === "release" || firstRead ? "retiring" : "good") as ProgressiveEvidenceCustodyReceipt["remote"];
     // The historical non-media plan predates the named-URANS uniform-link
     // contract. Keep that legacy fixture representable without weakening the
     // native reader's refusal of unaccounted links. Both rank trees remain.
@@ -883,13 +885,14 @@ it.each(["read","release","automatic","first-read-legacy","first-read-automatic"
     const solverLog = join(volume,"jobs",id,"cases/foil/transient_a0/log.pimpleFoam");
     const solverLogBytes = await readFile(solverLog);
     const [point] = await fixture(db,id,1,{remote,base});
-    if (mode === "excluded-frames") {
+    if (mode === "excluded-frames" || mode === "custodied-frames") {
       const generated = JSON.parse(await readFile(join(volume,"jobs",id,"result.json"),"utf8"));
       const result = (await db.execute(sql`SELECT result_id FROM result_attempts WHERE id=${point!.attempt}`))[0]!.result_id;
-      for (const artifact of generated.polars[0].attempts[0].evidence_artifacts.filter((a: {kind:string}) => a.kind === "frame_image")) {
-        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,engine_job_id,storage_key,metadata,sha256,byte_size,mime_type)
-          VALUES(${randomUUID()},'frame_image',${result},${point!.attempt},${id},${`jobs/${id}/cases/foil/${artifact.path}`},
-            '{"evidenceBase":"a0/evidence"}',${artifact.sha256},${artifact.byte_size},'image/png')`);
+      for (const [frameIndex, artifact] of generated.polars[0].attempts[0].evidence_artifacts
+        .filter((a: {kind:string}) => a.kind === "frame_image").entries()) {
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,kind,result_id,result_attempt_id,engine_job_id,storage_key,field,role,metadata,sha256,byte_size,mime_type)
+          VALUES(${randomUUID()},'frame_image',${result},${point!.attempt},${id},${`jobs/${id}/cases/foil/${artifact.path}`},'pressure','frame_image',
+            ${JSON.stringify({frameIndex,evidenceBase:"a0/evidence"})}::jsonb,${artifact.sha256},${artifact.byte_size},'image/png')`);
       }
     }
     generate("bind",point!.signed);
@@ -937,6 +940,36 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
       expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
       expect(await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`)).toEqual(artifacts);
       expect(existsSync(join(volume,"jobs",id,"closed_progressive_files.intent.json"))).toBe(false);
+      return;
+    }
+    if (mode === "custodied-frames") {
+      const frameRows = await db.execute(sql`SELECT a.id,a.result_id,a.result_attempt_id,a.storage_key,a.sha256,a.byte_size,a.field,a.metadata,m.sha256 AS manifest_sha256
+        FROM solver_evidence_artifacts a JOIN solver_evidence_artifacts m ON m.result_attempt_id=a.result_attempt_id AND m.result_id=a.result_id
+          AND m.engine_job_id=${id} AND m.kind='manifest'
+        WHERE a.engine_job_id=${id} AND a.kind='frame_image' ORDER BY a.id`);
+      const frameCustody: FrameImageCustodyReceipt[] = frameRows.map((row) => {
+        const metadata = row.metadata as Record<string, unknown>;
+        const source = {
+          version: 1 as const, solverId: solver, sourceInstanceId: "fixture-instance", promiseId,
+          executionId: id, assignmentSignature: sha("assignment"), sequence: 1, reportSignature: sha("report"),
+          pointSignature: sha("point"), remoteResultId: String(row.result_id), remoteAttemptId: String(row.result_attempt_id),
+          artifactId: String(row.id), caseSlug: "foil", aoaDeg: 0, manifestSha256: String(row.manifest_sha256),
+          path: String(row.storage_key), field: String(row.field), frameIndex: Number(metadata.frameIndex), role: "frame_image" as const,
+          mimeType: "image/png" as const, sha256: String(row.sha256), byteSize: Number(row.byte_size),
+        };
+        const object = { backend: "gcs" as const, bucket: "fixture-bucket", objectKey: `worker-frame-images/v1/sha256/${source.sha256.slice(0,2)}/${source.sha256}`,
+          generation: "1", mimeType: "image/png" as const, sha256: source.sha256, byteSize: source.byteSize, crc32c: "AAAAAA==", verifiedAt: new Date().toISOString() };
+        return { version: 1, sourceSha256: analysisContentHash(source), source, object };
+      });
+      const artifactsBefore = await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`);
+      const resultBefore = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
+      const removed = await closedProgressiveJob(db,new RetentionFiles(volume,AbortSignal.timeout(150_000)),id,
+        {now:new Date(),ageMs:0,timeoutMs:10000,automatic:true,keepMedia:true,frameCustody});
+      expect(removed.settled).toBe(true);
+      expect(frameRows).toHaveLength(3);
+      for (const row of frameRows) expect(existsSync(join(volume,id,"cases/foil",String(row.storage_key).split("/cases/foil/")[1]))).toBe(false);
+      expect(await db.execute(sql`SELECT * FROM solver_evidence_artifacts ORDER BY id`)).toEqual(artifactsBefore);
+      expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(resultBefore);
       return;
     }
     await closedProgressiveJob(db,automatic ? new RetentionFiles(volume,AbortSignal.timeout(150_000)) : nativePilot,id,
