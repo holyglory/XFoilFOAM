@@ -24,6 +24,7 @@ import {
   simUransRequests,
   solverIncidentSummary,
   sweeperState,
+  syncApiSettings,
 } from "@aerodb/db";
 import type {
   EngineClient,
@@ -38,7 +39,7 @@ import {
   type MinimalSolverFixture,
 } from "../../../packages/db/test/solver-fixture";
 import { tick } from "../src/loop";
-import { submitPendingJobWithLifecycleGuard } from "../src/submit-lifecycle";
+import { submitPendingJobWithLifecycleGuard, withGlobalAdmissionPermit } from "../src/submit-lifecycle";
 import { availableDisk } from "./admission-disk-fixture";
 
 const { db, sql } = createClient({ max: 3 });
@@ -2127,6 +2128,118 @@ describe("global solver admission circuit breaker", () => {
           lastAdmissionFenceDetails: originalState.lastAdmissionFenceDetails,
         })
         .where(eq(sweeperState.id, 1));
+    }
+  }, 60_000);
+
+  it("queues local permit callers before opening transactions during a slow fresh disk proof and engine acceptance", async () => {
+    const originalState = await readState();
+    const [remotePolicy] = await db.select({ budget: syncApiSettings.remoteSolverCpuBudget })
+      .from(syncApiSettings).where(eq(syncApiSettings.id, 1));
+    if (!remotePolicy) throw new Error("seeded remote policy missing");
+    await db.update(simCampaigns).set({ currentConditionGeneration: 2 }).where(eq(simCampaigns.id, campaignId));
+    await db.update(sweeperState).set({
+      enabled: true, maxConcurrentJobs: 2, cpuSlots: 2, admissionFenceActive: false,
+      lastAdmissionFenceAt: null, lastAdmissionFenceReason: null,
+      lastAdmissionFenceTriggerKey: null, lastAdmissionFenceDetails: null,
+    }).where(eq(sweeperState.id, 1));
+    await db.update(syncApiSettings).set({ remoteSolverCpuBudget: 2 }).where(eq(syncApiSettings.id, 1));
+    const jobs = await db.insert(simJobs).values(Array.from({ length: 3 }, () => ({
+      airfoilId, bcIds: [solverFixture.bcId],
+      simulationPresetRevisionId: solverFixture.revisionId,
+      solverImplementationId: solverFixture.solverImplementationId,
+      jobKind: "sweep", referenceChordM: 0.987654, wave: 1,
+      status: "pending" as const, totalCases: 1, admissionCpuSlots: 1,
+      requestPayload: { remoteSolver: true, upstreamBaseUrl: "", aoas: [AOA] },
+    }))).returning({ id: simJobs.id });
+    const diskEntered = deferred<void>();
+    const releaseDisk = deferred<void>();
+    const engineEntered = deferred<void>();
+    const releaseEngine = deferred<void>();
+    const acceptanceOrder: string[] = [];
+    const measurementOwners: Array<string[]> = [];
+    const engine = {
+      maintenanceDisk: vi.fn(async () => {
+        // The second measurement must observe the first committed acceptance;
+        // a pre-queue or shared disk snapshot cannot satisfy this assertion.
+        const accepted = await db.select({ id: simJobs.id }).from(simJobs)
+          .where(and(inArray(simJobs.id, jobs.map(job => job.id)), eq(simJobs.status, "submitted")));
+        measurementOwners.push(accepted.map(job => job.id));
+        if (measurementOwners.length === 1) {
+          diskEntered.resolve(undefined);
+          await releaseDisk.promise;
+        }
+        return availableDisk();
+      }),
+      submitPolar: vi.fn(async () => {
+        if (acceptanceOrder.length === 0) {
+          engineEntered.resolve(undefined);
+          await releaseEngine.promise;
+        }
+      }),
+    } as unknown as EngineClient;
+    // Distinct handles model independent callers sharing this process's pool.
+    const transactions = jobs.map(() => vi.fn((work: (tx: DB) => Promise<unknown>) =>
+      db.transaction(rawTx => work(rawTx as unknown as DB))));
+    const submit = (index: number) => withGlobalAdmissionPermit(
+      { transaction: transactions[index] } as unknown as DB,
+      jobs[index].id, "remote", {} as PolarRequest,
+      async tx => {
+        await engine.submitPolar({} as PolarRequest);
+        acceptanceOrder.push(jobs[index].id);
+        await tx.update(simJobs).set({
+          status: "submitted", engineJobId: `${PREFIX}-queue-${index}`, engineState: "pending",
+        }).where(eq(simJobs.id, jobs[index].id));
+        return jobs[index].id;
+      }, { engine },
+    );
+    const pending: Array<ReturnType<typeof submit>> = [];
+    try {
+      pending.push(submit(0));
+      await waitForSignal(diskEntered.promise, pending[0], "fresh disk measurement");
+      const heldAt = performance.now();
+      pending.push(submit(1), submit(2));
+      const assertNoDatabaseWaiters = async () => {
+        expect(transactions.map(transaction => transaction.mock.calls.length)).toEqual([1, 0, 0]);
+        const [pressure] = (await db.execute(drizzleSql`
+          SELECT count(*)::integer AS waiters FROM pg_stat_activity
+          WHERE pid <> pg_backend_pid() AND datname = current_database()
+            AND wait_event_type = 'Lock'
+            AND query LIKE '%submit lifecycle global admission permit%'
+        `)) as unknown as Array<{ waiters: number }>;
+        expect(pressure.waiters).toBe(0);
+      };
+      await new Promise(resolve => setTimeout(resolve, 3_100));
+      await assertNoDatabaseWaiters();
+      releaseDisk.resolve(undefined);
+      await waitForSignal(engineEntered.promise, pending[0], "engine acceptance");
+      // The combined lock hold exceeds the unchanged 5s database lock timeout.
+      await new Promise(resolve => setTimeout(resolve, 2_200));
+      await assertNoDatabaseWaiters();
+      const heldMs = Math.round(performance.now() - heldAt);
+      releaseEngine.resolve(undefined);
+      const outcomes = await Promise.all(pending);
+      expect(outcomes.slice(0, 2)).toEqual(jobs.slice(0, 2).map(job => ({ kind: "accepted", value: job.id })));
+      expect(outcomes[2]).toMatchObject({ kind: "denied", error: expect.stringMatching(/capacity is full|CPU cap is full/) });
+      expect(acceptanceOrder).toEqual(jobs.slice(0, 2).map(job => job.id));
+      expect(measurementOwners).toEqual([[], [jobs[0].id]]);
+      const stored = await db.select({ id: simJobs.id }).from(simJobs)
+        .where(and(inArray(simJobs.id, jobs.map(job => job.id)), eq(simJobs.status, "submitted")));
+      expect(stored.map(job => job.id).sort()).toEqual([...acceptanceOrder].sort());
+      console.info("[admission queue proof]", { heldMs, localDatabaseWaiters: 0, fifoAcceptances: 2, excessCpuDenied: true, freshDiskProofs: measurementOwners.length });
+    } finally {
+      releaseDisk.resolve(undefined);
+      releaseEngine.resolve(undefined);
+      await Promise.allSettled(pending);
+      await db.delete(simJobs).where(inArray(simJobs.id, jobs.map(job => job.id)));
+      await db.update(syncApiSettings).set({ remoteSolverCpuBudget: remotePolicy.budget }).where(eq(syncApiSettings.id, 1));
+      await db.update(sweeperState).set({
+        enabled: originalState.enabled, maxConcurrentJobs: originalState.maxConcurrentJobs,
+        cpuSlots: originalState.cpuSlots, admissionFenceActive: originalState.admissionFenceActive,
+        lastAdmissionFenceAt: originalState.lastAdmissionFenceAt,
+        lastAdmissionFenceReason: originalState.lastAdmissionFenceReason,
+        lastAdmissionFenceTriggerKey: originalState.lastAdmissionFenceTriggerKey,
+        lastAdmissionFenceDetails: originalState.lastAdmissionFenceDetails,
+      }).where(eq(sweeperState.id, 1));
     }
   }, 60_000);
 

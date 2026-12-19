@@ -1088,7 +1088,7 @@ describe("fresh submission disk proof", () => {
     }
   });
 
-  it("does not start a late permit transaction after its pooled-connection deadline", async () => {
+  it("expires queued permits without opening transactions and retains the turn until a late pooled transaction settles", async () => {
     vi.useFakeTimers();
     let release!: () => void;
     const barrier = new Promise<void>(resolve => { release = resolve; });
@@ -1102,19 +1102,84 @@ describe("fresh submission disk proof", () => {
     const pending = withGlobalAdmissionPermit(
       { transaction } as unknown as DB, "candidate", "local", {} as never, operation,
     );
+    const queuedTransaction = vi.fn(async (work: (connection: DB) => Promise<unknown>) =>
+      work({ execute: vi.fn(async () => []) } as unknown as DB));
+    let expired: typeof pending | undefined;
+    let successor: typeof pending | undefined;
     try {
       await vi.advanceTimersByTimeAsync(GLOBAL_ADMISSION_WAIT_MS + 1);
       expect(await pending).toMatchObject({ kind: "check_failed", error: expect.stringContaining("timed out") });
       expect(operation).not.toHaveBeenCalled();
+      expired = withGlobalAdmissionPermit(
+        { transaction: queuedTransaction } as unknown as DB, "expired", "local", {} as never, operation,
+      );
+      await vi.advanceTimersByTimeAsync(GLOBAL_ADMISSION_WAIT_MS - 1);
+      expect(queuedTransaction).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2);
+      expect(await expired).toMatchObject({ kind: "check_failed", error: expect.stringContaining("timed out") });
+      successor = withGlobalAdmissionPermit(
+        { transaction: queuedTransaction } as unknown as DB, "successor", "local", {} as never, operation,
+      );
+      await vi.advanceTimersByTimeAsync(1);
+      // The first caller already timed out, but still owns the pooled request.
+      expect(queuedTransaction).not.toHaveBeenCalled();
       release();
       await resumed;
+      expect(await successor).toMatchObject({ kind: "denied", error: "global scheduler admission state is unavailable" });
+      expect(queuedTransaction).toHaveBeenCalledTimes(1);
       expect(transaction).toHaveBeenCalledTimes(1);
       expect(execute).not.toHaveBeenCalled();
       expect(operation).not.toHaveBeenCalled();
     } finally {
       release();
       await resumed;
-      await pending;
+      await Promise.allSettled([pending, expired, successor]);
+    }
+  });
+
+  it.each([false, true])("releases a local turn only after failed commit settles (engine error: %s)", async engineFails => {
+    let release!: () => void;
+    const commit = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const engineEntered = new Promise<void>(resolve => { entered = resolve; });
+    const execute = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ enabled: false, max_concurrent_jobs: 0, cpu_slots: 0 }])
+      .mockResolvedValueOnce([{ admission_cpu_slots: 1, remote_solver_claim: false }])
+      .mockResolvedValueOnce([{ active: false }]);
+    const commitError = new Error("commit failed");
+    const engineError = new Error("engine failed");
+    const transaction = async (work: (connection: DB) => Promise<unknown>) => {
+      await work({ execute } as unknown as DB);
+      await commit;
+      throw commitError;
+    };
+    const pending = withGlobalAdmissionPermit(
+      { transaction } as unknown as DB, "first", "operator_canary", {} as never,
+      async () => {
+        entered();
+        if (engineFails) throw engineError;
+        return "accepted-engine-id";
+      },
+    );
+    const nextTransaction = vi.fn(async (work: (connection: DB) => Promise<unknown>) =>
+      work({ execute: vi.fn(async () => []) } as unknown as DB));
+    let next: typeof pending | undefined;
+    try {
+      await engineEntered;
+      next = withGlobalAdmissionPermit(
+        { transaction: nextTransaction } as unknown as DB, "next", "local", {} as never, async () => "unreachable",
+      );
+      await Promise.resolve();
+      expect(nextTransaction).not.toHaveBeenCalled();
+      release();
+      expect(await pending).toMatchObject(engineFails
+        ? { kind: "operation_error", error: engineError }
+        : { kind: "accepted_gate_commit_failed", value: "accepted-engine-id", error: expect.stringContaining("commit failed") });
+      expect(await next).toMatchObject({ kind: "denied" });
+      expect(nextTransaction).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await Promise.allSettled([pending, next]);
     }
   });
 });

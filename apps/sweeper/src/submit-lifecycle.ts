@@ -753,6 +753,43 @@ export type GlobalAdmissionResult<Value> =
   | { kind: "operation_error"; error: unknown }
   | { kind: "accepted_gate_commit_failed"; value: Value; error: string };
 
+// Every permit takes the same database row lock. Queue this process's callers
+// before opening a transaction rather than occupying its pool with lock
+// waiters. Other processes still serialize on the database lock. Insertion
+// order is fair, and expired waiters are removed without retaining a chain of
+// promises behind a slow transaction. Preparation/remote authorization are not
+// part of this queue.
+let globalAdmissionRunning = false;
+const globalAdmissionWaiters = new Set<() => void>();
+
+function queueGlobalAdmissionTurn() {
+  let resolve!: (release: (() => void) | null) => void;
+  const ready = new Promise<(() => void) | null>(accept => { resolve = accept; });
+  const enter = () => {
+    globalAdmissionRunning = true;
+    let released = false;
+    resolve(() => {
+      if (released) return;
+      released = true;
+      const next = globalAdmissionWaiters.values().next().value;
+      if (next) {
+        globalAdmissionWaiters.delete(next);
+        next();
+      } else {
+        globalAdmissionRunning = false;
+      }
+    });
+  };
+  if (globalAdmissionRunning) globalAdmissionWaiters.add(enter);
+  else enter();
+  return {
+    ready,
+    cancel() {
+      if (globalAdmissionWaiters.delete(enter)) resolve(null);
+    },
+  };
+}
+
 /** Last-moment global admission boundary shared by every local, ladder and
  * remote submit path. The singleton row lock is held until the bounded engine
  * acceptance call answers. Hazard-transition triggers take that same lock, so
@@ -780,8 +817,9 @@ export async function withGlobalAdmissionPermit<Value>(
   let waitExpired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = performance.now() + GLOBAL_ADMISSION_WAIT_MS;
+  const turn = queueGlobalAdmissionTurn();
   try {
-    const pending = db.transaction(async (rawTx) => {
+    const transact = () => db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as DB;
       if (waitExpired || performance.now() >= deadline)
         return { kind: "check_failed" as const, error: "global admission wait timed out" };
@@ -1046,7 +1084,21 @@ export async function withGlobalAdmissionPermit<Value>(
         return { kind: "operation_error" as const, error };
       }
     });
-    // A caller waiting for a pooled connection also has a bounded wait. A late
+    const pending = turn.ready.then(async release => {
+      if (!release)
+        return { kind: "check_failed" as const, error: "global admission wait timed out" };
+      try {
+        if (waitExpired || performance.now() >= deadline)
+          return { kind: "check_failed" as const, error: "global admission wait timed out" };
+        return await transact();
+      } finally {
+        // A caller can time out while its transaction still awaits a pooled
+        // connection/query. Keep the turn until that transaction truly settles,
+        // including commit/rollback; it must never overlap a local successor.
+        release();
+      }
+    });
+    // Queueing and pooled-connection waits share the original deadline. A late
     // transaction retains its promise owner but can no longer invoke operation.
     return await Promise.race([
       pending,
@@ -1054,8 +1106,9 @@ export async function withGlobalAdmissionPermit<Value>(
         timer = setTimeout(() => {
           if (operationStarted) return;
           waitExpired = true;
+          turn.cancel();
           resolve({ kind: "check_failed", error: "global admission wait timed out" });
-        }, GLOBAL_ADMISSION_WAIT_MS);
+        }, Math.max(0, deadline - performance.now()));
       }),
     ]);
   } catch (error) {
@@ -1079,6 +1132,7 @@ export async function withGlobalAdmissionPermit<Value>(
     };
   } finally {
     if (timer) clearTimeout(timer);
+    turn.cancel();
   }
 }
 
