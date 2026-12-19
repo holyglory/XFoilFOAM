@@ -5329,6 +5329,7 @@ tier="development"
 requires=["workspace"]
 timeout_seconds=1800
 # The transaction fence needs visibility across sessions in a private database.
+env={NODE_ENV="test"}
 command=["/bin/sh","scripts/dev/check-closed-retention.sh","retirement"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]

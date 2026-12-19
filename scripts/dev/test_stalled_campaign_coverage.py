@@ -1313,6 +1313,7 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path):
     closed = archive["closed-job-file-verification"]
     assert closed["command"] == ["/bin/sh", "scripts/dev/check-closed-retention.sh", "retirement"]
     assert "cases" not in closed and "case_command" not in closed
+    assert closed["env"] == {"NODE_ENV": "test"}
     runner = DRIVER.with_name("isolated-retirement.py").read_text()
     assert 'if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py; fi' in DRIVER.with_name("check-closed-retention.sh").read_text()
     assert 'sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",' in runner
