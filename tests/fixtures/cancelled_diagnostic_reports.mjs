@@ -22,7 +22,8 @@ function crc32c(bytes) {
 }
 if (input.op === "fixture") {
   const job = randomUUID(), promise = randomUUID();
-  const units = Array.from({ length: 8 }, (_, i) => ({
+  const count = input.count ?? 8, version = input.version ?? 1;
+  const units = Array.from({ length: count }, (_, i) => ({
     unitId: randomUUID(), token: randomUUID(), alpha: i - 2, activeBudgetSeconds: 900,
   }));
   const envelope = sealProgressiveRemoteExecution({
@@ -37,24 +38,25 @@ if (input.op === "fixture") {
       solver: { flow_solver_family: "simpleFoam", force_transient: false, warm_start: true },
       resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } },
   });
-  const engine = { ...OPENCFD_2606_ENGINE, build_id: "isolated-retirement-fixture",
+  const engine = { ...input.engineDefaults, ...OPENCFD_2606_ENGINE, build_id: "isolated-retirement-fixture",
     application_source_sha256: "c".repeat(64) };
-  const failures = units.map((u, index) => ({ case_slug: "condition", aoa_deg: u.alpha,
+  const failures = units.map((u, index) => ({ ...input.pointDefaults, case_slug: "condition", aoa_deg: u.alpha,
     cl: null, cd: null, cm: null, converged: false, unsteady: false,
     first_order_fallback: false, method_key: "openfoam.rans", images: {},
-    solver_active_seconds: index / 10, engine, failure_disposition: "material_domain",
+    solver_active_seconds: index / 10, engine,
+    failure_disposition: version === 1 ? "material_domain" : (input.failureKind ?? "hard_solver"),
     error: "isolated material-domain rejection", evidence_artifacts: [] }));
   // The first sequence owns two points. Later reports repeat every earlier
   // source, as real cumulative worker reports do.
-  const reports = Array.from({ length: 7 }, (_, index) => {
+  const reports = Array.from({ length: count - 1 }, (_, index) => {
     const points = failures.slice(0, index + 2);
-    const state = index === 6 ? "failed" : "running";
+    const state = index === count - 2 ? "failed" : "running";
     return { version: 1, solverId: envelope.solverId, promiseId: promise, executionId: job,
       assignmentSignature: envelope.contentSignature, sequence: index + 1,
-      status: { job_id: job, state, total_cases: 8, completed_cases: points.length, engine },
+      status: { job_id: job, state, total_cases: count, completed_cases: points.length, engine },
       result: { job_id: job, state, engine, execution_pool: "retirement-fixture",
         mesh_recovery_version: 1, polars: [{ chord: 1, speed: 30, reynolds: 2000000,
-          points, attempts: points }] }, stopProof: index !== 6 ? null : {
+          points: [], attempts: points }] }, stopProof: index !== count - 2 ? null : {
         version: 1, job_id: job, execution_stopped: true, producer_stopped: true,
         namespace_verified: true, remaining: [], observed_at: "2026-12-18T00:00:00Z",
         error: null, fence: "terminal_result", ownership_basis: "recorded_execution_namespace" } };
@@ -70,7 +72,7 @@ if (input.op === "fixture") {
   const archiveIdentity = { bucket: "isolated-report-fixture", objectKey: "fixture/reports.jsonl.gz",
     generation: "1797638400000001", mimeType: "application/gzip", compression: "gzip", archiveFormat: "jsonl",
     storedSha256: hash(bytes), storedByteSize: bytes.length, crc32c: crc32c(bytes),
-    memberCount: 7, firstSequence: 1, lastSequence: 7 };
+    memberCount: count - 1, firstSequence: 1, lastSequence: count - 1 };
   const workerArchiveIdentity = { ...archiveIdentity, objectKey: "fixture/worker-reports.jsonl.gz",
     storedSha256: hash(workerBytes), storedByteSize: workerBytes.length, crc32c: crc32c(workerBytes) };
   const points = failures.map((point, index) => {
@@ -78,14 +80,26 @@ if (input.op === "fixture") {
     const source = progressiveReportedPointSources(report.result).find(s => s.point.aoa_deg === point.aoa_deg);
     const projection = progressiveRemotePointProjection({ ...source, envelope, report });
     const member = reportTextIdentity(JSON.stringify(report));
-    return { point, payload: projection.evidencePayload, signature: source.contentSignature,
+    return { point, projection, payload: projection.evidencePayload, signature: source.contentSignature,
       sequence: report.sequence, reportSignature: analysisContentHash(report),
       member: member.sha256, memberSize: member.byteSize,
-      receipt: { kind: "retained-progressive-diagnostic", version: 1, sequence: report.sequence,
+      receipt: { kind: "retained-progressive-diagnostic", version, sequence: report.sequence,
+        ...(version === 2 ? { failureKind: point.failure_disposition } : {}),
         receivedAt: "2026-12-18T00:00:00.000Z", executionId: job,
         pointContentSignature: source.contentSignature, reportContentSignature: analysisContentHash(report) } };
   });
+  const diagnosticProofs = points.map(p => ({
+    diagnostic: p.receipt, point: p.signature, seq: p.sequence, report: p.reportSignature,
+    bucket: archiveIdentity.bucket, key: archiveIdentity.objectKey, generation: archiveIdentity.generation,
+    crc: archiveIdentity.crc32c, size: archiveIdentity.storedByteSize, sha: archiveIdentity.storedSha256,
+    member: p.member, memberSize: p.memberSize, history: null, sourceCase: p.point.case_slug,
+    sourceAlpha: p.point.aoa_deg, method: p.point.method_key, envelope,
+    archiveIdentity: { ...archiveIdentity, sourceKind: "remote", memberKind: "report", executionId: job,
+      sequence: p.sequence, signature: p.reportSignature, reportSha256: p.member, reportByteSize: p.memberSize },
+    attempt: version === 1 ? { id: randomUUID(), projection: p.projection } : null,
+  }));
   console.log(JSON.stringify({ job, envelope, reports, points, archiveIdentity, workerArchiveIdentity,
+    diagnosticProofs,
     bundle: bytes.toString("base64"), workerBundle: workerBytes.toString("base64"),
     localResult: { ...reports.at(-1).result, state: "failed" } }));
 } else {

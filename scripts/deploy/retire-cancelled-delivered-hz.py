@@ -28,6 +28,11 @@ SHA = re.compile(r"[a-f0-9]{64}\Z")
 RELEASE = "cancelled-compute-cloud-custody-v1"
 STAGE = ".retiring-" + RELEASE
 JOURNAL = STAGE + ".json"
+DIAGNOSTIC_POINT_FIELDS = frozenset("""solver_budget solver_active_seconds case_slug continuation_transient_subdir
+    aoa_deg cl cd cm cl_cd cl_std cd_std cm_std unsteady converged final_residual iterations y_plus_avg y_plus_max
+    n_cells first_order_fallback images strouhal video mean_images force_history frame_track urans_cycle_certificate
+    aperiodic_mean_certificate no_shedding_certificate rans_hold_certificate fidelity steady_history quality_warnings
+    evidence_artifacts engine method_key failure_disposition error""".split())
 
 
 def require(condition, reason):
@@ -437,22 +442,27 @@ import {validateProgressiveRemoteReport,progressiveReportedPointSources} from "@
 import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-point-projection";
 import {analysisContentHash} from "@aerodb/db/analysis-target";
 
-export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
+const diagnosticPointFields=new Set(__DIAGNOSTIC_POINT_FIELDS__);
+export async function verifyDiagnostic(job,x,stream,expectedPoints) {
   const check=(ok)=>{if(!ok) throw Error("diagnostic");};
   const r=x.diagnostic, envelope=x.envelope;
-  check(r?.version===1 && Object.keys(r).sort().join(",")===
-    "executionId,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version" &&
+  check([1,2].includes(r?.version) && Object.keys(r).sort().join(",")===
+    (r.version===1 ? "executionId,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version" :
+      "executionId,failureKind,kind,pointContentSignature,receivedAt,reportContentSignature,sequence,version") &&
+    (r.version===1 || ["infrastructure","hard_solver"].includes(r.failureKind)) &&
     r.kind==="retained-progressive-diagnostic" && r.executionId===job &&
     r.sequence===x.seq && r.pointContentSignature===x.point && r.reportContentSignature===x.report &&
     typeof r.receivedAt==="string" && Number.isFinite(Date.parse(r.receivedAt)) &&
     envelope?.scope.executionId===job);
-  const diagnostic=(point)=>point.failure_disposition==="material_domain" && point.converged===false &&
-    point.unsteady===false && typeof point.error==="string" && point.error.length>0 &&
+  const diagnostic=(point,failure)=>Object.keys(point).every(k=>diagnosticPointFields.has(k)) &&
+    point.failure_disposition===failure && point.converged===false &&
+    (r.version!==1 || point.unsteady===false) && typeof point.error==="string" && point.error.length>0 &&
     ["cl","cd","cm","cl_cd","cl_std","cd_std","cm_std","strouhal","force_history","steady_history","frame_track",
      "urans_cycle_certificate","aperiodic_mean_certificate","no_shedding_certificate","rans_hold_certificate"]
       .every(k=>point[k]==null) &&
-    ["evidence_artifacts","images","mean_images","video"].every(k=>point[k]==null ||
-      (typeof point[k]==="object" && Object.keys(point[k]).length===0));
+    (point.evidence_artifacts==null || (Array.isArray(point.evidence_artifacts) && point.evidence_artifacts.length===0)) &&
+    ["images","mean_images","video"].every(k=>point[k]==null ||
+      (typeof point[k]==="object" && !Array.isArray(point[k]) && Object.keys(point[k]).length===0));
   let original=null;
   await visitVerifiedSignedReportArchive("remote",stream,x.archiveIdentity,{
     executionId:job,solverId:envelope.solverId,promiseId:envelope.promiseId,
@@ -462,7 +472,8 @@ export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
     const validated=validateProgressiveRemoteReport(report,envelope);
     check(validated.contentSignature===entry.contentSignature);
     for(const source of report.result ? progressiveReportedPointSources(report.result) : [])
-      check(expectedPoints.includes(source.contentSignature) && diagnostic(source.point));
+      check(expectedPoints.includes(source.contentSignature) &&
+        (r.version!==1 || diagnostic(source.point,"material_domain")));
     if(entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
       const member=reportTextIdentity(entry.reportText);
       check(original===null && member.sha256===x.member && member.byteSize===x.memberSize);
@@ -474,15 +485,21 @@ export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
   check(original?.result);
   const sources=progressiveReportedPointSources(original.result).filter(s=>
     s.point.case_slug===x.sourceCase && s.point.aoa_deg===x.sourceAlpha);
-  check(sources.length===1 && sources[0].contentSignature===x.point && diagnostic(sources[0].point));
+  check(sources.length===1 && sources[0].contentSignature===x.point &&
+    diagnostic(sources[0].point,r.version===1 ? "material_domain" : r.failureKind));
   const source=sources[0];
   const projection=progressiveRemotePointProjection({...source,envelope,report:original});
-  check(projection.regime==="rans" && projection.fidelity==="rans" && x.attempt?.id &&
+  if(r.version===1) check(projection.regime==="rans" && projection.fidelity==="rans" && x.attempt?.id &&
     Object.entries(x.attempt.projection).every(([k,v])=>analysisContentHash(v)===analysisContentHash(projection[k])));
   return {report:original,point:source.point,polar:{chord:source.polar.chord,speed:source.polar.speed,
-    reynolds:source.polar.reynolds,mach:source.polar.mach??null},projection:x.attempt.projection};
+    reynolds:source.polar.reynolds,mach:source.polar.mach??null},
+    ...(r.version===1 ? {projection:x.attempt.projection} : {})};
 }
-"""
+export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
+  if(x.diagnostic?.version!==1) throw Error("diagnostic");
+  return verifyDiagnostic(job,x,stream,expectedPoints);
+}
+""".replace("__DIAGNOSTIC_POINT_FIELDS__", encode(sorted(DIAGNOSTIC_POINT_FIELDS)))
 
 CLOUD = DIAGNOSTIC_CLOUD + r"""
 import {Storage} from "@google-cloud/storage";
@@ -513,8 +530,8 @@ async function verify([id,x,history]) {
       m.crc32c && m.crc32c===x.crc && m.size===String(x.size) && !m.timeDeleted,"generation");
     if(history) {
       check(x.size<=32*1024*1024,"history-limit");
-      if(x.diagnostic?.version===1) {
-        const verified=await verifyV1Diagnostic(id,x,f.createReadStream({validation:"crc32c",decompress:false}),
+      if(x.diagnostic) {
+        const verified=await verifyDiagnostic(id,x,f.createReadStream({validation:"crc32c",decompress:false}),
           groups[id].map(p=>p.point));
         (count.diagnostics??={})[x.point]=verified;
       } else {
@@ -553,13 +570,13 @@ def cloud_check(groups):
         assets = [x for point in points for x in (point, point["history"]) if x]
         if result[job].get("error"):
             continue
-        v1 = {x["point"] for x in points if x.get("diagnostic", {}).get("version") == 1}
+        signed_diagnostics = {x["point"] for x in points if "diagnostic" in x}
         diagnostics = result[job].get("diagnostics", {})
-        require(set(diagnostics) == v1 and {k: v for k, v in result[job].items() if k != "diagnostics"} ==
+        require(set(diagnostics) == signed_diagnostics and {k: v for k, v in result[job].items() if k != "diagnostics"} ==
                 {"checked": len(assets), "bytes": sum(x["size"] for x in assets)},
                 "cloud receipt differs")
         for point in points:
-            if point["point"] in v1:
+            if point["point"] in signed_diagnostics:
                 point["verified"] = diagnostics[point["point"]]
     return result
 
@@ -683,37 +700,53 @@ def checked_bytes(path, limit):
 
 
 def scientific(root, state, points):
-    data = json.loads(checked_bytes(root / "result.json", 192 * 1024**2))
+    def unique_fields(items):
+        value = {}
+        for key, item in items:
+            require(key not in value, "duplicate scientific field")
+            value[key] = item
+        return value
+
+    data = json.loads(checked_bytes(root / "result.json", 192 * 1024**2), object_pairs_hook=unique_fields)
     require(data["job_id"] == root.name and data["state"] == state, "terminal result identity")
     remaining = set(points)
     directories = set()
     for polar in data["polars"]:
-        require(polar["points"] == polar["attempts"], "additional point data")
+        useful, attempts = polar["points"], polar["attempts"]
+        # A failed producer can retain every erroneous attempt while publishing
+        # no useful points. Only authenticated metadata diagnostics may use this
+        # shape; ordinary evidence keeps the exact points == attempts contract.
+        require(type(useful) is list and type(attempts) is list and
+                (same_json(useful, attempts) or (not useful and attempts)), "additional point data")
         for a in polar["attempts"]:
+            require(type(a) is dict, "malformed scientific attempt")
             case, angle = key = (a["case_slug"], a["aoa_deg"])
             require(key in remaining and re.fullmatch(r"[a-zA-Z0-9._-]+", case)
                     and case not in (".", ".."), "additional scientific attempt")
             remaining.remove(key)
             p = points[key]
+            require(useful or not attempts or "diagnostic" in p, "additional point data")
             require(a.get("method_key") == p["method"] and a.get("converged") is False
                     and not a.get("images") and not a.get("mean_images") and not a.get("video"),
                     "productive or media-bearing angle")
             if "diagnostic" in p:
-                failure = "material_domain" if p["diagnostic"]["version"] == 1 else p["diagnostic"]["failureKind"]
-                require(a.get("failure_disposition") == failure and a.get("error")
+                version = p["diagnostic"]["version"]
+                require(type(version) is int and version in (1, 2), "unsupported diagnostic receipt")
+                failure = "material_domain" if version == 1 else p["diagnostic"]["failureKind"]
+                require(set(a) <= DIAGNOSTIC_POINT_FIELDS, "unknown diagnostic point fields")
+                require(a.get("failure_disposition") == failure and type(a.get("error")) is str and a["error"]
                         and not a.get("evidence_artifacts")
-                        and all(a.get(k) is None for k in ("cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std",
+                        and all(a.get(k) is None for k in ("cl", "cd", "cm", "cl_cd", "cl_std", "cd_std", "cm_std", "strouhal",
                             "force_history", "steady_history", "frame_track", "urans_cycle_certificate",
                             "aperiodic_mean_certificate", "no_shedding_certificate", "rans_hold_certificate")),
                         "diagnostic with scientific output")
-                if p["diagnostic"]["version"] == 1:
-                    verified = p["verified"]
-                    require(same_json(a, verified["point"]) and same_json(
+                verified = p.get("verified")
+                require(type(verified) is dict and same_json(a, verified["point"]) and same_json(
                         {k: polar.get(k) for k in ("chord", "speed", "reynolds", "mach")}, verified["polar"])
                         and same_json(data.get("engine"), verified["report"]["result"].get("engine"))
                         and same_json(data.get("mesh_recovery_version"),
                                       verified["report"]["result"].get("mesh_recovery_version")),
-                        "v1 diagnostic local result differs")
+                        f"v{version} diagnostic local result differs")
                 continue
             if a.get("force_history") or a.get("steady_history"):
                 require(p["history"], "history not archived")
@@ -890,6 +923,7 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             publication_absent = not os.path.lexists(publication)
             if not publication_absent:
                 own_lock(".publication.lock")
+                publication_identity(owned_locks[".publication.lock"])
             if created_publication is not None:
                 # The exclusively created lock was absent in the original preview. A
                 # crash before detach must only replay against that exact empty inode.
@@ -897,7 +931,8 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                         publication_identity(owned_locks[".publication.lock"]) == created_publication,
                         "publication lock changed")
             state = read(root / "status.json", job)
-            require(state["state"] == engine and state["active_pids"] == [] and state["completed_cases"] == len(points),
+            require(state["state"] == engine and state["active_pids"] == []
+                    and type(state["completed_cases"]) is int and state["completed_cases"] == len(points),
                     "unsettled engine")
             require(read(root / "request.json", job)["execution_id"] == job, "execution identity")
             extra = set()
