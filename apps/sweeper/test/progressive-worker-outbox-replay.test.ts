@@ -1379,6 +1379,8 @@ it("retries only an authorized live ingest owner and replays after its lease exp
   }, { pendingCount: 1 });
 });
 
+// Each owner/lease mutation checks dry-run and apply in a real DB transaction;
+// allow the same contention budget as the other multi-transaction DB proofs.
 it("keeps missing or mismatched replay owners and unproven ingest leases permanent during ingestion", async () => {
   await withFixture(async ({ connection, input }) => {
     await connection.execute(sql`UPDATE sim_jobs SET status='running' WHERE id=${input.executionId}::uuid`);
@@ -1434,7 +1436,7 @@ it("keeps missing or mismatched replay owners and unproven ingest leases permane
       } catch (error) { if (error !== rollback) throw error; }
     }
   }, { pendingCount: 1 });
-});
+}, 120000);
 
 it.each([
   [
