@@ -181,11 +181,15 @@ export async function registerOriginalMediaCustodyRoutes(
             .send({ error: "Original media custody is unavailable" });
         owners.set(req, owner);
       };
+    let defaultStore: ResultMediaObjectStore | undefined;
     const store = () => {
       if (access.store) return access.store;
       if (!env.evidenceBucket)
         throw new Error("Original media store is unavailable");
-      return new ResultMediaObjectStore(env.evidenceBucket, prefix);
+      return (defaultStore ??= new ResultMediaObjectStore(
+        env.evidenceBucket,
+        prefix,
+      ));
     };
     routes.addContentTypeParser(
       "application/octet-stream",
