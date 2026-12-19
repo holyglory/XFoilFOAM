@@ -5529,12 +5529,23 @@ it("retires a started zero-output cancellation after current hub affirmation and
       vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ version: 1, executionId: id,
         solverId: solver, promiseId, assignmentSignature: envelope.contentSignature, historicalRaw: false,
         workingFileReverification: affirmation }, { headers: { [CHECKPOINT_RETENTION_HEADER]: CHECKPOINT_RETENTION_CAPABILITY } }));
+      const child = randomUUID();
+      const continuation = (parent: string) => JSON.stringify({
+        engineRequest: { continue_from: { engine_job_id: parent } },
+      });
+      await db.execute(sql`INSERT INTO sim_jobs(id,request_payload) VALUES(${child},${continuation(id)}::jsonb)`);
+      for (const job of [undefined, id]) {
+        expect(await retireCancelledWorkers(db, AbortSignal.timeout(30000), { volume, job })).toEqual([]);
+      }
+      expect(JSON.parse(await readFile(join(directory, "result.json"), "utf8"))).toMatchObject({ job_id: id });
+      // An unrelated continuation with the same prefix must never be truncated to a UUID.
+      await db.execute(sql`UPDATE sim_jobs SET request_payload=${continuation(id + "-other")}::jsonb WHERE id=${child}`);
       const receipts = await retireCancelledWorkers(db, AbortSignal.timeout(30000), { volume });
       expect(receipts).toMatchObject([{ job: id, status: "removed" }]);
       expect(await readFile(join(submission, ".submission-accepted.json"), "utf8")).toContain("accepted");
       expect(await readFile(join(submission, ".submission-cancelled.json"), "utf8")).toContain("cancelled");
       await expect(readFile(join(directory, "status.json"))).rejects.toMatchObject({ code: "ENOENT" });
-      const [saved] = await db.execute(sql`SELECT strip_report#>>'{cancelledRetirement,status}' AS receipt FROM sim_jobs`);
+      const [saved] = await db.execute(sql`SELECT strip_report#>>'{cancelledRetirement,status}' AS receipt FROM sim_jobs WHERE id=${id}`);
       expect(saved?.receipt).toBe("removed");
     });
   } finally {

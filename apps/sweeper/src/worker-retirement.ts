@@ -1279,7 +1279,15 @@ export async function retireCancelledWorkers(
     JOIN progressive_worker_reports r ON r.sim_job_id=j.id AND r.stopped_engine_job_id=j.id::text
       AND r.sequence=(SELECT max(last.sequence) FROM progressive_worker_reports last
         WHERE last.sim_job_id=j.id AND last.stopped_engine_job_id=j.id::text)
-    WHERE j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id=j.id::text
+    WHERE ${job ? sql`j.id=${job}::uuid` : sql`j.id = ANY(ARRAY(
+          -- Seed the scan with cheap columns before reading large job and report payloads.
+          -- Keep the eligibility predicates on the locked row for concurrent updates.
+          SELECT seed.id FROM sim_jobs seed
+          WHERE seed.status='cancelled' AND seed.engine_state='cancelled'
+            AND seed.engine_job_id=seed.id::text AND seed.total_cases>0 AND seed.completed_cases=0
+            AND seed."finishedAt" IS NOT NULL AND seed."ingestedAt" IS NOT NULL
+      ))`}
+      AND j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id=j.id::text
       AND j.total_cases>0 AND j.completed_cases=0 AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
       AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
       AND j.request_payload->>'remoteSolver'='true'
@@ -1335,10 +1343,11 @@ export async function retireCancelledWorkers(
       AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id AND child.parent_job_id=j.id)
       AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id AND child.engine_job_id=j.id::text)
       AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id
-        AND child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.id::text)
+        -- Match the 0261 expression index. A longer value can never equal this UUID.
+        AND (CASE WHEN octet_length(child.request_payload#>>'{engineRequest,continue_from,engine_job_id}') <= 36
+                  THEN child.request_payload#>>'{engineRequest,continue_from,engine_job_id}' END)=j.id::text)
       AND j.strip_report->'cancelledRetirement' IS NULL
       AND COALESCE((j.strip_report#>>'{cancelledRetry,after}')::timestamptz,'-infinity')<=clock_timestamp()
-      ${job ? sql`AND j.id=${job}::uuid` : sql``}
     ORDER BY j.id LIMIT ${limit}
     ${preview ? sql`` : sql`FOR UPDATE OF j SKIP LOCKED FOR SHARE OF p,i,r SKIP LOCKED`}`);
     const owners: Array<ReturnType<typeof startedCancellationOwner>> = [];
