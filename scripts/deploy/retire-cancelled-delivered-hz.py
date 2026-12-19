@@ -513,7 +513,13 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
     if hub:
         disjoint, hard_fields, hard_guard = disjoint_diagnostics_sql(), "", ""
         if allow_unstaged_diagnostics:
-            hard_scope = f"j.status='cancelled' AND j.engine_state='cancelled' AND ({disjoint_diagnostics_sql(hard_solver_only=True)})"
+            failed_pair = """j.status='failed' AND j.engine_state='failed' AND j.completed_cases=2
+                AND EXISTS (SELECT FROM progressive_remote_reports final WHERE final.sim_job_id=j.id
+                    AND final.sequence=(SELECT max(latest.sequence) FROM progressive_remote_reports latest
+                        WHERE latest.sim_job_id=j.id)
+                    AND final.report#>>'{status,state}'='failed' AND final.report#>>'{result,state}'='failed')"""
+            hard_scope = f"""((j.status='cancelled' AND j.engine_state='cancelled') OR ({failed_pair}))
+                AND ({disjoint_diagnostics_sql(hard_solver_only=True)})"""
             disjoint = f"(({disjoint}) OR ({hard_scope}))"
             hard_fields = f",'unstagedHardSolver',({hard_scope})"
             hard_guard = f" AND (NOT (d.receipt->'version'='2'::jsonb AND d.receipt->>'failureKind'='hard_solver') OR ({hard_scope}))"
@@ -615,6 +621,9 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
                     AND final.sequence=(SELECT max(latest.sequence)
                         FROM progressive_worker_reports latest WHERE latest.sim_job_id=c.id)
                     AND final.stopped_engine_job_id=c.id::text
+                    AND (NOT {hard_receipt} OR NOT EXISTS (SELECT FROM sim_jobs owner
+                            WHERE owner.id=c.id AND owner.engine_state='failed')
+                        OR (final.report#>>'{{status,state}}'='failed' AND final.report#>>'{{result,state}}'='failed'))
                     AND EXISTS (SELECT FROM jsonb_array_elements(copies.items) proof
                         WHERE proof->'seq'=to_jsonb(final.sequence)
                             AND proof->'rawUnstaged'='false'::jsonb
@@ -658,7 +667,10 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
     v1_candidate = f"({v1_candidate}) AND ({worker_associations_complete})"
     metadata_only = f"({v1_candidate}) AND ({copies_complete})"
     if allow_unstaged_diagnostics:
-        hard_worker_guard = f" AND (NOT {hard_receipt} OR ({metadata_only}))"
+        hard_worker_guard = f""" AND (NOT {hard_receipt} OR (({metadata_only})
+            AND EXISTS (SELECT FROM sim_jobs owner WHERE owner.id=c.id AND owner.status='cancelled'
+                AND (owner.engine_state='cancelled' OR
+                    (owner.engine_state='failed' AND owner.completed_cases=2)))))"""
     return prefix + f"""
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'seq',w.sequence,'report',w.content_signature,
             'reportedSeq',h.sequence,'copies',copies.items,'metadataOnly',(({metadata_only}) AND ({copies_complete})),

@@ -7405,9 +7405,11 @@ def cancelled_middle_receipt_contract(obsolete_attempt_database):
 
 @contextlib.contextmanager
 def _cancelled_v2_hard_peer(sql, sequences, reported, linked, *, archived=True, staged_unlinked=False,
-                            terminal_state="cancelled", receipt_sequences=None):
+                            terminal_state="cancelled", receipt_sequences=None, failed_pair=False):
+    if failed_pair:
+        terminal_state = "failed"
     with _cancelled_diagnostic_peer(sql, **_cancelled_producer_defaults(), count=2, version=2,
-            failureKind="hard_solver", noHubAttempts=True, cancelledHub=True, terminalState=terminal_state,
+            failureKind="hard_solver", noHubAttempts=True, cancelledHub=not failed_pair, terminalState=terminal_state,
             receiptSequences=receipt_sequences,
             reportSequences=sequences, reportPointCounts=[1] * (len(sequences) - 1) + [2],
             cumulativeCopies=True, receiptAtFirst=True, compactHub=True) as peer:
@@ -7428,6 +7430,13 @@ def _cancelled_v2_hard_peer(sql, sequences, reported, linked, *, archived=True, 
 @pytest.fixture(scope="module", params=[False, True], ids=["raw-unlinked", "archived-unlinked"])
 def cancelled_v2_hard_contract(obsolete_attempt_database, request):
     with _cancelled_v2_hard_peer(obsolete_attempt_database, [6, 7, 8, 9], 8, [8, 9], archived=request.param) as peer:
+        yield peer
+
+
+@pytest.fixture(scope="module", params=[False, True], ids=["raw-unlinked", "archived-unlinked"])
+def cancelled_v2_failed_pair_contract(obsolete_attempt_database, request):
+    with _cancelled_v2_hard_peer(obsolete_attempt_database, [6, 7, 8, 9], 8, [8, 9],
+            archived=request.param, failed_pair=True) as peer:
         yield peer
 
 
@@ -7637,12 +7646,14 @@ def test_cancelled_v1_unstaged_middle_receipt_requires_fresh_cloud_originals(can
 ], ids=["signed-5-local-7", "signed-6-local-8-terminal-9", "five-copies-signed-5-local-7"])
 @pytest.mark.parametrize("archived,staged_unlinked", [(False, False), (True, False), (True, True)],
                          ids=["raw-originals", "archived-originals", "staged-archived-originals"])
+@pytest.mark.parametrize("failed_pair", [False, True], ids=["cancelled-engine", "controller-closed-failed-engine"])
 def test_cancelled_v1_v2_unstaged_hard_solver_requires_explicit_complete_proof(
-        obsolete_attempt_database, tmp_path, sequences, reported, linked, receipts, archived, staged_unlinked):
+        obsolete_attempt_database, tmp_path, sequences, reported, linked, receipts, archived, staged_unlinked, failed_pair):
     from types import SimpleNamespace
 
     with _cancelled_v2_hard_peer(obsolete_attempt_database, sequences, reported, linked,
-            archived=archived, staged_unlinked=staged_unlinked, receipt_sequences=receipts) as peer:
+            archived=archived, staged_unlinked=staged_unlinked, receipt_sequences=receipts,
+            failed_pair=failed_pair) as peer:
         m, job = peer["module"], peer["data"]["job"]
         with _cancelled_diagnostic_transaction(peer, False) as query:
             worker, held = m["snapshot"](query, peer["pairs"], False)
@@ -7650,6 +7661,9 @@ def test_cancelled_v1_v2_unstaged_hard_solver_requires_explicit_complete_proof(
             worker, held = m["snapshot"](query, peer["pairs"], False, allow_unstaged_diagnostics=True,
                                          authenticated_diagnostics=peer["hub"])
             assert held == {} and len(worker[job][3]) == 2
+            if failed_pair:
+                assert peer["hub"][job][:2] == worker[job][:2] == ["failed", 2]
+                assert query("SELECT status||'|'||engine_state||'|'||completed_cases FROM sim_jobs") == ["cancelled|failed|2"]
             by_seq = {p["seq"]: p for p in worker[job][3]}
             original = by_seq[receipts[0] if receipts else sequences[0]]
             assert original["reportedSeq"] == reported
@@ -7720,6 +7734,68 @@ def test_cancelled_v1_v2_unstaged_hard_solver_keeps_worker_guards(cancelled_v2_h
         "receipt": "UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{reportContentSignature}',to_jsonb(repeat('d',64)))",
     }
     _cancelled_middle_receipt_refused(cancelled_v2_hard_contract, changes[fault])
+
+
+@pytest.mark.parametrize("status", ["failed", "running", "done"])
+def test_cancelled_v1_v2_failed_hub_requires_cancelled_worker(cancelled_v2_failed_pair_contract, status):
+    _cancelled_middle_receipt_refused(cancelled_v2_failed_pair_contract,
+                                    f"UPDATE sim_jobs SET status='{status}'")
+
+
+@pytest.mark.parametrize("hub_side,change", [
+    (True, "UPDATE sim_jobs SET status='cancelled'"),
+    (True, "UPDATE sim_jobs SET engine_state='cancelled'"),
+    (True, "UPDATE sim_jobs SET status='running',engine_state='running'"),
+    (False, "UPDATE sim_jobs SET engine_state='running'"),
+    (True, "UPDATE sim_jobs SET completed_cases=1"),
+    (True, "UPDATE sim_jobs SET completed_cases=3"),
+    (False, "UPDATE sim_jobs SET completed_cases=1"),
+    (False, "UPDATE sim_jobs SET completed_cases=3"),
+])
+def test_cancelled_v1_v2_failed_hub_holds_other_state_count_pairings(
+        cancelled_v2_failed_pair_contract, hub_side, change):
+    peer = cancelled_v2_failed_pair_contract
+    with _cancelled_diagnostic_transaction(peer, hub_side, change) as query:
+        ready, held = peer["module"]["snapshot"](query, peer["pairs"], hub_side,
+            allow_unstaged_diagnostics=True, authenticated_diagnostics=peer["hub"])
+        assert ready == {} and set(held) == {peer["data"]["job"]}
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_cancelled_v1_v2_failed_hub_does_not_admit_other_complete_counts(obsolete_attempt_database, count):
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(), count=count,
+            version=2, failureKind="hard_solver", noHubAttempts=True, fullInitialReport=True) as peer:
+        for hub_side in (True, False):
+            with _cancelled_diagnostic_transaction(peer, hub_side) as query:
+                assert query("SELECT completed_cases FROM sim_jobs") == [str(count)]
+                ready, held = peer["module"]["snapshot"](query, peer["pairs"], hub_side,
+                    allow_unstaged_diagnostics=True)
+                assert ready == {} and set(held) == {peer["data"]["job"]}
+
+
+@pytest.mark.parametrize("hub_side", [True, False], ids=["hub", "worker"])
+def test_cancelled_v1_v2_failed_hub_keeps_failed_terminal_report(cancelled_v2_failed_pair_contract, hub_side):
+    peer = cancelled_v2_failed_pair_contract
+    table = "progressive_remote_reports" if hub_side else "progressive_worker_reports"
+    change = f"""UPDATE {table} SET report=jsonb_set(jsonb_set(report,
+        '{{status,state}}','"cancelled"'),'{{result,state}}','"cancelled"') WHERE sequence=9"""
+    with _cancelled_diagnostic_transaction(peer, hub_side, change) as query:
+        ready, held = peer["module"]["snapshot"](query, peer["pairs"], hub_side,
+            allow_unstaged_diagnostics=True, authenticated_diagnostics=peer["hub"])
+        assert ready == {} and set(held) == {peer["data"]["job"]}
+
+
+def test_cancelled_v1_v2_failed_hub_keeps_cross_host_engine_identity(cancelled_v2_failed_pair_contract):
+    peer = cancelled_v2_failed_pair_contract
+    m, job = peer["module"], peer["data"]["job"]
+    # The previously supported cancelled-engine worker remains locally valid,
+    # but it cannot be paired with this failed-engine Hub proof.
+    with _cancelled_diagnostic_transaction(peer, False, "UPDATE sim_jobs SET engine_state='cancelled'") as query:
+        worker, held = m["snapshot"](query, peer["pairs"], False,
+            allow_unstaged_diagnostics=True, authenticated_diagnostics=peer["hub"])
+        assert held == {}
+        with pytest.raises(ValueError, match="installation identity"):
+            m["compare"](job, peer["hub"][job], worker[job], query, allow_unstaged_diagnostics=True)
 
 
 @pytest.mark.parametrize("fault", ["hub-attempt", "hub-result", "source", "receipt", "mixed-version", "mixed-failure",
