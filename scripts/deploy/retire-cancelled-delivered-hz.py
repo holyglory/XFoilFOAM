@@ -1776,13 +1776,78 @@ def openfoam_working_field(path):
             and len(location) == 1 and openfoam_time(location[0]) == openfoam_time(path.parent.name))
 
 
-def preserved_workspace(root, folders, points, result):
+class WorkspacePreservationError(ValueError):
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics
+        super().__init__(f"workspace preservation missing for {diagnostics['unprovedFiles']} files")
+
+
+GENERATED_ZERO = r'''
+import hashlib,json,sys
+def require(ok, reason):
+    if not ok: raise ValueError(reason)
+def render(request, manifest):
+    from types import SimpleNamespace
+    from airfoilfoam.models import CaseSpec, PolarRequest
+    from airfoilfoam.meshing import get_mesher
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606
+    from airfoilfoam.openfoam.execution import configure_flow_execution
+    from airfoilfoam.openfoam.foam_dict import render_field
+    from airfoilfoam.pipeline import _case_builder
+
+    require(type(request) is dict, "signed initial-input request missing")
+    resolved = PolarRequest.model_validate(request)
+    spec = CaseSpec(chord=float(manifest['chordM']), speed=float(manifest['speedMps']),
+                    aoa_deg=float(manifest['aoaDeg']))
+    require(spec.chord in resolved.chord_lengths and spec.speed in resolved.speeds
+            and spec.aoa_deg in resolved.aoa.expand() and resolved.continue_from is None,
+            "initial-input scope differs from signed request")
+    require(resolved.expected_engine == OPENCFD_2606.identity,
+            "initial-input generator engine differs")
+    runner = SimpleNamespace(flow_dialect=OPENCFD_2606)
+    configure_flow_execution(runner, resolved)
+    builder = _case_builder(runner, None, get_mesher(resolved.mesh.mesher).patches(resolved.mesh),
+        resolved.mesh, spec, resolved.fluid, resolved.roughness, resolved.solver, dialect=OPENCFD_2606)
+    fields = {}
+    def capture(name, kind, dims, internal, boundary):
+        body = render_field(kind, name, dims, internal, boundary).encode('utf-8')
+        fields[name] = (hashlib.sha256(body).hexdigest(), len(body))
+    builder._write_field = capture
+    builder._write_zero(builder._turbulence())
+    return fields
+value = json.load(sys.stdin)
+print(json.dumps(render(value['request'], value['manifest']), sort_keys=True))
+'''
+
+
+def generated_zero_fields(request, manifest):
+    """Hash the installed native generator's initial inputs, entirely in memory.
+
+    No case, runner, solver, mesher or filesystem writer is started. Isolated
+    Python disables bytecode writes; stdout contains only field identities.
+    """
+    command = ['docker', 'exec', '-i', 'hz-solver2-worker-1', 'nice', '-n', '19',
+               '/opt/airfoilfoam-venv/bin/python', '-IB', '-c', GENERATED_ZERO]
+    value = subprocess.run(command, input=encode(dict(request=request, manifest={
+        key: float(manifest[key]) for key in ('chordM', 'speedMps', 'aoaDeg')})),
+        text=True, capture_output=True, timeout=30, check=False)
+    require(value.returncode == 0 and len(value.stdout) <= 8192, "native initial-input generator unavailable")
+    fields = json.loads(value.stdout)
+    require(type(fields) is dict and fields and set(fields) <= set(OPENFOAM_WORKING_FIELDS)
+            and all(type(row) is list and len(row) == 2 and type(row[0]) is str and SHA.fullmatch(row[0])
+                    and type(row[1]) is int and 0 < row[1] <= 1024**2 for row in fields.values()),
+            "native initial-input identities differ")
+    return {name: tuple(row) for name, row in fields.items()}
+
+
+def preserved_workspace(root, folders, points, result, *, request=None):
     """Whitelist preserved bytes and explicit controls; never infer custody from a filename."""
     def load(path, limit=192 * 1024**2):
         raw = checked_bytes(path, limit)
         return raw, preservation_json(raw)
 
     allowed, meshes, recipes, solvers, inputs = {}, {}, set(), {}, {}
+    generated, generation_errors = {}, {}
     def add(path, size, sha):
         require(path.is_relative_to(root), "foreign preserved path")
         allowed.setdefault(path, set()).add((sha, size))
@@ -1827,6 +1892,15 @@ def preserved_workspace(root, folders, points, result):
         post = addressed(manifest['postPath'])
         require(post == case or re.fullmatch(r'transient_a[0-9]+', post.name)
                 and post.parent == case, "unsupported preserved solver address")
+        if request is not None:
+            try:
+                require(request.get('execution_id') == root.name, "initial-input execution differs")
+                fields = generated_zero_fields(request, manifest)
+                for origin in {case, post}:
+                    for name, identity in fields.items():
+                        generated.setdefault(origin / '0' / name, set()).add(identity)
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError) as error:
+                generation_errors[post] = str(error)[:96]
         recipe = None
         mesh_link = case / 'constant/polyMesh'
         if mesh_link.is_symlink():
@@ -1888,6 +1962,15 @@ def preserved_workspace(root, folders, points, result):
                 origin = post if parts[2] == post.name else case if parts[2] == case.name else None
                 require(origin is not None, "foreign initialization evidence origin")
                 add(origin / 'pressure_initialization' / Path(*parts[3:]), size, sha)
+                tail = parts[3:]
+                if tail and re.fullmatch(r'attempt-[a-f0-9]{32}', tail[0]):
+                    if len(tail) == 4 and tail[1:3] == ('original', '0') and tail[3] in OPENFOAM_WORKING_FIELDS:
+                        for initial in {case, origin}:
+                            add(initial / '0' / tail[3], size, sha)
+                    elif len(tail) == 2 and tail[1] in {'U.freestream', 'U.auxiliary', 'U.applied', 'U.potential'}:
+                        add(origin / '0/U', size, sha)
+                        if tail[1] == 'U.freestream':
+                            add(case / '0/U', size, sha)
             elif parts[0] == 'openfoam' and re.fullmatch(r'processor[0-9]+', parts[1]):
                 add(case / Path(*parts[1:]), size, sha)
             if parts[:3] == ('openfoam', 'constant', 'polyMesh'):
@@ -1943,6 +2026,8 @@ def preserved_workspace(root, folders, points, result):
         working_roots.setdefault(case, []).extend((context, True) for context in contexts)
     def reconstructed(path):
         time = openfoam_time(path.parent.name)
+        if time is None or time == 0:
+            return False  # Initial conditions need exact archived or generated bytes.
         for context, initial_only in working_roots.get(path.parent.parent, ()):
             if time is None or (initial_only and time != 0) or path.name not in context['fields']:
                 continue
@@ -1954,43 +2039,73 @@ def preserved_workspace(root, folders, points, result):
     controls = {'request.json', 'status.json', 'runtime.json', '.execution-owner.json', '.stripped.json',
                 'closed_progressive_duplicate_files.complete.json', 'closed_progressive_duplicate_files.intent.json',
                 'closed_progressive_sibling_files.complete.json', 'closed_progressive_sibling_files.intent.json'}
-    sealed = {}
-    for path in root.rglob('*'):
+    sealed, failures = {}, []
+    failed_files = failed_bytes = scanned = 0
+    reasons = collections.Counter()
+    for entries, path in enumerate(root.rglob('*'), 1):
+        require(entries <= 100_000, "workspace preservation entry limit")
         st = path.lstat()
         if stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
             continue  # The existing inventory owns mount/link/continuation checks.
         require(stat.S_ISREG(st.st_mode), "special unpreserved workspace entry")
-        actual = streamed_digest(path)
-        if path.parent == root and path.name in ('.execute.lock', '.publication.lock'):
-            require(actual[1] == 0 and st.st_nlink == 1, "nonempty or linked native control lock")
-        elif path.parent == root and path.name == 'cancelled':
-            require(checked_bytes(path, 9) == b'cancelled', "invalid cancellation marker")
-        elif path.parent == root and path.name in controls:
-            _, control = load(path)
-            require(type(control) is dict, "invalid disposable workspace control")
-        elif path in allowed:
-            require(actual in allowed[path], "workspace member differs from preserved archive")
-        elif path.parent.parent in recipes and path.relative_to(path.parent.parent).as_posix() == 'system/controlDict':
-            # pipeline._write_minimal_controldict: fixed mesh-process bootstrap,
-            # not the actual mesher recipe (which must be preserved above).
-            require(actual == ('88a68b96c6080efb8cea28d9777585794f2b30f4a633d21a6cee56e9d7e0ab76', 979)
-                    and st.st_nlink == 1, "unrecognized mesh bootstrap dictionary")
-        elif path.name == 'march_budget.json' and path.parent in solvers:
-            _, marker = load(path, 4096)
-            require(type(marker) is dict and {'end_t', 'budget_s', 'wall_start'} <= set(marker)
-                    <= {'end_t', 'budget_s', 'wall_start', 'write_stop_signal'}
-                    and all(type(marker[k]) is Decimal and marker[k].is_finite() and marker[k] > 0
-                            for k in ('end_t', 'budget_s', 'wall_start'))
-                    and ('write_stop_signal' not in marker or marker['write_stop_signal'] == int(signal.SIGUSR2))
-                    and st.st_nlink == 1, "unrecognized stopped march watchdog")
-        elif reconstructed(path):
-            require(st.st_nlink == 1 and openfoam_working_field(path), "unrecognized reconstructed field cache")
-        elif re.fullmatch(r'meshes/[^/]+/constant/polyMesh/.+', path.relative_to(root).as_posix()):
-            tail = path.parts[path.parts.index('polyMesh') + 1:]
-            require(actual in meshes.get(tail, ()), "mesh has no exact preserved archive member")
-        else:
-            raise ValueError("workspace file has no preservation proof: " + path.relative_to(root).as_posix())
-        sealed[path] = actual
+        scanned += 1
+        try:
+            cache_field = reconstructed(path)
+            known_control = path.parent == root and path.name in controls | {'.execute.lock', '.publication.lock', 'cancelled'}
+            bootstrap = path.parent.parent in recipes and path.relative_to(path.parent.parent).as_posix() == 'system/controlDict'
+            watchdog = path.name == 'march_budget.json' and path.parent in solvers
+            old_mesh = re.fullmatch(r'meshes/[^/]+/constant/polyMesh/.+', path.relative_to(root).as_posix())
+            require(path in allowed or path in generated or known_control or bootstrap or watchdog or cache_field or old_mesh,
+                    "workspace file has no preservation proof")
+            actual = streamed_digest(path)
+            if path.parent == root and path.name in ('.execute.lock', '.publication.lock'):
+                require(actual[1] == 0 and st.st_nlink == 1, "nonempty or linked native control lock")
+            elif path.parent == root and path.name == 'cancelled':
+                require(checked_bytes(path, 9) == b'cancelled', "invalid cancellation marker")
+            elif path.parent == root and path.name in controls:
+                _, control = load(path)
+                require(type(control) is dict, "invalid disposable workspace control")
+            elif path in allowed and actual in allowed[path]:
+                pass
+            elif path in generated and actual in generated[path]:
+                require(st.st_nlink == 1, "linked generated initial input")
+            elif path in allowed:
+                require(False, "workspace member differs from preserved archive")
+            elif path in generated:
+                require(False, "initial input differs from exact native generator")
+            elif path.parent.parent in recipes and path.relative_to(path.parent.parent).as_posix() == 'system/controlDict':
+                # pipeline._write_minimal_controldict: fixed mesh-process bootstrap,
+                # not the actual mesher recipe (which must be preserved above).
+                require(actual == ('88a68b96c6080efb8cea28d9777585794f2b30f4a633d21a6cee56e9d7e0ab76', 979)
+                        and st.st_nlink == 1, "unrecognized mesh bootstrap dictionary")
+            elif path.name == 'march_budget.json' and path.parent in solvers:
+                _, marker = load(path, 4096)
+                require(type(marker) is dict and {'end_t', 'budget_s', 'wall_start'} <= set(marker)
+                        <= {'end_t', 'budget_s', 'wall_start', 'write_stop_signal'}
+                        and all(type(marker[k]) is Decimal and marker[k].is_finite() and marker[k] > 0
+                                for k in ('end_t', 'budget_s', 'wall_start'))
+                        and ('write_stop_signal' not in marker or marker['write_stop_signal'] == int(signal.SIGUSR2))
+                        and st.st_nlink == 1, "unrecognized stopped march watchdog")
+            elif cache_field:
+                require(st.st_nlink == 1 and openfoam_working_field(path), "unrecognized reconstructed field cache")
+            elif re.fullmatch(r'meshes/[^/]+/constant/polyMesh/.+', path.relative_to(root).as_posix()):
+                tail = path.parts[path.parts.index('polyMesh') + 1:]
+                require(actual in meshes.get(tail, ()), "mesh has no exact preserved archive member")
+            else:
+                raise ValueError("workspace file has no preservation proof")
+            sealed[path] = actual
+        except (ValueError, OSError) as error:
+            failed_files += 1
+            failed_bytes += st.st_size
+            reason = str(error)[:96] if isinstance(error, ValueError) else type(error).__name__
+            reasons[reason] += 1
+            if len(failures) < 64:
+                failures.append(dict(path=path.relative_to(root).as_posix()[:256], byteSize=st.st_size, reason=reason))
+    if failed_files:
+        raise WorkspacePreservationError(dict(kind='workspace-preservation', scannedFiles=scanned,
+            unprovedFiles=failed_files, unprovedBytes=failed_bytes, examples=failures,
+            omittedFiles=failed_files-len(failures), reasons=dict(reasons), complete=True,
+            generationErrors={post.relative_to(root).as_posix(): error for post, error in generation_errors.items()}))
     return sealed
 
 
@@ -3230,7 +3345,9 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                         (terminal_failed_full_report or terminal_failed_proof['report'])['result']))
                 else:
                     result = preserved_delivered_result(job, engine, len(points), preservation)
-                preserved_paths = preserved_workspace(root, folders, points, result)
+                original = terminal_failed_proof if terminal_failed else preservation['pin']
+                request = (original.get('envelope') or {}).get('request')
+                preserved_paths = preserved_workspace(root, folders, points, result, request=request)
             quarantine = None
             quarantine_paths = None
             if interrupted is not None:
@@ -4132,7 +4249,10 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
                               terminal_failed_full_report=terminal_full_report,
                               preservation=proofs[job].get('preservation'))
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
-                held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
+                held[job] = str(exc)[:65] if isinstance(exc, ValueError) else type(exc).__name__
+                if isinstance(exc, WorkspacePreservationError):
+                    diagnostics[job] = exc.diagnostics
+                    continue
                 try:
                     diagnostics[job] = compare_diagnostic(job, hub[job], worker[job], query)
                 except (ValueError, KeyError, TypeError, IndexError):
