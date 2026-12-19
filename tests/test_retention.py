@@ -6159,7 +6159,7 @@ def _fast_v2_scratch_job(module, volume, job, *, marker=None, create_root=True):
     _write(root / ".execute.lock", b"native execution lock")
     _write(root / ".publication.lock", b"native publication lock")
     _write_json(root / "request.json", {"execution_id": job})
-    _write_json(root / "status.json", {"job_id": job, "state": "cancelled", "active_pids": []})
+    _write_json(root / "status.json", {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 0})
     if marker:
         _write(root / marker, b"retained bytes")
     return root, submission
@@ -6188,13 +6188,15 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed():
         "progressive_cfd_evidence_reuses",
     ):
         assert required in sql
-    assert "FOR UPDATE OF j,p" in module["lock_sql"](jobs)
+    pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate([*jobs, "00000000-0000-4000-8000-000000000062"])]
+    assert "FOR UPDATE OF j,d,p" in module["hub_scope_sql"](pairs)
     assert "jsonb_array_length(r.proof#>'{ids,jobs}')=62" in sql
     assert "jsonb_array_length(r.proof#>'{ids,resultAttempts}')=54" in sql
     assert "jsonb_array_length(r.proof#>'{ids,results}')=12" in sql
     assert "=3523" in sql
     with pytest.raises(ValueError, match="incomplete"):
         module["check_results"]("|".join(["t"] * 13))
+    module["check_results"]("|".join(["true"] * 14))
     with pytest.raises(ValueError, match="proof refused.*no-open-deliveries"):
         module["check_results"]("|".join(
             "f" if name == "no-open-deliveries" else "t"
@@ -6257,6 +6259,12 @@ def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_re
         )
     assert roots[jobs[2]][0].exists()
 
+    with pytest.raises(ValueError, match="completed-case count changed"):
+        module["retire"](
+            volume, jobs[0], "cancelled", False, set(), lambda: True,
+            expected_root=snapshots[jobs[0]]["root"], plan=plan, expected_completed_cases=1,
+        )
+
     # Preview is non-destructive; apply atomically detaches the exact inode,
     # writes an anti-replay tombstone, then removes only the detached tree.
     assert module["retire"](
@@ -6278,3 +6286,314 @@ def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_re
         expected_root=snapshots[jobs[0]]["root"], plan=plan,
     ) == "already-retired"
     assert (volume / "jobs" / "unrelated" / "keep").read_bytes() == b"keep"
+
+
+@pytest.fixture
+def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
+    """Extend the existing governed DB/file boundary, replacing transport only.
+
+    Two isolated schemas copy the migrated PostgreSQL types, defaults,
+    generated columns and checks. Their persistent sessions hold independent
+    row locks. No SSH, Docker command, cloud reader or production data is used.
+    The retained-proof creation trigger belongs to benchmark transfer, already
+    covered by its DB suite; this fixture supplies that transfer's output.
+    """
+    import contextlib
+    import re
+    import runpy
+    import subprocess
+    import uuid
+
+    sql = obsolete_attempt_database
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                               "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+    op = module["controller"].__globals__
+    jobs = [f"00000000-0000-4000-8000-{index:012x}" for index in range(1, 63)]
+    pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate(jobs)]
+    epoch, solver, plan = [str(uuid.uuid4()) for _ in range(3)]
+    promises = [str(uuid.uuid4()) for _ in jobs]
+    attempts = [str(uuid.uuid4()) for _ in range(54)]
+    results = [str(uuid.uuid4()) for _ in range(12)]
+    artifacts = [str(uuid.uuid4()) for _ in range(54)]
+    archives = [str(uuid.uuid4()) for _ in range(54)]
+    blobs = [str(uuid.uuid4()) for _ in range(54)]
+    scope = [{"id": job, "signature": pairs[index][1], "generation_id": op["GENERATIONS"][index % 2],
+              "epoch_id": epoch, "promise_id": promises[index], "solver_id": solver,
+              "completed_cases": int(index < 55)} for index, job in enumerate(jobs[:61])]
+    hub, hz = "fast_v2_test_hub", "fast_v2_test_hz"
+    queries = "\n".join([op["hub_scope_sql"](pairs), op["_proof_checks"](jobs[:61]),
+                          op["worker_locked_sql"](scope)])
+    names = sorted(set(re.findall(r"\b(?:FROM|JOIN) ([a-z_][a-z_0-9]*)", queries)))
+    literals = ",".join("'" + name + "'" for name in names)
+    tables = sql(f"SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename IN ({literals})").splitlines()
+    # Even though the worker query never reads these hub tables, retain empty
+    # copies to demonstrate the measured 1:0 proof and 62:0 dispatch split.
+    assert {"retained_fast_v2_benchmarks", "progressive_remote_dispatches"} <= set(tables)
+    for schema in (hub, hz):
+        sql(f"CREATE SCHEMA {schema};" + "\n".join(
+            f"CREATE TABLE {schema}.{table} (LIKE public.{table} INCLUDING ALL);" for table in tables))
+
+    def doc(value):
+        return "'" + json.dumps(value).replace("'", "''") + "'::jsonb"
+
+    airfoil, bc, revision = sql("""SELECT a.id,b.id,r.id FROM airfoils a CROSS JOIN boundary_conditions b
+      CROSS JOIN simulation_preset_revisions r ORDER BY a.id,b.id,r.id LIMIT 1""").split("|")
+    statements = ["BEGIN;"]
+    for index, job in enumerate(jobs):
+        envelope = {"version": 1, "solverId": solver, "promiseId": promises[index],
+                    "contentSignature": pairs[index][1], "request": {"execution_id": job},
+                    "scope": {"executionId": job, "generationId": op["GENERATIONS"][index % 2], "epochId": epoch}}
+        progressive = {**envelope["scope"], "executionContract": "progressive-cfd-v1", "stage": 2}
+        request = {"progressive": progressive, "engineRequest": {"execution_id": job}}
+        finished = "NULL" if index == 61 else "'2026-10-31'"
+        for schema in ((hub, hz) if index < 61 else (hub,)):
+            payload = request if schema == hub else {
+                "syncPromiseId": promises[index], "remoteSolver": True, "remoteProgressiveExecution": envelope}
+            statements.append(f"""INSERT INTO {schema}.sim_jobs(id,engine_job_id,airfoil_id,bc_ids,
+              reference_chord_m,status,engine_state,completed_cases,request_payload,"finishedAt","ingestedAt")
+              VALUES('{job}','{job}','{airfoil}','[]',1,'cancelled','cancelled',{int(index < 55)},
+                {doc(payload)},'2026-10-31',{finished});
+              INSERT INTO {schema}.sync_sweep_promises(id,registered_solver_id,status,airfoil_id,
+                simulation_preset_revision_id,"expiresAt") VALUES('{promises[index]}','{solver}',
+                'cancelled','{airfoil}','{revision}','2026-10-31');""")
+        statements.append(f"""INSERT INTO {hub}.progressive_remote_dispatches
+          (sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+          VALUES('{job}','{promises[index]}','{solver}',1,'{pairs[index][1]}',{doc(envelope)});""")
+        if index < 61:
+            authorization = {"kind": "authorized", "executionId": job, "contentSignature": pairs[index][1]}
+            statements.append(f"""INSERT INTO {hz}.progressive_worker_submission_intents
+              (sim_job_id,token,assignment_signature,"authorization")
+              VALUES('{job}','{uuid.uuid4()}','{pairs[index][1]}',{doc(authorization)});""")
+    statements.append(f"""INSERT INTO {hub}.sim_campaign_plan_revisions
+      (id,retained_benchmark_campaign_id,revision_number,kind,plan,summary)
+      VALUES('{plan}','{op['CAMPAIGN']}',1,'initial','{{}}','{{}}');""")
+    # The extra hub-only job may have no native execution at all. It remains
+    # part of the proof and reviewed roster, never a fabricated HZ owner.
+    statements.append(f"""UPDATE {hub}.sim_jobs SET engine_job_id=NULL,engine_state=NULL
+      WHERE id='{jobs[-1]}';""")
+    for generation in op["GENERATIONS"]:
+        statements.append(f"""INSERT INTO {hub}.progressive_generations
+          (id,epoch_id,retained_benchmark_campaign_id,plan_revision_id,scope_key,scope_signature,
+           benchmark_only,stage,status) VALUES('{generation}','{epoch}','{op['CAMPAIGN']}',
+          '{plan}','{generation}','{'a' * 64}',true,2,'complete');""")
+    for index, result in enumerate(results):
+        statements.append(f"""INSERT INTO {hub}.results(id,airfoil_id,bc_id,aoa_deg)
+          VALUES('{result}','{airfoil}','{bc}',{index});""")
+    for index, attempt in enumerate(attempts):
+        job, result = jobs[index], results[index % 12]
+        statements.append(f"""INSERT INTO {hub}.result_attempts
+          (id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status)
+          VALUES('{attempt}','{result}','{airfoil}','{bc}',{index},'{job}','{job}','failed');
+          INSERT INTO {hub}.solver_evidence_artifacts(id,result_id,result_attempt_id,airfoil_id,
+            sim_job_id,engine_job_id,kind,storage_key,mime_type,sha256,byte_size)
+          VALUES('{artifacts[index]}','{result}','{attempt}','{airfoil}','{job}','{job}',
+            'log','fixture/{index}','text/plain','{index + 10000:064x}',1);
+          INSERT INTO {hub}.solver_evidence_blobs(id,backend,object_key,compression,mime_type,
+            sha256,byte_size,crc32c,uncompressed_tar_sha256,uncompressed_tar_byte_size,"verifiedAt")
+          VALUES('{blobs[index]}','volume','fixture/{index}','zstd','application/zstd',
+            '{index + 10000:064x}',1,'AAAAAA==','{index + 10000:064x}',1,'2026-10-31');
+          INSERT INTO {hub}.solver_evidence_archives(id,result_id,result_attempt_id,source_artifact_id,blob_id)
+          VALUES('{archives[index]}','{result}','{attempt}','{artifacts[index]}','{blobs[index]}');""")
+    statements.append(f"""INSERT INTO {hub}.solver_evidence_artifacts
+      (result_id,result_attempt_id,airfoil_id,sim_job_id,engine_job_id,kind,storage_key,mime_type,sha256,byte_size)
+      SELECT a.result_id,a.id,a.airfoil_id,a.sim_job_id,a.engine_job_id,'log',
+        'fixture/extra/'||n,'text/plain',encode(sha256(convert_to(n::text,'UTF8')),'hex'),1
+      FROM generate_series(1,3469) n CROSS JOIN LATERAL
+        (SELECT * FROM {hub}.result_attempts ORDER BY id LIMIT 1) a;""")
+    proof = {"benchmarkId": op["BENCHMARK_ID"], "sourceCampaignId": op["SOURCE_CAMPAIGN"],
+             "ids": {"plans": [plan], "generations": list(op["GENERATIONS"]), "jobs": jobs,
+                     "resultAttempts": attempts, "results": results, "evidenceArchives": archives,
+                     "evidenceBlobs": blobs, "work": [], "units": [], "tokens": []},
+             "retained": {"solver_evidence_artifacts.result_attempt_id": {"count": 3523}}}
+    proof_hash = sql(f"SELECT encode(sha256(convert_to(({doc(proof)})::text,'UTF8')),'hex')")
+    monkeypatch.setitem(op, "PROOF_HASH", proof_hash)
+    statements.append(f"""INSERT INTO {hub}.retained_fast_v2_benchmarks
+      (original_campaign_id,benchmark_id,source_campaign_id,proof_hash,proof)
+      VALUES('{op['CAMPAIGN']}','{op['BENCHMARK_ID']}','{op['SOURCE_CAMPAIGN']}',
+        '{proof_hash}',{doc(proof)}); COMMIT;""")
+    try:
+        sql("\n".join(statements))
+        volume = tmp_path / "volume"
+        (volume / "jobs").mkdir(parents=True)
+        (volume / "submissions").mkdir()
+        for index, row in enumerate(scope):
+            root, _ = _fast_v2_scratch_job(op, volume, row["id"], create_root=index < 47)
+            if root:
+                _write_json(root / "status.json", {"job_id": row["id"], "state": "cancelled",
+                            "active_pids": [], "completed_cases": row["completed_cases"]})
+        keep = _write(volume / "jobs/unrelated/keep", b"unrelated current solver files")
+        active = {}
+        events = []
+
+        @contextlib.contextmanager
+        def database(is_hub):
+            schema = hub if is_hub else hz
+            with subprocess.Popen(["psql", "-X", "-qAtw", "-v", "ON_ERROR_STOP=1"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, bufsize=1) as proc:
+                def query(text):
+                    events.append((schema, text))
+                    proc.stdin.write(text + ";\n\\echo END-FAST-V2-TEST\n")
+                    proc.stdin.flush()
+                    rows = []
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            raise ValueError(proc.stderr.read()[:500])
+                        if line == "END-FAST-V2-TEST\n":
+                            return rows
+                        rows.append(line.rstrip("\n"))
+
+                query(f"SET search_path={schema},public; SET lock_timeout='200ms'; SET statement_timeout='5s'")
+                active[schema] = query
+                try:
+                    yield query
+                finally:
+                    active.pop(schema)
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+
+        def worker_call(selected, plans):
+            assert active.keys() == {hub}
+            assert [row["id"] for row in selected] == jobs[:61]
+            return op["remote"](selected, plans, volume=volume)
+
+        monkeypatch.setitem(op, "database", database)
+        monkeypatch.setitem(op, "worker_call", worker_call)
+        monkeypatch.setitem(op["SHARED"], "ssh", lambda *a: pytest.fail("unexpected SSH transport"))
+        monkeypatch.setitem(op["SHARED"], "in_use", lambda *a: set())
+        yield dict(op=op, sql=sql, hub=hub, hz=hz, pairs=pairs, scope=scope, jobs=jobs, promises=promises,
+                   results=results, attempts=attempts, artifacts=artifacts, archives=archives, blobs=blobs,
+                   plan=plan, proof=proof, hash=proof_hash, volume=volume, keep=keep, active=active, events=events)
+    finally:
+        sql(f"SET client_min_messages=warning; DROP SCHEMA IF EXISTS {hub} CASCADE; DROP SCHEMA IF EXISTS {hz} CASCADE;")
+
+
+def _fast_v2_cli(peer, monkeypatch, capsys, reviewed=None, discard=None):
+    import sys
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdin", io.StringIO(json.dumps(reviewed if reviewed is not None else peer["pairs"])))
+        peer["op"]["controller"]([] if discard is None else ["--discard", discard])
+    return json.loads(capsys.readouterr().out.splitlines()[-1])
+
+
+def test_fast_v2_two_host_cli_keeps_hub_evidence_and_resumes_exact_null_campaign_scratch(
+    fast_v2_two_host_peer, monkeypatch, capsys,
+):
+    p = fast_v2_two_host_peer
+    op, sql, hub, hz, volume = (p[key] for key in ("op", "sql", "hub", "hz", "volume"))
+    assert sql(f"SELECT count(*) FROM {hub}.retained_fast_v2_benchmarks") == "1"
+    assert sql(f"SELECT count(*) FROM {hz}.retained_fast_v2_benchmarks") == "0"
+    assert sql(f"SELECT count(*) FROM {hz}.progressive_remote_dispatches") == "0"
+    assert sql(f"SELECT count(*) FROM {hz}.sim_jobs WHERE campaign_id IS NULL") == "61"
+    assert sql(f"SELECT count(*) FROM {hz}.sim_jobs WHERE campaign_id='{op['CAMPAIGN']}'") == "0"
+
+    def evidence():
+        tables = [(hub, table) for table in (
+            "retained_fast_v2_benchmarks", "sim_jobs", "result_attempts", "results",
+            "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs")]
+        tables += [(hz, table) for table in ("sim_jobs", "progressive_worker_submission_intents", "sync_sweep_promises")]
+        return {schema + "." + table: sql(f"""SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(r)
+          ORDER BY to_jsonb(r)::text)::text,'UTF8')),'hex') FROM {schema}.{table} r""") for schema, table in tables}
+
+    original = evidence()
+    native_retire = op["retire"]
+    checked = set()
+
+    def retire_under_both_locks(*args, **kwargs):
+        assert p["active"].keys() == {hub, hz}
+        if not checked:
+            for schema, table, column, identity in (
+                (hub, "retained_fast_v2_benchmarks", "original_campaign_id", op["CAMPAIGN"]),
+                (hub, "progressive_remote_dispatches", "sim_job_id", p["jobs"][0]),
+                (hub, "results", "id", p["results"][0]),
+                (hub, "solver_evidence_archives", "id", p["archives"][0]),
+                (hub, "solver_evidence_blobs", "id", p["blobs"][0]),
+                (hz, "progressive_worker_submission_intents", "sim_job_id", p["jobs"][0]),
+            ):
+                with pytest.raises(ValueError, match="could not obtain lock"):
+                    sql(f"BEGIN; SELECT {column} FROM {schema}.{table} WHERE {column}='{identity}' FOR UPDATE NOWAIT;")
+                checked.add((schema, table))
+        return native_retire(*args, **kwargs)
+
+    monkeypatch.setitem(op, "retire", retire_under_both_locks)
+    preview = _fast_v2_cli(p, monkeypatch, capsys)
+    assert preview["mode"] == "preview" and preview["hubJobs"] == 62 and preview["workerJobs"] == 61
+    assert preview["completedCases"] == 55 and preview["retainedAttempts"] == 54
+    assert len(preview["reviewed"]) == 62 and op["digest"](preview["reviewed"]) == preview["sha"]
+    assert checked and len(list((volume / "jobs").glob("00000000-*"))) == 47
+    assert evidence() == original
+
+    job, promise, attempt, result = p["jobs"][0], p["promises"][0], p["attempts"][0], p["results"][0]
+    other_generation = op["GENERATIONS"][1]
+    # Each refusal traverses the actual SQL and controller before any removal.
+    # Restore the same fixture after every fault; a new preview is not consent
+    # to ignore a changed proof, assignment, generation or native owner.
+    faults = [
+        (f"UPDATE {hub}.retained_fast_v2_benchmarks SET proof_hash='{'f' * 64}'",
+         f"UPDATE {hub}.retained_fast_v2_benchmarks SET proof_hash='{p['hash']}'", "Hub retained benchmark"),
+        (f"UPDATE {hub}.result_attempts SET engine_job_id='{p['jobs'][-1]}' WHERE id='{attempt}'",
+         f"UPDATE {hub}.result_attempts SET engine_job_id='{job}' WHERE id='{attempt}'", "Hub retained benchmark"),
+        (f"UPDATE {hub}.results SET id='ffffffff-ffff-4fff-8fff-ffffffffffff' WHERE id='{result}'",
+         f"UPDATE {hub}.results SET id='{result}' WHERE id='ffffffff-ffff-4fff-8fff-ffffffffffff'", "Hub retained benchmark"),
+        (f"UPDATE {hz}.sim_jobs SET campaign_id='{op['CAMPAIGN']}' WHERE id='{job}'",
+         f"UPDATE {hz}.sim_jobs SET campaign_id=NULL WHERE id='{job}'", "HZ dispatch or closed-owner"),
+        (f"UPDATE {hz}.sync_sweep_promises SET status='active' WHERE id='{promise}'",
+         f"UPDATE {hz}.sync_sweep_promises SET status='cancelled' WHERE id='{promise}'", "HZ dispatch or closed-owner"),
+        (f"UPDATE {hz}.sim_jobs SET request_payload=jsonb_set(request_payload,"
+         f"'{{remoteProgressiveExecution,scope,generationId}}','\"{other_generation}\"') WHERE id='{job}'",
+         f"UPDATE {hz}.sim_jobs SET request_payload=jsonb_set(request_payload,"
+         f"'{{remoteProgressiveExecution,scope,generationId}}','\"{op['GENERATIONS'][0]}\"') WHERE id='{job}'",
+         "HZ dispatch or closed-owner"),
+        (f"UPDATE {hz}.sim_jobs SET request_payload=request_payload||'{{\"changedAfterPreview\":true}}' WHERE id='{job}'",
+         f"UPDATE {hz}.sim_jobs SET request_payload=request_payload-'changedAfterPreview' WHERE id='{job}'",
+         "HZ apply plan changed"),
+    ]
+    for corrupt, restore, message in faults:
+        sql(corrupt)
+        try:
+            with pytest.raises(ValueError, match=message):
+                _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
+            assert len(list((volume / "jobs").glob("00000000-*"))) == 47
+            assert not p["active"]
+        finally:
+            sql(restore)
+    assert evidence() == original
+
+    # A busy late job must be caught during whole-scope preflight, before an
+    # earlier directory can be detached.
+    with (volume / "jobs" / p["jobs"][46] / ".execute.lock").open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
+    assert len(list((volume / "jobs").glob("00000000-*"))) == 47
+
+    # Interrupt the second deletion, after the first has completed. The next
+    # controller invocation must accept the identical reviewed input and finish
+    # the original detached inode, with no rewritten scope or fabricated rows.
+    native_rmtree = op["shutil"].rmtree
+
+    def interrupted(path, *args, **kwargs):
+        if Path(path).parent.name == p["jobs"][1]:
+            raise OSError("fixture interruption before deletion")
+        return native_rmtree(path, *args, **kwargs)
+
+    interrupted.avoids_symlink_attacks = getattr(native_rmtree, "avoids_symlink_attacks", False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(op["shutil"], "rmtree", interrupted)
+        with pytest.raises(OSError, match="fixture interruption"):
+            _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
+    assert not (volume / "jobs" / job).exists()
+    stage = volume / "submissions" / p["jobs"][1] / (".retiring-fast-v2-" + p["hash"])
+    assert stage.is_dir() and stage.with_name(stage.name + ".json").is_file()
+    finished = _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
+    assert finished["mode"] == "apply" and finished["sha"] == preview["sha"]
+    assert not list((volume / "jobs").glob("00000000-*")) and not stage.exists()
+    assert not stage.with_name(stage.name + ".json").exists()
+    assert p["keep"].read_bytes() == b"unrelated current solver files"
+    assert evidence() == original and not p["active"]
+    replay = _fast_v2_cli(p, monkeypatch, capsys, preview["reviewed"], preview["sha"])
+    assert replay == finished
+    assert sql(f"SELECT count(*) FROM {hz}.sim_jobs") == "61"
