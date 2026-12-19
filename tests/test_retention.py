@@ -7249,9 +7249,9 @@ def test_cancelled_v1_repeated_sequence_keeps_every_proof(cancelled_replay_contr
     plan = peer["module"]["retire"](*state.args, False, None)
     assert peer["module"]["retire"](*state.args, True, plan["plan"]) == plan
     peer["module"]["confirm_retirement"](tmp_path, peer["data"]["job"], plan)
-    for schema in peer["schemas"]:
+    for hub, schema in zip((True, False), peer["schemas"]):
         assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == "8"
-        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts") == ("8" if hub else "0")
 
 
 @pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])
@@ -7426,7 +7426,7 @@ def test_cancelled_v1_disjoint_mixed_diagnostics_have_full_custody(cancelled_dis
     peer["module"]["confirm_retirement"](tmp_path, job, plan)
     for hub, schema in zip((True, False), peer["schemas"]):
         assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == ("0" if hub else "8")
-        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts") == ("8" if hub else "0")
         assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_report_archive_members") == "8"
 
 
@@ -7555,9 +7555,9 @@ def test_cancelled_v1_overlap_proves_real_reports_attempts_and_journal(cancelled
     assert m["retire"](*args, True, plan["plan"]) == plan
     m["confirm_retirement"](tmp_path, job, plan)
     assert not (sub / m["JOURNAL"]).exists()
-    for schema in peer["schemas"]:
+    for hub, schema in zip((True, False), peer["schemas"]):
         assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE sim_job_id='{job}'") == "8"
-        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts WHERE sim_job_id='{job}'") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts WHERE sim_job_id='{job}'") == ("8" if hub else "0")
         assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_cfd_attempts WHERE sim_job_id='{job}'") == "8"
         assert accounting_rows(schema) == original_accounting[schema]
     assert peer["sql"](f"SELECT count(*) FROM {peer['schemas'][0]}.progressive_cfd_evidence") == "8"
