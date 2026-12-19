@@ -1565,17 +1565,17 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
                     AND report.report->>'version'='1'
                     AND report.report->>'executionId'=j.id::text
                     AND report.report->'result'='null'::jsonb
-                    AND report.report#>>'{status,state}'='cancelled'
-                    AND report.report#>>'{status,total_cases}'='0'
-                    AND report.report#>>'{status,completed_cases}'='0'
-                    AND report.report#>>'{stopProof,ownership_basis}'='never_started_cancellation_fence'
-                    AND report.report#>>'{stopProof,fence}'='cancel_marker'
-                    AND report.report#>>'{stopProof,job_id}'=j.id::text
-                    AND report.report#>>'{stopProof,execution_stopped}'='true'
-                    AND report.report#>>'{stopProof,producer_stopped}'='true'
-                    AND report.report#>>'{stopProof,namespace_verified}'='true'
-                    AND report.report#>>'{stopProof,remaining}'='[]'
-                    AND report.report#>'{stopProof,error}'='null'::jsonb)
+                    AND report.report#>>'{{status,state}}'='cancelled'
+                    AND report.report#>>'{{status,total_cases}}'='0'
+                    AND report.report#>>'{{status,completed_cases}}'='0'
+                    AND report.report#>>'{{stopProof,ownership_basis}}'='never_started_cancellation_fence'
+                    AND report.report#>>'{{stopProof,fence}}'='cancel_marker'
+                    AND report.report#>>'{{stopProof,job_id}}'=j.id::text
+                    AND report.report#>>'{{stopProof,execution_stopped}}'='true'
+                    AND report.report#>>'{{stopProof,producer_stopped}}'='true'
+                    AND report.report#>>'{{stopProof,namespace_verified}}'='true'
+                    AND report.report#>>'{{stopProof,remaining}}'='[]'
+                    AND report.report#>'{{stopProof,error}}'='null'::jsonb)
     )
   )
   AND NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses r
