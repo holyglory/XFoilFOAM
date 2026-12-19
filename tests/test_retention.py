@@ -6764,6 +6764,177 @@ def test_cancelled_historical_working_retirement_preserves_originals_and_recover
     assert json.loads((root / h['DONE']).read_bytes()) == dict(plan, state='complete')
 
 
+def _cancelled_historical_directory_fixture(p):
+    """The real remaining-file shape: only archived raw bytes and metadata, no time-field copies."""
+    import runpy
+    root = p['root']
+    for path in p['working']:
+        path.unlink()
+    _write(root / 'meshes/shared/constant/polyMesh/faces', b'retained original mesh\n')
+    _write(root / 'cancelled', b'cancelled')
+    result = json.loads((root / 'result.json').read_bytes())
+    for polar in result['polars']:
+        case = polar['points'][0]['case_slug']
+        _write_json(root / 'continuation-metadata' / (hashlib.sha256(case.encode()).hexdigest() + '.json'),
+                    dict(schema_version=1, job_id=p['job'], case_slug=case, requested_engine=None,
+                         engine=None, polars=[polar]))
+    sub = root.parent.parent / 'submissions' / p['job']
+    _write(sub / '.submission.lock', b'')
+    _write_json(sub / '.submission-accepted.json', dict(job_id=p['job'], state='accepted'))
+    _write_json(sub / '.submission-cancelled.json', dict(job_id=p['job'], state='cancelled'))
+    directory = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/deploy/cancelled_historical_directory.py'),
+                              init_globals={'H': p['h']})
+    dependencies = dict(p['dependencies'])
+    for name in directory['EXTRA_DEPENDENCIES']:
+        dependencies[name] = hashlib.sha256((Path(__file__).parents[1] / 'src/airfoilfoam' / name).read_bytes()).hexdigest()
+    return dict(p, d=directory, dependencies=dependencies, sub=sub, working=[])
+
+
+@pytest.fixture
+def cancelled_historical_directory_job(cancelled_historical_job):
+    return _cancelled_historical_directory_fixture(cancelled_historical_job)
+
+
+def _release_historical_directory(p, expected=None, guard=None):
+    import time
+    return p['d']['native'](p['root'], 'cancelled', p['proofs'], 'f'*64, expected, p['dependencies'],
+                            guard=guard or (lambda _: True), guard_deadline=lambda:time.monotonic()+5)
+
+
+@pytest.mark.parametrize('publication', [True, False])
+def test_cancelled_historical_directory_releases_raw_preserves_exact_histories(cancelled_historical_directory_job, publication):
+    p = cancelled_historical_directory_job
+    assert p['invoke']()['files'] == 0
+    if not publication:
+        (p['root'] / '.publication.lock').unlink()
+    plan = _release_historical_directory(p)
+    assert plan['files'] > 0 and not (p['sub'] / p['d']['METADATA']).exists()
+    originals = {name: (p['root'] / name).read_bytes() for name, _, _ in plan['retainedMetadata']}
+    tombstones = {path.name: path.read_bytes() for path in p['sub'].iterdir()}
+    assert _release_historical_directory(p, plan['plan']) == plan
+    assert not p['root'].exists() and not (p['sub'] / p['d']['STAGE']).exists()
+    assert {name: (p['sub'] / p['d']['METADATA'] / name).read_bytes() for name in originals} == originals
+    assert {name: (p['sub'] / name).read_bytes() for name in tombstones} == tombstones
+    assert _release_historical_directory(p, plan['plan']) == plan
+    assert (p['sub'] / p['d']['JOURNAL']).is_file()
+
+
+def test_cancelled_historical_directory_holds_native_barriers_until_detach(cancelled_historical_directory_job):
+    import subprocess
+    import sys
+    p = cancelled_historical_directory_job
+    plan = _release_historical_directory(p)
+    def guard(_):
+        for path in (p['sub'] / '.submission.lock', p['root'] / '.execute.lock', p['root'] / '.publication.lock'):
+            process = subprocess.run([sys.executable, '-c',
+                'import fcntl,sys; f=open(sys.argv[1]); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)', str(path)],
+                capture_output=True, timeout=5)
+            assert process.returncode != 0, path.name + ' was not owned by the unlink process'
+        return True
+    assert _release_historical_directory(p, plan['plan'], guard) == plan
+    assert not p['root'].exists()
+
+
+@pytest.mark.parametrize('fault', ['rank', 'unknown', 'missing-archive', 'corrupt-archive', 'hardlink',
+                                 'symlink', 'metadata', 'missing-execution', 'uncovered-history'])
+def test_cancelled_historical_directory_refuses_every_unproved_source(cancelled_historical_directory_job, fault):
+    p = cancelled_historical_directory_job
+    root = p['root']
+    if fault == 'rank':
+        _write(root / 'cases/c1/transient_a0/processor7/3/U', b'unarchived rank seven')
+    elif fault == 'unknown':
+        _write(root / 'operator-notes.txt', b'valuable unregistered data')
+    elif fault == 'missing-archive':
+        (root / p['proofs'][-1]['directory'] / 'engine_evidence.tar.zst').unlink()
+    elif fault == 'corrupt-archive':
+        path = root / p['proofs'][-1]['directory'] / 'engine_evidence.tar.zst'
+        raw = path.read_bytes(); path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    elif fault == 'hardlink':
+        os.link(root / 'cases/c1/a0/evidence/time_directories/2/U', root.parent / 'dependent')
+    elif fault == 'symlink':
+        (root / 'cases/c1/transient_a0/linked').symlink_to(root.parent)
+    elif fault == 'metadata':
+        path = next((root / 'continuation-metadata').iterdir())
+        data = json.loads(path.read_bytes()); data['polars'][0]['attempts'][0]['force_history'] = {'lost': True}
+        _write_json(path, data)
+    elif fault == 'missing-execution':
+        (root / '.execute.lock').unlink()
+    else:
+        _write(root / 'cases/c1/transient_a0/processor0/log.pimpleFoam', b'additional force history')
+    before = {path: path.read_bytes() for path in root.rglob('*') if path.is_file()}
+    with pytest.raises((ValueError, JobRetentionRefused, FileNotFoundError)):
+        _release_historical_directory(p)
+    assert root.is_dir() and not (p['sub'] / p['d']['STAGE']).exists()
+    assert not (p['sub'] / p['d']['JOURNAL']).exists()
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize('fault', ['added-file', 'replaced-file', 'lost-fence', 'expired', 'denied'])
+def test_cancelled_historical_directory_rechecks_until_detach(cancelled_historical_directory_job, monkeypatch, fault):
+    import time
+    p = cancelled_historical_directory_job
+    plan = _release_historical_directory(p)
+    def guard(_):
+        if fault == 'added-file':
+            _write(p['root'] / 'cases/c2/transient_a0/processor9/4/U', b'late field')
+        elif fault == 'replaced-file':
+            path = p['root'] / 'cases/c2/a0/evidence/time_directories/2/p'
+            path.unlink(); path.write_bytes(b'changed original')
+        elif fault == 'lost-fence':
+            _write_json(p['sub'] / '.submission-cancelled.json', dict(job_id=p['job'], state='accepted'))
+        elif fault == 'expired':
+            monkeypatch.setitem(p['d']['native'].__globals__, 'time', type('Clock', (), {'monotonic': staticmethod(lambda:time.monotonic()+6)}))
+        return fault != 'denied'
+    with pytest.raises((ValueError, JobRetentionRefused)):
+        _release_historical_directory(p, plan['plan'], guard)
+    assert p['root'].is_dir() and not (p['sub'] / p['d']['STAGE']).exists()
+    assert (p['sub'] / p['d']['JOURNAL']).is_file()
+
+
+def test_cancelled_historical_directory_recovers_created_publication_before_detach(cancelled_historical_directory_job, monkeypatch):
+    from airfoilfoam import worker_retirement
+    p = cancelled_historical_directory_job
+    (p['root'] / '.publication.lock').unlink()
+    plan = _release_historical_directory(p)
+    def interrupt(*_):
+        raise InterruptedError('before atomic detach')
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(worker_retirement, '_detach', interrupt)
+        with pytest.raises(InterruptedError, match='before atomic detach'):
+            _release_historical_directory(p, plan['plan'])
+    assert p['root'].is_dir() and (p['root'] / '.publication.lock').stat().st_size == 0
+    assert _release_historical_directory(p) == plan
+    assert _release_historical_directory(p, plan['plan']) == plan
+    assert not p['root'].exists()
+
+
+@pytest.mark.parametrize('unknown', [False, True])
+def test_cancelled_historical_directory_recovers_only_sealed_survivors(cancelled_historical_directory_job, monkeypatch, unknown):
+    p = cancelled_historical_directory_job
+    plan = _release_historical_directory(p)
+    unlink = Path.unlink
+    calls = []
+    def interrupt(path, *args, **kwargs):
+        if p['d']['STAGE'] in path.parts:
+            if calls:
+                raise InterruptedError('after first sealed unlink')
+            calls.append(path)
+        return unlink(path, *args, **kwargs)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(Path, 'unlink', interrupt)
+        with pytest.raises(InterruptedError, match='first sealed unlink'):
+            _release_historical_directory(p, plan['plan'])
+    assert not p['root'].exists() and (p['sub'] / p['d']['STAGE']).is_dir()
+    if unknown:
+        extra = _write(p['sub'] / p['d']['STAGE'] / 'unexpected', b'retain on doubt')
+        with pytest.raises(ValueError, match='unverified entry after detach'):
+            _release_historical_directory(p, plan['plan'])
+        assert extra.read_bytes() == b'retain on doubt'
+    else:
+        assert _release_historical_directory(p, plan['plan']) == plan
+        assert not (p['sub'] / p['d']['STAGE']).exists()
+
+
 @pytest.mark.parametrize('fault', ['corrupt-later-archive', 'missing-archive', 'extra-archive',
     'extra-archive-alias', 'extra-archive-zip', 'unregistered-evidence',
     'unlisted-raw', 'changed-raw', 'changed-field', 'shared-field', 'media', 'different-report', 'missing-attempt',
@@ -7174,14 +7345,20 @@ def test_cancelled_historical_requires_real_fk_lock_contract(
     assert all(path.exists() for path in p['working'])
 
 
+@pytest.mark.parametrize('directory_mode', [False, True])
 def test_cancelled_historical_gate_rechecks_late_working_reference(
-    obsolete_attempt_peer, cancelled_historical_job, historical_database_session,
+    obsolete_attempt_peer, cancelled_historical_job, historical_database_session, directory_mode,
 ):
     import uuid
     peer, p = obsolete_attempt_peer, cancelled_historical_job
     h, n, sql = p['h'], p['n'], peer['sql']
     key = 'jobs/' + peer['job'] + '/cases/c1/transient_a0/1/U'
     check = h['working_paths_sql'](peer['job'], ['cases/c1/transient_a0/1/U'])
+    if directory_mode:
+        import runpy
+        directory = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/deploy/cancelled_historical_directory.py'),
+                                  init_globals={'H': h})
+        check = directory['directory_references_sql'](peer['job'])
     result = str(uuid.uuid4())
     sql(f"""INSERT INTO results(id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status)
       VALUES('{result}','{peer['airfoil']}','{peer['bc']}',127.654321,'{peer['fresh']}','{peer['fresh']}','pending');""")
@@ -7230,9 +7407,10 @@ def test_cancelled_historical_native_refuses_guard_time_replacement(cancelled_hi
     assert not (p['root'] / p['h']['DONE']).exists()
 
 
-@pytest.mark.parametrize('fault', [None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired',
-                                   'verifier-unavailable'])
-def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_job, monkeypatch, capsys, fault):
+@pytest.mark.parametrize(('directory_mode', 'fault'),
+    [(False, f) for f in (None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired', 'verifier-unavailable')]
+    + [(True, f) for f in (None, 'missing-publication', 'denied', 'hub-gone', 'late-reference', 'expired', 'verifier-unavailable')])
+def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_job, monkeypatch, capsys, fault, directory_mode):
     """Real native archive/lock/unlink process, with only external transports stubbed.
 
     SQL locking is exercised on migrated PostgreSQL by the preceding tests.
@@ -7246,12 +7424,13 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     import time
     from types import SimpleNamespace
 
-    p = cancelled_historical_job
+    p = _cancelled_historical_directory_fixture(cancelled_historical_job) if directory_mode else cancelled_historical_job
     h, root = p['h'], p['root']
     globals_ = h['remote'].__globals__
     repo = Path(__file__).parents[1]
     code = (repo / 'scripts/deploy/cancelled_historical_receipts.py').read_text()
-    sub = root.parent / ('submission-' + p['job'])
+    directory_code = (repo / 'scripts/deploy/cancelled_historical_directory.py').read_text() if directory_mode else None
+    sub = p['sub'] if directory_mode else root.parent / ('submission-' + p['job'])
     _write(sub / '.submission.lock', b'')
     _write_json(sub / '.submission-accepted.json', dict(job_id=p['job'], state='accepted'))
     _write_json(sub / '.submission-cancelled.json', dict(job_id=p['job'], state='cancelled'))
@@ -7263,6 +7442,8 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
             if 'txid_current' in text:
                 return ['41']
             if 'WITH planned AS MATERIALIZED' in text:
+                return ['t' if fault == 'late-reference' else 'f']
+            if 'SELECT EXISTS(SELECT FROM result_media WHERE starts_with' in text:
                 return ['t' if fault == 'late-reference' else 'f']
             if 'UPDATE sim_jobs SET strip_report' in text:
                 return [p['job']]
@@ -7289,7 +7470,7 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
         def run(command, **kwargs):
             assert command[-1] == h['WORKER_AUTHORITY']
             request = json.loads(kwargs['input'])
-            assert request['assignment'] == p['assignment'] and request['paths']
+            assert request['assignment'] == p['assignment'] and (request['paths'] or directory_mode)
             assert not any('LOCK TABLE' in item for item in events)
             events.append('registered-owner-and-paths')
             return subprocess.CompletedProcess(command, 0, json.dumps(dict(assignment=p['assignment'], unreferenced=True)))
@@ -7333,7 +7514,8 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
             with os.fdopen(outgoing, 'wb', buffering=0) as reply:
                 if plans is not None and fault != 'hub-gone':
                     reply.write((json.dumps(dict(job=p['job'], plan=plans[p['job']], authorized=fault!='denied'))+'\n').encode())
-            h['remote'](n, code, p['dependencies'], [[p['job'],p['assignment']]], {p['job']:p['hub']}, plans)
+            h['remote'](n, code, p['dependencies'], [[p['job'],p['assignment']]], {p['job']:p['hub']}, plans,
+                        directory_code=directory_code)
     invoke(None)
     preview = json.loads(capsys.readouterr().out.splitlines()[-1])['result']['ok'][p['job']][0]
     assert all(path.exists() for path in p['working'])
@@ -7342,11 +7524,12 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
     events.clear()
     if fault in {'denied', 'hub-gone', 'late-reference', 'expired', 'verifier-unavailable'}:
         reason = {'denied':'hub authority not affirmed', 'hub-gone':'proof interrupted',
-                  'late-reference':'working path acquired', 'expired':'commit lease expired',
+                  'late-reference':'directory acquired a reference' if directory_mode else 'working path acquired',
+                  'expired':'commit lease expired',
                   'verifier-unavailable':'historical native verifier_unavailable'}[fault]
         with pytest.raises(ValueError, match=reason):
             invoke({p['job']: preview})
-        assert all(path.exists() for path in p['working'])
+        assert root.is_dir() and all(path.exists() for path in p['working'])
         assert not (root / h['INTENT']).exists()
     else:
         invoke({p['job']: preview})
@@ -7354,12 +7537,18 @@ def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_
         assert frames[0] == dict(op='commit',job=p['job'],plan=preview)
         assert frames[-1]['result']['ok'][p['job']][0] == preview
         assert all(not path.exists() for path in p['working'])
-        if fault == 'missing-publication':
+        if fault == 'missing-publication' and not directory_mode:
             assert (root / '.publication.lock').is_file()
-        assert json.loads((root / h['DONE']).read_bytes())['state'] == 'complete'
+        if directory_mode:
+            assert not root.exists() and (sub / p['d']['JOURNAL']).is_file()
+            for name in ('request.json', 'status.json', 'result.json'):
+                assert (sub / p['d']['METADATA'] / name).read_bytes() == preserved[root / name]
+        else:
+            assert json.loads((root / h['DONE']).read_bytes())['state'] == 'complete'
         assert any('UPDATE sim_jobs SET strip_report' in item for item in events)
         assert events[-1].endswith('COMMIT')
-    assert {path: path.read_bytes() for path in preserved} == preserved
+    if root.exists():
+        assert {path: path.read_bytes() for path in preserved} == preserved
 
 
 def test_cancelled_historical_native_refuses_expired_commit_lease(cancelled_historical_job):

@@ -1,8 +1,9 @@
 """Historical cancellation custody: retain originals; remove only proven time-field copies.
 
-This module intentionally has no whole-job removal operation. The historical
-reader still owns the original manifest path even after the hub holds the raw
-bundle. Mixed canonical/historical jobs need their own complete custody proof.
+The stock native operation retains every original manifest and raw source.
+Only the separate manual directory entry point supplies directory_code, whose
+complete custody proof, retained metadata and held commit gates own removal.
+Mixed canonical/historical jobs remain outside both narrow operations.
 """
 import contextlib
 import fcntl
@@ -912,14 +913,20 @@ def native_error_code(error):
     return 'native_proof_refused'
 
 
-def require_native_result(response):
+def require_native_result(response, directory=False):
     if isinstance(response, dict) and response.get('op') == 'error':
         code = response.get('code')
         require(type(code) is str and code in NATIVE_ERROR_CODES, 'historical native proof failed')
-        raise ValueError('historical native ' + code)
+        detail = response.get('detail') if directory else None
+        require(detail is None or type(detail) is str and len(detail) <= 512, 'historical native refusal changed')
+        raise ValueError('historical native ' + code + (': ' + detail if detail else ''))
 
 
-def remote(n, code, dependencies, pairs, hub, plans):
+def remote(n, code, dependencies, pairs, hub, plans, directory_code=None):
+    directory = None
+    if directory_code is not None:
+        directory = {'H': globals()}
+        exec(compile(directory_code, '<historical directory extension>', 'exec'), directory)
     n['check_volume']()
     require(len(pairs) == 1, 'one historical execution per transaction required')
     pair, = pairs
@@ -944,15 +951,20 @@ def remote(n, code, dependencies, pairs, hub, plans):
                     'historical sweeper volume changed')
             # The native child owns execute/publication locks itself. Losing
             # its observer cannot expose a still-running unlink to a writer.
-            with n['N']['locked'](sub / '.submission.lock'):
+            submission = contextlib.nullcontext() if directory is not None else n['N']['locked'](sub / '.submission.lock')
+            with submission:
                 require(n['N']['stable_read'](sub / '.submission-accepted.json', job)['state'] == 'accepted', 'acceptance missing')
                 require(n['N']['stable_read'](sub / '.submission-cancelled.json', job)['state'] == 'cancelled', 'cancellation missing')
-                authority = digest([BASIS, job, assignment, hub[job], worker[job], dependencies, hashlib.sha256(code.encode()).hexdigest()])
+                authority = digest([BASIS if directory is None else directory['BASIS'], job, assignment,
+                                    hub[job], worker[job], dependencies, hashlib.sha256(code.encode()).hexdigest(),
+                                    *([hashlib.sha256(directory_code.encode()).hexdigest()] if directory is not None else [])])
                 boot = """import hashlib,json,stat,sys
 from pathlib import Path
 q=json.loads(sys.stdin.readline())
 verifier_files=('__init__.py','closed_progressive_retention.py','evidence_runtime.py','evidence_store.py',
  'force_coefficient_files.py','retention.py','config.py')
+if q.get('directoryCode') is not None:
+ verifier_files+=('worker_retirement.py','automatic_retention.py')
 def verifier_error(code):
  print(json.dumps({'op':'error','code':code}),flush=True)
  raise SystemExit(1)
@@ -975,6 +987,9 @@ except Exception:
  verifier_error('verifier_unavailable')
 sys.path.insert(0,'/app/src')
 m={};exec(q['code'],m)
+d=None
+if q.get('directoryCode') is not None:
+ d={'H':m};exec(q['directoryCode'],d)
 lease=[0]
 def guard(plan):
  started=m['time'].monotonic()
@@ -986,18 +1001,25 @@ def guard(plan):
  lease[0]=started+reply['maxAgeSeconds']
  return m['time'].monotonic()<lease[0]
 try:
- with m['native_barriers'](Path(q['root']),q['locks']):
-  item=m['native'](Path(q['root']),q['engine'],q['proofs'],q['authority'],q['expected'],q['dependencies'],q['locks'],guard,guard_deadline=lambda:lease[0])
+ barrier=m['contextlib'].nullcontext() if d is not None else m['native_barriers'](Path(q['root']),q['locks'])
+ with barrier:
+  item=(d or m)['native'](Path(q['root']),q['engine'],q['proofs'],q['authority'],q['expected'],q['dependencies'],q['locks'],guard,guard_deadline=lambda:lease[0])
   print(json.dumps({'op':'result','result':item}),flush=True)
 except Exception as error:
- print(json.dumps({'op':'error','code':m['native_error_code'](error)}),flush=True)
+ failure={'op':'error','code':m['native_error_code'](error)}
+ if d is not None:failure['detail']=str(error)[:512]
+ print(json.dumps(failure),flush=True)
  raise
 """
-                execute = (root / '.execute.lock').lstat()
-                identities = {'.execute.lock': [execute.st_dev, execute.st_ino], '.publication.lock': None}
+                identities = None
+                if directory is None:
+                    execute = (root / '.execute.lock').lstat()
+                    identities = {'.execute.lock': [execute.st_dev, execute.st_ino], '.publication.lock': None}
                 payload = dict(code=code, root='/data/airfoilfoam/jobs/' + job, engine=worker[job][0],
                                proofs=proofs, authority=authority, expected=plans[job] if plans is not None else None,
                                dependencies=dependencies, locks=identities)
+                if directory is not None:
+                    payload['directoryCode'] = directory_code
                 cmd = ['docker', 'exec', '-i', '-w', '/app', RETENTION_CONTAINER, RETENTION_PYTHON, '-IB', '-c', boot]
                 try:
                     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -1007,7 +1029,7 @@ except Exception as error:
                     try:
                         proc.stdin.write((encode(payload)+'\n').encode()); proc.stdin.flush()
                         response = read_line(proc.stdout, time.monotonic()+125)
-                        require_native_result(response)
+                        require_native_result(response, directory is not None)
                         native_challenge_at = time.monotonic()
                         authorized = False
                         if plans is not None:
@@ -1027,25 +1049,33 @@ except Exception as error:
                             print(encode(dict(op='commit',job=job,plan=plans[job])), flush=True)
                             reply = read_line(n['sys'].stdin.buffer, time.monotonic()+15)
                             require(reply == dict(job=job,plan=plans[job],authorized=True), 'historical hub authority not affirmed')
-                            left = COMMIT_SECONDS * 2 - (time.monotonic() - native_challenge_at) - 1
+                            # The directory child's lease starts before the hub
+                            # gate. It must expire before that gate's deadline,
+                            # including the owner check and both transport legs.
+                            budget = COMMIT_SECONDS if directory is not None else COMMIT_SECONDS * 2
+                            left = budget - (time.monotonic() - native_challenge_at) - 1
                             require(left > 0, 'historical hub commit lease expired')
-                            with held_final_commit(n, query, pair, False, worker, hub, auth['paths'], min(COMMIT_SECONDS, left)) as active_query:
+                            commit = directory['held_commit'] if directory is not None else held_final_commit
+                            with commit(n, query, pair, False, worker, hub, auth['paths'], min(COMMIT_SECONDS, left)) as active_query:
                                 max_age = active_query.deadline - native_challenge_at
                                 require(max_age > 0, 'historical commit lease expired')
                                 proc.stdin.write((encode(dict(plan=plans[job],authorized=True,
                                     maxAgeSeconds=min(125, max_age)))+'\n').encode()); proc.stdin.flush()
                                 authorized = True
                                 response = read_line(proc.stdout, active_query.deadline)
-                                require_native_result(response)
+                                require_native_result(response, directory is not None)
                                 require(response['op'] == 'result', 'historical native result missing')
                                 item = response['result']
                                 require(proc.wait(timeout=2) == 0, 'historical native verification failed')
                                 require(item['job'] == job and item['authority'] == authority and item['plan'] == digest({k:v for k,v in item.items() if k != 'plan'}),
                                         'historical native receipt changed')
                                 recheck(n, active_query, pair, False, worker, hub)
-                                value = encode(dict(item, state='complete'))
-                                require("'" not in value, 'invalid historical receipt')
-                                receipt_sql = f"UPDATE sim_jobs SET strip_report=COALESCE(strip_report,'{{}}'::jsonb)||jsonb_build_object('historicalCancelledWorkingFiles','{value}'::jsonb) WHERE id='{job}' RETURNING id"
+                                if directory is not None:
+                                    receipt_sql = n['record_sql'](job, item)
+                                else:
+                                    value = encode(dict(item, state='complete'))
+                                    require("'" not in value, 'invalid historical receipt')
+                                    receipt_sql = f"UPDATE sim_jobs SET strip_report=COALESCE(strip_report,'{{}}'::jsonb)||jsonb_build_object('historicalCancelledWorkingFiles','{value}'::jsonb) WHERE id='{job}' RETURNING id"
                                 require(active_query(receipt_sql) == [job], 'historical receipt not recorded')
                         else:
                             require(response['op'] == 'result', 'historical native result missing')
@@ -1059,12 +1089,18 @@ except Exception as error:
                 if plans is None:
                     current, changed = read_only_snapshot(n, query, [pair], False, hub)
                     require(not changed and current == worker, 'historical terminal ownership changed after action')
-                result[job] = [item['plan'], item['bytes'], item['files']]
+                result[job] = [item['plan'], item['allocatedBytes'] if directory is not None else item['bytes'], item['files']]
     print(encode(dict(op='result',result=dict(ok=result,held=held))), flush=True)
 
-def controller(n, code, source, values, discard):
+def controller(n, code, source, values, discard, directory_code=None):
     repo = Path(n['__file__']).resolve().parents[2]
     dependencies = {name: hashlib.sha256((repo / 'src/airfoilfoam' / name).read_bytes()).hexdigest() for name in DEPENDENCIES}
+    directory = None
+    if directory_code is not None:
+        directory = {'H': globals()}
+        exec(compile(directory_code, '<historical directory extension>', 'exec'), directory)
+        dependencies.update({name: hashlib.sha256((repo / 'src/airfoilfoam' / name).read_bytes()).hexdigest()
+                             for name in directory['EXTRA_DEPENDENCIES']})
     if discard is None:
         pairs, plans = n['roster'](values), None
     else:
@@ -1090,7 +1126,8 @@ def controller(n, code, source, values, discard):
                 hub[job][3] = checked[job]
                 current, changed = read_only_snapshot(n, query, [pair], True)
                 require(not changed and current == pinned, 'historical terminal ownership changed during hub proof')
-                boot = source + '\nH={};exec(' + repr(code) + ',H);H["remote"](globals(),' + repr(code) + ',' + repr(dependencies) + ',*json.loads(' + repr(encode([[pair],hub,plans])) + '))\n'
+                extra = ',directory_code=' + repr(directory_code) if directory is not None else ''
+                boot = source + '\nH={};exec(' + repr(code) + ',H);H["remote"](globals(),' + repr(code) + ',' + repr(dependencies) + ',*json.loads(' + repr(encode([[pair],hub,plans])) + ')' + extra + ')\n'
                 # A framed first line leaves stdin available for the final
                 # ownership challenge; python '-' would consume it to EOF.
                 command = 'ionice -c3 nice -n19 ' + shlex.join(['python3','-IB','-c',
@@ -1107,10 +1144,18 @@ def controller(n, code, source, values, discard):
                             # and local hashing before sending this challenge.
                             # Revalidate the hub claims in a short NOWAIT
                             # transaction, then release them before replying.
-                            final_commit_recheck(n, query, pair, True, pinned, seconds=COMMIT_SECONDS)
-                            proc.stdin.write((encode(dict(job=job,plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
-                            authorized = True
-                            response = read_line(proc.stdout, time.monotonic()+15)
+                            if directory is None:
+                                final_commit_recheck(n, query, pair, True, pinned, seconds=COMMIT_SECONDS)
+                                proc.stdin.write((encode(dict(job=job,plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
+                                authorized = True
+                                response = read_line(proc.stdout, time.monotonic()+15)
+                            else:
+                                # Keep both owners' final fences held through
+                                # the native atomic detach, not merely the reply.
+                                with directory['held_commit'](n, query, pair, True, pinned, seconds=COMMIT_SECONDS) as active:
+                                    proc.stdin.write((encode(dict(job=job,plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
+                                    authorized = True
+                                    response = read_line(proc.stdout, active.deadline)
                         require(response['op'] == 'result', 'historical worker result missing')
                         out = response['result']
                         require(plans is None or authorized, 'historical result bypassed hub authorization')
@@ -1125,5 +1170,5 @@ def controller(n, code, source, values, discard):
                             proc.kill(); proc.wait(timeout=2)
             else:
                 print(encode(dict(ok={}, held=held)), flush=True)
-    print(encode(dict(count=len(all_ready), mode='historical-working-files',
+    print(encode(dict(count=len(all_ready), mode='historical-directory' if directory is not None else 'historical-working-files',
                       sha=digest([[j,s,all_ready[j][0]] for j,s in pairs if j in all_ready]))), flush=True)
