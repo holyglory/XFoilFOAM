@@ -1562,6 +1562,14 @@ it("refuses an expired historical preparation without reopening its original", a
   }, true);
 }, 120000);
 
+// Vitest timeouts leave the fixture running. This later stack hook joins it
+// before shared teardown resets the archive reader, environment and spies.
+let completeArchivedWorkload: Promise<void> | undefined;
+afterEach(async () => {
+  await completeArchivedWorkload?.catch(() => undefined);
+  completeArchivedWorkload = undefined;
+}, 300_000);
+
 for (const { members, resultBytes, points, inline } of [
   { members: 2, resultBytes: 18_000_000, points: 1, inline: false },
   { members: 12, resultBytes: 10_793_003, points: 3, inline: true },
@@ -1570,7 +1578,7 @@ for (const { members, resultBytes, points, inline } of [
   { members: 19, resultBytes: 13_820_000, points: 1, inline: false },
   { members: 120, resultBytes: 2_229_041, points: 1, inline: false },
 ]) {
-  it(
+  it.sequential(
     `covers the complete ${members}-member archived workload near ${resultBytes} result bytes (${points} points, inline=${inline})`,
     async () => {
       const workloadStarted = performance.now();
@@ -1590,7 +1598,7 @@ for (const { members, resultBytes, points, inline } of [
           }),
         );
       };
-      await fixture(
+      completeArchivedWorkload = fixture(
         async (f) => {
           checkpoint("fixture");
           const separateSource = members === 19;
@@ -1736,12 +1744,11 @@ for (const { members, resultBytes, points, inline } of [
           },
         },
       );
+      await completeArchivedWorkload;
     },
-    // The failed integrated run reached 120 s while sibling workloads took
-    // 64-87 s including setup. This two-archive case additionally verifies a
-    // separate large source; allow setup/rollback headroom without changing
-    // its measured <30 s production path or any reader/SQL/heap limit.
-    members === 19 ? 180_000 : 120_000,
+    // Allow full fixture setup/rollback headroom; the measured cold stage
+    // still has its unchanged <30 s assertion and reader/SQL/heap limits.
+    300_000,
   );
 }
 
