@@ -21,7 +21,6 @@ import {
   runWithConcurrency,
 } from "./reconcile";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
-import { reconcileTerminalProgressiveMirror } from "./progressive-terminal-mirror";
 
 const configuredProgressiveRemoteStaleGraceMs = Number(
   process.env.SWEEPER_PROGRESSIVE_REMOTE_STALE_GRACE_MS ?? 30 * 60 * 1000,
@@ -91,41 +90,9 @@ export async function reconcileProgressiveRemoteWorker(
     inspected: 0,
     reported: 0,
     stopped: 0,
-    repaired: 0,
     errors: [] as Array<{ executionId: string; error: string }>,
   };
   if (options.jobIds?.length === 0) return receipt;
-
-  // The transfer lane normally reconciles this mirror, but it can be delayed
-  // by a service restart or a long evidence pass. Reuse its complete proof in
-  // the independent observation lane so an already-terminal local job can be
-  // released once the hub has authenticated the cancelled promise. The mirror
-  // helper is bounded and single-flight; it never closes a job on a control
-  // response alone. Targeted test/operator scopes stay isolated from the
-  // unscoped production cursor.
-  if (!options.jobIds) {
-    try {
-      const mirror = await reconcileTerminalProgressiveMirror(db, {
-        bounded: true,
-        fetcher: options.fetcher,
-      });
-      if (mirror.outcome === "reconciled") {
-        receipt.repaired += 1;
-        if (
-          "executionId" in mirror &&
-          (await settleProgressiveWorkerExpiredFinalReport(db, mirror.executionId))
-        ) {
-          receipt.inspected += 1;
-          receipt.stopped += 1;
-        }
-      }
-    } catch (error) {
-      receipt.errors.push({
-        executionId: "",
-        error: `terminal mirror repair failed: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    }
-  }
 
   const finalMirrors = await db.execute(sql`
     WITH active_jobs AS MATERIALIZED (

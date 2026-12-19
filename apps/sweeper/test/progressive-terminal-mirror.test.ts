@@ -34,7 +34,7 @@ import { verifyDiagnosticMirror, verifyDiagnosticRepeatChain } from "./progressi
 import { verifyCompletedResultMirror } from "./progressive-terminal-result-fixture";
 import { persistClaimedRemotePromise } from "../src/remote-solver";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
-import { reconcileProgressiveRemoteWorker } from "../src/progressive-remote-reconciliation";
+import { reconcileTerminalMirrorBackgroundPass } from "../src/progressive-observation-service";
 import { readCompleteTerminalDiagnostics, readExtendedTerminalDiagnostics, readLongTerminalDiagnostics, readTerminalDiagnostics } from "../src/progressive-terminal-diagnostic";
 import { indexProgressiveRemoteReport } from "@aerodb/db/progressive-remote-inventory";
 import { applyProgressiveRemoteProgress } from "../src/progressive-remote-progress";
@@ -4317,29 +4317,6 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
       shape: FailedRenderShape;
       verify: (fixture: FailedRenderFixture) => Promise<void>;
     }> = [
-      { label: "automatically closes a terminal HZ mirror after the hub cancellation proof", shape: { mixed: false },
-        verify: async fixture => {
-          await withTerminalMirrorRole("remote-solver", async () => {
-            const repaired = await reconcileProgressiveRemoteWorker(
-              fixture.db,
-              {} as EngineClient,
-              { fetcher: fixture.fetcher },
-            );
-            expect(repaired).toMatchObject({
-              inspected: 1,
-              stopped: 1,
-              repaired: 1,
-              errors: [],
-            });
-            const [job] = await fixture.db.execute(sql`SELECT status,engine_state,"ingestedAt"
-              FROM sim_jobs WHERE id=${fixture.envelope.scope.executionId}::uuid`);
-            expect(job).toMatchObject({ status: "cancelled", engine_state: "failed" });
-            expect(job.ingestedAt).not.toBeNull();
-            const [promise] = await fixture.db.execute(sql`SELECT status FROM sync_sweep_promises
-              WHERE id=${fixture.envelope.promiseId}::uuid`);
-            expect(promise).toEqual({ status: "cancelled" });
-          });
-        } },
       { label: "warm GOE29B custody", shape: { mixed: false },
         verify: fixture => verifyFailedRenderJourney(fixture, false) },
       { label: "cold mixed GOE369 custody", shape: { mixed: true, cold: true },
@@ -4848,6 +4825,18 @@ describe("registered terminal progressive mirror reconciliation", () => {
               expect(probes).toBe(4);
             }
             expect((await promise())[0]).toEqual(before);
+            if (scenario.kind === "base")
+              await fork(async (c) => {
+                const background = await reconcileTerminalMirrorBackgroundPass(
+                  c,
+                  http(),
+                );
+                expect(background.outcome).toBe(
+                  normalized ? "reconciled" : "checking",
+                );
+                if (normalized)
+                  expect(background).toMatchObject({ settled: true });
+              });
             const normal = () =>
               reconcileTerminalProgressiveMirror(db, {
                 promiseId,
