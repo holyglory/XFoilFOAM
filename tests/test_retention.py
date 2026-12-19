@@ -10312,9 +10312,38 @@ def test_cancelled_historical_read_only_rehearsal_allows_campaign_and_solver_tel
         sql(f"DELETE FROM registered_remote_solvers WHERE id='{solver}'; DELETE FROM sim_campaigns WHERE id='{campaign}';")
 
 
+@pytest.fixture
+def historical_fence_artifacts(obsolete_attempt_peer):
+    """Each artifact exercises exactly one ownership path, plus an unrelated sibling."""
+    import uuid
+
+    p = obsolete_attempt_peer
+    owners = {
+        'job': (p['job'], None, None),
+        'engine': (None, p['job'], None),
+        'attempt': (None, None, p['attempt']),
+        'unrelated': (p['fresh'], p['fresh'], p['sibling']),
+    }
+    ids = {key: str(uuid.uuid4()) for key in owners}
+    rows = []
+    for key, columns in owners.items():
+        job, engine, attempt = (f"'{value}'" if value else 'NULL' for value in columns)
+        result = f"'{p['result']}'" if columns[2] else 'NULL'
+        item = ids[key]
+        rows.append(f"""('{item}', '{p['airfoil']}', {job}, {engine}, {attempt}, {result},
+                         'manifest', 'isolated-lock/{item}', 'application/json', repeat('a',64), 1)""")
+    p['sql'](f"""INSERT INTO solver_evidence_artifacts
+        (id,airfoil_id,sim_job_id,engine_job_id,result_attempt_id,result_id,kind,storage_key,mime_type,sha256,byte_size)
+        VALUES {','.join(rows)}""")
+    try:
+        yield ids
+    finally:
+        p['sql'](f"DELETE FROM solver_evidence_artifacts WHERE id=ANY({p['module']['ids'](list(ids.values()))})")
+
+
 @pytest.mark.parametrize('hub', [False, True])
 def test_cancelled_historical_exact_key_locks_allow_unrelated_writer(
-    obsolete_attempt_peer, cancelled_historical_job, historical_database_session, hub,
+    obsolete_attempt_peer, cancelled_historical_job, historical_database_session, historical_fence_artifacts, hub,
 ):
     p, peer = cancelled_historical_job, obsolete_attempt_peer
     h, n, sql = p['h'], p['n'], peer['sql']
@@ -10322,7 +10351,23 @@ def test_cancelled_historical_exact_key_locks_allow_unrelated_writer(
     # Check the real migrated FK tuples, including composite ownership keys.
     h['require_foreign_keys'](lambda text: sql(text).splitlines(), hub)
     with historical_database_session() as query:
-        h['fence'](n, query, pairs, hub)
+        counts = []
+
+        def lock_query(statement):
+            rows = query(statement)
+            if 'FROM solver_evidence_artifacts r WHERE' in statement:
+                counts.extend(rows)
+            return rows
+
+        h['fence'](n, lock_query, pairs, hub)
+        assert counts == ['3']
+        for key, artifact in historical_fence_artifacts.items():
+            probe = f"BEGIN; SELECT id FROM solver_evidence_artifacts WHERE id='{artifact}' FOR UPDATE NOWAIT; ROLLBACK;"
+            if key == 'unrelated':
+                assert sql(probe) == artifact
+            else:
+                with pytest.raises(ValueError, match='lock'):
+                    sql(probe)
         with pytest.raises(ValueError, match='lock'):
             sql(f"BEGIN; SELECT id FROM sim_jobs WHERE id='{peer['job']}' FOR UPDATE NOWAIT; ROLLBACK;")
         with pytest.raises(ValueError, match='lock'):
