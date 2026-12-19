@@ -10741,6 +10741,38 @@ def test_cancelled_historical_aliases_preview_then_remove(cancelled_discard_alia
         assert query('SELECT count(*) FROM progressive_historical_raw_archives') == ['2']
 
 
+def test_cancelled_historical_aliases_allow_ordered_verification_events(cancelled_discard_alias_database):
+    p = cancelled_discard_alias_database
+    schema, job = p['schemas'][0], p['job']
+    p['sql'](f'''SET search_path={schema},public;
+      UPDATE progressive_historical_raw_archives
+        SET verified_at='2026-11-23T00:00:00Z' WHERE sim_job_id='{job}';
+      UPDATE sync_brokered_evidence_uploads
+        SET verified_at='2026-12-18T00:00:00Z' WHERE engine_job_id='{job}';''')
+    with p['database'](True) as query:
+        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], True)
+    assert not held and job in ready
+    assert len(ready[job][3]) == ready[job][1] == 2
+    assert all(point['alias'] is not None for point in ready[job][3])
+
+
+def test_cancelled_historical_aliases_allow_exhaustive_mixed_custody(cancelled_discard_alias_database):
+    p = cancelled_discard_alias_database
+    schema, job = p['schemas'][0], p['job']
+    # One point remains covered by the historical alias set; the other is
+    # covered by its ordinary bound archive and must still be fully inventoried.
+    p['sql'](f'''SET search_path={schema},public;
+      DELETE FROM progressive_historical_raw_archives
+        WHERE sim_job_id='{job}' AND sequence=1;''')
+    with p['database'](True) as query:
+        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], True)
+    assert not held and job in ready
+    points = ready[job][3]
+    assert len(points) == ready[job][1] == 2
+    assert sum(point['alias'] is not None for point in points) == 1
+    assert sum(point['alias'] is None for point in points) == 1
+
+
 @pytest.mark.parametrize('field,value', [
     ('sim_job_id','00000000-0000-0000-0000-000000000001'),
     ('solver_id','00000000-0000-0000-0000-000000000001'), ('source_instance_id','foreign'),
@@ -10794,7 +10826,7 @@ def test_cancelled_historical_aliases_keep_every_byte_on_unproved_source(cancell
     assert bundle.exists() and p['root'].exists() and not (p['sub'] / p['n']['STAGE']).exists()
 
 
-@pytest.mark.parametrize('fault', ['missing','generation','stored-sha256','zstd-level',None])
+@pytest.mark.parametrize('fault', ['missing','generation','stored-sha256','zstd-level','mixed',None])
 def test_cancelled_historical_aliases_cloud_pin(cancelled_discard_alias_job, monkeypatch, fault):
     import shlex
     import subprocess
@@ -10808,6 +10840,10 @@ def test_cancelled_historical_aliases_cloud_pin(cancelled_discard_alias_job, mon
                 'stored-sha256':point['sha'], 'stored-size':point['size'], 'tar-sha256':point['tarSha'],
                 'tar-size':point['tarSize'], 'manifest-sha256':point['manifest'], 'manifest-size':point['manifestSize'],
                 'bundled-file-count':point['members'], 'zstd-level':point['alias']['zstd_level']}.items()})
+    group = list(p['hub'])
+    if fault == 'mixed':
+        group[3] = [dict(point) for point in group[3]]
+        group[3][1]['alias'] = None
     first = objects[p['hub'][3][0]['key']]
     if fault == 'generation': first['generation'] = '1'
     elif fault in ('stored-sha256','zstd-level'): first['metadata'][fault] = 'wrong'
@@ -10834,9 +10870,9 @@ class Storage {bucket(bucket){return {file(key,options){
         assert run.returncode == 0, run.stderr[-1200:]
         return SimpleNamespace(returncode=run.returncode, stdout=run.stdout)
     monkeypatch.setattr(subprocess, 'run', local_cloud)
-    result = n['cloud_check']({job:p['hub']}, historical_aliases=True)[job]
-    if fault is None:
-        assert result == dict(checked=2, bytes=sum(point['size'] for point in p['hub'][3]))
+    result = n['cloud_check']({job:group}, historical_aliases=True)[job]
+    if fault in (None, 'mixed'):
+        assert result == dict(checked=2, bytes=sum(point['size'] for point in group[3]))
     else:
         assert result['error'] == ('object-'+fault if fault in ('stored-sha256','zstd-level') else fault)
     assert p['root'].exists()
@@ -10852,7 +10888,7 @@ def test_cancelled_historical_aliases_bijection_and_owners(cancelled_discard_ali
         'count': 'UPDATE sim_jobs SET completed_cases=1',
         'upload': "DELETE FROM sync_brokered_evidence_uploads WHERE id='"+p['hub'][3][0]['upload']+"'",
         'receipt': "DELETE FROM progressive_remote_evidence_receipts WHERE result_attempt_id='"+p['hub'][3][0]['id']+"'",
-        'history': "DELETE FROM progressive_historical_raw_archives WHERE sequence=1",
+        'history': "UPDATE progressive_historical_raw_archives SET assignment_signature=repeat('f',64) WHERE sequence=1",
         'worker-count': 'UPDATE sim_jobs SET completed_cases=1',
         'worker-upload': "UPDATE progressive_worker_archive_receipts SET brokered_upload_id='"+p['hub'][3][0]['upload']+"'",
         'identity': "UPDATE sync_api_settings SET remote_solver_registered_id=NULL",

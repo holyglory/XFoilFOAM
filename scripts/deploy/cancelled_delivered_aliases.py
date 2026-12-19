@@ -27,7 +27,10 @@ def owner_sql(n, pairs, hub):
     if hub:
         old = 'AND NOT EXISTS (SELECT FROM progressive_historical_raw_archives x WHERE x.sim_job_id=j.id)'
         require(sql.count(old) == 1, 'historical alias owner guard changed')
-        sql = sql.replace(old, '''AND j.completed_cases=(SELECT count(*) FROM progressive_historical_raw_archives x WHERE x.sim_job_id=j.id)
+        sql = sql.replace(old, '''AND EXISTS (SELECT FROM progressive_historical_raw_archives x
+            WHERE x.sim_job_id=j.id AND x.assignment_signature=c.signature)
+          AND (SELECT count(*) FROM progressive_historical_raw_archives x
+            WHERE x.sim_job_id=j.id AND x.assignment_signature=c.signature)<=j.completed_cases
           AND j.completed_cases=(SELECT count(*) FROM progressive_remote_evidence_receipts x WHERE x.sim_job_id=j.id)
           AND j.completed_cases=(SELECT count(DISTINCT result_attempt_id) FROM progressive_remote_evidence_receipts x WHERE x.sim_job_id=j.id)
           AND j.completed_cases=(SELECT count(*) FROM sync_brokered_evidence_uploads x WHERE x.engine_job_id=j.id::text)
@@ -85,24 +88,48 @@ def owner_sql(n, pairs, hub):
 
 def aliases_sql(n, pairs):
     # Explicit value-level equality: a newer registered report sequence may
-    # name the same immutable bytes; no other field gets an alias exception.
+    # name the same immutable bytes. Verification events are separate, so the
+    # historical event may precede the bound upload event but can never follow
+    # it. No date comparison substitutes for the live generation proof below.
     fields = ('solver_id', 'source_instance_id', 'promise_id', 'stored_sha256', 'tar_sha256',
               'manifest_sha256', 'bundled_file_count', 'zstd_level', 'bucket', 'object_key',
-              'generation', 'crc32c', 'verified_at')
+              'generation', 'crc32c')
     match = ' AND '.join(f'h.{key}=u.{key}' for key in fields)
     return f'''WITH chosen(id,signature) AS {n['selection'](pairs)}
-      SELECT h.sim_job_id,jsonb_build_object('point',h.point_content_signature,'alias',to_jsonb(h))
-      FROM chosen c JOIN progressive_historical_raw_archives h ON h.sim_job_id=c.id AND h.assignment_signature=c.signature
+      SELECT h.sim_job_id,jsonb_build_object('point',h.point_content_signature,
+        'sequence',h.sequence,'assignment',h.assignment_signature,'alias',to_jsonb(h))
+      FROM chosen c JOIN sim_jobs j ON j.id=c.id AND j.engine_job_id=j.id::text
+      JOIN progressive_historical_raw_archives h ON h.sim_job_id=c.id AND h.assignment_signature=c.signature
       JOIN progressive_remote_evidence_receipts r ON r.sim_job_id=h.sim_job_id
         AND r.point_content_signature=h.point_content_signature AND h.sequence<=r.sequence
       JOIN progressive_remote_dispatches d ON d.sim_job_id=h.sim_job_id AND d.promise_id=h.promise_id
         AND d.solver_id=h.solver_id AND d.content_signature=h.assignment_signature
+        AND d.envelope#>>'{{scope,executionId}}'=j.id::text
+        AND d.envelope#>>'{{scope,generationId}}'='{n['GENERATION']}'
+        AND d.envelope#>>'{{scope,epochId}}'='{n['N']['CURRENT']}'
       JOIN sync_sweep_promises p ON p.id=h.promise_id AND p.source_instance_id=h.source_instance_id
+        AND p.registered_solver_id='{n['N']['SOLVER']}'
+        AND p.status='cancelled' AND p."cancelledAt" IS NOT NULL
       JOIN registered_remote_solvers owner ON owner.id=h.solver_id AND owner.instance_id=h.source_instance_id
         AND owner.revoked_at IS NULL
       JOIN sync_brokered_evidence_uploads u ON u.engine_job_id=h.sim_job_id::text
-        AND u.canonical_result_attempt_id=r.result_attempt_id AND {match}
+        AND u.canonical_result_attempt_id=r.result_attempt_id AND u.state='bound'
+        AND u.bound_at IS NOT NULL AND u.verified_at IS NOT NULL AND u.revoked_at IS NULL
+        AND isfinite(h.verified_at) AND isfinite(u.verified_at) AND h.verified_at<=u.verified_at
+        AND {match}
         AND h.stored_bytes=u.stored_byte_size AND h.tar_bytes=u.tar_byte_size AND h.manifest_bytes=u.manifest_byte_size
+      WHERE j.campaign_id='{n['N']['CAMPAIGN']}' AND j.status='cancelled' AND j.engine_state='cancelled'
+        AND EXISTS (SELECT FROM calculation_epochs WHERE current AND id='{n['N']['CURRENT']}')
+        AND EXISTS (SELECT FROM progressive_generations WHERE id='{n['GENERATION']}'
+          AND epoch_id='{n['N']['CURRENT']}' AND campaign_id=j.campaign_id AND status='active' AND NOT benchmark_only)
+      ORDER BY h.sim_job_id,h.point_content_signature'''
+
+
+def historical_rows_sql(n, pairs):
+    return f'''WITH chosen(id,signature) AS {n['selection'](pairs)}
+      SELECT h.sim_job_id,jsonb_build_object('point',h.point_content_signature,
+        'sequence',h.sequence,'assignment',h.assignment_signature)::text
+      FROM chosen c JOIN progressive_historical_raw_archives h ON h.sim_job_id=c.id
       ORDER BY h.sim_job_id,h.point_content_signature'''
 
 
@@ -341,17 +368,36 @@ def snapshot(n, query, pairs, hub):
                     held[job] = 'worker-reference-alias'
                     ready.pop(job, None)
         if hub:
+            history = {}
             aliases = {}
+            for line in query(historical_rows_sql(n, selected)):
+                job, value = line.split('|', 1)
+                history.setdefault(job, []).append(json.loads(value))
             for line in query(aliases_sql(n, selected)):
                 job, value = line.split('|', 1)
-                value = json.loads(value)
-                key = (job, value['point'])
-                require(key not in aliases, 'historical alias ambiguous custody')
-                aliases[key] = value['alias']
-            for job, group in ready.items():
-                for point in group[3]:
-                    point['alias'] = aliases.pop((job, point['point']), None)
-            require(not aliases, 'historical alias unmatched custody')
+                aliases.setdefault(job, []).append(json.loads(value))
+            for job, group in list(ready.items()):
+                try:
+                    historical = history.get(job, [])
+                    matched = aliases.get(job, [])
+                    historical_keys = {(row['point'], row['sequence'], row['assignment'])
+                                       for row in historical}
+                    alias_keys = {(row['point'], row['sequence'], row['assignment'])
+                                  for row in matched}
+                    require(len(historical_keys) == len(historical) and historical_keys
+                            and historical_keys == alias_keys,
+                            'historical alias exhaustive custody')
+                    by_point = {}
+                    for row in matched:
+                        key = (job, row['point'])
+                        require(key not in by_point, 'historical alias ambiguous custody')
+                        by_point[key] = row['alias']
+                    for point in group[3]:
+                        point['alias'] = by_point.pop((job, point['point']), None)
+                    require(not by_point, 'historical alias unmatched custody')
+                except (KeyError, TypeError, ValueError):
+                    held[job] = 'historical-alias-bijection'
+                    ready.pop(job, None)
     for job, (_, count, _, points, _) in list(ready.items()):
         try:
             if not hub:
@@ -360,7 +406,8 @@ def snapshot(n, query, pairs, hub):
             held[job] = 'worker-reference-alias'
             del ready[job]
             continue
-        if not n['complete_inventory'](points, count, hub) or (hub and any(not p.get('alias') for p in points)):
+        if not n['complete_inventory'](points, count, hub) or (hub and
+                not any(p.get('alias') is not None for p in points)):
             held[job] = 'historical-alias-bijection'
             del ready[job]
     for job, _ in pairs:
@@ -472,7 +519,8 @@ def raw_files(n, root, folder, point):
 
 
 def scientific(n, root, engine, points):
-    require(points and all(p.get('alias') and 'diagnostic' not in p for p in points.values()),
+    require(points and any(p.get('alias') is not None for p in points.values())
+            and all('diagnostic' not in p for p in points.values()),
             'historical alias point proof missing')
     paths, raw = set(), []
     def verify(local_root, folder, point):
@@ -543,9 +591,10 @@ def remote(n, gates, pair, hub, cloud, plans, code_sha):
         # compare annotates its private copy with native signed custody.
         points = n['compare'](job, json.loads(n['encode'](hub[job])), worker[job])
         for point in points.values():
-            pointer, alias = point['receipt']['remote'], point['alias']
-            require(pointer.get('zstdLevel') == alias['zstd_level'],
-                    'historical alias signed pointer differs')
+            pointer, alias = point['receipt']['remote'], point.get('alias')
+            if alias is not None:
+                require(pointer.get('zstdLevel') == alias['zstd_level'],
+                        'historical alias signed pointer differs')
         proof = n['digest'](['cancelled-delivered-historical-aliases-v1', pair, hub, worker, cloud, code_sha])
         apply = plans is not None
         with contextlib.ExitStack() as held_gate:

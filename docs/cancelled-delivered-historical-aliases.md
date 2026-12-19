@@ -26,15 +26,23 @@ python3 scripts/deploy/retire-cancelled-delivered-hz.py \
   --include-historical-aliases --discard PREVIEW_SHA < aliases.reviewed.json
 ```
 
-Both invocations repeat the complete proof. Completed-case, historical-row,
-remote-receipt, distinct-attempt, worker-receipt, and upload counts must form an
-exact bijection. Every historical row must name the same job, signed point,
-solver, source instance, promise, object generation, CRC32C, compression level,
-stored/tar/manifest hashes and sizes, member count, bucket, object key, and
-verification timestamp as its registered upload. The historical sequence may
-equal or precede the registered sequence. HZ registration and upstream identity
-must match the signed assignment. Children, media, active claims, quarantine,
-conflicts, missing custody, and changed ownership block the operation.
+Both invocations repeat the complete proof. Completed-case, remote-receipt,
+distinct-attempt, worker-receipt, and upload counts must form an exact
+bijection. Every present historical row is exhaustively enumerated and
+must match exactly one registered upload on the same job, signed point, solver,
+source instance, promise, object generation, CRC32C, compression level,
+stored/tar/manifest hashes and sizes, member count, bucket, and object key.
+Its finite verification timestamp may be earlier than or equal to the bound
+upload's finite verification timestamp; the timestamp ordering only permits
+separate verification events and never replaces the live generation check.
+The historical sequence may equal or precede the registered sequence.
+Historical custody may cover every point or a nonempty subset. Any remaining
+points must pass the ordinary registered archive proof, and the completed-case
+count still has to cover every point exactly once. An unmatched historical row,
+duplicate point, missing point, or unexplained local archive blocks the job.
+HZ registration and upstream identity must match the signed assignment.
+Children, media, active claims, quarantine, conflicts, missing custody, and
+changed ownership block the operation.
 
 Worker-side historical aliases have one additional exact class. Every linked
 `remote_asset_references` row must be an uncached `evidence_artifact` reference

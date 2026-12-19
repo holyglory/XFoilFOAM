@@ -967,7 +967,7 @@ def cloud_check(groups, *, historical_aliases=False):
         marker = '"bundled-file-count":x.members};'
         require(code.count(marker) == 1, 'historical alias cloud verifier changed')
         code = code.replace(marker,
-                            '"bundled-file-count":x.members,"zstd-level":x.alias.zstd_level};')
+                            '"bundled-file-count":x.members}; if(x.alias) expected["zstd-level"]=x.alias.zstd_level;')
     command = ["docker", "exec", "-i", "-w", "/app/apps/api", "app-node-api-1",
                "node", "--import", "tsx", "--input-type=module", "-e", code]
     proc = subprocess.run(N["ssh"]("airfoils.pro") + [shlex.join(command)],
