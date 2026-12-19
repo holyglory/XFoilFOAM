@@ -50,7 +50,7 @@ def relations(hub):
 
 
 def fence(n, query, pairs, hub):
-    """Hold only this execution's owners while streaming original evidence.
+    """Fence only this execution's exact owners for the final bounded action.
 
     UPDATE (not NO KEY UPDATE/SHARE) on referenced keys also fences new FK
     children. Existing children need their own locks: their non-key state can
@@ -209,8 +209,61 @@ def promise_key():
 
 
 def recheck(n, query, pair, hub, pinned, expected=None):
-    current, held = snapshot(n, query, [pair], hub, expected)
+    current, held = snapshot(n, query, [pair], hub, expected, False)
     require(not held and current == pinned, 'historical terminal ownership changed')
+
+
+def read_only_snapshot(n, query, pairs, hub, expected=None):
+    """Take one repeatable-read rehearsal and release it before any transport."""
+    query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    try:
+        result = snapshot(n, query, pairs, hub, expected, False)
+    except BaseException:
+        query('ROLLBACK')
+        raise
+    query('ROLLBACK')
+    return result
+
+
+def begin_final_commit_recheck(n, query, pair, hub, pinned, expected=None, paths=None, seconds=COMMIT_SECONDS):
+    """Revalidate exact claims under NOWAIT immediately before the action."""
+    query('BEGIN')
+    try:
+        active = checked_query(query, seconds)
+        active("SET LOCAL lock_timeout='0'")
+        transaction, = active('SELECT txid_current()::text')
+        fence(n, active, [pair], hub)
+        commit_fence(active, hub)
+        recheck(n, active, pair, hub, pinned, expected)
+        if paths is not None:
+            require(active(working_paths_sql(pair[0], paths)) == ['f'],
+                    'working path acquired a reference')
+        require(active('SELECT txid_current_if_assigned()::text') == [transaction],
+                'lost historical ownership during final recheck')
+        return active
+    except BaseException:
+        query('ROLLBACK')
+        raise
+
+
+def final_commit_recheck(n, query, pair, hub, pinned, expected=None, paths=None, seconds=COMMIT_SECONDS):
+    active = begin_final_commit_recheck(n, query, pair, hub, pinned, expected, paths, seconds)
+    try:
+        active('COMMIT')
+    except BaseException:
+        query('ROLLBACK')
+        raise
+
+
+@contextlib.contextmanager
+def held_final_commit(n, query, pair, hub, pinned, expected=None, paths=None, seconds=COMMIT_SECONDS):
+    active = begin_final_commit_recheck(n, query, pair, hub, pinned, expected, paths, seconds)
+    try:
+        yield active
+        active('COMMIT')
+    except BaseException:
+        query('ROLLBACK')
+        raise
 
 
 def working_paths_sql(job, paths):
@@ -244,7 +297,7 @@ def digest(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
-def owner_sql(n, pairs, hub):
+def owner_sql(n, pairs, hub, lock=False):
     """Use current scope and continuation authority; require no checkpoint at all."""
     shared = n["N"]
     if hub:
@@ -365,12 +418,13 @@ def owner_sql(n, pairs, hub):
         AND NOT EXISTS(SELECT FROM result_interpretation_recovery_actions r WHERE r.result_attempt_id IN
           (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND r.requested_action='continue_exact_case'
           AND r.state IN ('pending','routing','routed','waiting','blocked'))
-      ORDER BY j.id FOR UPDATE OF j NOWAIT"""
+      ORDER BY j.id{(' FOR UPDATE OF j NOWAIT' if lock else '')}"""
 
 
-def rows_sql(n, pairs, hub, expected=None):
+def rows_sql(n, pairs, hub, expected=None, lock=False):
     prefix = f"WITH chosen(id,signature) AS {n['selection'](pairs)} "
     if hub:
+        suffix = ' FOR SHARE OF h,d,owner,r,s,stop NOWAIT' if lock else ''
         return prefix + """SELECT h.sim_job_id,jsonb_build_object('historicalRaw',to_jsonb(h),
           'case',s.case_slug,'alpha',s.aoa_deg,'stop',stop.proof,
           'terminal',(SELECT jsonb_build_object('sequence',sequence,'signature',content_signature,'stop',report->'stopProof')
@@ -385,7 +439,7 @@ def rows_sql(n, pairs, hub, expected=None):
           JOIN progressive_remote_report_inventories i ON (i.sim_job_id,i.sequence,i.report_content_signature)=(r.sim_job_id,r.sequence,r.content_signature)
           JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=c.id AND stop.engine_job_id=c.id::text
             AND stop.proof_signature=h.stop_signature AND stop.acknowledged_at IS NOT NULL
-          ORDER BY h.sim_job_id,h.point_content_signature FOR SHARE OF h,d,owner,r,s,stop NOWAIT"""
+          ORDER BY h.sim_job_id,h.point_content_signature""" + suffix
     exact = ''
     if expected is not None:
         entries = []
@@ -398,6 +452,7 @@ def rows_sql(n, pairs, hub, expected=None):
                 entries.append(f"('{job}'::uuid,{h['sequence']}::bigint,'{h['point_content_signature']}')")
         require(entries, 'empty historical report selection')
         exact = " AND (e.sim_job_id,e.sequence,e.point_content_signature) IN (VALUES " + ','.join(entries) + ')'
+    suffix = ' FOR SHARE OF a,e,w NOWAIT' if lock else ''
     return prefix + """SELECT a.sim_job_id,jsonb_build_object('attempt',a.id,'result',a.result_id,
           'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
           'point',e.point_content_signature,'seq',e.sequence,'report',w.content_signature,
@@ -415,17 +470,17 @@ def rows_sql(n, pairs, hub, expected=None):
           WHERE NOT EXISTS(SELECT FROM solver_evidence_artifacts f WHERE f.result_attempt_id=a.id AND
             (f.sim_job_id IS DISTINCT FROM a.sim_job_id OR f.engine_job_id IS DISTINCT FROM a.engine_job_id
              OR f.engine_case_slug IS DISTINCT FROM a.engine_case_slug OR f.result_id IS DISTINCT FROM a.result_id))
-          ORDER BY a.sim_job_id,a.id,e.sequence FOR SHARE OF a,e,w NOWAIT"""
+          ORDER BY a.sim_job_id,a.id,e.sequence""" + suffix
 
 
-def snapshot(n, query, pairs, hub, expected=None):
+def snapshot(n, query, pairs, hub, expected=None, lock=False):
     ready = {}
-    for row in query(owner_sql(n, pairs, hub)):
+    for row in query(owner_sql(n, pairs, hub, lock)):
         job, engine, count, promise = row.split("|")
         require(job not in ready, "ambiguous historical owner")
         ready[job] = [engine, int(count), promise, []]
     if ready:
-        for row in query(rows_sql(n, [p for p in pairs if p[0] in ready], hub, expected)):
+        for row in query(rows_sql(n, [p for p in pairs if p[0] in ready], hub, expected, lock)):
             job, item = row.split("|", 1)
             ready[job][3].append(json.loads(item))
     held = {}
@@ -752,26 +807,24 @@ def remote(n, code, dependencies, pairs, hub, plans):
     job, assignment = pair
     result, held = {}, {}
     with n['database'](False) as query:
-        query('BEGIN')
-        try:
-            fence(n, query, pairs, False)
-            transaction, = query('SELECT txid_current()::text')
-            worker, held = snapshot(n, query, pairs, False, hub)
-            if job in worker:
-                require(job not in n['N']['in_use'](n['VOLUME']), 'historical execution in use')
-                proofs = match(job, assignment, hub[job], worker[job])
-                root, sub = n['position'](n['VOLUME'], job)
-                mount = subprocess.check_output(['docker','inspect','--format',
-                    '{{range .Mounts}}{{if eq .Destination "/data/airfoilfoam"}}{{.Source}}{{end}}{{end}}',
-                    'hz-solver2-worker-1'], text=True).strip()
-                require(mount == str(n['VOLUME']), 'historical worker volume changed')
-                # The native child owns execute/publication locks itself. Losing
-                # its observer cannot expose a still-running unlink to a writer.
-                with n['N']['locked'](sub / '.submission.lock'):
-                    require(n['N']['stable_read'](sub / '.submission-accepted.json', job)['state'] == 'accepted', 'acceptance missing')
-                    require(n['N']['stable_read'](sub / '.submission-cancelled.json', job)['state'] == 'cancelled', 'cancellation missing')
-                    authority = digest([BASIS, job, assignment, hub[job], worker[job], dependencies, hashlib.sha256(code.encode()).hexdigest()])
-                    boot = """import json,sys
+        # The worker-side rehearsal is a real read-only snapshot. It must not
+        # hold a database lock while the native verifier hashes the saved case.
+        worker, held = read_only_snapshot(n, query, pairs, False, hub)
+        if job in worker:
+            require(job not in n['N']['in_use'](n['VOLUME']), 'historical execution in use')
+            proofs = match(job, assignment, hub[job], worker[job])
+            root, sub = n['position'](n['VOLUME'], job)
+            mount = subprocess.check_output(['docker','inspect','--format',
+                '{{range .Mounts}}{{if eq .Destination "/data/airfoilfoam"}}{{.Source}}{{end}}{{end}}',
+                'hz-solver2-worker-1'], text=True).strip()
+            require(mount == str(n['VOLUME']), 'historical worker volume changed')
+            # The native child owns execute/publication locks itself. Losing
+            # its observer cannot expose a still-running unlink to a writer.
+            with n['N']['locked'](sub / '.submission.lock'):
+                require(n['N']['stable_read'](sub / '.submission-accepted.json', job)['state'] == 'accepted', 'acceptance missing')
+                require(n['N']['stable_read'](sub / '.submission-cancelled.json', job)['state'] == 'cancelled', 'cancellation missing')
+                authority = digest([BASIS, job, assignment, hub[job], worker[job], dependencies, hashlib.sha256(code.encode()).hexdigest()])
+                boot = """import json,sys
 from pathlib import Path
 sys.path.insert(0,'/app/src')
 q=json.loads(sys.stdin.readline());m={};exec(q['code'],m)
@@ -789,75 +842,68 @@ with m['native_barriers'](Path(q['root']),q['locks']):
  item=m['native'](Path(q['root']),q['engine'],q['proofs'],q['authority'],q['expected'],q['dependencies'],q['locks'],guard,guard_deadline=lambda:lease[0])
  print(json.dumps({'op':'result','result':item}),flush=True)
 """
-                    identities = {name: [st.st_dev, st.st_ino] for name in ('.execute.lock', '.publication.lock')
-                                  for st in [(root / name).lstat()]}
-                    payload = dict(code=code, root='/data/airfoilfoam/jobs/' + job, engine=worker[job][0],
-                                   proofs=proofs, authority=authority, expected=plans[job] if plans is not None else None,
-                                   dependencies=dependencies, locks=identities)
-                    cmd = ['docker', 'exec', '-i', 'hz-solver2-worker-1', 'python', '-IB', '-c', boot]
-                    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-                        try:
-                            proc.stdin.write((encode(payload)+'\n').encode()); proc.stdin.flush()
-                            response = read_line(proc.stdout, time.monotonic()+125)
-                            native_challenge_at = time.monotonic()
-                            active_query = query
-                            if plans is not None:
-                                require(response['op'] == 'plan' and response['plan']['plan'] == plans[job], 'historical plan challenge changed')
-                                source = hub[job][3][0]['historicalRaw']
-                                auth = dict(job=job, assignment=assignment, paths=[r[0] for r in response['plan']['workingFiles']],
-                                            hubAuthority=authority, epoch=n['N']['CURRENT'], generation=n['GENERATION'],
-                                            promise=hub[job][2], solver=source['solver_id'], instance=source['source_instance_id'])
-                                auth_cmd = ['docker','exec','-i','-w','/app','hz-solver2-sweeper-1','node','--import','tsx','--input-type=module','-e',WORKER_AUTHORITY]
-                                checked = subprocess.run(auth_cmd,input=encode(auth),text=True,stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL,timeout=60,check=True)
-                                require(json.loads(checked.stdout) == dict(assignment=assignment,unreferenced=True), 'historical registered owner differs')
-                                recheck(n, query, pair, False, worker, hub)
-                                # All remote/opaque and full-byte reads finished.
-                                # Challenge the *retained* hub transaction now.
-                                hub_challenge_at = time.monotonic()
-                                print(encode(dict(op='commit',job=job,plan=plans[job])), flush=True)
-                                reply = read_line(n['sys'].stdin.buffer, time.monotonic()+15)
-                                require(reply == dict(job=job,plan=plans[job],authorized=True), 'historical hub authority not affirmed')
-                                # Charge the entire hub round trip against its
-                                # gate. No synchronized clocks are required.
-                                left = COMMIT_SECONDS * 2 - (time.monotonic() - hub_challenge_at) - 1
-                                require(left > 0, 'historical hub commit lease expired')
-                                active_query = checked_query(query, min(COMMIT_SECONDS, left))
-                                commit_fence(active_query)
-                                recheck(n, active_query, pair, False, worker, hub)
-                                paths_check = working_paths_sql(job, auth['paths'])
-                                require(active_query(paths_check) == ['f'], 'historical working path acquired a reference')
-                                require(active_query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
+                identities = {name: [st.st_dev, st.st_ino] for name in ('.execute.lock', '.publication.lock')
+                              for st in [(root / name).lstat()]}
+                payload = dict(code=code, root='/data/airfoilfoam/jobs/' + job, engine=worker[job][0],
+                               proofs=proofs, authority=authority, expected=plans[job] if plans is not None else None,
+                               dependencies=dependencies, locks=identities)
+                cmd = ['docker', 'exec', '-i', 'hz-solver2-worker-1', 'python', '-IB', '-c', boot]
+                with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                    try:
+                        proc.stdin.write((encode(payload)+'\n').encode()); proc.stdin.flush()
+                        response = read_line(proc.stdout, time.monotonic()+125)
+                        native_challenge_at = time.monotonic()
+                        authorized = False
+                        if plans is not None:
+                            require(response['op'] == 'plan' and response['plan']['plan'] == plans[job], 'historical plan challenge changed')
+                            source = hub[job][3][0]['historicalRaw']
+                            auth = dict(job=job, assignment=assignment, paths=[r[0] for r in response['plan']['workingFiles']],
+                                        hubAuthority=authority, epoch=n['N']['CURRENT'], generation=n['GENERATION'],
+                                        promise=hub[job][2], solver=source['solver_id'], instance=source['source_instance_id'])
+                            auth_cmd = ['docker','exec','-i','-w','/app','hz-solver2-sweeper-1','node','--import','tsx','--input-type=module','-e',WORKER_AUTHORITY]
+                            checked = subprocess.run(auth_cmd,input=encode(auth),text=True,stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,timeout=60,check=True)
+                            require(json.loads(checked.stdout) == dict(assignment=assignment,unreferenced=True), 'historical registered owner differs')
+                            # The hub has already completed its own short
+                            # revalidation before sending this reply. Repeat
+                            # the exact local claim/pin check immediately before
+                            # the native unlink, after all network and hashing.
+                            print(encode(dict(op='commit',job=job,plan=plans[job])), flush=True)
+                            reply = read_line(n['sys'].stdin.buffer, time.monotonic()+15)
+                            require(reply == dict(job=job,plan=plans[job],authorized=True), 'historical hub authority not affirmed')
+                            left = COMMIT_SECONDS * 2 - (time.monotonic() - native_challenge_at) - 1
+                            require(left > 0, 'historical hub commit lease expired')
+                            with held_final_commit(n, query, pair, False, worker, hub, auth['paths'], min(COMMIT_SECONDS, left)) as active_query:
+                                max_age = active_query.deadline - native_challenge_at
+                                require(max_age > 0, 'historical commit lease expired')
                                 proc.stdin.write((encode(dict(plan=plans[job],authorized=True,
-                                    maxAgeSeconds=active_query.deadline-native_challenge_at))+'\n').encode()); proc.stdin.flush()
+                                    maxAgeSeconds=min(125, max_age)))+'\n').encode()); proc.stdin.flush()
+                                authorized = True
                                 response = read_line(proc.stdout, active_query.deadline)
+                                require(response['op'] == 'result', 'historical native result missing')
+                                item = response['result']
+                                require(proc.wait(timeout=2) == 0, 'historical native verification failed')
+                                require(item['job'] == job and item['authority'] == authority and item['plan'] == digest({k:v for k,v in item.items() if k != 'plan'}),
+                                        'historical native receipt changed')
+                                recheck(n, active_query, pair, False, worker, hub)
+                                value = encode(dict(item, state='complete'))
+                                require("'" not in value, 'invalid historical receipt')
+                                receipt_sql = f"UPDATE sim_jobs SET strip_report=COALESCE(strip_report,'{{}}'::jsonb)||jsonb_build_object('historicalCancelledWorkingFiles','{value}'::jsonb) WHERE id='{job}' RETURNING id"
+                                require(active_query(receipt_sql) == [job], 'historical receipt not recorded')
+                        else:
                             require(response['op'] == 'result', 'historical native result missing')
                             item = response['result']
                             require(proc.wait(timeout=2) == 0, 'historical native verification failed')
-                        finally:
-                            if proc.poll() is None:
-                                proc.kill(); proc.wait(timeout=2)
-                    recheck(n, active_query, pair, False, worker, hub)
-                    if plans is not None:
-                        require(active_query(paths_check) == ['f'], 'historical working path acquired a reference')
-                    require(active_query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
-                    require(item['job'] == job and item['authority'] == authority and item['plan'] == digest({k:v for k,v in item.items() if k != 'plan'}),
-                            'historical native receipt changed')
-                    if plans is not None:
-                        value = encode(dict(item, state='complete'))
-                        require("'" not in value, 'invalid historical receipt')
-                        require(active_query(f"UPDATE sim_jobs SET strip_report=COALESCE(strip_report,'{{}}'::jsonb)||jsonb_build_object('historicalCancelledWorkingFiles','{value}'::jsonb) WHERE id='{job}' RETURNING id") == [job], 'historical receipt not recorded')
-                    active_query('COMMIT' if plans is not None else 'ROLLBACK')
-                    result[job] = [item['plan'], item['bytes'], item['files']]
-            else:
-                query('ROLLBACK')
-        finally:
-            # On refusal, release every key lock; original evidence is retained
-            # even if a duplicate-only intent needs replay after interruption.
-            if not result:
-                query('ROLLBACK')
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill(); proc.wait(timeout=2)
+                require(item['job'] == job and item['authority'] == authority and item['plan'] == digest({k:v for k,v in item.items() if k != 'plan'}),
+                        'historical native receipt changed')
+                if plans is None:
+                    current, changed = read_only_snapshot(n, query, [pair], False, hub)
+                    require(not changed and current == worker, 'historical terminal ownership changed after action')
+                result[job] = [item['plan'], item['bytes'], item['files']]
     print(encode(dict(op='result',result=dict(ok=result,held=held))), flush=True)
-
 
 def controller(n, code, source, values, discard):
     repo = Path(n['__file__']).resolve().parents[2]
@@ -873,56 +919,54 @@ def controller(n, code, source, values, discard):
     for pair in pairs:
         job = pair[0]
         with n['database'](True) as query:
-            query('BEGIN')
-            try:
-                fence(n, query, [pair], True)
-                tx, = query('SELECT txid_current()::text')
-                pinned, held = snapshot(n, query, [pair], True)
-                if pinned:
-                    command = ['docker', 'exec', '-i', '-w', '/app/apps/api', 'app-node-api-1',
-                               'node', '--import', 'tsx', '--input-type=module', '-e', AUTHORITY]
-                    proc = subprocess.run(n['N']['ssh']('airfoils.pro') + [shlex.join(command)], input=encode(pinned),
-                        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=True)
-                    checked = json.loads(proc.stdout)
-                    require(set(checked) == {job} and len(checked[job]) == pinned[job][1], 'historical hub proof incomplete')
-                    hub = json.loads(encode(pinned))
-                    hub[job][3] = checked[job]
-                    recheck(n, query, pair, True, pinned)
-                    boot = source + '\nH={};exec(' + repr(code) + ',H);H["remote"](globals(),' + repr(code) + ',' + repr(dependencies) + ',*json.loads(' + repr(encode([[pair],hub,plans])) + '))\n'
-                    # A framed first line leaves stdin available for the final
-                    # ownership challenge; python '-' would consume it to EOF.
-                    command = 'ionice -c3 nice -n19 ' + shlex.join(['python3','-IB','-c',
-                        "import json,sys;exec(compile(json.loads(sys.stdin.buffer.readline()),'<historical operator>','exec'))"])
-                    with subprocess.Popen(n['N']['ssh']('hz-solver2') + [command],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-                        try:
-                            proc.stdin.write((encode(boot)+'\n').encode()); proc.stdin.flush()
-                            response = read_line(proc.stdout, time.monotonic()+190)
-                            active_query = query
-                            if plans is not None and response.get('op') == 'commit':
-                                require(response == dict(op='commit',job=job,plan=plans[job]), 'historical worker challenge changed')
-                                recheck(n, query, pair, True, pinned)
-                                active_query = checked_query(query, COMMIT_SECONDS * 2)
-                                commit_fence(active_query, True)
-                                recheck(n, active_query, pair, True, pinned)
-                                require(active_query('SELECT txid_current_if_assigned()::text') == [tx], 'lost historical hub ownership')
-                                proc.stdin.write((encode(dict(job=job,plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
-                                response = read_line(proc.stdout, active_query.deadline)
-                            require(response['op'] == 'result', 'historical worker result missing')
-                            out = response['result']
-                            require(plans is None or active_query is not query or not out['ok'], 'historical result bypassed hub authorization')
-                            require(proc.wait(timeout=2) == 0, 'historical worker failed')
-                            recheck(n, active_query, pair, True, pinned)
-                            require(active_query('SELECT txid_current_if_assigned()::text') == [tx], 'lost historical hub ownership')
-                            require(set(out['ok']).isdisjoint(out['held']) and set(out['ok']) | set(out['held']) == {job}, 'historical worker response incomplete')
-                            all_ready.update(out['ok'])
-                            print(encode(out), flush=True)
-                        finally:
-                            if proc.poll() is None:
-                                proc.kill(); proc.wait(timeout=2)
-                else:
-                    print(encode(dict(ok={}, held=held)), flush=True)
-            finally:
-                query('ROLLBACK')
+            # The hub-side rehearsal is also a real read-only snapshot. GCS,
+            # SSH and the worker's full local proof all run after this rollback.
+            pinned, held = read_only_snapshot(n, query, [pair], True)
+            if pinned:
+                command = ['docker', 'exec', '-i', '-w', '/app/apps/api', 'app-node-api-1',
+                           'node', '--import', 'tsx', '--input-type=module', '-e', AUTHORITY]
+                proc = subprocess.run(n['N']['ssh']('airfoils.pro') + [shlex.join(command)], input=encode(pinned),
+                    text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=True)
+                checked = json.loads(proc.stdout)
+                require(set(checked) == {job} and len(checked[job]) == pinned[job][1], 'historical hub proof incomplete')
+                hub = json.loads(encode(pinned))
+                hub[job][3] = checked[job]
+                current, changed = read_only_snapshot(n, query, [pair], True)
+                require(not changed and current == pinned, 'historical terminal ownership changed during hub proof')
+                boot = source + '\nH={};exec(' + repr(code) + ',H);H["remote"](globals(),' + repr(code) + ',' + repr(dependencies) + ',*json.loads(' + repr(encode([[pair],hub,plans])) + '))\n'
+                # A framed first line leaves stdin available for the final
+                # ownership challenge; python '-' would consume it to EOF.
+                command = 'ionice -c3 nice -n19 ' + shlex.join(['python3','-IB','-c',
+                    "import json,sys;exec(compile(json.loads(sys.stdin.buffer.readline()),'<historical operator>','exec'))"])
+                with subprocess.Popen(n['N']['ssh']('hz-solver2') + [command],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                    try:
+                        proc.stdin.write((encode(boot)+'\n').encode()); proc.stdin.flush()
+                        response = read_line(proc.stdout, time.monotonic()+190)
+                        authorized = False
+                        if plans is not None and response.get('op') == 'commit':
+                            require(response == dict(op='commit',job=job,plan=plans[job]), 'historical worker challenge changed')
+                            # The worker has completed all remote/opaque work
+                            # and local hashing before sending this challenge.
+                            # Revalidate the hub claims in a short NOWAIT
+                            # transaction, then release them before replying.
+                            final_commit_recheck(n, query, pair, True, pinned, seconds=COMMIT_SECONDS)
+                            proc.stdin.write((encode(dict(job=job,plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
+                            authorized = True
+                            response = read_line(proc.stdout, time.monotonic()+15)
+                        require(response['op'] == 'result', 'historical worker result missing')
+                        out = response['result']
+                        require(plans is None or authorized, 'historical result bypassed hub authorization')
+                        require(proc.wait(timeout=2) == 0, 'historical worker failed')
+                        current, changed = read_only_snapshot(n, query, [pair], True)
+                        require(not changed and current == pinned, 'historical terminal ownership changed after worker action')
+                        require(set(out['ok']).isdisjoint(out['held']) and set(out['ok']) | set(out['held']) == {job}, 'historical worker response incomplete')
+                        all_ready.update(out['ok'])
+                        print(encode(out), flush=True)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill(); proc.wait(timeout=2)
+            else:
+                print(encode(dict(ok={}, held=held)), flush=True)
     print(encode(dict(count=len(all_ready), mode='historical-working-files',
                       sha=digest([[j,s,all_ready[j][0]] for j,s in pairs if j in all_ready]))), flush=True)

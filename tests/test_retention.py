@@ -7057,6 +7057,64 @@ def historical_database_session(obsolete_attempt_database):
     return connect
 
 
+@pytest.mark.parametrize("hub", [False, True])
+def test_cancelled_historical_read_only_rehearsal_allows_campaign_and_solver_telemetry_updates(
+    obsolete_attempt_database, cancelled_historical_job, historical_database_session, hub,
+):
+    import threading
+    import uuid
+
+    p = cancelled_historical_job
+    h, n, sql = p["h"], p["n"], obsolete_attempt_database
+    campaign, solver = str(uuid.uuid4()), str(uuid.uuid4())
+    sql(f"""INSERT INTO sim_campaigns(id,slug,name,idempotency_key)
+      VALUES('{campaign}','read-only-rehearsal-{campaign}','Read-only rehearsal','{campaign}');
+      INSERT INTO registered_remote_solvers(id,instance_id,instance_name)
+      VALUES('{solver}','read-only-rehearsal-{solver}','Read-only rehearsal');""")
+    try:
+        entered, release = threading.Event(), threading.Event()
+        errors, result = [], []
+        pairs = [[p["job"], p["assignment"]]]
+        assert "FOR UPDATE OF j NOWAIT" not in h["owner_sql"](n, pairs, hub)
+        with historical_database_session() as reader:
+            # The fixture session starts in a transaction. The production helper
+            # owns the repeatable-read, read-only snapshot boundary itself.
+            reader("ROLLBACK")
+            def gated(text):
+                rows = reader(text)
+                if "ORDER BY j.id" in text:
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("read-only rehearsal did not release its gate")
+                return rows
+            def rehearse():
+                try:
+                    result.append(h["read_only_snapshot"](n, gated, pairs, hub))
+                except BaseException as exc:
+                    errors.append(exc)
+            thread = threading.Thread(target=rehearse)
+            thread.start()
+            assert entered.wait(5), "read-only rehearsal did not reach its database snapshot"
+            with historical_database_session() as writer:
+                writer(f"""UPDATE sim_campaigns SET status='attention' WHERE id='{campaign}';
+                  UPDATE registered_remote_solvers SET last_heartbeat_at=clock_timestamp()
+                    WHERE id='{solver}';
+                  COMMIT;""")
+            release.set()
+            thread.join(10)
+        if thread.is_alive():
+            release.set()
+            thread.join(2)
+            raise AssertionError("read-only rehearsal remained open")
+        if errors:
+            raise errors[0]
+        assert result and result[0][0] == {}
+        assert sql(f"SELECT status FROM sim_campaigns WHERE id='{campaign}'") == "attention"
+        assert sql(f"SELECT last_heartbeat_at IS NOT NULL FROM registered_remote_solvers WHERE id='{solver}'") == "t"
+    finally:
+        sql(f"DELETE FROM registered_remote_solvers WHERE id='{solver}'; DELETE FROM sim_campaigns WHERE id='{campaign}';")
+
+
 @pytest.mark.parametrize('hub', [False, True])
 def test_cancelled_historical_exact_key_locks_allow_unrelated_writer(
     obsolete_attempt_peer, cancelled_historical_job, historical_database_session, hub,
