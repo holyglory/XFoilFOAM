@@ -1,11 +1,14 @@
 /** Manual entry point. Production uses the same safety checks as the remote sweeper. */
 import { createClient } from "@aerodb/db";
 import { retireClosedWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
+import { retireLegacyClosedRansJob } from "./legacy-closed-rans-retirement";
 import { FileRetentionHold } from "./retention-files";
 import { channel } from "node:diagnostics_channel";
 import { ArchiveAdmissionBusy } from "./registered-retention-owner";
 
 const [mode, job, plan, ...other] = process.argv.slice(2);
+const legacyAction = /^--legacy-rans-(preview|prepare|apply|recover)$/.exec(mode ?? "")?.[1] as
+  "preview" | "prepare" | "apply" | "recover" | undefined;
 const empty = mode === "--unstarted-preview" || mode === "--unstarted-apply";
 if (empty) {
   if (other.length || plan !== undefined || !job || (job !== "batch" && !/^[a-f0-9-]{36}$/.test(job)))
@@ -24,11 +27,13 @@ if (empty) {
     process.exitCode = 1;
   } finally { await client.sql.end(); }
 } else {
-if (!job || !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "") ||
-    other.length || (mode === "--preview" ? plan !== undefined : !/^[0-9a-f]{64}$/.test(plan ?? ""))) {
-  throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN");
+if (!job || (!legacyAction && !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "")) ||
+    other.length || (mode === "--preview" || legacyAction === "preview" || legacyAction === "prepare"
+      ? plan !== undefined : !/^[0-9a-f]{64}$/.test(plan ?? ""))) {
+  throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN | --legacy-rans-preview/--legacy-rans-prepare UUID | --legacy-rans-apply/--legacy-rans-recover UUID PLAN");
 }
-const action = mode === "--preview" ? "preview" : mode === "--recover" ? "recover" : "apply";
+const ordinaryAction = mode === "--preview" ? "preview" : mode === "--recover" ? "recover" : "apply";
+const action = legacyAction ?? ordinaryAction;
 const client = createClient({ max: 2, connection: { application_name: "closed-worker-retirement",
   ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } });
 // Only retain fixed categories. Never retain signed URLs, stack traces or request objects.
@@ -51,8 +56,11 @@ const requestChannel = channel("undici:request:create"), headerChannel = channel
 requestChannel.subscribe(onRequest);
 headerChannel.subscribe(onResponse);
 try {
-  const receipt = await retireClosedWorkerJob(client.db, job, {
-    action, ...(mode === "--release" ? { ordinaryPlan: plan } : { plan }),
+  const receipt = legacyAction ? await retireLegacyClosedRansJob(client.db,job,{
+    action:legacyAction,plan,volume:process.env.MEDIA_DIR ?? "/data/airfoilfoam",
+    timeoutMs:60_000,signal:AbortSignal.timeout(30 * 60_000),
+  }) : await retireClosedWorkerJob(client.db, job, {
+    action:ordinaryAction, ...(mode === "--release" ? { ordinaryPlan: plan } : { plan }),
     volume: process.env.MEDIA_DIR ?? "/data/airfoilfoam",
     timeoutMs: 60_000, signal: AbortSignal.timeout(30 * 60_000),
   });

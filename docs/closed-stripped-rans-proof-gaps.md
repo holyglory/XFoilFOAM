@@ -48,3 +48,64 @@ Run the existing governed `original-media-custody` graph's `retirement-compat`,
 changed-generation, corrupt/missing archive, original-media and owner refusal
 cases run alongside these regressions. These are isolated fixture boundaries,
 not evidence that the production cohort is deletable.
+
+## Explicit adoption of fully accepted RANS survivors
+
+The manual `retire-worker-job` entry point has a separate legacy path. It is not
+called by retention ticks, automatic selection, or ordinary retirement. The
+ordinary refusal above remains in force. No production cohort is admitted by
+its old timestamp, report, byte counts, marker path, or scan reason.
+
+Use the existing registered worker environment and one exact job UUID:
+
+```sh
+pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-preview UUID
+pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-prepare UUID
+pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-apply UUID PLAN
+pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-recover UUID PLAN
+```
+
+Preview performs no uploads or local writes. Preparation is optional when every
+original already has custody. It uses the existing create-only original-media
+upload gate, at most eight originals and the existing byte budget per invocation;
+a budget hold leaves completed uploads acknowledged without granting retirement.
+Repeat preparation explicitly, then obtain a successful preview. Apply requires
+the exact preview plan and repeats archive restoration, scientific comparison,
+original-media challenges, and current owner/checkpoint checks.
+
+The first supported scope is an ingested, locally cancelled, engine-completed
+registered execution with a cancelled/expired local promise: every attempt must
+be current, accepted, converged steady RANS, with no error or stall, exact archive
+and retained-hub receipts, and all eight original PNG fields. The existing
+delivery, ingestion, child-job, checkpoint, continuation, repair, recovery,
+reference and quarantine holds still apply. Mixed, failed, URANS, historical-raw,
+or ambiguous inventories remain held. The bounded implementation permits up to
+32 such attempts; the focused fixtures exercise two and eight.
+
+The native reader inventories actual survivors under the execution and
+publication locks. It authenticates every manifest and reclaim ledger, matches
+the complete native scientific points with their signed identities, and restores
+every pinned archive through the existing all-member verifier. Remaining solver
+files must match exact bytes at the versioned generator's archive paths,
+including pressure-initialization dictionaries and originals. A scratch basename
+never grants custody. Distinct old scaled PNGs without exact archive coverage
+hold the whole directory in place; they are neither discarded nor treated as
+original-media receipts. Unknown files, links and shared files also hold it.
+
+Authorization is stored only under `strip_report.legacyClosedRansRetirement`.
+It retains the original report and exact timestamp, a distinct
+`legacy-closed-rans-inventory`, native owner, archive readback identity and
+original-media receipts. Existing report keys and `stripped_at` are preserved.
+Neither ordinary completion/read receipts nor a missing `.stripped.json` are
+created or relabelled. Short commit/removal transactions use target row locks,
+not table locks, and perform no remote reads.
+
+Removal uses the existing external submission fence, atomic detach and crash
+journal. Recovery can finish only the exact authorized detached tree. If a crash
+occurred before detach, recovery refuses; a fresh preview and apply must reprove
+the still-present tree. A new or changed file in a detached tree blocks recovery.
+
+The existing governed `original-media-custody` graph covers this path through
+`retirement-compat`, `native-originals` and `types`. Its fixture boundaries do
+not establish that any production job is eligible; deployment and operational
+application remain separate actions.

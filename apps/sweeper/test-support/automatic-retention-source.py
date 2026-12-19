@@ -25,6 +25,90 @@ def write(path, data):
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
+if action == "legacy-bind":
+    signed = json.load(sys.stdin)
+    for index, value in enumerate(signed):
+        result = reclaim_brokered_remote_evidence(root, case / f"a{index}/evidence", BrokeredRemoteEvidenceReclaim(
+            job_id=job, case_slug="foil", evidence_base=f"a{index}/evidence",
+            receipt=value["receipt"], receipt_hmac=value["receiptHmac"]))
+        assert result.state in {"complete", "no_local_bytes"}
+    print(json.dumps({"bound": len(signed)}))
+    sys.exit(0)
+
+if action == "legacy-create":
+    import struct
+    import zlib
+    count = int(sys.argv[4])
+    assert count in (2, 8)
+    def png(color):
+        def chunk(name, body):
+            value = name + body
+            return struct.pack(">I", len(body)) + value + struct.pack(">I", zlib.crc32(value))
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress((b"\x00" + bytes([color, 0, 0]) * 2) * 2)) + chunk(b"IEND", b""))
+    for name in (".execute.lock", ".publication.lock"):
+        write(root / name, b"")
+    write(root / "request.json", json.dumps({"execution_id":job}).encode())
+    fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
+              "pressure", "pressure_coefficient", "velocity_magnitude")
+    attempts, remotes, originals = [], [], []
+    for index in range(count):
+        evidence = case / f"a{index}/evidence"
+        archived = {"openfoam/system/controlDict": b"application simpleFoam;",
+                    "openfoam/constant/polyMesh/points": b"retained shared mesh",
+                    "openfoam/logs/foil/pressure-initialization.json": b'{"initialized":true}',
+                    f"openfoam/pressure_initialization/foil/attempt-{index:032x}/original/0/T": b"original temperature"}
+        for name, body in archived.items():
+            write(evidence / name, body)
+        write(case / "system/controlDict", archived["openfoam/system/controlDict"])
+        write(case / "constant/polyMesh/points", archived["openfoam/constant/polyMesh/points"])
+        write(case / "pressure-initialization.json", archived["openfoam/logs/foil/pressure-initialization.json"])
+        write(case / f"pressure_initialization/attempt-{index:032x}/original/0/T", b"original temperature")
+        images = {}
+        for number, field in enumerate(fields):
+            body = png(index * 8 + number + 1)
+            name = f"a{index}/images/{field}.png"
+            write(case / name, body)
+            images[field] = name
+            originals.append({"path": f"cases/foil/{name}", "sha256":sha(body), "byteSize":len(body),
+                              "field":field,"index":index})
+        manifest = {"schemaVersion":2,"methodKey":"openfoam.rans","unsteady":False,"aoaDeg":index,
+                    "casePath":str(case),"postPath":str(case),"bundleExcludes":["frames"],
+                    "media":{"instantaneous":images,"mean":{},"video":{}},
+                    "files":[{"path":name,"byteSize":len(body),"sha256":sha(body)} for name,body in archived.items()]}
+        raw = json.dumps(manifest,sort_keys=True).encode()
+        write(evidence / "evidence_manifest.json", raw)
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload,mode="w") as tar:
+            for name, body in {"evidence_manifest.json":raw,**archived}.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                tar.addfile(info,io.BytesIO(body))
+        tar_bytes = payload.getvalue()
+        compressed = zstandard.ZstdCompressor(level=10).compress(tar_bytes)
+        write(evidence / "engine_evidence.tar.zst", compressed)
+        write(volume / f"{job}-a{index}.tar.zst", compressed)
+        checksum = google_crc32c.Checksum(compressed)
+        remotes.append({"bucket":"fixture-archive","objectKey":f"archives/{index}","generation":"18446744073709551614",
+            "crc32c":base64.b64encode(checksum.digest()).decode(),"storedSha256":sha(compressed),"storedByteSize":len(compressed),
+            "tarSha256":sha(tar_bytes),"tarByteSize":len(tar_bytes),"manifestSha256":sha(raw),"manifestByteSize":len(raw),
+            "zstdLevel":10,"bundledFileCount":len(archived)})
+        artifacts = [{"kind":"manifest","path":f"a{index}/evidence/evidence_manifest.json","sha256":sha(raw),"byte_size":len(raw)},
+                     {"kind":"engine_bundle","path":f"a{index}/evidence/engine_evidence.tar.zst","sha256":sha(compressed),"byte_size":len(compressed)}]
+        attempts.append({"case_slug":"foil","aoa_deg":index,"cl":0.43,"cd":0.018,"cm":-0.03,"method_key":"openfoam.rans",
+            "unsteady":False,"converged":True,"error":None,"images":images,"mean_images":{},"video":{},"evidence_artifacts":artifacts})
+    write(root / "result.json",json.dumps({"job_id":job,"state":"completed","polars":[{"chord":1,"speed":30,
+        "reynolds":2000000,"mach":0.1,"points":attempts,"attempts":attempts}]}).encode())
+    write(root / "status.json",json.dumps({"job_id":job,"state":"completed","phase":"completed","completed_cases":count,
+        "total_cases":count,"active_pids":[],"active_solver":None,"active_case_slug":None,"cpu_tokens_held":0,"cpu_tokens_waiting":0}).encode())
+    fence = volume / "submissions" / job
+    write(fence / ".submission.lock",b"")
+    for state in ("accepted","dispatching"):
+        write(fence / f".submission-{state}.json",json.dumps({"version":1,"job_id":job,"state":state,
+            "recorded_at":"2025-01-01T00:00:00Z","request_sha256":sha((root/"request.json").read_bytes())}).encode())
+    print(json.dumps({"remotes":remotes,"originals":originals}))
+    sys.exit(0)
+
 if action == "bind":
     signed = json.load(sys.stdin)
     result = reclaim_brokered_remote_evidence(root, evidence, BrokeredRemoteEvidenceReclaim(

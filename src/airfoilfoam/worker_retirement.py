@@ -224,6 +224,9 @@ def _originals(root, rows, declared, media_files):
 
 def _scientific(root, packet):
     """The ordinary replay authenticates manifests, solver paths and all signed point receipts."""
+    if packet.get("kind") == "legacy-closed-rans-retirement":
+        from .legacy_closed_rans import verify
+        return verify(root, packet)
     proofs = packet["manifests"]
     reads = packet["readbacks"]
     require(isinstance(proofs, list) and 1 <= len(proofs) == len(reads) <= 256, "incomplete source list")
@@ -461,7 +464,10 @@ def _entries(root, *, detached=False, copies=None):
                         key.append(os.readlink(child.path))
                     else:
                         require(stat.S_ISREG(st.st_mode), "unexpected special file")
-                        if prefix and not prefix.startswith("continuation-metadata/"):
+                        if not detached and copies is not None and "legacyFiles" in copies:
+                            require(_restored_extra(child, path, st, copies["legacyFiles"]),
+                                    "unverified legacy file before detach")
+                        elif prefix and not prefix.startswith("continuation-metadata/"):
                             # After detach every surviving entry must still be a
                             # member of the exact digest set sealed before rename.
                             require(detached or child.name in _SCRATCH or re.fullmatch(r"log\.a[0-9]+", child.name) or
@@ -483,6 +489,22 @@ def _seal(job, owner, ordinary, fence, files, allocated, records):
     body = _encode([1, job, owner, ordinary, fence, files, allocated]) + b"\n" + b"".join(sorted(records))
     return {"version": 1, "job": job, "plan": hashlib.sha256(body).hexdigest(),
             "files": files, "allocatedBytes": allocated, "status": "planned"}, body
+
+
+def _authority(packet):
+    if packet.get("kind") == "legacy-closed-rans-retirement":
+        adoption = packet["adoption"]
+        require("ordinaryPlan" not in packet and isinstance(adoption, dict) and
+                set(adoption) == {"inventorySha256", "scientificSha256", "originalStripSha256", "strippedAt"} and
+                all(isinstance(adoption[k], str) and _SHA.fullmatch(adoption[k]) for k in
+                    ("inventorySha256", "scientificSha256", "originalStripSha256")) and
+                isinstance(adoption["strippedAt"], str) and bool(adoption["strippedAt"]),
+                "invalid distinct legacy adoption authority")
+        return {"kind": "legacy-closed-rans-retirement", **adoption}
+    require("kind" not in packet and "adoption" not in packet and
+            isinstance(packet.get("ordinaryPlan"), str) and _SHA.fullmatch(packet["ordinaryPlan"]),
+            "missing completed file plan")
+    return packet["ordinaryPlan"]
 
 
 def _publish_journal(path, body):
@@ -529,7 +551,7 @@ def _finish(root, staged, journal, packet, fence):
     require(not os.path.lexists(root) and inode(root.parent) == packet["owner"]["jobs"], "execution returned")
     if os.path.lexists(staged):
         records, files, size = _read_journal(journal, packet["plan"], root.name, packet["owner"],
-                                             packet["ordinaryPlan"], fence)
+                                             _authority(packet), fence)
         require(files == packet["files"] and size == packet["allocatedBytes"] and
                 staged.resolve(strict=True) == staged and staged.is_dir() and
                 inode(staged) == packet["owner"]["job"], "detached owner changed")
@@ -539,7 +561,7 @@ def _finish(root, staged, journal, packet, fence):
         shutil.rmtree(staged)
         _sync(staged.parent)
     if os.path.lexists(journal):
-        _read_journal(journal, packet["plan"], root.name, packet["owner"], packet["ordinaryPlan"], fence)
+        _read_journal(journal, packet["plan"], root.name, packet["owner"], _authority(packet), fence)
         journal.unlink()
         _sync(journal.parent)
     require(not any(os.path.lexists(p) for p in (root, staged, journal)) and
@@ -554,8 +576,9 @@ def retire(volume, packet):
     action = packet["action"]
     plan = packet.get("plan")
     owner = packet["owner"]
+    authority = _authority(packet)
     require(action in ("preview", "apply", "recover") and _UUID.fullmatch(job) and
-            _SHA.fullmatch(packet["ordinaryPlan"]) and owner and
+            owner and
             (plan is None if action == "preview" else _SHA.fullmatch(plan)),
             "invalid retirement scope")
     root = volume / "jobs" / job
@@ -576,20 +599,21 @@ def retire(volume, packet):
             # requires a fresh authenticated preview, including remote restores.
             require(not os.path.lexists(root), "retirement requires fresh verification")
             return _finish(root, staged, journal, packet, fence)
-        require(root.resolve(strict=True) == root and root.is_dir() and set(os.listdir(root)) <= _ROOT,
+        allowed_root = _ROOT | {".stripped.json"} if packet.get("kind") == "legacy-closed-rans-retirement" else _ROOT
+        require(root.resolve(strict=True) == root and root.is_dir() and set(os.listdir(root)) <= allowed_root,
                 "unclassified job content")
         with named_owner(root, owner, True), _lock(root / ".publication.lock"):
             copies = _scientific(root, packet)
             records, files, size = _entries(root, copies=copies)
             if copies and "mediaAuthority" in copies:
                 records.add(copies["mediaAuthority"])
-            result, body = _seal(job, owner, packet["ordinaryPlan"], fence, files, size, records)
+            result, body = _seal(job, owner, authority, fence, files, size, records)
             require(inode(root) == owner["job"] and inode(root / ".execute.lock") == owner["lock"] and
                     inode(root.parent) == owner["jobs"] and _fence(submission, job, allowed) == fence,
                     "retirement owner changed")
             published = os.path.lexists(journal)
             if published:
-                _read_journal(journal, result["plan"], job, owner, packet["ordinaryPlan"], fence)
+                _read_journal(journal, result["plan"], job, owner, authority, fence)
             if action == "preview":
                 return result
             require(plan == result["plan"], "working files changed after verification")

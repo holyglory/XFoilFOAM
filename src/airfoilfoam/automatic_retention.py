@@ -272,6 +272,11 @@ def main():
         if action == "restore":
             with named_owner(root, packet["owner"], False):
                 result = restore_archive(root, packet, stream)
+        elif action == "legacy-rans-inventory":
+            from .legacy_closed_rans import inventory
+            from .worker_retirement import _lock
+            with named_owner(root, packet.get("owner"), True) as scope, _lock(root / ".publication.lock"):
+                result = {**inventory(root, packet["manifests"]), "nativeOwner": scope}
         elif action == "progressive":
             result = plan_or_apply(root, packet)
         elif action == "discard":

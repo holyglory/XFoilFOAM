@@ -126,7 +126,7 @@ function authentic(value: Receipt, job: string) {
 }
 
 // Never inherit the database URL, the registered hub token or cloud credentials in the remover.
-async function callNative(
+export async function callNative(
   options: Pick<Options, "signal" | "volume">,
   packet: unknown,
 ): Promise<unknown> {
@@ -197,12 +197,34 @@ const ordinaryEligible = sql`((j.status='cancelled' AND j.engine_state='failed')
     AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())`;
 const eligible = sql`${ordinaryEligible} AND j.strip_report ? 'closedWorkingFileRead'`;
 
+// Explicit legacy adoption is a different authority. Never admit it to the
+// ordinary selector or manufacture an ordinary completion/read receipt.
+const legacyRansEligible = sql`j.status='cancelled' AND j.engine_state='completed'
+    AND j.engine_job_id=j.id::text AND j."ingestedAt" IS NOT NULL AND j.stripped_at IS NOT NULL
+    AND j.request_payload->>'remoteSolver'='true' AND j.request_payload ? 'remoteProgressiveExecution'
+    AND jsonb_typeof(j.strip_report)='object'
+    AND j.strip_report->'no_op'='false'::jsonb AND j.strip_report->'kept_case_state'='false'::jsonb
+    AND j.strip_report->>'marker_path' LIKE '%/jobs/'||j.id::text||'/.stripped.json'
+    AND NOT (j.strip_report ?| ARRAY['closedProgressiveFiles','closedWorkingFileRead',
+      'closedWorkingFileReverification','workerRetirement','closedProgressiveSiblingFiles',
+      'closedProcessorFileRead','historicalRawFiles','terminalRanks','postCloseRanks'])
+    AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())`;
+
+export type LegacyClosedRansState = {
+  originalStrip: { strippedAt: string; report: Record<string, unknown> };
+  assignment: string;
+  binding: string;
+  media: WorkerRetirementMediaRow[];
+  retirement: unknown;
+};
+
 // Use exact engine ids and signatures. A queue state, a count of points or an old disk receipt cannot
 // grant authority. The outer job lock and attempt locks protect the final compare-and-swap.
 async function readState(
   db: DB,
   job: string,
   locked = false,
+  legacy = false,
 ): Promise<RecordState> {
   if (locked) {
     await db.execute(
@@ -233,8 +255,11 @@ async function readState(
       LEFT JOIN progressive_worker_archive_reclaims r USING(sim_job_id,point_content_signature)
       WHERE ar.sim_job_id=${job}::uuid
     ) SELECT j.strip_report->'closedProgressiveFiles' AS saved,
-      j.strip_report->'closedWorkingFileRead' AS indexed,j.strip_report->'workerRetirement' AS retirement,
+      j.strip_report->'closedWorkingFileRead' AS indexed,
+      j.strip_report->${legacy ? 'legacyClosedRansRetirement' : 'workerRetirement'}::text AS retirement,
       j.strip_report->'closedWorkingFileReverification' AS reverification,
+      ${legacy ? sql`jsonb_build_object('strippedAt',j.stripped_at::text,'report',j.strip_report-'legacyClosedRansRetirement') AS "originalStrip",
+        j.request_payload#>>'{remoteProgressiveExecution,contentSignature}' AS assignment,` : sql``}
       COALESCE((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM result_media m WHERE ${mediaScope}),'[]'::jsonb) AS media,
       encode(sha256(convert_to((jsonb_build_array(j.request_payload,p.id,p.status,s.instance_id,p.registered_solver_id,
         s.upstream_base_url,(SELECT jsonb_agg(to_jsonb(o) ORDER BY o.id) FROM owned o),
@@ -255,8 +280,21 @@ async function readState(
     JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
     JOIN sync_api_settings s ON s.id=1 AND p.registered_solver_id=s.remote_solver_registered_id
       AND s.upstream_base_url=p.source_base_url AND j.request_payload->>'upstreamBaseUrl'=s.upstream_base_url
-    WHERE j.id=${job}::uuid AND ${eligible} AND p.status IN ('cancelled','expired')
+    WHERE j.id=${job}::uuid AND ${legacy ? legacyRansEligible : eligible} AND p.status IN ('cancelled','expired')
       AND NOT s.remote_solver_transfer_paused
+      ${legacy ? sql`AND EXISTS(SELECT FROM owned)
+        AND NOT EXISTS(SELECT FROM result_media_storage_bindings b JOIN result_media m ON m.id=b.result_media_id WHERE ${mediaScope})
+        AND NOT EXISTS(SELECT FROM result_media_storage_uploads u JOIN result_media m ON m.id=u.result_media_id WHERE ${mediaScope})
+        AND NOT EXISTS(SELECT FROM owned a WHERE a.regime IS DISTINCT FROM 'rans' OR a.status IS DISTINCT FROM 'done'
+          OR NOT EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id
+            AND c.result_id=a.result_id AND c.state='accepted')
+          OR (SELECT count(*) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8
+          OR (SELECT count(DISTINCT m.field) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8)
+        AND NOT EXISTS(SELECT FROM result_media m WHERE ${mediaScope} AND
+          (m.kind IS DISTINCT FROM 'image' OR m.role IS DISTINCT FROM 'instantaneous'
+           OR m.mime_type IS DISTINCT FROM 'image/png' OR m.storage_key LIKE '%/scaled_media/%'
+           OR m.field IS NULL OR m.field NOT IN ('vorticity','turbulent_viscosity','turbulent_kinetic_energy','velocity_x',
+             'velocity_y','pressure','pressure_coefficient','velocity_magnitude')))` : sql``}
       AND NOT EXISTS(SELECT FROM owned a WHERE a.sim_job_id IS DISTINCT FROM j.id
         OR a.engine_job_id IS DISTINCT FROM j.engine_job_id
         OR (a.regime IS DISTINCT FROM 'urans' AND NOT (a.regime IS NOT DISTINCT FROM 'rans'
@@ -298,7 +336,7 @@ async function readState(
       AND NOT EXISTS(SELECT FROM result_media m WHERE ${mediaScope} AND NOT EXISTS
         (SELECT FROM owned a WHERE a.id=m.result_attempt_id AND a.result_id=m.result_id))
       AND (NOT ${hasMedia} OR (j.engine_state='completed'
-        AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$'
+        AND (${legacy} OR j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$')
         AND EXISTS(SELECT FROM owned WHERE status='done')
         AND NOT EXISTS(SELECT FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)
           AND raw.status='failed' AND to_jsonb(raw)->>'valid_for_polar' IS DISTINCT FROM 'false')
@@ -319,6 +357,10 @@ async function readState(
         AND NOT EXISTS(SELECT FROM legacy_urans_archive_gap_recovery_actions r WHERE r.result_attempt_id IN (SELECT id FROM owned)
           AND r.state IN ('pending','routing'))
         AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans r WHERE r.parent_job_id=j.id)))`);
+  if (legacy) {
+    if (!row || !sha.test(row.binding)) throw Error("No settled legacy RANS adoption authority");
+    return row;
+  }
   if (
     !row ||
     !sha.test(row.binding) ||
@@ -392,6 +434,52 @@ function binding({ saved, indexed, binding, reverification }: RecordState) {
       }),
     )
     .digest("hex");
+}
+
+/** Target row and FK-parent locks only. No relation-wide locks or remote IO. */
+export async function readLegacyClosedRansState(db: DB, job: string, locked = false): Promise<LegacyClosedRansState> {
+  if (locked) {
+    await readState(db, job, true, true);
+    await db.execute(sql`SELECT id FROM sync_api_settings WHERE id=1 FOR SHARE NOWAIT`);
+    await db.execute(sql`SELECT id FROM sync_sweep_promises WHERE id::text IN
+      (SELECT request_payload->>'syncPromiseId' FROM sim_jobs WHERE id=${job}::uuid) FOR UPDATE NOWAIT`);
+    for (const table of ["progressive_worker_reports", "progressive_worker_evidence_attempts",
+      "progressive_worker_archive_receipts", "progressive_worker_archive_reclaims", "progressive_worker_hub_receipts",
+      "progressive_worker_evidence_delivery_claims", "progressive_cfd_attempts", "progressive_historical_raw_archives"])
+      await db.execute(sql`SELECT 1 FROM ${sql.identifier(table)} WHERE sim_job_id=${job}::uuid FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT id FROM sim_jobs WHERE parent_job_id=${job}::uuid
+      OR request_payload#>>'{engineRequest,continue_from,engine_job_id}'=${job} FOR UPDATE NOWAIT`);
+    for (const table of ["solver_evidence_artifacts", "result_media_repairs", "result_interpretation_recovery_actions",
+      "legacy_urans_archive_gap_recovery_actions"])
+      await db.execute(sql`SELECT 1 FROM ${sql.identifier(table)} WHERE result_attempt_id IN
+        (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT id FROM field_render_cache WHERE result_id IN
+      (SELECT result_id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT id FROM remote_asset_references WHERE result_attempt_id IN
+      (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job})
+      OR local_storage_key LIKE ${`jobs/${job}/%`} OR cached_storage_key LIKE ${`jobs/${job}/%`} FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT 1 FROM progressive_cfd_budget_extensions WHERE source_result_attempt_id IN
+      (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT 1 FROM progressive_cfd_evidence WHERE result_attempt_id IN
+      (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT 1 FROM sim_urans_requests WHERE continue_from_result_id IN
+      (SELECT result_id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT 1 FROM sim_precalc_obligation_attempts WHERE result_attempt_id IN
+      (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT 1 FROM sim_precalc_obligations WHERE id IN (SELECT obligation_id FROM sim_precalc_obligation_attempts
+      WHERE result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job})) FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT 1 FROM sim_urans_verify_queue WHERE latest_result_attempt_id IN
+      (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job}) FOR UPDATE NOWAIT`);
+    for (const table of ["solver_evidence_incomplete_quarantines", "solver_evidence_orphan_quarantines"])
+      await db.execute(sql`SELECT 1 FROM ${sql.identifier(table)} WHERE engine_job_id=${job} FOR UPDATE NOWAIT`);
+    await db.execute(sql`SELECT 1 FROM progressive_cfd_recovery_plans WHERE parent_job_id=${job}::uuid FOR UPDATE NOWAIT`);
+  }
+  const raw = await readState(db, job, false, true) as unknown as LegacyClosedRansState;
+  if (!raw.originalStrip || !raw.originalStrip.strippedAt || !raw.originalStrip.report ||
+      !sha.test(raw.assignment) || raw.media.length < 8 || raw.media.length > 256)
+    throw Error("No settled legacy RANS adoption authority");
+  return {originalStrip:raw.originalStrip,assignment:raw.assignment,binding:raw.binding,
+    media:raw.media,retirement:raw.retirement};
 }
 
 async function released(
