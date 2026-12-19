@@ -36,6 +36,19 @@ equal or precede the registered sequence. HZ registration and upstream identity
 must match the signed assignment. Children, media, active claims, quarantine,
 conflicts, missing custody, and changed ownership block the operation.
 
+Worker-side historical aliases have one additional exact class. Every linked
+`remote_asset_references` row must be an uncached `evidence_artifact` reference
+for the matching local engine bundle and attempt, with `application/zstd`, the
+signed result and artifact IDs, the actual SHA/byte size, and exactly the
+metadata keys `bucket`, `crc32c`, `source`, `authMode`, `objectKey`,
+`generation`, `hubBaseUrl`, `brokeredUploadId`, and `registeredSolverId`.
+The row's download URL and metadata are checked against the signed receipt and
+the fresh GCS generation read; duplicate or path-only aliases reject the job.
+The worker promise must be expired with its expiry timestamp settled. A pending
+archive reclaim is eligible only after this complete proof and the final locked
+postproof; its acknowledgement is atomic with the worker retirement record, and
+the reference rows are never removed or edited.
+
 Alongside the usual completed native-reclaim ACK directories, exactly one to
 three evidence folders may retain `engine_evidence.tar.zst`,
 `evidence_manifest.json`, `openfoam`, and `time_directories`. Each archive streams

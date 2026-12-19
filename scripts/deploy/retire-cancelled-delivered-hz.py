@@ -401,13 +401,35 @@ def points_sql(pairs, hub):
         SELECT a.sim_job_id,jsonb_build_object('remote',a.id,'rid',a.result_id,'seq',h.sequence,
             'point',h.point_content_signature,'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
             'id',h.receipt->>'resultAttemptId','upload',l.brokered_upload_id,
-            'receipt',l.receipt->'receipt','hmac',l.receipt->>'receiptHmac')
+            'receipt',l.receipt->'receipt','hmac',l.receipt->>'receiptHmac',
+            'refs',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id',ref.id,'localKind',ref.local_kind,'localRowId',ref.local_row_id,
+                'localStorageKey',ref.local_storage_key,'resultId',ref.result_id,
+                'resultAttemptId',ref.result_attempt_id,'sourceInstanceId',ref.source_instance_id,
+                'remoteResultId',ref.remote_result_id,'remoteArtifactId',ref.remote_artifact_id,
+                'remoteDownloadUrl',ref.remote_download_url,'remoteRenderUrl',ref.remote_render_url,
+                'sha256',ref.sha256,'byteSize',ref.byte_size,'mimeType',ref.mime_type,
+                'availability',ref.availability,'cachedStorageKey',ref.cached_storage_key,
+                'metadata',ref.metadata) ORDER BY ref.id)
+              FROM remote_asset_references ref
+              WHERE ref.result_attempt_id=a.id OR ref.result_id=a.result_id), '[]'::jsonb),
+            'bundles',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id',bundle.id,'kind',bundle.kind,'storageKey',bundle.storage_key,
+                'mimeType',bundle.mime_type,'sha256',bundle.sha256,'byteSize',bundle.byte_size)
+                ORDER BY bundle.id)
+              FROM solver_evidence_artifacts bundle
+              WHERE bundle.result_attempt_id=a.id AND bundle.result_id=a.result_id
+                AND bundle.kind='engine_bundle'), '[]'::jsonb),
+            'reclaim',jsonb_build_object('completedAt',t.completed_at,
+                'claimToken',t.claim_token,'claimExpiresAt',t.claim_expires_at,
+                'reclaimedBytes',t.reclaimed_bytes))
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_archive_receipts l ON l.sim_job_id=c.id AND l.point_content_signature=h.point_content_signature
         JOIN progressive_worker_archive_reclaims t ON t.sim_job_id=c.id AND t.point_content_signature=h.point_content_signature
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence=h.sequence
-        WHERE t.completed_at IS NOT NULL AND h.delivered_at IS NOT NULL AND l.received_at IS NOT NULL
+        WHERE (t.claim_token IS NULL OR t.claim_expires_at<=clock_timestamp())
+            AND h.delivered_at IS NOT NULL AND l.received_at IS NOT NULL
             AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
             AND w.content_signature=l.receipt#>>'{receipt,source,progressiveEvidence,reportContentSignature}'
         ORDER BY a.sim_job_id,a.id FOR SHARE OF a,h,l,t NOWAIT"""

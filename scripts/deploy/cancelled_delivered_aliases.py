@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess
@@ -31,17 +32,23 @@ def owner_sql(n, pairs, hub):
           AND j.completed_cases=(SELECT count(DISTINCT result_attempt_id) FROM progressive_remote_evidence_receipts x WHERE x.sim_job_id=j.id)
           AND j.completed_cases=(SELECT count(*) FROM sync_brokered_evidence_uploads x WHERE x.engine_job_id=j.id::text)
           AND NOT EXISTS(SELECT FROM progressive_remote_diagnostic_receipts x WHERE x.sim_job_id=j.id)''')
+    else:
+        old_reclaim = '''AND NOT EXISTS (SELECT FROM progressive_worker_archive_reclaims t WHERE t.sim_job_id=j.id AND
+                (t.completed_at IS NULL OR t.claim_expires_at>now()))'''
+        require(sql.count(old_reclaim) == 1, 'historical alias reclaim guard changed')
+        sql = sql.replace(old_reclaim, '''AND NOT EXISTS (SELECT FROM progressive_worker_archive_reclaims t WHERE t.sim_job_id=j.id
+                AND t.claim_token IS NOT NULL AND t.claim_expires_at>now())''')
     suffix = 'ORDER BY j.id FOR UPDATE OF j SKIP LOCKED'
     require(sql.endswith(suffix), 'historical alias owner lock changed')
-    extra = '''AND j.status='cancelled' AND j.engine_state='cancelled' AND p.status='cancelled'
+    promise = ('p.status=\'cancelled\' AND p."cancelledAt" IS NOT NULL' if hub else
+               'p.status=\'expired\' AND p."expiresAt"<=clock_timestamp() AND p."expiredAt" IS NOT NULL')
+    extra = f'''AND j.status='cancelled' AND j.engine_state='cancelled' AND {promise}
       AND (j.ingest_lease_expires_at IS NULL OR j.ingest_lease_expires_at<=now())
       AND NOT EXISTS(SELECT FROM sim_jobs child WHERE child.parent_job_id=j.id
-        OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=j.id::text
-        OR child.request_payload#>>'{remoteProgressiveExecution,request,continue_from,engine_job_id}'=j.id::text)
-      AND NOT EXISTS(SELECT FROM result_media m WHERE starts_with(m.storage_key,'jobs/'||j.id::text||'/'))
-      AND NOT EXISTS(SELECT FROM field_render_cache m WHERE starts_with(m.storage_key,'jobs/'||j.id::text||'/'))
-      AND NOT EXISTS(SELECT FROM remote_asset_references m WHERE
-        starts_with(m.local_storage_key,'jobs/'||j.id::text||'/') OR starts_with(m.cached_storage_key,'jobs/'||j.id::text||'/'))
+        OR child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=j.id::text
+        OR child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=j.id::text)
+      AND NOT EXISTS(SELECT FROM result_media m WHERE split_part(m.storage_key,'/',2)=j.id::text)
+      AND NOT EXISTS(SELECT FROM field_render_cache m WHERE split_part(m.storage_key,'/',2)=j.id::text)
       AND NOT EXISTS(SELECT FROM solver_evidence_incomplete_quarantines x WHERE x.engine_job_id=j.id::text)
       AND NOT EXISTS(SELECT FROM solver_evidence_orphan_quarantines x WHERE x.engine_job_id=j.id::text)
       AND NOT EXISTS(SELECT FROM sim_urans_verify_queue q WHERE q.latest_result_attempt_id IN
@@ -62,6 +69,11 @@ def owner_sql(n, pairs, hub):
             AND settings.upstream_base_url=p.source_base_url)
           AND NOT EXISTS(SELECT FROM progressive_worker_report_conflicts x WHERE x.sim_job_id=j.id)
           AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims x WHERE x.sim_job_id=j.id AND x.claim_expires_at>now())
+          AND NOT EXISTS(SELECT FROM progressive_worker_archive_deliveries x WHERE x.sim_job_id=j.id
+            AND x.claim_token IS NOT NULL AND x.claim_expires_at>now())
+          AND NOT EXISTS(SELECT FROM sync_brokered_evidence_uploads x WHERE x.engine_job_id=j.id::text
+            AND (x.claim_token IS NOT NULL OR x.claim_expires_at>now()
+              OR x.state NOT IN ('bound','failed','expired') OR x.revoked_at IS NOT NULL))
           AND j.completed_cases=(SELECT count(*) FROM progressive_worker_hub_receipts x WHERE x.sim_job_id=j.id)
           AND j.completed_cases=(SELECT count(DISTINCT result_attempt_id) FROM progressive_worker_hub_receipts x WHERE x.sim_job_id=j.id)
           AND j.completed_cases=(SELECT count(*) FROM progressive_worker_archive_receipts x WHERE x.sim_job_id=j.id)
@@ -94,6 +106,208 @@ def aliases_sql(n, pairs):
       ORDER BY h.sim_job_id,h.point_content_signature'''
 
 
+def reference_projection(alias='ref'):
+    return f'''jsonb_build_object(
+        'id',{alias}.id,'localKind',{alias}.local_kind,'localRowId',{alias}.local_row_id,
+        'localStorageKey',{alias}.local_storage_key,'resultId',{alias}.result_id,
+        'resultAttemptId',{alias}.result_attempt_id,'sourceInstanceId',{alias}.source_instance_id,
+        'remoteResultId',{alias}.remote_result_id,'remoteArtifactId',{alias}.remote_artifact_id,
+        'remoteDownloadUrl',{alias}.remote_download_url,'remoteRenderUrl',{alias}.remote_render_url,
+        'sha256',{alias}.sha256,'byteSize',{alias}.byte_size,'mimeType',{alias}.mime_type,
+        'availability',{alias}.availability,'cachedStorageKey',{alias}.cached_storage_key,
+        'metadata',{alias}.metadata)'''
+
+
+def reference_rows_sql(n, pairs):
+    chosen = n['selection'](pairs)
+    return f'''WITH chosen(id,signature) AS {chosen}
+      SELECT ref.id,{reference_projection()}::text
+      FROM remote_asset_references ref
+      WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+        OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+        OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+        OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+      ORDER BY ref.id'''
+
+
+REFERENCE_METADATA_KEYS = frozenset((
+    'bucket', 'crc32c', 'source', 'authMode', 'objectKey', 'generation',
+    'hubBaseUrl', 'brokeredUploadId', 'registeredSolverId'))
+
+
+def validate_worker_reference(n, job, point, reference):
+    receipt = point.get('receipt')
+    require(type(receipt) is dict and type(receipt.get('remote')) is dict
+            and type(receipt.get('canonical')) is dict, 'worker reference receipt missing')
+    remote, canonical = receipt['remote'], receipt['canonical']
+    bundles = point.get('bundles')
+    require(type(bundles) is list and len(bundles) == 1, 'worker reference bundle link')
+    bundle = bundles[0]
+    metadata = reference.get('metadata')
+    require(type(metadata) is dict and set(metadata) == REFERENCE_METADATA_KEYS,
+            'worker reference metadata shape')
+    job_prefix = f"jobs/{job}/cases/{point['case']}/"
+    require(n['UUID'].fullmatch(str(reference.get('id')))
+            and reference.get('localKind') == 'evidence_artifact'
+            and n['UUID'].fullmatch(str(reference.get('localRowId')))
+            and reference.get('localRowId') == bundle.get('id')
+            and reference.get('localStorageKey') == bundle.get('storageKey')
+            and re.fullmatch(re.escape(job_prefix) + r'a[0-9]+/evidence/engine_evidence\.tar\.zst',
+                             str(reference.get('localStorageKey')))
+            and reference.get('resultId') == point.get('rid')
+            and reference.get('resultAttemptId') == point.get('remote')
+            and reference.get('sourceInstanceId') is None
+            and reference.get('remoteResultId') == canonical.get('resultId')
+            and reference.get('remoteArtifactId') == canonical.get('artifactId')
+            and reference.get('remoteRenderUrl') is None
+            and reference.get('sha256') == remote.get('storedSha256')
+            and type(reference.get('byteSize')) is int and reference.get('byteSize') == remote.get('storedByteSize')
+            and reference.get('mimeType') == 'application/zstd'
+            and reference.get('availability') == 'remote_only'
+            and reference.get('cachedStorageKey') is None,
+            'worker reference local or signed identity')
+    require(bundle.get('kind') == 'engine_bundle'
+            and bundle.get('mimeType') == 'application/zstd'
+            and bundle.get('sha256') == remote.get('storedSha256')
+            and bundle.get('byteSize') == remote.get('storedByteSize'),
+            'worker reference evidence artifact differs')
+    base = metadata.get('hubBaseUrl')
+    require(type(base) is str and re.fullmatch(r'https?://[^/\s]+(?:/[^/\s]+)*', base),
+            'worker reference hub origin')
+    require(metadata == {
+        'bucket': remote.get('bucket'), 'crc32c': remote.get('crc32c'),
+        'source': 'remote-solver-hub', 'authMode': 'remote_solver_token',
+        'objectKey': remote.get('objectKey'), 'generation': remote.get('generation'),
+        'hubBaseUrl': base, 'brokeredUploadId': receipt.get('brokeredUploadId'),
+        'registeredSolverId': n['N']['SOLVER']},
+        'worker reference remote metadata differs')
+    require(reference.get('remoteDownloadUrl') ==
+            base.rstrip('/') + '/api/sync/v1/evidence-uploads/' + str(receipt.get('brokeredUploadId')) + '/download',
+            'worker reference download identity')
+
+
+def validate_worker_references(n, job, points):
+    pending = []
+    seen = set()
+    for point in points:
+        refs = point.get('refs')
+        require(type(refs) is list, 'worker reference inventory missing')
+        if refs:
+            require(len(refs) == 1, 'worker reference alias set')
+            validate_worker_reference(n, job, point, refs[0])
+            require(refs[0]['id'] not in seen, 'worker reference alias duplicated')
+            seen.add(refs[0]['id'])
+        reclaim = point.get('reclaim')
+        require(type(reclaim) is dict, 'worker reclaim inventory missing')
+        if reclaim.get('completedAt') is None:
+            require(len(refs) == 1 and reclaim.get('claimToken') is None,
+                    'pending worker reclaim lacks verified reference')
+            pending.append((point, refs[0]))
+    return pending
+
+
+def pending_reclaim_postproof_sql(n, pair):
+    chosen = n['selection']([pair])
+    return f'''WITH chosen(id,signature) AS {chosen}
+      SELECT reclaim.sim_job_id,reclaim.point_content_signature,ref.byte_size
+      FROM chosen c JOIN sim_jobs job ON job.id=c.id
+      JOIN sync_api_settings settings ON settings.id=1
+      JOIN sync_sweep_promises promise ON promise.id=(job.request_payload->>'syncPromiseId')::uuid
+        AND promise.status='expired' AND promise."expiredAt" IS NOT NULL
+        AND promise."expiresAt"<=clock_timestamp()
+      JOIN registered_remote_solvers owner ON owner.id=settings.remote_solver_registered_id
+        AND owner.revoked_at IS NULL
+      JOIN result_attempts attempt ON attempt.sim_job_id=job.id AND attempt.engine_job_id=job.id::text
+      JOIN progressive_worker_hub_receipts hub ON hub.sim_job_id=job.id
+        AND hub.result_attempt_id=attempt.id
+      JOIN progressive_worker_archive_receipts archive ON archive.sim_job_id=hub.sim_job_id
+        AND archive.point_content_signature=hub.point_content_signature
+      JOIN progressive_worker_archive_reclaims reclaim ON reclaim.sim_job_id=hub.sim_job_id
+        AND reclaim.point_content_signature=hub.point_content_signature
+      JOIN progressive_worker_reports report ON report.sim_job_id=hub.sim_job_id
+        AND report.sequence=hub.sequence
+        AND report.content_signature=archive.receipt#>>'{{receipt,source,progressiveEvidence,reportContentSignature}}'
+      JOIN solver_evidence_artifacts bundle ON bundle.result_attempt_id=attempt.id
+        AND bundle.result_id=attempt.result_id AND bundle.kind='engine_bundle'
+      JOIN remote_asset_references ref ON ref.local_row_id=bundle.id
+        AND ref.result_id=attempt.result_id AND ref.result_attempt_id=attempt.id
+      WHERE reclaim.completed_at IS NULL
+        AND reclaim.claim_token IS NULL
+        AND (reclaim.claim_expires_at IS NULL OR reclaim.claim_expires_at<=clock_timestamp())
+        AND report.acknowledged_at IS NOT NULL AND report.assignment_signature=c.signature
+        AND hub.delivered_at IS NOT NULL AND archive.received_at IS NOT NULL
+        AND ref.local_kind='evidence_artifact'
+        AND ref.local_storage_key=bundle.storage_key
+        AND ref.source_instance_id IS NULL AND ref.remote_render_url IS NULL
+        AND ref.cached_storage_key IS NULL AND ref.availability='remote_only'
+        AND ref.mime_type='application/zstd'
+        AND ref.remote_result_id=archive.receipt#>>'{{receipt,canonical,resultId}}'
+        AND ref.remote_artifact_id=archive.receipt#>>'{{receipt,canonical,artifactId}}'
+        AND ref.sha256=archive.receipt#>>'{{receipt,remote,storedSha256}}'
+        AND ref.byte_size=(archive.receipt#>>'{{receipt,remote,storedByteSize}}')::bigint
+        AND ref.metadata=jsonb_build_object(
+          'bucket',archive.receipt#>>'{{receipt,remote,bucket}}',
+          'crc32c',archive.receipt#>>'{{receipt,remote,crc32c}}',
+          'source','remote-solver-hub','authMode','remote_solver_token',
+          'objectKey',archive.receipt#>>'{{receipt,remote,objectKey}}',
+          'generation',archive.receipt#>>'{{receipt,remote,generation}}',
+          'hubBaseUrl',rtrim(settings.upstream_base_url,'/'),
+          'brokeredUploadId',archive.receipt#>>'{{receipt,brokeredUploadId}}',
+          'registeredSolverId',settings.remote_solver_registered_id::text)
+        AND ref.remote_download_url=rtrim(settings.upstream_base_url,'/') ||
+          '/api/sync/v1/evidence-uploads/' || (archive.receipt#>>'{{receipt,brokeredUploadId}}') || '/download'
+        AND bundle.mime_type='application/zstd'
+        AND bundle.sha256=ref.sha256 AND bundle.byte_size=ref.byte_size
+        AND NOT EXISTS (SELECT FROM solver_evidence_artifacts other
+          WHERE other.result_attempt_id=attempt.id AND other.kind='engine_bundle' AND other.id<>bundle.id)
+        AND (SELECT count(*) FROM remote_asset_references other
+          WHERE other.result_attempt_id=attempt.id OR other.result_id=attempt.result_id)=1
+        AND NOT EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims claim
+          WHERE claim.sim_job_id=job.id AND claim.claim_expires_at>clock_timestamp())
+        AND NOT EXISTS (SELECT FROM progressive_worker_archive_deliveries delivery
+          WHERE delivery.sim_job_id=job.id AND delivery.claim_token IS NOT NULL
+            AND delivery.claim_expires_at>clock_timestamp())
+        AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads upload
+          WHERE upload.engine_job_id=job.id::text
+            AND (upload.claim_token IS NOT NULL OR upload.claim_expires_at>clock_timestamp()
+              OR upload.state NOT IN ('bound','failed','expired') OR upload.revoked_at IS NOT NULL))
+      ORDER BY reclaim.sim_job_id,reclaim.point_content_signature
+      FOR UPDATE OF reclaim,archive,hub,report,attempt,bundle,ref,promise NOWAIT'''
+
+
+def settle_pending_reclaims(n, active, pair, points):
+    pending = validate_worker_references(n, pair[0], points)
+    if not pending:
+        return
+    expected = {(pair[0], point['point']): reference['byteSize'] for point, reference in pending}
+    require(all(n['SHA'].fullmatch(signature) for _, signature in expected),
+            'worker reclaim signature shape')
+    rows = active(pending_reclaim_postproof_sql(n, pair))
+    actual = {}
+    for row in rows:
+        job, signature, size = row.split('|')
+        require((job, signature) not in actual and type(int(size)) is int, 'worker reclaim postproof ambiguous')
+        actual[(job, signature)] = int(size)
+    require(actual == expected, 'worker reclaim postproof differs')
+    chosen = n['selection']([pair])
+    updated = active(f'''WITH chosen(id,signature) AS {chosen}
+      UPDATE progressive_worker_archive_reclaims reclaim SET completed_at=clock_timestamp(),
+        reclaimed_bytes=ref.byte_size,last_error=NULL
+      FROM result_attempts attempt
+      JOIN progressive_worker_hub_receipts hub ON hub.sim_job_id=attempt.sim_job_id
+        AND hub.result_attempt_id=attempt.id
+      JOIN remote_asset_references ref
+        ON ref.result_attempt_id=attempt.id AND ref.result_id=attempt.result_id
+      JOIN chosen c ON c.id=attempt.sim_job_id
+      WHERE reclaim.sim_job_id=attempt.sim_job_id
+        AND reclaim.point_content_signature=hub.point_content_signature
+        AND reclaim.point_content_signature IN ({','.join("'" + signature + "'" for _, signature in expected)})
+        AND reclaim.completed_at IS NULL AND reclaim.claim_token IS NULL
+      RETURNING reclaim.sim_job_id,reclaim.point_content_signature''')
+    settled = {(row.split('|')[0], row.split('|')[1]) for row in updated}
+    require(settled == set(expected), 'worker reclaim settlement changed')
+
+
 def snapshot(n, query, pairs, hub):
     ready, held = {}, {}
     for line in query(owner_sql(n, pairs, hub)):
@@ -109,6 +323,23 @@ def snapshot(n, query, pairs, hub):
         for line in query(sql[:-len(tail)]):
             job, item = line.split('|', 1)
             ready[job][3].append(json.loads(item))
+        if not hub:
+            try:
+                referenced = set()
+                for line in query(reference_rows_sql(n, selected)):
+                    reference_id, item = line.split('|', 1)
+                    value = json.loads(item)
+                    value_id = str(value.get('id'))
+                    require(reference_id and value_id not in referenced,
+                            'worker reference inventory ambiguous')
+                    referenced.add(value_id)
+                listed = {ref['id'] for group in ready.values() for point in group[3]
+                          for ref in point.get('refs', [])}
+                require(listed == referenced, 'worker reference inventory changed')
+            except (KeyError, TypeError, ValueError):
+                for job, _ in selected:
+                    held[job] = 'worker-reference-alias'
+                    ready.pop(job, None)
         if hub:
             aliases = {}
             for line in query(aliases_sql(n, selected)):
@@ -122,6 +353,13 @@ def snapshot(n, query, pairs, hub):
                     point['alias'] = aliases.pop((job, point['point']), None)
             require(not aliases, 'historical alias unmatched custody')
     for job, (_, count, _, points, _) in list(ready.items()):
+        try:
+            if not hub:
+                validate_worker_references(n, job, points)
+        except (KeyError, TypeError, ValueError):
+            held[job] = 'worker-reference-alias'
+            del ready[job]
+            continue
         if not n['complete_inventory'](points, count, hub) or (hub and any(not p.get('alias') for p in points)):
             held[job] = 'historical-alias-bijection'
             del ready[job]
@@ -165,8 +403,25 @@ def final_gate(n, gates, query, pair, hub, pinned, *, until=None):
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT b.id FROM solver_evidence_blobs b
               JOIN solver_evidence_archives s ON s.blob_id=b.id JOIN result_attempts a ON a.id=s.result_attempt_id
               JOIN chosen c ON c.id=a.sim_job_id ORDER BY b.id FOR SHARE OF b NOWAIT''')
+        else:
+            chosen = n['selection']([pair])
+            active(f'''WITH chosen(id,signature) AS {chosen} SELECT ref.id FROM remote_asset_references ref
+              WHERE ref.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR ref.result_id IN (SELECT a.result_id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                OR split_part(ref.local_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+                OR split_part(ref.cached_storage_key,'/',2) IN (SELECT id::text FROM chosen)
+              ORDER BY ref.id FOR UPDATE OF ref NOWAIT''')
+            active(f'''WITH chosen(id,signature) AS {chosen} SELECT bundle.id FROM solver_evidence_artifacts bundle
+              WHERE bundle.result_attempt_id IN (SELECT a.id FROM result_attempts a JOIN chosen c ON c.id=a.sim_job_id)
+                AND bundle.kind='engine_bundle'
+              ORDER BY bundle.id FOR SHARE OF bundle NOWAIT''')
+            active(f'''WITH chosen(id,signature) AS {chosen} SELECT reclaim.sim_job_id,reclaim.point_content_signature
+              FROM progressive_worker_archive_reclaims reclaim JOIN chosen c ON c.id=reclaim.sim_job_id
+              ORDER BY reclaim.sim_job_id,reclaim.point_content_signature FOR UPDATE OF reclaim NOWAIT''')
         current, held = snapshot(n, active, [pair], hub)
         require(not held and current == pinned, 'historical alias ownership changed')
+        if not hub:
+            active.worker_points = current[pair[0]][3]
         transaction, = active('SELECT txid_current()::text')
         active.transaction = transaction
         yield active
@@ -311,6 +566,7 @@ def remote(n, gates, pair, hub, cloud, plans, code_sha):
             info = n['retire'](n['VOLUME'], job, worker[job][0], points, proof, live, lease, apply,
                                plans[job] if apply else None, alias_mode=globals(), final_guard=guard)
             if apply:
+                settle_pending_reclaims(n, active, pair, getattr(active, 'worker_points', points))
                 require(active is not None and active(n['record_sql'](job, info)) == [job], 'historical alias record mismatch')
         if apply:
             n['confirm_retirement'](n['VOLUME'], job, info)

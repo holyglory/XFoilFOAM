@@ -10587,8 +10587,11 @@ def cancelled_discard_alias_database(cancelled_discard_alias_job, obsolete_attem
                 completed_cases=2, campaign_id=n['N']['CAMPAIGN'], request_payload=request,
                 finishedAt='2026-12-18T00:00:00Z', ingestedAt='2026-12-18T00:00:00Z')
             setup += insert('sim_campaigns', id=n['N']['CAMPAIGN'])
-            setup += insert('sync_sweep_promises', id=job, registered_solver_id=n['N']['SOLVER'], status='cancelled',
+            promise = dict(id=job, registered_solver_id=n['N']['SOLVER'],
+                status='cancelled' if hub else 'expired', expiresAt='2026-12-18T00:00:00Z',
                 source_base_url='https://hub.invalid', source_instance_id='isolated-fixture')
+            promise['cancelledAt' if hub else 'expiredAt'] = '2026-12-18T00:00:00Z'
+            setup += insert('sync_sweep_promises', **promise)
             setup += insert('registered_remote_solvers', id=n['N']['SOLVER'], instance_id='isolated-fixture')
             setup += insert('sync_api_settings', id=1, remote_solver_registered_id=n['N']['SOLVER'], upstream_base_url='https://hub.invalid')
             setup += insert('calculation_epochs', id=n['N']['CURRENT'], current=True)
@@ -10862,6 +10865,89 @@ def test_cancelled_historical_aliases_bijection_and_owners(cancelled_discard_ali
     with p['database'](hub) as query:
         ready, held = p['a']['read_only'](p['n'], query, p['pairs'], hub)
     assert not ready and job in held and p['root'].exists()
+
+
+def _insert_cancelled_worker_remote_references(p):
+    import uuid
+    n, job, schema = p['n'], p['job'], p['schemas'][1]
+    statements = [f'SET search_path={schema},public']
+    for index, point in enumerate(p['worker'][3]):
+        receipt = point['receipt']
+        remote, canonical = receipt['remote'], receipt['canonical']
+        artifact = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-reference/{job}/{index}'))
+        reference_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-reference-row/{job}/{index}'))
+        path = f'jobs/{job}/cases/{point["case"]}/a0/evidence/engine_evidence.tar.zst'
+        metadata = {
+            'bucket': remote['bucket'], 'crc32c': remote['crc32c'],
+            'source': 'remote-solver-hub', 'authMode': 'remote_solver_token',
+            'objectKey': remote['objectKey'], 'generation': remote['generation'],
+            'hubBaseUrl': 'https://hub.invalid',
+            'brokeredUploadId': receipt['brokeredUploadId'],
+            'registeredSolverId': n['N']['SOLVER'],
+        }
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        statements.append(f'''INSERT INTO solver_evidence_artifacts
+          (id,result_id,result_attempt_id,sim_job_id,engine_job_id,engine_case_slug,kind,storage_key,mime_type,sha256,byte_size,metadata)
+          VALUES({quote(artifact)}::uuid,{quote(point['rid'])}::uuid,{quote(point['remote'])}::uuid,
+            {quote(job)}::uuid,{quote(job)},{quote(point['case'])},'engine_bundle',{quote(path)},'application/zstd',
+            {quote(remote['storedSha256'])},{remote['storedByteSize']},'{{"evidenceBase":"a0/evidence"}}'::jsonb)''')
+        statements.append(f'''INSERT INTO remote_asset_references
+          (id,local_kind,local_row_id,result_id,result_attempt_id,local_storage_key,sha256,byte_size,mime_type,
+           availability,remote_result_id,remote_artifact_id,remote_download_url,metadata)
+          VALUES({quote(reference_id)}::uuid,'evidence_artifact',{quote(artifact)}::uuid,{quote(point['rid'])}::uuid,{quote(point['remote'])}::uuid,
+            {quote(path)},{quote(remote['storedSha256'])},{remote['storedByteSize']},'application/zstd','remote_only',
+            {quote(canonical['resultId'])},{quote(canonical['artifactId'])},
+            {quote('https://hub.invalid/api/sync/v1/evidence-uploads/' + receipt['brokeredUploadId'] + '/download')},
+            {quote(json.dumps(metadata))}::jsonb)''')
+    statements.append('UPDATE progressive_worker_archive_reclaims SET completed_at=NULL,reclaimed_bytes=NULL')
+    p['sql'](';'.join(statements))
+
+
+def test_cancelled_historical_aliases_prove_uncached_worker_references_and_settle_pending_reclaims(
+    cancelled_discard_alias_database,
+):
+    p = cancelled_discard_alias_database
+    _insert_cancelled_worker_remote_references(p)
+    n, a, job = p['n'], p['a'], p['job']
+    with p['database'](False) as query:
+        ready, held = a['read_only'](n, query, p['pairs'], False)
+        assert not held and job in ready
+        points = ready[job][3]
+        assert ready[job][1] == len(points) == 2
+        pending = a['validate_worker_references'](n, job, points)
+        assert len(pending) == 2
+        before = query('SELECT to_jsonb(r) FROM remote_asset_references r ORDER BY r.id')
+    with p['database'](False) as query:
+        query('BEGIN')
+        ready, held = a['snapshot'](n, query, p['pairs'], False)
+        assert not held and job in ready
+        active = lambda statement: query(statement)
+        a['settle_pending_reclaims'](n, active, p['pairs'][0], ready[job][3])
+        query('COMMIT')
+    with p['database'](False) as query:
+        after = query('SELECT to_jsonb(r) FROM remote_asset_references r ORDER BY r.id')
+        assert after == before
+        ready, held = a['read_only'](n, query, p['pairs'], False)
+        assert not held and job in ready
+        assert all(point['reclaim']['completedAt'] is not None for point in ready[job][3])
+        assert all(point['reclaim']['reclaimedBytes'] > 0 for point in ready[job][3])
+
+
+@pytest.mark.parametrize('drift', ['cached', 'metadata', 'path'])
+def test_cancelled_historical_aliases_reject_worker_reference_drift(cancelled_discard_alias_database, drift):
+    p = cancelled_discard_alias_database
+    _insert_cancelled_worker_remote_references(p)
+    schema, job = p['schemas'][1], p['job']
+    if drift == 'cached':
+        change = 'UPDATE remote_asset_references SET cached_storage_key=local_storage_key'
+    elif drift == 'metadata':
+        change = "UPDATE remote_asset_references SET metadata=metadata||'{\"unexpected\":true}'::jsonb"
+    else:
+        change = "UPDATE remote_asset_references SET local_storage_key=replace(local_storage_key,'/a0/','/a9/')"
+    p['sql'](f'SET search_path={schema},public;{change}')
+    with p['database'](False) as query:
+        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], False)
+    assert not ready and job in held and held[job] == 'worker-reference-alias'
 
 
 @pytest.mark.parametrize('hub', [False, True])
