@@ -25,6 +25,7 @@ import stat
 import selectors
 import threading
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -870,6 +871,7 @@ def locked_sql(pairs, hub, *, interrupted_package=None, retirement_plan=None, te
         AND p.registered_solver_id='{N["SOLVER"]}' AND p.status IN ('cancelled','expired')
         AND NOT EXISTS (SELECT FROM sim_jobs o WHERE o.id<>j.id AND o.engine_job_id=j.id::text)
         AND {released_child_sql(ref)}
+        AND {released_child_sql("o.request_payload#>>'{remoteProgressiveExecution,request,continue_from,engine_job_id}'")}
         AND {retained_checkpoint_sql() if hub else "NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions x WHERE x.source_engine_job_id=j.id::text)"}
         AND NOT EXISTS (SELECT FROM progressive_historical_raw_archives x WHERE x.sim_job_id=j.id)
         AND NOT EXISTS (SELECT FROM progressive_cfd_attempts x WHERE x.sim_job_id=j.id AND x.outcome='running')
@@ -1740,13 +1742,47 @@ def preservation_json(raw):
                       parse_float=Decimal, parse_int=Decimal)
 
 
+OPENFOAM_WORKING_FIELDS = {
+    'U': 'volVectorField', 'p': 'volScalarField', 'T': 'volScalarField',
+    'rho': 'volScalarField', 'k': 'volScalarField', 'omega': 'volScalarField',
+    'nut': 'volScalarField', 'alphat': 'volScalarField', 'yPlus': 'volScalarField',
+    'phi': 'surfaceScalarField',
+}
+
+
+def openfoam_time(name):
+    if not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', name):
+        return None
+    value = Decimal(name)
+    return value if value.is_finite() and value >= 0 else None
+
+
+def openfoam_working_field(path):
+    # Only the reconstructed cache is disposable. Its complete rank-local
+    # fields and addressing must already be preserved by this exact point.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        head = stream.read(16384).split(b'}', 1)[0].decode('utf-8', errors='strict') + '}'
+        require(os.path.samestat(before, path.lstat()), "working field changed during header read")
+    head = re.sub(r'/\*.*?\*/|//[^\n]*', '', head, flags=re.S)
+    header = re.search(r'\bFoamFile\s*\{([^{}]*)\}', head)
+    if header is None:
+        return False
+    block = header[1]
+    location = re.findall(r'\blocation\s+"([^"\n]+)"\s*;', block)
+    return (re.findall(r'\bobject\s+([^;\s]+)\s*;', block) == [path.name]
+            and re.findall(r'\bclass\s+([^;\s]+)\s*;', block) == [OPENFOAM_WORKING_FIELDS[path.name]]
+            and re.findall(r'\bformat\s+(ascii|binary)\s*;', block) in (['ascii'], ['binary'])
+            and len(location) == 1 and openfoam_time(location[0]) == openfoam_time(path.parent.name))
+
+
 def preserved_workspace(root, folders, points, result):
     """Whitelist preserved bytes and explicit controls; never infer custody from a filename."""
     def load(path, limit=192 * 1024**2):
         raw = checked_bytes(path, limit)
         return raw, preservation_json(raw)
 
-    allowed, meshes = {}, {}
+    allowed, meshes, recipes, solvers, inputs = {}, {}, set(), {}, {}
     def add(path, size, sha):
         require(path.is_relative_to(root), "foreign preserved path")
         allowed.setdefault(path, set()).add((sha, size))
@@ -1789,6 +1825,27 @@ def preserved_workspace(root, folders, points, result):
             return path
         require(addressed(manifest['casePath']) == case, "preserved case identity differs")
         post = addressed(manifest['postPath'])
+        require(post == case or re.fullmatch(r'transient_a[0-9]+', post.name)
+                and post.parent == case, "unsupported preserved solver address")
+        recipe = None
+        mesh_link = case / 'constant/polyMesh'
+        if mesh_link.is_symlink():
+            target = Path(os.readlink(mesh_link))
+            container = Path('/data/airfoilfoam/jobs') / root.name
+            if target.is_relative_to(container):
+                target = root / target.relative_to(container)
+            elif not target.is_absolute():
+                target = Path(os.path.normpath(mesh_link.parent / target))
+            require(target.is_relative_to(root) and target.resolve(strict=True) == target,
+                    "shared mesh has a foreign restart owner")
+            relative = target.relative_to(root).as_posix()
+            require(re.fullmatch(r'meshes/[^/]+/recipe-[a-f0-9]{64}/constant/polyMesh', relative),
+                    "unsupported shared mesh recipe address")
+            recipe = target.parent.parent
+            recipes.add(recipe)
+        context = solvers.setdefault(post, {'fields': set(), 'ranks': {}, 'meshes': {}, 'dictionary': None})
+        if post != case:
+            inputs.setdefault(case, []).append(context)
         expected = set()
         excluded = [Path(p) for p in (manifest.get('bundleExcludes') or []) + ['frames']]
         for member in manifest['files']:
@@ -1803,6 +1860,8 @@ def preserved_workspace(root, folders, points, result):
             parts = rel.parts
             if parts[0] == 'time_directories':
                 add(post / Path(*parts[1:]), size, sha)
+                if len(parts) == 3 and parts[2] in OPENFOAM_WORKING_FIELDS:
+                    context['fields'].add(parts[2])
             elif parts[:2] == ('openfoam', 'transient'):
                 add(post / Path(*parts[2:]), size, sha)
             elif parts[:2] in (('openfoam', 'constant'), ('openfoam', 'system')):
@@ -1811,10 +1870,44 @@ def preserved_workspace(root, folders, points, result):
                 add(post / Path(*parts[1:]), size, sha)
             elif parts[:3] == ('openfoam', 'logs', post.name):
                 add(post / Path(*parts[3:]), size, sha)
+            elif parts[:3] == ('openfoam', 'logs', case.name):
+                add(case / Path(*parts[3:]), size, sha)
+            elif parts[:2] == ('openfoam', 'mesh_evidence'):
+                tail = Path(*parts[2:])
+                add(case / 'mesh-evidence' / tail, size, sha)
+                add(post / 'mesh-evidence' / tail, size, sha)
+                if recipe is not None:
+                    add(recipe / 'mesh-evidence' / tail, size, sha)
+                    if parts[2:3] == ('logs',) and len(parts) == 4:
+                        add(recipe / parts[3], size, sha)
+                    elif parts[2:3] in (('system',), ('geometry',)):
+                        add(recipe / Path(*parts[2:]) if parts[2] == 'system' else recipe / parts[-1], size, sha)
+                    elif parts[2:] == ('mesh-qa-verified.json',):
+                        add(recipe / 'mesh-qa-verified.json', size, sha)
+            elif parts[:2] == ('openfoam', 'pressure_initialization') and len(parts) >= 4:
+                origin = post if parts[2] == post.name else case if parts[2] == case.name else None
+                require(origin is not None, "foreign initialization evidence origin")
+                add(origin / 'pressure_initialization' / Path(*parts[3:]), size, sha)
             elif parts[0] == 'openfoam' and re.fullmatch(r'processor[0-9]+', parts[1]):
                 add(case / Path(*parts[1:]), size, sha)
             if parts[:3] == ('openfoam', 'constant', 'polyMesh'):
                 meshes.setdefault(parts[3:], set()).add((sha, size))
+                if recipe is not None:
+                    add(recipe / 'constant/polyMesh' / Path(*parts[3:]), size, sha)
+            if parts[:4] == ('openfoam', 'transient', 'system', 'decomposeParDict'):
+                context['dictionary'] = (sha, size)
+            if len(parts) >= 5 and parts[:2] == ('openfoam', 'transient') and re.fullmatch(r'processor[0-9]+', parts[2]):
+                rank, tail = int(parts[2][9:]), parts[3:]
+                if tail[:2] == ('constant', 'polyMesh') and len(tail) == 3:
+                    context['meshes'].setdefault(rank, set()).add(tail[2])
+                elif len(tail) >= 2 and openfoam_time(tail[0]) is not None:
+                    context['ranks'].setdefault((openfoam_time(tail[0]), tail[1:]), set()).add(rank)
+                    if len(tail) == 2 and tail[1] in OPENFOAM_WORKING_FIELDS:
+                        context['fields'].add(tail[1])
+                    # A uniform state copied by reconstructPar is still exact
+                    # preserved bytes when any addressed rank has that member.
+                    if tail[1] == 'uniform':
+                        add(post / Path(*tail), size, sha)
         for point in points.values():
             if point.get('case') == case.name:
                 # The caller already authenticated the exact archive/manifest and
@@ -1827,6 +1920,36 @@ def preserved_workspace(root, folders, points, result):
             if os.path.lexists(path):
                 body = checked_bytes(path, 65536)
                 add(path, len(body), hashlib.sha256(body).hexdigest())
+
+    for post, context in solvers.items():
+        context['rankCount'] = None
+        dictionary = post / 'system/decomposeParDict'
+        if context['dictionary'] is not None and os.path.lexists(dictionary):
+            require(streamed_digest(dictionary) == context['dictionary'], "partition dictionary differs from archive")
+            text = checked_bytes(dictionary, 1024**2).decode('utf-8')
+            text = re.sub(r'/\*.*?\*/|//[^\n]*', '', text, flags=re.S)
+            require('#' not in text and '$' not in text, "indirect partition dictionary")
+            values = re.findall(r'\bnumberOfSubdomains\s+([1-9][0-9]*)\s*;', text)
+            require(len(values) == 1, "partition count is not explicit")
+            count = int(values[0])
+            required_mesh = {'boundary', 'faces', 'points', 'owner', 'neighbour',
+                             'pointProcAddressing', 'faceProcAddressing', 'cellProcAddressing', 'boundaryProcAddressing'}
+            if (count == len(context['meshes']) and set(context['meshes']) == set(range(count))
+                    and all(required_mesh <= names for names in context['meshes'].values())):
+                context['rankCount'] = count
+
+    working_roots = {post: [(context, False)] for post, context in solvers.items()}
+    for case, contexts in inputs.items():
+        working_roots.setdefault(case, []).extend((context, True) for context in contexts)
+    def reconstructed(path):
+        time = openfoam_time(path.parent.name)
+        for context, initial_only in working_roots.get(path.parent.parent, ()):
+            if time is None or (initial_only and time != 0) or path.name not in context['fields']:
+                continue
+            count = context['rankCount']
+            if count is not None and context['ranks'].get((time, (path.name,))) == set(range(count)):
+                return True
+        return False
 
     controls = {'request.json', 'status.json', 'runtime.json', '.execution-owner.json', '.stripped.json',
                 'closed_progressive_duplicate_files.complete.json', 'closed_progressive_duplicate_files.intent.json',
@@ -1847,7 +1970,22 @@ def preserved_workspace(root, folders, points, result):
             require(type(control) is dict, "invalid disposable workspace control")
         elif path in allowed:
             require(actual in allowed[path], "workspace member differs from preserved archive")
-        elif path.is_relative_to(root / 'meshes') and 'polyMesh' in path.relative_to(root).parts:
+        elif path.parent.parent in recipes and path.relative_to(path.parent.parent).as_posix() == 'system/controlDict':
+            # pipeline._write_minimal_controldict: fixed mesh-process bootstrap,
+            # not the actual mesher recipe (which must be preserved above).
+            require(actual == ('88a68b96c6080efb8cea28d9777585794f2b30f4a633d21a6cee56e9d7e0ab76', 979)
+                    and st.st_nlink == 1, "unrecognized mesh bootstrap dictionary")
+        elif path.name == 'march_budget.json' and path.parent in solvers:
+            _, marker = load(path, 4096)
+            require(type(marker) is dict and {'end_t', 'budget_s', 'wall_start'} <= set(marker)
+                    <= {'end_t', 'budget_s', 'wall_start', 'write_stop_signal'}
+                    and all(type(marker[k]) is Decimal and marker[k].is_finite() and marker[k] > 0
+                            for k in ('end_t', 'budget_s', 'wall_start'))
+                    and ('write_stop_signal' not in marker or marker['write_stop_signal'] == int(signal.SIGUSR2))
+                    and st.st_nlink == 1, "unrecognized stopped march watchdog")
+        elif reconstructed(path):
+            require(st.st_nlink == 1 and openfoam_working_field(path), "unrecognized reconstructed field cache")
+        elif re.fullmatch(r'meshes/[^/]+/constant/polyMesh/.+', path.relative_to(root).as_posix()):
             tail = path.parts[path.parts.index('polyMesh') + 1:]
             require(actual in meshes.get(tail, ()), "mesh has no exact preserved archive member")
         else:
