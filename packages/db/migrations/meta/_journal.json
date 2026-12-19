@@ -1849,6 +1849,13 @@
       "when": 1797637199423,
       "tag": "0263_solver_evidence_interrupted_packages",
       "breakpoints": true
+    },
+    {
+      "idx": 264,
+      "version": "7",
+      "when": 1797645300000,
+      "tag": "0264_retired_fast_v2_scratch_fence",
+      "breakpoints": true
     }
   ]
 }

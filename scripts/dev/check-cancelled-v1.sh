@@ -9,5 +9,5 @@ export PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
 exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- \
   "$python" -m pytest -o tmp_path_retention_policy=failed \
   tests/test_retention.py tests/test_hz_processor_custody.py \
-  -k 'cancelled_discard or cancelled_v1 or cancelled_historical or cancelled_forensic' -q \
+  -k 'cancelled_discard or cancelled_v1 or cancelled_historical or cancelled_forensic or cancelled_workspace or retire_before_registration or started_zero_output_cancellation' -q \
   --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml"

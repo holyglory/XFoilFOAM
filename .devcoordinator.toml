@@ -3320,116 +3320,116 @@ timeout_seconds=900
 source=["worktree"]
 components=["numerics"]
 public=false
-ttl_seconds = 86400
+ttl_seconds=86400
 
 [deployment.rae-enthalpy.component.numerics]
-type = "compose"
-files = ["compose.rae-verification.yml"]
-services = ["artifacts", "enthalpy"]
-finite_services = ["enthalpy"]
-build = true
-port = true
-route = true
-timeout_seconds = 900
+type="compose"
+files=["compose.rae-verification.yml"]
+services=["artifacts", "enthalpy"]
+finite_services=["enthalpy"]
+build=true
+port=true
+route=true
+timeout_seconds=900
 
 [deployment.progressive-engine.component.engine]
-type = "compose"
-env = { COMPOSE_PROGRESS = "plain", BUILDKIT_PROGRESS = "plain", PROGRESSIVE_ENGINE_SUBNET = "10.250.0.0/24" }
-env_file = ".codex-artifacts/progressive-engine.env"
-files = ["compose.progressive-engine.yml", "compose.progressive-preview-engine.yml"]
-services = ["redis", "gateway", "worker"]
-finite_services = []
-independent_services = ["worker"]
-build = false
-port = true
-route = true
-timeout_seconds = 900
+type="compose"
+env={ COMPOSE_PROGRESS = "plain", BUILDKIT_PROGRESS = "plain", PROGRESSIVE_ENGINE_SUBNET = "10.250.0.0/24" }
+env_file=".codex-artifacts/progressive-engine.env"
+files=["compose.progressive-engine.yml", "compose.progressive-preview-engine.yml"]
+services=["redis", "gateway", "worker"]
+finite_services=[]
+independent_services=["worker"]
+build=false
+port=true
+route=true
+timeout_seconds=900
 
 [deployment.rae-enthalpy-precise]
-source = ["worktree"]
-components = ["numerics"]
-public = false
-ttl_seconds = 86400
+source=["worktree"]
+components=["numerics"]
+public=false
+ttl_seconds=86400
 
 [deployment.rae-enthalpy-precise.component.numerics]
-type = "compose"
-files = ["compose.rae-verification.yml"]
-services = ["artifacts"]
-finite_services = []
-build = false
-port = true
-route = true
-timeout_seconds = 900
+type="compose"
+files=["compose.rae-verification.yml"]
+services=["artifacts"]
+finite_services=[]
+build=false
+port=true
+route=true
+timeout_seconds=900
 
 [deployment.progressive-numerics]
-source = ["worktree"]
-components = ["numerics"]
-public = false
-ttl_seconds = 86400
+source=["worktree"]
+components=["numerics"]
+public=false
+ttl_seconds=86400
 
 [deployment.rae-enthalpy-transonic]
-source = ["worktree"]
-components = ["numerics"]
-public = false
-ttl_seconds = 86400
+source=["worktree"]
+components=["numerics"]
+public=false
+ttl_seconds=86400
 
 [deployment.rae-enthalpy-transonic.component.numerics]
-type = "compose"
-files = ["compose.rae-verification.yml"]
-services = ["artifacts"]
-finite_services = []
-build = false
-port = true
-route = true
-timeout_seconds = 900
+type="compose"
+files=["compose.rae-verification.yml"]
+services=["artifacts"]
+finite_services=[]
+build=false
+port=true
+route=true
+timeout_seconds=900
 
 [deployment.thermophysics-check]
-source = ["worktree"]
-components = ["inspection"]
-public = false
-ttl_seconds = 86400
+source=["worktree"]
+components=["inspection"]
+public=false
+ttl_seconds=86400
 
 [deployment.rae-enthalpy-upwind]
-source = ["worktree"]
-components = ["numerics"]
-public = false
-ttl_seconds = 86400
+source=["worktree"]
+components=["numerics"]
+public=false
+ttl_seconds=86400
 
 [deployment.rae-pressure-damped]
-source = ["worktree"]
-components = ["numerics"]
-public = false
-ttl_seconds = 86400
+source=["worktree"]
+components=["numerics"]
+public=false
+ttl_seconds=86400
 
 [deployment.rae-pressure-damped.component.numerics]
-type = "compose"
-files = ["compose.rae-verification.yml"]
-services = ["artifacts"]
-finite_services = []
-build = false
-port = true
-route = true
-timeout_seconds = 900
+type="compose"
+files=["compose.rae-verification.yml"]
+services=["artifacts"]
+finite_services=[]
+build=false
+port=true
+route=true
+timeout_seconds=900
 
 [deployment.rae-enthalpy-upwind.component.numerics]
-type = "compose"
-env = { RAE_DONOR_CASE = "/evidence/enthalpy-upwind/ececb357-7185-46ff-b4e9-6032268384a6" }
-files = ["compose.rae-verification.yml"]
-services = ["artifacts", "enthalpy-transonic-relaxed"]
-finite_services = ["enthalpy-transonic-relaxed"]
-build = false
-port = true
-route = true
-timeout_seconds = 900
+type="compose"
+env={ RAE_DONOR_CASE = "/evidence/enthalpy-upwind/ececb357-7185-46ff-b4e9-6032268384a6" }
+files=["compose.rae-verification.yml"]
+services=["artifacts", "enthalpy-transonic-relaxed"]
+finite_services=["enthalpy-transonic-relaxed"]
+build=false
+port=true
+route=true
+timeout_seconds=900
 
 [deployment.rae-upwind-mesh-study]
-source = ["worktree"]
-components = ["numerics"]
-public = false
-ttl_seconds = 86400
+source=["worktree"]
+components=["numerics"]
+public=false
+ttl_seconds=86400
 
 [deployment.rae-upwind-mesh-study.component.numerics]
-type = "compose"
+type="compose"
 files = ["compose.rae-verification.yml"]
 services = ["artifacts", "enthalpy-upwind-refined"]
 finite_services = ["enthalpy-upwind-refined"]
@@ -6275,4 +6275,29 @@ name="native-quarantine-retirement"
 tier="development"
 timeout_seconds=540
 command=["/bin/sh","scripts/dev/check-cancelled-interrupted-retirement.sh"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+# Local-only Fast-v2 scratch operator acceptance.
+[test.fast-v2-hz-scratch]
+timeout_seconds=1800
+
+[test.fast-v2-hz-scratch.postgres]
+image="postgres:16-alpine"
+database="aerodb"
+user="aerodb"
+
+[[test.fast-v2-hz-scratch.check]]
+name="python-dependencies"
+tier="development"
+timeout_seconds=600
+env={UV_PYTHON_DOWNLOADS="never"}
+command=["/home/holyglory/.local/bin/uv","sync","--offline","--frozen","--extra","dev","--no-install-project"]
+
+[[test.fast-v2-hz-scratch.check]]
+name="operator-regression"
+tier="development"
+requires=["python-dependencies"]
+timeout_seconds=900
+env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1",npm_config_offline="true",COREPACK_ENABLE_NETWORK="0"}
+command=["/bin/bash","-c","exec .venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- .venv/bin/python -m pytest -q tests/test_retention.py -k 'fast_v2 or obsolete_generation' --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
 diagnostic_sources=[{format="junit",path="report.xml"}]
