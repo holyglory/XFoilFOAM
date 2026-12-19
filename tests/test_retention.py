@@ -8933,7 +8933,8 @@ def test_cancelled_v1_v2_native_refuses_sidecar_changes_after_preview(cancelled_
     assert not (state.fence / peer.module["JOURNAL"]).exists()
 
 
-_RETIREMENT_MODES = ("--include-aborted", "--historical-working-files", "--include-unstaged-diagnostics")
+_RETIREMENT_MODES = ("--include-aborted", "--historical-working-files", "--include-unstaged-diagnostics",
+                     "--include-historical-aliases")
 
 
 @pytest.mark.parametrize("flags", [
@@ -10477,6 +10478,562 @@ def test_retire_before_registration_preserves_absent_root_cancellation(tmp_path)
         fence_stable_submission(store, job, engine.model_copy(update={"version": "another"}))
     assert error.value.code == "execution_identity_conflict"
     assert receipt.read_bytes() == original and not root.exists()
+
+
+@pytest.fixture
+def cancelled_discard_alias_job(cancelled_historical_job, monkeypatch):
+    """Extend the real historical bundle fixture with registered custody aliases."""
+    import runpy
+    import uuid
+    p = cancelled_historical_job
+    n = p['n']['retire'].__globals__
+    a = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/deploy/cancelled_delivered_aliases.py'))
+    root, job = p['root'], p['job']
+    (root / '.publication.lock').unlink()
+    sub = root.parents[1] / 'submissions' / job
+    _write(sub / '.submission.lock', b'')
+    _write_json(sub / '.submission-accepted.json', dict(job_id=job, state='accepted'))
+    _write_json(sub / '.submission-cancelled.json', dict(job_id=job, state='cancelled'))
+    result = json.loads((root / 'result.json').read_text())
+    hub_points, worker_points = [], []
+    for index, original in enumerate(p['hub'][3], 1):
+        raw = original['historicalRaw']
+        def uid(label):
+            return str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-alias/{job}/{index}/{label}'))
+        point = dict(id=uid('hub-attempt'), remote=uid('worker-attempt'), rid=uid('worker-result'),
+            seq=index+1, point=raw['point_content_signature'], case=original['case'], alpha=original['alpha'],
+            method='openfoam.urans', upload=uid('upload'), archive=uid('archive'), artifact=uid('artifact'),
+            result=uid('hub-result'), bucket=raw['bucket'], key=raw['object_key'], generation=raw['generation'],
+            crc=raw['crc32c'], size=raw['stored_bytes'], sha=raw['stored_sha256'], tarSize=raw['tar_bytes'],
+            tarSha=raw['tar_sha256'], manifest=raw['manifest_sha256'], manifestSize=raw['manifest_bytes'],
+            members=raw['bundled_file_count'], history=None, alias=raw)
+        receipt = dict(schemaVersion=1, kind='hub-progressive-evidence-custody', brokeredUploadId=point['upload'],
+            canonical={k: point[v] for k, v in [('resultId','result'), ('resultAttemptId','id'),
+                                               ('archiveId','archive'), ('artifactId','artifact')]},
+            remote={k: point[v] for k, v in [('bucket','bucket'), ('objectKey','key'), ('generation','generation'),
+                ('crc32c','crc'), ('storedSha256','sha'), ('storedByteSize','size'), ('tarSha256','tarSha'),
+                ('tarByteSize','tarSize'), ('manifestSha256','manifest'), ('manifestByteSize','manifestSize'),
+                ('bundledFileCount','members')]},
+            source=dict(engineJobId=job, engineCaseSlug=point['case'], aoaDeg=point['alpha'],
+                remoteResultAttemptId=point['remote'], remoteResultId=point['rid'], promiseId=job,
+                solverId=n['N']['SOLVER'], progressiveEvidence=dict(pointContentSignature=point['point'],
+                    sequence=point['seq'], reportContentSignature=raw['report_signature'])))
+        receipt['remote']['zstdLevel'] = raw['zstd_level']
+        hub_points.append(point)
+        worker_points.append({**{k: point[k] for k in ('id','remote','rid','seq','point','case','alpha','method','upload')},
+                              'receipt': receipt, 'hmac': 'e'*64})
+        for item in result['polars'][index-1]['attempts']:
+            item['force_history'] = None
+        result['polars'][index-1]['points'] = result['polars'][index-1]['attempts']
+    _write_json(root / 'result.json', result)
+    def verify(local_root, folder, sha):
+        assert local_root == root
+        manifest = (folder / 'evidence_manifest.json').read_bytes()
+        assert hashlib.sha256(manifest).hexdigest() == sha
+        from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+        from airfoilfoam.evidence_store import EvidenceStoreError
+        try:
+            record, count = verify_local_archive_manifest_members(folder / 'engine_evidence.tar.zst', expected_manifest=manifest)
+        except EvidenceStoreError as error:
+            raise ValueError('unverified interrupted archive') from error
+        return [record.stored_sha256, record.stored_size, record.tar_sha256, record.tar_size, count]
+    monkeypatch.setitem(n, 'verify_aborted_bundle', verify)
+    hub = ['cancelled', 2, job, hub_points, None]
+    worker = ['cancelled', 2, job, worker_points, None]
+    def invoke(expected=None, guard=None):
+        points = n['compare'](job, json.loads(n['encode'](hub)), worker)
+        return n['retire'](root.parents[1], job, 'cancelled', points, 'f'*64, set(), lambda: True,
+                           expected is not None, expected, alias_mode=a, final_guard=guard)
+    return dict(**{k: p[k] for k in ('job','root','assignment','h')}, n=n, a=a, hub=hub, worker=worker,
+                pairs=[[job,p['assignment']]], invoke=invoke, sub=sub, result=result)
+
+
+@pytest.fixture
+def cancelled_discard_alias_database(cancelled_discard_alias_job, obsolete_attempt_database, historical_database_session):
+    """Two disposable typed instances, with real unique/FK barriers for the final gate.
+
+    Like the adjacent historical and diagnostic acceptance fixtures, tables use
+    migrated column types. Incident mutations affect only these fixture copies.
+    All public FK relationships between copied tables are restored and validated.
+    """
+    import uuid
+    p, sql = cancelled_discard_alias_job, obsolete_attempt_database
+    n, a, job = p['n'], p['a'], p['job']
+    tables = sorted(set(p['h']['relations'](True) + p['h']['relations'](False) + [
+        'solver_evidence_archives', 'solver_evidence_blobs', 'attempt_evidence_archives']))
+    schemas = ['cancelled_alias_' + uuid.uuid4().hex for _ in range(2)]
+    def literal(value):
+        if value is None: return 'NULL'
+        if type(value) is bool: return 'true' if value else 'false'
+        if type(value) in (int, float): return str(value)
+        if type(value) in (dict, list): return "'" + json.dumps(value).replace("'", "''") + "'::jsonb"
+        return "'" + value.replace("'", "''") + "'"
+    def insert(table, **values):
+        return 'INSERT INTO ' + table + '(' + ','.join('"'+k+'"' for k in values) + ') VALUES(' + \
+               ','.join(literal(v) for v in values.values()) + ');'
+    try:
+        for hub, schema in zip((True, False), schemas):
+            # First compile the actual proof against the governed migrated schema.
+            for statement in (a['owner_sql'](n, p['pairs'], hub), n['points_sql'](p['pairs'], hub),
+                              a['aliases_sql'](n, p['pairs'])):
+                sql('BEGIN; ' + statement + '; ROLLBACK;')
+            setup = f'CREATE SCHEMA {schema}; SET search_path={schema},public;' + ''.join(
+                f'CREATE TABLE {table} AS SELECT * FROM public.{table} WITH NO DATA;' for table in tables)
+            scope = dict(executionId=job, epochId=n['N']['CURRENT'], generationId=n['GENERATION'])
+            envelope = dict(contentSignature=p['assignment'], scope=scope, solverId=n['N']['SOLVER'], promiseId=job)
+            request = dict(remoteSolver=True, upstreamBaseUrl='https://hub.invalid', syncPromiseId=job,
+                           remoteProgressiveExecution=envelope)
+            setup += insert('sim_jobs', id=job, engine_job_id=job, status='cancelled', engine_state='cancelled',
+                completed_cases=2, campaign_id=n['N']['CAMPAIGN'], request_payload=request,
+                finishedAt='2026-12-18T00:00:00Z', ingestedAt='2026-12-18T00:00:00Z')
+            setup += insert('sim_campaigns', id=n['N']['CAMPAIGN'])
+            setup += insert('sync_sweep_promises', id=job, registered_solver_id=n['N']['SOLVER'], status='cancelled',
+                source_base_url='https://hub.invalid', source_instance_id='isolated-fixture')
+            setup += insert('registered_remote_solvers', id=n['N']['SOLVER'], instance_id='isolated-fixture')
+            setup += insert('sync_api_settings', id=1, remote_solver_registered_id=n['N']['SOLVER'], upstream_base_url='https://hub.invalid')
+            setup += insert('calculation_epochs', id=n['N']['CURRENT'], current=True)
+            setup += insert('progressive_generations', id=n['GENERATION'], epoch_id=n['N']['CURRENT'],
+                campaign_id=n['N']['CAMPAIGN'], status='active', benchmark_only=False)
+            setup += insert('progressive_remote_dispatches', sim_job_id=job, promise_id=job,
+                solver_id=n['N']['SOLVER'], content_signature=p['assignment'], envelope=envelope)
+            setup += insert('progressive_worker_submission_intents', sim_job_id=job, assignment_signature=p['assignment'])
+            for point, local in zip(p['hub'][3], p['worker'][3]):
+                raw, seq = point['alias'], point['seq']
+                aid, rid = (point['id'], point['result']) if hub else (point['remote'], point['rid'])
+                setup += insert('results', id=rid, sim_job_id=job, engine_job_id=job, status='failed',
+                    aoa_deg=point['alpha'], engine_case_slug=point['case'])
+                setup += insert('result_attempts', id=aid, result_id=rid, sim_job_id=job, engine_job_id=job,
+                    status='failed', valid_for_polar=False, converged=False, method_key=point['method'],
+                    aoa_deg=point['alpha'], engine_case_slug=point['case'], evidence_payload={})
+                for report_seq in (seq, raw['sequence']):
+                    if report_seq == 2 and point['alpha'] == 2: continue  # already present from the first point
+                    setup += insert('progressive_remote_reports', sim_job_id=job, sequence=report_seq,
+                                    content_signature=raw['report_signature'], report={})
+                    setup += insert('progressive_remote_report_inventories', sim_job_id=job, sequence=report_seq,
+                                    report_content_signature=raw['report_signature'])
+                setup += insert('progressive_remote_report_sources', sim_job_id=job, sequence=raw['sequence'],
+                    point_content_signature=point['point'], case_slug=point['case'], aoa_deg=point['alpha'])
+                if hub:
+                    setup += insert('progressive_historical_raw_archives', **raw)
+                    setup += insert('progressive_remote_evidence_receipts', sim_job_id=job, sequence=seq,
+                        point_content_signature=point['point'], result_attempt_id=aid,
+                        remote_result_id=point['rid'], remote_result_attempt_id=point['remote'])
+                    setup += insert('sync_brokered_evidence_uploads', id=point['upload'], engine_job_id=job,
+                        canonical_result_attempt_id=aid, canonical_result_id=rid, canonical_artifact_id=point['artifact'],
+                        promise_id=job, solver_id=n['N']['SOLVER'], source_instance_id=raw['source_instance_id'],
+                        remote_result_id=point['rid'], remote_result_attempt_id=point['remote'], engine_case_slug=point['case'],
+                        aoa_deg=point['alpha'], state='bound', bound_at=raw['verified_at'], verified_at=raw['verified_at'],
+                        bucket=point['bucket'], object_key=point['key'], generation=point['generation'], crc32c=point['crc'],
+                        stored_sha256=point['sha'], stored_byte_size=point['size'], tar_sha256=point['tarSha'], tar_byte_size=point['tarSize'],
+                        manifest_sha256=point['manifest'], manifest_byte_size=point['manifestSize'], bundled_file_count=point['members'], zstd_level=raw['zstd_level'])
+                    setup += insert('solver_evidence_artifacts', id=point['artifact'], sim_job_id=job, engine_job_id=job,
+                                    result_id=rid, result_attempt_id=aid)
+                    setup += insert('solver_evidence_blobs', id=point['archive'], backend='gcs', compression='zstd',
+                        bucket=point['bucket'], object_key=point['key'], generation=point['generation'], crc32c=point['crc'],
+                        sha256=point['sha'], byte_size=point['size'], uncompressed_tar_sha256=point['tarSha'],
+                        uncompressed_tar_byte_size=point['tarSize'], verifiedAt=raw['verified_at'])
+                    setup += insert('solver_evidence_archives', id=point['archive'], result_attempt_id=aid,
+                                    source_artifact_id=point['artifact'], blob_id=point['archive'], state='current')
+                else:
+                    setup += insert('progressive_worker_reports', sim_job_id=job, sequence=seq,
+                        assignment_signature=p['assignment'], content_signature=raw['report_signature'],
+                        stopped_engine_job_id=job if seq == 3 else None, acknowledged_at=raw['verified_at'])
+                    setup += insert('progressive_worker_evidence_receipts', sim_job_id=job, sequence=seq, content_signature=raw['report_signature'])
+                    setup += insert('progressive_worker_evidence_attempts', sim_job_id=job, sequence=seq,
+                                    result_attempt_id=aid, point_content_signature=point['point'])
+                    setup += insert('progressive_worker_hub_receipts', sim_job_id=job, sequence=seq, result_attempt_id=aid,
+                        point_content_signature=point['point'], receipt={'resultAttemptId':point['id']}, delivered_at=raw['verified_at'])
+                    setup += insert('progressive_worker_archive_receipts', sim_job_id=job, point_content_signature=point['point'],
+                        brokered_upload_id=point['upload'], receipt=dict(receipt=local['receipt'], receiptHmac=local['hmac']), received_at=raw['verified_at'])
+                    setup += insert('progressive_worker_archive_reclaims', sim_job_id=job, point_content_signature=point['point'], completed_at=raw['verified_at'])
+            sql(setup)
+            # Restore every local referenced-key relationship, including the
+            # nondeferrable composite edges inspected by the production fence.
+            quoted_tables = ','.join(literal(t) for t in tables)
+            uniqueness = sql(f'''SELECT c.relname,string_agg(quote_ident(a.attname),',' ORDER BY k.ord)
+              FROM pg_constraint q JOIN pg_class c ON c.oid=q.conrelid
+              CROSS JOIN LATERAL unnest(q.conkey) WITH ORDINALITY k(num,ord)
+              JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.num
+              WHERE q.contype IN ('p','u') AND c.relnamespace='public'::regnamespace
+                AND c.relname IN ({quoted_tables}) GROUP BY c.relname,q.oid''')
+            statements = []
+            for line in uniqueness.splitlines():
+                table, columns = line.split('|')
+                statements.append(f'ALTER TABLE {schema}.{table} ADD UNIQUE({columns})')
+            sql(';'.join(statements))
+            edges = sql(f'''SELECT child.relname,parent.relname,
+                (SELECT string_agg(quote_ident(a.attname),',' ORDER BY k.ord) FROM unnest(q.conkey) WITH ORDINALITY k(num,ord)
+                 JOIN pg_attribute a ON a.attrelid=child.oid AND a.attnum=k.num),
+                (SELECT string_agg(quote_ident(a.attname),',' ORDER BY k.ord) FROM unnest(q.confkey) WITH ORDINALITY k(num,ord)
+                 JOIN pg_attribute a ON a.attrelid=parent.oid AND a.attnum=k.num)
+              FROM pg_constraint q JOIN pg_class child ON child.oid=q.conrelid JOIN pg_class parent ON parent.oid=q.confrelid
+              WHERE q.contype='f' AND child.relnamespace='public'::regnamespace AND child.relname IN ({quoted_tables})
+                AND parent.relnamespace='public'::regnamespace AND parent.relname IN ({quoted_tables})''')
+            statements = []
+            for line in edges.splitlines():
+                child, parent, keys, targets = line.split('|')
+                statements.append(f'ALTER TABLE {schema}.{child} ADD FOREIGN KEY({keys}) REFERENCES {schema}.{parent}({targets})')
+            sql(';'.join(statements))
+        @contextlib.contextmanager
+        def database(hub):
+            with historical_database_session() as query:
+                query('ROLLBACK')
+                query(f'SET search_path={schemas[0 if hub else 1]},public')
+                yield query
+        yield dict(**p, database=database, schemas=schemas, sql=sql)
+    finally:
+        for schema in schemas:
+            sql(f'DROP SCHEMA IF EXISTS {schema} CASCADE')
+
+
+@pytest.mark.parametrize('grant', ['valid','expired','missing','delayed'])
+def test_cancelled_historical_aliases_preview_then_remove(cancelled_discard_alias_database, monkeypatch, capsys, grant):
+    import time
+    p = cancelled_discard_alias_database
+    n, a, job = p['n'], p['a'], p['job']
+    with p['database'](True) as query:
+        hub, held = a['read_only'](n, query, p['pairs'], True)
+        assert not held and len(hub[job][3]) == 2
+        assert n['snapshot'](query, p['pairs'], True)[0] == {}  # default remains closed
+    with p['database'](False) as query:
+        worker, held = a['read_only'](n, query, p['pairs'], False)
+        assert not held
+    monkeypatch.setitem(n, 'database', p['database'])
+    monkeypatch.setitem(n, 'check_volume', lambda: None)
+    monkeypatch.setitem(n, 'VOLUME', p['root'].parents[1])
+    monkeypatch.setitem(n['N'], 'in_use', lambda _: set())
+    cloud = {job:dict(checked=2, bytes=sum(point['size'] for point in hub[job][3]))}
+    a['remote'](n, p['h'], p['pairs'][0], hub, cloud, None, 'a'*64)
+    preview = json.loads(capsys.readouterr().out)['result']['ok'][job][0]
+    assert p['root'].exists() and not (p['root'] / '.publication.lock').exists()
+    with contextlib.ExitStack() as held_hub:
+        def reply(_stream, _deadline):
+            active = held_hub.enter_context(a['final_gate'](n, p['h'], held_hub.enter_context(p['database'](True)),
+                                                         p['pairs'][0], True, hub))
+            assert active.deadline > __import__('time').monotonic()
+            age = active.deadline - time.monotonic()
+            if grant == 'expired': age = 0
+            if grant == 'delayed':
+                age = 0.01
+                time.sleep(0.02)
+            response = dict(job=job, plan=preview, authorized=True, maxAgeSeconds=age)
+            if grant == 'missing': response.pop('maxAgeSeconds')
+            return response
+        monkeypatch.setitem(p['h']['read_line'].__globals__, 'read_line', reply)
+        if grant == 'valid':
+            a['remote'](n, p['h']['read_line'].__globals__, p['pairs'][0], hub, cloud, {job:preview}, 'a'*64)
+        else:
+            with pytest.raises(ValueError, match='hub (gate missing|grant expired)'):
+                a['remote'](n, p['h']['read_line'].__globals__, p['pairs'][0], hub, cloud, {job:preview}, 'a'*64)
+            assert p['root'].exists() and not (p['root'] / '.publication.lock').exists()
+            return
+    responses = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert responses[0]['op'] == 'commit' and responses[-1]['result']['ok'][job][0] == preview
+    assert not p['root'].exists() and (p['sub'] / '.submission-cancelled.json').exists()
+    assert not (p['sub'] / n['JOURNAL']).exists()
+    with p['database'](False) as query:
+        assert query(f"SELECT strip_report#>>'{{workerRetirement,plan}}' FROM sim_jobs WHERE id='{job}'") == [preview]
+        assert query('SELECT count(*) FROM result_attempts') == ['2']
+    with p['database'](True) as query:
+        assert query('SELECT count(*) FROM progressive_historical_raw_archives') == ['2']
+
+
+@pytest.mark.parametrize('field,value', [
+    ('sim_job_id','00000000-0000-0000-0000-000000000001'),
+    ('solver_id','00000000-0000-0000-0000-000000000001'), ('source_instance_id','foreign'),
+    ('promise_id','00000000-0000-0000-0000-000000000001'), ('point_content_signature','f'*64),
+    ('generation','1'), ('crc32c','BBBBBB=='), ('zstd_level',9), ('stored_sha256','f'*64),
+    ('stored_bytes',1), ('tar_sha256','f'*64), ('tar_bytes',1), ('manifest_sha256','f'*64),
+    ('manifest_bytes',1), ('bundled_file_count',1), ('bucket','foreign'), ('object_key','foreign'),
+    ('verified_at','2026-12-18T00:01:00Z'), ('sequence',4), ('assignment_signature','f'*64),
+])
+def test_cancelled_historical_aliases_refuse_each_identity(cancelled_discard_alias_database, field, value):
+    p = cancelled_discard_alias_database
+    # Incident copies are intentionally mutable; public historical rows retain
+    # their unchanged immutable trigger. A failed FK also safely rejects drift.
+    if field == 'sequence':
+        point = p['hub'][3][0]
+        p['sql'](f'''SET search_path={p['schemas'][0]},public;
+          INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature) VALUES('{p['job']}',4,'{'c'*64}');
+          INSERT INTO progressive_remote_report_inventories(sim_job_id,sequence,report_content_signature)
+            VALUES('{p['job']}',4,'{'c'*64}');
+          INSERT INTO progressive_remote_report_sources(sim_job_id,sequence,point_content_signature)
+            VALUES('{p['job']}',4,'{point['point']}');''')
+    try:
+        p['sql'](f'''UPDATE {p['schemas'][0]}.progressive_historical_raw_archives SET {field}=
+          {str(value) if type(value) is int else "'"+value+"'"} WHERE sequence=1''')
+    except ValueError:
+        return
+    with p['database'](True) as query:
+        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], True)
+        assert not ready and p['job'] in held
+    assert p['root'].exists()
+
+
+@pytest.mark.parametrize('fault', ['truncated','unpacked','extra','missing','media','publication','gate','changed'])
+def test_cancelled_historical_aliases_keep_every_byte_on_unproved_source(cancelled_discard_alias_job, fault):
+    import time
+    p = cancelled_discard_alias_job
+    plan = p['invoke']()
+    folder = p['root'] / 'cases/c1/a0/evidence'
+    bundle = folder / 'engine_evidence.tar.zst'
+    if fault == 'truncated': bundle.write_bytes(bundle.read_bytes()[:-12])
+    elif fault == 'unpacked': (folder / 'time_directories/1/U').write_bytes(b'tampered')
+    elif fault == 'extra': _write(folder / 'openfoam/unknown', b'extra')
+    elif fault == 'missing': (folder / 'time_directories/1/U').unlink()
+    elif fault == 'media': _write(p['root'] / 'cases/c1/frame.png', b'not archived')
+    elif fault == 'publication': _write(p['root'] / '.publication.lock', b'')
+    def guard(_):
+        if fault == 'changed': _write(p['root'] / 'unaccounted', b'late')
+        return time.monotonic() + 5
+    with pytest.raises((ValueError, FileNotFoundError)):
+        p['invoke'](plan['plan'], None if fault == 'gate' else guard)
+    assert bundle.exists() and p['root'].exists() and not (p['sub'] / p['n']['STAGE']).exists()
+
+
+@pytest.mark.parametrize('fault', ['missing','generation','stored-sha256','zstd-level',None])
+def test_cancelled_historical_aliases_cloud_pin(cancelled_discard_alias_job, monkeypatch, fault):
+    import shlex
+    import subprocess
+    from types import SimpleNamespace
+    p, real_run = cancelled_discard_alias_job, subprocess.run
+    n, job = p['n'], p['job']
+    objects = {}
+    for point in p['hub'][3]:
+        objects[point['key']] = dict(bucket=point['bucket'], name=point['key'], generation=point['generation'],
+            crc32c=point['crc'], size=str(point['size']), metadata={k:str(v) for k,v in {
+                'stored-sha256':point['sha'], 'stored-size':point['size'], 'tar-sha256':point['tarSha'],
+                'tar-size':point['tarSize'], 'manifest-sha256':point['manifest'], 'manifest-size':point['manifestSize'],
+                'bundled-file-count':point['members'], 'zstd-level':point['alias']['zstd_level']}.items()})
+    first = objects[p['hub'][3][0]['key']]
+    if fault == 'generation': first['generation'] = '1'
+    elif fault in ('stored-sha256','zstd-level'): first['metadata'][fault] = 'wrong'
+    transport = '''
+const objects=OBJECTS;
+process.env.AIRFOILFOAM_EVIDENCE_BUCKET='fixture';
+process.env.AIRFOILFOAM_DEPLOYMENT_ROLE='hub';
+class Storage {bucket(bucket){return {file(key,options){
+ if(bucket!=='fixture' || !options.generation) throw Error('foreign pin');
+ return {async getMetadata(){
+  if(MISSING) throw Object.assign(Error('missing'),{code:404});
+  return [objects[key]];
+ }};
+}};}}
+'''.replace('OBJECTS', json.dumps(objects)).replace('MISSING', 'true' if fault == 'missing' else 'false')
+    def local_cloud(command, **kwargs):
+        assert command[0] == 'ssh' and 'airfoils.pro' in command
+        arguments = shlex.split(command[-1])
+        code = arguments[-1].replace('import {Storage} from "@google-cloud/storage";', transport)
+        assert code != arguments[-1]
+        run = real_run(['node','--import','tsx','--input-type=module','-e',code],
+                       cwd=Path(__file__).parents[1] / 'apps/api',
+                       input=kwargs['input'], text=True, capture_output=True, timeout=30)
+        assert run.returncode == 0, run.stderr[-1200:]
+        return SimpleNamespace(returncode=run.returncode, stdout=run.stdout)
+    monkeypatch.setattr(subprocess, 'run', local_cloud)
+    result = n['cloud_check']({job:p['hub']}, historical_aliases=True)[job]
+    if fault is None:
+        assert result == dict(checked=2, bytes=sum(point['size'] for point in p['hub'][3]))
+    else:
+        assert result['error'] == ('object-'+fault if fault in ('stored-sha256','zstd-level') else fault)
+    assert p['root'].exists()
+
+
+@pytest.mark.parametrize('fault', ['count','upload','receipt','history','worker-count','worker-upload','identity','child','valid','media'])
+def test_cancelled_historical_aliases_bijection_and_owners(cancelled_discard_alias_database, fault):
+    p = cancelled_discard_alias_database
+    hub = not fault.startswith('worker-') and fault != 'identity'
+    schema = p['schemas'][0 if hub else 1]
+    job = p['job']
+    change = {
+        'count': 'UPDATE sim_jobs SET completed_cases=1',
+        'upload': "DELETE FROM sync_brokered_evidence_uploads WHERE id='"+p['hub'][3][0]['upload']+"'",
+        'receipt': "DELETE FROM progressive_remote_evidence_receipts WHERE result_attempt_id='"+p['hub'][3][0]['id']+"'",
+        'history': "DELETE FROM progressive_historical_raw_archives WHERE sequence=1",
+        'worker-count': 'UPDATE sim_jobs SET completed_cases=1',
+        'worker-upload': "UPDATE progressive_worker_archive_receipts SET brokered_upload_id='"+p['hub'][3][0]['upload']+"'",
+        'identity': "UPDATE sync_api_settings SET remote_solver_registered_id=NULL",
+        'child': f'''INSERT INTO sim_jobs(id,parent_job_id,status,"finishedAt","ingestedAt")
+            VALUES('00000000-0000-0000-0000-000000000001','{job}','done',now(),now())''',
+        'valid': 'UPDATE result_attempts SET valid_for_polar=true',
+        'media': f"INSERT INTO result_media(storage_key) VALUES('jobs/{job}/cases/extra.png')",
+    }[fault]
+    p['sql'](f'SET search_path={schema},public;'+change)
+    with p['database'](hub) as query:
+        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], hub)
+    assert not ready and job in held and p['root'].exists()
+
+
+@pytest.mark.parametrize('hub', [False, True])
+def test_cancelled_historical_aliases_read_only_and_late_drift(cancelled_discard_alias_database, hub):
+    p = cancelled_discard_alias_database
+    with p['database'](hub) as query:
+        seen = []
+        def observed(statement):
+            seen.append(statement)
+            assert 'FOR UPDATE' not in statement and 'FOR SHARE' not in statement and 'LOCK TABLE' not in statement
+            return query(statement)
+        pinned, held = p['a']['read_only'](p['n'], observed, p['pairs'], hub)
+        assert pinned and not held and seen[0].endswith('READ ONLY') and seen[-1] == 'ROLLBACK'
+        assert query('SHOW transaction_read_only') == ['off']
+        # A writer can run between byte/cloud verification and the short gate.
+        schema = p['schemas'][0 if hub else 1]
+        p['sql'](f'SET search_path={schema},public; UPDATE sim_jobs SET completed_cases=1')
+        with pytest.raises(ValueError, match='ownership changed'):
+            with p['a']['final_gate'](p['n'], p['h'], query, p['pairs'][0], hub, pinned):
+                pytest.fail('late drift passed the final gate')
+    assert p['root'].exists() and not (p['root'] / '.publication.lock').exists()
+
+
+@pytest.mark.parametrize('other', ['--include-aborted','--historical-working-files','--include-unstaged-diagnostics','--confirm-removed'])
+def test_cancelled_historical_aliases_cli_modes_remain_disjoint(other):
+    import subprocess
+    import sys
+    script = Path(__file__).parents[1] / 'scripts/deploy/retire-cancelled-delivered-hz.py'
+    flags = ['--include-historical-aliases', other] + (['a'*64] if other == '--confirm-removed' else [])
+    result = subprocess.run([sys.executable,'-B',str(script),*flags], input='invalid JSON',
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2 and 'Traceback' not in result.stderr and not result.stdout
+
+
+def test_cancelled_historical_aliases_full_local_cli(cancelled_discard_alias_database, monkeypatch, capsys):
+    """Real parser, framing, two database gates, archive streams, removal and ACK.
+
+    Only SSH/cloud/container transports are replaced. No credentials, remote
+    endpoints, other checkouts or production rows are accessible to this test.
+    """
+    import subprocess
+    import sys
+    p = cancelled_discard_alias_database
+    n, job = p['n'], p['job']
+    repo = Path(__file__).parents[1]
+    bootstrap = r'''
+VOLUME=Path(VOLUME_PATH)
+def check_volume(): pass
+N['in_use']=lambda _:set()
+@contextlib.contextmanager
+def database(hub):
+    schema=SCHEMAS[0 if hub else 1]
+    with subprocess.Popen(['psql','-X','-qAtw','-v','ON_ERROR_STOP=1'],stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1) as proc:
+        def query(sql):
+            proc.stdin.write(sql+';'+chr(10)+chr(92)+'echo ALIAS-FIXTURE-END'+chr(10));proc.stdin.flush()
+            rows=[]
+            while True:
+                row=proc.stdout.readline()
+                if not row:raise ValueError(proc.stderr.read(1000))
+                if row=='ALIAS-FIXTURE-END'+chr(10):return rows
+                rows.append(row.rstrip(chr(10)))
+        try:
+            query("SET statement_timeout='2s';SET lock_timeout='150ms';SET search_path="+schema+",public")
+            yield query
+        finally:
+            if proc.poll() is None:proc.communicate('ROLLBACK;'+chr(10),timeout=5)
+def verify_aborted_bundle(root,folder,sha):
+    from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+    manifest=(folder/'evidence_manifest.json').read_bytes()
+    if hashlib.sha256(manifest).hexdigest()!=sha:raise ValueError('fixture manifest differs')
+    # A separate writer must remain free while the native verifier hashes.
+    with database(False) as writer:writer('UPDATE sim_jobs SET completed_cases=completed_cases')
+    result,count=verify_local_archive_manifest_members(folder/'engine_evidence.tar.zst',expected_manifest=manifest)
+    return [result.stored_sha256,result.stored_size,result.tar_sha256,result.tar_size,count]
+'''.replace('VOLUME_PATH', repr(str(p['root'].parents[1]))).replace('SCHEMAS', repr(p['schemas']))
+    real_source = n['source_bytes']
+    def sources(name):
+        original = real_source(name)
+        if name != 'cancelled_delivered_aliases.py': return original
+        wrapper = '\n_fixture_controller=controller\ndef controller(n,code,gates,source,values,discard):\n' + \
+                  ' return _fixture_controller(n,code,gates,source+' + repr(bootstrap) + ',values,discard)\n'
+        return original + wrapper.encode()
+    monkeypatch.setitem(n, 'source_bytes', sources)
+    monkeypatch.setitem(n, 'database', p['database'])
+    def cloud(groups, *, historical_aliases=False):
+        assert historical_aliases and set(groups) == {job}
+        # A separate hub writer must also be free during cloud verification.
+        p['sql'](f'SET search_path={p["schemas"][0]},public;SET lock_timeout=\'150ms\';'
+                 'UPDATE sim_jobs SET completed_cases=completed_cases')
+        return {job:dict(checked=2, bytes=sum(point['size'] for point in groups[job][3]))}
+    monkeypatch.setitem(n, 'cloud_check', cloud)
+    real_popen, transports = subprocess.Popen, []
+    def local_process(command, **kwargs):
+        if command[0] != 'ssh': return real_popen(command, **kwargs)
+        assert 'hz-solver2' in command
+        transports.append('local-worker')
+        return real_popen([sys.executable,'-IB','-c',
+            "import json,sys;exec(compile(json.loads(sys.stdin.buffer.readline()),'<local alias fixture>','exec'))"], **kwargs)
+    monkeypatch.setattr(subprocess, 'Popen', local_process)
+    def cli(values, reviewed=None):
+        monkeypatch.setattr(sys, 'argv', [str(repo / 'scripts/deploy/retire-cancelled-delivered-hz.py'),
+            '--include-historical-aliases', *(['--discard',reviewed] if reviewed else [])])
+        monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(values)))
+        n['controller']()
+        return [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    preview = cli(p['pairs'])
+    assert preview[-1]['count'] == 1, preview
+    reviewed = [[job,p['assignment'],preview[0]['ok'][job][0]]]
+    assert preview[-1]['sha'] == n['digest'](reviewed)
+    applied = cli(reviewed, preview[-1]['sha'])
+    assert applied[-1]['count'] == 1, applied
+    assert applied[-1]['sha'] == preview[-1]['sha'] and transports == ['local-worker','local-worker']
+    assert not p['root'].exists() and (p['sub'] / '.submission-cancelled.json').exists()
+
+
+@pytest.mark.parametrize('raw_count', [0,1,2,3,4])
+def test_cancelled_historical_aliases_raw_folder_boundary(cancelled_discard_alias_job, raw_count):
+    import copy
+    import time
+    from airfoilfoam.evidence_store import create_tar_zst
+    p = cancelled_discard_alias_job
+    n, root = p['n'], p['root']
+    points = n['compare'](p['job'], json.loads(n['encode'](p['hub'])), p['worker'])
+    for index in range(3, raw_count+1):
+        case = root / 'cases' / f'c{index}'
+        shutil.copytree(root / 'cases/c2', case)
+        folder = case / 'a0/evidence'
+        (folder / 'engine_evidence.tar.zst').unlink()
+        manifest = json.loads((folder / 'evidence_manifest.json').read_text())
+        manifest.update(casePath=str(case), postPath=str(case / 'transient_a0'), aoaDeg=index)
+        sidecar = _write_json(folder / 'evidence_manifest.json', manifest)
+        record = create_tar_zst(folder, folder / 'engine_evidence.tar.zst', level=10)
+        point = copy.deepcopy(points[('c2',2)])
+        point.update(case=f'c{index}', alpha=index, sha=record.stored_sha256, size=record.stored_size,
+            tarSha=record.tar_sha256, tarSize=record.tar_size, manifest=hashlib.sha256(sidecar.read_bytes()).hexdigest(),
+            manifestSize=sidecar.stat().st_size)
+        point['alias'].update(point_content_signature=str(index)*64, stored_sha256=point['sha'],stored_bytes=point['size'],
+            tar_sha256=point['tarSha'],tar_bytes=point['tarSize'],manifest_sha256=point['manifest'],manifest_bytes=point['manifestSize'])
+        points[(f'c{index}',index)] = point
+        polar = copy.deepcopy(p['result']['polars'][1])
+        for item in polar['attempts']:
+            item.update(case_slug=f'c{index}',aoa_deg=index)
+            for artifact in item['evidence_artifacts']:
+                if artifact['kind'] == 'manifest': artifact.update(sha256=point['manifest'],byte_size=point['manifestSize'])
+                elif artifact['kind'] == 'engine_bundle': artifact.update(sha256=point['sha'],byte_size=point['size'])
+        polar['points'] = polar['attempts']
+        p['result']['polars'].append(polar)
+    if raw_count < 2:
+        for index in range(raw_count+1, 3):
+            point, folder = points[(f'c{index}',index)], root / f'cases/c{index}/a0/evidence'
+            for name in ('openfoam','time_directories'): shutil.rmtree(folder / name)
+            (folder / 'engine_evidence.tar.zst').unlink()
+            auth = dict(jobId=p['job'],caseSlug=f'c{index}',evidenceBase='a0/evidence',
+                        receiptHmac=point['hmac'],receipt=point['receipt'])
+            _write_json(folder / 'brokered_hub_binding.database.json', dict(state='hub_progressive_custody',authorization=auth))
+            intent = dict(kind='brokered-local-evidence-reclaim-intent',authorization=auth,plannedBytes=point['size'],
+                          paths=[dict(name='engine_evidence.tar.zst',byteSize=point['size'])])
+            _write_json(folder / 'brokered_local_reclaim.intent.json',intent)
+            _write_json(folder / 'brokered_local_reclaim.json',dict(authorization=auth,state='complete',
+                intentSha256=n['digest'](intent),deletedPaths=['engine_evidence.tar.zst'],bytesDeleted=point['size']))
+    _write_json(root / 'result.json',p['result'])
+    _write_json(root / 'status.json',dict(job_id=p['job'],state='cancelled',active_pids=[],completed_cases=len(points)))
+    def invoke(expected=None):
+        return n['retire'](root.parents[1],p['job'],'cancelled',points,'f'*64,set(),lambda:True,
+            expected is not None,expected,alias_mode=p['a'],final_guard=lambda _:time.monotonic()+5)
+    if 1 <= raw_count <= 3:
+        preview = invoke()
+        assert invoke(preview['plan']) == preview and not root.exists()
+    else:
+        with pytest.raises(ValueError,match='raw folder count'): invoke()
+        assert root.exists() and not (root / '.publication.lock').exists()
 
 
 def _fast_v2_install_guards(sql, schema):

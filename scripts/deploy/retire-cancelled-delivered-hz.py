@@ -7,6 +7,8 @@ must already have a durable brokered archive and completed native reclaim.
 Neither GCS nor the evidence records can be removed or edited by this command.
 With --historical-working-files, original history and bindings remain local;
 only authenticated duplicate positive-time fields can be retired.
+With --include-historical-aliases, exact historical/registered aliases may also
+protect fully authenticated local raw bundles. This is a separate manual mode.
 """
 import argparse
 import collections
@@ -936,10 +938,16 @@ console.log(JSON.stringify(output));
 """
 
 
-def cloud_check(groups):
+def cloud_check(groups, *, historical_aliases=False):
     import shlex
+    code = CLOUD
+    if historical_aliases:
+        marker = '"bundled-file-count":x.members};'
+        require(code.count(marker) == 1, 'historical alias cloud verifier changed')
+        code = code.replace(marker,
+                            '"bundled-file-count":x.members,"zstd-level":x.alias.zstd_level};')
     command = ["docker", "exec", "-i", "-w", "/app/apps/api", "app-node-api-1",
-               "node", "--import", "tsx", "--input-type=module", "-e", CLOUD]
+               "node", "--import", "tsx", "--input-type=module", "-e", code]
     proc = subprocess.run(N["ssh"]("airfoils.pro") + [shlex.join(command)],
                           input=encode({j: x[3] for j, x in groups.items()}), timeout=100,
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -1523,7 +1531,7 @@ def checked_bytes(path, limit):
         return data
 
 
-def scientific(root, state, points, *, result_seal=None):
+def scientific(root, state, points, *, result_seal=None, raw_validator=None, raw_paths=None):
     def unique_fields(items):
         value = {}
         for key, item in items:
@@ -1552,7 +1560,7 @@ def scientific(root, state, points, *, result_seal=None):
                     and case not in (".", ".."), "additional scientific attempt")
             remaining.remove(key)
             p = points[key]
-            require(useful or not attempts or "diagnostic" in p, "additional point data")
+            require(useful or not attempts or "diagnostic" in p or raw_validator is not None, "additional point data")
             require(a.get("method_key") == p["method"] and a.get("converged") is False
                     and not a.get("images") and not a.get("mean_images") and not a.get("video"),
                     "productive or media-bearing angle")
@@ -1585,8 +1593,10 @@ def scientific(root, state, points, *, result_seal=None):
             require(folder not in directories and folder.resolve(strict=True) == folder,
                     "ambiguous evidence path")
             directories.add(folder)
-            require(set(os.listdir(folder)) == {"brokered_hub_binding.database.json", "brokered_local_reclaim.json",
-                    "brokered_local_reclaim.intent.json", "evidence_manifest.json"}, "local evidence remains")
+            raw = raw_validator is not None and os.path.lexists(folder / 'engine_evidence.tar.zst')
+            if not raw:
+                require(set(os.listdir(folder)) == {"brokered_hub_binding.database.json", "brokered_local_reclaim.json",
+                        "brokered_local_reclaim.intent.json", "evidence_manifest.json"}, "local evidence remains")
             manifest = checked_bytes(folder / "evidence_manifest.json", 64 * 1024**2)
             require(len(manifest) == p["manifestSize"] and hashlib.sha256(manifest).hexdigest() == p["manifest"],
                     "manifest does not match cloud")
@@ -1611,6 +1621,9 @@ def scientific(root, state, points, *, result_seal=None):
                     require(ident in members and all(name != x and not name.startswith(x + "/") for x in excluded),
                             "unarchived member")
             require(pack == 1, "archive missing")
+            if raw:
+                raw_paths.update(raw_validator(root, folder, p))
+                continue
             ack, intent, done = [json.loads(checked_bytes(folder / name, 65536)) for name in (
                 "brokered_hub_binding.database.json", "brokered_local_reclaim.intent.json", "brokered_local_reclaim.json")]
             auth = ack["authorization"]
@@ -1915,7 +1928,7 @@ def interrupted_continuation(root, mesh, result_seal):
 
 
 def inventory(root, directories, created_publication=None, interrupted_bundle=None, *, quarantined_paths=None,
-              quarantine_mesh=None, continuation_result=None):
+              quarantine_mesh=None, continuation_result=None, authenticated_paths=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -1932,7 +1945,8 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                 if created_publication is not None and directory == root and name == ".publication.lock":
                     require(publication_identity(st) == created_publication, "publication lock changed")
                     continue
-                require((quarantined_paths is not None and path in quarantined_paths) or path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
+                require((authenticated_paths is not None and path in authenticated_paths) or
+                        (quarantined_paths is not None and path in quarantined_paths) or path == interrupted_bundle or not re.search(r"(?:\.tar(?:\..*)?$|^core(?:\..*)?$|quarantine|forensic|retention-hold|"
                                       r"\.(?:png|webp|mp4|mov|avi|mkv|vtu|vtk|vti|vtp)$)", name, re.I),
                         "local archive, diagnostic or media")
                 if name == "evidence_manifest.json":
@@ -2036,7 +2050,7 @@ def publication_identity(value):
 
 
 def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False,
-           *, interrupted_package=None, assignment_signature=None):
+           *, interrupted_package=None, assignment_signature=None, alias_mode=None, final_guard=None):
     """Preview/apply local retirement; caller retains the existing DB/live leases.
 
     The internal interrupted_package opt-in is the codec's exact acknowledgement
@@ -2060,6 +2074,11 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                         "lastIndex":interrupted["registration"]["scope"]["deliveredAngleCount"]}
     root, sub = position(volume, job)
     stage, journal = sub / STAGE, sub / JOURNAL
+    if alias_mode is not None:
+        require(engine == 'cancelled' and sibling is None and not allow_interrupted
+                and interrupted_package is None, 'historical alias mode conflict')
+        require(not any(os.path.lexists(p) for p in (stage, journal, root / '.publication.lock')),
+                'historical alias pending retirement or publication')
     if interrupted is not None:
         # Check both namespaces before opening any owner lock, journal or raw
         # proof. A same-filesystem bind on jobs/submissions is still an alias.
@@ -2137,7 +2156,13 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                         "closed_progressive_duplicate_files.complete.json",
                         "closed_progressive_duplicate_files.intent.json")), "protected interrupted workspace")
             result_seal = {} if interrupted is not None else None
-            folders = scientific(root, engine, points, result_seal=result_seal)
+            authenticated_paths = None
+            removal = None
+            if alias_mode is None:
+                folders = scientific(root, engine, points, result_seal=result_seal)
+            else:
+                folders, authenticated_paths = alias_mode['scientific'](globals(), root, engine, points)
+                removal = alias_mode['removal_plan'](root)
             quarantine = None
             quarantine_paths = None
             if interrupted is not None:
@@ -2164,7 +2189,10 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     folders.add(last)
                     bundle = last / "engine_evidence.tar.zst"
             plan = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths,
-                             quarantine_mesh=mesh_context,continuation_result=result_seal)
+                             quarantine_mesh=mesh_context,continuation_result=result_seal,
+                             authenticated_paths=authenticated_paths)
+            if alias_mode is not None:
+                plan['historicalAliases'] = digest([points[k]['alias'] for k in sorted(points)])
             if quarantine is not None:
                 plan["interruptedPackage"] = quarantine
             if abort:
@@ -2184,6 +2212,13 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             if not apply:
                 return current
             require(current["plan"] == expected, "workspace changed since preview")
+            if alias_mode is not None:
+                require(callable(final_guard), 'historical alias final gate missing')
+                alias_deadline = final_guard(current)
+                require(type(alias_deadline) is float and time.monotonic() < alias_deadline,
+                        'historical alias final gate expired')
+                final = inventory(root, folders, authenticated_paths=authenticated_paths)
+                require(all(final[k] == current[k] for k in final), 'historical alias files changed before detach')
             if publication_absent:
                 fd = os.open(publication, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
                 try:
@@ -2248,7 +2283,10 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     stage.stat().st_dev == sub.stat().st_dev and shutil.rmtree.avoids_symlink_attacks, "unsafe stage")
             if interrupted is not None:
                 require(lease(), "lost worker ownership before quarantine unlink")
-            shutil.rmtree(stage)
+            if alias_mode is None:
+                shutil.rmtree(stage)
+            else:
+                alias_mode['remove'](stage, removal, created_publication, alias_deadline)
             N["sync_directory"](sub)
         require(not os.path.lexists(root) and not os.path.lexists(stage), "workspace remains")
         return current
@@ -2876,12 +2914,25 @@ def controller():
                       help="retain historical originals and retire only authenticated duplicate time fields")
     mode.add_argument("--include-unstaged-diagnostics", action="store_true",
                       help="prove unlinked v1 material or cancelled diagnostic-only v2 hard-solver copies against exact cloud originals and a staged terminal copy")
+    mode.add_argument("--include-historical-aliases", action="store_true",
+                      help="prove exact historical/registered raw custody aliases before retiring cancelled failed-attempt workspaces")
     args = parser.parse_args()
     if args.confirm_removed is not None and (
-            args.include_aborted or args.historical_working_files or args.include_unstaged_diagnostics):
+            args.include_aborted or args.historical_working_files or args.include_unstaged_diagnostics
+            or args.include_historical_aliases):
         parser.error("--confirm-removed cannot be combined with a retirement mode")
     values = json.load(sys.stdin)
     require(type(values) is list and all(type(x) is list for x in values), "input")
+    if args.include_historical_aliases:
+        alias = {}
+        code = source_bytes('cancelled_delivered_aliases.py').decode()
+        gates = source_bytes('cancelled_historical_receipts.py').decode()
+        exec(compile(code, '<versioned historical aliases>', 'exec'), alias)
+        source = Path(__file__).read_text().split('# operator entry point\n')[0]
+        source = source.replace('exec(shared_code(), N)', 'exec(' + repr(shared_code()) + ', N)', 1)
+        source = source.replace('def checkpoint_hold():', 'def checkpoint_hold():\n    return ' + repr(checkpoint_hold()), 1)
+        alias['controller'](globals(), code, gates, source, values, args.discard)
+        return
     if args.historical_working_files:
         require(args.confirm_removed is None, "historical originals cannot be retired")
         historical = {"__name__": "cancelled_historical_receipts"}
