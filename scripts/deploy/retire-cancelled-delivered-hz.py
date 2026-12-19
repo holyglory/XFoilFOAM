@@ -13,6 +13,7 @@ protect fully authenticated local raw bundles. This is a separate manual mode.
 import argparse
 import collections
 import contextlib
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -1559,7 +1560,7 @@ for(const [id,proofs] of Object.entries(groups)) {
       const [meta]=await f.getMetadata();
       check(meta.bucket===bucket && meta.name===a.objectKey && meta.generation===String(a.generation)
         && meta.crc32c===a.crc32c && meta.size===String(a.storedByteSize) && !meta.timeDeleted,"generation");
-      let original=null;
+      let original=null, originalText=null;
       await visitVerifiedSignedReportArchive(x.sourceKind,f.createReadStream({validation:"crc32c",decompress:false}),a,{
         executionId:id,solverId:x.solverId,promiseId:x.promiseId,assignmentSignature:x.assignmentSignature,
       },entry=>{
@@ -1572,11 +1573,12 @@ for(const [id,proofs] of Object.entries(groups)) {
         check(original===null,"duplicate");
         redundantBodies(entry.reportText);
         original=report;
+        originalText=entry.reportText;
       },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
       check(original!==null && original.archivedReport!==true,"missing");
       const points=progressiveReportedPointSources(original.result);
       check(Array.isArray(original.result?.polars),"report");
-      output[id].reports.push(original);
+      output[id].reports.push(x.preserveOriginalText ? {originalText} : original);
       output[id].receipts.push({sourceKind:x.sourceKind,archiveIdentity:a,
         member:x.member,memberSize:x.memberSize,sequence:x.sequence,contentSignature:x.contentSignature});
       output[id].projections.push({sourceKind:x.sourceKind,points:points.map(source=>({
@@ -1660,7 +1662,7 @@ def validate_terminal_cloud(proofs, value):
 
 def same_json(a, b):
     """JSON number equality without Python treating true as the number one."""
-    if type(a) in (int, float) and type(b) in (int, float):
+    if type(a) in (int, float, Decimal) and type(b) in (int, float, Decimal):
         return a == b
     if type(a) is not type(b):
         return False
@@ -1669,6 +1671,189 @@ def same_json(a, b):
     if type(a) is list:
         return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
     return a == b
+
+
+def delivered_report_sql(pairs, *, lock=False):
+    # Reuse the archived terminal-report owner/manifest joins, without loading
+    # opaque report bodies under the short final ownership fence.
+    sql = terminal_report_sql(pairs, True, read_only=not lock)
+    old = "'report',resolve_progressive_report(to_jsonb(latest))"
+    require(sql.count(old) == 1, "delivered report owner query changed")
+    return sql.replace(old, "'report',NULL::jsonb")
+
+
+def delivered_report_pins(query, pairs, *, lock=False):
+    pins = {}
+    for row in query(delivered_report_sql(pairs, lock=lock)):
+        job, value = row.split('|', 1)
+        require(job not in pins, "ambiguous delivered terminal report")
+        pins[job] = json.loads(value)
+        pins[job]["preserveOriginalText"] = True
+    return pins
+
+
+def delivered_preservation(query, pairs, groups):
+    """Authenticate full immutable Hub reports before any local source is lost."""
+    pins = delivered_report_pins(query, pairs)
+    require(set(pins) == set(groups), "delivered terminal report custody missing")
+    cloud = terminal_cloud_check({job: [pin] for job, pin in pins.items()})
+    require(same_json(delivered_report_pins(query, pairs), pins), "delivered report custody changed")
+    return {job: {"pin": pin, "cloud": cloud[job]} for job, pin in pins.items()}
+
+
+def preserved_delivered_result(job, state, count, preservation):
+    require(type(preservation) is dict and set(preservation) == {"pin", "cloud"},
+            "delivered terminal report preservation missing")
+    pin, cloud = preservation["pin"], preservation["cloud"]
+    validate_terminal_cloud([pin], cloud)
+    body = cloud["reports"][0]
+    require(pin.get("preserveOriginalText") is True and type(body) is dict
+            and set(body) == {"originalText"} and type(body['originalText']) is str,
+            "delivered original report text missing")
+    raw = body['originalText'].encode('utf-8')
+    require(len(raw) == pin['memberSize'] and hashlib.sha256(raw).hexdigest() == pin['member'],
+            "delivered original report member differs")
+    report = preservation_json(body['originalText'])
+    require(pin["sourceKind"] == "remote" and report.get("executionId") == job
+            and report.get("assignmentSignature") == pin["assignmentSignature"]
+            and report.get("sequence") == pin["sequence"]
+            and report.get("solverId") == pin["solverId"] and report.get("promiseId") == pin["promiseId"]
+            and report.get("status", {}).get("completed_cases") == count
+            and report.get("status", {}).get("state") == state
+            and type(report.get("result")) is dict and report["result"].get("job_id") == job
+            and report["result"].get("state") == state, "delivered terminal report scope differs")
+    return report["result"]
+
+
+def preservation_json(raw):
+    # Preserve all numeric semantics, including nested histories and integers
+    # above JavaScript's exact range. JSON.parse/stringify is not this proof.
+    def unique(items):
+        value = {}
+        for key, item in items:
+            require(key not in value, "duplicate preserved JSON field")
+            value[key] = item
+        return value
+    def invalid(_):
+        raise ValueError("non-finite preserved JSON value")
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid,
+                      parse_float=Decimal, parse_int=Decimal)
+
+
+def preserved_workspace(root, folders, points, result):
+    """Whitelist preserved bytes and explicit controls; never infer custody from a filename."""
+    def load(path, limit=192 * 1024**2):
+        raw = checked_bytes(path, limit)
+        return raw, preservation_json(raw)
+
+    allowed, meshes = {}, {}
+    def add(path, size, sha):
+        require(path.is_relative_to(root), "foreign preserved path")
+        allowed.setdefault(path, set()).add((sha, size))
+    raw, local = load(root / 'result.json')
+    require(same_json(local, result), "local result differs from preserved full report")
+    add(root / 'result.json', len(raw), hashlib.sha256(raw).hexdigest())
+    by_case = {}
+    for polar in result['polars']:
+        for collection in ('points', 'attempts'):
+            for point in polar[collection]:
+                case = by_case.setdefault(point['case_slug'], {
+                    **{k: polar.get(k) for k in ('speed', 'chord', 'reynolds', 'mach')},
+                    'points': [], 'attempts': []})
+                require(all(same_json(case[k], polar.get(k)) for k in ('speed', 'chord', 'reynolds', 'mach')),
+                        "ambiguous preserved continuation polar")
+                case[collection].append(point)
+    sidecars = root / 'continuation-metadata'
+    if os.path.lexists(sidecars):
+        require(sidecars.resolve(strict=True) == sidecars and sidecars.is_dir(), "unsafe continuation metadata")
+        for path in sidecars.iterdir():
+            raw, value = load(path)
+            require(type(value) is dict, "invalid continuation metadata object")
+            case = value.get('case_slug')
+            require(case in by_case and path.name == hashlib.sha256(case.encode()).hexdigest() + '.json'
+                    and same_json(value, dict(schema_version=1, case_slug=case, job_id=root.name,
+                        requested_engine=result.get('requested_engine'), engine=result.get('engine'),
+                        polars=[by_case[case]])), "unpreserved continuation metadata")
+            add(path, len(raw), hashlib.sha256(raw).hexdigest())
+
+    for folder in folders:
+        body, manifest = load(folder / 'evidence_manifest.json', 64 * 1024**2)
+        add(folder / 'evidence_manifest.json', len(body), hashlib.sha256(body).hexdigest())
+        case = folder.parent.parent
+        def addressed(value):
+            path = Path(value)
+            container = Path('/data/airfoilfoam/jobs') / root.name
+            if path.is_relative_to(container):
+                path = root / path.relative_to(container)
+            require('..' not in path.parts and path.is_relative_to(case), "foreign preserved solver path")
+            return path
+        require(addressed(manifest['casePath']) == case, "preserved case identity differs")
+        post = addressed(manifest['postPath'])
+        expected = set()
+        excluded = [Path(p) for p in (manifest.get('bundleExcludes') or []) + ['frames']]
+        for member in manifest['files']:
+            rel = Path(member['path'])
+            require(not rel.is_absolute() and '..' not in rel.parts and len(rel.parts)>1
+                    and str(rel) == member['path'] and rel not in expected, "invalid preserved member path")
+            expected.add(rel)
+            if any(rel.is_relative_to(prefix) for prefix in excluded):
+                continue
+            size, sha = member['byteSize'], member['sha256']
+            add(folder / rel, size, sha)
+            parts = rel.parts
+            if parts[0] == 'time_directories':
+                add(post / Path(*parts[1:]), size, sha)
+            elif parts[:2] == ('openfoam', 'transient'):
+                add(post / Path(*parts[2:]), size, sha)
+            elif parts[:2] in (('openfoam', 'constant'), ('openfoam', 'system')):
+                add(case / Path(*parts[1:]), size, sha)
+            elif parts[:2] == ('openfoam', 'postProcessing'):
+                add(post / Path(*parts[1:]), size, sha)
+            elif parts[:3] == ('openfoam', 'logs', post.name):
+                add(post / Path(*parts[3:]), size, sha)
+            elif parts[0] == 'openfoam' and re.fullmatch(r'processor[0-9]+', parts[1]):
+                add(case / Path(*parts[1:]), size, sha)
+            if parts[:3] == ('openfoam', 'constant', 'polyMesh'):
+                meshes.setdefault(parts[3:], set()).add((sha, size))
+        for point in points.values():
+            if point.get('case') == case.name:
+                # The caller already authenticated the exact archive/manifest and
+                # native reclaim receipt. This does not admit any other package.
+                if point.get('manifest') == hashlib.sha256(body).hexdigest():
+                    add(folder / 'engine_evidence.tar.zst', point['size'], point['sha'])
+        for name in ('brokered_hub_binding.database.json', 'brokered_local_reclaim.intent.json',
+                     'brokered_local_reclaim.json'):
+            path = folder / name
+            if os.path.lexists(path):
+                body = checked_bytes(path, 65536)
+                add(path, len(body), hashlib.sha256(body).hexdigest())
+
+    controls = {'request.json', 'status.json', 'runtime.json', '.execution-owner.json', '.stripped.json',
+                'closed_progressive_duplicate_files.complete.json', 'closed_progressive_duplicate_files.intent.json',
+                'closed_progressive_sibling_files.complete.json', 'closed_progressive_sibling_files.intent.json'}
+    sealed = {}
+    for path in root.rglob('*'):
+        st = path.lstat()
+        if stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            continue  # The existing inventory owns mount/link/continuation checks.
+        require(stat.S_ISREG(st.st_mode), "special unpreserved workspace entry")
+        actual = streamed_digest(path)
+        if path.parent == root and path.name in ('.execute.lock', '.publication.lock'):
+            require(actual[1] == 0 and st.st_nlink == 1, "nonempty or linked native control lock")
+        elif path.parent == root and path.name == 'cancelled':
+            require(checked_bytes(path, 9) == b'cancelled', "invalid cancellation marker")
+        elif path.parent == root and path.name in controls:
+            _, control = load(path)
+            require(type(control) is dict, "invalid disposable workspace control")
+        elif path in allowed:
+            require(actual in allowed[path], "workspace member differs from preserved archive")
+        elif path.is_relative_to(root / 'meshes') and 'polyMesh' in path.relative_to(root).parts:
+            tail = path.parts[path.parts.index('polyMesh') + 1:]
+            require(actual in meshes.get(tail, ()), "mesh has no exact preserved archive member")
+        else:
+            raise ValueError("workspace file has no preservation proof: " + path.relative_to(root).as_posix())
+        sealed[path] = actual
+    return sealed
 
 
 def same_diagnostic_projection(local, signed, released_cell):
@@ -2642,7 +2827,7 @@ def interrupted_continuation(root, mesh, result_seal):
 
 
 def inventory(root, directories, created_publication=None, interrupted_bundle=None, *, quarantined_paths=None,
-              quarantine_mesh=None, continuation_result=None, authenticated_paths=None):
+              quarantine_mesh=None, continuation_result=None, authenticated_paths=None, preserved_paths=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -2696,6 +2881,9 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                     classify(path)
                 else:
                     require(stat.S_ISREG(st.st_mode), "non-regular workspace entry")
+                    if preserved_paths is not None:
+                        require(path in preserved_paths and streamed_digest(path) == preserved_paths[path],
+                                "workspace file lacks unchanged preservation proof")
                     if quarantine_mesh is not None and path.is_relative_to(root / 'meshes'):
                         if mesh_parent is None:
                             mesh_parent,_ = held.enter_context(quarantine_directory(root,directory.relative_to(root),quarantine_mesh))
@@ -2765,7 +2953,7 @@ def publication_identity(value):
 
 def retire(volume, job, engine, points, source, live, lease, apply, expected, sibling=None, allow_interrupted=False,
            *, interrupted_package=None, assignment_signature=None, terminal_failed_proof=None,
-           terminal_failed_full_report=None, alias_mode=None, final_guard=None):
+           terminal_failed_full_report=None, alias_mode=None, final_guard=None, preservation=None):
     """Preview/apply local retirement; caller retains the existing DB/live leases.
 
     The internal interrupted_package opt-in is the codec's exact acknowledgement
@@ -2897,6 +3085,14 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             else:
                 folders, authenticated_paths = alias_mode['scientific'](globals(), root, engine, points)
                 removal = alias_mode['removal_plan'](root)
+            preserved_paths = None
+            if interrupted is None:
+                if terminal_failed:
+                    result = preservation_json(encode(
+                        (terminal_failed_full_report or terminal_failed_proof['report'])['result']))
+                else:
+                    result = preserved_delivered_result(job, engine, len(points), preservation)
+                preserved_paths = preserved_workspace(root, folders, points, result)
             quarantine = None
             quarantine_paths = None
             if interrupted is not None:
@@ -2924,7 +3120,9 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     bundle = last / "engine_evidence.tar.zst"
             plan = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths,
                              quarantine_mesh=mesh_context,continuation_result=result_seal,
-                             authenticated_paths=authenticated_paths)
+                             authenticated_paths=authenticated_paths, preserved_paths=preserved_paths)
+            if preservation is not None:
+                plan['preservedReport'] = terminal_failed_report_summary(preservation['pin'])
             if alias_mode is not None:
                 plan['historicalAliases'] = digest([points[k]['alias'] for k in sorted(points)])
             if quarantine is not None:
@@ -2991,6 +3189,10 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             return current
         require(current["plan"] == expected and not os.path.lexists(root) and lease(), "changed retirement")
         if os.path.lexists(stage):
+            # An old aggregate journal does not prove custody of files added to
+            # a detached tree. Leave reconciliation to its explicit owner.
+            require(interrupted is not None or detached_here,
+                    'staged retirement requires preserved-file reconciliation')
             if interrupted is not None:
                 # Authenticate even a stage detached by THIS call, before its
                 # first unlink. Absolute mesh links retain the original job ID;
@@ -3789,7 +3991,8 @@ def remote(pairs, hub, proofs, terminal_cloud, plans, allow_interrupted=False, t
                 info = retire(VOLUME, job, worker[job][0], points, proof, live, lease,
                               apply, plans[job] if apply else None, worker[job][4], allow_interrupted,
                               terminal_failed_proof=worker[job][5] if terminal_failed else None,
-                              terminal_failed_full_report=terminal_full_report)
+                              terminal_failed_full_report=terminal_full_report,
+                              preservation=proofs[job].get('preservation'))
             except (ValueError, KeyError, OSError, TypeError, IndexError) as exc:
                 held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
                 try:
@@ -3831,6 +4034,16 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False,
         for job, checked in cloud.items():
             if checked.get("error"):
                 held[job] = "cloud-" + checked["error"]
+                del ready[job]
+        for job in list(ready):
+            pair = next(pair for pair in pairs if pair[0] == job)
+            try:
+                preservation = delivered_preservation(query, [pair], {job: ready[job]})[job]
+                require(same_json(delivered_report_pins(query, [pair], lock=True),
+                                  {job: preservation['pin']}), 'delivered report custody changed before removal')
+                cloud[job]['preservation'] = preservation
+            except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                held[job] = 'delivered-terminal-report-preservation'
                 del ready[job]
         selected = [p for p in pairs if p[0] in ready]
         if not selected:

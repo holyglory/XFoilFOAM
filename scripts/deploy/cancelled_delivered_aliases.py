@@ -628,7 +628,7 @@ def read_only(n, query, pairs, hub):
 
 
 @contextlib.contextmanager
-def final_gate(n, gates, query, pair, hub, pinned, *, until=None):
+def final_gate(n, gates, query, pair, hub, pinned, *, until=None, preservation=None):
     query('BEGIN')
     try:
         deadline = min(time.monotonic() + SECONDS, until if until is not None else float('inf'))
@@ -644,6 +644,9 @@ def final_gate(n, gates, query, pair, hub, pinned, *, until=None):
         gates['fence'](n, active, [pair], hub)
         gates['commit_fence'](active, hub)
         if hub:
+            require(preservation is not None and n['same_json'](
+                n['delivered_report_pins'](active, [pair], lock=True),
+                {pair[0]: preservation['pin']}), 'historical alias preserved report changed')
             chosen = n['selection']([pair])
             active(f'''WITH chosen(id,signature) AS {chosen} SELECT r.result_attempt_id FROM progressive_remote_evidence_receipts r
               JOIN chosen c ON c.id=r.sim_job_id ORDER BY r.result_attempt_id FOR SHARE OF r NOWAIT''')
@@ -831,7 +834,8 @@ def remote(n, gates, pair, hub, cloud, plans, code_sha):
                 return active is None or (time.monotonic() < active.deadline
                     and active('SELECT txid_current_if_assigned()::text') == [active.transaction])
             info = n['retire'](n['VOLUME'], job, worker[job][0], points, proof, live, lease, apply,
-                               plans[job] if apply else None, alias_mode=globals(), final_guard=guard)
+                               plans[job] if apply else None, alias_mode=globals(), final_guard=guard,
+                               preservation=cloud[job].get('preservation'))
             if apply:
                 settle_pending_reclaims(n, active, pair, getattr(active, 'worker_points', points))
                 require(active is not None and active(n['record_sql'](job, info)) == [job], 'historical alias record mismatch')
@@ -869,6 +873,7 @@ def controller(n, code, gate_code, source, values, discard):
                 require(set(cloud) == {job} and cloud[job].get('checked') == len(hub[job][3])
                         + sum(p['history'] is not None for p in hub[job][3]) and not cloud[job].get('error'),
                         'historical alias cloud pin not verified')
+                cloud[job]['preservation'] = n['delivered_preservation'](query, [pair], hub)[job]
                 current, held = read_only(n, query, [pair], True)
                 require(not held and current == hub, 'historical alias changed during cloud verification')
                 boot = source + '\nA={};G={};exec(' + repr(code) + ',A);exec(' + repr(gate_code) + ',G);' + \
@@ -882,7 +887,8 @@ def controller(n, code, gate_code, source, values, discard):
                         authorized = False
                         if plans is not None and response.get('op') == 'commit':
                             require(response == dict(op='commit', job=job, plan=plans[job]), 'historical alias worker challenge changed')
-                            with final_gate(n, gates, query, pair, True, hub) as active:
+                            with final_gate(n, gates, query, pair, True, hub,
+                                            preservation=cloud[job]['preservation']) as active:
                                 left = active.deadline - time.monotonic()
                                 require(left > 0, 'historical alias hub grant expired')
                                 proc.stdin.write((n['encode'](dict(job=job, plan=plans[job], authorized=True,
