@@ -5306,6 +5306,7 @@ def test_cancelled_forensic_native_retirement_exact_counts_and_second_restore(ca
     case = cancelled_forensic(requested=requested, delivered=delivered, retirement=True, member_count=count)
     journey = _interrupted_retirement(case, tmp_path, monkeypatch, full_count=True)
     links,target = _cancelled_forensic_mesh_links(journey)
+    metadata = _cancelled_forensic_continuation(journey) if delivered else None
     assert len(links)==(2 if delivered==0 else 8)
     original = {p.relative_to(case.root): _sha(p.read_bytes()) for p in case.root.rglob("*") if not p.is_symlink() and p.is_file()}
     with pytest.raises(ValueError):
@@ -5315,6 +5316,8 @@ def test_cancelled_forensic_native_retirement_exact_counts_and_second_restore(ca
     assert preview["interruptedPackage"]["object"] == journey.registration["object"]
     assert preview["interruptedPackage"]["proofObject"] == journey.registration["proofObject"]
     assert preview['meshLinks']['count']==len(links)
+    if metadata is not None:
+        assert preview['continuationMetadata']['files']==1
     assert all(os.readlink(link).endswith('/'+str(target.relative_to(case.root))) for link in links)
     assert {p.relative_to(case.root): _sha(p.read_bytes()) for p in case.root.rglob("*") if not p.is_symlink() and p.is_file()} == original
     journey.refresh(2)  # Independent post-ack cloud readback locations/time.
@@ -5729,6 +5732,8 @@ def cancelled_forensic_driver(cancelled_forensic, tmp_path, monkeypatch):
 def test_cancelled_forensic_driver_preview_apply_and_committed_replay(cancelled_forensic_driver, delivered):
     j = cancelled_forensic_driver(delivered=delivered)
     _cancelled_forensic_mesh_links(j)
+    if delivered:
+        _cancelled_forensic_continuation(j)
     preview = j.driver.run()
     assert preview["mode"] == "preview" and j.driver.state.record is None
     assert j.case.interrupted.exists() and not (j.sub / j.native["JOURNAL"]).exists()
@@ -6189,3 +6194,128 @@ def test_cancelled_forensic_mesh_links_bind_plan_and_detached_recovery(interrupt
     assert (source/j.case.scope['evidencePath']/j.case.interrupted.name).is_file()
     assert (source/j.case.module.HOLD).is_file()
     with pytest.raises((ValueError,OSError)): j.check(preview['plan'])
+
+
+def _cancelled_forensic_continuation(j):
+    from airfoilfoam.config import Settings
+    from airfoilfoam.models import JobResult
+    from airfoilfoam.storage import JobStore
+    result = json.loads((j.case.root/'result.json').read_bytes())
+    for polar in result['polars']:
+        polar.update(speed=166.0,chord=2.0,reynolds=2_000_000.0,mach=None)
+        for collection in ('points','attempts'):
+            for point in polar[collection]:
+                for artifact in point.get('evidence_artifacts',[]):
+                    artifact['mime_type']='application/json' if artifact['kind']=='manifest' else 'application/zstd'
+    store = JobStore(Settings(_env_file=None,data_dir=j.case.root.parent.parent))
+    store.write_result(JobResult.model_validate(result))
+    folder = j.case.root/'continuation-metadata'
+    return folder/(hashlib.sha256(b'c2_u166').hexdigest()+'.json')
+
+
+@pytest.mark.parametrize('fault',[
+    'basename','case','schema-bool','job','requested-engine','engine','physical','omitted-point','history','extra',
+    'duplicate-json','nonfinite','empty','oversized','extra-file','nested','symlink','directory-alias','hardlink',
+])
+def test_cancelled_forensic_continuation_requires_exact_authoritative_projection(interrupted_retirement,monkeypatch,fault):
+    j = interrupted_retirement
+    path = _cancelled_forensic_continuation(j)
+    raw = j.case.interrupted.read_bytes()
+    value = json.loads(path.read_bytes())
+    if fault=='basename': path.rename(path.with_name('wrong.json'))
+    elif fault=='case': value['case_slug']='foreign'
+    elif fault=='schema-bool': value['schema_version']=True
+    elif fault=='job': value['job_id']='00000000-0000-4000-8000-000000000001'
+    elif fault=='requested-engine': value['requested_engine']={'foreign':True}
+    elif fault=='engine': value['engine']={'foreign':True}
+    elif fault=='physical': value['polars'][0]['speed']+=1
+    elif fault=='omitted-point': value['polars'][0]['attempts'].pop()
+    elif fault=='history': value['polars'][0]['attempts'][0]['force_history']={'t':[0],'cl':[9]}
+    elif fault=='extra': value['unreported']='keep'
+    elif fault=='duplicate-json': path.write_bytes(b'{"schema_version":1,'+path.read_bytes()[1:])
+    elif fault=='nonfinite': path.write_bytes(path.read_bytes().replace(b'166.0',b'NaN'))
+    elif fault=='empty': path.write_bytes(b'')
+    elif fault=='oversized':
+        with path.open('r+b') as stream: stream.truncate(64*1024**2+1)
+    elif fault=='extra-file': (path.parent/'unreported.json').write_bytes(b'{}')
+    elif fault=='nested': (path.parent/'nested').mkdir()
+    elif fault=='symlink':
+        kept=path.with_name('original')
+        path.rename(kept)
+        path.symlink_to(kept)
+    elif fault=='directory-alias':
+        original=path.parent.with_name('metadata-original')
+        path.parent.rename(original)
+        path.parent.symlink_to(original,target_is_directory=True)
+    elif fault=='hardlink': (j.sub/'metadata-hardlink').hardlink_to(path)
+    if fault in {'case','schema-bool','job','requested-engine','engine','physical','omitted-point','history','extra'}:
+        j.write(path,value)
+    with pytest.raises((ValueError,OSError)):
+        j.check()
+    assert j.case.interrupted.read_bytes()==raw
+    assert not (j.sub/j.native['JOURNAL']).exists()
+
+
+@pytest.mark.parametrize('boundary',['journal','detached','resumed','metadata-and-result'])
+def test_cancelled_forensic_continuation_seals_rechecked_through_detach(interrupted_retirement,monkeypatch,boundary):
+    j = interrupted_retirement
+    path = _cancelled_forensic_continuation(j)
+    preview = j.check()
+    original = j.case.interrupted.read_bytes()
+    if boundary=='journal':
+        save=j.native['save_journal']
+        def changed(*args):
+            save(*args)
+            path.write_bytes(path.read_bytes()+b' ')
+        with monkeypatch.context() as patch:
+            patch.setitem(j.native['retire'].__globals__,'save_journal',changed)
+            with pytest.raises(ValueError): j.check(preview['plan'])
+        assert j.case.interrupted.read_bytes()==original
+    else:
+        detach=j.native['N']['detach']
+        def detached(root,stage):
+            detach(root,stage)
+            metadata=stage/path.relative_to(root)
+            if boundary=='resumed': raise InterruptedError('after detach')
+            if boundary=='metadata-and-result':
+                result=json.loads((stage/'result.json').read_bytes())
+                result['engine']={'unreported':True}
+                j.write(stage/'result.json',result)
+                sidecar=json.loads(metadata.read_bytes())
+                sidecar['engine']=result['engine']
+                j.write(metadata,sidecar)
+            else: metadata.write_bytes(metadata.read_bytes()+b' ')
+        with monkeypatch.context() as patch:
+            patch.setitem(j.native['N'],'detach',detached)
+            with pytest.raises((ValueError,OSError)): j.check(preview['plan'])
+        stage=j.sub/j.native['STAGE']
+        if boundary=='resumed':
+            j.refresh(2)
+            assert j.check(preview['plan'])==preview
+            assert not stage.exists()
+            return
+        assert (stage/j.case.scope['evidencePath']/j.case.interrupted.name).read_bytes()==original
+        with pytest.raises((ValueError,OSError)): j.check(preview['plan'])
+
+
+def test_cancelled_forensic_mesh_sibling_files_share_verified_directory_probes(interrupted_retirement,monkeypatch,capsys):
+    j=interrupted_retirement
+    _,target=_cancelled_forensic_mesh_links(j)
+    actual=Path.read_text
+    reads={'mountinfo':0,'fdinfo':0}
+    def measured(path,*args,**kwargs):
+        if path==Path('/proc/self/mountinfo'): reads['mountinfo']+=1
+        elif path.parent==Path('/proc/self/fdinfo'): reads['fdinfo']+=1
+        return actual(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'read_text',measured)
+    j.check()
+    before=dict(reads)
+    for index in range(128): (target/f'field{index}').write_bytes(b'owned mesh field\n')
+    reads.update(mountinfo=0,fdinfo=0)
+    j.check()
+    assert reads==before, 'sibling fields repeated ancestor or mount probes'
+    # Each leaf is still hashed independently; an edit must change the plan.
+    first=j.check()
+    (target/'field64').write_bytes(b'changed field\n')
+    assert j.check()['plan']!=first['plan']
+    with capsys.disabled(): print('quarantine sibling probe counts '+json.dumps(before,sort_keys=True),flush=True)

@@ -1416,7 +1416,7 @@ def checked_bytes(path, limit):
         return data
 
 
-def scientific(root, state, points):
+def scientific(root, state, points, *, result_seal=None):
     def unique_fields(items):
         value = {}
         for key, item in items:
@@ -1424,7 +1424,10 @@ def scientific(root, state, points):
             value[key] = item
         return value
 
-    data = json.loads(checked_bytes(root / "result.json", 192 * 1024**2), object_pairs_hook=unique_fields)
+    raw = checked_bytes(root / "result.json", 192 * 1024**2)
+    data = json.loads(raw, object_pairs_hook=unique_fields)
+    sealed_result = {'sha256':hashlib.sha256(raw).hexdigest(),'byteSize':len(raw)} if result_seal is not None else None
+    del raw  # Do not retain a second aggregate result buffer through archive checks.
     require(data["job_id"] == root.name and data["state"] == state, "terminal result identity")
     remaining = set(points)
     directories = set()
@@ -1513,6 +1516,8 @@ def scientific(root, state, points):
                     and sum(x["byteSize"] for x in intent["paths"]) == intent["plannedBytes"] == done["bytesDeleted"],
                     "native custody differs")
     require(not remaining, "unreported angle")
+    if result_seal is not None:
+        result_seal.update(sealed_result)
     return directories
 
 
@@ -1709,24 +1714,101 @@ def quarantine_mesh_link(root, path, before, mesh):
             os.close(fd)
 
 
-def quarantine_mesh_digest(root, path, before, mesh):
-    with quarantine_directory(root, path.relative_to(root).parent, mesh) as (parent, _):
-        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
-        with os.fdopen(fd, 'rb') as stream:
-            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
-                    and quarantine_stat(os.fstat(stream.fileno())) == quarantine_stat(before), "quarantine mesh file changed")
-            sha, size = hashlib.sha256(), 0
-            while block := stream.read(1024 * 1024):
-                size += len(block)
-                sha.update(block)
-            require(size == before.st_size and quarantine_stat(os.fstat(stream.fileno())) == quarantine_stat(before)
-                    and quarantine_stat(os.stat(path.name,dir_fd=parent,follow_symlinks=False)) == quarantine_stat(before),
-                    "quarantine mesh bytes changed")
-            return [sha.hexdigest(),size]
+def quarantine_mesh_digest(parent, path, before):
+    # The inventory keeps this verified NOFOLLOW ancestor chain open for the
+    # whole directory. Reopening it for every sibling repeated every ancestor
+    # stat and /proc fdinfo read without improving the leaf's byte proof.
+    fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    with os.fdopen(fd, 'rb') as stream:
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and quarantine_stat(os.fstat(stream.fileno())) == quarantine_stat(before), "quarantine mesh file changed")
+        sha, size = hashlib.sha256(), 0
+        while block := stream.read(1024 * 1024):
+            size += len(block)
+            sha.update(block)
+        require(size == before.st_size and quarantine_stat(os.fstat(stream.fileno())) == quarantine_stat(before)
+                and quarantine_stat(os.stat(path.name,dir_fd=parent,follow_symlinks=False)) == quarantine_stat(before),
+                "quarantine mesh bytes changed")
+        return [sha.hexdigest(),size]
+
+
+def quarantine_json_file(root, relative, mesh, limit):
+    def unique(items):
+        value = {}
+        for key,item in items:
+            require(key not in value, "duplicate continuation metadata field")
+            value[key] = item
+        return value
+    with quarantine_directory(root,relative.parent,mesh) as (parent,_):
+        fd = os.open(relative.name,os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,dir_fd=parent)
+        with os.fdopen(fd,'rb') as stream:
+            before = os.fstat(stream.fileno())
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and 0<before.st_size<=limit,
+                    "unsafe or oversized continuation metadata")
+            raw = stream.read(before.st_size+1)
+            require(len(raw)==before.st_size and quarantine_stat(os.fstat(stream.fileno()))==quarantine_stat(before)
+                    and quarantine_stat(os.stat(relative.name,dir_fd=parent,follow_symlinks=False))==quarantine_stat(before),
+                    "continuation metadata changed while reading")
+    value = json.loads(raw,object_pairs_hook=unique,
+                       parse_constant=lambda _: require(False,"nonfinite continuation metadata"))
+    return value,{'sha256':hashlib.sha256(raw).hexdigest(),'byteSize':len(raw)},quarantine_stat(before)
+
+
+def interrupted_continuation(root, mesh, result_seal):
+    """Only redundant per-case metadata of this acknowledged interrupted job.
+
+    Match storage.JobStore's complete projection, as historical-directory
+    retention does. A filename/hash alone is not authority for its contents.
+    """
+    folder = root/'continuation-metadata'
+    if not os.path.lexists(folder):
+        return None
+    require(result_seal is not None, "continuation metadata lacks authoritative result seal")
+    result,actual,_ = quarantine_json_file(root,Path('result.json'),mesh,192*1024**2)
+    require(actual==result_seal and result.get('job_id')==mesh['job'] and result.get('state')=='failed',
+            "authoritative continuation result changed")
+    case = 'c2_u166'
+    by_case = None
+    for polar in result['polars']:
+        physical = {k:polar.get(k) for k in ('speed','chord','reynolds','mach')}
+        for collection in ('points','attempts'):
+            require(type(polar[collection]) is list, "invalid continuation result collection")
+            for point in polar[collection]:
+                require(type(point) is dict and point.get('case_slug')==case, "foreign continuation result case")
+                if by_case is None:
+                    by_case = {**physical,'points':[],'attempts':[]}
+                require(all(same_json(by_case[k],value) for k,value in physical.items()), "ambiguous continuation physical setup")
+                by_case[collection].append(point)
+    require(by_case is not None, "unreported continuation metadata")
+    name = hashlib.sha256(case.encode()).hexdigest()+'.json'
+    def exact_entry(fd):
+        # Stop after a second entry, including a directory/link. This branch
+        # permits one file and must not allocate an unbounded directory list.
+        # A fresh open file description avoids sharing scandir's directory
+        # offset with the previous enumeration of this still-pinned directory.
+        scan = os.open('.',os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,dir_fd=fd)
+        try:
+            require(os.path.samestat(os.fstat(scan),os.fstat(fd)), "continuation metadata directory changed")
+            with os.scandir(scan) as entries:
+                first = next(entries,None)
+                require(first is not None and first.name==name and next(entries,None) is None,
+                        "unexpected continuation metadata entries")
+        finally:
+            os.close(scan)
+    with quarantine_directory(root,Path('continuation-metadata'),mesh) as (fd,_):
+        before = os.fstat(fd)
+        exact_entry(fd)
+        value,seal,identity = quarantine_json_file(root,Path('continuation-metadata')/name,mesh,64*1024**2)
+        expected = dict(schema_version=1,case_slug=case,job_id=mesh['job'],requested_engine=result.get('requested_engine'),
+                        engine=result.get('engine'),polars=[by_case])
+        require(same_json(value,expected), "unreported continuation metadata contents")
+        require(quarantine_stat(os.fstat(fd))==quarantine_stat(before), "continuation metadata directory changed")
+        exact_entry(fd)
+    return {'result':actual,'sha256':digest([name,identity,seal,quarantine_stat(before)]),'files':1}
 
 
 def inventory(root, directories, created_publication=None, interrupted_bundle=None, *, quarantined_paths=None,
-              quarantine_mesh=None):
+              quarantine_mesh=None, continuation_result=None):
     links = collections.Counter()
     seen = set()
     total = files = 0
@@ -1734,7 +1816,8 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
     mesh_links = []
     def classify(directory):
         nonlocal total, files
-        with os.scandir(directory) as stream:
+        with os.scandir(directory) as stream, contextlib.ExitStack() as held:
+            mesh_parent = None
             for entry in sorted(stream, key=lambda x: x.name):
                 name = entry.name
                 path = Path(entry.path)
@@ -1779,7 +1862,9 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
                 else:
                     require(stat.S_ISREG(st.st_mode), "non-regular workspace entry")
                     if quarantine_mesh is not None and path.is_relative_to(root / 'meshes'):
-                        fingerprint.update(encode(quarantine_mesh_digest(root,path,st,quarantine_mesh)).encode())
+                        if mesh_parent is None:
+                            mesh_parent,_ = held.enter_context(quarantine_directory(root,directory.relative_to(root),quarantine_mesh))
+                        fingerprint.update(encode(quarantine_mesh_digest(mesh_parent,path,st)).encode())
                     files += 1
                     if st.st_nlink > 1:
                         key = (st.st_dev, st.st_ino, st.st_nlink)
@@ -1793,6 +1878,9 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
     if quarantine_mesh is not None:
         require(quarantined_paths is not None, "mesh exception requires quarantine authority")
         quarantine_namespace(root,quarantine_mesh)
+        continuation = interrupted_continuation(root,quarantine_mesh,continuation_result)
+    else:
+        continuation = None
     classify(root)
     if quarantine_mesh is not None:
         quarantine_namespace(root,quarantine_mesh)
@@ -1802,6 +1890,8 @@ def inventory(root, directories, created_publication=None, interrupted_bundle=No
               "inventory": fingerprint.hexdigest()}
     if mesh_links:
         result['meshLinks'] = {'count':len(mesh_links),'sha256':digest(mesh_links)}
+    if continuation is not None:
+        result['continuationMetadata'] = continuation
     return result
 
 
@@ -1937,9 +2027,10 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             if interrupted is not None:
                 require(set(os.listdir(root / "cases")) == {"c2_u166"}, "foreign interrupted case")
                 require(not extra - {codec["HOLD"]} and not any(os.path.lexists(root / name) for name in (
-                        "continuation-metadata", "closed_progressive_duplicate_files.complete.json",
+                        "closed_progressive_duplicate_files.complete.json",
                         "closed_progressive_duplicate_files.intent.json")), "protected interrupted workspace")
-            folders = scientific(root, engine, points)
+            result_seal = {} if interrupted is not None else None
+            folders = scientific(root, engine, points, result_seal=result_seal)
             quarantine = None
             quarantine_paths = None
             if interrupted is not None:
@@ -1966,7 +2057,7 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                     folders.add(last)
                     bundle = last / "engine_evidence.tar.zst"
             plan = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths,
-                             quarantine_mesh=mesh_context)
+                             quarantine_mesh=mesh_context,continuation_result=result_seal)
             if quarantine is not None:
                 plan["interruptedPackage"] = quarantine
             if abort:
@@ -2007,8 +2098,10 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
             verify_locks(root)
             if interrupted is not None:
                 final = inventory(root, folders, created_publication, bundle, quarantined_paths=quarantine_paths,
-                                  quarantine_mesh=mesh_context)
-                require(all(final[k] == current[k] for k in final), "quarantine workspace changed before detach")
+                                  quarantine_mesh=mesh_context,continuation_result=result_seal)
+                require(all(final[k] == current[k] for k in final)
+                        and final.get('continuationMetadata')==current.get('continuationMetadata'),
+                        "quarantine workspace changed before detach")
                 verify_locks(root)
                 require(os.path.samestat(owner, root.lstat()) and lease(), "lost worker ownership before detach")
             N["detach"](root, stage)
@@ -2038,8 +2131,9 @@ def retire(volume, job, engine, points, source, live, lease, apply, expected, si
                 folder_set = {p.parent for p in stage.glob("cases/*/*/evidence/evidence_manifest.json")}
                 actual = inventory(stage, folder_set, created_publication,
                         quarantined_paths={stage / codec["HOLD"], stage / bound["originalTmpPath"]},
-                        quarantine_mesh=mesh_context)
-                require(all(actual[k] == current[k] for k in actual), "detached workspace changed")
+                        quarantine_mesh=mesh_context,continuation_result=current.get('continuationMetadata',{}).get('result'))
+                require(all(actual[k] == current[k] for k in actual)
+                        and actual.get('continuationMetadata')==current.get('continuationMetadata'), "detached workspace changed")
                 require(os.path.samestat(stage_owner, stage.lstat()) and all(
                         os.path.samestat(before, lock_stat(stage / name)) for name, before in stage_locks.items()),
                         "detached quarantine lock/owner changed")
