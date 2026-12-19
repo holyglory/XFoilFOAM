@@ -1625,53 +1625,6 @@ def test_api_running_guard_and_delete_status_codes(tmp_path):
     assert client.delete("/jobs/retention-api-missing").status_code == 404
 
 
-def test_progressive_root_discard_requires_terminal_receipts_and_removes_only_known_state(tmp_path):
-    from airfoilfoam.automatic_retention import discard_progressive_root, inode
-
-    job = "12345678-1234-1234-1234-123456789012"
-    root = tmp_path / "jobs" / job
-    _write_json(root / "request.json", {"execution_id": job})
-    _write_json(root / "status.json", {
-        "job_id": job, "state": "completed", "phase": "completed",
-        "active_pids": [], "active_solver": None, "cpu_tokens_held": 0,
-    })
-    _write(root / ".execute.lock", b"")
-    _write(root / ".publication.lock", b"")
-    _write(root / "result.json", b'{"job_id":"12345678-1234-1234-1234-123456789012"}')
-    _write_json(root / "closed_progressive_duplicate_files.intent.json", {
-        "job_id": job, "plan": "a" * 64, "files": [], "bytes": 0,
-    })
-    _write_json(root / "closed_progressive_duplicate_files.complete.json", {
-        "job_id": job, "plan": "a" * 64, "files": 0, "bytes": 0,
-    })
-    _write_json(root / "cases/c1/evidence/evidence_manifest.json", {"files": []})
-    owner = {"jobs": inode(root.parent), "job": inode(root), "lock": inode(root / ".execute.lock")}
-
-    result = discard_progressive_root(root, {"plan": "a" * 64, "owner": owner})
-    assert result["state"] == "removed"
-    assert result["files"] == 8
-    assert not root.exists()
-
-    blocked = tmp_path / "jobs" / "blocked"
-    _write_json(blocked / "request.json", {"execution_id": "blocked"})
-    _write_json(blocked / "status.json", {
-        "job_id": "blocked", "state": "completed", "phase": "completed",
-        "active_pids": [], "active_solver": None, "cpu_tokens_held": 0,
-    })
-    _write(blocked / ".execute.lock", b"")
-    _write_json(blocked / "closed_progressive_duplicate_files.intent.json", {
-        "job_id": "blocked", "plan": "b" * 64,
-    })
-    _write_json(blocked / "closed_progressive_duplicate_files.complete.json", {
-        "job_id": "blocked", "plan": "b" * 64, "files": 0, "bytes": 0,
-    })
-    _write(blocked / "cases/c1/a0/unclassified.log", b"keep me")
-    blocked_owner = {"jobs": inode(blocked.parent), "job": inode(blocked), "lock": inode(blocked / ".execute.lock")}
-    with pytest.raises(JobRetentionRefused, match="unaccounted progressive case file"):
-        discard_progressive_root(blocked, {"plan": "b" * 64, "owner": blocked_owner})
-    assert (blocked / "cases/c1/a0/unclassified.log").is_file()
-
-
 @pytest.mark.parametrize("first_import", [
     "automatic_retention", "closed_progressive_retention", "working_file_recovery", "working_file_restore",
     "worker_retirement", "legacy_closed_rans",

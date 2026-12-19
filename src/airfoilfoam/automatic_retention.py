@@ -156,101 +156,6 @@ def plan_or_apply(root, packet):
         return {**result, "nativeOwner": scope}
 
 
-def discard_progressive_root(root, packet):
-    """Delete only a terminal remote-progressive root after its DB receipt exists.
-
-    The progressive reclaim operation already removed every scientific file and
-    verified the cloud custody. This second operation removes the remaining
-    report/status/ledger files and empty directories under the same worker lock.
-    It is intentionally separate so a database rollback can leave the root for
-    a later retry instead of losing the only local receipt before the first DB
-    commit.
-    """
-    expected = packet.get("plan")
-    owner = packet.get("owner")
-    require(isinstance(expected, str) and re.fullmatch(r"[a-f0-9]{64}", expected),
-            "invalid completed progressive plan")
-    require(isinstance(owner, dict), "progressive root removal has no owner proof")
-    done_name = "closed_progressive_duplicate_files.complete.json"
-    intent_name = "closed_progressive_duplicate_files.intent.json"
-    allowed_root_files = {
-        "request.json", "status.json", "runtime.json", ".execute.lock",
-        ".publication.lock", ".execution-owner.json", "cancelled",
-        ".execution-not-started.json", "result.json",
-        "closed_progressive_duplicate_files.complete.json",
-        "closed_progressive_duplicate_files.intent.json",
-    }
-    allowed_evidence_files = {
-        "evidence_manifest.json", "brokered_hub_binding.database.json",
-        "brokered_local_reclaim.intent.json", "brokered_local_reclaim.json",
-    }
-    with named_owner(root, owner, True) as scope:
-        _raw_request, request = regular_json(root / "request.json", 8 * 1024**2)
-        require(request.get("execution_id") == root.name,
-                "progressive root request belongs to a different job")
-        _raw_status, status = regular_json(root / "status.json", 2 * 1024**2)
-        require(status.get("job_id") == root.name and
-                status.get("state") in {"completed", "failed", "cancelled"} and
-                status.get("phase") in {"completed", "failed", "cancelled"} and
-                status.get("active_pids", []) == [] and
-                status.get("active_solver") is None and
-                status.get("cpu_tokens_held", 0) == 0,
-                "progressive root still reports active solver work")
-        done = root / done_name
-        _raw_done, receipt = regular_json(done, 65536)
-        require(receipt.get("job_id") == root.name and receipt.get("plan") == expected and
-                receipt.get("state") in (None, "reclaimed", "complete") and
-                isinstance(receipt.get("files"), int) and receipt["files"] >= 0 and
-                isinstance(receipt.get("bytes"), int) and receipt["bytes"] >= 0,
-                "completed progressive receipt differs from the committed plan")
-        intent = root / intent_name
-        require(intent.is_file(), "completed progressive intent is missing")
-        _raw_intent, planned = regular_json(intent, 32 * 1024**2)
-        require(planned.get("job_id") == root.name and planned.get("plan") == expected,
-                "progressive intent differs from the committed plan")
-
-        files = []
-        directories = []
-        for parent, dirs, names in os.walk(root, topdown=True, followlinks=False):
-            folder = Path(parent)
-            relative = folder.relative_to(root)
-            for name in list(dirs):
-                path = folder / name
-                st = path.lstat()
-                require(stat.S_ISDIR(st.st_mode) and not path.is_symlink(),
-                        "progressive root contains a linked or special directory")
-                directories.append(path)
-            for name in names:
-                path = folder / name
-                st = path.lstat()
-                require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and path.resolve() == path,
-                        "progressive root contains an unsafe file")
-                if relative == Path("."):
-                    require(name in allowed_root_files, "unaccounted terminal root file remains")
-                    if name in {".execute.lock", ".publication.lock"}:
-                        require(st.st_size == 0, "terminal root lock contains data")
-                else:
-                    parts = relative.parts
-                    require(len(parts) >= 1 and parts[0] == "cases" and
-                            name in allowed_evidence_files and "evidence" in parts,
-                            "unaccounted progressive case file remains")
-                files.append(path)
-
-        require(done in files and intent in files, "progressive completion ledger is incomplete")
-        before = {path: path.lstat() for path in files}
-        for path, st in before.items():
-            current = path.lstat()
-            require(os.path.samestat(st, current) and st.st_ctime_ns == current.st_ctime_ns,
-                    "progressive root changed before removal")
-        for path in sorted(files, key=lambda p: p.name == ".execute.lock"):
-            path.unlink()
-        for path in sorted(directories, key=lambda p: len(p.parts), reverse=True):
-            path.rmdir()
-        root.rmdir()
-        return {"state": "removed", "files": len(files),
-                "allocatedBytes": sum(st.st_blocks * 512 for st in before.values())}
-
-
 def direct_request(root):
     _, request = regular_json(root / "request.json", 2 * 1024 * 1024)
     require(isinstance(request, dict) and request.get("execution_id") is None and
@@ -374,8 +279,6 @@ def main():
                 result = {**inventory(root, packet["manifests"]), "nativeOwner": scope}
         elif action == "progressive":
             result = plan_or_apply(root, packet)
-        elif action == "progressive-discard":
-            result = discard_progressive_root(root, packet)
         elif action == "discard":
             result = disposable(root, packet.get("cutoff"))
         elif action == "legacy":
