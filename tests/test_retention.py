@@ -12400,6 +12400,7 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
                    {"registered_remote_solvers", "retired_fast_v2_scratch_fence", "retired_fast_v2_scratch_keys"})
     literals = ",".join("'" + name + "'" for name in names)
     tables = sql(f"SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename IN ({literals})").splitlines()
+    tables = sorted(set(tables) | {"progressive_worker_reports"})
     # Even though the worker query never reads these hub tables, retain empty
     # copies to demonstrate the measured 1:0 proof and 61:0 dispatch split.
     assert {"retained_fast_v2_benchmarks", "progressive_remote_dispatches"} <= set(tables)
@@ -13174,6 +13175,9 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
     worker_sql = op["worker_locked_sql"](p["scope"])
     assert "locked_attempt_ids AS MATERIALIZED" in worker_sql
     assert "job_child_refs AS MATERIALIZED" in worker_sql
+    assert "prestart_reports AS MATERIALIZED" in worker_sql
+    assert "never_started_cancellation_fence" in worker_sql
+    assert "LEFT JOIN progressive_worker_submission_intents i" in worker_sql
     assert "starts_with(a.storage_key,'jobs/')" in worker_sql
     assert "split_part(a.storage_key,'/',2)=c.id::text" in worker_sql
     assert "a.engine_job_id IS DISTINCT FROM split_part(a.storage_key,'/',2)" in worker_sql
@@ -13199,6 +13203,48 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
             query("ROLLBACK")
     assert sql(f"""SELECT count(*) FROM {hub}.results WHERE sim_job_id IS NOT NULL
       AND current_result_attempt_id IS NOT NULL""") == "0"
+    # Historical HZ can contain a signed cancellation that never acquired an
+    # engine namespace or submission intent. It remains in the exact 61-job
+    # identity result, but its authenticated zero-work report is held out of
+    # release so preview output never claims a deletion.
+    no_start_scope = [dict(row) for row in p["scope"]]
+    no_start = no_start_scope[-1]
+    no_start["completed_cases"] = 0
+    report = {
+        "version": "1", "executionId": no_start["id"], "sequence": "1",
+        "assignmentSignature": no_start["signature"], "solverId": no_start["solver_id"],
+        "status": {"state": "cancelled", "total_cases": 0, "completed_cases": 0},
+        "result": None,
+        "stopProof": {"job_id": no_start["id"], "execution_stopped": True,
+                      "producer_stopped": True, "namespace_verified": True,
+                      "remaining": [], "error": None, "fence": "cancel_marker",
+                      "ownership_basis": "never_started_cancellation_fence"},
+    }
+    report_json = json.dumps(report, separators=(",", ":")).replace("'", "''")
+    sql(f"""UPDATE {hz}.sim_jobs SET engine_job_id=NULL,status='cancelled',engine_state='cancelled',
+        total_cases=0,completed_cases=0,stripped_at=NULL WHERE id='{no_start['id']}';
+      DELETE FROM {hz}.progressive_worker_submission_intents WHERE sim_job_id='{no_start['id']}';
+      INSERT INTO {hz}.progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+        VALUES('{no_start['id']}',1,'{'a' * 64}','{report_json}'::jsonb,'2026-10-31');""")
+    no_start_sql = op["worker_locked_sql"](no_start_scope)
+    with op["database"](False) as query:
+        query(op["READ_ONLY_BEGIN"])
+        try:
+            rows = query(no_start_sql)
+            by_id = {line.split("|")[0]: line.split("|") for line in rows}
+            assert len(rows) == 61 and by_id[no_start["id"]][8:] == ["t", "t"]
+        finally:
+            query("ROLLBACK")
+    sql(f"UPDATE {hz}.progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id='{no_start['id']}'")
+    with op["database"](False) as query:
+        query(op["READ_ONLY_BEGIN"])
+        try:
+            changed = query(no_start_sql)
+            changed_by_id = {line.split("|")[0]: line.split("|") for line in changed}
+            assert len(changed) == 61 and changed_by_id[no_start["id"]][8:] == ["f", "t"]
+        finally:
+            query("ROLLBACK")
+    sql(f"UPDATE {hz}.progressive_worker_reports SET acknowledged_at='2026-10-31' WHERE sim_job_id='{no_start['id']}'")
     # A new attempt on the SAME benchmark job is still outside the retained
     # exact attempt list. Job membership must never hide that dependency.
     extra = "ffffffff-ffff-4fff-8fff-fffffffffff1"

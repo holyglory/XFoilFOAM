@@ -1438,6 +1438,13 @@ locked_attempt_ids AS MATERIALIZED (
     SELECT child.id FROM sim_jobs child
     WHERE child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=c.id::text
   ) child
+), prestart_reports AS MATERIALIZED (
+  SELECT c.id AS job_id, report.assignment_signature, report.acknowledged_at,
+    report.stopped_engine_job_id, report.report
+  FROM chosen c CROSS JOIN LATERAL (
+    SELECT r.assignment_signature,r.acknowledged_at,r.stopped_engine_job_id,r.report
+    FROM progressive_worker_reports r WHERE r.sim_job_id=c.id
+  ) report
 ), artifact_path_refs AS MATERIALIZED (
   SELECT path.id, path.sim_job_id, c.id AS job_id
   FROM chosen c CROSS JOIN LATERAL (
@@ -1539,15 +1546,56 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
                   WHERE a.sim_job_id=j.id)
   AND NOT EXISTS (SELECT FROM sim_precalc_obligations r JOIN locked_attempts a ON a.result_id=r.source_result_id
                   WHERE a.sim_job_id=j.id)
+  AND (
+    j.engine_job_id IS NOT NULL
+    OR (
+      j.engine_job_id IS NULL
+      AND j.total_cases=0
+      AND j.stripped_at IS NULL
+      AND NOT EXISTS (SELECT FROM locked_attempts a
+                      WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
+      AND NOT EXISTS (SELECT FROM progressive_worker_submission_intents intent
+                      WHERE intent.sim_job_id=j.id)
+      AND (SELECT count(*) FROM prestart_reports report WHERE report.job_id=j.id)=1
+      AND EXISTS (SELECT FROM prestart_reports report
+                  WHERE report.job_id=j.id
+                    AND report.assignment_signature=c.signature
+                    AND report.acknowledged_at IS NOT NULL
+                    AND report.stopped_engine_job_id=j.id::text
+                    AND report.report->>'version'='1'
+                    AND report.report->>'executionId'=j.id::text
+                    AND report.report->'result'='null'::jsonb
+                    AND report.report#>>'{status,state}'='cancelled'
+                    AND report.report#>>'{status,total_cases}'='0'
+                    AND report.report#>>'{status,completed_cases}'='0'
+                    AND report.report#>>'{stopProof,ownership_basis}'='never_started_cancellation_fence'
+                    AND report.report#>>'{stopProof,fence}'='cancel_marker'
+                    AND report.report#>>'{stopProof,job_id}'=j.id::text
+                    AND report.report#>>'{stopProof,execution_stopped}'='true'
+                    AND report.report#>>'{stopProof,producer_stopped}'='true'
+                    AND report.report#>>'{stopProof,namespace_verified}'='true'
+                    AND report.report#>>'{stopProof,remaining}'='[]'
+                    AND report.report#>'{stopProof,error}'='null'::jsonb)
+    )
+  )
   AND NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses r
                   WHERE r.source_generation_id=c.generation_id)) AS safe
+  ,(j.engine_job_id IS NULL) AS prestart
 FROM chosen c JOIN sim_jobs j ON j.id=c.id
-JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id AND i.assignment_signature=c.signature
+LEFT JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
 JOIN sync_sweep_promises p ON p.id=c.promise_id AND p.id=(j.request_payload->>'syncPromiseId')::uuid
-WHERE j.engine_job_id=j.id::text AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
+WHERE j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
   AND p.registered_solver_id=c.solver_id
-  AND i."authorization"->>'kind'='authorized' AND i."authorization"->>'executionId'=j.id::text
-  AND i."authorization"->>'contentSignature'=c.signature
+  AND (
+    (j.engine_job_id=j.id::text
+      AND i.sim_job_id=j.id
+      AND i.assignment_signature=c.signature
+      AND i."authorization"->>'kind'='authorized'
+      AND i."authorization"->>'executionId'=j.id::text
+      AND i."authorization"->>'contentSignature'=c.signature)
+    OR (j.engine_job_id IS NULL AND j.status='cancelled' AND j.engine_state='cancelled'
+      AND j.stripped_at IS NULL AND i.sim_job_id IS NULL)
+  )
   AND j.request_payload->>'remoteSolver'='true'
   AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
   AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
@@ -1730,13 +1778,23 @@ def remote(scope, plans=None, *, volume=None, install_guards=False):
             rows = {}
             source_rows = query(worker_locked_sql(scope))
             for line in source_rows:
-                job, engine, completed, promise, receipt, attempts, status, promise_status, safe = line.split("|")
+                job, engine, completed, promise, receipt, attempts, status, promise_status, safe, prestart = line.split("|")
                 require(job not in rows and SHA.fullmatch(receipt), "duplicate or invalid HZ receipt")
                 rows[job] = {"engine": engine, "completed": int(completed),
                              "promise": promise, "receipt": receipt, "attempts": int(attempts),
-                             "status": status, "promise_status": promise_status, "safe": safe == "t"}
+                             "status": status, "promise_status": promise_status, "safe": safe == "t",
+                             "prestart": prestart == "t"}
             ids = sorted(row["id"] for row in scope)
-            require(sorted(rows) == ids, "HZ dispatch or closed-owner scope changed")
+            if sorted(rows) != ids:
+                missing = sorted(set(ids) - set(rows))
+                unexpected = sorted(set(rows) - set(ids))
+                detail = []
+                if missing:
+                    detail.append("missing=" + str(len(missing)) + ":" + ",".join(missing[:4]))
+                if unexpected:
+                    detail.append("unexpected=" + str(len(unexpected)) + ":" + ",".join(unexpected[:4]))
+                raise ValueError("HZ dispatch or closed-owner scope changed" +
+                                 ((" (" + "; ".join(detail) + ")") if detail else ""))
             census_ok = Counter((row["engine"], row["promise_status"]) for row in rows.values()) == {
                         ("completed", "expired"): 26, ("failed", "expired"): 12,
                         ("failed", "cancelled"): 8, ("cancelled", "expired"): 4,
@@ -1745,7 +1803,10 @@ def remote(scope, plans=None, *, volume=None, install_guards=False):
             held = {row["id"]: row["hold_reason"] for row in scope if row.get("hold_reason")}
             for row in scope:
                 local = rows[row["id"]]
-                if not local["safe"] or local["attempts"] != row["canonical_attempts"]:
+                if local["prestart"]:
+                    held.setdefault(row["id"], "never-started-cancellation-no-release"
+                                    if local["safe"] else "never-started-cancellation-ledger-changed")
+                elif not local["safe"] or local["attempts"] != row["canonical_attempts"]:
                     held.setdefault(row["id"], "worker-dependency-or-attempt-mismatch")
                 if not census_ok:
                     held.setdefault(row['id'], 'worker-terminal-census-changed')
