@@ -5,6 +5,7 @@ reader still owns the original manifest path even after the hub holds the raw
 bundle. Mixed canonical/historical jobs need their own complete custody proof.
 """
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -21,11 +22,11 @@ INTENT = "cancelled_historical_working_files.intent.json"
 DONE = "cancelled_historical_working_files.complete.json"
 SHA = re.compile(r"[a-f0-9]{64}\Z")
 DEPENDENCIES = ('closed_progressive_retention.py', 'evidence_store.py', 'evidence_runtime.py')
+COMMIT_SECONDS = 5
 
 
-def fence(query, hub):
-    # Fence inserts as well as existing owners. A new continuation, upload or
-    # checkpoint must not race the read/verify/unlink interval.
+def relations(hub):
+    """Relations read by this proof, also used by the isolated schema fixtures."""
     tables = ['sim_jobs', 'sync_sweep_promises', 'progressive_cfd_attempts',
               'progressive_cfd_budget_extensions', 'progressive_cfd_evidence', 'progressive_cfd_units',
               'progressive_work', 'sim_campaigns', 'result_attempts',
@@ -39,11 +40,195 @@ def fence(query, hub):
                 'progressive_historical_raw_archives', 'sync_brokered_evidence_uploads',
                 'progressive_remote_evidence_receipts', 'progressive_remote_diagnostic_receipts'] if hub else
                ['sync_api_settings', 'progressive_worker_submission_intents', 'progressive_worker_reports',
-                'progressive_worker_evidence_attempts', 'progressive_worker_hub_receipts',
+                'progressive_worker_evidence_attempts', 'progressive_worker_evidence_receipts', 'progressive_worker_hub_receipts',
                 'progressive_worker_archive_receipts', 'progressive_worker_archive_deliveries',
                 'progressive_worker_archive_reclaims', 'progressive_worker_report_conflicts',
                 'progressive_worker_evidence_delivery_claims'])
+    tables += ['sync_sweep_promise_points']
+    tables += ['progressive_remote_progress_receipts', 'progressive_remote_report_inventories'] if hub else []
+    return sorted(tables)
+
+
+def fence(n, query, pairs, hub):
+    """Hold only this execution's owners while streaming original evidence.
+
+    UPDATE (not NO KEY UPDATE/SHARE) on referenced keys also fences new FK
+    children. Existing children need their own locks: their non-key state can
+    otherwise change without acquiring a new FK lock. Text/path references
+    have no FK contract and are handled separately at the short commit gate.
+    """
+    # Refuse a schema that cannot provide the referenced-key barrier. In
+    # particular never silently substitute a long table lock for a missing FK.
+    require_foreign_keys(query, hub)
+    chosen = n['selection'](pairs)
+    def lock(table, predicate, mode='UPDATE'):
+        query(f'WITH chosen(id,signature) AS {chosen} SELECT r.ctid::text FROM {table} r '
+              f'WHERE {predicate} ORDER BY r.ctid FOR {mode} OF r NOWAIT')
+    jobs = 'SELECT id FROM chosen'
+    attempts = f'SELECT id FROM result_attempts WHERE sim_job_id IN ({jobs}) OR engine_job_id IN (SELECT id::text FROM chosen)'
+    results = f'SELECT result_id FROM result_attempts WHERE id IN ({attempts})'
+    lock('sim_jobs', f'r.id IN ({jobs})')
+    lock('results', f'r.sim_job_id IN ({jobs}) OR r.engine_job_id IN (SELECT id::text FROM chosen) OR r.id IN ({results})')
+    lock('result_attempts', f'r.id IN ({attempts})')
+    promise = (f'SELECT promise_id FROM progressive_remote_dispatches WHERE sim_job_id IN ({jobs})' if hub else
+               f"SELECT p.id FROM sync_sweep_promises p JOIN sim_jobs j ON p.id={promise_key()} WHERE j.id IN ({jobs})")
+    lock('sync_sweep_promises', f'r.id IN ({promise})')
+    lock('sync_sweep_promise_points', f'r.promise_id IN ({promise})')
+    lock('progressive_cfd_attempts', f'r.sim_job_id IN ({jobs})')
+    lock('progressive_cfd_evidence', f'r.result_attempt_id IN ({attempts}) OR r.attempt_token IN (SELECT token FROM progressive_cfd_attempts WHERE sim_job_id IN ({jobs}))')
+    lock('progressive_cfd_units', f'r.id IN (SELECT unit_id FROM progressive_cfd_attempts WHERE sim_job_id IN ({jobs}))')
+    lock('solver_evidence_artifacts', f'r.result_attempt_id IN ({attempts}) OR r.sim_job_id IN ({jobs}) OR r.engine_job_id IN (SELECT id::text FROM chosen)')
+    lock('result_media_repairs', f'r.result_attempt_id IN ({attempts})')
+    lock('sim_urans_verify_queue', f'r.latest_result_attempt_id IN ({attempts})')
+    lock('sim_urans_requests', f'r.continue_from_result_id IN ({results})')
+    lock('progressive_cfd_recovery_plans', f'r.parent_job_id IN ({jobs})')
+    lock('result_interpretation_recovery_actions', f'r.result_attempt_id IN ({attempts})')
+    if hub:
+        for table in ('progressive_remote_dispatches', 'progressive_remote_reports',
+                      'progressive_remote_progress_receipts', 'progressive_remote_report_inventories',
+                      'progressive_remote_report_sources', 'progressive_cfd_execution_stops',
+                      'progressive_historical_raw_archives'):
+            lock(table, f'r.sim_job_id IN ({jobs})')
+        lock('registered_remote_solvers', f"r.id='{n['N']['SOLVER']}'", 'SHARE')
+        lock('calculation_epochs', f"r.id='{n['N']['CURRENT']}'", 'SHARE')
+        lock('progressive_generations', f"r.id='{n['GENERATION']}'", 'SHARE')
+        lock('sim_campaigns', f"r.id='{n['N']['CAMPAIGN']}'", 'SHARE')
+    else:
+        lock('sync_api_settings', 'r.id=1', 'SHARE')
+        for table in ('progressive_worker_submission_intents', 'progressive_worker_reports',
+                      'progressive_worker_evidence_receipts', 'progressive_worker_evidence_attempts', 'progressive_worker_evidence_delivery_claims',
+                      'progressive_worker_hub_receipts', 'progressive_worker_archive_receipts',
+                      'progressive_worker_archive_deliveries', 'progressive_worker_archive_reclaims',
+                      'progressive_worker_report_conflicts'):
+            lock(table, f'r.sim_job_id IN ({jobs})')
+
+
+def require_foreign_keys(query, hub):
+    edges = [
+        ('progressive_cfd_attempts', 'sim_jobs', 'sim_job_id', 'id'),
+        ('progressive_cfd_evidence', 'result_attempts', 'result_attempt_id', 'id'),
+        ('sim_urans_requests', 'results', 'continue_from_result_id', 'id'),
+        ('sim_urans_verify_queue', 'result_attempts', 'latest_result_attempt_id', 'id'),
+        ('progressive_cfd_recovery_plans', 'sim_jobs', 'parent_job_id', 'id'),
+        ('result_interpretation_recovery_actions', 'result_attempts', 'result_attempt_id,result_id', 'id,result_id'),
+        ('result_media_repairs', 'result_attempts', 'result_attempt_id,result_id', 'id,result_id'),
+    ]
+    edges += [('sync_sweep_promise_points', 'sync_sweep_promises', 'promise_id', 'id')]
+    edges += ([('progressive_remote_dispatches', 'sim_jobs', 'sim_job_id', 'id'),
+               ('progressive_remote_reports', 'progressive_remote_dispatches', 'sim_job_id', 'sim_job_id'),
+               ('progressive_remote_progress_receipts', 'progressive_remote_reports', 'sim_job_id,sequence', 'sim_job_id,sequence'),
+               ('progressive_remote_report_inventories', 'progressive_remote_reports', 'sim_job_id,sequence', 'sim_job_id,sequence'),
+               ('progressive_remote_report_sources', 'progressive_remote_report_inventories', 'sim_job_id,sequence', 'sim_job_id,sequence'),
+               ('progressive_remote_evidence_receipts', 'progressive_remote_reports', 'sim_job_id,sequence', 'sim_job_id,sequence'),
+               ('progressive_remote_diagnostic_receipts', 'progressive_remote_report_sources',
+                'sim_job_id,sequence,point_content_signature', 'sim_job_id,sequence,point_content_signature'),
+               ('progressive_historical_raw_archives', 'progressive_remote_report_sources',
+                'sim_job_id,sequence,point_content_signature', 'sim_job_id,sequence,point_content_signature')] if hub else
+              [('progressive_worker_submission_intents', 'sim_jobs', 'sim_job_id', 'id'),
+               ('progressive_worker_reports', 'sim_jobs', 'sim_job_id', 'id'),
+               ('progressive_worker_evidence_receipts', 'progressive_worker_reports', 'sim_job_id,sequence', 'sim_job_id,sequence'),
+               ('progressive_worker_evidence_attempts', 'progressive_worker_evidence_receipts', 'sim_job_id,sequence', 'sim_job_id,sequence'),
+               ('progressive_worker_evidence_delivery_claims', 'progressive_worker_evidence_attempts',
+                'sim_job_id,sequence,result_attempt_id', 'sim_job_id,sequence,result_attempt_id'),
+               ('progressive_worker_hub_receipts', 'progressive_worker_evidence_attempts',
+                'sim_job_id,sequence,result_attempt_id', 'sim_job_id,sequence,result_attempt_id'),
+               ('progressive_worker_archive_receipts', 'progressive_worker_hub_receipts',
+                'sim_job_id,point_content_signature', 'sim_job_id,point_content_signature'),
+               ('progressive_worker_archive_deliveries', 'progressive_worker_hub_receipts',
+                'sim_job_id,point_content_signature', 'sim_job_id,point_content_signature'),
+               ('progressive_worker_archive_reclaims', 'progressive_worker_archive_receipts',
+                'sim_job_id,point_content_signature', 'sim_job_id,point_content_signature'),
+               ('progressive_worker_report_conflicts', 'sim_jobs', 'sim_job_id', 'id')])
+    values = ','.join("('%s','%s','%s','%s')" % edge for edge in edges)
+    missing = query(f"""WITH required(child,parent,child_key,parent_key) AS (VALUES {values})
+      SELECT child||'.'||child_key FROM required r WHERE NOT EXISTS(
+        SELECT FROM pg_constraint k
+        WHERE k.contype='f' AND k.convalidated AND NOT k.condeferrable
+          AND k.conrelid=to_regclass(r.child) AND k.confrelid=to_regclass(r.parent)
+          AND k.conkey=ARRAY(SELECT a.attnum FROM unnest(string_to_array(r.child_key,',')) WITH ORDINALITY key(name,ord)
+            JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attname=key.name ORDER BY key.ord)
+          AND k.confkey=ARRAY(SELECT a.attnum FROM unnest(string_to_array(r.parent_key,',')) WITH ORDINALITY key(name,ord)
+            JOIN pg_attribute a ON a.attrelid=k.confrelid AND a.attname=key.name ORDER BY key.ord)
+          AND NOT EXISTS(SELECT FROM pg_trigger t WHERE t.tgconstraint=k.oid AND t.tgenabled NOT IN ('O','A')))
+        ORDER BY child,child_key""")
+    require(not missing, 'historical referenced-key contract unavailable')
+
+
+def checked_query(query, seconds):
+    deadline = time.monotonic() + seconds
+    def checked(sql):
+        left = int((deadline - time.monotonic()) * 1000)
+        require(left > 0, 'historical commit deadline')
+        result = query(f"SET LOCAL statement_timeout='{left}ms'; " + sql)
+        require(time.monotonic() < deadline, 'historical commit deadline')
+        return result
+    checked.deadline = deadline
+    return checked
+
+
+def commit_fence(query, hub=False):
+    """No archive, opaque payload scan or network readback may run under this gate.
+
+    Legacy engine-id aliases, JSON continuation edges and arbitrary path keys
+    are not foreign keys. A NOWAIT gate fences their phantoms only for the
+    bounded, already-prepared unlink and exact final rechecks. In particular
+    progressive_cfd_attempts is protected by its job FK, never a table lock.
+    """
+    query(f"SET LOCAL statement_timeout='{COMMIT_SECONDS}s'; SET LOCAL idle_in_transaction_session_timeout='15s'")
+    tables = ('sim_jobs', 'results', 'result_attempts', 'progressive_cfd_budget_extensions',
+              'result_media', 'solver_evidence_artifacts', 'remote_asset_references', 'field_render_cache',
+              'solver_evidence_incomplete_quarantines', 'solver_evidence_orphan_quarantines')
+    if hub:
+        # Upload engine IDs are text aliases, not execution foreign keys.
+        tables += ('sync_brokered_evidence_uploads',)
     query('LOCK TABLE ' + ','.join(sorted(tables)) + ' IN SHARE MODE NOWAIT')
+
+
+def checkpoint_free_sql():
+    """This narrow mode never retires any checkpoint-bearing execution.
+
+    Even consumed/exhausted allocations can depend on live recovery state.
+    Leave that graph to the ordinary runtime retention controller. Separate
+    indexed ownership arms also cover damaged/mismatched source metadata.
+    """
+    return """NOT EXISTS(SELECT FROM progressive_cfd_budget_extensions checkpoint
+          WHERE checkpoint.source_engine_job_id=j.id::text)
+        AND NOT EXISTS(SELECT FROM progressive_cfd_budget_extensions checkpoint
+          WHERE checkpoint.source_result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=j.id))
+        AND NOT EXISTS(SELECT FROM progressive_cfd_budget_extensions checkpoint
+          WHERE checkpoint.source_attempt_token IN (SELECT token FROM progressive_cfd_attempts WHERE sim_job_id=j.id))
+        AND NOT EXISTS(SELECT FROM result_attempts source JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=source.id
+          JOIN progressive_cfd_budget_extensions checkpoint ON checkpoint.source_attempt_token=receipt.attempt_token
+          WHERE source.sim_job_id=j.id)"""
+
+
+def promise_key():
+    # Keep the cast on the selected job value, never on every promise's PK.
+    return """CASE WHEN j.request_payload->>'syncPromiseId' ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+      THEN (j.request_payload->>'syncPromiseId')::uuid END"""
+
+
+def recheck(n, query, pair, hub, pinned, expected=None):
+    current, held = snapshot(n, query, [pair], hub, expected)
+    require(not held and current == pinned, 'historical terminal ownership changed')
+
+
+def working_paths_sql(job, paths):
+    require(re.fullmatch(r'[a-f0-9-]{36}', job), 'invalid historical execution')
+    require(all(type(p) is str and p.startswith('cases/') and
+                all(part not in ('', '.', '..') for part in p.split('/')) for p in paths),
+            'invalid historical working paths')
+    values = encode(paths).replace("'", "''")
+    prefix = f"WITH planned AS MATERIALIZED (SELECT 'jobs/{job}/'||path AS key FROM jsonb_array_elements_text('{values}'::jsonb) files(path)) "
+    arms = []
+    for table, field in (('result_media','storage_key'), ('solver_evidence_artifacts','storage_key'),
+                         ('field_render_cache','storage_key'), ('remote_asset_references','local_storage_key'),
+                         ('remote_asset_references','cached_storage_key')):
+        # Match the source-owned directory indexes, including cached remote
+        # paths. The artifact's full storage-key index supplies its exact arm.
+        scoped = '' if table == 'solver_evidence_artifacts' else f"starts_with({field},'jobs/') AND split_part({field},'/',2)='{job}' AND "
+        arms.append(f'EXISTS(SELECT FROM {table} WHERE {scoped}{field} IN (SELECT key FROM planned))')
+    return prefix + 'SELECT ' + ' OR '.join(arms)
 
 
 def require(value, reason):
@@ -60,11 +245,11 @@ def digest(value):
 
 
 def owner_sql(n, pairs, hub):
-    """Use the same epoch, continuation and unspent-checkpoint authority as ordinary retirement."""
+    """Use current scope and continuation authority; require no checkpoint at all."""
     shared = n["N"]
     if hub:
         join = "JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id JOIN sync_sweep_promises p ON p.id=d.promise_id"
-        role = f"""j.status IN ('cancelled','failed') AND j.campaign_id='{shared['CAMPAIGN']}'
+        role = f"""j.status='cancelled' AND j.\"ingestedAt\" IS NULL AND j.campaign_id='{shared['CAMPAIGN']}'
           AND d.solver_id='{shared['SOLVER']}' AND d.content_signature=c.signature
           AND d.envelope#>>'{{scope,executionId}}'=j.id::text
           AND d.envelope#>>'{{scope,epochId}}'='{shared['CURRENT']}'
@@ -72,15 +257,45 @@ def owner_sql(n, pairs, hub):
           AND EXISTS(SELECT FROM calculation_epochs WHERE current AND id='{shared['CURRENT']}')
           AND EXISTS(SELECT FROM progressive_generations WHERE id='{n['GENERATION']}'
               AND campaign_id=j.campaign_id AND epoch_id='{shared['CURRENT']}' AND status='active' AND NOT benchmark_only)
+          AND EXISTS(SELECT FROM progressive_cfd_execution_stops stop
+              JOIN progressive_remote_reports last ON last.sim_job_id=stop.sim_job_id
+                AND last.sequence=(SELECT max(sequence) FROM progressive_remote_reports WHERE sim_job_id=j.id)
+              WHERE stop.sim_job_id=j.id AND stop.engine_job_id=j.id::text AND stop.epoch_id='{shared['CURRENT']}'
+                AND stop.acknowledged_at IS NOT NULL AND stop.observed_at IS NOT NULL
+                AND stop.proof->>'execution_stopped'='true' AND stop.proof->>'job_id'=j.id::text
+                AND stop.proof->>'producer_stopped'='true' AND stop.proof->>'namespace_verified'='true'
+                AND stop.proof->'remaining'='[]'::jsonb AND stop.proof->>'error' IS NULL
+                AND stop.proof->>'fence' IN ('cancel_marker','terminal_result')
+                AND last.report#>>'{{stopProof,job_id}}'=j.id::text
+                AND last.report->'stopProof' @> '{{"version":1,"execution_stopped":true,"producer_stopped":true,"namespace_verified":true,"error":null}}'::jsonb
+                AND last.report#>'{{stopProof,remaining}}'='[]'::jsonb
+                AND last.report#>>'{{stopProof,fence}}' IN ('cancel_marker','terminal_result')
+                AND last.report#>>'{{status,state}}' IN ('cancelled','failed')
+                AND last.report#>>'{{status,completed_cases}}'=j.completed_cases::text
+                AND last.report->>'executionId'=j.id::text
+                AND last.report->>'assignmentSignature'=c.signature
+                AND last.report->>'promiseId'=p.id::text AND last.report->>'solverId'=d.solver_id::text
+                AND last.sequence=(SELECT count(*) FROM progressive_remote_reports WHERE sim_job_id=j.id))
+          AND NOT EXISTS(SELECT FROM progressive_remote_reports r
+              LEFT JOIN progressive_remote_progress_receipts g ON (g.sim_job_id,g.sequence,g.content_signature)
+                =(r.sim_job_id,r.sequence,r.content_signature)
+              LEFT JOIN progressive_remote_report_inventories i ON (i.sim_job_id,i.sequence,i.report_content_signature)
+                =(r.sim_job_id,r.sequence,r.content_signature)
+              WHERE r.sim_job_id=j.id AND (g.sim_job_id IS NULL OR i.sim_job_id IS NULL
+                OR i.source_count<>(SELECT count(*) FROM progressive_remote_report_sources s
+                  WHERE (s.sim_job_id,s.sequence)=(r.sim_job_id,r.sequence))))
           AND j.completed_cases=(SELECT count(*) FROM progressive_historical_raw_archives h WHERE h.sim_job_id=j.id)
+          AND NOT EXISTS(SELECT FROM progressive_remote_report_sources s WHERE s.sim_job_id=j.id
+              AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives h WHERE h.sim_job_id=s.sim_job_id
+                AND h.point_content_signature=s.point_content_signature AND h.assignment_signature=c.signature))
           AND NOT EXISTS(SELECT FROM result_attempts a WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
           AND NOT EXISTS(SELECT FROM progressive_remote_evidence_receipts a WHERE a.sim_job_id=j.id)
           AND NOT EXISTS(SELECT FROM progressive_remote_diagnostic_receipts a WHERE a.sim_job_id=j.id)
           AND NOT EXISTS(SELECT FROM sync_brokered_evidence_uploads u WHERE u.engine_job_id=j.id::text)
-          AND {n['retained_checkpoint_sql']()}"""
+          AND {checkpoint_free_sql()}"""
     else:
-        join = """JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
-          JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'"""
+        join = f"""JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
+          JOIN sync_sweep_promises p ON p.id={promise_key()}"""
         role = f"""j.status='cancelled' AND j.\"ingestedAt\" IS NOT NULL
           AND i.assignment_signature=c.signature AND j.request_payload->>'remoteSolver'='true'
           AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
@@ -100,13 +315,12 @@ def owner_sql(n, pairs, hub):
           AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims h WHERE h.sim_job_id=j.id AND h.claim_expires_at>now())
           AND NOT EXISTS(SELECT FROM progressive_worker_reports w WHERE w.sim_job_id=j.id
               AND (w.acknowledged_at IS NULL OR w.assignment_signature IS DISTINCT FROM c.signature))
+          AND (SELECT count(*) FROM progressive_worker_reports WHERE sim_job_id=j.id)
+              =(SELECT max(sequence) FROM progressive_worker_reports WHERE sim_job_id=j.id)
           AND (SELECT count(*) FROM progressive_worker_reports w WHERE w.sim_job_id=j.id
               AND w.stopped_engine_job_id=j.id::text AND w.assignment_signature=c.signature)=1
           AND NOT EXISTS(SELECT FROM progressive_worker_report_conflicts h WHERE h.sim_job_id=j.id)
-          AND NOT EXISTS(SELECT FROM progressive_cfd_budget_extensions h
-              LEFT JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=h.source_attempt_token
-              LEFT JOIN result_attempts source ON source.id=receipt.result_attempt_id
-              WHERE h.source_engine_job_id=j.id::text OR source.sim_job_id=j.id)
+          AND {checkpoint_free_sql()}
           AND NOT EXISTS(SELECT FROM result_attempts a WHERE (a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
               AND (a.sim_job_id IS DISTINCT FROM j.id OR a.engine_job_id IS DISTINCT FROM j.id::text
                 OR a.status IS DISTINCT FROM 'failed' OR a.valid_for_polar IS NOT FALSE))"""
@@ -116,6 +330,7 @@ def owner_sql(n, pairs, hub):
         AND j.completed_cases BETWEEN 1 AND 64 AND j.\"finishedAt\" IS NOT NULL AND j.ingest_lease_token IS NULL
         AND (j.ingest_lease_expires_at IS NULL OR j.ingest_lease_expires_at<=now())
         AND p.registered_solver_id='{shared['SOLVER']}' AND p.status IN ('cancelled','expired')
+        AND NOT EXISTS(SELECT FROM sync_sweep_promise_points point WHERE point.promise_id=p.id AND point.status='active')
         AND {n['released_child_sql']("o.request_payload#>>'{engineRequest,continue_from,engine_job_id}'")}
         AND {n['released_child_sql']("o.request_payload#>>'{remoteProgressiveExecution,request,continue_from,engine_job_id}'")}
         AND NOT EXISTS(SELECT FROM sim_jobs o WHERE o.id<>j.id AND o.engine_job_id=j.id::text)
@@ -133,14 +348,14 @@ def owner_sql(n, pairs, hub):
         AND NOT EXISTS(SELECT FROM solver_evidence_orphan_quarantines q WHERE q.sim_job_id=j.id OR q.engine_job_id=j.id::text)
         AND NOT EXISTS(SELECT FROM result_media m WHERE m.result_attempt_id IN
           (SELECT id FROM result_attempts WHERE sim_job_id=j.id OR engine_job_id=j.id::text)
-          OR m.storage_key LIKE 'jobs/'||j.id::text||'/%')
+          OR (starts_with(m.storage_key,'jobs/') AND split_part(m.storage_key,'/',2)=j.id::text))
         AND NOT EXISTS(SELECT FROM result_media_repairs m WHERE m.result_attempt_id IN
           (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND m.completed_at IS NULL)
         AND NOT EXISTS(SELECT FROM solver_evidence_artifacts a WHERE
           (a.sim_job_id=j.id OR a.engine_job_id=j.id::text) AND
           (a.sim_job_id IS DISTINCT FROM j.id OR a.engine_job_id IS DISTINCT FROM j.id::text OR
             NOT EXISTS(SELECT FROM result_attempts owner WHERE owner.id=a.result_attempt_id AND owner.sim_job_id=j.id)))
-        AND NOT EXISTS(SELECT FROM field_render_cache f WHERE f.storage_key LIKE 'jobs/'||j.id::text||'/%')
+        AND NOT EXISTS(SELECT FROM field_render_cache f WHERE starts_with(f.storage_key,'jobs/') AND split_part(f.storage_key,'/',2)=j.id::text)
         AND NOT EXISTS(SELECT FROM sim_urans_verify_queue q WHERE q.latest_result_attempt_id IN
           (SELECT id FROM result_attempts WHERE sim_job_id=j.id) AND q.state IN ('pending','running'))
         AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans r WHERE r.parent_job_id=j.id)
@@ -157,14 +372,19 @@ def rows_sql(n, pairs, hub, expected=None):
     prefix = f"WITH chosen(id,signature) AS {n['selection'](pairs)} "
     if hub:
         return prefix + """SELECT h.sim_job_id,jsonb_build_object('historicalRaw',to_jsonb(h),
-          'case',s.case_slug,'alpha',s.aoa_deg,'stop',stop.proof)
+          'case',s.case_slug,'alpha',s.aoa_deg,'stop',stop.proof,
+          'terminal',(SELECT jsonb_build_object('sequence',sequence,'signature',content_signature,'stop',report->'stopProof')
+            FROM progressive_remote_reports WHERE sim_job_id=h.sim_job_id ORDER BY sequence DESC LIMIT 1))
           FROM chosen c JOIN progressive_historical_raw_archives h ON h.sim_job_id=c.id AND h.assignment_signature=c.signature
           JOIN progressive_remote_dispatches d ON d.sim_job_id=c.id AND d.promise_id=h.promise_id
             AND d.solver_id=h.solver_id AND d.content_signature=h.assignment_signature
           JOIN registered_remote_solvers owner ON owner.id=h.solver_id AND owner.instance_id=h.source_instance_id AND owner.revoked_at IS NULL
           JOIN progressive_remote_reports r ON (r.sim_job_id,r.sequence,r.content_signature)=(h.sim_job_id,h.sequence,h.report_signature)
           JOIN progressive_remote_report_sources s ON (s.sim_job_id,s.sequence,s.point_content_signature)=(h.sim_job_id,h.sequence,h.point_content_signature)
-          JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=c.id AND stop.engine_job_id=c.id::text AND stop.proof_signature=h.stop_signature
+          JOIN progressive_remote_progress_receipts g ON (g.sim_job_id,g.sequence,g.content_signature)=(r.sim_job_id,r.sequence,r.content_signature)
+          JOIN progressive_remote_report_inventories i ON (i.sim_job_id,i.sequence,i.report_content_signature)=(r.sim_job_id,r.sequence,r.content_signature)
+          JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=c.id AND stop.engine_job_id=c.id::text
+            AND stop.proof_signature=h.stop_signature AND stop.acknowledged_at IS NOT NULL
           ORDER BY h.sim_job_id,h.point_content_signature FOR SHARE OF h,d,owner,r,s,stop NOWAIT"""
     exact = ''
     if expected is not None:
@@ -181,6 +401,8 @@ def rows_sql(n, pairs, hub, expected=None):
     return prefix + """SELECT a.sim_job_id,jsonb_build_object('attempt',a.id,'result',a.result_id,
           'case',a.engine_case_slug,'alpha',a.aoa_deg,'method',a.method_key,
           'point',e.point_content_signature,'seq',e.sequence,'report',w.content_signature,
+          'terminal',(SELECT jsonb_build_object('sequence',sequence,'signature',content_signature,'stop',report->'stopProof')
+            FROM progressive_worker_reports WHERE sim_job_id=a.sim_job_id ORDER BY sequence DESC LIMIT 1),
           'artifacts',(SELECT jsonb_agg(jsonb_build_object('kind',f.kind,'storage_key',f.storage_key,
             'byte_size',f.byte_size,'sha256',f.sha256,'mime_type',f.mime_type,'metadata',f.metadata) ORDER BY f.storage_key,f.kind)
             FROM solver_evidence_artifacts f WHERE f.result_attempt_id=a.id
@@ -222,10 +444,11 @@ def snapshot(n, query, pairs, hub, expected=None):
 # comparison with local history; canonical CFD results are never created.
 AUTHORITY = r'''
 import {readFileSync} from 'node:fs';
-import {createClient,prepareProgressiveRemoteEvidence,analysisContentHash,validateProgressiveExecutionStopProof} from '@aerodb/db';
+import {createClient,prepareProgressiveRemoteEvidence,analysisContentHash,validateProgressiveExecutionStopProof,validateProgressiveRemoteReport} from '@aerodb/db';
+import {sql as querySql} from 'drizzle-orm';
 import {pinExactGcsGeneration} from '@aerodb/core/gcs-exact-generation';
 import {installApiReportArchiveReader} from './src/progressive-report-archive-reader.ts';
-import {verifiedProgressiveReportMember} from '@aerodb/db/progressive-report-reader';
+import {verifiedProgressiveReportMember,resolveStoredProgressiveReport} from '@aerodb/db/progressive-report-reader';
 import {verifyRetainedReportGeneration} from './src/progressive-report-archive-reader.ts';
 import {brokerArchiveStorage,stageBrokerArchive} from './src/report-archive-broker.ts';
 const groups=JSON.parse(readFileSync(0,'utf8')), result={}, client=brokerArchiveStorage();
@@ -237,6 +460,7 @@ await installApiReportArchiveReader();
 try {
  for(const [job,group] of Object.entries(groups)) {
   result[job]=[];
+  let terminal;
   for(const entry of group[3]) {
    const h=entry.historicalRaw;
    validateProgressiveExecutionStopProof(entry.stop);
@@ -245,6 +469,21 @@ try {
      promiseId:h.promise_id,engineCaseSlug:entry.case,aoaDeg:entry.alpha,
      progressiveEvidence:{sequence:h.sequence,reportContentSignature:h.report_signature,pointContentSignature:h.point_content_signature}});
    must(source && source.envelope.contentSignature===h.assignment_signature,'signed owner changed');
+   if(!terminal) {
+    const [stored]=await db.execute(querySql`SELECT sequence,content_signature,report FROM progressive_remote_reports
+      WHERE sim_job_id=${job}::uuid ORDER BY sequence DESC LIMIT 1`);
+    must(stored && Number(stored.sequence)===entry.terminal.sequence && stored.content_signature===entry.terminal.signature,
+      'terminal report owner changed');
+    const checked=validateProgressiveRemoteReport(await resolveStoredProgressiveReport(db,'remote',stored,job),source.envelope);
+    must(checked.contentSignature===stored.content_signature && checked.report.status.completed_cases===group[1],
+      'terminal report bytes changed');
+    validateProgressiveExecutionStopProof(checked.report.stopProof);
+    must(checked.report.stopProof.job_id===job,'terminal stop owner changed');
+    const lastMember=verifiedProgressiveReportMember(checked.report);
+    if(lastMember) await verifyRetainedReportGeneration(lastMember.identity);
+    terminal={sequence:checked.report.sequence,signature:checked.contentSignature,stop:checked.report.stopProof};
+   }
+   must(analysisContentHash(terminal)===analysisContentHash(entry.terminal),'terminal report identity changed');
    const member=verifiedProgressiveReportMember(source.report);
    if(member) await verifyRetainedReportGeneration(member.identity);
    const f=pinExactGcsGeneration(client.bucket(bucket).file(h.object_key),h.generation),[m]=await f.getMetadata();
@@ -270,18 +509,36 @@ try {
 WORKER_AUTHORITY = r'''
 import {readFileSync} from 'node:fs';
 import {createClient,registeredWorkerArchiveOwner} from '@aerodb/db';
-import {assertRegisteredCheckpointReleased} from './apps/sweeper/src/registered-retention-owner.ts';
 import {assertWorkingPathsUnreferenced} from './apps/sweeper/src/closed-progressive-retention.ts';
 const q=JSON.parse(readFileSync(0,'utf8')), {db,sql}=createClient({max:1});
 try {
  const owner=await registeredWorkerArchiveOwner(db,q.job);
- if(owner.envelope.contentSignature!==q.assignment) throw Error('registered assignment changed');
- const released=await assertRegisteredCheckpointReleased(db,q.job,AbortSignal.timeout(55000),{historical:true});
- if(released!==q.assignment) throw Error('registered checkpoint owner changed');
+ // The ordinary checkpoint endpoint deliberately rejects un-ingested jobs.
+ // This operator path instead retains the hub's exact cancellation/STOP,
+ // report-inventory and byte-custody locks, and challenges that same live
+ // transaction before granting native removal. Null ingestedAt is not proof.
+ if(!/^[a-f0-9]{64}$/.test(q.hubAuthority) || owner.envelope.contentSignature!==q.assignment ||
+    owner.envelope.scope.epochId!==q.epoch || owner.envelope.scope.generationId!==q.generation ||
+    owner.envelope.promiseId!==q.promise || owner.envelope.solverId!==q.solver ||
+    owner.workerInstance!==q.instance) throw Error('registered historical owner changed');
  await assertWorkingPathsUnreferenced(db,q.job,q.paths);
- console.log(JSON.stringify({assignment:released,unreferenced:true}));
+ console.log(JSON.stringify({assignment:q.assignment,unreferenced:true}));
 } finally {await sql.end();}
 '''
+
+
+@contextlib.contextmanager
+def native_barriers(root, identities):
+    """The process that can unlink owns the native locks, even if SSH exits."""
+    with contextlib.ExitStack() as stack:
+        for name in ('.execute.lock', '.publication.lock'):
+            fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                    and [st.st_dev, st.st_ino] == identities[name], 'historical execution lock changed')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def read_line(stream, deadline):
@@ -308,6 +565,11 @@ def match(job, assignment, hub, worker):
     for local in worker[3]:
         entry = signed.pop(local['point'], None)
         require(entry is not None, "unmatched historical attempt")
+        # The acknowledged stop row retains its first proof. Runtime replay
+        # may publish a later valid observation; its complete signed terminal
+        # report must still be identical on both instances.
+        require(local['terminal'] == entry['terminal'],
+                'historical terminal report differs')
         h, point = entry['historicalRaw'], entry['signedPoint']
         key = (local['case'], local['alpha'])
         require(key not in seen and h['sim_job_id'] == job and h['assignment_signature'] == assignment
@@ -352,7 +614,7 @@ def match(job, assignment, hub, worker):
     return sorted(proofs, key=lambda p: p['directory'])
 
 
-def native(root, engine, proofs, authority, expected=None, dependencies=None, lock_identity=None, guard=None):
+def native(root, engine, proofs, authority, expected=None, dependencies=None, lock_identity=None, guard=None, guard_deadline=None):
     """Read and authenticate the whole job before the first unlink; retain every original."""
     from airfoilfoam import closed_progressive_retention as c
     from airfoilfoam.evidence_runtime import _atomic_create_json
@@ -442,16 +704,35 @@ def native(root, engine, proofs, authority, expected=None, dependencies=None, lo
     if expected is None:
         return plan
     require(SHA.fullmatch(expected) and expected == plan['plan'], "historical preview changed")
-    require(callable(guard) and guard(plan) is True, 'historical registered authority not affirmed')
-    # Prove every candidate again before writing the immutable intent or unlinking.
+    # All byte reads precede the short database gate. Native execution and
+    # publication locks exclude legitimate writers; exact inode/version checks
+    # still refuse an unexpected replacement before unlinking.
+    identities = {}
     for name, size, sha in candidates.values():
         require(_size_and_sha256(root / name) == (size, sha), "historical working field changed")
+        st = (root / name).lstat()
+        identities[name] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
+    require(callable(guard) and guard(plan) is True, 'historical registered authority not affirmed')
+    commit_until = time.monotonic() + COMMIT_SECONDS
+    if guard_deadline is not None:
+        require(callable(guard_deadline), 'historical commit lease missing')
+        lease_until = guard_deadline()
+        require(type(lease_until) in (float, int) and 0 < lease_until < float('inf'), 'invalid historical commit lease')
+        commit_until = min(commit_until, lease_until)
+    deadline = min(deadline, commit_until)
     check_locks()
     require(time.monotonic() < deadline, 'historical proof deadline')
+    def unchanged(name):
+        st = (root / name).lstat()
+        require((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink) == identities[name],
+                'historical working field changed')
+    for name in sorted(candidates):
+        unchanged(name)
     if saved is None:
         _atomic_create_json(root / INTENT, plan)
     for name in sorted(candidates):
         require(time.monotonic() < deadline, 'historical proof deadline')
+        unchanged(name)
         (root / name).unlink()
     for parent in {str((root / name).parent) for name in candidates}:
         fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -466,42 +747,47 @@ def native(root, engine, proofs, authority, expected=None, dependencies=None, lo
 
 def remote(n, code, dependencies, pairs, hub, plans):
     n['check_volume']()
+    require(len(pairs) == 1, 'one historical execution per transaction required')
+    pair, = pairs
+    job, assignment = pair
     result, held = {}, {}
     with n['database'](False) as query:
         query('BEGIN')
-        fence(query, False)
-        transaction, = query('SELECT txid_current()::text')
-        worker, held = snapshot(n, query, pairs, False, hub)
-        live = n['N']['in_use'](n['VOLUME'])
-        for job, assignment in pairs:
-            if job not in worker:
-                continue
-            try:
-                require(job not in live, 'historical execution in use')
+        try:
+            fence(n, query, pairs, False)
+            transaction, = query('SELECT txid_current()::text')
+            worker, held = snapshot(n, query, pairs, False, hub)
+            if job in worker:
+                require(job not in n['N']['in_use'](n['VOLUME']), 'historical execution in use')
                 proofs = match(job, assignment, hub[job], worker[job])
                 root, sub = n['position'](n['VOLUME'], job)
                 mount = subprocess.check_output(['docker','inspect','--format',
                     '{{range .Mounts}}{{if eq .Destination "/data/airfoilfoam"}}{{.Source}}{{end}}{{end}}',
                     'hz-solver2-worker-1'], text=True).strip()
                 require(mount == str(n['VOLUME']), 'historical worker volume changed')
-                with contextlib.ExitStack() as locks:
-                    for path in (sub / '.submission.lock', root / '.execute.lock', root / '.publication.lock'):
-                        locks.enter_context(n['N']['locked'](path))
+                # The native child owns execute/publication locks itself. Losing
+                # its observer cannot expose a still-running unlink to a writer.
+                with n['N']['locked'](sub / '.submission.lock'):
                     require(n['N']['stable_read'](sub / '.submission-accepted.json', job)['state'] == 'accepted', 'acceptance missing')
-                    if worker[job][0] == 'cancelled':
-                        require(n['N']['stable_read'](sub / '.submission-cancelled.json', job)['state'] == 'cancelled', 'cancellation missing')
+                    require(n['N']['stable_read'](sub / '.submission-cancelled.json', job)['state'] == 'cancelled', 'cancellation missing')
                     authority = digest([BASIS, job, assignment, hub[job], worker[job], dependencies, hashlib.sha256(code.encode()).hexdigest()])
-                    require(query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
                     boot = """import json,sys
 from pathlib import Path
 sys.path.insert(0,'/app/src')
 q=json.loads(sys.stdin.readline());m={};exec(q['code'],m)
+lease=[0]
 def guard(plan):
+ started=m['time'].monotonic()
  print(json.dumps({'op':'plan','plan':plan}),flush=True)
  reply=m['read_line'](sys.stdin.buffer,m['time'].monotonic()+65)
- return reply=={'plan':plan['plan'],'authorized':True}
-item=m['native'](Path(q['root']),q['engine'],q['proofs'],q['authority'],q['expected'],q['dependencies'],q['locks'],guard)
-print(json.dumps({'op':'result','result':item}),flush=True)
+ m['require'](set(reply)=={'plan','authorized','maxAgeSeconds'} and reply['plan']==plan['plan'] and
+  reply['authorized'] is True and type(reply['maxAgeSeconds']) in (float,int) and
+  0<reply['maxAgeSeconds']<=125,'historical commit lease missing')
+ lease[0]=started+reply['maxAgeSeconds']
+ return m['time'].monotonic()<lease[0]
+with m['native_barriers'](Path(q['root']),q['locks']):
+ item=m['native'](Path(q['root']),q['engine'],q['proofs'],q['authority'],q['expected'],q['dependencies'],q['locks'],guard,guard_deadline=lambda:lease[0])
+ print(json.dumps({'op':'result','result':item}),flush=True)
 """
                     identities = {name: [st.st_dev, st.st_ino] for name in ('.execute.lock', '.publication.lock')
                                   for st in [(root / name).lstat()]}
@@ -513,36 +799,64 @@ print(json.dumps({'op':'result','result':item}),flush=True)
                         try:
                             proc.stdin.write((encode(payload)+'\n').encode()); proc.stdin.flush()
                             response = read_line(proc.stdout, time.monotonic()+125)
+                            native_challenge_at = time.monotonic()
+                            active_query = query
                             if plans is not None:
                                 require(response['op'] == 'plan' and response['plan']['plan'] == plans[job], 'historical plan challenge changed')
-                                require(query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
-                                auth = dict(job=job, assignment=assignment, paths=[r[0] for r in response['plan']['workingFiles']])
+                                source = hub[job][3][0]['historicalRaw']
+                                auth = dict(job=job, assignment=assignment, paths=[r[0] for r in response['plan']['workingFiles']],
+                                            hubAuthority=authority, epoch=n['N']['CURRENT'], generation=n['GENERATION'],
+                                            promise=hub[job][2], solver=source['solver_id'], instance=source['source_instance_id'])
                                 auth_cmd = ['docker','exec','-i','-w','/app','hz-solver2-sweeper-1','node','--import','tsx','--input-type=module','-e',WORKER_AUTHORITY]
                                 checked = subprocess.run(auth_cmd,input=encode(auth),text=True,stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL,timeout=60,check=True)
                                 require(json.loads(checked.stdout) == dict(assignment=assignment,unreferenced=True), 'historical registered owner differs')
-                                require(query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
-                                proc.stdin.write((encode(dict(plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
-                                response = read_line(proc.stdout, time.monotonic()+30)
+                                recheck(n, query, pair, False, worker, hub)
+                                # All remote/opaque and full-byte reads finished.
+                                # Challenge the *retained* hub transaction now.
+                                hub_challenge_at = time.monotonic()
+                                print(encode(dict(op='commit',job=job,plan=plans[job])), flush=True)
+                                reply = read_line(n['sys'].stdin.buffer, time.monotonic()+15)
+                                require(reply == dict(job=job,plan=plans[job],authorized=True), 'historical hub authority not affirmed')
+                                # Charge the entire hub round trip against its
+                                # gate. No synchronized clocks are required.
+                                left = COMMIT_SECONDS * 2 - (time.monotonic() - hub_challenge_at) - 1
+                                require(left > 0, 'historical hub commit lease expired')
+                                active_query = checked_query(query, min(COMMIT_SECONDS, left))
+                                commit_fence(active_query)
+                                recheck(n, active_query, pair, False, worker, hub)
+                                paths_check = working_paths_sql(job, auth['paths'])
+                                require(active_query(paths_check) == ['f'], 'historical working path acquired a reference')
+                                require(active_query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
+                                proc.stdin.write((encode(dict(plan=plans[job],authorized=True,
+                                    maxAgeSeconds=active_query.deadline-native_challenge_at))+'\n').encode()); proc.stdin.flush()
+                                response = read_line(proc.stdout, active_query.deadline)
                             require(response['op'] == 'result', 'historical native result missing')
                             item = response['result']
-                            require(proc.wait(timeout=10) == 0, 'historical native verification failed')
+                            require(proc.wait(timeout=2) == 0, 'historical native verification failed')
                         finally:
                             if proc.poll() is None:
-                                proc.kill(); proc.wait(timeout=10)
-                    require(query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
+                                proc.kill(); proc.wait(timeout=2)
+                    recheck(n, active_query, pair, False, worker, hub)
+                    if plans is not None:
+                        require(active_query(paths_check) == ['f'], 'historical working path acquired a reference')
+                    require(active_query('SELECT txid_current_if_assigned()::text') == [transaction], 'lost historical worker ownership')
                     require(item['job'] == job and item['authority'] == authority and item['plan'] == digest({k:v for k,v in item.items() if k != 'plan'}),
                             'historical native receipt changed')
                     if plans is not None:
-                        # The originals and all evidence/report/binding tables are left intact.
                         value = encode(dict(item, state='complete'))
                         require("'" not in value, 'invalid historical receipt')
-                        require(query(f"UPDATE sim_jobs SET strip_report=COALESCE(strip_report,'{{}}'::jsonb)||jsonb_build_object('historicalCancelledWorkingFiles','{value}'::jsonb) WHERE id='{job}' RETURNING id") == [job], 'historical receipt not recorded')
+                        require(active_query(f"UPDATE sim_jobs SET strip_report=COALESCE(strip_report,'{{}}'::jsonb)||jsonb_build_object('historicalCancelledWorkingFiles','{value}'::jsonb) WHERE id='{job}' RETURNING id") == [job], 'historical receipt not recorded')
+                    active_query('COMMIT' if plans is not None else 'ROLLBACK')
                     result[job] = [item['plan'], item['bytes'], item['files']]
-            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
-                held[job] = str(exc)[:65] if type(exc) is ValueError else type(exc).__name__
-        query('COMMIT' if plans is not None else 'ROLLBACK')
-    print(encode(dict(ok=result, held=held)), flush=True)
+            else:
+                query('ROLLBACK')
+        finally:
+            # On refusal, release every key lock; original evidence is retained
+            # even if a duplicate-only intent needs replay after interruption.
+            if not result:
+                query('ROLLBACK')
+    print(encode(dict(op='result',result=dict(ok=result,held=held))), flush=True)
 
 
 def controller(n, code, source, values, discard):
@@ -556,33 +870,56 @@ def controller(n, code, source, values, discard):
         pairs = n['roster']([v[:2] for v in values])
         plans = {v[0]: v[2] for v in values}
     all_ready = {}
-    # A small bounded group keeps both database ownership leases alive during
-    # signed-report and complete archive verification. No admission bypass.
     for pair in pairs:
         job = pair[0]
         with n['database'](True) as query:
             query('BEGIN')
             try:
-                fence(query, True)
+                fence(n, query, [pair], True)
                 tx, = query('SELECT txid_current()::text')
-                hub, held = snapshot(n, query, [pair], True)
-                if hub:
+                pinned, held = snapshot(n, query, [pair], True)
+                if pinned:
                     command = ['docker', 'exec', '-i', '-w', '/app/apps/api', 'app-node-api-1',
                                'node', '--import', 'tsx', '--input-type=module', '-e', AUTHORITY]
-                    proc = subprocess.run(n['N']['ssh']('airfoils.pro') + [shlex.join(command)], input=encode(hub),
+                    proc = subprocess.run(n['N']['ssh']('airfoils.pro') + [shlex.join(command)], input=encode(pinned),
                         text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=True)
                     checked = json.loads(proc.stdout)
-                    require(set(checked) == {job} and len(checked[job]) == hub[job][1], 'historical hub proof incomplete')
+                    require(set(checked) == {job} and len(checked[job]) == pinned[job][1], 'historical hub proof incomplete')
+                    hub = json.loads(encode(pinned))
                     hub[job][3] = checked[job]
-                    require(query('SELECT txid_current_if_assigned()::text') == [tx], 'lost historical hub ownership')
+                    recheck(n, query, pair, True, pinned)
                     boot = source + '\nH={};exec(' + repr(code) + ',H);H["remote"](globals(),' + repr(code) + ',' + repr(dependencies) + ',*json.loads(' + repr(encode([[pair],hub,plans])) + '))\n'
-                    proc = subprocess.run(n['N']['ssh']('hz-solver2') + ['ionice -c3 nice -n19 python3 -IB -'],
-                        input=boot, text=True, stdout=subprocess.PIPE, timeout=170, check=True)
-                    require(query('SELECT txid_current_if_assigned()::text') == [tx], 'lost historical hub ownership')
-                    out = json.loads(proc.stdout)
-                    require(set(out['ok']).isdisjoint(out['held']) and set(out['ok']) | set(out['held']) == {job}, 'historical worker response incomplete')
-                    all_ready.update(out['ok'])
-                    print(encode(out), flush=True)
+                    # A framed first line leaves stdin available for the final
+                    # ownership challenge; python '-' would consume it to EOF.
+                    command = 'ionice -c3 nice -n19 ' + shlex.join(['python3','-IB','-c',
+                        "import json,sys;exec(compile(json.loads(sys.stdin.buffer.readline()),'<historical operator>','exec'))"])
+                    with subprocess.Popen(n['N']['ssh']('hz-solver2') + [command],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                        try:
+                            proc.stdin.write((encode(boot)+'\n').encode()); proc.stdin.flush()
+                            response = read_line(proc.stdout, time.monotonic()+190)
+                            active_query = query
+                            if plans is not None and response.get('op') == 'commit':
+                                require(response == dict(op='commit',job=job,plan=plans[job]), 'historical worker challenge changed')
+                                recheck(n, query, pair, True, pinned)
+                                active_query = checked_query(query, COMMIT_SECONDS * 2)
+                                commit_fence(active_query, True)
+                                recheck(n, active_query, pair, True, pinned)
+                                require(active_query('SELECT txid_current_if_assigned()::text') == [tx], 'lost historical hub ownership')
+                                proc.stdin.write((encode(dict(job=job,plan=plans[job],authorized=True))+'\n').encode()); proc.stdin.flush()
+                                response = read_line(proc.stdout, active_query.deadline)
+                            require(response['op'] == 'result', 'historical worker result missing')
+                            out = response['result']
+                            require(plans is None or active_query is not query or not out['ok'], 'historical result bypassed hub authorization')
+                            require(proc.wait(timeout=2) == 0, 'historical worker failed')
+                            recheck(n, active_query, pair, True, pinned)
+                            require(active_query('SELECT txid_current_if_assigned()::text') == [tx], 'lost historical hub ownership')
+                            require(set(out['ok']).isdisjoint(out['held']) and set(out['ok']) | set(out['held']) == {job}, 'historical worker response incomplete')
+                            all_ready.update(out['ok'])
+                            print(encode(out), flush=True)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill(); proc.wait(timeout=2)
                 else:
                     print(encode(dict(ok={}, held=held)), flush=True)
             finally:

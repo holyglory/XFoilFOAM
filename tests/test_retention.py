@@ -6654,6 +6654,10 @@ def cancelled_historical_job(tmp_path):
     n = runpy.run_path(str(repo / 'scripts/deploy/retire-cancelled-delivered-hz.py'))
     job = 'e07a1045-dfa6-4b93-b06a-67498a801328'
     assignment = 'b' * 64
+    stop = dict(version=1, job_id=job, execution_stopped=True, producer_stopped=True,
+                namespace_verified=True, remaining=[], error=None, fence='cancel_marker',
+                observed_at='2026-12-18T00:00:00Z')
+    terminal = dict(sequence=2, signature='e'*64, stop=stop)
     root = tmp_path / 'jobs' / job
     for name in ('.execute.lock', '.publication.lock'):
         _write(root / name, b'')
@@ -6712,9 +6716,10 @@ def cancelled_historical_job(tmp_path):
         point = dict(case_slug=f'c{index}', aoa_deg=index, method_key='openfoam.urans', converged=False,
                      error='retained failed solve', evidence_artifacts=artifacts, force_history={'retained': [0.4, 0.03]})
         polar = dict(chord=1, speed=20, reynolds=1000000, mach=None)
-        signed.append(dict(historicalRaw=hraw, case=f'c{index}', alpha=index, signedPoint=point, polar=polar))
+        signed.append(dict(historicalRaw=hraw, case=f'c{index}', alpha=index, signedPoint=point, polar=polar,
+                           stop=stop, terminal=terminal))
         local.append(dict(attempt=job[:-1]+str(index), result=None, case=f'c{index}', alpha=index, method='openfoam.urans',
-                          point=hraw['point_content_signature'], seq=index, report=hraw['report_signature'],
+                          point=hraw['point_content_signature'], seq=index, report=hraw['report_signature'], terminal=terminal,
                           artifacts=[dict(kind=a['kind'], storage_key=f'jobs/{job}/cases/c{index}/'+a['path'],
                                           sha256=a['sha256'], byte_size=a['byte_size'], mime_type=a.get('mime_type'), metadata=a.get('metadata')) for a in artifacts]))
         polars.append(dict(polar, points=[point], attempts=[point]))
@@ -6808,7 +6813,8 @@ def test_cancelled_historical_refuses_whole_job_before_unlink(cancelled_historic
     assert not (root / p['h']['INTENT']).exists() and not (root / p['h']['DONE']).exists()
 
 
-@pytest.mark.parametrize('fault', ['sequence', 'assignment', 'manifest', 'archive', 'metadata', 'unknown-attempt'])
+@pytest.mark.parametrize('fault', ['sequence', 'assignment', 'manifest', 'archive', 'metadata', 'unknown-attempt',
+    'terminal-signature', 'terminal-sequence', 'terminal-stop'])
 def test_cancelled_historical_matches_hz_only_attempts_without_inventing_hub_results(cancelled_historical_job, fault):
     import copy
     p = cancelled_historical_job
@@ -6823,12 +6829,32 @@ def test_cancelled_historical_matches_hz_only_attempts_without_inventing_hub_res
         worker[3][-1]['artifacts'][1]['storage_key'] += '.other'
     elif fault == 'metadata':
         worker[3][-1]['artifacts'][1]['metadata']['uncompressedTarSha256'] = '0'*64
+    elif fault == 'terminal-signature':
+        worker[3][-1]['terminal']['signature'] = '0'*64
+    elif fault == 'terminal-sequence':
+        worker[3][-1]['terminal']['sequence'] += 1
+    elif fault == 'terminal-stop':
+        worker[3][-1]['terminal']['stop']['producer_stopped'] = False
     else:
         worker[3][-1]['point'] = '0'*64
     with pytest.raises(ValueError):
         p['h']['match'](p['job'], p['assignment'], hub, worker)
     assert all('resultId' not in proof for proof in p['proofs'])
     assert all(path.is_file() for path in p['working'])
+
+
+
+def test_cancelled_historical_preserves_first_stop_when_terminal_observation_repeats(cancelled_historical_job):
+    import copy
+    p = cancelled_historical_job
+    hub = copy.deepcopy(p['hub'])
+    for entry in hub[3]:
+        entry['stop'] = dict(entry['stop'], observed_at='2026-12-17T23:59:00Z')
+        entry['historicalRaw']['stop_signature'] = p['h']['digest'](entry['stop'])
+    proofs = p['h']['match'](p['job'], p['assignment'], hub, p['worker'])
+    assert len(proofs) == 2
+    assert all(proof['historicalRaw']['stop_signature'] != 'd'*64 for proof in proofs)
+    assert all(path.exists() for path in p['working'])
 
 
 def test_cancelled_historical_requires_fresh_registered_guard(cancelled_historical_job):
@@ -6843,7 +6869,6 @@ def test_cancelled_historical_requires_fresh_registered_guard(cancelled_historic
 
 @pytest.mark.parametrize('hub,status,engine', [
     (True, 'cancelled', 'cancelled'), (True, 'cancelled', 'failed'),
-    (True, 'failed', 'cancelled'), (True, 'failed', 'failed'),
     (False, 'cancelled', 'cancelled'), (False, 'cancelled', 'failed'),
 ])
 def test_cancelled_historical_ownership_guards_against_governed_schema(
@@ -6852,37 +6877,57 @@ def test_cancelled_historical_ownership_guards_against_governed_schema(
     p = cancelled_historical_job
     h, n, job, assignment = p['h'], p['n'], p['job'], p['assignment']
     pairs = [[job, assignment]]
-    locks = []
-    h['fence'](locks.append, hub)
     # Execute the production queries against PostgreSQL's migrated column
     # types. Temporary relations separate the two instances and let each
     # contradictory custody state be tested without disabling real triggers
     # or changing existing immutable evidence.
-    tables = locks[0].removeprefix('LOCK TABLE ').removesuffix(' IN SHARE MODE NOWAIT').split(',')
+    tables = h['relations'](hub)
     setup = 'BEGIN;\n' + '\n'.join(f'CREATE TEMP TABLE {table} AS SELECT * FROM public.{table} WHERE false;'
                                     for table in tables)
     # Compile both read boundaries against the real public schema first.
     for query in (h['owner_sql'](n, pairs, hub), h['rows_sql'](n, pairs, hub)):
-        assert obsolete_attempt_database('BEGIN;\n' + locks[0] + ';\n' + query + ';\nROLLBACK;') == ''
+        assert obsolete_attempt_database('BEGIN;\n' + query + ';\nROLLBACK;') == ''
     scope = dict(executionId=job, epochId=n['N']['CURRENT'], generationId=n['GENERATION'])
     payload = json.dumps(dict(remoteSolver=True, upstreamBaseUrl='https://hub.invalid', syncPromiseId=job,
                               remoteProgressiveExecution=dict(contentSignature=assignment, scope=scope)))
     setup += f""";
       INSERT INTO sim_jobs(id,engine_job_id,status,engine_state,completed_cases,campaign_id,
         request_payload,"finishedAt","ingestedAt") VALUES
-        ('{job}','{job}','{status}','{engine}',2,'{n['N']['CAMPAIGN']}','{payload}',now(),now());
+        ('{job}','{job}','{status}','{engine}',2,'{n['N']['CAMPAIGN']}','{payload}',now(),{'NULL' if hub else 'now()'});
       INSERT INTO sync_sweep_promises(id,registered_solver_id,status,source_base_url)
         VALUES('{job}','{n['N']['SOLVER']}','cancelled','https://hub.invalid');
       """
     if hub:
+        stop = dict(version=1, job_id=job, execution_stopped=True, producer_stopped=True,
+                    namespace_verified=True, remaining=[], error=None, fence='cancel_marker',
+                    observed_at='2026-12-18T00:00:00Z')
         setup += f"""
           INSERT INTO calculation_epochs(id,current) VALUES('{n['N']['CURRENT']}',true);
           INSERT INTO progressive_generations(id,campaign_id,epoch_id,status,benchmark_only)
             VALUES('{n['GENERATION']}','{n['N']['CAMPAIGN']}','{n['N']['CURRENT']}','active',false);
           INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,content_signature,envelope)
             VALUES('{job}','{job}','{n['N']['SOLVER']}','{assignment}','{json.dumps(dict(scope=scope))}');
-          INSERT INTO progressive_historical_raw_archives(sim_job_id) VALUES('{job}'),('{job}');
+          INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at,acknowledged_at)
+            VALUES('{job}','{job}','{n['N']['CURRENT']}','{json.dumps(stop)}','{'d'*64}',now(),now());
           """
+        for item in p['hub'][3]:
+            raw = item['historicalRaw']
+            # Repeated valid observations do not rewrite the original ACK.
+            latest_stop = dict(stop, observed_at='2026-12-18T00:01:00Z')
+            report = dict(executionId=job, assignmentSignature=assignment, promiseId=job, solverId=n['N']['SOLVER'],
+                          status=dict(state=engine, completed_cases=2), stopProof=latest_stop)
+            setup += f"""
+              INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+                VALUES('{job}',{raw['sequence']},'{raw['report_signature']}','{json.dumps(report)}');
+              INSERT INTO progressive_remote_progress_receipts(sim_job_id,sequence,content_signature)
+                VALUES('{job}',{raw['sequence']},'{raw['report_signature']}');
+              INSERT INTO progressive_remote_report_inventories(sim_job_id,sequence,report_content_signature,source_count)
+                VALUES('{job}',{raw['sequence']},'{raw['report_signature']}',1);
+              INSERT INTO progressive_remote_report_sources(sim_job_id,sequence,point_content_signature)
+                VALUES('{job}',{raw['sequence']},'{raw['point_content_signature']}');
+              INSERT INTO progressive_historical_raw_archives(sim_job_id,point_content_signature,assignment_signature)
+                VALUES('{job}','{raw['point_content_signature']}','{assignment}');
+              """
     else:
         setup += f"""
           INSERT INTO sync_api_settings(id,remote_solver_registered_id,upstream_base_url)
@@ -6903,17 +6948,31 @@ def test_cancelled_historical_ownership_guards_against_governed_schema(
         f"INSERT INTO result_attempts(sim_job_id,engine_job_id) VALUES('{job}','{job}')",
         f"UPDATE sim_jobs SET ingest_lease_expires_at=now()+interval '1 hour' WHERE id='{job}'",
         f"UPDATE sim_jobs SET \"finishedAt\"=NULL WHERE id='{job}'",
+        f"UPDATE sim_jobs SET ingest_lease_token='{other}' WHERE id='{job}'",
+        f"INSERT INTO sync_sweep_promise_points(promise_id,status) VALUES('{job}','active')",
         f"INSERT INTO result_media(storage_key) VALUES('jobs/{job}/cases/c1/pressure.png')",
         f"INSERT INTO solver_evidence_incomplete_quarantines(sim_job_id) VALUES('{job}')",
         f"INSERT INTO sim_jobs(id,parent_job_id,status) VALUES('{other}','{job}','pending')",
         f"INSERT INTO progressive_cfd_attempts(sim_job_id,outcome) VALUES('{job}','running')",
         f"INSERT INTO progressive_cfd_budget_extensions(source_engine_job_id,state) VALUES('{job}','offered')",
+        f"INSERT INTO progressive_cfd_budget_extensions(source_engine_job_id,state) VALUES('{job}','consumed')",
+        f"INSERT INTO progressive_cfd_budget_extensions(source_engine_job_id,state) VALUES('{job}','exhausted')",
     ]
     if hub:
         faults += [
             f"INSERT INTO sync_brokered_evidence_uploads(engine_job_id,state,claim_expires_at) VALUES('{job}','verifying',now()+interval '1 hour')",
             f"UPDATE calculation_epochs SET current=false",
             f"UPDATE progressive_remote_dispatches SET content_signature='{'0'*64}'",
+            "UPDATE sim_jobs SET status='failed'",
+            'UPDATE sim_jobs SET "ingestedAt"=now()',
+            "UPDATE progressive_cfd_execution_stops SET acknowledged_at=NULL",
+            "UPDATE progressive_cfd_execution_stops SET proof=jsonb_set(proof,'{producer_stopped}','false')",
+            "UPDATE progressive_remote_reports SET report=jsonb_set(report,'{status,state}','\"running\"')",
+            "UPDATE progressive_remote_reports SET report=jsonb_set(report,'{stopProof,producer_stopped}','false')",
+            "UPDATE progressive_remote_reports SET report=jsonb_set(report,'{stopProof,remaining}','[123]')",
+            "DELETE FROM progressive_remote_progress_receipts WHERE sequence=1",
+            "UPDATE progressive_remote_report_inventories SET source_count=2 WHERE sequence=1",
+            "DELETE FROM progressive_remote_reports WHERE sequence=1",
         ]
     else:
         faults += [
@@ -6922,7 +6981,7 @@ def test_cancelled_historical_ownership_guards_against_governed_schema(
             f"UPDATE result_attempts SET engine_job_id='{other}'",
             f"UPDATE result_attempts SET result_id='{other}'",
         ]
-    script = setup + locks[0] + ';\n' + eligible
+    script = setup + ';\n' + eligible
     for fault in faults:
         script += 'SAVEPOINT fault;\n' + fault + ';\n' + eligible + 'ROLLBACK TO fault;\n'
     if not hub:
@@ -6960,6 +7019,282 @@ def test_cancelled_historical_selects_original_report_when_stop_repeats_attempt(
     result = obsolete_attempt_database(setup + f"SELECT count(*) FROM ({all_reports}) reports;\nSELECT count(*) FROM ({original}) reports;\nROLLBACK;")
     assert result.splitlines() == ['2', '1']
 
+
+
+@pytest.fixture
+def historical_database_session(obsolete_attempt_database):
+    """A second real connection on the Coordinator-owned disposable schema."""
+    import contextlib
+    import select
+    import subprocess
+    import uuid
+
+    @contextlib.contextmanager
+    def connect():
+        proc = subprocess.Popen(['psql', '-X', '-qAtw', '-v', 'ON_ERROR_STOP=1'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        def query(text):
+            marker = str(uuid.uuid4())
+            proc.stdin.write((text + ";\nSELECT '" + marker + "';\n").encode())
+            rows = []
+            while True:
+                assert select.select([proc.stdout], [], [], 6)[0], 'fixture database response deadline'
+                row = proc.stdout.readline()
+                if not row:
+                    raise ValueError(proc.stderr.read(1000).decode())
+                row = row.decode().rstrip('\n')
+                if row == marker:
+                    return rows
+                rows.append(row)
+        try:
+            query("SET statement_timeout='3s'; SET lock_timeout='150ms'; BEGIN")
+            yield query
+        finally:
+            if proc.poll() is None:
+                proc.communicate(b'ROLLBACK;\n', timeout=6)
+            else:
+                proc.wait(timeout=6)
+    return connect
+
+
+@pytest.mark.parametrize('hub', [False, True])
+def test_cancelled_historical_exact_key_locks_allow_unrelated_writer(
+    obsolete_attempt_peer, cancelled_historical_job, historical_database_session, hub,
+):
+    p, peer = cancelled_historical_job, obsolete_attempt_peer
+    h, n, sql = p['h'], p['n'], peer['sql']
+    pairs = [[peer['job'], 'a' * 64]]
+    # Check the real migrated FK tuples, including composite ownership keys.
+    h['require_foreign_keys'](lambda text: sql(text).splitlines(), hub)
+    with historical_database_session() as query:
+        h['fence'](n, query, pairs, hub)
+        with pytest.raises(ValueError, match='lock'):
+            sql(f"BEGIN; SELECT id FROM sim_jobs WHERE id='{peer['job']}' FOR UPDATE NOWAIT; ROLLBACK;")
+        with pytest.raises(ValueError, match='lock'):
+            sql(f"BEGIN; SELECT id FROM result_attempts WHERE id='{peer['attempt']}' FOR UPDATE NOWAIT; ROLLBACK;")
+        # An FK insertion really takes a referenced-key lock; a new continuation
+        # cannot pass the protected parent's UPDATE lock, even with no child yet.
+        with pytest.raises(ValueError, match='lock timeout'):
+            sql(f"""BEGIN; SET LOCAL lock_timeout='150ms';
+              INSERT INTO sim_jobs(id,parent_job_id,airfoil_id,bc_ids,reference_chord_m,status)
+              VALUES(gen_random_uuid(),'{peer['job']}','{peer['airfoil']}','[]',1,'pending'); COMMIT;""")
+        # The old table SHARE fence fails both operations. This is the actual
+        # migrated solver-attempt relation and an unrelated persisted job.
+        assert sql(f"""BEGIN; SET LOCAL lock_timeout='150ms';
+          UPDATE progressive_cfd_attempts SET error=error WHERE false;
+          UPDATE sim_jobs SET "polledAt"=now() WHERE id='{peer['fresh']}' RETURNING id;
+          SELECT id FROM result_attempts WHERE id='{peer['sibling']}' FOR UPDATE NOWAIT;
+          ROLLBACK;""").splitlines() == [peer['fresh'], peer['sibling']]
+    assert sql(f"SELECT count(*) FROM result_attempts WHERE result_id='{peer['result']}'") == '2'
+
+
+@pytest.mark.parametrize('busy', ['job', 'attempt', 'result'])
+def test_cancelled_historical_row_owner_refuses_nowait(
+    obsolete_attempt_peer, cancelled_historical_job, historical_database_session, busy,
+):
+    peer, p = obsolete_attempt_peer, cancelled_historical_job
+    table, key = {'job': ('sim_jobs', peer['job']), 'attempt': ('result_attempts', peer['attempt']),
+                  'result': ('results', peer['result'])}[busy]
+    with historical_database_session() as writer:
+        writer(f"SELECT id FROM {table} WHERE id='{key}' FOR UPDATE")
+        with historical_database_session() as guard:
+            with pytest.raises(ValueError, match='lock'):
+                p['h']['fence'](p['n'], guard, [[peer['job'], 'a' * 64]], False)
+    assert all(path.exists() for path in p['working'])
+    assert not (p['root'] / p['h']['INTENT']).exists()
+
+
+def test_cancelled_historical_requires_real_fk_lock_contract(
+    cancelled_historical_job, historical_database_session,
+):
+    p = cancelled_historical_job
+    with historical_database_session() as query:
+        query("""ALTER TABLE progressive_cfd_attempts ALTER CONSTRAINT
+          progressive_cfd_attempts_sim_job_id_fkey DEFERRABLE""")
+        with pytest.raises(ValueError, match='referenced-key contract'):
+            p['h']['require_foreign_keys'](query, False)
+    assert all(path.exists() for path in p['working'])
+
+
+def test_cancelled_historical_gate_rechecks_late_working_reference(
+    obsolete_attempt_peer, cancelled_historical_job, historical_database_session,
+):
+    import uuid
+    peer, p = obsolete_attempt_peer, cancelled_historical_job
+    h, n, sql = p['h'], p['n'], peer['sql']
+    key = 'jobs/' + peer['job'] + '/cases/c1/transient_a0/1/U'
+    check = h['working_paths_sql'](peer['job'], ['cases/c1/transient_a0/1/U'])
+    result = str(uuid.uuid4())
+    sql(f"""INSERT INTO results(id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status)
+      VALUES('{result}','{peer['airfoil']}','{peer['bc']}',127.654321,'{peer['fresh']}','{peer['fresh']}','pending');""")
+    with historical_database_session() as guard:
+        h['fence'](n, guard, [[peer['job'], 'a' * 64]], False)
+        assert guard(check) == ['f']
+        # An unowned cached path has no FK to our execution. It can arrive
+        # during verification, and must be rejected before the first unlink.
+        sql(f"""INSERT INTO field_render_cache(result_id,params_hash,params,field,kind,
+          storage_key,mime_type,sha256,byte_size)
+          VALUES('{result}','historical-gate-fixture','{{}}','U','image',
+            '{key}','image/png','{'e'*64}',1)""")
+        h['commit_fence'](guard)
+        assert guard(check) == ['t']
+    sql(f"DELETE FROM results WHERE id='{result}'")
+    assert all(path.exists() for path in p['working'])
+
+
+def test_cancelled_historical_native_barriers_exclude_real_writers(cancelled_historical_job):
+    import subprocess
+    import sys
+    p = cancelled_historical_job
+    root, h = p['root'], p['h']
+    # The unlink-capable process holds the actual flock. A second writer must
+    # fail independently of the observer's database or submission connection.
+    with h['native_barriers'](root, p['locks']):
+        for name in p['locks']:
+            result = subprocess.run([sys.executable, '-c',
+                'import fcntl,sys; f=open(sys.argv[1]); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)',
+                str(root / name)], capture_output=True, timeout=5)
+            assert result.returncode != 0
+    assert p['invoke']()['files'] == 8
+
+
+def test_cancelled_historical_native_refuses_guard_time_replacement(cancelled_historical_job):
+    p = cancelled_historical_job
+    plan = p['invoke']()
+    field = p['working'][0]
+    original = field.read_bytes()
+    def replaced(_):
+        field.write_bytes(original + b'changed during final guard')
+        return True
+    with pytest.raises(ValueError, match='working field changed'):
+        p['h']['native'](p['root'], 'cancelled', p['proofs'], 'f'*64, plan['plan'], p['dependencies'], p['locks'], replaced)
+    assert all(path.exists() for path in p['working'])
+    assert not (p['root'] / p['h']['DONE']).exists()
+
+
+@pytest.mark.parametrize('fault', [None, 'denied', 'hub-gone', 'late-reference', 'expired'])
+def test_cancelled_historical_local_native_commit_protocol(cancelled_historical_job, monkeypatch, capsys, fault):
+    """Real native archive/lock/unlink process, with only external transports stubbed.
+
+    SQL locking is exercised on migrated PostgreSQL by the preceding tests.
+    This boundary covers the operator's two-way commit protocol, not SSH, the
+    registered HTTP/GCS services, or a distributed database transaction.
+    """
+    import contextlib
+    import copy
+    import subprocess
+    import sys
+    import time
+    from types import SimpleNamespace
+
+    p = cancelled_historical_job
+    h, root = p['h'], p['root']
+    globals_ = h['remote'].__globals__
+    repo = Path(__file__).parents[1]
+    code = (repo / 'scripts/deploy/cancelled_historical_receipts.py').read_text()
+    sub = root.parent / ('submission-' + p['job'])
+    _write(sub / '.submission.lock', b'')
+    _write_json(sub / '.submission-accepted.json', dict(job_id=p['job'], state='accepted'))
+    _write_json(sub / '.submission-cancelled.json', dict(job_id=p['job'], state='cancelled'))
+    events, clock_shift = [], [0]
+    @contextlib.contextmanager
+    def database(_):
+        def query(text):
+            events.append(text)
+            if 'txid_current' in text:
+                return ['41']
+            if 'WITH planned AS MATERIALIZED' in text:
+                return ['t' if fault == 'late-reference' else 'f']
+            if 'UPDATE sim_jobs SET strip_report' in text:
+                return [p['job']]
+            return []
+        yield query
+    class MountedInput:
+        def __init__(self, stream):
+            self.stream = stream
+        def write(self, data):
+            value = json.loads(data)
+            if 'code' in value:
+                value['root'] = str(root)
+            return self.stream.write((json.dumps(value)+'\n').encode())
+        def __getattr__(self, key):
+            return getattr(self.stream, key)
+    class LocalTransport:
+        DEVNULL = subprocess.DEVNULL
+        PIPE = subprocess.PIPE
+        @staticmethod
+        def check_output(*_, **__):
+            return str(root.parent.parent)
+        @staticmethod
+        def run(command, **kwargs):
+            assert command[-1] == h['WORKER_AUTHORITY']
+            request = json.loads(kwargs['input'])
+            assert request['assignment'] == p['assignment'] and request['paths']
+            assert not any('LOCK TABLE' in item for item in events)
+            events.append('registered-owner-and-paths')
+            return subprocess.CompletedProcess(command, 0, json.dumps(dict(assignment=p['assignment'], unreferenced=True)))
+        @staticmethod
+        def Popen(command, **kwargs):
+            assert command[:3] == ['docker', 'exec', '-i']
+            boot = command[-1].replace("sys.path.insert(0,'/app/src')", 'sys.path.insert(0,' + repr(str(repo / 'src')) + ')')
+            process = subprocess.Popen([sys.executable, '-IB', '-c', boot], **kwargs)
+            process.stdin = MountedInput(process.stdin)
+            return process
+    monkeypatch.setitem(globals_, 'subprocess', LocalTransport)
+    monkeypatch.setitem(globals_, 'snapshot', lambda *_, **__: ({p['job']: copy.deepcopy(p['worker'])}, {}))
+    real_read = h['read_line']
+    real_monotonic = time.monotonic
+    monkeypatch.setitem(globals_, 'time', SimpleNamespace(monotonic=lambda: real_monotonic()+clock_shift[0]))
+    n = dict(p['n'], database=database, check_volume=lambda: None,
+             position=lambda *_: (root, sub), VOLUME=root.parent.parent,
+             N=dict(p['n']['N'], in_use=lambda _: set()))
+    def read(stream, deadline):
+        response = real_read(stream, deadline)
+        if fault == 'expired' and stream is n['sys'].stdin.buffer:
+            clock_shift[0] = 11
+        return response
+    monkeypatch.setitem(globals_, 'read_line', read)
+    preserved = {path: path.read_bytes() for path in root.rglob('*') if path.is_file() and path not in p['working']}
+    def invoke(plans):
+        incoming, outgoing = os.pipe()
+        with os.fdopen(incoming, 'rb', buffering=0) as stream:
+            n['sys'] = SimpleNamespace(stdin=SimpleNamespace(buffer=stream))
+            with os.fdopen(outgoing, 'wb', buffering=0) as reply:
+                if plans is not None and fault != 'hub-gone':
+                    reply.write((json.dumps(dict(job=p['job'], plan=plans[p['job']], authorized=fault!='denied'))+'\n').encode())
+            h['remote'](n, code, p['dependencies'], [[p['job'],p['assignment']]], {p['job']:p['hub']}, plans)
+    invoke(None)
+    preview = json.loads(capsys.readouterr().out.splitlines()[-1])['result']['ok'][p['job']][0]
+    assert all(path.exists() for path in p['working'])
+    events.clear()
+    if fault:
+        reason = {'denied':'hub authority not affirmed', 'hub-gone':'proof interrupted',
+                  'late-reference':'working path acquired', 'expired':'commit lease expired'}[fault]
+        with pytest.raises(ValueError, match=reason):
+            invoke({p['job']: preview})
+        assert all(path.exists() for path in p['working'])
+        assert not (root / h['INTENT']).exists()
+    else:
+        invoke({p['job']: preview})
+        frames = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert frames[0] == dict(op='commit',job=p['job'],plan=preview)
+        assert frames[-1]['result']['ok'][p['job']][0] == preview
+        assert all(not path.exists() for path in p['working'])
+        assert json.loads((root / h['DONE']).read_bytes())['state'] == 'complete'
+        assert any('UPDATE sim_jobs SET strip_report' in item for item in events)
+        assert events[-1].endswith('COMMIT')
+    assert {path: path.read_bytes() for path in preserved} == preserved
+
+
+def test_cancelled_historical_native_refuses_expired_commit_lease(cancelled_historical_job):
+    import time
+    p = cancelled_historical_job
+    plan = p['invoke']()
+    with pytest.raises(ValueError, match='deadline'):
+        p['h']['native'](p['root'], 'cancelled', p['proofs'], 'f'*64, plan['plan'], p['dependencies'],
+                         p['locks'], lambda _: True, guard_deadline=lambda:time.monotonic()-1)
+    assert all(path.exists() for path in p['working'])
+    assert not (p['root'] / p['h']['INTENT']).exists()
 
 def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_path):
     import runpy
