@@ -292,7 +292,8 @@ def terminal_failed_attempt_guard():
     The normal retirement query deliberately keeps the exact completed-case
     equality below. This guard is only used by the named opt-in mode and does
     not change a job counter or admit any successful, valid, media-bearing, or
-    duplicate attempt.
+    duplicate attempt. JSON null is absence only in this predicate; the full
+    signed and persisted projections still compare their original values.
     """
     return """j.total_cases>j.completed_cases
         AND (SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=j.id)=j.completed_cases+1
@@ -302,7 +303,7 @@ def terminal_failed_attempt_guard():
             OR a.converged IS NOT FALSE OR a.engine_job_id IS DISTINCT FROM j.id::text
             OR a.evidence_payload->>'error' IS NULL
             OR a.evidence_payload->>'steady_history' IS NOT NULL
-            OR (a.evidence_payload->'frame_track' IS NOT NULL
+            OR (NULLIF(a.evidence_payload->'frame_track','null'::jsonb) IS NOT NULL
                 AND a.evidence_payload->'frame_track' IS DISTINCT FROM
                   '{"missing":true,"stationary":false,"periods_retained":null,"reason":"engine shipped no frame_track for a shedding URANS point"}'::jsonb)
             OR EXISTS (SELECT FROM result_media m WHERE m.result_attempt_id=a.id)
@@ -446,7 +447,13 @@ def _compare_terminal_db_projection(attempt, point):
         require(same_json(attempt["force_history"], payload.get("force_history")),
                 "terminal force history projection differs")
     if "frame_track" in attempt:
-        require(same_json(attempt["frame_track"], payload.get("frame_track")),
+        # frameTrackForPoint turns a shedding point's absent/null track into
+        # this exact missing marker. Keep the signed point unchanged and still
+        # require the production JS projection to match both complete DB rows.
+        frame = attempt["frame_track"]
+        if frame is None and attempt.get("unsteady") is True:
+            frame = MISSING_FRAME_TRACK
+        require(same_json(frame, payload.get("frame_track")),
                 "terminal frame projection differs")
     for key in ("failure_disposition", "error", "fidelity", "continuation_transient_subdir"):
         if key in attempt and key in payload:

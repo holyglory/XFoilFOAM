@@ -11206,3 +11206,120 @@ def test_cancelled_v1_terminal_failed_point_reports_preview_and_apply_as_distinc
     assert '"operation": "apply" if apply else "preview"' in source
     assert "FOR UPDATE OF j SKIP LOCKED" in module["locked_sql"](
         [["e07a1045-dfa6-4b93-b06a-67498a801328", "a" * 64]], False, terminal_failed=True)
+
+
+def test_cancelled_v1_terminal_failed_point_json_null_uses_real_postgres_guard(obsolete_attempt_database):
+    import copy
+    import runpy
+    import uuid
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    marker = module["MISSING_FRAME_TRACK"]
+    cases = [
+        ("absent", {}, True),
+        ("json-null", {"frame_track": None}, True),
+        ("missing-marker", {"frame_track": marker}, True),
+        ("string-null", {"frame_track": "null"}, False),
+        ("boolean", {"frame_track": False}, False),
+        ("empty-object", {"frame_track": {}}, False),
+        ("empty-array", {"frame_track": []}, False),
+        ("frames", {"frame_track": {"frames": [{"time": 1}]}}, False),
+        ("marker-with-frames", {"frame_track": {**marker, "frames": []}}, False),
+        ("altered-marker", {"frame_track": {**marker, "reason": "other"}}, False),
+        ("steady-history", {"frame_track": None, "steady_history": {}}, False),
+        ("null-error", {"frame_track": None, "error": None}, False),
+    ]
+    fixtures, expected = [], {}
+    for index, (name, payload, allowed) in enumerate(cases, 1):
+        fixtures.append({"id": str(uuid.UUID(int=index)), "name": name,
+                         "evidence_payload": {"error": "failed", "steady_history": None, **payload},
+                         "status": "failed", "valid_for_polar": False, "converged": False,
+                         "media": False, "repairs": False})
+        expected[name] = allowed
+    for field, value in (("status", "done"), ("valid_for_polar", True), ("converged", True),
+                         ("media", True), ("repairs", True)):
+        fixture = copy.deepcopy(fixtures[1])
+        fixture.update(id=str(uuid.UUID(int=len(fixtures) + 1)), name=field, **{field: value})
+        fixtures.append(fixture)
+        expected[field] = False
+    # Execute the entire production guard against PostgreSQL JSONB values.
+    # CTE fixture rows shadow the real relations without mutating any data.
+    result = json.loads(obsolete_attempt_database(f"""WITH fixture AS (
+        SELECT * FROM jsonb_to_recordset({module['diagnostic_json_literal'](fixtures)}) AS input(
+          id uuid,name text,evidence_payload jsonb,status text,valid_for_polar boolean,
+          converged boolean,media boolean,repairs boolean)
+      ), sim_jobs AS (SELECT id,0 completed_cases,8 total_cases FROM fixture),
+      result_attempts AS (SELECT id,id sim_job_id,id::text engine_job_id,status,valid_for_polar,
+        converged,evidence_payload FROM fixture),
+      progressive_remote_diagnostic_receipts AS (SELECT id sim_job_id FROM fixture WHERE false),
+      result_media AS (SELECT id result_attempt_id FROM fixture WHERE media),
+      result_media_repairs AS (SELECT id result_attempt_id FROM fixture WHERE repairs)
+      SELECT jsonb_object_agg(input.name,jsonb_build_object('allowed',
+        ({module['terminal_failed_attempt_guard']()}) IS TRUE,'payload',input.evidence_payload))
+      FROM sim_jobs j JOIN fixture input USING(id);"""))
+    assert {name: row["allowed"] for name, row in result.items()} == expected
+    assert {name: row["payload"] for name, row in result.items()} == {
+        item["name"]: item["evidence_payload"] for item in fixtures}
+    pairs = [[fixtures[0]["id"], "a" * 64]]
+    for hub in (True, False):
+        assert module["terminal_failed_attempt_guard"]() in module["locked_sql"](
+            pairs, hub, terminal_failed=True)
+        assert "NULLIF(a.evidence_payload->'frame_track','null'::jsonb)" not in module["locked_sql"](pairs, hub)
+
+
+@pytest.mark.parametrize("frame_kind", ["absent", "json-null", "missing-marker"])
+@pytest.mark.parametrize("unsteady", [False, True], ids=["steady", "shedding"])
+def test_cancelled_v1_terminal_failed_point_null_conversion_preserves_signed_projections(frame_kind, unsteady):
+    import copy
+    import runpy
+    import subprocess
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                                "scripts/deploy/retire-cancelled-delivered-hz.py"))
+    job, points, compact, full = _terminal_failed_compact_fixture(module)
+    attempt = full["result"]["polars"][0]["attempts"][0]
+    attempt.update(unsteady=unsteady, first_order_fallback=False,
+                   fidelity="urans_full" if unsteady else "rans")
+    if unsteady:
+        attempt["method_key"] = points[0]["method"] = "openfoam.urans"
+    if frame_kind == "absent":
+        attempt.pop("frame_track")
+    elif frame_kind == "missing-marker":
+        attempt["frame_track"] = copy.deepcopy(module["MISSING_FRAME_TRACK"])
+    before = copy.deepcopy(full)
+    source = """
+import {readFileSync} from 'node:fs';
+import {projectSignedProgressivePoint} from '@aerodb/db/progressive-remote-point-projection';
+const input=JSON.parse(readFileSync(0,'utf8'));
+console.log(JSON.stringify(projectSignedProgressivePoint(input.point,
+  {chord:1,speed:30,reynolds:2000000,mach:null},
+  {scope:{executionId:input.job},request:{solver:{force_transient:false}}},null,null)));
+"""
+    run = subprocess.run(["node", "--import", "tsx", "--input-type=module", "-e", source],
+                         cwd=Path(__file__).parents[1] / "apps/api", text=True, capture_output=True,
+                         input=json.dumps({"job": job, "point": attempt}), timeout=30)
+    assert run.returncode == 0, run.stderr[-1200:]
+    projection = json.loads(run.stdout)
+    assert projection["status"] == "failed" and projection["converged"] is False
+    expected_frame = module["MISSING_FRAME_TRACK"] if unsteady else attempt.get("frame_track")
+    assert projection["frameTrack"] == projection["evidencePayload"]["frame_track"] == expected_frame
+    assert projection["evidencePayload"]["steady_history"] is None
+    assert "forceHistory" not in projection and projection["evidencePayload"]["force_history"] is None
+    points[0]["attempt"] = {"projection": projection}
+    module["validate_terminal_failed_report"](job, points, compact, 0, 8, full_report=full)
+    worker = copy.deepcopy(compact)
+    worker["sourceKind"] = worker["archiveIdentity"]["sourceKind"] = "worker"
+    rows = [["cancelled", 0, "promise", points, {}, proof] for proof in (compact, worker)]
+    cloud = {"reports": [full, copy.deepcopy(full)], "projections": [
+        {"sourceKind": kind, "points": [{"case": points[0]["case"], "alpha": points[0]["alpha"],
+           "point": copy.deepcopy(attempt), "projection": copy.deepcopy(projection)}]}
+        for kind in ("remote", "worker")]}
+    module["compare_terminal_failed"](job, *rows, cloud)
+    assert full == before
+    changed = copy.deepcopy(cloud)
+    changed["projections"][1]["points"][0]["projection"]["evidencePayload"]["frame_track"] = "null"
+    with pytest.raises(ValueError, match="terminal normalized projection differs"):
+        module["compare_terminal_failed"](job, *rows, changed)
+    with pytest.raises(ValueError, match="terminal full report missing"):
+        module["validate_terminal_failed_report"](job, points, compact, 0, 8)
