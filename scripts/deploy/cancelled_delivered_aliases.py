@@ -547,7 +547,7 @@ def snapshot(n, query, pairs, hub):
                         proofs[reference_id] = json.loads(item)
                     require(set(proofs) == external_ids, 'worker external reference proof incomplete')
                 external_by_job = {job: [] for job, _ in selected}
-                for value_id in external_ids:
+                for value_id in sorted(external_ids):
                     value = referenced[value_id]
                     owner = proofs[value_id]
                     validate_external_sibling_reference(n, {job for job, _ in selected}, value, owner)

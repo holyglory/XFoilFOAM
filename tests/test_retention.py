@@ -10940,26 +10940,36 @@ def _insert_cancelled_worker_remote_references(p):
     p['sql'](';'.join(statements))
 
 
-def _insert_cancelled_worker_external_sibling_reference(p):
+class _ReverseIterationSet(set):
+    def __iter__(self):
+        return iter(sorted(super().__iter__(), reverse=True))
+
+
+def _reverse_iteration_set(values=()):
+    return _ReverseIterationSet(values)
+
+
+def _insert_cancelled_worker_external_sibling_reference(p, point_index=0):
     import copy
     import uuid
     n, job, schema = p['n'], p['job'], p['schemas'][1]
-    point = p['worker'][3][0]
+    point = p['worker'][3][point_index]
     receipt = copy.deepcopy(point['receipt'])
-    external_job = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-job/{job}'))
-    external_attempt = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-attempt/{job}'))
-    external_bundle = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-bundle/{job}'))
-    external_reference = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-reference/{job}'))
-    external_upload = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-upload/{job}'))
-    external_remote_result = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-remote-result/{job}'))
-    external_remote_attempt = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-remote-attempt/{job}'))
-    external_artifact = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-artifact/{job}'))
-    external_report_signature = 'd' * 64
+    suffix = f'/{point_index}' if point_index else ''
+    external_job = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-job/{job}{suffix}'))
+    external_attempt = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-attempt/{job}{suffix}'))
+    external_bundle = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-bundle/{job}{suffix}'))
+    external_reference = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-reference/{job}{suffix}'))
+    external_upload = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-upload/{job}{suffix}'))
+    external_remote_result = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-remote-result/{job}{suffix}'))
+    external_remote_attempt = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-remote-attempt/{job}{suffix}'))
+    external_artifact = str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-artifact/{job}{suffix}'))
+    external_report_signature = f'{point_index + 13:x}' * 64
     receipt['brokeredUploadId'] = external_upload
     receipt['canonical'] = {
         'resultId': external_remote_result,
         'resultAttemptId': external_remote_attempt,
-        'archiveId': str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-archive/{job}')),
+        'archiveId': str(uuid.uuid5(uuid.NAMESPACE_URL, f'cancelled-worker-external-archive/{job}{suffix}')),
         'artifactId': external_artifact,
     }
     receipt['source']['engineJobId'] = external_job
@@ -11081,26 +11091,32 @@ def test_cancelled_historical_aliases_worker_download_url_is_exact(
 
 
 def test_cancelled_historical_aliases_accept_independent_external_sibling_reference(
-    cancelled_discard_alias_database,
+    cancelled_discard_alias_database, monkeypatch,
 ):
     p = cancelled_discard_alias_database
     _insert_cancelled_worker_remote_references(p)
-    sibling = _insert_cancelled_worker_external_sibling_reference(p)
-    with p['database'](False) as query:
-        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], False)
+    siblings = [_insert_cancelled_worker_external_sibling_reference(p, point_index)
+                for point_index in (0, 1)]
+    with monkeypatch.context() as ordering:
+        ordering.setitem(p['a']['snapshot'].__globals__, 'set', _reverse_iteration_set)
+        with p['database'](False) as query:
+            ready, held = p['a']['read_only'](p['n'], query, p['pairs'], False)
     assert not held and p['job'] in ready
-    assert len(ready[p['job']][4]) == 1
-    assert ready[p['job']][4][0]['reference']['id'] == sibling['reference']
-    assert ready[p['job']][4][0]['owner']['ownerJob'] == sibling['job']
+    ordered = ready[p['job']][4]
+    expected = sorted(siblings, key=lambda sibling: sibling['reference'])
+    assert [item['reference']['id'] for item in ordered] == [item['reference'] for item in expected]
+    assert [item['owner']['ownerJob'] for item in ordered] == [item['job'] for item in expected]
 
 
 @pytest.mark.parametrize('fault', ['path', 'binding'])
 def test_cancelled_historical_aliases_hold_unproved_external_sibling_reference(
-    cancelled_discard_alias_database, fault,
+    cancelled_discard_alias_database, fault, monkeypatch,
 ):
     p = cancelled_discard_alias_database
     _insert_cancelled_worker_remote_references(p)
-    sibling = _insert_cancelled_worker_external_sibling_reference(p)
+    siblings = [_insert_cancelled_worker_external_sibling_reference(p, point_index)
+                for point_index in (0, 1)]
+    sibling = siblings[1]
     if fault == 'path':
         p['sql'](f'''SET search_path={p['schemas'][1]},public;
           UPDATE remote_asset_references SET local_storage_key='jobs/{p['job']}/cases/c1/a9/evidence/engine_evidence.tar.zst'
@@ -11109,8 +11125,10 @@ def test_cancelled_historical_aliases_hold_unproved_external_sibling_reference(
         p['sql'](f'''SET search_path={p['schemas'][1]},public;
           DELETE FROM progressive_worker_archive_receipts
           WHERE sim_job_id='{sibling['job']}' ''')
-    with p['database'](False) as query:
-        ready, held = p['a']['read_only'](p['n'], query, p['pairs'], False)
+    with monkeypatch.context() as ordering:
+        ordering.setitem(p['a']['snapshot'].__globals__, 'set', _reverse_iteration_set)
+        with p['database'](False) as query:
+            ready, held = p['a']['read_only'](p['n'], query, p['pairs'], False)
     assert not ready and p['job'] in held and held[p['job']] == 'worker-reference-alias'
 
 
