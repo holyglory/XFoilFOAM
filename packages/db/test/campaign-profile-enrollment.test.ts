@@ -6005,13 +6005,15 @@ describe("progressive CPU admission", () => {
     });
   }, 120_000);
 
+  const remoteDispatchJourneyTimeoutMs = 300_000;
   // This journey also clones the hub and worker databases and starts the
   // registered HTTP service to verify a genuine rejection and expiry fence.
+  // Its case lease must outlast the test; promise expiry is forced below.
   it("progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop", async () => {
     await ready(async () => {
       const leases = await claimProgressiveCfdBatch(db, {
         owner: "remote-dispatch-fixture",
-        leaseSeconds: 120,
+        leaseSeconds: Math.ceil((2 * remoteDispatchJourneyTimeoutMs) / 1_000),
         solverBudgetVersion: 2,
       });
       const composed = await composeProgressiveCfdJob(db, leases, {
@@ -6466,7 +6468,7 @@ describe("progressive CPU admission", () => {
         );
       }
     });
-  }, 300_000);
+  }, remoteDispatchJourneyTimeoutMs);
 
   it("does not reserve remote CPU for an unstarted dispatch after its case lease expires", async () => {
     await ready(async () => {
