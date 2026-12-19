@@ -261,6 +261,8 @@ async function registeredImages(
       sql`SELECT s.id FROM field_color_scales s WHERE s.id IN (SELECT m.color_scale_id FROM result_media m WHERE ${selected}) ORDER BY s.id FOR SHARE`,
     );
   }
+  // A superseded RANS point uses the same exact current-result challenge as URANS;
+  // the original media row remains the keep-set entry and the selected row is only a separate proof.
   const rows =
     await db.execute(sql`SELECT m.id,m.result_id AS "resultId",m.result_attempt_id AS "attemptId",f.slug, m.engine_url AS "engineUrl",
     substring(m.storage_key from ${prefix.length + 1}::int) AS path,m.field,m.sha256,m.byte_size::float8 AS "byteSize",m.evidence_sha256 AS "evidenceSha256",
@@ -281,7 +283,7 @@ async function registeredImages(
      AND NOT EXISTS(SELECT 1 FROM result_media_storage_bindings b WHERE b.result_media_id=m.id)
      AND NOT EXISTS(SELECT 1 FROM result_media_storage_uploads u WHERE u.result_media_id=m.id)) AS ok
     FROM result_media m LEFT JOIN result_attempts a ON a.id=m.result_attempt_id LEFT JOIN results r ON r.id=m.result_id
-    LEFT JOIN result_attempts picked ON ${checkPriorOwner}::boolean AND a.regime='urans' AND picked.id=r.current_result_attempt_id
+    LEFT JOIN result_attempts picked ON ${checkPriorOwner}::boolean AND a.regime IN ('rans','urans') AND picked.id=r.current_result_attempt_id
       AND picked.result_id=m.result_id AND picked.airfoil_id=a.airfoil_id AND picked.sim_job_id<>a.sim_job_id
       AND picked.engine_job_id=picked.sim_job_id::text
     LEFT JOIN result_media shown ON m.kind='image' AND m.role='instantaneous' AND m.mime_type='image/png'
