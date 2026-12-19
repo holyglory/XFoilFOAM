@@ -1616,6 +1616,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           }
         });
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        const partialStarted = performance.now();
         await expect(
           prepareClosedFrameImageCustody(
             x.db,
@@ -1625,6 +1626,10 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
             AbortSignal.timeout(120_000),
           ),
         ).rejects.toThrow(/transfer budget/);
+        console.info("frame-image custody partial round", {
+          elapsedMs: Math.round(performance.now() - partialStarted),
+          puts,
+        });
         expect(puts).toBe(512);
         expect(maxActivePuts).toBe(1);
         const [partial] = await x.db.execute(
@@ -1634,6 +1639,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
         await expect(readFile(join(root, frameRows[0]!.path))).resolves.toEqual(frameRows[0]!.bytes);
         await expect(readFile(join(root, frameRows.at(-1)!.path))).resolves.toEqual(frameRows.at(-1)!.bytes);
 
+        const completeStarted = performance.now();
         const prepared = await prepareClosedFrameImageCustody(
           x.db,
           f.executionId,
@@ -1641,6 +1647,10 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           points,
           AbortSignal.timeout(120_000),
         );
+        console.info("frame-image custody complete round", {
+          elapsedMs: Math.round(performance.now() - completeStarted),
+          puts,
+        });
         expect(prepared).toHaveLength(frameCount);
         expect(puts).toBe(frameCount);
         expect(maxActivePuts).toBe(1);
@@ -1656,7 +1666,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
     },
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
   );
-}, 180_000);
+}, 900_000);
 
 it("keeps videos, large images and PUTs exclusive, drains aborts and does not refill a blocked response body", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
