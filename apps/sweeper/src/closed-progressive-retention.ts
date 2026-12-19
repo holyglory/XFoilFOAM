@@ -746,13 +746,13 @@ function eligible(
         j.strip_report#>>'{cancelledPartialRetirement,state}'='authorized')
       AND EXISTS(SELECT FROM sync_sweep_promises p
         JOIN sync_api_settings s ON s.id=1
-        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=j.id
-          AND dispatch.promise_id=p.id AND dispatch.solver_id=s.remote_solver_registered_id
-        JOIN progressive_generations generation ON generation.id=(j.request_payload#>>'{remoteProgressiveExecution,scope,generationId}')::uuid
-        JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
-        JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id AND campaign.id=j.campaign_id
+        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id::text=j.id::text
+          AND dispatch.promise_id::text=p.id::text AND dispatch.solver_id::text=s.remote_solver_registered_id::text
+        JOIN progressive_generations generation ON generation.id::text=(j.request_payload#>>'{remoteProgressiveExecution,scope,generationId}')
+        JOIN calculation_epochs epoch ON epoch.id::text=generation.epoch_id::text AND epoch.current
+        JOIN sim_campaigns campaign ON campaign.id::text=generation.campaign_id::text AND campaign.id::text=j.campaign_id::text
         WHERE p.id::text=j.request_payload->>'syncPromiseId'
-          AND p.registered_solver_id=s.remote_solver_registered_id
+          AND p.registered_solver_id::text=s.remote_solver_registered_id::text
           AND p.source_base_url=s.upstream_base_url
           AND p.status IN ('cancelled','expired') AND NOT s.remote_solver_transfer_paused
           AND dispatch.content_signature=j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
@@ -764,7 +764,7 @@ function eligible(
           AND generation.plan_revision_id=campaign.current_plan_revision_id
           AND campaign.status IN ('active','attention','paused'))
       AND EXISTS(SELECT FROM progressive_worker_reports stop
-        WHERE stop.sim_job_id=j.id AND stop.stopped_engine_job_id=j.engine_job_id
+        WHERE stop.sim_job_id::text=j.id::text AND stop.stopped_engine_job_id=j.engine_job_id
           AND stop.acknowledged_at IS NOT NULL
           ${hubStop ? sql`AND stop.sequence=${hubStop.receivedSequence}
             AND stop.content_signature=${hubStop.stoppedReportSignature}
@@ -787,8 +787,8 @@ function eligible(
         JOIN result_attempts a ON a.id=o.result_attempt_id WHERE a.sim_job_id=j.id AND v.state IN ('pending','running'))
       AND NOT EXISTS(SELECT FROM sim_urans_verify_queue v JOIN result_attempts a ON a.id=v.latest_result_attempt_id
         WHERE a.sim_job_id=j.id AND v.state IN ('pending','running'))
-      AND NOT EXISTS(SELECT FROM solver_evidence_incomplete_quarantines q WHERE q.engine_job_id=j.id)
-      AND NOT EXISTS(SELECT FROM solver_evidence_orphan_quarantines q WHERE q.engine_job_id=j.id)
+      AND NOT EXISTS(SELECT FROM solver_evidence_incomplete_quarantines q WHERE q.engine_job_id=j.id::text)
+      AND NOT EXISTS(SELECT FROM solver_evidence_orphan_quarantines q WHERE q.engine_job_id=j.id::text)
       AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives h WHERE h.sim_job_id=j.id)`;
   }
   const saved = closedFileReceipt(historical, preserveSolver);

@@ -52,6 +52,7 @@ import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
+import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -1513,6 +1514,298 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     await rm(volume,{recursive:true,force:true});
   }
 },240000);
+
+it("operates the manual cancelled partial retirement path through signed PG custody, cloud media, and recovery", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  const volume = await mkdtemp(join(tmpdir(), "cancelled-partial-retirement-"));
+  const schema = "cancelled_partial_" + randomUUID().replaceAll("-", "");
+  const connection = createClient({ max: 2, connection: { search_path: schema + ",public" } });
+  const db = connection.db, job = randomUUID(), campaign = randomUUID(), revision = randomUUID();
+  const rootPath = fileURLToPath(new URL("../../../", import.meta.url));
+  const python = process.env.AIRFOILFOAM_RETENTION_PYTHON || join(rootPath, ".venv/bin/python");
+  const source = fileURLToPath(new URL("../test-support/automatic-retention-source.py", import.meta.url));
+  const generate = (action: string, input?: unknown) => JSON.parse(execFileSync(
+    python, ["-B", source, volume, job, action, "3"],
+    { cwd: rootPath, env: { ...process.env, PYTHONPATH: join(rootPath, "src") }, input: input ? JSON.stringify(input) : "" },
+  ).toString());
+  const Fastify = createRequire(new URL("../../api/package.json", import.meta.url))("fastify");
+  const app = Fastify();
+  const { registerRetentionOwnerRead } = await import("../../api/src/registered-retention-owner");
+  const { originalMediaCloudFixture } = await import("../../api/test/original-media-cloud-fixture");
+  const { ResultMediaObjectStore } = await import("../src/media-object-store");
+  const { parseOriginalMediaSourceHeader, ORIGINAL_MEDIA_SOURCE_HEADER } = await import("@aerodb/core/original-media-custody");
+  const cloud = originalMediaCloudFixture();
+  const store = new ResultMediaObjectStore("isolated-original-media", "worker-original-media/v1", cloud.storage);
+  const custody = new Map<string, import("@aerodb/core/original-media-custody").OriginalMediaCustodyReceipt>();
+  const archiveIndex = new Map<string, number>();
+  const archiveRoot = join(volume, "jobs", job);
+  let archiveReads = 0;
+  let base = "";
+  let generated: { remotes: ProgressiveEvidenceCustodyReceipt["remote"][]; originals: Array<{ index:number; field:string; path:string; sha256:string; byteSize:number }> };
+  let executionEnvelope: ReturnType<typeof sealProgressiveRemoteExecution>;
+  const broadLocks = async () => {
+    const locks = await db.execute(sql`SELECT mode FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+      AND relation IS NOT NULL AND mode IN ('ShareLock','ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')`);
+    expect(locks).toEqual([]);
+  };
+  try {
+    await client.db.execute(sql.raw("CREATE SCHEMA " + schema));
+    for (const def of tableDefinitions) await db.execute(sql.raw("CREATE TABLE " + def));
+    for (const def of tableDefinitions) {
+      const table = def.slice(0, def.indexOf("("));
+      const columns = await db.execute(sql`SELECT p.attname AS name,format_type(p.atttypid,p.atttypmod) AS type
+        FROM pg_attribute p WHERE p.attrelid=to_regclass(${"public." + table}) AND p.attnum>0 AND NOT p.attisdropped
+        AND NOT EXISTS(SELECT FROM pg_attribute f WHERE f.attrelid=to_regclass(${schema + "." + table})
+          AND f.attnum>0 AND NOT f.attisdropped AND f.attname=p.attname)`);
+      for (const column of columns) await db.execute(sql`ALTER TABLE ${sql.identifier(table)} ADD COLUMN
+        ${sql.identifier(String(column.name))} ${sql.raw(String(column.type))}`);
+    }
+    for (const table of ["result_classifications", "progressive_worker_evidence_delivery_claims", "solver_evidence_orphan_quarantines",
+      "solver_evidence_incomplete_quarantines", "progressive_historical_raw_archives", "progressive_cfd_budget_extensions",
+      "progressive_cfd_evidence", "result_media_repairs", "result_interpretation_recovery_actions",
+      "legacy_urans_archive_gap_recovery_actions", "progressive_cfd_recovery_plans", "progressive_cfd_units",
+      "progressive_work", "progressive_generations", "calculation_epochs", "sim_campaigns", "progressive_cfd_execution_stops",
+      "progressive_remote_dispatches", "registered_remote_solvers"])
+      await db.execute(sql`CREATE TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS)`);
+    const [instance] = await db.execute(sql`SELECT instance_id FROM public.sync_api_settings WHERE id=1`);
+    registerRetentionOwnerRead(app, db, async (req, reply) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) { reply.code(401).send(); return null; }
+      return { id: solver, instanceId: String(instance!.instance_id), authTokenHash: sha(token) };
+    });
+    app.addContentTypeParser("application/octet-stream", { parseAs: "buffer" },
+      (_req: unknown, body: Buffer, done: (e: Error | null, b: Buffer) => void) => done(null, body));
+    const mediaRoute = "/api/sync/v1/progressive-executions/:execution/original-media/:media";
+    app.put(mediaRoute, async (req: any, reply: any) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) return reply.code(401).send();
+      const source = parseOriginalMediaSourceHeader(req.headers[ORIGINAL_MEDIA_SOURCE_HEADER]);
+      if (source.executionId !== req.params.execution || source.mediaId !== req.params.media) return reply.code(400).send();
+      const path = join(volume, "hub-originals", req.params.media);
+      await mkdir(join(volume, "hub-originals"), { recursive: true });
+      await writeFile(path, req.body);
+      const object = await store.putFile({ localPath: path, mimeType: source.mimeType, sha256: source.sha256, byteSize: source.byteSize, private: true });
+      const receipt = { version: 1 as const, source, sourceSha256: analysisContentHash(source), object: { ...object, verifiedAt: object.verifiedAt.toISOString() } };
+      custody.set(source.mediaId, receipt);
+      return receipt;
+    });
+    const matchingUpload = (req: any) => {
+      const source = parseOriginalMediaSourceHeader(req.headers[ORIGINAL_MEDIA_SOURCE_HEADER]);
+      const receipt = custody.get(req.params.media);
+      return source.executionId === req.params.execution && source.mediaId === req.params.media && receipt &&
+        analysisContentHash(source) === receipt.sourceSha256 && req.body.sourceSha256 === receipt.sourceSha256 ? receipt : undefined;
+    };
+    app.post(mediaRoute + "/upload/receipt", async (req: any, reply: any) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) return reply.code(401).send();
+      return matchingUpload(req) ?? reply.code(409).send();
+    });
+    app.post(mediaRoute + "/upload/verify", async (req: any, reply: any) => {
+      if (req.headers["x-xfoilfoam-solver-token"] !== token) return reply.code(401).send();
+      const receipt = matchingUpload(req);
+      if (!receipt || req.body.generation !== receipt.object.generation || !req.body.challengeId) return reply.code(409).send();
+      const object = await store.verifyObject({ ...receipt.object, verifiedAt: new Date(receipt.object.verifiedAt) });
+      return { ...receipt, object: { ...object, verifiedAt: object.verifiedAt.toISOString() }, challengeId: req.body.challengeId };
+    });
+    app.get("/api/sync/v1/progressive-executions/:execution", async (req: any) => ({
+      assignment: { envelope: executionEnvelope!, receivedSequence: 1, executionStopped: true,
+        job: { status: "cancelled", engineState: "cancelled" }, promise: { id: promiseId, status: "cancelled" } },
+      continuation: { kind: "stop" },
+    }));
+    app.get("/api/sync/v1/evidence-uploads/:upload/download", async (req: any, reply: any) => {
+      archiveReads++;
+      await broadLocks();
+      const index = archiveIndex.get(req.params.upload)!;
+      const bytes = await readFile(join(volume, `${job}-a${index}.tar.zst`));
+      return reply.header("content-type", "application/zstd").header("content-length", String(bytes.length))
+        .header("x-content-sha256", generated.remotes[index]!.storedSha256)
+        .header("x-gcs-generation", generated.remotes[index]!.generation).send(bytes);
+    });
+    base = await app.listen({ host: "127.0.0.1", port: 0 }) + "/api/sync/v1";
+    await insertWorkerSettings(db, base);
+    await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
+    await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+      VALUES(${promiseId},${base},${solver},'cancelled')`);
+    generated = generate("cancelled-partial-create") as {
+      remotes: ProgressiveEvidenceCustodyReceipt["remote"][];
+      originals: Array<{ index: number; field: string; path: string; sha256: string; byteSize: number }>;
+    };
+    const reportedResult = JSON.parse(await readFile(join(archiveRoot, "result.json"), "utf8")) as JobResult;
+    const points = await fixture(db, job, 3, { remotes: generated.remotes, base, reportedResult });
+    for (const [index, point] of points.entries()) archiveIndex.set(point.upload, index);
+    generate("legacy-bind", points.map(point => point.signed));
+    const envelope = points[0]!.assignment!;
+    executionEnvelope = envelope;
+    const epoch = envelope.scope.epochId, generation = envelope.scope.generationId;
+    await db.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${epoch},true,'cancelled-partial-test')`);
+    await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,current_plan_revision_id,status)
+      VALUES(${campaign},'cancelled-partial','cancelled-partial',${job},${revision},'active')`);
+    await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature,status,benchmark_only)
+      VALUES(${generation},${epoch},${campaign},${revision},'cancelled-partial',${sha("cancelled-partial-scope")},'active',false)`);
+    await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,auth_token_hash,cpu_capacity)
+      VALUES(${solver},${instance!.instance_id},'cancelled-partial',${sha(token)},1)`);
+    await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+      VALUES(${job},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+    await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',total_cases=5,completed_cases=3,
+      "finishedAt"=now(),"ingestedAt"=now(),campaign_id=${campaign},strip_report='{}'::jsonb,
+      request_payload=request_payload || ${JSON.stringify({ progressive: envelope.scope, engineRequest: envelope.request })}::jsonb WHERE id=${job}`);
+    await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("r")},
+      assignment_signature=${envelope.contentSignature},stopped_engine_job_id=${job},acknowledged_at=now() WHERE sim_job_id=${job}`);
+    await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE sim_job_id=${job}`);
+    const foil = randomUUID(), scale = randomUUID();
+    await db.execute(sql`INSERT INTO airfoils(id,slug) VALUES(${foil},'cancelled-partial-fixture')`);
+    await db.execute(sql`INSERT INTO field_color_scales(id,vmin,vmax,scale_policy,version,status) VALUES(${scale},-1,1,'linear',1,'active')`);
+    for (const [index, point] of points.entries()) {
+      const result = point.signed.receipt.source.remoteResultId;
+      const success = index === 0;
+      await db.execute(sql`UPDATE result_attempts SET regime='urans',status=${success ? "done" : "failed"},valid_for_polar=${success},
+        converged=${success},source='solved',method_key='openfoam.urans',stalled=false,unsteady=true,
+        error=${success ? null : "time budget exhausted"},airfoil_id=${foil},aoa_deg=${index},cl=0.43,cd=0.018,cm=-0.03,
+        evidence_payload='{}'::jsonb WHERE id=${point.attempt}`);
+      await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug,status)
+        VALUES(${result},${job},${point.attempt},${job},'foil',${success ? "done" : "failed"})`);
+      await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt ||
+        ${JSON.stringify({ version:1,kind:"retained-progressive-attempt",executionId:job,sequence:1,
+          pointContentSignature:point.signed.receipt.source.progressiveEvidence.pointContentSignature,
+          remoteResultId:result,remoteResultAttemptId:point.attempt,storageOnly:false })}::jsonb WHERE result_attempt_id=${point.attempt}`);
+      if (success) for (const image of generated.originals.filter(item => item.index === index))
+        await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,mime_type,
+          sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${point.attempt},${`jobs/${job}/${image.path}`},
+          'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${point.remote.manifestSha256},${scale})`);
+    }
+    const mediaRows = await db.execute<{id:string;result_id:string;result_attempt_id:string;storage_key:string;field:string;sha256:string;byte_size:number}>(
+      sql`SELECT id,result_id,result_attempt_id,storage_key,field,sha256,byte_size FROM result_media WHERE result_attempt_id IN
+        (SELECT id FROM result_attempts WHERE sim_job_id=${job}) ORDER BY id`);
+    const mediaBytes = new Map<string, Buffer>();
+    for (const row of mediaRows)
+      mediaBytes.set(String(row.id), await readFile(join(volume, "jobs", job, row.storage_key.slice(`jobs/${job}/`.length))));
+    const fileBytes = new Map<string, Buffer>();
+    for (const item of generated.originals)
+      fileBytes.set(item.path, await readFile(join(volume, "jobs", job, item.path)));
+    const mediaDetails = new Map<string, { resultId:string; field:string; id:string }>();
+    for (const row of mediaRows) mediaDetails.set(String(row.id), { resultId:String(row.result_id), field:String(row.field), id:String(row.id) });
+    const realFetch = globalThis.fetch;
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === "engine.test") {
+        const prefix = `/jobs/${job}/files/`;
+        if (url.pathname.startsWith(prefix)) {
+          const value = fileBytes.get(decodeURIComponent(url.pathname.slice(prefix.length)));
+          return value ? new Response(value, { headers: { "content-type": "image/png", "content-length": String(value.length) } }) : new Response("missing", { status:404 });
+        }
+      }
+      if (url.hostname === "node-api") {
+        const mediaPrefix = `/api/media/jobs/${job}/`;
+        if (url.pathname.startsWith(mediaPrefix)) {
+          const value = fileBytes.get(decodeURIComponent(url.pathname.slice(mediaPrefix.length)));
+          return value ? new Response(value, { headers: { "content-type": "image/png", "content-length": String(value.length) } }) : new Response("missing", { status:404 });
+        }
+        const resultMedia = /^\/api\/result-media\/([^/]+)$/.exec(url.pathname);
+        if (resultMedia) {
+          const value = mediaBytes.get(resultMedia[1]!);
+          return value ? new Response(value, { headers: { "content-type": "image/png", "content-length": String(value.length) } }) : new Response("missing", { status:404 });
+        }
+        if (url.pathname.startsWith("/api/airfoils/") && url.pathname.endsWith("/sim")) {
+          const resultId = url.searchParams.get("resultId");
+          const media = Object.fromEntries([...mediaRows].filter(row => String(row.result_id) === resultId).map(row => [String(row.field),
+            { kind:"image", url:`/api/result-media/${row.id}`, scale:{mode:"track",vmin:-1,vmax:1,policy:"linear",version:1,status:"active"} }]));
+          return Response.json({ resultId, media });
+        }
+      }
+      return realFetch(input, init);
+    });
+    vi.stubEnv("ENGINE_URL", "http://engine.test");
+    const snapshot = async () => ({
+      job: (await db.execute(sql`SELECT status,engine_state,total_cases,completed_cases,"finishedAt","ingestedAt",stripped_at,strip_report FROM sim_jobs WHERE id=${job}`))[0],
+      attempts: await db.execute(sql`SELECT id,result_id,status,valid_for_polar,converged,method_key,unsteady,error,cl,cd,cm,evidence_payload::text AS evidence_payload
+        FROM result_attempts WHERE sim_job_id=${job} ORDER BY id`),
+      results: await db.execute(sql`SELECT id,current_result_attempt_id,status FROM results WHERE sim_job_id=${job} ORDER BY id`),
+      media: await db.execute(sql`SELECT id,result_id,result_attempt_id,storage_key,sha256,byte_size,field FROM result_media
+        WHERE storage_key LIKE ${`jobs/${job}/%`} ORDER BY id`),
+    });
+    const fileSnapshot = async () => ({
+      status: await readFile(join(archiveRoot, "status.json")),
+      result: await readFile(join(archiveRoot, "result.json")),
+      mesh: await readFile(join(archiveRoot, "cases/foil/constant/polyMesh/points")),
+    });
+    const options = { volume, timeoutMs: 10_000, signal: AbortSignal.timeout(180_000) };
+    const before = await snapshot(), filesBefore = await fileSnapshot();
+    await expect(retireCancelledPartialJob(db, job, { ...options, action:"preview" })).rejects.toThrow(/409|acknowledgement|original media|custody/);
+    expect(cloud.state.uploads).toBe(0);
+    const prepared = await retireCancelledPartialJob(db, job, { ...options, action:"prepare" });
+    expect(prepared).toMatchObject({ kind:"cancelled-partial-retirement", status:"prepared", originals:8 });
+    expect(cloud.state.uploads).toBe(8);
+    expect(await snapshot()).toEqual(before);
+    expect(await fileSnapshot()).toEqual(filesBefore);
+    const readsBeforePreview = archiveReads;
+    const preview = await retireCancelledPartialJob(db, job, { ...options, action:"preview" });
+    expect(preview).toMatchObject({ kind:"cancelled-partial-retirement", status:"planned" });
+    if (!("plan" in preview)) throw Error("Missing cancelled partial plan");
+    expect(archiveReads - readsBeforePreview).toBe(3);
+    expect(await snapshot()).toEqual(before);
+    expect(await fileSnapshot()).toEqual(filesBefore);
+    const refuse = async (change: () => Promise<void>, restore: () => Promise<void>, pattern: RegExp) => {
+      await change();
+      const reads = archiveReads;
+      await expect(retireCancelledPartialJob(db, job, { ...options, action:"preview" })).rejects.toThrow(pattern);
+      expect(archiveReads).toBe(reads);
+      await restore();
+      expect(await snapshot()).toEqual(before);
+      expect(await fileSnapshot()).toEqual(filesBefore);
+    };
+    await refuse(
+      async () => { await db.execute(sql`UPDATE sim_jobs SET status='failed' WHERE id=${job}`); },
+      async () => { await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${job}`); }, /active ownership/,
+    );
+    const [archiveGap] = await db.execute(sql`SELECT point_content_signature,brokered_upload_id,receipt FROM progressive_worker_archive_receipts
+      WHERE sim_job_id=${job} ORDER BY point_content_signature LIMIT 1`);
+    await refuse(
+      async () => { await db.execute(sql`DELETE FROM progressive_worker_archive_receipts WHERE sim_job_id=${job} AND point_content_signature=${archiveGap!.point_content_signature}`); },
+      async () => { await db.execute(sql`INSERT INTO progressive_worker_archive_receipts(sim_job_id,point_content_signature,brokered_upload_id,receipt)
+        VALUES(${job},${archiveGap!.point_content_signature},${archiveGap!.brokered_upload_id},${JSON.stringify(archiveGap!.receipt)}::jsonb)`); }, /completed archive custody/,
+    );
+    const reference = `jobs/${job}/cases/foil/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat`;
+    await refuse(
+      async () => { await db.execute(sql`INSERT INTO field_render_cache(storage_key) VALUES(${reference})`); },
+      async () => { await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${reference}`); }, /live artifact|reference/,
+    );
+    await refuse(
+      async () => { await db.execute(sql`UPDATE progressive_worker_reports SET assignment_signature=${sha("changed ownership")} WHERE sim_job_id=${job}`); },
+      async () => { await db.execute(sql`UPDATE progressive_worker_reports SET assignment_signature=${envelope.contentSignature} WHERE sim_job_id=${job}`); }, /acknowledged stop|ownership/,
+    );
+    const stablePreview = await retireCancelledPartialJob(db, job, { ...options, action:"preview" });
+    if (!("plan" in stablePreview)) throw Error("Missing stable cancelled partial plan");
+    let crashed = false;
+    const crashDb = new Proxy(db, { get(target, key, receiver) {
+      if (key !== "transaction") return Reflect.get(target, key, receiver);
+      return (callback: (tx: DB) => Promise<unknown>) => target.transaction(async raw => {
+        const value = await callback(raw as unknown as DB);
+        if (!crashed && !existsSync(archiveRoot)) { crashed = true; throw Error("simulated crash after native detach"); }
+        return value;
+      });
+    } }) as unknown as DB;
+    await expect(retireCancelledPartialJob(crashDb, job, { ...options, action:"apply", plan:stablePreview.plan })).rejects.toThrow(/simulated crash/);
+    expect(crashed).toBe(true);
+    expect(existsSync(archiveRoot)).toBe(false);
+    const [authorized] = await db.execute(sql`SELECT strip_report#>>'{cancelledPartialRetirement,state}' AS state FROM sim_jobs WHERE id=${job}`);
+    expect(authorized?.state).toBe("authorized");
+    const recovered = await retireCancelledPartialJob(db, job, { ...options, action:"recover", plan:stablePreview.plan });
+    expect(recovered).toMatchObject({ kind:"cancelled-partial-retirement", status:"removed", plan:stablePreview.plan });
+    const after = await snapshot();
+    expect(after.attempts).toEqual(before.attempts);
+    expect(after.results).toEqual(before.results);
+    expect(after.media).toEqual(before.media);
+    expect(after.job).toMatchObject({ status:"cancelled", engine_state:"cancelled", total_cases:5, completed_cases:3, stripped_at:null });
+    expect((after.job!.strip_report as Record<string,unknown>).cancelledPartialRetirement).toMatchObject({kind:"cancelled-partial-retirement",state:"removed"});
+    expect(after.attempts.map(row => row.status)).toEqual(expect.arrayContaining(["done","failed","failed"]));
+    expect(cloud.state.uploads).toBe(8);
+    expect(cloud.objects.size).toBe(8);
+    fetcher.mockRestore();
+  } finally {
+    await app.close();
+    await connection.sql.end();
+    await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS " + schema + " CASCADE"));
+    await rm(volume, { recursive:true, force:true });
+    vi.unstubAllEnvs();
+  }
+}, 240000);
 
 it.each(["legacy-strip", "historical-raw"] as const)("keeps closed stripped RANS evidence and all 48 original media without a current retirement proof (%s)", async mode => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");

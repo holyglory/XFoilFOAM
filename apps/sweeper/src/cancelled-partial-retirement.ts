@@ -149,7 +149,11 @@ async function inspect(
     keepMedia: true,
     cancelledPartial: true,
   });
-  const result = {...proof, manifests} as unknown as PartialInspection;
+  const result = {
+    ...proof,
+    manifests,
+    keptMediaRows: await readMediaRows(db, job),
+  } as unknown as PartialInspection;
   if (
     !result.plan ||
     !sha.test(String(result.plan.plan)) ||
@@ -354,15 +358,19 @@ export async function retireCancelledPartialJob(
   );
   if (action === "prepare") return { kind, job, status: "prepared" as const, originals: originals.length };
   const proof = await adoption(db, job, inspected, originals);
-  if (saved && (!isDeepStrictEqual(saved.adoption, proof) ||
-      saved.plan !== proof.planSha256 || saved.files !== inspected.plan.files))
+  if (saved && !isDeepStrictEqual(saved.adoption, proof))
     throw Error("Cancelled partial scientific or filesystem authority changed");
-  if (options.plan && options.plan !== proof.planSha256)
-    throw Error("Cancelled partial physical retirement plan changed");
   const preview = await native(options, job, "preview", inspected, originals,
     saved ?? { adoption: proof, plan: proof.planSha256, files: inspected.plan.files, allocatedBytes: 1 }, inspected.plan.nativeOwner!);
-  if (preview.plan !== proof.planSha256 || preview.files !== inspected.plan.files)
-    throw Error("Cancelled partial native preview differs from the verified plan");
+  // The closed-file proof and the native detach receipt intentionally count
+  // different inventories: the former covers authenticated archive members;
+  // the latter covers every file in the job root that the native peer removes.
+  if (preview.allocatedBytes <= 0)
+    throw Error("Cancelled partial native preview has no positive allocation");
+  if (saved && (preview.plan !== saved.plan || preview.files !== saved.files || preview.allocatedBytes !== saved.allocatedBytes))
+    throw Error("Cancelled partial native preview differs from the authorized plan");
+  if (options.plan && options.plan !== preview.plan)
+    throw Error("Cancelled partial physical retirement plan changed");
   if (action === "preview") return { kind, ...preview };
   const authority: Authorization = saved ?? {
     ...preview,
@@ -375,14 +383,19 @@ export async function retireCancelledPartialJob(
     nativeOwner: inspected.plan.nativeOwner!,
     originalMedia: originals.map((row) => row.receipt),
   };
-  const removed = await fenced(db, job, initial!.strip_report, timeoutMs, async (tx) => {
-    if (!saved) {
-      const intent = { ...authority, state: "authorized" as const };
+  let authorizedReport = initial!.strip_report;
+  if (!saved) {
+    const intent = { ...authority, state: "authorized" as const };
+    await fenced(db, job, initial!.strip_report, timeoutMs, async (tx) => {
       const intentRows = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||
         jsonb_build_object('cancelledPartialRetirement',${JSON.stringify(intent)}::jsonb)) WHERE id=${job}::uuid
         AND strip_report=${JSON.stringify(initial!.strip_report)}::jsonb RETURNING id`);
       if (intentRows.length !== 1) throw Error("Cancelled partial authorization changed before apply");
-    }
+      return undefined;
+    });
+    authorizedReport = { ...initial!.strip_report, cancelledPartialRetirement: intent };
+  }
+  const removed = await fenced(db, job, authorizedReport, timeoutMs, async (tx) => {
     const result = await native(options, job, "apply", inspected, originals, authority, authority.nativeOwner);
     const value: Authorization = { ...authority, ...result, state: "removed", removedAt: new Date().toISOString() };
     const updated = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||

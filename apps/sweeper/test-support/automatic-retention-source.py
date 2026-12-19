@@ -35,11 +35,12 @@ if action == "legacy-bind":
     print(json.dumps({"bound": len(signed)}))
     sys.exit(0)
 
-if action == "legacy-create":
+if action in {"legacy-create", "cancelled-partial-create"}:
     import struct
     import zlib
     count = int(sys.argv[4])
-    assert count in (2, 8)
+    partial = action == "cancelled-partial-create"
+    assert count == 3 if partial else count in (2, 8)
     def png(color):
         def chunk(name, body):
             value = name + body
@@ -54,26 +55,37 @@ if action == "legacy-create":
     attempts, remotes, originals = [], [], []
     for index in range(count):
         evidence = case / f"a{index}/evidence"
-        archived = {"openfoam/system/controlDict": b"application simpleFoam;",
-                    "openfoam/constant/polyMesh/points": b"retained shared mesh",
-                    "openfoam/logs/foil/pressure-initialization.json": b'{"initialized":true}',
-                    f"openfoam/pressure_initialization/foil/attempt-{index:032x}/original/0/T": b"original temperature"}
+        post_path = case / f"transient_a{index}"
+        archived = ({"openfoam/postProcessing/forceCoeffs/0/coefficient.dat": b"# Time Cl Cd Cm\n0.01 0.43 0.018 -0.03\n",
+                     f"openfoam/logs/transient_a{index}/log.pimpleFoam": b"Time = 0.02\nURANS stopped\n",
+                     "openfoam/constant/polyMesh/points": b"retained shared mesh"}
+                    if partial else
+                    {"openfoam/system/controlDict": b"application simpleFoam;",
+                     "openfoam/constant/polyMesh/points": b"retained shared mesh",
+                     "openfoam/logs/foil/pressure-initialization.json": b'{"initialized":true}',
+                     f"openfoam/pressure_initialization/foil/attempt-{index:032x}/original/0/T": b"original temperature"})
         for name, body in archived.items():
             write(evidence / name, body)
-        write(case / "system/controlDict", archived["openfoam/system/controlDict"])
+        write(case / "system/controlDict", archived.get("openfoam/system/controlDict", b"application pimpleFoam;"))
         write(case / "constant/polyMesh/points", archived["openfoam/constant/polyMesh/points"])
-        write(case / "pressure-initialization.json", archived["openfoam/logs/foil/pressure-initialization.json"])
-        write(case / f"pressure_initialization/attempt-{index:032x}/original/0/T", b"original temperature")
+        if partial:
+            write(post_path / "postProcessing/forceCoeffs/0/coefficient.dat", archived["openfoam/postProcessing/forceCoeffs/0/coefficient.dat"])
+            write(post_path / "log.pimpleFoam", archived[f"openfoam/logs/transient_a{index}/log.pimpleFoam"])
+        else:
+            write(case / "pressure-initialization.json", archived["openfoam/logs/foil/pressure-initialization.json"])
+            write(case / f"pressure_initialization/attempt-{index:032x}/original/0/T", b"original temperature")
         images = {}
-        for number, field in enumerate(fields):
-            body = png(index * 8 + number + 1)
-            name = f"a{index}/images/{field}.png"
-            write(case / name, body)
-            images[field] = name
-            originals.append({"path": f"cases/foil/{name}", "sha256":sha(body), "byteSize":len(body),
-                              "field":field,"index":index})
-        manifest = {"schemaVersion":2,"methodKey":"openfoam.rans","unsteady":False,"aoaDeg":index,
-                    "casePath":str(case),"postPath":str(case),"bundleExcludes":["frames"],
+        if not partial or index == 0:
+            for number, field in enumerate(fields):
+                body = png(index * 8 + number + 1)
+                name = f"a{index}/images/{field}.png"
+                write(case / name, body)
+                images[field] = name
+                originals.append({"path": f"cases/foil/{name}", "sha256":sha(body), "byteSize":len(body),
+                                  "field":field,"index":index})
+        manifest = {"schemaVersion":2,"methodKey":"openfoam.urans" if partial else "openfoam.rans",
+                    "unsteady":partial,"aoaDeg":index,
+                    "casePath":str(case),"postPath":str(post_path if partial else case),"bundleExcludes":["frames"],
                     "media":{"instantaneous":images,"mean":{},"video":{}},
                     "files":[{"path":name,"byteSize":len(body),"sha256":sha(body)} for name,body in archived.items()]}
         raw = json.dumps(manifest,sort_keys=True).encode()
@@ -95,12 +107,16 @@ if action == "legacy-create":
             "zstdLevel":10,"bundledFileCount":len(archived)})
         artifacts = [{"kind":"manifest","path":f"a{index}/evidence/evidence_manifest.json","sha256":sha(raw),"byte_size":len(raw)},
                      {"kind":"engine_bundle","path":f"a{index}/evidence/engine_evidence.tar.zst","sha256":sha(compressed),"byte_size":len(compressed)}]
-        attempts.append({"case_slug":"foil","aoa_deg":index,"cl":0.43,"cd":0.018,"cm":-0.03,"method_key":"openfoam.rans",
-            "unsteady":False,"converged":True,"error":None,"images":images,"mean_images":{},"video":{},"evidence_artifacts":artifacts})
-    write(root / "result.json",json.dumps({"job_id":job,"state":"completed","polars":[{"chord":1,"speed":30,
+        attempts.append({"case_slug":"foil","aoa_deg":index,"cl":0.43,"cd":0.018,"cm":-0.03,
+            "method_key":"openfoam.urans" if partial else "openfoam.rans","unsteady":partial,
+            "converged":not partial or index == 0,"error":None if not partial or index == 0 else "time budget exhausted",
+            "images":images,"mean_images":{},"video":{},"evidence_artifacts":artifacts})
+    state = "cancelled" if partial else "completed"
+    write(root / "result.json",json.dumps({"job_id":job,"state":state,"polars":[{"chord":1,"speed":30,
         "reynolds":2000000,"mach":0.1,"points":attempts,"attempts":attempts}]}).encode())
-    write(root / "status.json",json.dumps({"job_id":job,"state":"completed","phase":"completed","completed_cases":count,
-        "total_cases":count,"active_pids":[],"active_solver":None,"active_case_slug":None,"cpu_tokens_held":0,"cpu_tokens_waiting":0}).encode())
+    write(root / "status.json",json.dumps({"job_id":job,"state":state,"phase":state,"completed_cases":count,
+        "total_cases":5 if partial else count,"active_pids":[],"active_solver":None,"active_case_slug":None,
+        "cpu_tokens_held":0,"cpu_tokens_waiting":0}).encode())
     fence = volume / "submissions" / job
     write(fence / ".submission.lock",b"")
     for state in ("accepted","dispatching"):
