@@ -93,6 +93,7 @@ export async function reconcileProgressiveRemoteWorker(
     errors: [] as Array<{ executionId: string; error: string }>,
   };
   if (options.jobIds?.length === 0) return receipt;
+
   const finalMirrors = await db.execute(sql`
     WITH active_jobs AS MATERIALIZED (
       SELECT id, request_payload, "updatedAt",

@@ -87,6 +87,41 @@ it("observes obsolete execution independently and drains its active proof before
   expect(observe).toHaveBeenCalledOnce();
 });
 
+it("keeps live observation moving while a terminal mirror is slow and joins it on shutdown", async () => {
+  vi.useFakeTimers();
+  let releaseMirror!: () => void;
+  const mirror = vi.mocked(reconcileTerminalProgressiveMirror);
+  mirror.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        releaseMirror = () => resolve({ outcome: "no-candidate" });
+      }),
+  );
+  const observe = vi.mocked(reconcileProgressiveRemoteWorker);
+  observe.mockResolvedValue({ inspected: 0, reported: 0, stopped: 0, errors: [] });
+  const owner = new AbortController();
+  let finished = false;
+  const running = runProgressiveRemoteObservationService(
+    {} as DB,
+    {} as EngineClient,
+    owner.signal,
+  ).then(() => {
+    finished = true;
+  });
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(observe).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(observe).toHaveBeenCalledTimes(2);
+  expect(mirror).toHaveBeenCalledOnce();
+
+  owner.abort();
+  expect(finished).toBe(false);
+  releaseMirror();
+  await running;
+  expect(finished).toBe(true);
+});
+
 it("shares a slow intake between the independent service and controller", async () => {
   let release!: (rows: unknown[]) => void;
   const execute = vi.fn().mockImplementation(

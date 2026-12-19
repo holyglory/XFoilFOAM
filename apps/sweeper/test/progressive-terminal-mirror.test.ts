@@ -34,6 +34,7 @@ import { verifyDiagnosticMirror, verifyDiagnosticRepeatChain } from "./progressi
 import { verifyCompletedResultMirror } from "./progressive-terminal-result-fixture";
 import { persistClaimedRemotePromise } from "../src/remote-solver";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
+import { reconcileTerminalMirrorBackgroundPass } from "../src/progressive-observation-service";
 import { readCompleteTerminalDiagnostics, readExtendedTerminalDiagnostics, readLongTerminalDiagnostics, readTerminalDiagnostics } from "../src/progressive-terminal-diagnostic";
 import { indexProgressiveRemoteReport } from "@aerodb/db/progressive-remote-inventory";
 import { applyProgressiveRemoteProgress } from "../src/progressive-remote-progress";
@@ -4824,6 +4825,18 @@ describe("registered terminal progressive mirror reconciliation", () => {
               expect(probes).toBe(4);
             }
             expect((await promise())[0]).toEqual(before);
+            if (scenario.kind === "base")
+              await fork(async (c) => {
+                const background = await reconcileTerminalMirrorBackgroundPass(
+                  c,
+                  http(),
+                );
+                expect(background.outcome).toBe(
+                  normalized ? "reconciled" : "checking",
+                );
+                if (normalized)
+                  expect(background).toMatchObject({ settled: true });
+              });
             const normal = () =>
               reconcileTerminalProgressiveMirror(db, {
                 promiseId,
