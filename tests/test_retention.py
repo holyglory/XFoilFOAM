@@ -11585,6 +11585,181 @@ def test_cancelled_historical_aliases_preservation_rechecks_source_before_unlink
     assert not (p['sub'] / p['n']['JOURNAL']).exists()
 
 
+def _cancelled_alias_refresh_native(p):
+    from airfoilfoam.evidence_store import create_tar_zst
+    root = p['root']
+    folder = root / 'cases/c1/a0/evidence'
+    manifest_path = folder / 'evidence_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    current = {row['path']: row for row in manifest['files']}
+    raw = manifest_path.read_bytes()
+    (folder / 'engine_evidence.tar.zst').unlink()
+    record = create_tar_zst(folder, folder / 'engine_evidence.tar.zst', level=10)
+    point = p['hub'][3][0]
+    point.update(sha=record.stored_sha256, size=record.stored_size, tarSha=record.tar_sha256, tarSize=record.tar_size,
+                 manifest=hashlib.sha256(raw).hexdigest(), manifestSize=len(raw), members=len(current))
+    point['alias'].update(stored_sha256=point['sha'], stored_bytes=point['size'], tar_sha256=point['tarSha'],
+        tar_bytes=point['tarSize'], manifest_sha256=point['manifest'], manifest_bytes=point['manifestSize'],
+        bundled_file_count=point['members'])
+    remote = p['worker'][3][0]['receipt']['remote']
+    remote.update(storedSha256=point['sha'], storedByteSize=point['size'], tarSha256=point['tarSha'],
+        tarByteSize=point['tarSize'], manifestSha256=point['manifest'], manifestByteSize=point['manifestSize'],
+        bundledFileCount=point['members'])
+    attempt = p['result']['polars'][0]['attempts'][0]
+    artifacts = [dict(kind='manifest', path='a0/evidence/evidence_manifest.json', sha256=point['manifest'], byte_size=point['manifestSize']),
+                 dict(kind='engine_bundle', path='a0/evidence/engine_evidence.tar.zst', sha256=point['sha'], byte_size=point['size'])]
+    artifacts.extend(dict(kind='field_data', path='a0/evidence/' + name, sha256=row['sha256'], byte_size=row['byteSize'])
+                     for name, row in current.items())
+    attempt['evidence_artifacts'] = artifacts
+    p['result']['polars'][0]['points'] = p['result']['polars'][0]['attempts']
+    _write_json(root / 'result.json', p['result'])
+    fresh = p['retained'](p['result'])
+    p['preservation'].clear(); p['preservation'].update(fresh)
+
+
+def _cancelled_alias_standard_openfoam(p):
+    """Native archive members and the actual standard live aliases they protect."""
+    root, n = p['root'], p['n']
+    case = root / 'cases/c1'
+    post, folder = case / 'transient_a0', case / 'a0/evidence'
+    recipe = root / 'meshes/c1' / ('recipe-' + '7'*64)
+    (case / 'constant').mkdir(exist_ok=True)
+    recipe.mkdir(parents=True)
+    (case / 'constant/polyMesh').symlink_to(
+        '/data/airfoilfoam/jobs/' + p['job'] + '/' + recipe.relative_to(root).as_posix() + '/constant/polyMesh')
+    members = {}
+    def archived(member, body, *live):
+        members[member] = body
+        _write(folder / member, body)
+        for path in live:
+            _write(path, body)
+    archived('openfoam/constant/polyMesh/faces', b'retained original mesh\n', recipe / 'constant/polyMesh/faces')
+    for name in ('boundary', 'points', 'owner', 'neighbour', 'cellZones', 'faceZones', 'pointZones'):
+        archived('openfoam/constant/polyMesh/' + name, ('native mesh ' + name).encode(), recipe / 'constant/polyMesh' / name)
+    mesh_members = {
+        'manifest.json': b'{"schemaVersion":1,"status":"verified"}\n',
+        'manifest.sha256': b'fixture native mesh manifest checksum\n',
+        'mesh-qa-verified.json': b'{"schemaVersion":1,"negativeVolume":false}\n',
+        'logs/log.blockMesh': b'original mesher log\n', 'logs/log.checkMesh': b'original mesh QA log\n',
+        'system/blockMeshDict': b'original mesher dictionary\n',
+    }
+    for tail, body in mesh_members.items():
+        archived('openfoam/mesh_evidence/' + tail, body, case / 'mesh-evidence' / tail,
+                 post / 'mesh-evidence' / tail, recipe / 'mesh-evidence' / tail)
+        if tail.startswith('logs/'): _write(recipe / Path(tail).name, body)
+        elif tail.startswith('system/'): _write(recipe / tail, body)
+        elif tail == 'mesh-qa-verified.json': _write(recipe / tail, body)
+    pipeline._write_minimal_controldict(recipe)
+    dictionaries = {'decomposeParDict': b'numberOfSubdomains 2;\nmethod scotch;\n',
+                    'controlDict': b'preserved solver control dictionary\n',
+                    'fvSolution': b'preserved numerical tolerances\n', 'fvSchemes': b'preserved numerical schemes\n'}
+    for name, body in dictionaries.items():
+        archived('openfoam/transient/system/' + name, body, post / 'system' / name)
+        archived('openfoam/system/' + name, body, case / 'system' / name)
+    init = 'attempt-' + '3'*32
+    for tail in ('original/0/T', 'original/constant/thermophysicalProperties', 'U.potential',
+                 'U.applied', 'log.potentialFoam', 'system/fvSolution', 'pressure-initialization.json'):
+        archived('openfoam/pressure_initialization/' + post.name + '/' + init + '/' + tail,
+                 ('preserved initializer ' + tail).encode(), post / 'pressure_initialization' / init / tail)
+    archived('openfoam/logs/' + post.name + '/pressure-initialization.json', b'{"state":"completed"}\n',
+             post / 'pressure-initialization.json')
+    addressing = ('boundary', 'faces', 'points', 'owner', 'neighbour', 'pointProcAddressing',
+                  'faceProcAddressing', 'cellProcAddressing', 'boundaryProcAddressing')
+    def field(name, time):
+        return (f'FoamFile\n{{\nformat ascii;\nclass {n["OPENFOAM_WORKING_FIELDS"][name]};\n'
+                f'location "{time}";\nobject {name};\n}}\ninternalField uniform 0;\n').encode()
+    for rank in (0, 1):
+        rank_root = post / f'processor{rank}'
+        for name in addressing:
+            archived(f'openfoam/transient/processor{rank}/constant/polyMesh/{name}',
+                     f'native rank {rank} {name}'.encode(), rank_root / 'constant/polyMesh' / name)
+        for time in ('0', '0.5'):
+            for name in ('U', 'p'):
+                archived(f'openfoam/transient/processor{rank}/{time}/{name}', field(name, time), rank_root / time / name)
+            archived(f'openfoam/transient/processor{rank}/{time}/uniform/time', b'preserved uniform time state\n',
+                     rank_root / time / 'uniform/time', post / time / 'uniform/time')
+    for time in ('0', '0.5'):
+        for name in ('U', 'p'):
+            _write(post / time / name, field(name, time))
+    for name in ('U', 'p'):
+        _write(case / '0' / name, field(name, '0'))
+    pipeline.write_march_budget_marker(post, 2, 60, 1000)
+    manifest_path = folder / 'evidence_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    current = {row['path']: row for row in manifest['files']}
+    for name, body in members.items():
+        current[name] = dict(path=name, byteSize=len(body), sha256=hashlib.sha256(body).hexdigest())
+    manifest['files'] = list(current.values())
+    _write_json(manifest_path, manifest)
+    _cancelled_alias_refresh_native(p)
+    return dict(case=case, post=post, recipe=recipe, folder=folder)
+
+
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_standard_openfoam_roundtrip(cancelled_discard_alias_job, mode):
+    import time
+    p = cancelled_discard_alias_job
+    paths = _cancelled_alias_standard_openfoam(p)
+    points = (_cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else
+              p['n']['compare'](p['job'], json.loads(p['n']['encode'](p['hub'])), p['worker']))
+    assert paths['recipe'].name.startswith('recipe-')
+    def invoke(plan=None):
+        return p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+            plan is not None, plan, preservation=p['preservation'],
+            **(dict(alias_mode=p['a'], final_guard=lambda _: time.monotonic()+5) if mode == 'alias' else {}))
+    preview = invoke()
+    assert invoke(preview['plan']) == preview and not p['root'].exists()
+
+
+@pytest.mark.parametrize('fault', ['mesh', 'mesh-log', 'mesh-dictionary', 'solver-dictionary', 'initializer',
+    'bootstrap', 'bootstrap-extra', 'watchdog-extra', 'late-field', 'unknown-field', 'wrong-field-header',
+    'missing-rank-proof', 'missing-addressing-proof', 'shared-restart', 'foreign-mesh-link', 'unknown-path'])
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_standard_openfoam_refuses_unproved_sources(
+    cancelled_discard_alias_job, fault, mode,
+):
+    p = cancelled_discard_alias_job
+    paths = _cancelled_alias_standard_openfoam(p)
+    post, recipe, folder = paths['post'], paths['recipe'], paths['folder']
+    if fault == 'mesh': _write(recipe / 'constant/polyMesh/faces', b'unpreserved new mesh')
+    elif fault == 'mesh-log': _write(recipe / 'log.blockMesh', b'unpreserved new log')
+    elif fault == 'mesh-dictionary': _write(recipe / 'system/blockMeshDict', b'unpreserved new mesher settings')
+    elif fault == 'solver-dictionary': _write(post / 'system/fvSolution', b'unpreserved numerical settings')
+    elif fault == 'initializer': _write(next((post / 'pressure_initialization').glob('*/U.potential')), b'unpreserved initializer')
+    elif fault in ('bootstrap', 'bootstrap-extra'):
+        with (recipe / 'system/controlDict').open('ab') as stream: stream.write(b'\nunknown 1;\n')
+    elif fault == 'watchdog-extra': _write_json(post / 'march_budget.json', dict(end_t=2, budget_s=60, wall_start=1000, science=[1]))
+    elif fault == 'late-field': _write(post / '4/U', (post / '0.5/U').read_bytes())
+    elif fault == 'unknown-field': _write(post / '0.5/newScientificField', b'unpreserved field')
+    elif fault == 'wrong-field-header': _write(post / '0.5/U', b'FoamFile { object private; class dictionary; format ascii; }')
+    elif fault in ('missing-rank-proof', 'missing-addressing-proof'):
+        # A manifest-authenticated but incomplete partition set must not protect
+        # an unarchived reconstruction. Keep its missing raw member absent too.
+        target = ('openfoam/transient/processor1/0.5/U' if fault == 'missing-rank-proof' else
+                  'openfoam/transient/processor1/constant/polyMesh/cellProcAddressing')
+        manifest_path = folder / 'evidence_manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['files'] = [row for row in manifest['files'] if row['path'] != target]
+        _write_json(manifest_path, manifest)
+        (folder / target).unlink()
+        (post / Path(*Path(target).parts[2:])).unlink()
+        _cancelled_alias_refresh_native(p)
+    elif fault == 'shared-restart': os.link(post / '0.5/U', p['root'].parent / 'another-restart-U')
+    elif fault == 'foreign-mesh-link':
+        link = paths['case'] / 'constant/polyMesh'
+        link.unlink(); link.symlink_to(p['root'].parent / 'another-job/constant/polyMesh')
+    elif fault == 'unknown-path': _write(post / 'unknown/system/controlDict', b'unreported dictionary')
+    points = _cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else None
+    before = _retention_snapshot(p['root'])
+    with pytest.raises((ValueError, FileNotFoundError)):
+        if mode == 'alias': p['invoke']()
+        else:
+            p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+                            False, None, preservation=p['preservation'])
+    assert _retention_snapshot(p['root']) == before
+    assert not (p['sub'] / p['n']['JOURNAL']).exists() and not (p['sub'] / p['n']['STAGE']).exists()
+
+
 @pytest.mark.parametrize('fault', ['missing','generation','stored-sha256','zstd-level','mixed',None])
 def test_cancelled_historical_aliases_cloud_pin(cancelled_discard_alias_job, monkeypatch, fault):
     import shlex
