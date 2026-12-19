@@ -556,7 +556,13 @@ def diagnostics_sql(pairs, hub):
           AND h.receipt->>'reportContentSignature'=w.content_signature
           AND h.receipt->>'pointContentSignature'=h.point_content_signature
           AND w.acknowledged_at IS NOT NULL AND w.assignment_signature=c.signature
-          AND h.sequence=w.sequence
+          -- A v1 diagnostic receipt keeps its immutable report sequence in
+          -- receipt.sequence (the joined w row). The local Hub receipt may be
+          -- stored on a later repeated association. copies_complete proves
+          -- both exact association ends and every intervening copy; v2 keeps
+          -- the old same-sequence rule.
+          AND (h.sequence=w.sequence OR
+               (h.receipt->'version'='1'::jsonb AND ({copies_complete})))
           AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
               AND ({metadata_only}) AND ({copies_complete})))
           AND NOT EXISTS (SELECT FROM solver_evidence_artifacts s WHERE s.result_attempt_id=a.id)
@@ -960,11 +966,24 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
     verified = signed.get("verified") if type(signed.get("verified")) is dict else {}
     signed_point = verified.get("point") if type(verified.get("point")) is dict else {}
     receipt = worker_point.get("diagnostic") if type(worker_point.get("diagnostic")) is dict else {}
+    local_projection = worker_point.get("attempt", {}).get("projection") if type(worker_point.get("attempt")) is dict else None
+    signed_projection = signed.get("attempt", {}).get("projection") if type(signed.get("attempt")) is dict else None
+    verified_projection = verified.get("projection")
+    local_method = worker_point.get("method")
+    if local_method is None and type(local_projection) is dict:
+        local_method = local_projection.get("methodKey")
+    hub_method = signed.get("method")
+    # Hub's compact diagnostic row may omit its display method column. The
+    # persisted projection returned by verifyDiagnostic is a stronger witness:
+    # it was checked against the signed point before this comparison. A null
+    # display value is valid only when that witness supplies the same method.
+    if hub_method is None and type(verified_projection) is dict:
+        hub_method = verified_projection.get("methodKey")
     source_fields = {
         "case": (worker_point.get("case"), signed.get("sourceCase"), signed_point.get("case_slug")),
         "alpha": (worker_point.get("alpha"), signed.get("sourceAlpha"), signed_point.get("aoa_deg")),
         "point": (worker_point.get("point"), signed.get("point"), signed.get("point")),
-        "method": (worker_point.get("method"), signed.get("method"), signed_point.get("method_key")),
+        "method": (local_method, hub_method, signed_point.get("method_key")),
         "failure": (worker_point.get("failure"),
                     "material_domain" if receipt.get("version") == 1 else receipt.get("failureKind"),
                     "material_domain" if receipt.get("version") == 1 else receipt.get("failureKind")),
@@ -983,7 +1002,7 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
         categories.append("copy-shape")
     if worker_sequences != hub_sequences or hub_sequences != signed_sequences:
         categories.append("copy-membership")
-    signature_differences, staging_differences, member_differences, body_differences = [], [], [], []
+    signature_differences, staging_differences, member_differences, body_differences, unverified_copies = [], [], [], [], []
     worker_by_sequence = diagnostic_copy_map(worker_copies) or {}
     hub_by_sequence = diagnostic_copy_map(hub_copies) or {}
     signed_by_sequence = diagnostic_copy_map(signed_copies) or {}
@@ -1001,6 +1020,15 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
             staging_differences.append({"sequence": sequence,
                                         "report": diagnostic_short(worker.get("report")),
                                         "staged": diagnostic_short(worker.get("staged"))})
+        if not original:
+            unverified_copies.append({"sequence": sequence,
+                                      "hub": {"report": diagnostic_short(hub.get("report")),
+                                              "member": diagnostic_short(hub.get("member")),
+                                              "memberSize": hub.get("memberSize")},
+                                      "worker": {"report": diagnostic_short(worker.get("report")),
+                                                 "member": diagnostic_short(worker.get("member")),
+                                                 "memberSize": worker.get("memberSize")}})
+            continue
         try:
             hub_body_matches = same_diagnostic_body(original.get("reportBody"), hub.get("reportBody"), query)
             worker_body_matches = same_diagnostic_report(job, worker, original.get("reportBody"), query)
@@ -1024,15 +1052,22 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
         categories.append("staging-signature")
     if member_differences:
         categories.append("member-bytes")
+    if unverified_copies:
+        categories.append("unverified-copy")
     if body_differences:
         categories.append("report-body")
     if source_differences:
         categories.append("point-source-fields")
-    if worker_point.get("seq") != worker_point.get("reportedSeq") or worker_point.get("seq") != signed.get("seq"):
+    report_sequence = worker_point.get("seq")
+    reported_sequence = worker_point.get("reportedSeq")
+    repeated_sequence = (type(report_sequence) is int and type(reported_sequence) is int
+                         and reported_sequence >= report_sequence
+                         and reported_sequence in worker_sequences
+                         and reported_sequence in hub_sequences
+                         and reported_sequence in signed_sequences)
+    if ((report_sequence != reported_sequence and not repeated_sequence)
+            or report_sequence != signed.get("seq")):
         categories.append("sequence")
-    local_projection = worker_point.get("attempt", {}).get("projection") if type(worker_point.get("attempt")) is dict else None
-    signed_projection = signed.get("attempt", {}).get("projection") if type(signed.get("attempt")) is dict else None
-    verified_projection = verified.get("projection")
     projection_differences = []
     if (type(local_projection) is dict and type(signed_projection) is dict
             and type(verified_projection) is dict
@@ -1066,6 +1101,7 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
         "signatureDifferences": signature_differences,
         "stagingDifferences": staging_differences,
         "memberDifferences": member_differences,
+        "unverifiedCopies": unverified_copies,
         "bodyDifferences": body_differences,
         "projectionFields": projection_differences,
     }
@@ -1155,7 +1191,8 @@ def same_diagnostic_copies(job, local, hub, verified, query):
     if not worker_copies or not hub_copies or not signed_copies:
         return False
     if (set(worker_copies) != set(hub_copies) or set(hub_copies) != set(signed_copies)
-            or local["seq"] not in worker_copies or local.get("reportedSeq") != local["seq"]
+            or local["seq"] not in worker_copies or local.get("reportedSeq") not in worker_copies
+            or type(local.get("reportedSeq")) is not int or local["reportedSeq"] < local["seq"]
             or local["metadataOnly"] is not True):
         return False
     for sequence, signed in signed_copies.items():
