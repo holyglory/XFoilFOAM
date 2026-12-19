@@ -9057,6 +9057,64 @@ describe("guarded remote whole-job disk submission", () => {
         campaignId: null, request: job.envelope.request, connectionErrorPrefix: "disk fixture connection: ", submitErrorPrefix: "disk fixture submit: " });
   }
 
+  it("returns a timed-out pre-engine permit to the queue and releases only its exact intent", async () => {
+    const job = await candidate("queued-timeout-release");
+    const f = engineFixture();
+    let reservationCommitted!: () => void;
+    let releaseReservation!: () => void;
+    const reservationObserved = new Promise<void>(resolve => { reservationCommitted = resolve; });
+    const reservationGate = new Promise<void>(resolve => { releaseReservation = resolve; });
+    let transactionCount = 0;
+    const observing = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction")
+          return (work: (connection: DB) => Promise<unknown>) => {
+            const call = ++transactionCount;
+            const pending = target.transaction(work as never);
+            if (call !== 2) return pending;
+            return pending.then(async value => {
+              reservationCommitted();
+              await reservationGate;
+              return value;
+            });
+          };
+        return Reflect.get(target, key);
+      },
+    }) as DB;
+    const realNow = performance.now.bind(performance);
+    let forceTimeout = false;
+    let timeoutClockRead = false;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+      if (!forceTimeout) return realNow();
+      if (!timeoutClockRead) {
+        timeoutClockRead = true;
+        return 0;
+      }
+      return 20_001;
+    });
+    const running = submit(observing, job, f.engine, authorization([job.envelope]));
+    try {
+      await reservationObserved;
+      expect(await db.execute(dsql`SELECT sim_job_id FROM progressive_worker_submission_intents
+        WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(1);
+      forceTimeout = true;
+      releaseReservation();
+      await expect(running).resolves.toMatchObject({ kind: "waiting", reason: expect.stringContaining("timed out") });
+      expect(f.submitPolar).not.toHaveBeenCalled();
+      expect(await db.execute(dsql`SELECT sim_job_id FROM progressive_worker_submission_intents
+        WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+      const [released] = await db.execute(dsql`SELECT status,engine_state,engine_job_id
+        FROM sim_jobs WHERE id=${job.id}::uuid`);
+      expect(released).toMatchObject({ status: "pending", engine_state: null, engine_job_id: null });
+    } finally {
+      releaseReservation();
+      await running;
+      clock.mockRestore();
+    }
+    expect(await submit(db, job, f.engine, authorization([job.envelope]))).toMatchObject({ kind: "submitted" });
+    expect(f.submitPolar).toHaveBeenCalledTimes(1);
+  }, 120_000);
+
   it.each([true, false])("queues same-process submitters and serializes an independent database claimant so only one whole job fits (worker=%s)", async (worker) => {
     const firstJob = await candidate("race-first", worker);
     const secondJob = await candidate("race-second", worker);
