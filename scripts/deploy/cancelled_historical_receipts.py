@@ -21,8 +21,13 @@ BASIS = "cancelled-historical-working-files-v1"
 INTENT = "cancelled_historical_working_files.intent.json"
 DONE = "cancelled_historical_working_files.complete.json"
 SHA = re.compile(r"[a-f0-9]{64}\Z")
-DEPENDENCIES = ('closed_progressive_retention.py', 'evidence_store.py', 'evidence_runtime.py')
+DEPENDENCIES = ('__init__.py', 'closed_progressive_retention.py', 'evidence_runtime.py', 'evidence_store.py',
+                'force_coefficient_files.py', 'retention.py', 'config.py')
 COMMIT_SECONDS = 5
+RETENTION_CONTAINER = 'hz-solver2-sweeper-1'
+RETENTION_PYTHON = '/opt/airfoilfoam-retention/bin/python'
+RETENTION_VOLUME = 'hz-solver2_results'
+RETENTION_MOUNT = '/data/airfoilfoam'
 
 
 def relations(hub):
@@ -582,16 +587,38 @@ try {
 '''
 
 
+def publication_identity(value):
+    require(stat.S_ISREG(value.st_mode) and value.st_nlink == 1 and value.st_size == 0,
+            'historical publication lock changed')
+    return [value.st_dev, value.st_ino, value.st_ctime_ns, value.st_mtime_ns]
+
+
 @contextlib.contextmanager
 def native_barriers(root, identities):
     """The process that can unlink owns the native locks, even if SSH exits."""
     with contextlib.ExitStack() as stack:
         for name in ('.execute.lock', '.publication.lock'):
-            fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            path = root / name
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                require(name == '.publication.lock' and identities.get(name) is None,
+                        'historical publication lock changed')
+                continue
             stack.callback(os.close, fd)
             st = os.fstat(fd)
-            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-                    and [st.st_dev, st.st_ino] == identities[name], 'historical execution lock changed')
+            if name == '.publication.lock':
+                actual = publication_identity(st)
+            else:
+                require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                        'historical execution lock changed')
+                actual = [st.st_dev, st.st_ino]
+            expected = identities.get(name)
+            require(expected is None or expected == actual or
+                    (name == '.publication.lock' and expected == actual[:2]),
+                    'historical execution lock changed')
+            require(st.st_dev == root.stat().st_dev, 'historical execution lock changed')
+            identities[name] = actual
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
@@ -609,6 +636,14 @@ def read_line(stream, deadline):
             line, _, rest = value.partition(b'\n')
             require(not rest, 'unexpected historical proof frame')
             return json.loads(line)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def match(job, assignment, hub, worker):
@@ -681,12 +716,28 @@ def native(root, engine, proofs, authority, expected=None, dependencies=None, lo
         path = Path(c.__file__).with_name(name)
         require(hashlib.sha256(path.read_bytes()).hexdigest() == dependencies[name], 'historical verifier source changed')
     require(root.resolve(strict=True) == root and root.is_dir(), "unsafe historical root")
-    require(lock_identity is not None and set(lock_identity) == {'.execute.lock', '.publication.lock'}, 'historical lock identity missing')
+    require(lock_identity is not None and set(lock_identity) == {'.execute.lock', '.publication.lock'}
+            and lock_identity['.execute.lock'] is not None, 'historical lock identity missing')
     def check_locks():
         for name, identity in lock_identity.items():
-            st = (root / name).lstat()
-            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and [st.st_dev, st.st_ino] == identity,
+            path = root / name
+            if identity is None:
+                require(name == '.publication.lock' and not os.path.lexists(path),
+                        'historical publication lock changed')
+                continue
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                require(False, 'historical execution lock changed')
+            if name == '.publication.lock':
+                actual = publication_identity(st)
+            else:
+                require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                        'historical execution lock changed')
+                actual = [st.st_dev, st.st_ino]
+            require(actual == identity or (name == '.publication.lock' and identity == actual[:2]),
                     'historical execution lock changed')
+            lock_identity[name] = actual
     check_locks()
     require(c._json(root / 'request.json', 8 * 1024**2)['execution_id'] == root.name, 'historical request changed')
     state = c._json(root / 'status.json', 1024**2)
@@ -747,6 +798,17 @@ def native(root, engine, proofs, authority, expected=None, dependencies=None, lo
         if re.search(r'\.tar(?:\..*)?$|\.(?:tgz|tbz2?|txz|tzst|zip|7z|rar)$', path.name, re.I):
             require(path.relative_to(root).as_posix() in allowed, "extra historical archive")
     saved = c._json(root / INTENT, 32 * 1024**2) if (root / INTENT).exists() else None
+    created_publication = None
+    if saved is not None:
+        saved = dict(saved)
+        created_publication = saved.pop('createdPublicationLock', None)
+        if created_publication is not None:
+            require(type(created_publication) is list and len(created_publication) == 4
+                    and all(type(value) is int and value >= 0 for value in created_publication),
+                    'invalid historical publication lock')
+            require(lock_identity['.publication.lock'] is not None and
+                    publication_identity((root / '.publication.lock').lstat()) == created_publication,
+                    'historical publication lock changed')
     rows = saved['workingFiles'] if saved is not None else sorted(candidates.values())
     require(len({r[0] for r in rows}) == len(rows) and all(candidates.get(r[0]) == r for r in rows if r[0] in candidates)
             and set(candidates) <= {r[0] for r in rows}, "historical working inventory changed")
@@ -756,6 +818,8 @@ def native(root, engine, proofs, authority, expected=None, dependencies=None, lo
     require(saved is None or saved == plan, "different historical working intent")
     done = c._json(root / DONE, 32 * 1024**2) if (root / DONE).exists() else None
     require(done is None or done == dict(plan, state='complete') and not candidates, "historical completion changed")
+    require(saved is None or lock_identity['.publication.lock'] is not None,
+            'historical publication lock replay missing')
     if expected is None:
         return plan
     require(SHA.fullmatch(expected) and expected == plan['plan'], "historical preview changed")
@@ -775,29 +839,84 @@ def native(root, engine, proofs, authority, expected=None, dependencies=None, lo
         require(type(lease_until) in (float, int) and 0 < lease_until < float('inf'), 'invalid historical commit lease')
         commit_until = min(commit_until, lease_until)
     deadline = min(deadline, commit_until)
-    check_locks()
-    require(time.monotonic() < deadline, 'historical proof deadline')
-    def unchanged(name):
-        st = (root / name).lstat()
-        require((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink) == identities[name],
-                'historical working field changed')
-    for name in sorted(candidates):
-        unchanged(name)
-    if saved is None:
-        _atomic_create_json(root / INTENT, plan)
-    for name in sorted(candidates):
+    publication_fd = None
+    try:
+        if lock_identity['.publication.lock'] is None:
+            publication = root / '.publication.lock'
+            try:
+                publication_fd = os.open(publication,
+                                         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                require(False, 'historical publication lock race')
+            created_publication = publication_identity(os.fstat(publication_fd))
+            require(created_publication[0] == root.stat().st_dev, 'historical publication lock changed')
+            os.fsync(publication_fd)
+            fcntl.flock(publication_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_identity['.publication.lock'] = created_publication
+            sync_directory(root)
+        check_locks()
         require(time.monotonic() < deadline, 'historical proof deadline')
-        unchanged(name)
-        (root / name).unlink()
-    for parent in {str((root / name).parent) for name in candidates}:
-        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    if done is None:
-        _atomic_create_json(root / DONE, dict(plan, state='complete'))
-    return plan
+        def unchanged(name):
+            st = (root / name).lstat()
+            require((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink) == identities[name],
+                    'historical working field changed')
+        for name in sorted(candidates):
+            unchanged(name)
+        if saved is None:
+            journal = dict(plan)
+            if created_publication is not None:
+                journal['createdPublicationLock'] = created_publication
+            _atomic_create_json(root / INTENT, journal)
+        for name in sorted(candidates):
+            require(time.monotonic() < deadline, 'historical proof deadline')
+            unchanged(name)
+            (root / name).unlink()
+        for parent in {str((root / name).parent) for name in candidates}:
+            sync_directory(parent)
+        if done is None:
+            _atomic_create_json(root / DONE, dict(plan, state='complete'))
+        return plan
+    finally:
+        if publication_fd is not None:
+            os.close(publication_fd)
+
+
+NATIVE_ERROR_CODES = frozenset({
+    'execution_lock_changed', 'historical_proof_rejected', 'lock_busy', 'missing_path',
+    'native_proof_refused', 'native_timeout', 'permission_denied', 'proof_deadline',
+    'proof_interrupted', 'publication_lock_changed', 'publication_lock_race',
+    'verifier_changed', 'verifier_unavailable',
+})
+
+
+def native_error_code(error):
+    reason = str(error).lower()
+    if isinstance(error, BlockingIOError):
+        return 'lock_busy'
+    if isinstance(error, FileNotFoundError):
+        return 'missing_path'
+    if isinstance(error, PermissionError):
+        return 'permission_denied'
+    if isinstance(error, TimeoutError):
+        return 'native_timeout'
+    if 'publication lock race' in reason:
+        return 'publication_lock_race'
+    if 'publication lock' in reason:
+        return 'publication_lock_changed'
+    if 'execution lock' in reason:
+        return 'execution_lock_changed'
+    if 'deadline' in reason:
+        return 'proof_deadline'
+    if 'interrupted' in reason:
+        return 'proof_interrupted'
+    return 'native_proof_refused'
+
+
+def require_native_result(response):
+    if isinstance(response, dict) and response.get('op') == 'error':
+        code = response.get('code')
+        require(type(code) is str and code in NATIVE_ERROR_CODES, 'historical native proof failed')
+        raise ValueError('historical native ' + code)
 
 
 def remote(n, code, dependencies, pairs, hub, plans):
@@ -814,20 +933,48 @@ def remote(n, code, dependencies, pairs, hub, plans):
             require(job not in n['N']['in_use'](n['VOLUME']), 'historical execution in use')
             proofs = match(job, assignment, hub[job], worker[job])
             root, sub = n['position'](n['VOLUME'], job)
-            mount = subprocess.check_output(['docker','inspect','--format',
-                '{{range .Mounts}}{{if eq .Destination "/data/airfoilfoam"}}{{.Source}}{{end}}{{end}}',
-                'hz-solver2-worker-1'], text=True).strip()
-            require(mount == str(n['VOLUME']), 'historical worker volume changed')
+            try:
+                inspect_format = '{{.State.Running}}|{{range .Mounts}}{{if eq .Destination "' + RETENTION_MOUNT + '"}}'
+                inspect_format += '{{.Type}}|{{.Name}}|{{.Source}}|{{.RW}}{{end}}{{end}}'
+                mount = subprocess.check_output(['docker', 'inspect', '--format', inspect_format, RETENTION_CONTAINER],
+                    text=True).strip()
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError('historical native verifier_unavailable') from None
+            require(mount == f'true|volume|{RETENTION_VOLUME}|{n["VOLUME"]}|true',
+                    'historical sweeper volume changed')
             # The native child owns execute/publication locks itself. Losing
             # its observer cannot expose a still-running unlink to a writer.
             with n['N']['locked'](sub / '.submission.lock'):
                 require(n['N']['stable_read'](sub / '.submission-accepted.json', job)['state'] == 'accepted', 'acceptance missing')
                 require(n['N']['stable_read'](sub / '.submission-cancelled.json', job)['state'] == 'cancelled', 'cancellation missing')
                 authority = digest([BASIS, job, assignment, hub[job], worker[job], dependencies, hashlib.sha256(code.encode()).hexdigest()])
-                boot = """import json,sys
+                boot = """import hashlib,json,stat,sys
 from pathlib import Path
+q=json.loads(sys.stdin.readline())
+verifier_files=('__init__.py','closed_progressive_retention.py','evidence_runtime.py','evidence_store.py',
+ 'force_coefficient_files.py','retention.py','config.py')
+def verifier_error(code):
+ print(json.dumps({'op':'error','code':code}),flush=True)
+ raise SystemExit(1)
+try:
+ source_root=Path('/app/src')
+ package=source_root/'airfoilfoam'
+ if source_root.resolve(strict=True)!=source_root or not package.is_dir():verifier_error('verifier_unavailable')
+ if set(q.get('dependencies',{}))!=set(verifier_files):verifier_error('verifier_changed')
+ for name in verifier_files:
+  path=package/name
+  try:st=path.lstat()
+  except FileNotFoundError:verifier_error('verifier_unavailable')
+  if path.resolve(strict=True)!=path or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:verifier_error('verifier_changed')
+  if hashlib.sha256(path.read_bytes()).hexdigest()!=q['dependencies'][name]:verifier_error('verifier_changed')
+except SystemExit:
+ raise
+except FileNotFoundError:
+ verifier_error('verifier_unavailable')
+except Exception:
+ verifier_error('verifier_unavailable')
 sys.path.insert(0,'/app/src')
-q=json.loads(sys.stdin.readline());m={};exec(q['code'],m)
+m={};exec(q['code'],m)
 lease=[0]
 def guard(plan):
  started=m['time'].monotonic()
@@ -838,20 +985,29 @@ def guard(plan):
   0<reply['maxAgeSeconds']<=125,'historical commit lease missing')
  lease[0]=started+reply['maxAgeSeconds']
  return m['time'].monotonic()<lease[0]
-with m['native_barriers'](Path(q['root']),q['locks']):
- item=m['native'](Path(q['root']),q['engine'],q['proofs'],q['authority'],q['expected'],q['dependencies'],q['locks'],guard,guard_deadline=lambda:lease[0])
- print(json.dumps({'op':'result','result':item}),flush=True)
+try:
+ with m['native_barriers'](Path(q['root']),q['locks']):
+  item=m['native'](Path(q['root']),q['engine'],q['proofs'],q['authority'],q['expected'],q['dependencies'],q['locks'],guard,guard_deadline=lambda:lease[0])
+  print(json.dumps({'op':'result','result':item}),flush=True)
+except Exception as error:
+ print(json.dumps({'op':'error','code':m['native_error_code'](error)}),flush=True)
+ raise
 """
-                identities = {name: [st.st_dev, st.st_ino] for name in ('.execute.lock', '.publication.lock')
-                              for st in [(root / name).lstat()]}
+                execute = (root / '.execute.lock').lstat()
+                identities = {'.execute.lock': [execute.st_dev, execute.st_ino], '.publication.lock': None}
                 payload = dict(code=code, root='/data/airfoilfoam/jobs/' + job, engine=worker[job][0],
                                proofs=proofs, authority=authority, expected=plans[job] if plans is not None else None,
                                dependencies=dependencies, locks=identities)
-                cmd = ['docker', 'exec', '-i', 'hz-solver2-worker-1', 'python', '-IB', '-c', boot]
-                with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                cmd = ['docker', 'exec', '-i', '-w', '/app', RETENTION_CONTAINER, RETENTION_PYTHON, '-IB', '-c', boot]
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                except OSError:
+                    raise ValueError('historical native verifier_unavailable') from None
+                with proc:
                     try:
                         proc.stdin.write((encode(payload)+'\n').encode()); proc.stdin.flush()
                         response = read_line(proc.stdout, time.monotonic()+125)
+                        require_native_result(response)
                         native_challenge_at = time.monotonic()
                         authorized = False
                         if plans is not None:
@@ -860,7 +1016,7 @@ with m['native_barriers'](Path(q['root']),q['locks']):
                             auth = dict(job=job, assignment=assignment, paths=[r[0] for r in response['plan']['workingFiles']],
                                         hubAuthority=authority, epoch=n['N']['CURRENT'], generation=n['GENERATION'],
                                         promise=hub[job][2], solver=source['solver_id'], instance=source['source_instance_id'])
-                            auth_cmd = ['docker','exec','-i','-w','/app','hz-solver2-sweeper-1','node','--import','tsx','--input-type=module','-e',WORKER_AUTHORITY]
+                            auth_cmd = ['docker','exec','-i','-w','/app',RETENTION_CONTAINER,'node','--import','tsx','--input-type=module','-e',WORKER_AUTHORITY]
                             checked = subprocess.run(auth_cmd,input=encode(auth),text=True,stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL,timeout=60,check=True)
                             require(json.loads(checked.stdout) == dict(assignment=assignment,unreferenced=True), 'historical registered owner differs')
@@ -880,6 +1036,7 @@ with m['native_barriers'](Path(q['root']),q['locks']):
                                     maxAgeSeconds=min(125, max_age)))+'\n').encode()); proc.stdin.flush()
                                 authorized = True
                                 response = read_line(proc.stdout, active_query.deadline)
+                                require_native_result(response)
                                 require(response['op'] == 'result', 'historical native result missing')
                                 item = response['result']
                                 require(proc.wait(timeout=2) == 0, 'historical native verification failed')
