@@ -6845,7 +6845,7 @@ def test_worker_retirement_legacy_rans_holds_old_roots_without_a_publication_loc
 
 @pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 8}], indirect=True)
 @pytest.mark.parametrize("fault", ["original", "initializer", "unknown-dictionary", "scaled", "missing-attempt",
-    "failed-attempt", "false-urans", "missing-read", "missing-original-receipt", "science", "owner", "stale-read",
+    "failed-attempt", "stalled-attempt", "unsteady-attempt", "error-attempt", "false-urans", "missing-read", "missing-original-receipt", "science", "owner", "stale-read",
     "duplicate-point-aoa", "duplicate-attempt-aoa", "missing-point-record", "missing-attempt-record",
     "nonfinite-aoa", "wrong-aoa-type", "point-attempt-aoa-differ", "point-attempt-field-differ", "invalid-record-type"])
 def test_worker_retirement_legacy_rans_holds_every_unverified_survivor(worker_retirement_job, fault):
@@ -6867,11 +6867,17 @@ def test_worker_retirement_legacy_rans_holds_every_unverified_survivor(worker_re
     elif fault in {"missing-attempt", "missing-read", "missing-original-receipt"}:
         packet[{"missing-attempt": "manifests", "missing-read": "readbacks",
                 "missing-original-receipt": "originalMedia"}[fault]].pop()
-    elif fault in {"failed-attempt", "false-urans"}:
+    elif fault in {"failed-attempt", "stalled-attempt", "unsteady-attempt", "error-attempt", "false-urans"}:
         path = state.root / "result.json"
         value = json.loads(path.read_bytes())
         point = value["polars"][0]["attempts"][-1]
-        point.update(converged=False, error="retained failed attempt") if fault == "failed-attempt" else point.update(method_key="openfoam.urans")
+        point.update({
+            "failed-attempt": {"converged": False, "error": "retained failed attempt"},
+            "stalled-attempt": {"stalled": True},
+            "unsteady-attempt": {"unsteady": True},
+            "error-attempt": {"error": "retained solver failure"},
+            "false-urans": {"method_key": "openfoam.urans"},
+        }[fault])
         value["polars"][0]["points"] = value["polars"][0]["attempts"]
         _write_json(path, value)
     elif fault == "science":
