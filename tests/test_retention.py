@@ -13208,7 +13208,7 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
     # identity result, but its authenticated zero-work report is held out of
     # release so preview output never claims a deletion.
     no_start_scope = [dict(row) for row in p["scope"]]
-    no_start = no_start_scope[-1]
+    no_start = no_start_scope[-2]
     no_start["completed_cases"] = 0
     report = {
         "version": "1", "executionId": no_start["id"], "sequence": "1",
