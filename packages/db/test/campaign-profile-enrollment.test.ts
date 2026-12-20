@@ -3490,8 +3490,10 @@ describe("progressive durable stage transitions", () => {
   async function noStartGapFixture(runtimeSeconds: number | null, wrongTarget = false) {
     const fixture = await fitFixture(2, false, [0]);
     const lease = fixture.leases[0]!;
+    const request = fixture.composed.request;
+    const allocation = { chord: request.chord_lengths![0]!, speed: request.speeds![0]!,
+      aoa_deg: lease.alpha, limit_seconds: request.resources!.case_solver_budget_seconds! };
     if (runtimeSeconds !== null) {
-      const allocation = fixture.composed.request.resources!.case_solver_allocations![0]!;
       expect(await recordProgressiveCfdRuntimeProgress(db, {
         simJobId: fixture.composed.jobId, engineJobId: fixture.engineJobId,
         progress: { version: 1, job_id: fixture.engineJobId,
@@ -3548,7 +3550,7 @@ describe("progressive durable stage transitions", () => {
     await db.execute(sql`UPDATE progressive_cfd_units SET state = 'pending',
       error = 'stored RANS diagnosis; bounded immutable URANS recovery admitted'
       WHERE id = ${lease.id}::uuid`);
-    return { fixture, lease, evidence, firstNoStart, secondNoStart };
+    return { fixture, lease, evidence, firstNoStart, secondNoStart, allocation };
   }
 
   it.each([null, 0, 45, 60])("caps repeated never-started submissions with a stranded FAST gap operator (parent runtime %s)", async runtimeSeconds => {
@@ -3610,7 +3612,7 @@ describe("progressive durable stage transitions", () => {
     "runtime-allocation", "runtime-after-stop", "no-start-work", "no-start-runtime", "no-start-running",
     "no-start-evidence", "no-start-artifact",
     "three-no-starts"] as const)("caps repeated never-started submissions: refuses %s without mutation", async fault => {
-    const { fixture, lease, evidence, firstNoStart } = await noStartGapFixture(45, fault === "target");
+    const { fixture, lease, evidence, firstNoStart, allocation } = await noStartGapFixture(45, fault === "target");
     if (fault === "three-no-starts") {
       await addNeverStartedAttemptHistory(fixture, lease);
       await db.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id=${lease.id}::uuid`);
@@ -3647,7 +3649,6 @@ describe("progressive durable stage transitions", () => {
         await tx.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=1 WHERE token=${firstNoStart.token}::uuid`);
         await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=61 WHERE id=${lease.id}::uuid`);
       } else if (fault === "no-start-runtime" || fault === "no-start-running") {
-        const allocation = fixture.composed.request.resources!.case_solver_allocations![0]!;
         const seconds = fault === "no-start-runtime" ? 1 : 0;
         const running = fault === "no-start-running";
         const observation = { job_id: firstNoStart.jobId, observed_at: new Date(0).toISOString(),
