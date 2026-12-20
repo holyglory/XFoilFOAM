@@ -4550,6 +4550,12 @@ export const simJobs = pgTable(
     recentlyIngestedIdx: index("sim_jobs_recent_media_ingestion_idx")
       .on(t.ingestedAt, t.id)
       .where(sql`${t.ingestedAt} IS NOT NULL`),
+    closedProgressiveFirstAttemptIdx: index("sim_jobs_closed_progressive_first_attempt_idx")
+      .on(t.ingestedAt, t.id)
+      .where(sql`${t.strippedAt} IS NULL AND ${t.ingestedAt} IS NOT NULL
+        AND ${t.engineJobId} = ${t.id}::text
+        AND ${t.requestPayload} ? 'remoteProgressiveExecution'
+        AND NOT (coalesce(${t.stripReport}, '{}'::jsonb) ?| ARRAY['closedProgressiveFiles', 'closedProgressiveScan'])`),
     directTerminalRetentionIdx: index("sim_jobs_direct_terminal_retention_idx")
       .on(sql`COALESCE(${t.finishedAt}, ${t.ingestedAt}, ${t.updatedAt}, ${t.createdAt})`, t.id)
       .where(sql`${t.status} IN ('done', 'failed', 'cancelled')
@@ -4632,6 +4638,8 @@ export const sweeperState = pgTable(
   {
     id: integer("id").primaryKey().default(1),
     closedProgressiveRetentionAfterId: uuid("closed_progressive_retention_after_id"),
+    closedProgressiveRetentionPreferFirstAttempt: boolean("closed_progressive_retention_prefer_first_attempt")
+      .notNull().default(true),
     enabled: boolean("enabled").notNull().default(false),
     // 0 = auto: derive concurrent polar-job admission from the worker token
     // budget (or the visible cpuSlots cap). A positive value is an explicit
@@ -9610,6 +9618,9 @@ export const progressiveWorkerArchiveReclaims = pgTable(
     due: index("progressive_worker_archive_reclaims_due_idx")
       .on(table.retryAfter)
       .where(sql`${table.completedAt} IS NULL`),
+    completedOwner: index("progressive_worker_archive_reclaims_completed_owner_idx")
+      .on(table.simJobId)
+      .where(sql`${table.completedAt} IS NOT NULL`),
   }),
 );
 

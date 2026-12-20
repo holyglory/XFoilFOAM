@@ -103,6 +103,30 @@ export function prepareRecentMediaIngestionIndex(sql: Sql) {
   ]);
 }
 
+// Match PostgreSQL's deparsed predicate, shared by online preparation and the
+// bounded selector. These keys describe untried work, never preservation proof.
+export const CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE =
+  `((stripped_at IS NULL) AND ("ingestedAt" IS NOT NULL) AND (engine_job_id = (id)::text) AND ` +
+  `(request_payload ? 'remoteProgressiveExecution'::text) AND ` +
+  `(NOT (COALESCE(strip_report, '{}'::jsonb) ?| ARRAY['closedProgressiveFiles'::text, 'closedProgressiveScan'::text])))`;
+
+export function prepareClosedProgressiveFirstAttemptIndexes(sql: Sql) {
+  return preparePartialIndexes(sql, 268, [
+    {
+      table: "sim_jobs",
+      name: "sim_jobs_closed_progressive_first_attempt_idx",
+      columns: ["ingestedAt", "id"],
+      predicate: CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE,
+    },
+    {
+      table: "progressive_worker_archive_reclaims",
+      name: "progressive_worker_archive_reclaims_completed_owner_idx",
+      columns: ["sim_job_id"],
+      predicate: "(completed_at IS NOT NULL)",
+    },
+  ]);
+}
+
 export function prepareRetentionDirectoryIndexes(sql: Sql) {
   return preparePartialIndexes(sql, 252, [
     {
