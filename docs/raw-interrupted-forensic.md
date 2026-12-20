@@ -2,7 +2,9 @@
 
 `scripts/deploy/raw_interrupted_forensic.py` is an operator library.
 `scripts/deploy/raw_interrupted_operator.py` is its private manual trusted caller.
-Neither adds a source-discovery endpoint, database writer, automation or cleanup operation.
+The capture/copy/restore path adds no source-discovery endpoint, database writer,
+automation or cleanup operation. The separately invoked Hub acknowledgement
+below writes only an immutable private custody anchor.
 It preserves original bytes in a separately named `.raw-forensic.tar.gz` outer
 envelope. It does not produce a canonical solver archive or migration 0263
 package. Neither the envelope nor its receipt authorizes results, claims,
@@ -238,7 +240,7 @@ The tests use synthetic trees, actual installed verifier functions against
 isolated governed PostgreSQL schemas, and a fake private bucket. No test makes
 live calls. Run the existing `progressive-archive-reclaim/native-reclaim`
 Coordinator check from the assigned worktree. Live use and any later DB
-acknowledgement/retirement remain separately authorized owner operations. Keep
+acknowledgement and retirement remain separately authorized owner operations. Keep
 source custody until that separate workflow proves it can safely release it.
 
 The native adapter imports `get_settings`, `PolarRequest`, `JobStore` and
@@ -323,3 +325,86 @@ contents and request details never pass through these diagnostics. Failed
 startup/eligibility/transfer still grants no receipt, cloud custody, publication
 or cleanup authority. Use a new reviewed operation directory after a failed
 review; do not overwrite partial artifacts or bypass a refusal.
+
+## Separate manual Hub acknowledgement (0267)
+
+`raw_interrupted_ack.py` and `raw-interrupted-ack.mjs` extend the same private
+driver with three explicit actions. Migration 0267 must already be applied on
+Hub. No route, principal, credential, grant or unattended task is added. This
+follows `security-assumptions.md`: a closed promise stays closed; custody does
+not publish science; credentials stay on their hosts; deletion needs its own
+exact acknowledgement and fresh restore. These rows grant **no deletion,
+registration into solver evidence, replay, scheduling or publication authority**.
+They do not satisfy a retirement gate or change any existing cleanup path.
+
+All three actions require a clean, exact `--repository` / `--tool-revision`,
+independently reviewed current `--servers` / `--servers-sha256`, and an owner-only
+`--operation-dir`. Explicit SHA inputs are lowercase SHA256; revisions are full
+40-character Git object IDs. Use the existing isolated Python invocation and
+the same SSH aliases, deployment/account/bucket checks and deadlines as above.
+
+| Action | Additional independent inputs | Effect |
+| --- | --- | --- |
+| `ack-review` | `--historical-tool-revision`, `--historical-servers`, `--historical-servers-sha256`, `--capture-operation-dir`, `--review-sha256`, `--capture-sha256`, `--cloud-sha256`, `--manual-restore-file`, `--manual-restore-sha256`, `--terminal-report`, `--terminal-sha256`, `--operation-id`, `--actor`, `--reason` | Fresh source/paired-reader checks and all-file GCS restore; creates private `ack-review.json`; no database or cloud write |
+| `acknowledge` | Same inputs, plus independent `--ack-review-sha256` and `--acknowledgement-sha256` | Repeats every check and inserts exactly one immutable Hub metadata row; writes private `acknowledgement.json` |
+| `restore-acknowledgement` | `--acknowledgement-id`, `--acknowledgement-sha256` | Reads that exact Hub anchor and all three pinned Google generations into a new private Hub restore directory; no HZ contact or old operation files required |
+
+`--manual-restore-file` accepts only the existing `restore-<32 lowercase hex>.json`
+basename. Operator ID is an independently chosen UUID; actor and reason are
+bounded printable accountability metadata, never credentials or force history.
+The acknowledgement SHA is the hash of the preview's canonical `anchors` bytes,
+separate from the hash of `ack-review.json`. Review the complete preview and pin
+both before the explicit insertion action. An exact retry returns the same row;
+a changed scope/document or reused archive generation refuses. UPDATE, DELETE
+and TRUNCATE are rejected. Raw inventory, terminal payload, request and force
+history never enter PostgreSQL: only the bounded scope, identities, immutable
+Google references, reader/source hashes and complete-restore proof hashes do.
+
+The historical tool package is reconstructed from independently pinned Git
+objects, including its original file layout and per-server Node/engine source
+manifests. Its package SHA must equal the original reviewed capture. Both the
+actual historical signed-reader functions and the independently pinned installed
+current reader recheck both databases. Historical dependencies come from those
+authenticated source bytes, with installed dependency versions/entries checked
+and fingerprinted; an unrelated environment-loading DB client is never supplied
+as a fake historical dependency. The bridge excludes only the two runtime/code
+fingerprint fields when comparing ownership. All signed assignment, campaign,
+current epoch/generation, promise, ordered report, stop, result/points and selected
+unreported ownership must agree exactly. Captured, fresh historical and fresh
+current fingerprints remain separate anchors. Node deployments may differ;
+native engine identity, stopped namespace, submission records and source bytes
+must still equal the capture. Engine/source drift requires separate review.
+The historical reader also reconstructs the complete original job-owner digest
+with the captured hash context and requires exact equality. This comparison
+does not claim the old runtime is executing: both fresh runtime proofs are
+recorded independently. New or changed job metadata cannot hide behind a
+control-plane fingerprint change. Private frames retain their existing byte,
+depth and 65,536-node structural limits; oversized requests fail closed.
+
+An old manually completed v2 restore is provenance, not authority to insert a
+row. Both codec implementations freshly verify the capture seal, proof and
+compressed archive from exact generations, authenticating encoded and decoded
+lengths/hashes and every original file/link. Native source inventory is checked
+before and after this bulk work. All source/native locks are released during
+Google reads. Final rechecks use only the existing native locks, the HZ target
+row and bounded NOWAIT Hub target/owner rows, with five-second statement/idle
+limits; no SQL lock spans cloud or bulk file IO. No HZ file is written.
+
+Future registered restore requires the trusted Git objects plus current server
+and reader pins, the immutable row ID and its separately retained hash. It
+reconstructs scope/inventory only after authenticating the entire strictly
+bounded decompressed stream using the registered pins, then repeats both full
+restores. Recovered metadata is parsed from a regular no-follow file descriptor
+after rehashing the complete TAR, with its identity checked afterwards.
+Controller receipts, prior restore files and HZ case data may be absent.
+No latest-generation lookup or existing local copy supplies a missing proof.
+Absolute/internal mesh links remain original metadata and are never materialized
+or followed. For mixed completed/unfinished jobs, only the approved next angle
+and its mesh dependencies are catalogued; delivered attempts retain their normal
+identities and obligations. Whole-unreported custody creates no synthetic result.
+
+The existing governed `progressive-archive-reclaim` schema/native checks cover
+both selections with actual historical driver receipts, paired real PostgreSQL
+schemas and the current private bootstrap, fake generation-pinned Google objects,
+idempotent immutable insertion, and restore after the old workspaces disappear.
+No live operation, deployment or retirement is exercised by these checks.

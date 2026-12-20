@@ -204,14 +204,19 @@ async function readHistory(connection: DB, candidate: Candidate): Promise<Histor
   `)) as unknown as History[];
 }
 
+function isNeverStartedHistory(item: History): boolean {
+  const proof = item.proof;
+  return Boolean(
+    proof && typeof proof === "object" &&
+    (proof as { ownership_basis?: unknown }).ownership_basis === "never_started_cancellation_fence"
+  );
+}
+
 function parentTerminalForHistory(history: History[]): ParentTerminal | null {
   const recorded = history.filter(item => {
-    const proof = item.proof;
-    return !(
-      proof && typeof proof === "object" &&
-      (proof as { ownership_basis?: unknown }).ownership_basis === "never_started_cancellation_fence"
-    );
+    return !isNeverStartedHistory(item);
   });
+  if (recorded.length === 0 && history.length === 2 && history.every(isNeverStartedHistory)) return "failed";
   if (recorded.length !== 1) return null;
   const parent = recorded[0]!;
   if (parent.job_status === "failed" && parent.engine_state === "failed") return "failed";
@@ -236,7 +241,12 @@ function hasCompletedParentEvidence(
   );
 }
 
-function validateHistory(candidate: Candidate, history: History[], parentTerminal: ParentTerminal): boolean {
+function validateHistoryCore(
+  candidate: Candidate,
+  history: History[],
+  parentTerminal: ParentTerminal,
+  requireCompletedParentEvidence: boolean,
+): boolean {
   if (history.length !== candidate.attempts || history.length < 2 || history.length > 3) return false;
   const credited = history.reduce((sum, item) => sum + Number(item.active_seconds), 0);
   // Use the existing cancelled-runtime charge accounting bound; no new solver
@@ -303,12 +313,22 @@ function validateHistory(candidate: Candidate, history: History[], parentTermina
       } else if (proof.ownership_basis !== "recorded_execution_namespace" || item.outcome !== "failed" ||
           item.job_status !== (parentTerminal === "completed" ? "done" : "failed") ||
           item.engine_state !== parentTerminal ||
-          (parentTerminal === "completed" && !hasCompletedParentEvidence(item, authorization, runtime))) return false;
+          (requireCompletedParentEvidence && parentTerminal === "completed" &&
+            !hasCompletedParentEvidence(item, authorization, runtime))) return false;
     } catch {
       return false;
     }
   }
   return noStarts === 2;
+}
+
+/** V2 reuses this exact proof contract; V1 adds its own completed-parent gate. */
+function validateHistory(candidate: Candidate, history: History[], parentTerminal: "failed" | "completed" = "failed"): boolean {
+  return validateHistoryCore(candidate, history, parentTerminal, false);
+}
+
+function validateV1History(candidate: Candidate, history: History[], parentTerminal: ParentTerminal): boolean {
+  return validateHistoryCore(candidate, history, parentTerminal, true);
 }
 
 function validRecoveryPlans(
@@ -338,12 +358,13 @@ function validRecoveryPlans(
   );
 }
 
-async function hasProtectedState(connection: DB, candidate: Candidate): Promise<boolean> {
+async function hasProtectedState(connection: DB, candidate: Candidate, reviewedPlanId?: string): Promise<boolean> {
   const [flags] = (await connection.execute(sql`
     SELECT (
       EXISTS (SELECT 1 FROM progressive_cfd_recovery_claims claim
         JOIN progressive_cfd_attempts attempt ON attempt.token = claim.attempt_token
-        WHERE attempt.unit_id = ${candidate.id}::uuid)
+        WHERE attempt.unit_id = ${candidate.id}::uuid
+          ${reviewedPlanId ? sql`AND claim.recovery_plan_id <> ${reviewedPlanId}::uuid` : sql``})
       OR EXISTS (SELECT 1 FROM progressive_cfd_budget_extensions extension
         WHERE extension.unit_id = ${candidate.id}::uuid)
       OR EXISTS (SELECT 1 FROM progressive_publication_recoveries recovery
@@ -387,6 +408,11 @@ async function hasProtectedState(connection: DB, candidate: Candidate): Promise<
   `)) as unknown as ProtectionFlags[];
   return isTrue(flags?.protected);
 }
+
+/** Internal proof reuse. V1 uses the unchanged default failed-parent and
+ * all-claims-protected rules. The separate exhausted-claim operator must prove
+ * its exact plan and two claims before selecting either explicit exception. */
+export const fastNoStartGapProof = { asCandidate, readHistory, validateHistory, hasProtectedState };
 
 export type ProgressiveFastNoStartGapRecoveryInput = {
   campaignId: string;
@@ -505,7 +531,7 @@ export async function recoverProgressiveFastNoStartGaps(
         candidate.no_accepted_history_and_settled === true &&
         !protectedState &&
         parentTerminal !== null &&
-        validateHistory(candidate, history, parentTerminal) &&
+        validateV1History(candidate, history, parentTerminal) &&
         validRecoveryPlans(candidate, history, plansByUnit.get(candidate.id) ?? []);
       if (!valid) continue;
       eligible.push(candidate);

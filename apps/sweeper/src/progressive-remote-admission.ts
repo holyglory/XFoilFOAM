@@ -1,5 +1,6 @@
 import {
   chooseShortWork,
+  observedHeadroom,
   matchesShortWork,
   recordShortWorkOffer,
   shortWorkStillOwnsWholeGroup,
@@ -273,7 +274,13 @@ async function prepareRemoteDispatch(
       if (choice.kind === "wait")
         throw new RemoteProgressiveAdmissionWait(choice.reason);
       if (choice.kind === "prefer") attemptedWindow = choice.windowId;
+      // This is a preference, never a capacity permit. Keep scoped windows and
+      // missing/stale worker telemetry on their unchanged admission paths.
+      const observedFree = capacity === 96 && !solver.short_window_id
+        ? observedHeadroom(solver.metadata, new Date(String(solver.checked_at))) : null;
       const claimInput = {
+        ...(observedFree === 1 || observedFree === 2
+          ? { remoteSpareSlots: Math.min(available, observedFree) } : {}),
         ...(choice.kind === "prefer"
           ? { preferredWorkId: choice.plan.workId }
           : {}),

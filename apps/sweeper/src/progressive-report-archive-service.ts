@@ -50,8 +50,10 @@ type PutFile = (
   probe: Member,
 ) => Promise<ProgressiveReportArchiveIdentity>;
 const maxMembers = 128;
+const workerPageMembers = 8;
 const encodedByteTarget = 24 * 1024 * 1024;
 const restoredByteTarget = 128 * 1024 * 1024;
+const workerPageLogicalBytes = 32 * 1024 * 1024;
 
 interface Member {
   sequence: number;
@@ -129,7 +131,7 @@ function memberKeys(source: Source, executionId: string) {
     SELECT r.sequence,'report' AS kind FROM ${reportTable(source)} r
     WHERE r.sim_job_id=${executionId}::uuid AND r.archived_at IS NULL AND ${settledReport(source)}
     ${conflicts}
-  ) keys ORDER BY sequence, kind DESC LIMIT ${maxMembers}`;
+  ) keys ORDER BY sequence, kind DESC LIMIT ${source === "worker" ? workerPageMembers : maxMembers}`;
 }
 
 // Repeated snapshots usually differ only at the sequence or a status timestamp.
@@ -178,6 +180,8 @@ async function* archiveLines(
   let logicalBytes = 0;
   let encodedBytes = 0;
   let previous: string | undefined;
+  const logicalTarget = source === "worker" ? workerPageLogicalBytes : restoredByteTarget;
+  const memberTarget = source === "worker" ? workerPageMembers : maxMembers;
   const verifySource = cancelledReportSourceVerifier(executionId);
   for (const key of keys) {
     const sequence = Number(key.sequence);
@@ -202,6 +206,11 @@ async function* archiveLines(
     const signature = String(row.content_signature);
     if (key.sourceSignature !== undefined && key.sourceSignature !== signature)
       throw new Error("Cancelled report identity changed during preparation");
+    // Keep worker JSONL pages within the same bounded shape as the proven
+    // registered reader. A single member larger than the page budget remains
+    // a valid singleton so archival never creates a gap or drops data.
+    if (source === "worker" && logicalBytes > 0 && logicalBytes + bytes > logicalTarget)
+      break;
     let sourceList: string | undefined;
     if (key.inventorySignature !== undefined) {
       // Bound an individual member for the full product reader. Verify the
@@ -235,7 +244,7 @@ async function* archiveLines(
     previous = raw;
     logicalBytes += bytes;
     encodedBytes += Buffer.byteLength(line) + 1;
-    if (encodedBytes >= encodedByteTarget || logicalBytes >= restoredByteTarget)
+    if (members.length >= memberTarget || encodedBytes >= encodedByteTarget || logicalBytes >= logicalTarget)
       break;
   }
 }

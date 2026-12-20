@@ -155,7 +155,10 @@ it("releases exact stop receipts before replay and drains available ordered repo
     expect.arrayContaining(["stop", "progress", "admission"]),
   );
   expect(order.indexOf("stop")).toBeLessThan(order.indexOf("progress"));
-  expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledWith(scope.db, { automatic: true });
+  expect(reconcileProgressiveRemoteProgress).toHaveBeenCalledWith(scope.db, {
+    automatic: true,
+    signal: owner.signal,
+  });
   expect(order.filter((entry) => entry === "admission").length).toBeGreaterThan(
     0,
   );

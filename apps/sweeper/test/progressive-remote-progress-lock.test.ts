@@ -40,6 +40,7 @@ import { staleRemoteExecutionSql } from "../src/progressive-remote-reconciliatio
 import { selectPendingProgressiveRemoteReport } from "../src/progressive-remote-settlement";
 
 afterEach(() => vi.resetAllMocks());
+afterEach(() => vi.useRealTimers());
 
 it("wakes the exact settled job after commit without running classification under ownership locks", async () => {
   const native = await vi.importActual<typeof import("../src/progressive-remote-settlement")>("../src/progressive-remote-settlement");
@@ -187,6 +188,136 @@ it.each([false, true])("rotates failed closed-settlement polls without weakening
     ["report_apply_batch"],
     [historical ? "report_historical_settlement" : "report_terminal_settlement"],
   ]));
+});
+
+it("cancels the shared automatic live lane before selection on hub shutdown", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const executionId = "11111111-1111-4111-8111-111111111111";
+  const epochId = "22222222-2222-4222-8222-222222222222";
+  const scope = { epochId };
+  const envelope = { request: {}, scope };
+  hooks.verify.mockReturnValue(envelope);
+  let release!: () => void;
+  hooks.settle.mockImplementation(() => new Promise(resolve => {
+    release = () => resolve({ kind: "waiting", reason: "test shutdown" });
+  }));
+  const selection = vi
+    .fn()
+    .mockResolvedValueOnce([{ jit: "on" }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ sim_job_id: executionId, campaign_id: "campaign" }])
+    .mockResolvedValue([]);
+  const dialect = new PgDialect();
+  const apply = vi.fn(async (query: SQL) => {
+    const rendered = dialect.sqlToQuery(query);
+    const text = rendered.sql;
+    if (text.includes("FROM progressive_remote_dispatches"))
+      return [{ envelope, solver_id: "solver", promise_id: "promise", content_signature: "signature" }];
+    if (text.includes("FROM calculation_epochs")) return [{ id: epochId }];
+    if (text.includes("FROM sim_campaigns")) return [{ id: "campaign" }];
+    if (text.includes("FROM sim_jobs"))
+      return [{ engine_job_id: String(rendered.params[0] ?? executionId), status: "ingesting", engine_state: "completed", completed_cases: 0,
+        request_payload: { engineRequest: {}, progressive: scope } }];
+    return [];
+  });
+  const execute = vi
+    .fn()
+    .mockResolvedValueOnce([{ pending_reports: 0 }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValue([]);
+  const transaction = vi
+    .fn((run: (connection: DB) => Promise<unknown>) => run({ execute: apply } as unknown as DB))
+    .mockImplementationOnce((run) => run({ execute: selection } as unknown as DB));
+  const owner = new AbortController();
+  const running = reconcileProgressiveRemoteProgress(
+    { execute, transaction } as unknown as DB,
+    { automatic: true, signal: owner.signal },
+  );
+  for (let attempt = 0; attempt < 20 && !release; attempt += 1)
+    await new Promise<void>(resolve => setImmediate(resolve));
+  expect(hooks.settle).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(1);
+  owner.abort();
+  expect(vi.getTimerCount()).toBe(0);
+  release();
+  await expect(running).resolves.toMatchObject({ waiting: 1, errors: [] });
+  expect(hooks.phase.mock.calls).not.toContainEqual(["report_live_lane"]);
+});
+
+it("aborts an in-flight live report round without starting its next job", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const executionId = "11111111-1111-4111-8111-111111111111";
+  const liveExecutionId = "22222222-2222-4222-8222-222222222222";
+  const epochId = "33333333-3333-4333-8333-333333333333";
+  const scope = { epochId };
+  const envelope = { request: {}, scope };
+  hooks.verify.mockReturnValue(envelope);
+  let releaseSettlement!: () => void;
+  hooks.settle.mockImplementation(() => new Promise(resolve => {
+    releaseSettlement = () => resolve({ kind: "waiting", reason: "test applying abort" });
+  }));
+  const selection = vi
+    .fn()
+    .mockResolvedValueOnce([{ jit: "on" }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ sim_job_id: executionId, campaign_id: "campaign" }])
+    .mockResolvedValue([]);
+  let reportQuery = 0;
+  let releaseReport!: () => void;
+  let reportStarted!: () => void;
+  const reportBegan = new Promise<void>(resolve => { reportStarted = resolve; });
+  const dialect = new PgDialect();
+  const apply = vi.fn(async (query: SQL) => {
+    const rendered = dialect.sqlToQuery(query);
+    const text = rendered.sql;
+    if (text.includes("FROM progressive_remote_dispatches"))
+      return [{ envelope, solver_id: "solver", promise_id: "promise", content_signature: "signature" }];
+    if (text.includes("FROM calculation_epochs")) return [{ id: epochId }];
+    if (text.includes("FROM sim_campaigns")) return [{ id: "campaign" }];
+    if (text.includes("FROM sim_jobs"))
+      return [{ engine_job_id: String(rendered.params[0] ?? executionId), status: "ingesting", engine_state: "completed", completed_cases: 0,
+        request_payload: { engineRequest: {}, progressive: scope } }];
+    if (text.includes("FROM progressive_remote_reports report")) {
+      reportQuery += 1;
+      if (reportQuery === 2) {
+        reportStarted();
+        await new Promise<void>(resolve => { releaseReport = resolve; });
+      }
+    }
+    return [];
+  });
+  let reportSelectionQueries = 0;
+  const execute = vi.fn(async (query: SQL) => {
+    const text = dialect.sqlToQuery(query).sql;
+    if (text.includes("pending_reports")) return [{ pending_reports: 0 }];
+    if (text.includes("WITH report_state AS MATERIALIZED")) {
+      reportSelectionQueries += 1;
+      return reportSelectionQueries === 2
+        ? [{ sim_job_id: liveExecutionId, campaign_id: "live" }]
+        : [];
+    }
+    return [];
+  });
+  const transaction = vi
+    .fn((run: (connection: DB) => Promise<unknown>) => run({ execute: apply } as unknown as DB))
+    .mockImplementationOnce((run) => run({ execute: selection } as unknown as DB));
+  const owner = new AbortController();
+  const running = reconcileProgressiveRemoteProgress(
+    { execute, transaction } as unknown as DB,
+    { automatic: true, signal: owner.signal },
+  );
+  for (let attempt = 0; attempt < 20 && !releaseSettlement; attempt += 1)
+    await new Promise<void>(resolve => setImmediate(resolve));
+  expect(hooks.settle).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(15_000);
+  await reportBegan;
+  expect(reportQuery).toBe(2);
+  owner.abort();
+  releaseReport();
+  releaseSettlement();
+  await expect(running).resolves.toMatchObject({ waiting: 1, errors: [] });
+  expect(hooks.phase.mock.calls).toContainEqual(["report_live_lane"]);
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it("locks the campaign before the job when projecting an immutable remote report", async () => {

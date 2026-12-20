@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseCoordinates } from "@aerodb/core";
@@ -26,6 +26,7 @@ import {
 } from "../src/progressive-remote-progress";
 
 const phaseDiagnostics = vi.hoisted(() => ({ phase: vi.fn() }));
+const settlementHooks = vi.hoisted(() => ({ settle: vi.fn() }));
 vi.mock("../src/progressive-phase-diagnostics", async (original) => {
   const actual = await original<typeof import("../src/progressive-phase-diagnostics")>();
   return {
@@ -36,7 +37,22 @@ vi.mock("../src/progressive-phase-diagnostics", async (original) => {
     },
   };
 });
+vi.mock("../src/progressive-remote-settlement", async (original) => ({
+  ...(await original<typeof import("../src/progressive-remote-settlement")>()),
+  settleProgressiveRemoteJob: settlementHooks.settle,
+}));
 afterEach(() => phaseDiagnostics.phase.mockClear());
+afterEach(() => settlementHooks.settle.mockReset());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
+beforeEach(() => {
+  settlementHooks.settle.mockResolvedValue({
+    kind: "waiting",
+    reason: "test fixture",
+  });
+});
 
 it("preserves report-only backpressure and raises drain pressure for overdue or numerous terminal jobs", () => {
   expect(
@@ -316,6 +332,167 @@ it("applies a bounded live report prefix through real storage", async () => {
       WHERE sim_job_id=${executionId}::uuid`)).toEqual([{ count: 0 }]);
     throw rollback;
   }).catch(error => { if (error !== rollback) throw error; });
+});
+
+it("applies a fresh same-campaign report while terminal settlement is still held", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  const rollback = new Error("rollback live report lane fixture");
+  let releaseSettlement!: (value: { kind: "settled"; counts: {
+    complete: number; retry: number; gaps: number; cancelled: number; waiting: number;
+  } }) => void;
+  let settlementStarted!: () => void;
+  const settlementPending = new Promise<{ kind: "settled"; counts: {
+    complete: number; retry: number; gaps: number; cancelled: number; waiting: number;
+  } }>(resolve => { releaseSettlement = resolve; });
+  const settlementBegun = new Promise<void>(resolve => { settlementStarted = resolve; });
+  const owner = new AbortController();
+  await classificationClient.db.transaction(async transaction => {
+    const db = transaction as unknown as DB;
+    const namespace = randomUUID();
+    const prefix = `live-lane-${namespace}`;
+    const mediumSlug = `${prefix}-air`;
+    await seedRuntimeProfiles(db);
+    await db.insert(mediums).values({
+      slug: mediumSlug, name: `${prefix} air`, phase: "gas", density: 1.225,
+      viscosityModel: "constant", constantDynamicViscosity: 1.8375e-5,
+      dynamicViscosity: 1.8375e-5, kinematicViscosity: 1.5e-5, speedOfSound: 340.3,
+    });
+    const [category] = await db.insert(categories).values({
+      slug: prefix, name: prefix, path: prefix, depth: 0,
+    }).returning();
+    const geometry = parseCoordinates(readFileSync(
+      new URL("../../../packages/db/seed/selig-database/ag24.dat", import.meta.url), "utf8",
+    ));
+    const [airfoil] = await db.insert(airfoils).values({
+      slug: prefix, name: `${prefix} AG24`, categoryId: category.id,
+      points: geometry.points, pointFormat: geometry.format, source: "selig-database",
+    }).returning();
+    const setup = await createMinimalSolverFixture(db, prefix, mediumSlug);
+    const [epoch] = await db.execute(sql`SELECT id FROM calculation_epochs WHERE current LIMIT 1`);
+    if (!epoch) throw new Error("Live report lane requires the current calculation epoch");
+    const campaignId = randomUUID();
+    await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,status)
+      VALUES(${campaignId}::uuid,${namespace},'Live report lane fixture',${namespace},'active')`);
+
+    const makeExecution = async (status: "ingesting" | "running", engineState: "completed" | "running") => {
+      const executionId = randomUUID();
+      const solverId = randomUUID();
+      const promiseId = randomUUID();
+      const unit = { unitId: randomUUID(), token: randomUUID(), alpha: 0, activeBudgetSeconds: 900 };
+      const scope = {
+        executionContract: "progressive-cfd-v1" as const,
+        executionId, epochId: String(epoch.id), generationId: randomUUID(),
+        targetId: analysisContentHash({ namespace, executionId }),
+        stage: 3, recipeId: analysisContentHash({ revision: setup.revisionId }),
+        tokens: [unit.token], units: [unit],
+      };
+      const pool = `${prefix}-pool`;
+      const request = {
+        execution_id: executionId, airfoil: { name: String(airfoil.slug) },
+        chord_lengths: [0.987654], speeds: [19.876543], aoa: { angles: [unit.alpha] },
+        expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: pool,
+        expected_solver_budget_version: 2, expected_mesh_recovery_version: 3,
+        solver: { warm_start: true }, resources: { case_concurrency: 1, case_solver_budget_seconds: 900 },
+      };
+      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId, scope, request });
+      const runtime = {
+        ...OPENCFD_2606_ENGINE, build_id: pool,
+        application_source_sha256: analysisContentHash({ namespace }),
+      };
+      await db.execute(sql`INSERT INTO sim_jobs(id,airfoil_id,bc_ids,reference_chord_m,simulation_preset_revision_id,campaign_id,
+        engine_job_id,status,engine_state,total_cases,completed_cases,request_payload)
+        VALUES(${executionId}::uuid,${airfoil.id}::uuid,${JSON.stringify([setup.bcId])}::jsonb,0.987654,${setup.revisionId}::uuid,
+          ${campaignId}::uuid,${executionId},${status},${engineState},1,0,
+          ${JSON.stringify({ engineRequest: request, progressive: scope })}::jsonb)`);
+      await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name)
+        VALUES(${solverId}::uuid,${executionId},'Live report lane fixture')`);
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,status,"expiresAt")
+        VALUES(${promiseId}::uuid,${solverId}::uuid,${airfoil.id}::uuid,${setup.revisionId}::uuid,1,'active',clock_timestamp()+interval '1 hour')`);
+      await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+        VALUES(${executionId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+      const report = validateProgressiveRemoteReport({
+        version: 1, solverId, promiseId, executionId, assignmentSignature: envelope.contentSignature, sequence: 1,
+        status: {
+          job_id: executionId, state: "running", total_cases: 1, completed_cases: 0, engine: runtime,
+          solver_budget_progress: {
+            version: 1, job_id: executionId, observed_at: "2026-12-18T19:00:00Z", cases: [],
+          },
+        },
+        result: { job_id: executionId, state: "running", engine: runtime, execution_pool: pool, polars: [] },
+        stopProof: null,
+      }, envelope).report;
+      return { executionId, solverId, promiseId, report };
+    };
+
+    const terminal = await makeExecution("ingesting", "completed");
+    settlementHooks.settle.mockImplementation(async (_db, executionId) => {
+      if (String(executionId) !== terminal.executionId)
+        return { kind: "waiting", reason: "unscoped test callback" };
+      settlementStarted();
+      return settlementPending;
+    });
+    const runningJobs: Array<Awaited<ReturnType<typeof makeExecution>>> = [];
+    for (let index = 0; index < 7; index += 1)
+      runningJobs.push(await makeExecution("running", "running"));
+    const reconciliation = reconcileProgressiveRemoteProgress(db, {
+      automatic: true,
+      signal: owner.signal,
+    });
+    await settlementBegun;
+    const settlementCallsBeforeLane = settlementHooks.settle.mock.calls.length;
+    expect(settlementCallsBeforeLane).toBeGreaterThan(0);
+    expect(settlementHooks.settle.mock.calls.map(call => String(call[1])))
+      .toEqual([terminal.executionId]);
+    expect(vi.getTimerCount()).toBe(1);
+    for (const running of runningJobs)
+      await storeProgressiveRemoteReport(db, {
+        executionId: running.executionId,
+        solverId: running.solverId,
+        promiseId: running.promiseId,
+        report: running.report,
+      });
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    let appliedCount = 0;
+    for (let attempt = 0; attempt < 500 && appliedCount < 6; attempt += 1) {
+      const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
+        FROM progressive_remote_progress_receipts
+        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
+      appliedCount = Number(receipt?.count ?? 0);
+      if (appliedCount < 6) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect(appliedCount).toBe(6);
+    const receipts = await db.execute(sql`SELECT sim_job_id::text AS sim_job_id, sequence::integer AS sequence
+      FROM progressive_remote_progress_receipts
+      WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})
+      ORDER BY sim_job_id`);
+    expect(receipts).toHaveLength(6);
+    expect(new Set(receipts.map(receipt => String(receipt.sim_job_id))).size).toBe(6);
+    expect(receipts.every(receipt => Number(receipt.sequence) === 1)).toBe(true);
+    expect(settlementHooks.settle).toHaveBeenCalledTimes(settlementCallsBeforeLane);
+    for (let attempt = 0; attempt < 500 && vi.getTimerCount() === 0; attempt += 1)
+      await new Promise<void>(resolve => setImmediate(resolve));
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    for (let attempt = 0; attempt < 500 && appliedCount < 7; attempt += 1) {
+      const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
+        FROM progressive_remote_progress_receipts
+        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
+      appliedCount = Number(receipt?.count ?? 0);
+      if (appliedCount < 7) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect(appliedCount).toBe(7);
+
+    releaseSettlement({ kind: "settled", counts: { complete: 0, retry: 0, gaps: 0, cancelled: 0, waiting: 0 } });
+    const receipt = await reconciliation;
+    expect(receipt.settled).toBe(1);
+    expect(receipt.errors).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    throw rollback;
+  }).catch(error => { if (error !== rollback) throw error; });
+  owner.abort();
 });
 
 it("classifies a healthy settled precise job through the native verifier after a broken candidate, retaining both raw attempts", async () => {

@@ -29,6 +29,7 @@ export * from "./progressive-cfd-numerical-recovery";
 export * from "./progressive-cfd-stages";
 export * from "./progressive-cfd-recovery";
 export * from "./progressive-fast-no-start-gap-recovery";
+export * from "./progressive-fast-exhausted-claims";
 export * from "./progressive-remote-execution";
 export * from "./registered-worker-archive-owner";
 export * from "./progressive-remote-dispatch";

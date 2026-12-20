@@ -334,7 +334,7 @@ function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function observedHeadroom(metadata: unknown, checkedAt: Date): number | null {
+export function observedHeadroom(metadata: unknown, checkedAt: Date): number | null {
   if (!object(metadata) || !object(metadata.health)) return null;
   const health = metadata.health;
   if (

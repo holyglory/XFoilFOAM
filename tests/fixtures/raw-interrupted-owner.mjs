@@ -1,13 +1,14 @@
 // Governed private PostgreSQL journey. Production verifier functions are used
 // unchanged; every schema, assignment, account and byte is synthetic.
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { inspectOwner, lockedOwner, cloudBinding, compareOwners, OwnerRefusal, OWNER_FAILURE_REASONS } from "../../scripts/deploy/raw-interrupted-owner.mjs";
 import { canonical, parseFrame, PrivateFrames } from "../../scripts/deploy/hz-held-node.mjs";
+import * as custody from "../../scripts/deploy/raw-interrupted-ack.mjs";
 const root = resolve(import.meta.dirname, "../..");
 const require = createRequire(root + "/packages/db/package.json");
 const postgres = require("postgres"), { drizzle } = require("drizzle-orm/postgres-js"), { sql } = require("drizzle-orm");
@@ -19,15 +20,23 @@ const { OPENCFD_2606_ENGINE } = require("../engine-client/src/engine-identity.ts
 const { REMOTE_HUB_SYNC_PATH } = require("@aerodb/core");
 const hubBase = "https://hub.example.org" + REMOTE_HUB_SYNC_PATH;
 const input = JSON.parse(readFileSync(0, "utf8"));
+assert.ok(process.env.DEVCOORDINATOR_RUN_ID);
 const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = randomUUID(), plan = randomUUID(), other = randomUUID();
 // Cross both decimal boundaries in the real PostgreSQL reader: an unqualified
 // ORDER BY sequence can bind the text projection and sort 1,10,100,...,2.
 b.stop.sequence = 111;
 const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
-const geometryRows = readFileSync(root + "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat", "utf8")
+// The end-to-end private protocol uses an existing compact trusted seed, like
+// actual submitted requests. Keep the 12k-point benchmark in the original DB
+// tests: duplicating it in paired/six-owner frames exceeds their unchanged
+// 65,536-node structural cap before any custody operation can run.
+const geometryPath = input.persistent ? "/packages/db/seed/selig-database/n0012.dat"
+  : "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat";
+const dimensions = input.persistent ? 2 : 3;
+const geometryRows = readFileSync(root + geometryPath, "utf8")
   .trim().split(/\r?\n/).map(line => line.trim().split(/\s+/).map(Number))
-  .filter(row => row.length === 3 && row.every(Number.isFinite));
-assert.ok(geometryRows.length > 10 && geometryRows.every(row => row[2] === 0));
+  .filter(row => row.length === dimensions && row.every(Number.isFinite));
+assert.ok(geometryRows.length > 10 && (dimensions === 2 || geometryRows.every(row => row[2] === 0)));
 const geometry = geometryRows.map(row => row.slice(0, 2).map(value => Object.is(value, -0) ? 0 : value));
 const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
   expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
@@ -71,8 +80,8 @@ try {
         campaign_id uuid,parent_job_id uuid,request_payload jsonb);
       CREATE TABLE sync_api_settings (id int,instance_id uuid,remote_solver_registered_id uuid,
         remote_solver_enabled bool,upstream_base_url text,remote_solver_auth_token text);
-      CREATE TABLE sync_sweep_promises (id uuid,status text,registered_solver_id uuid,source_instance_id text,source_base_url text);
-      CREATE TABLE registered_remote_solvers (id uuid,instance_id text,revoked_at timestamptz);
+      CREATE TABLE sync_sweep_promises (id uuid PRIMARY KEY,status text,registered_solver_id uuid,source_instance_id text,source_base_url text);
+      CREATE TABLE registered_remote_solvers (id uuid PRIMARY KEY,instance_id text,revoked_at timestamptz);
       CREATE TABLE progressive_worker_submission_intents (sim_job_id uuid,assignment_signature text,"authorization" jsonb);
       CREATE TABLE progressive_remote_dispatches (sim_job_id uuid,promise_id uuid,solver_id uuid,content_signature text,envelope jsonb);
       CREATE TABLE progressive_worker_reports (sim_job_id uuid,sequence bigint,content_signature text,assignment_signature text,acknowledged_at timestamptz);
@@ -93,9 +102,9 @@ try {
       CREATE TABLE progressive_remote_report_sources (sim_job_id uuid,point_content_signature text);
     `);
     if (role === "hub") {
-      await client.unsafe(`CREATE TABLE calculation_epochs (id uuid,"current" boolean);
-        CREATE TABLE sim_campaigns (id uuid,status text,current_plan_revision_id uuid);
-        CREATE TABLE progressive_generations (id uuid,epoch_id uuid,campaign_id uuid,plan_revision_id uuid,status text)`);
+      await client.unsafe(`CREATE TABLE calculation_epochs (id uuid PRIMARY KEY,"current" boolean);
+        CREATE TABLE sim_campaigns (id uuid PRIMARY KEY,status text,current_plan_revision_id uuid);
+        CREATE TABLE progressive_generations (id uuid PRIMARY KEY,epoch_id uuid,campaign_id uuid,plan_revision_id uuid,status text)`);
       await db.execute(sql`INSERT INTO calculation_epochs VALUES (${b.epochId}::uuid,true)`);
       await db.execute(sql`INSERT INTO sim_campaigns VALUES (${campaign}::uuid,'active',${plan}::uuid)`);
       await db.execute(sql`INSERT INTO progressive_generations VALUES (${b.generationId}::uuid,${b.epochId}::uuid,
@@ -246,7 +255,7 @@ try {
       await assert.rejects(cloudBinding(db, request, deps));
       await db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=NULL`);
     }
-    peers.push({ request, proof });
+    peers.push({ request, proof, db, schema });
   }
   assert.equal(peers[0].proof.envelopeSha256, peers[1].proof.envelopeSha256);
   assert.deepEqual(peers[0].proof.points, peers[1].proof.points);
@@ -259,9 +268,101 @@ try {
   const foreignCampaign = { ...peers[0].proof, localCampaignId: other };
   assert.throws(() => compareOwners(foreignCampaign, peers[1].proof));
   assert.throws(() => compareOwners({ ...peers[0].proof, campaignOwner: peers[1].proof.campaignOwner }, peers[1].proof));
-  process.stdout.write(JSON.stringify({ scope, engineRequest, terminal, hub, owners: peers.map(peer => peer.proof) }));
+  if (input.acknowledgement || input.persistent) {
+    for (const peer of peers) {
+      const freshInput = { ...peer.request, nodeRuntimeSha256: "f".repeat(64) };
+      const changedRuntime = await inspectOwner(peer.db, freshInput, deps);
+      assert.notEqual(changedRuntime.ownerSha256, peer.proof.ownerSha256);
+      await custody.verifyCapturedOwner(peer.db, freshInput, peer.proof, { inspectOwner }, deps);
+      const [original] = await peer.db.execute(sql`SELECT request_payload FROM sim_jobs`);
+      try {
+        // This extra immutable job fact is deliberately outside semanticOwner.
+        // Changing the runtime must not conceal its change on either side.
+        await peer.db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload || '{"testOwnerMetadata":"changed"}'::jsonb`);
+        await assert.rejects(custody.verifyCapturedOwner(peer.db, freshInput, peer.proof, { inspectOwner }, deps));
+      } finally {
+        await peer.db.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify(original.request_payload)}::jsonb`);
+      }
+    }
+    const originals = peers.map(peer => peer.proof);
+    assert.match(custody.ownerBridge(originals, originals, originals), /^[a-f0-9]{64}$/);
+    for (const role of [0, 1]) {
+      const divergent = structuredClone(originals);
+      divergent[role].assignmentOwner.generationId = randomUUID();
+      assert.throws(() => custody.ownerBridge(originals, divergent, originals));
+    }
+    const peer = peers[1];
+    const migration = readFileSync(root + "/packages/db/migrations/0267_raw_interrupted_custody_acknowledgements.sql", "utf8")
+      .replaceAll("public.", `"${peer.schema}".`)
+      .replaceAll("search_path = pg_catalog, public", `search_path = pg_catalog, "${peer.schema}"`);
+    for (const statement of migration.split("--> statement-breakpoint")) await peer.db.execute(sql.raw(statement));
+    if (!input.persistent) {
+    const digest = value => createHash("sha256").update(value).digest("hex");
+    const scopeBytes = custody.canonical(scope), bindingBytes = custody.canonical(b), scopeSha = digest(scopeBytes);
+    const ownerPair = Object.fromEntries(peers.map(({ proof }) => [proof.role,
+      { ownerSha256: proof.ownerSha256, nodeRuntimeSha256: proof.nodeRuntimeSha256 }]));
+    const pins = Object.fromEntries(custody.PIN_FIELDS.map(key => [key, "1".repeat(64)]));
+    Object.assign(pins, { scopeSha256: scopeSha, bindingSha256: digest(bindingBytes), captureSha256: "3".repeat(64),
+      semanticOwnerSha256: custody.ownerBridge(peers.map(p => p.proof), peers.map(p => p.proof), peers.map(p => p.proof)),
+      hzSemanticSha256: digest(custody.canonical(custody.semanticOwner(peers[0].proof))),
+      hubSemanticSha256: digest(custody.canonical(custody.semanticOwner(peer.proof))) });
+    const reader = { revision: "1".repeat(40), packageSha256: pins.historicalPackageSha256,
+      ownerSha256: "1".repeat(64), rawSha256: "1".repeat(64), baseSha256: "1".repeat(64),
+      hzNodeRevision: "3".repeat(40), hubNodeRevision: "3".repeat(40), hzEngineRevision: "4".repeat(40), hubEngineRevision: "4".repeat(40) };
+    const object = (sha256, suffix, byteSize) => ({ bucket: "test-bucket", key:
+      "solver-evidence-forensic-held-hz/v1/raw-interrupted/v2/" + scopeSha + "/" + sha256 + suffix,
+      generation: "9007199254740993", sha256, byteSize, crc32c: "AAAAAA==" });
+    const doc = { schemaVersion: 1, purpose: custody.PURPOSE, hubInstanceId: hub,
+      scope: Buffer.from(scopeBytes).toString("base64"), binding: Buffer.from(bindingBytes).toString("base64"), pins,
+      objects: { archive: object("2".repeat(64), ".tar.gz", 100), proof: object("4".repeat(64), ".json", 100),
+        capture: object(pins.captureSha256, ".capture.json", 100) },
+      verification: { envelopeFormat: "raw-interrupted-ustar-gzip-v2", envelopeSha256: "2".repeat(64), envelopeBytes: 100,
+        streamSha256: "5".repeat(64), streamBytes: 10240, restoredFiles: 2, verifiedLinks: 0, dualReaderSha256: "6".repeat(64) },
+      readers: { historical: reader, current: { ...reader, revision: "2".repeat(40) } },
+      owners: { captured: ownerPair, historical: ownerPair, current: ownerPair },
+      operator: { operationId: randomUUID(), actor: "governed-fixture", reason: "private raw preservation" },
+      authorizesCleanup: false, authorizesPublication: false, authorizesReplay: false };
+    const pin = digest(custody.canonical(doc));
+    const registeredDeps = { ...deps, verifyCurrentOwner: async (tx, anchors) => {
+      const current = await inspectOwner(tx, peer.request, deps);
+      assert.equal(digest(custody.canonical(custody.semanticOwner(current))), anchors.pins.hubSemanticSha256);
+    } };
+    await peer.db.execute(sql`UPDATE calculation_epochs SET "current"=false`);
+    await assert.rejects(custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps));
+    await peer.db.execute(sql`UPDATE calculation_epochs SET "current"=true`);
+    // Exercise SQL itself, independently of the stricter private JS adapter.
+    // JSON null must never slip through a three-valued SQL regex predicate.
+    for (const path of [["owners", "historical", "hz", "ownerSha256"], ["readers", "current", "hzNodeRevision"],
+      ["verification", "streamSha256"], ["verification", "streamBytes"], ["operator", "operationId"],
+      ["objects", "capture", "bucket"]]) {
+      const bad = structuredClone(doc);
+      let target = bad;
+      for (const key of path.slice(0, -1)) target = target[key];
+      target[path.at(-1)] = null;
+      const body = custody.canonical(bad), b = scope.binding;
+      await assert.rejects(peer.db.execute(sql`INSERT INTO raw_interrupted_custody_acknowledgements
+        (sim_job_id,dispatch_epoch_id,dispatch_generation_id,promise_id,registered_solver_id,source_instance_id,
+          engine_job_id,scope_sha256,acknowledgement_sha256,anchors)
+        VALUES (${b.engineJobId}::uuid,${b.epochId}::uuid,${b.generationId}::uuid,${b.promiseId}::uuid,
+          ${b.registeredSolverId}::uuid,${b.sourceInstanceId},${b.engineJobId},${scopeSha},${digest(body)},${body})`));
+    }
+    const acknowledgement = await custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps);
+    assert.deepEqual(await custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps), acknowledgement);
+    assert.deepEqual(await custody.readAcknowledgement(peer.db, acknowledgement.id, pin, deps), acknowledgement);
+    const altered = structuredClone(doc); altered.operator.reason = "different immutable request";
+    await assert.rejects(custody.insertAcknowledgement(peer.db, altered, digest(custody.canonical(altered)), registeredDeps));
+    for (const statement of [sql`UPDATE raw_interrupted_custody_acknowledgements SET source_instance_id='changed'`,
+      sql`DELETE FROM raw_interrupted_custody_acknowledgements`, sql`TRUNCATE raw_interrupted_custody_acknowledgements`])
+      await assert.rejects(peer.db.execute(statement), /immutable/);
+    const [stored] = await peer.db.execute(sql`SELECT anchors FROM raw_interrupted_custody_acknowledgements`);
+    assert.equal(stored.anchors, custody.canonical(doc));
+    assert.ok(!stored.anchors.includes("solver_active_seconds") && !stored.anchors.includes("coordinates"));
+    }
+  }
+  process.stdout.write(JSON.stringify({ scope, engineRequest, terminal, hub, owners: peers.map(peer => peer.proof),
+    ...(input.persistent ? { fixtureSchemas: Object.fromEntries(peers.map(peer => [peer.request.role, peer.schema])) } : {}) }));
 } finally {
   await Promise.all(clients.map(client => client.end({ timeout: 2 })));
-  for (const schema of schemas) await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+  if (!input.persistent) for (const schema of schemas) await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
   await admin.end({ timeout: 2 });
 }

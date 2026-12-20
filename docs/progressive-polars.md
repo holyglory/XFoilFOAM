@@ -149,6 +149,31 @@ If either class has no eligible case, the other can take the turn immediately.
 Material recovery and checkpoint extensions keep their priority. A pinned
 short-work offer or a same-target batch fill does not consume this class turn.
 
+Registered workers with an effective CPU budget of exactly 96 may use fresh
+worker-reported headroom of one or two slots for a narrow steady preference.
+It applies only after the ordinary selector wins a subsonic-through-precise
+campaign's ordinary low-Mach precise class, and only when its winning unit is
+an untried, uncharged physical-time allocation with no explicit rank request.
+On the existing alternating completion-opportunity turn, a fitting untried
+`simpleFoam` or `rhoSimpleFoam` batch in that same generation may take its place.
+The resolved recovery recipe and time coordinate, original scheduling request,
+whole homogeneous launch, current epoch, ownership and all admission guards
+must match. Explicit rank requests are preserved; they must fit the vacancy.
+No FAST, retry, material, checkpoint or long-measured repair priority changes.
+
+The preference reuses the completion selector's 64-scope discovery and at most
+three exact probes, after either the bounded-prefix or full ordinary selector.
+Steady opportunities may contain one angle; the existing 512-angle discovery
+limit remains. Publication-recovery grants keep ordinary recovery selection.
+There is no new full scan, mutex, migration or numerical setting. The next ordinary
+precise turn retains ordinary selection, so a steady backlog cannot consume
+every transient opportunity. A bounded miss keeps ordinary completion/fallback
+behavior. Missing/stale headroom, three or more free slots, another effective
+worker budget, and scoped short-work windows retain their existing behavior.
+Steady work is not assumed to be short: existing budgets, deadlines, batch
+limits, barriers, capability checks and the final exact slot reservation remain
+authoritative. No existing assignment is resized or reclassified.
+
 Every current generation's low precise work must close successfully before a
 new high CFD claim is issued. A fast gap can advance into precise recovery; a
 precise gap keeps the high cohort waiting. In-flight, locked, deferred or

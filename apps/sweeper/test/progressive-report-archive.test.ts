@@ -368,7 +368,16 @@ describe.each<ArchiveSource>(["remote", "worker"])(
               executionId,
               cloud.putFile,
             ),
-          ).toBe(reports.length);
+          ).toBe(source === "worker" ? 8 : reports.length);
+          if (source === "worker")
+            expect(
+              await archiveProgressiveReportBatch(
+                db,
+                source,
+                executionId,
+                cloud.putFile,
+              ),
+            ).toBe(reports.length - 8);
           const { objects } = cloud;
           let delayMs = 0;
           const reads: number[] = [];
@@ -1807,6 +1816,57 @@ it("finds a warm hub execution beyond cold jobs and restores all members across 
       expect(after.result_attempts).toEqual(before.result_attempts);
     },
     { reportCount: 129, historyRepeats: 4 },
+  );
+}, 120_000);
+
+it("keeps worker JSONL pages bounded and continuous without duplicate members", async () => {
+  await withArchiveFixture(
+    client,
+    "worker",
+    async (fixture) => {
+      const cloud = cloudFixture();
+      expect(
+        await archiveProgressiveReportBatch(
+          fixture.db,
+          "worker",
+          fixture.executionId,
+          cloud.putFile,
+        ),
+      ).toBe(8);
+      expect(await storedMembers(fixture)).toHaveLength(8);
+      expect(
+        await archiveProgressiveReportBatch(
+          fixture.db,
+          "worker",
+          fixture.executionId,
+          cloud.putFile,
+        ),
+      ).toBe(2);
+
+      const members = await storedMembers(fixture);
+      expect(members.map((member) => member.sequence)).toEqual(
+        Array.from({ length: 10 }, (_, index) => index + 1),
+      );
+      expect(new Set(members.map((member) => member.sequence)).size).toBe(10);
+      const pages = new Map<string, typeof members>();
+      for (const member of members) {
+        const page = pages.get(member.objectKey) ?? [];
+        page.push(member);
+        pages.set(member.objectKey, page);
+      }
+      expect([...pages.values()].map((page) => page.length)).toEqual([8, 2]);
+      for (const page of pages.values()) {
+        expect(page[0]!.memberCount).toBe(page.length);
+        expect(page[0]!.firstSequence).toBe(page[0]!.sequence);
+        expect(page[0]!.lastSequence).toBe(page.at(-1)!.sequence);
+        expect(
+          page.reduce((total, member) => total + member.reportByteSize, 0),
+        ).toBeLessThanOrEqual(32 * 1024 * 1024);
+      }
+      expect(cloud.putFile).toHaveBeenCalledTimes(2);
+      await expectRoundtrip(fixture, cloud);
+    },
+    { reportCount: 10 },
   );
 }, 120_000);
 

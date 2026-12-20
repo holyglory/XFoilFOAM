@@ -7,6 +7,7 @@ import {
   progressiveCohortInitializedSql,
   progressiveCohortReadinessSql,
   progressiveInitialCoverageCompleteSql,
+  progressiveExecutionPolicySql,
 } from "./progressive-execution-policy";
 import {
   initialFastAnchors,
@@ -114,6 +115,13 @@ interface PreciseCompletionCursor {
   lastCompletion: boolean;
   generationId: string | null;
   targetId: string | null;
+}
+
+function fittingSpareSteady(recipe: Record<string, unknown>, processes: unknown, slots: number): boolean {
+  const family = (recipe.selection as { solver?: unknown } | undefined)?.solver;
+  const ranks = processes ?? 1;
+  return (family === "simpleFoam" || family === "rhoSimpleFoam") && recipe.timeCoordinate === undefined
+    && typeof ranks === "number" && Number.isSafeInteger(ranks) && ranks > 0 && ranks <= slots;
 }
 export class ProgressiveCfdAdmissionBusy extends Error {}
 const emptyRegisteredBatch = Symbol("empty registered campaign claim");
@@ -270,6 +278,8 @@ export async function claimProgressiveCfdUnit(
     campaignLockMode?: "skip" | "wait";
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;
+    /** Fresh registered-worker headroom; ordinary callers leave this absent. */
+    remoteSpareSlots?: number;
     /** Actual first-batch capacity; a standalone unit claim has capacity one. */
     maximumUnits?: number;
     sameTarget?: {
@@ -510,6 +520,8 @@ export async function claimProgressiveCfdUnit(
     const firstLowClaim = !input.sameTarget && campaign.subsonic_first === true;
     const alternateLowStages = firstLowClaim && !campaign.all_stage3;
     const alternateLowPrecise = firstLowClaim && !input.preferredWorkId;
+    const spareHint = alternateLowPrecise && !shortOnly && input.remoteSolverId != null
+      && (input.remoteSpareSlots === 1 || input.remoteSpareSlots === 2);
     const [turn] = alternateLowStages || alternateLowPrecise ? await connection.execute(sql`
       SELECT last_stage, last_precise_measured, precise_completion_cursor FROM progressive_cfd_claim_turns
       WHERE campaign_id=${campaign.id}::uuid AND epoch_id=${epoch.id}::uuid
@@ -727,7 +739,12 @@ export async function claimProgressiveCfdUnit(
     }
     const readSelectedUnit = (selection: SQL, heads?: SQL, includeAdmission = true) => connection.execute(sql`
       WITH ${includeAdmission ? sql`${progressiveAdmissionFrontierSql(String(epoch.id))}${cohortReadiness}, ` : sql``}${heads ? sql`${heads}, ` : sql``}${selection}
-      SELECT unit.id, unit.work_id, work.generation_id, work.target_id, scope.revision_id,
+      SELECT unit.id, unit.work_id, work.generation_id, work.target_id, scope.revision_id, unit.active_seconds,
+        ${spareHint ? sql`unit.retry_after,
+          (SELECT revision.snapshot FROM simulation_preset_revisions revision WHERE revision.id=scope.revision_id) AS source_snapshot,
+          (${progressiveExecutionPolicySql()} AND EXISTS (SELECT FROM registered_remote_solvers solver
+            WHERE solver.id=${input.remoteSolverId!}::uuid AND solver.revoked_at IS NULL
+              AND least(solver.cpu_capacity,CASE WHEN solver.cpu_budget>0 THEN solver.cpu_budget ELSE solver.cpu_capacity END)=96)) AS spare_scope,` : sql``}
         work.stage, unit.purpose, unit.attempts, unit.aoa_deg, ${effectiveRecipe} AS recipe, target.physical,
         ${alternateLowPrecise ? sql`CASE WHEN ${lowPrecise} AND NOT ${pendingBudgetExtension}
           AND NOT ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit")} THEN ${measuredSteady} END` : sql`NULL::boolean`} AS precise_turn_measured,
@@ -773,6 +790,7 @@ export async function claimProgressiveCfdUnit(
       stage: 2 | 3;
       purpose: string;
       attempts: number;
+      active_seconds: number;
       precise_turn_measured: boolean | null;
       aoa_deg: number;
       recipe: Record<string, unknown>;
@@ -787,6 +805,9 @@ export async function claimProgressiveCfdUnit(
       budget_extension_engine_job_id: string | null;
       budget_extension_case_slug: string | null;
       budget_extension_seconds: number | null;
+      retry_after?: string | Date | null;
+      source_snapshot?: { engine?: unknown; scheduling?: { solverProcesses?: number | null } };
+      spare_scope?: boolean;
     }>;
     if (!unit) return null;
     // Resolve ALL policy keys through the unchanged ordinary selector first.
@@ -809,6 +830,15 @@ export async function claimProgressiveCfdUnit(
       };
       if (completionOpportunity) {
         const winner = unit;
+        const family = (winner.recipe.selection as { solver?: unknown } | undefined)?.solver;
+        const spareSlots = spareHint && winner.spare_scope === true && winner.attempts === 0 && winner.active_seconds === 0
+          && winner.recovery_plan_id === null && winner.recovery_parent_job_id === null
+          && winner.publication_recovery !== true
+          && winner.retry_after === null && winner.source_snapshot?.engine != null && winner.source_snapshot.scheduling != null
+          && winner.source_snapshot.scheduling.solverProcesses == null
+          && ["pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"].includes(String(family))
+          && (winner.recipe.timeCoordinate === undefined || winner.recipe.timeCoordinate === "physical_time_seconds")
+          ? input.remoteSpareSlots! : null;
         const capacity = Math.min(input.maximumUnits ?? 1, MAX_PRECISE_CFD_BATCH_UNITS);
         const cursor = current?.generationId === winner.generation_id ? current.targetId : null;
         // Two disjoint index ranges implement wrap, with at most 64 work
@@ -829,6 +859,10 @@ export async function claimProgressiveCfdUnit(
           const summaries = await connection.execute(sql`
             /* bounded precise completion summaries: indexed per-work counts */
             SELECT work.id, work.target_id, cardinality(scope.angles) AS total,
+              ${spareSlots !== null ? sql`revision.snapshot->'engine' AS spare_engine,
+                revision.snapshot#>'{scheduling,solverProcesses}' AS spare_processes,
+                (SELECT ${effectiveRecipe} FROM progressive_cfd_units unit WHERE unit.work_id=work.id
+                  AND unit.state='pending' ORDER BY unit.ordinal LIMIT 1) AS spare_recipe,` : sql``}
               (SELECT count(*)::int FROM (SELECT 1 FROM progressive_cfd_units done
                 WHERE done.work_id=work.id AND done.state='complete' LIMIT ${COMPLETION_GRID_LIMIT + 1}) completed) AS completed,
               (SELECT count(*)::int FROM (SELECT 1 FROM progressive_cfd_units pending
@@ -837,12 +871,19 @@ export async function claimProgressiveCfdUnit(
             JOIN progressive_work work ON work.id=head.id
             JOIN progressive_generation_targets scope ON scope.generation_id=work.generation_id AND scope.target_id=work.target_id
             JOIN polar_analysis_targets target ON target.id=work.target_id
-            WHERE cardinality(scope.angles) BETWEEN 2 AND ${COMPLETION_GRID_LIMIT}
+            ${spareSlots !== null ? sql`JOIN progressive_generations generation ON generation.id=work.generation_id
+              JOIN simulation_preset_revisions revision ON revision.id=scope.revision_id` : sql``}
+            WHERE cardinality(scope.angles) BETWEEN ${spareSlots !== null ? 1 : 2} AND ${COMPLETION_GRID_LIMIT}
               AND target.mach >= 0 AND target.mach < 1
           `);
-          const ranked = summaries.filter(row => Number(row.completed) > 0 && Number(row.remaining) > 0
+          const spareCandidates = new Set(spareSlots === null ? [] : summaries.filter(row => row.spare_recipe != null
+            && canonicalAnalysisJson(row.spare_engine) === canonicalAnalysisJson(winner.source_snapshot!.engine)
+            && fittingSpareSteady(row.spare_recipe as Record<string, unknown>, row.spare_processes, spareSlots))
+            .map(row => String(row.id)));
+          const ranked = summaries.filter(row => (Number(row.completed) > 0 || spareCandidates.has(String(row.id))) && Number(row.remaining) > 0
             && Number(row.completed) + Number(row.remaining) === Number(row.total));
-          ranked.sort((a, b) => Number(Number(b.remaining) <= capacity) - Number(Number(a.remaining) <= capacity)
+          ranked.sort((a, b) => Number(spareCandidates.has(String(b.id))) - Number(spareCandidates.has(String(a.id)))
+            || Number(Number(b.remaining) <= capacity) - Number(Number(a.remaining) <= capacity)
             || (Number(a.remaining) <= capacity ? Number(a.remaining) - Number(b.remaining)
               : Number(b.completed) / Number(b.total) - Number(a.completed) / Number(a.total))
             || String(a.target_id).localeCompare(String(b.target_id)));
@@ -859,6 +900,7 @@ export async function claimProgressiveCfdUnit(
           const qualified = new Map<string, string>();
           const unavailable = new Error("completion remainder no longer homogeneous and claimable");
           for (const scope of alternatives) {
+            const spareCandidate = spareCandidates.has(String(scope.id));
             examined.add(String(scope.id));
             try {
               const id = await connection.transaction(async tx => {
@@ -869,7 +911,7 @@ export async function claimProgressiveCfdUnit(
                 const remainder = await tx.execute(sql`
                   /* bounded precise completion exact alternative */
                   WITH ${progressiveAdmissionFrontierSql(String(epoch.id))}${cohortReadiness}
-                  SELECT unit.id, unit.ordinal, unit.aoa_deg, scope.angles, ${effectiveRecipe} AS recipe,
+                  SELECT unit.id, unit.ordinal, unit.aoa_deg, unit.attempts, scope.angles, ${effectiveRecipe} AS recipe,
                     ${effectiveBudget} - unit.active_seconds AS remaining_active_seconds,
                     unit.active_budget_seconds - unit.active_seconds AS ordinary_fill_seconds,
                     ${recoveryParent} AS recovery_parent_job_id
@@ -880,6 +922,8 @@ export async function claimProgressiveCfdUnit(
                     AND target.mach >= 0 AND target.mach < 1 AND unit.purpose='precise'
                     AND NOT ${pendingBudgetExtension} AND NOT ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit")}
                     AND NOT ${measuredSteady}
+                    ${spareCandidate ? sql`AND unit.attempts=0 AND unit.active_seconds=0
+                      AND ${recoveryParent} IS NULL AND NOT ${publicationRecovery}` : sql``}
                     AND unit.retry_after IS NOT DISTINCT FROM
                       (SELECT retry_after FROM progressive_cfd_units WHERE id=${winner.id}::uuid)
                   ORDER BY unit.ordinal LIMIT ${COMPLETION_GRID_LIMIT + 1}
@@ -889,6 +933,8 @@ export async function claimProgressiveCfdUnit(
                 if (!first || remainder.length !== Number(scope.remaining)
                     || remainder.some(row => row.aoa_deg !== (row.angles as number[])[Number(row.ordinal)]))
                   throw unavailable;
+                if (spareCandidate && remainder.some(row => !fittingSpareSteady(
+                  row.recipe as Record<string, unknown>, scope.spare_processes, spareSlots!))) throw unavailable;
                 const compatible = remainder.filter(row => canonicalAnalysisJson(row.recipe) === canonicalAnalysisJson(first.recipe)
                   && row.recovery_parent_job_id === first.recovery_parent_job_id
                   && (input.solverBudgetVersion === 2 || row.ordinary_fill_seconds === first.remaining_active_seconds));
@@ -1026,6 +1072,7 @@ export async function claimProgressiveCfdBatch(
     campaignLockMode?: "skip" | "wait";
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;
+    remoteSpareSlots?: number;
   },
 ): Promise<ProgressiveCfdLease[]> {
   return db.transaction(async (transaction) => {
