@@ -9,14 +9,14 @@ import {
   type OriginalMediaSource,
   type OriginalMediaCustodyReceipt,
 } from "@aerodb/core/original-media-custody";
-import { analysisContentHash, registeredWorkerArchiveOwner, simJobs, type DB } from "@aerodb/db";
+import { analysisContentHash, simJobs, type DB } from "@aerodb/db";
 import { eq } from "drizzle-orm";
 import { sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { resolve, sep } from "node:path";
-import { workerOriginalMediaSource, readWorkerOriginalMediaCustody, readOriginalMediaMetadata,
+import { workerOriginalMediaContext, readWorkerOriginalMediaCustody, readOriginalMediaMetadata,
   originalMediaResponseReceipt } from "./original-media-custody-client";
 import { ownReadable } from "./owned-readable";
 import { inRetirementPhase, retirementFailure, type RetirementPhase } from "./worker-retirement-diagnostics";
@@ -100,8 +100,12 @@ export function legacyNativeOriginalSource(
 }
 
 export async function assertNativeOriginalBinding(db: DB, binding: NativeOriginalBinding) {
+  return (await nativeOriginalBindingContext(db, binding)).source;
+}
+
+async function nativeOriginalBindingContext(db: DB, binding: NativeOriginalBinding) {
   const source = originalMediaSource(binding.source);
-  const point = await workerOriginalMediaSource(db, source.executionId, binding.representativeMediaId);
+  const { source: point, owner } = await workerOriginalMediaContext(db, source.executionId, binding.representativeMediaId);
   const expected = binding.legacy
     ? legacyNativeOriginalSource(point, binding.file, binding.legacy)
     : nativeOriginalSource(point, binding.file, binding.aggregate);
@@ -126,7 +130,7 @@ export async function assertNativeOriginalBinding(db: DB, binding: NativeOrigina
   }
   if (analysisContentHash(expected) !== analysisContentHash(source) || source.mediaId === point.mediaId)
     throw Error("Native original differs from its aggregate and scientific identity");
-  return source;
+  return { source, owner };
 }
 
 function url(base: string, source: OriginalMediaSource) {
@@ -203,8 +207,7 @@ export async function putNativeOriginalMediaCustody(
 ) {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Native original custody requires the registered worker");
-  const source = await inRetirementPhase("source", () => assertNativeOriginalBinding(db, binding));
-  const owner = await registeredWorkerArchiveOwner(db, source.executionId);
+  const { source, owner } = await inRetirementPhase("source", () => nativeOriginalBindingContext(db, binding));
   const { file, before, path } = await openNativeOriginal(mediaRoot, source, signal);
   let body: ReturnType<typeof ownReadable> | undefined;
   try {
@@ -241,10 +244,9 @@ export async function verifyNativeOriginalMediaCustody(
 ) {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Native original custody requires the registered worker");
-  const source = await inRetirementPhase("source", () => assertNativeOriginalBinding(db, binding));
+  const { source, owner } = await inRetirementPhase("source", () => nativeOriginalBindingContext(db, binding));
   if (analysisContentHash(source) !== prior.sourceSha256)
     throw retirementFailure("fresh-verification", "source-changed", "Native original differs from its acknowledgement");
-  const owner = await registeredWorkerArchiveOwner(db, source.executionId);
   const challengeId = randomUUID(), started = Date.now();
   const raw = await response(await readOriginalMediaMetadata(url(owner.baseUrl, source) + "/upload/verify", {
     method: "POST", redirect: "error",

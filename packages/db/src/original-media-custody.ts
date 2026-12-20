@@ -3,7 +3,8 @@ import type {
   OriginalMediaObject,
   OriginalMediaSource,
 } from "@aerodb/core/original-media-custody";
-import { originalMediaSource } from "@aerodb/core/original-media-custody";
+import { originalMediaSource, originalMediaPointBinding as proofBinding } from "@aerodb/core/original-media-custody";
+export { originalMediaPointBinding as proofBinding } from "@aerodb/core/original-media-custody";
 import { sql } from "drizzle-orm";
 import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
@@ -53,24 +54,6 @@ interface OriginalMediaProofCache {
   pending: Map<string, Promise<PreparedEvidenceReportProof>>;
 }
 const originalMediaProofs = new WeakMap<DB, OriginalMediaProofCache>();
-export function proofBinding(s: OriginalMediaSource) {
-  // Media identity is checked separately for every request. Eight originals of
-  // one exact point may share only the signed report/point validation work.
-  return JSON.stringify([
-    s.solverId,
-    s.sourceInstanceId,
-    s.promiseId,
-    s.executionId,
-    s.assignmentSignature,
-    s.sequence,
-    s.reportSignature,
-    s.pointSignature,
-    s.remoteResultId,
-    s.remoteAttemptId,
-    s.aoaDeg,
-    s.caseSlug,
-  ]);
-}
 function proofCache(db: DB) {
   let cache = originalMediaProofs.get(db);
   if (!cache) {

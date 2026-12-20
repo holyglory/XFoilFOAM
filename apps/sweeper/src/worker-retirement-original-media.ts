@@ -3,6 +3,7 @@ import { analysisContentHash } from "@aerodb/db";
 import {
   ORIGINAL_MEDIA_MAX_BYTES,
   ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT,
+  originalMediaPointBinding,
   type OriginalMediaCustodyReceipt,
   type OriginalMediaSource,
 } from "@aerodb/core/original-media-custody";
@@ -250,6 +251,15 @@ export async function prepareWorkerRetirementMediaSources(
         prior.some(receipt => !entries.some(entry => analysisContentHash(entry.source) === receipt.sourceSha256)))))
     throw Error("Incomplete exact media retirement authority");
   const receipts: { receipt: OriginalMediaCustodyReceipt; entry: WorkerRetirementMediaSource }[] = [];
+  // These modes already discover the whole roster before any upload or fresh
+  // challenge. Group only that metadata work, then restore the caller's order.
+  // Ordinary bounded transfer turns retain their existing traversal and tail.
+  const collectDiscovery = Boolean(allowSmallPngWaves || !transfer);
+  const discovery = collectDiscovery && !prior
+    ? entries.map(entry => ({entry,key:originalMediaPointBinding(entry.source)}))
+      .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+      .map(({entry}) => entry)
+    : entries;
   let reservedFiles = 0,
     reservedBytes = 0,
     successfulFiles = 0,
@@ -282,28 +292,29 @@ export async function prepareWorkerRetirementMediaSources(
       });
       return;
     }
-    for (let index = 0; index < entries.length;) {
+    const discovered = new Set<string>();
+    for (let index = 0; index < discovery.length;) {
       signal.throwIfAborted();
       let count = 1;
       // Leave space for the immutable object identity and response envelope.
       // Long valid paths must use smaller metadata groups, never a larger cap.
-      let receiptBytes = Buffer.byteLength(JSON.stringify(entries[index]!.source)) + 2048;
-      if (smallImage(entries[index]!.source)) {
-        while (count < ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT && index + count < entries.length &&
-               smallImage(entries[index + count]!.source)) {
-          const bytes = Buffer.byteLength(JSON.stringify(entries[index + count]!.source)) + 2048;
+      let receiptBytes = Buffer.byteLength(JSON.stringify(discovery[index]!.source)) + 2048;
+      if (smallImage(discovery[index]!.source)) {
+        while (count < ORIGINAL_MEDIA_RECEIPT_LOOKUP_LIMIT && index + count < discovery.length &&
+               smallImage(discovery[index + count]!.source)) {
+          const bytes = Buffer.byteLength(JSON.stringify(discovery[index + count]!.source)) + 2048;
           if (receiptBytes + bytes > 16 * 1024 - 256) break;
           receiptBytes += bytes;
           count++;
         }
       }
-      const batch = entries.slice(index, index + count);
+      const batch = discovery.slice(index, index + count);
       if (count > 1) {
         const values = await readWorkerOriginalMediaCustodies(db, batch.map(e => e.source), signal);
         if (values === null) {
           // A single absent collection route selects the old bounded contract
           // for the remaining turn, without retrying any other failure.
-          yield* originalMediaWaves(entries.slice(index), e => e.source, signal, read);
+          yield* originalMediaWaves(entries.filter(e => !discovered.has(e.source.mediaId)), e => e.source, signal, read);
           return;
         }
         // Inspect the entire response before starting a PUT. A 503 or corrupt
@@ -317,13 +328,21 @@ export async function prepareWorkerRetirementMediaSources(
       } else {
         yield* originalMediaWaves(batch, e => e.source, signal, read);
       }
+      for (const entry of batch) discovered.add(entry.source.mediaId);
       index += count;
     }
   }
   let collected: Acknowledgement[][] | undefined;
-  if (allowSmallPngWaves) {
-    collected = [];
-    for await (const wave of acknowledgements()) collected.push(wave);
+  if (collectDiscovery) {
+    const acknowledgementsById = new Map<string, Acknowledgement>();
+    for await (const wave of acknowledgements())
+      for (const acknowledgement of wave)
+        acknowledgementsById.set(acknowledgement.item.source.mediaId, acknowledgement);
+    collected = [entries.map(entry => {
+      const acknowledgement = acknowledgementsById.get(entry.source.mediaId);
+      if (!acknowledgement) throw Error("Incomplete exact media acknowledgement inventory");
+      return acknowledgement;
+    })];
   }
   const missing = collected?.flatMap((wave) =>
     wave.filter(({ value }) => !value).map(({ item }) => item),
@@ -332,7 +351,7 @@ export async function prepareWorkerRetirementMediaSources(
   // explicit legacy preparation may include selected renditions, after the
   // dual-media caller has established their exact legacy authority.
   const smallPngFastPath = Boolean(
-    collected &&
+    allowSmallPngWaves && collected &&
       missing?.every(
         (item) =>
           (item.kind === "native" || allowSelectedSmallPngWaves === true) &&

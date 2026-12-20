@@ -40,6 +40,15 @@ export interface OriginalMediaCustodyReceipt {
   source: OriginalMediaSource;
   object: OriginalMediaObject;
 }
+/** Only immutable signed-point validation may be shared. Media identities,
+ * object generations and current ownership are checked independently. */
+export function originalMediaPointBinding(s: OriginalMediaSource) {
+  return JSON.stringify([
+    s.solverId, s.sourceInstanceId, s.promiseId, s.executionId,
+    s.assignmentSignature, s.sequence, s.reportSignature, s.pointSignature,
+    s.remoteResultId, s.remoteAttemptId, s.aoaDeg, s.caseSlug,
+  ]);
+}
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
 export function originalMediaSource(value: unknown): OriginalMediaSource {
