@@ -207,6 +207,7 @@ export async function prepareWorkerRetirementOriginalMedia(
   }
   return prepareWorkerRetirementMediaSources(db, sources.map(source => ({
     source,
+    kind: "native" as const,
     put: () => putWorkerOriginalMediaCustody(db, transfer!.mediaRoot, job, source.mediaId),
     verify: (receipt: OriginalMediaCustodyReceipt, requestSignal: AbortSignal) =>
       verifyWorkerOriginalMediaCustody(db, receipt, requestSignal),
