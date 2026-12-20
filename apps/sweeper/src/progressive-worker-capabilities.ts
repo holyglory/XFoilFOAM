@@ -6,6 +6,7 @@ import type { EngineClient } from "@aerodb/engine-client";
 import {
   ENGINE_IDENTITY_MISMATCH_CODE,
   EngineError,
+  fastWakeReady,
   isEngineIdentity,
   isEngineCapabilityDescriptor,
 } from "@aerodb/engine-client";
@@ -98,6 +99,7 @@ export async function refreshProgressiveWorkerCapabilities(
         capabilities = parseProgressiveRemoteCapabilities({
           version: 1,
           solverBudgetVersion: 2,
+          ...(fastWakeReady(health, inventory) ? { fastWakeVersion: 1 } : {}),
           ...(health.checkpoint_archive_version === 1 ? { checkpointArchiveVersion: 1 } : {}),
           ...(health.local_time_step_version === 1 &&
           inventory.local_time_step_version === 1
@@ -127,7 +129,11 @@ export async function refreshProgressiveWorkerCapabilities(
         attemptedAt: checkedAt,
       });
     } else {
-      observations.set(db, { ...previous, attemptedAt: checkedAt });
+      // Retain ordinary heartbeat grace, but withdraw experimental readiness
+      // immediately if either probe failed.
+      const retained = { ...previous.capabilities };
+      delete retained.fastWakeVersion;
+      observations.set(db, { ...previous, capabilities: retained, attemptedAt: checkedAt });
     }
   };
   const operation = refresh();

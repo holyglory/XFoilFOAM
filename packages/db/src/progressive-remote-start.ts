@@ -3,6 +3,8 @@ import type { DB } from "./client";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
+import { isFastWakeRequestV1, usesFastWake } from "../../engine-client/src/fast-wake";
+import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
 export const PROGRESSIVE_REMOTE_START_LEASE_SECONDS = 900;
@@ -75,8 +77,10 @@ export async function authorizeProgressiveRemoteStart(
         kind: "stop",
         reason: "The campaign no longer owns this execution stage",
       };
+    const wake = usesFastWake(initialEnvelope.request);
     const [solver] = await connection.execute(sql`
       SELECT id, last_heartbeat_at > clock_timestamp() - interval '2 minutes' AS recent
+        ${wake ? sql`, metadata, auth_token_hash IS NOT NULL AND credential_version > 0 AS authenticated` : sql``}
       FROM registered_remote_solvers WHERE id = ${input.solverId}::uuid AND revoked_at IS NULL FOR SHARE
     `);
     const [lockedDispatch] = await connection.execute(sql`
@@ -208,6 +212,9 @@ export async function authorizeProgressiveRemoteStart(
       sql`SELECT clock_timestamp() AS now`,
     );
     const now = new Date(clock.now as string | Date);
+    if (wake && (!solver.authenticated || !isFastWakeRequestV1(envelope.request) ||
+        observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastWakeVersion !== 1))
+      return { kind: "wait", reason: "Selected worker has not confirmed FAST wake v1" };
     if (job.authorization) {
       const authorization = job.authorization as Extract<
         ProgressiveRemoteStartDecision,

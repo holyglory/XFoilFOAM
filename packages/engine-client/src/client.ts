@@ -38,6 +38,7 @@ import type {
   RenderFieldResponse,
 } from "./types";
 import { parseArchiveCleanCycleRecoveryProgress } from "./types";
+import { fastWakeReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import {
   LEGACY_OPENCFD_2406_ENGINE,
   OPENCFD_2606_NUMERICS2_ENGINE,
@@ -496,12 +497,42 @@ export class EngineClient {
     );
   }
 
+  /** Do the live reads before acquiring admission locks or spending the hub
+   * start window. Bind the result to one immutable request on this client. */
+  async prepareFastWakeSubmission(
+    request: PolarRequest,
+    opts?: EngineCallOptions,
+  ): Promise<() => Promise<JobStatus>> {
+    const pinned = structuredClone(request);
+    if (!isFastWakeRequestV1(pinned))
+      throw new EngineError("Invalid FAST wake execution contract", undefined, "fast_wake_version_mismatch");
+    const probe = {
+      expectedEngine: pinned.expected_engine,
+      timeoutMs: Math.min(opts?.timeoutMs ?? 5000, 5000),
+    };
+    const checkedAt = performance.now();
+    const [health, inventory] = await Promise.all([
+      this.healthDetails(probe),
+      this.capabilities(probe),
+    ]);
+    if (!fastWakeReady(health, inventory))
+      throw new EngineError("Engine has not confirmed FAST wake v1", undefined, "fast_wake_version_mismatch");
+    let used = false;
+    return () => {
+      if (used || performance.now() - checkedAt >= 60_000)
+        throw new EngineError("FAST wake readiness expired", undefined, "fast_wake_preflight_expired");
+      used = true;
+      return this.postPolar(pinned, opts);
+    };
+  }
+
   async submitPolar(
     request: PolarRequest,
     opts?: EngineCallOptions,
   ): Promise<JobStatus> {
+    if (usesFastWake(request))
+      return (await this.prepareFastWakeSubmission(request, opts))();
     const requestWithExpectedEngine = this.requestWithExpectedEngine(request);
-    const expectedEngine = requestWithExpectedEngine.expected_engine!;
     const smoothing = request.solver?.local_time_step_smoothing;
     if (smoothing != null || request.expected_local_time_step_version != null) {
       if (
@@ -529,6 +560,11 @@ export class EngineClient {
           "local_time_step_version_mismatch",
         );
     }
+    return this.postPolar(requestWithExpectedEngine, opts);
+  }
+
+  private postPolar(requestWithExpectedEngine: PolarRequest, opts?: EngineCallOptions): Promise<JobStatus> {
+    const expectedEngine = requestWithExpectedEngine.expected_engine!;
     return this.json<JobStatus>(
       "/polars",
       opts?.timeoutMs ?? ENGINE_SUBMIT_TIMEOUT_MS,

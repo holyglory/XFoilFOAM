@@ -3,9 +3,12 @@ import {
   ENGINE_IDENTITY_MISMATCH_CODE,
   EngineError,
   OPENCFD_2606_ENGINE,
-  type EngineClient,
+  EngineClient,
 } from "@aerodb/engine-client";
-import type { DB } from "@aerodb/db";
+import type { DB, ProgressiveCfdLease } from "@aerodb/db";
+import { wakeFixture } from "./fast-wake-capability-fixture";
+import { composeProgressiveCfdJob } from "../src/progressive-cfd-jobs";
+import { observedProgressiveRemoteCapabilities } from "../src/progressive-remote-capabilities";
 import { parseProgressiveRemoteCapabilities } from "../src/progressive-remote-admission";
 import {
   progressiveWorkerCapabilityMetadata,
@@ -33,6 +36,7 @@ vi.mock("node:timers/promises", () => ({
 }));
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -108,6 +112,127 @@ it.each([
     ).toBe(expected);
   },
 );
+
+describe("registered FAST wake capability", () => {
+  it.each([
+    [1, 1, 1], [undefined, undefined, undefined], [1, undefined, undefined],
+    [undefined, 1, undefined], [2, 1, undefined], [1, 2, undefined],
+    ["1", 1, undefined], [1, true, undefined],
+  ])("requires both live versions (%s, %s)", async (a, b, expected) => {
+    const { db, healthDetails, inventory, engine } = serviceFixture();
+    const fixture = wakeFixture();
+    healthDetails.mockResolvedValue({ ...fixture.health, fast_wake_version: a });
+    inventory.mockResolvedValue({ ...fixture.inventory, fast_wake_version: b });
+    await refreshProgressiveWorkerCapabilities(db, engine);
+    const heartbeat = progressiveWorkerCapabilityMetadata(db);
+    const capabilities = observedProgressiveRemoteCapabilities(heartbeat, new Date());
+    expect(capabilities?.solverBudgetVersion).toBe(2);
+    expect(capabilities?.fastWakeVersion).toBe(expected);
+    const expired = new Date(Date.parse(heartbeat.progressiveExecutionObservedAt!) + 60_000);
+    expect(observedProgressiveRemoteCapabilities(heartbeat, expired)).toBeNull();
+  });
+
+  it("does not grant a forged version, adapter, mesh strategy or unrelated queue", async () => {
+    const f = serviceFixture();
+    const { health, inventory } = wakeFixture();
+    f.healthDetails.mockResolvedValue(health);
+    f.inventory.mockResolvedValue(inventory);
+    await refreshProgressiveWorkerCapabilities(f.db, f.engine);
+    const positive = progressiveWorkerCapabilityMetadata(f.db).progressiveExecution;
+    expect(positive?.fastWakeVersion).toBe(1);
+    for (const change of [
+      { fastWakeVersion: "1" }, { fastWakeVersion: true }, { fastWakeVersion: 2 },
+      { engine: OPENCFD_2606_ENGINE }, { meshRecoveryVersion: 4 }, { executionPools: ["other"] },
+    ]) {
+      const parsed = parseProgressiveRemoteCapabilities({ ...positive, ...change });
+      expect(parsed?.solverBudgetVersion).toBe(2);
+      expect(parsed?.fastWakeVersion).toBeUndefined();
+    }
+    const wrongPool = serviceFixture();
+    inventory.engines![0].routing_key = "other";
+    wrongPool.healthDetails.mockResolvedValue(health);
+    wrongPool.inventory.mockResolvedValue(inventory);
+    await refreshProgressiveWorkerCapabilities(wrongPool.db, wrongPool.engine);
+    const advertised = progressiveWorkerCapabilityMetadata(wrongPool.db).progressiveExecution;
+    expect(advertised?.executionPools).toEqual(["other"]);
+    expect(advertised?.fastWakeVersion).toBeUndefined();
+  });
+
+  it("withdraws only the experimental capability immediately on failed refresh", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const f = serviceFixture();
+    const { health, inventory } = wakeFixture();
+    f.healthDetails.mockResolvedValue(health);
+    f.inventory.mockResolvedValue(inventory);
+    await refreshProgressiveWorkerCapabilities(f.db, f.engine);
+    const previous = progressiveWorkerCapabilityMetadata(f.db);
+    expect(previous.progressiveExecution?.fastWakeVersion).toBe(1);
+    f.inventory.mockRejectedValue(new Error("offline"));
+    await vi.advanceTimersByTimeAsync(30_001);
+    await refreshProgressiveWorkerCapabilities(f.db, f.engine);
+    const next = progressiveWorkerCapabilityMetadata(f.db);
+    expect(next.progressiveExecutionObservedAt).toBe(previous.progressiveExecutionObservedAt);
+    expect(next.progressiveExecution?.solverBudgetVersion).toBe(2);
+    expect(next.progressiveExecution?.fastWakeVersion).toBeUndefined();
+  });
+
+  it("cannot compose a local or unsupported lease even with forged recipe metadata", async () => {
+    const { request } = wakeFixture();
+    const lease = { stage: 2, recipe: { mesh: request.mesh, fastWakeVersion: 1 } } as unknown as ProgressiveCfdLease;
+    const transaction = vi.fn();
+    for (const extra of [{ fastWakeVersion: 1 }, { remoteSolverId: "worker" },
+      { remoteSolverId: "worker", fastWakeVersion: 2 }]) {
+      await expect(composeProgressiveCfdJob({ transaction } as unknown as DB, [lease], {
+        meshRecoveryVersion: 3, solverBudgetVersion: 2, cpuSlots: 1, ...extra,
+      })).rejects.toThrow("FAST wake");
+    }
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not trust payload versions or let unknown or secondary wake meshes bypass the client", async () => {
+    const { request, health, inventory } = wakeFixture();
+    const engine = new EngineClient("http://isolated.invalid");
+    const transport = vi.fn(async (url: string) => Response.json(url.endsWith("/health")
+      ? { ...health, fast_wake_version: undefined, build_id: "05399527" } : inventory));
+    vi.stubGlobal("fetch", transport);
+    const forged = { ...request, fast_wake_version: 1, fastWakeVersion: 1 };
+    await expect(engine.submitPolar(forged)).rejects.toMatchObject({ code: "fast_wake_version_mismatch" });
+    for (const change of [
+      { mesh: { mesher: "blockmesh-cgrid-fast-wake-v2" } },
+      { mesh: { mesher: "blockmesh-cgrid" } },
+      { urans_mesh: { ...request.mesh, target_y_plus: 1 } },
+      { expected_execution_pool: "other" }, { expected_engine: OPENCFD_2606_ENGINE },
+      { resources: { ...request.resources, solver_processes: 2 } },
+    ])
+      await expect(engine.submitPolar({ ...request, ...change })).rejects.toMatchObject({ code: "fast_wake_version_mismatch" });
+    expect(transport.mock.calls.map(([url]) => url)).toEqual([
+      "http://isolated.invalid/health", "http://isolated.invalid/capabilities",
+    ]);
+  });
+
+  it("binds live readiness to one exact request and expires before an unstarted post", async () => {
+    const { health, inventory, request, engine: logical, pool } = wakeFixture();
+    const client = new EngineClient("http://isolated.invalid");
+    const original = structuredClone(request);
+    const posts: unknown[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/health")) return Response.json(health);
+      if (url.endsWith("/capabilities")) return Response.json(inventory);
+      posts.push(JSON.parse(String(init.body)));
+      return Response.json({ state: "pending", requested_engine: logical, requested_execution_pool: pool });
+    });
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const expired = await client.prepareFastWakeSubmission(request);
+    clock.mockReturnValue(60_000);
+    expect(expired).toThrow("expired");
+    const send = await client.prepareFastWakeSubmission(request);
+    request.aoa.angles = [5];
+    await send();
+    expect(send).toThrow("expired");
+    expect(posts).toEqual([original]);
+  });
+});
 
 it.each([undefined, 0, 1, 2])("advertises only the supported staged checkpoint reader (%s)", async version => {
   const fixture = serviceFixture();

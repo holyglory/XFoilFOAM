@@ -84,6 +84,7 @@ export interface EngineCapabilityDescriptor {
  * result payloads only after a worker has accepted/executed the request.
  * Legacy single-adapter fields remain optional during the rolling cutover. */
 export interface EngineCapabilities {
+  fast_wake_version?: number | null;
   solver_budget_version?: number;
   local_time_step_version?: number;
   engine?: EngineRuntimeIdentity | null;
@@ -389,6 +390,7 @@ export interface JobStatus {
 }
 
 export interface EngineHealth {
+  fast_wake_version?: number | null;
   neuralfoil_geometry_fit_version?: number;
   status: string;
   role?: string | null;

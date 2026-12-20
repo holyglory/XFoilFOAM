@@ -2,6 +2,7 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, expect, it, vi } from "vitest";
 import type { DB } from "@aerodb/db";
 import { OPENCFD_2606_ENGINE, type EngineClient } from "@aerodb/engine-client";
+import { wakeFixture } from "./fast-wake-capability-fixture";
 
 const hooks = vi.hoisted(() => ({
   bind: vi.fn(),
@@ -70,6 +71,58 @@ it.each([
   } finally {
     log.mockRestore();
   }
+});
+
+it.each([
+  [undefined, 1, "waiting"], ["1", 1, "waiting"], [2, 1, "waiting"],
+  [1, undefined, "waiting"], [1, 1, "prepared"],
+] as const)("binds FAST wake only with selected solver readiness at claim %s and bind %s",
+async (initial, final, outcome) => {
+  const { request, engine, pool } = wakeFixture();
+  const solverId = "11111111-1111-4111-8111-111111111111";
+  const metadata = (fastWakeVersion: unknown) => ({
+    progressiveExecution: {
+      version: 1, solverBudgetVersion: 2, meshRecoveryVersion: 3, uransRecoveryVersion: null,
+      engine, executionPools: [pool], fastWakeVersion,
+    },
+    progressiveExecutionObservedAt: new Date().toISOString(),
+  });
+  const execute = vi.fn()
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: "epoch" }])
+    .mockResolvedValueOnce([{ enabled: true }])
+    .mockResolvedValueOnce([{ enabled: true, remote_solver_enabled: false }])
+    .mockResolvedValueOnce([{ can_fetch: true }])
+    .mockResolvedValueOnce([{
+      id: solverId, cpu_capacity: 1, cpu_budget: 1, max_active_polar_promises: 1,
+      metadata: metadata(initial), checked_at: new Date(),
+    }])
+    .mockResolvedValueOnce([{ airfoil_id: "profile", simulation_preset_revision_id: "revision" }])
+    .mockResolvedValue([]);
+  let committed = false;
+  const db = {
+    transaction: async (run: (tx: DB) => Promise<unknown>) => {
+      const result = await run({ execute } as unknown as DB);
+      committed = true;
+      return result;
+    },
+  } as unknown as DB;
+  hooks.active.mockResolvedValue(0);
+  hooks.reserved.mockResolvedValue(0);
+  // Simulate a stale claimant handing back wake despite missing readiness.
+  hooks.claim.mockResolvedValueOnce([]).mockResolvedValueOnce([{ alpha: 0 }]);
+  hooks.compose.mockResolvedValue({ jobId: request.execution_id, request });
+  hooks.bind.mockImplementation(async () => {
+    execute.mockResolvedValueOnce([{ metadata: metadata(final), checked_at: new Date() }]);
+    return { replayed: false, envelope: { request } };
+  });
+  expect((await prepareProgressiveRemoteDispatch(db, solverId)).kind).toBe(outcome);
+  const expected = { remoteSolverId: solverId, fastWakeVersion: initial === 1 ? 1 : undefined };
+  for (const campaignLockMode of ["skip", "wait"])
+    expect(hooks.claim).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ ...expected, campaignLockMode }));
+  expect(hooks.compose).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining(expected));
+  expect(hooks.bind).toHaveBeenCalledTimes(initial === 1 ? 1 : 0);
+  expect(committed).toBe(outcome === "prepared");
 });
 
 it("does not hold the solver row lock while a candidate claim is running", async () => {
