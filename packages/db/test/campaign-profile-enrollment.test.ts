@@ -23007,10 +23007,44 @@ describe("subsonic through precise priority", () => {
       await check(connection, fast.id, false); // active promise
       await connection.execute(sql`UPDATE sync_sweep_promises SET status='fulfilled',"fulfilledAt"=now() WHERE id=${promiseId}::uuid`);
       await check(connection, fast.id, true);
+      await connection.execute(policy);
+      await connection.execute(seed(2));
+      const publish = (credited: boolean) => connection.execute(sql`UPDATE progressive_fast_pass_targets
+        SET dirty=false,credited=${credited ? 1 : 0},checked_at=clock_timestamp() WHERE work_id=${fast.workId}`);
+      const expectDirty = async () => {
+        expect(await connection.execute(sql`SELECT dirty,credited FROM progressive_fast_pass_targets
+          WHERE work_id=${fast.workId}`)).toEqual([{ dirty: true, credited: 0 }]);
+      };
+      await publish(true);
       await connection.execute(sql`DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id=${job.id}::uuid`);
+      await expectDirty();
       await check(connection, fast.id, false); // the report must still be fully applied
+      await publish(false);
       await connection.execute(sql`INSERT INTO progressive_remote_progress_receipts(sim_job_id,sequence,content_signature)
         VALUES (${job.id}::uuid,1,${inventory.reportContentSignature})`);
+      await expectDirty();
+      await check(connection, fast.id, true);
+      // The inventory remains present when its exact signed point link is removed.
+      await publish(true);
+      await connection.execute(sql`DELETE FROM progressive_remote_report_sources WHERE sim_job_id=${job.id}::uuid`);
+      await expectDirty();
+      await check(connection, fast.id, false);
+      await publish(false);
+      await indexProgressiveRemoteReport(connection, { report, reportContentSignature: inventory.reportContentSignature });
+      await expectDirty();
+      await check(connection, fast.id, true);
+      // Progress on an unclosed execution cannot invalidate a verified credit.
+      // Keep the clean, uncredited projection asleep until the job closes.
+      await connection.execute(sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${job.id}`);
+      await publish(false);
+      await connection.execute(sql`DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id=${job.id}`);
+      await connection.execute(sql`INSERT INTO progressive_remote_progress_receipts(sim_job_id,sequence,content_signature)
+        VALUES (${job.id},1,${inventory.reportContentSignature})`);
+      expect(await connection.execute(sql`SELECT dirty FROM progressive_fast_pass_targets WHERE work_id=${fast.workId}`))
+        .toEqual([{ dirty: false }]);
+      await connection.execute(sql`UPDATE sim_jobs SET "ingestedAt"=now() WHERE id=${job.id}`);
+      await expectDirty();
+      await check(connection, fast.id, true);
       await connection.execute(sql`DELETE FROM progressive_remote_evidence_receipts WHERE result_attempt_id=${raw.id}::uuid`);
       await check(connection, fast.id, false);
       await receipt(true);
@@ -23086,6 +23120,28 @@ describe("subsonic through precise priority", () => {
     await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,checked_at=clock_timestamp()
       WHERE ${campaignRows} AND high`);
     await db.execute(publishLow);
+    // The immutable mapping can only be replaced through a delete and insert.
+    // Both changes must wake a previously refreshed page, including reuse.
+    await expect(db.execute(sql`UPDATE solver_evidence_artifact_members SET member_path='other.json'
+      WHERE archive_id=${archive.archiveId} AND artifact_id=${manifest.id}`)).rejects.toThrow(/member mappings are immutable/);
+    await completionRollback(async connection => {
+      await connection.execute(sql`DELETE FROM solver_evidence_artifact_members
+        WHERE archive_id=${archive.archiveId} AND artifact_id=${manifest.id}`);
+      expect(await connection.execute(invalidated)).toEqual(low);
+      await check(connection, successorId, false);
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,checked_at=clock_timestamp()
+        WHERE ${campaignRows} AND NOT high`);
+      await connection.execute(sql`INSERT INTO solver_evidence_artifact_members(archive_id,artifact_id,member_path)
+        VALUES (${archive.archiveId},${manifest.id},'evidence_manifest.json')`);
+      expect(await connection.execute(invalidated)).toEqual(low);
+      await check(connection, successorId, true);
+    });
+    await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE progressive_generations SET status='active' WHERE id=${fixture.generationId}`);
+      expect(await connection.execute(invalidated)).toEqual(low.filter(row => row.work_id !== fast.workId));
+      await check(connection, successorId, false);
+      await check(connection, fast.id, true);
+    });
     await expect(db.transaction(async tx => {
       const [pending] = await tx.execute(sql`UPDATE progressive_fast_pass_targets t SET ready_ids=ARRAY[u.id]
         FROM progressive_cfd_units u WHERE t.generation_id=${successor!.id} AND t.high
@@ -23098,6 +23154,12 @@ describe("subsonic through precise priority", () => {
     for (const change of [
       sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${finished.composed.jobId}`,
       sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${finished.composed.jobId}`,
+      sql`UPDATE sim_jobs SET wave=2 WHERE id=${finished.composed.jobId}`,
+      sql`UPDATE sim_jobs SET bc_ids='[]'::jsonb WHERE id=${finished.composed.jobId}`,
+      sql`UPDATE simulation_preset_revisions SET snapshot=jsonb_set(snapshot,'{solver,flowSolverFamily}','"pimpleFoam"')
+        WHERE id=${raw.simulationPresetRevisionId}`,
+      sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until)
+        VALUES (gen_random_uuid(),${fast.id},'reopened-source',now()+interval '1 minute')`,
       sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${finished.evidenceId}`,
       sql`UPDATE result_classifications SET state='needs_urans' WHERE result_attempt_id=${finished.evidenceId}`,
       sql`INSERT INTO result_review_verdicts(result_id,verdict,reviewer)

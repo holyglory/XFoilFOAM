@@ -36,12 +36,15 @@ async function withCohortFixture(
         "calculation_epochs (id uuid PRIMARY KEY, current boolean NOT NULL)",
         "sim_campaigns (id uuid PRIMARY KEY, status text NOT NULL, priority integer NOT NULL, current_plan_revision_id uuid NOT NULL)",
         "campaign_progressive_execution_policies (campaign_id uuid PRIMARY KEY, policy text NOT NULL, adopted_at timestamptz NOT NULL DEFAULT clock_timestamp())",
+        "campaign_fast_pass_policies (LIKE public.campaign_fast_pass_policies INCLUDING DEFAULTS INCLUDING INDEXES)",
+        "progressive_fast_pass_targets (LIKE public.progressive_fast_pass_targets INCLUDING DEFAULTS INCLUDING INDEXES)",
+        "progressive_work_attempts (LIKE public.progressive_work_attempts INCLUDING DEFAULTS INCLUDING INDEXES)",
         // Adding a volatile default after population rewrites the table and
         // rebuilds its primary-key index, setting reltuples without ANALYZE.
         "progressive_generations (id uuid PRIMARY KEY, campaign_id uuid NOT NULL, retained_benchmark_campaign_id uuid, epoch_id uuid NOT NULL, plan_revision_id uuid NOT NULL, benchmark_only boolean NOT NULL, stage smallint NOT NULL, status text NOT NULL, scope_signature text NOT NULL, completed_at timestamptz, created_at timestamptz NOT NULL DEFAULT clock_timestamp())",
-        "polar_analysis_targets (id text PRIMARY KEY, physical jsonb NOT NULL)",
+        "polar_analysis_targets (id text PRIMARY KEY, physical jsonb NOT NULL, mach double precision GENERATED ALWAYS AS (CASE WHEN jsonb_typeof(physical->'derived'->'mach') = 'number' THEN (physical->'derived'->>'mach')::double precision END) STORED)",
         "progressive_generation_targets (generation_id uuid NOT NULL, target_id text NOT NULL, revision_id uuid NOT NULL, angles double precision[] NOT NULL, recipes jsonb NOT NULL, PRIMARY KEY (generation_id, target_id))",
-        "progressive_work (id uuid PRIMARY KEY, generation_id uuid NOT NULL, target_id text NOT NULL, stage smallint NOT NULL, state text NOT NULL, UNIQUE (generation_id, target_id, stage))",
+        "progressive_work (id uuid PRIMARY KEY, generation_id uuid NOT NULL, target_id text NOT NULL, stage smallint NOT NULL, state text NOT NULL, lease_token uuid, lease_owner text, lease_until timestamptz, UNIQUE (generation_id, target_id, stage))",
         "progressive_cfd_units (id uuid PRIMARY KEY, work_id uuid NOT NULL, state text NOT NULL)",
         "progressive_generation_cohorts (generation_id uuid NOT NULL, cohort text NOT NULL, stage smallint NOT NULL DEFAULT 1 CHECK (stage IN (1,2,3)), status text NOT NULL DEFAULT 'active', updated_at timestamptz NOT NULL DEFAULT clock_timestamp(), PRIMARY KEY (generation_id, cohort))",
         "progressive_generation_cohort_targets (generation_id uuid NOT NULL, target_id text NOT NULL, cohort text NOT NULL, PRIMARY KEY (generation_id, target_id))",
@@ -63,7 +66,7 @@ async function withCohortFixture(
       );
       await db.execute(sql`INSERT INTO sim_campaigns VALUES
         (${campaignId},'active',4,${planId}),(${preciseCampaignId},'active',5,${planId})`);
-      await db.execute(sql`INSERT INTO polar_analysis_targets VALUES
+      await db.execute(sql`INSERT INTO polar_analysis_targets(id,physical) VALUES
         (${targetId},${JSON.stringify({ derived: { mach: 0.08814658492111002 }, geometrySignature: "retained-geometry" })}::jsonb)`);
       for (const generationId of [...generations, preciseGenerationId]) {
         const benchmarkOnly = generationId !== preciseGenerationId;
@@ -75,8 +78,11 @@ async function withCohortFixture(
           (${generationId},${targetId},${randomUUID()},ARRAY[${sql.join(angles.map(alpha => sql`${alpha}::double precision`), sql`,`)}],
           ${JSON.stringify({ fast: { recipeId: generationId === generations[1] ? "fast-v2" : "current-fast" }, precise: { recipeId: "unchanged-precise", solverProcesses: 4 } })}::jsonb)`);
         for (const stage of benchmarkOnly ? [1, 2] : [1, 2, 3]) {
-          await db.execute(sql`INSERT INTO progressive_work VALUES
-            (${randomUUID()},${generationId},${targetId},${stage},${benchmarkOnly ? "pending" : stage === 3 ? "leased" : "complete"})`);
+          await db.execute(sql`INSERT INTO progressive_work
+            (id,generation_id,target_id,stage,state,lease_token,lease_owner,lease_until) VALUES
+            (${randomUUID()},${generationId},${targetId},${stage},${benchmarkOnly ? "pending" : stage === 3 ? "leased" : "complete"},
+             ${stage === 3 ? randomUUID() : null},${stage === 3 ? "separate-precise" : null},
+             ${stage === 3 ? sql`now()+interval '1 hour'` : sql`NULL`})`);
         }
       }
       await db.execute(sql`INSERT INTO sim_jobs VALUES
