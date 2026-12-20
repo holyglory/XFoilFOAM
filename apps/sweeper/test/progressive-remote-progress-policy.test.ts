@@ -428,7 +428,9 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     };
 
     await makeExecution("ingesting", "completed");
-    const running = await makeExecution("running", "running");
+    const runningJobs: Array<Awaited<ReturnType<typeof makeExecution>>> = [];
+    for (let index = 0; index < 7; index += 1)
+      runningJobs.push(await makeExecution("running", "running"));
     const reconciliation = reconcileProgressiveRemoteProgress(db, {
       automatic: true,
       signal: owner.signal,
@@ -436,31 +438,39 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     await settlementBegun;
     const settlementCallsBeforeLane = settlementHooks.settle.mock.calls.length;
     expect(settlementCallsBeforeLane).toBeGreaterThan(0);
-    await storeProgressiveRemoteReport(db, {
-      executionId: running.executionId,
-      solverId: running.solverId,
-      promiseId: running.promiseId,
-      report: running.report,
-    });
+    expect(vi.getTimerCount()).toBe(1);
+    for (const running of runningJobs)
+      await storeProgressiveRemoteReport(db, {
+        executionId: running.executionId,
+        solverId: running.solverId,
+        promiseId: running.promiseId,
+        report: running.report,
+      });
 
     await vi.advanceTimersByTimeAsync(15_000);
-    let applied = false;
-    for (let attempt = 0; attempt < 50 && !applied; attempt += 1) {
+    let appliedCount = 0;
+    for (let attempt = 0; attempt < 500 && appliedCount < 6; attempt += 1) {
       const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
-        FROM progressive_remote_progress_receipts WHERE sim_job_id=${running.executionId}::uuid`);
-      applied = Number(receipt?.count ?? 0) === 1;
-      if (!applied) await new Promise<void>(resolve => setImmediate(resolve));
+        FROM progressive_remote_progress_receipts
+        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
+      appliedCount = Number(receipt?.count ?? 0);
+      if (appliedCount < 6) await new Promise<void>(resolve => setImmediate(resolve));
     }
-    expect(applied).toBe(true);
-    expect(await db.execute(sql`SELECT sequence::integer AS sequence
-      FROM progressive_remote_progress_receipts WHERE sim_job_id=${running.executionId}::uuid`))
-      .toEqual([{ sequence: 1 }]);
+    expect(appliedCount).toBe(6);
+    const receipts = await db.execute(sql`SELECT sim_job_id::text AS sim_job_id, sequence::integer AS sequence
+      FROM progressive_remote_progress_receipts
+      WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})
+      ORDER BY sim_job_id`);
+    expect(receipts).toHaveLength(6);
+    expect(new Set(receipts.map(receipt => String(receipt.sim_job_id))).size).toBe(6);
+    expect(receipts.every(receipt => Number(receipt.sequence) === 1)).toBe(true);
     expect(settlementHooks.settle).toHaveBeenCalledTimes(settlementCallsBeforeLane);
 
     releaseSettlement({ kind: "settled", counts: { complete: 0, retry: 0, gaps: 0, cancelled: 0, waiting: 0 } });
     const receipt = await reconciliation;
     expect(receipt.settled).toBe(1);
     expect(receipt.errors).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
     throw rollback;
   }).catch(error => { if (error !== rollback) throw error; });
   owner.abort();

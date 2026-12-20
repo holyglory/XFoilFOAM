@@ -39,6 +39,8 @@ const HIGH_PROGRESSIVE_CAMPAIGN_JOBS_PER_RECONCILIATION =
   HIGH_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION + HIGH_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION;
 const LIVE_REPORT_LANE_DELAY_MS = 15_000;
 const LIVE_REPORT_LANE_REPORT_LIMIT = MAX_PROGRESSIVE_REPORTS_PER_EXECUTION;
+const LIVE_REPORT_LANE_EXECUTION_LIMIT = 6;
+const LIVE_REPORT_LANE_FAIR_WINDOW = 96;
 // Reports are authenticated and indexed in bounded pages, then committed one
 // at a time so a campaign lock never spans a whole report drain.
 const PROGRESSIVE_REPORT_PREPARATION_PAGE_SIZE = 8;
@@ -476,58 +478,190 @@ async function applyProgressiveRemoteProgressBatch(
 }
 
 // A terminal retention read can occupy this worker for minutes. Keep one
-// process-local flight per execution and let one delayed report-only pass use
-// the same pool; it never enters terminal selection or settlement.
+// process-wide hub flight and let one delayed report-only pass use the same
+// pool. It never enters terminal selection or settlement. The global timer is
+// shared by concurrent campaign workers, so four slow settlements do not make
+// four report lanes.
 const progressiveReportFlights = new Set<string>();
+type LiveReportLaneResult = {
+  selectedJobCount: number;
+  applied: number;
+  indexed: number;
+  stopped: number;
+  errors: number;
+};
+type LiveReportLaneFlight = {
+  controller: AbortController;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  started: boolean;
+  promise: Promise<void>;
+  resolve: () => void;
+  finish: () => void;
+};
+let progressiveLiveReportLaneFlight: LiveReportLaneFlight | undefined;
+const progressiveLiveReportLaneRecent = new Set<string>();
+
+function rememberLiveReportLaneJobs(jobIds: readonly string[]) {
+  for (const jobId of jobIds) {
+    progressiveLiveReportLaneRecent.delete(jobId);
+    progressiveLiveReportLaneRecent.add(jobId);
+  }
+  while (progressiveLiveReportLaneRecent.size > LIVE_REPORT_LANE_FAIR_WINDOW) {
+    const oldest = progressiveLiveReportLaneRecent.values().next().value as string | undefined;
+    if (oldest === undefined) break;
+    progressiveLiveReportLaneRecent.delete(oldest);
+  }
+}
+
+async function selectLiveReportLaneJobs(db: DB, settlingExecutionId: string) {
+  const read = async () => {
+    const candidates = await db.execute(
+      progressiveReportJobsSql(
+        undefined,
+        MAX_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION,
+        {
+          automatic: true,
+          activeOnly: true,
+          excludeJobIds: [
+            ...progressiveReportFlights,
+            settlingExecutionId,
+            ...progressiveLiveReportLaneRecent,
+          ],
+        },
+      ),
+    );
+    return candidates.filter((candidate) =>
+      !progressiveReportFlights.has(String(candidate.sim_job_id)) &&
+      String(candidate.sim_job_id) !== settlingExecutionId,
+    );
+  };
+  let selected = await read();
+  // Once every visible live job has had a turn, begin a new bounded cycle.
+  // Main flights remain excluded on the reset query.
+  if (!selected.length && progressiveLiveReportLaneRecent.size) {
+    progressiveLiveReportLaneRecent.clear();
+    selected = await read();
+  }
+  const bounded = selected.slice(0, LIVE_REPORT_LANE_EXECUTION_LIMIT);
+  rememberLiveReportLaneJobs(bounded.map((candidate) => String(candidate.sim_job_id)));
+  return bounded;
+}
 
 async function runLiveReportLane(
   db: DB,
   settlingExecutionId: string,
   signal: AbortSignal,
-) {
+) : Promise<LiveReportLaneResult> {
   signal.throwIfAborted();
-  const candidates = await db.execute(
-    progressiveReportJobsSql(
-      undefined,
-      MAX_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION,
-      {
-        automatic: true,
-        excludeJobIds: [...progressiveReportFlights, settlingExecutionId],
-      },
-    ),
-  );
-  const selected = candidates.find((candidate) =>
-    !progressiveReportFlights.has(String(candidate.sim_job_id)) &&
-    String(candidate.sim_job_id) !== settlingExecutionId,
-  );
-  if (!selected)
-    return { selectedJobId: null, applied: 0, indexed: 0, stopped: 0, errors: 0 };
-  const executionId = String(selected.sim_job_id);
-  if (progressiveReportFlights.has(executionId))
-    return { selectedJobId: null, applied: 0, indexed: 0, stopped: 0, errors: 0 };
-  progressiveReportFlights.add(executionId);
-  try {
-    const batch = await observeSweeperPhase("report_live_lane", () =>
-      applyProgressiveRemoteProgressBatch(
-        db,
-        executionId,
-        LIVE_REPORT_LANE_REPORT_LIMIT,
-        signal,
-      ),
-    );
+  const receipt: LiveReportLaneResult = {
+    selectedJobCount: 0,
+    applied: 0,
+    indexed: 0,
+    stopped: 0,
+    errors: 0,
+  };
+  const selected = await selectLiveReportLaneJobs(db, settlingExecutionId);
+  for (const candidate of selected) {
     signal.throwIfAborted();
-    await db.execute(sql`UPDATE sim_jobs SET "polledAt"=clock_timestamp()
-      WHERE id=${executionId}::uuid`);
-    return {
-      selectedJobId: executionId,
-      applied: batch.applied,
-      indexed: batch.indexed,
-      stopped: batch.stopped,
-      errors: batch.errors.length,
-    };
-  } finally {
-    progressiveReportFlights.delete(executionId);
+    const executionId = String(candidate.sim_job_id);
+    if (progressiveReportFlights.has(executionId)) continue;
+    progressiveReportFlights.add(executionId);
+    receipt.selectedJobCount += 1;
+    try {
+      const batch = await observeSweeperPhase("report_live_lane", () =>
+        applyProgressiveRemoteProgressBatch(
+          db,
+          executionId,
+          LIVE_REPORT_LANE_REPORT_LIMIT,
+          signal,
+        ),
+      );
+      signal.throwIfAborted();
+      await db.execute(sql`UPDATE sim_jobs SET "polledAt"=clock_timestamp()
+        WHERE id=${executionId}::uuid`);
+      receipt.applied += batch.applied;
+      receipt.indexed += batch.indexed;
+      receipt.stopped += batch.stopped;
+      receipt.errors += batch.errors.length;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      receipt.errors += 1;
+    } finally {
+      progressiveReportFlights.delete(executionId);
+    }
   }
+  return receipt;
+}
+
+function stopLiveReportLane() {
+  const flight = progressiveLiveReportLaneFlight;
+  if (!flight) return;
+  flight.controller.abort();
+  if (!flight.started) {
+    if (flight.timer) clearTimeout(flight.timer);
+    flight.timer = undefined;
+    flight.finish();
+  }
+}
+
+function scheduleLiveReportLane(
+  db: DB,
+  settlingExecutionId: string,
+  signal: AbortSignal,
+) {
+  if (signal.aborted) return Promise.resolve();
+  const existing = progressiveLiveReportLaneFlight;
+  if (existing) return existing.promise;
+  const controller = new AbortController();
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  const flight: LiveReportLaneFlight = {
+    controller,
+    timer: undefined as ReturnType<typeof setTimeout> | undefined,
+    started: false,
+    promise,
+    resolve,
+    finish: () => undefined,
+  };
+  const finish = () => {
+    if (progressiveLiveReportLaneFlight !== flight) return;
+    if (flight.timer) clearTimeout(flight.timer);
+    flight.timer = undefined;
+    signal.removeEventListener("abort", abort);
+    progressiveLiveReportLaneFlight = undefined;
+    flight.resolve();
+  };
+  const abort = () => {
+    flight.controller.abort();
+    if (!flight.started) finish();
+  };
+  flight.finish = finish;
+  progressiveLiveReportLaneFlight = flight;
+  signal.addEventListener("abort", abort, { once: true });
+  flight.timer = setTimeout(() => {
+    flight.timer = undefined;
+    if (signal.aborted || flight.controller.signal.aborted) {
+      finish();
+      return;
+    }
+    flight.started = true;
+    runLiveReportLane(db, settlingExecutionId, flight.controller.signal)
+      .then((result) => console.log(JSON.stringify({
+        component: "progressive-live-report-lane",
+        settlingExecutionId,
+        ...result,
+      })))
+      .catch((error: unknown) => {
+        if (!flight.controller.signal.aborted)
+          console.error(
+            "[sweeper] progressive live report lane failed:",
+            error instanceof Error ? error.message : "unknown error",
+          );
+      })
+      .finally(finish);
+  }, LIVE_REPORT_LANE_DELAY_MS);
+  flight.timer.unref?.();
+  return promise;
 }
 
 async function settleProgressiveRemoteJobWithLiveReportLane(
@@ -538,33 +672,11 @@ async function settleProgressiveRemoteJobWithLiveReportLane(
 ) {
   if (!automatic || configuredDeploymentRole() !== "hub" || !signal)
     return settleProgressiveRemoteJob(db, executionId);
-  let lane: Promise<unknown> | undefined;
-  let settlementFinished = false;
-  // One timer and one pass only. The service signal and the finally join keep
-  // both the timer and the report flight bounded across shutdown and errors.
-  const timer = setTimeout(() => {
-    // clearTimeout cannot cancel a callback that is already queued. Keep the
-    // callback inert if settlement won that race before the timer ran.
-    if (settlementFinished || signal.aborted) return;
-    lane = runLiveReportLane(db, executionId, signal)
-      .then((result) => console.log(JSON.stringify({
-        component: "progressive-live-report-lane",
-        settlingExecutionId: executionId,
-        ...result,
-      })))
-      .catch((error: unknown) => {
-        console.error(
-          "[sweeper] progressive live report lane failed:",
-          error instanceof Error ? error.message : "unknown error",
-        );
-      });
-  }, LIVE_REPORT_LANE_DELAY_MS);
-  timer.unref?.();
+  const lane = scheduleLiveReportLane(db, executionId, signal);
   try {
     return await settleProgressiveRemoteJob(db, executionId);
   } finally {
-    settlementFinished = true;
-    clearTimeout(timer);
+    stopLiveReportLane();
     await lane;
   }
 }

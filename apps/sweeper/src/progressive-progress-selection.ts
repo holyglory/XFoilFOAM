@@ -82,7 +82,7 @@ export function progressiveReportPressureSql(jobIds?: string[]) {
 export function progressiveReportJobsSql(
   jobIds?: string[],
   reportBudget = 8,
-  options: { automatic?: boolean; excludeJobIds?: readonly string[] } = {},
+  options: { automatic?: boolean; excludeJobIds?: readonly string[]; activeOnly?: boolean } = {},
 ) {
   if (!Number.isSafeInteger(reportBudget) || reportBudget < 8 || reportBudget > PROGRESSIVE_REPORT_JOB_LIMIT)
     throw new Error("Report drain budget must preserve live headroom within its selection bound");
@@ -117,6 +117,7 @@ export function progressiveReportJobsSql(
       JOIN sim_jobs job ON job.id = state.sim_job_id
       WHERE ${executionScope(jobIds)} ${excludedExecutionScope(options.excludeJobIds)}
         AND EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = job.id)
+        ${options.activeOnly ? sql`AND NOT ${terminalReportJob}` : sql``}
     ), active_head AS MATERIALIZED (
       SELECT eligible.*
       FROM eligible
