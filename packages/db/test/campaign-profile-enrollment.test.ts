@@ -20163,6 +20163,30 @@ describe("subsonic through precise priority", () => {
   }
 
   describe("prioritizes subsonic CFD targets under steady FAST passes", () => {
+    async function registerFastArchive(attemptId: string) {
+      const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, attemptId));
+      const digest = analysisContentHash({ attemptId, kind: "fast-pass-closure" });
+      const identity = {
+        bucket: "isolated-pass-closure", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
+        storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
+        crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
+        manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+      };
+      const owner = {
+        resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
+        engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
+        solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg,
+      };
+      const [bundle] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "engine_bundle",
+        storageKey: identity.objectKey, mimeType: "application/zstd", sha256: digest, byteSize: identity.storedByteSize }).returning();
+      const [manifest] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "manifest",
+        storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json", sha256: identity.manifestSha256,
+        byteSize: identity.manifestByteSize }).returning();
+      await registerVerifiedBrokeredEvidenceArchive(db, { resultId: raw.resultId!, resultAttemptId: raw.id,
+        sourceArtifactId: bundle.id, manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
+        memberSet: progressiveArchiveMembers });
+    }
+
     async function policyScope(campaignId: string) {
       const [row] = await db.execute(sql`SELECT epoch.id, campaign.current_plan_revision_id
         FROM calculation_epochs epoch CROSS JOIN sim_campaigns campaign
@@ -20171,6 +20195,7 @@ describe("subsonic through precise priority", () => {
     }
 
     it("closes settled fast anchors without a NeuralFoil prior only on a clean full low grid, leaving high pending", async () => {
+      const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
       const campaignId = await campaign("active", [32.173, 42.173, 680.6], [0]);
       const identity = await policyScope(campaignId);
       await expect(previewFastPassPolicy(db, identity)).rejects.toThrow("outstanding campaign scope");
@@ -20180,10 +20205,13 @@ describe("subsonic through precise priority", () => {
         await failProgressiveWork(db, lease, "geometry fit unavailable", false);
       }
       expect(await initializeProgressiveCfdWork(db)).toBe(3);
+      const evidence: string[] = [];
       for (let index = 0; index < 2; index++) {
         const fast = (await claimCfd())!;
         expect(fast.physical.derived.mach).toBeLessThan(1);
-        expect((await finish(fast, true)).settlement).toMatchObject({ complete: 1 });
+        const finished = await finish(fast, true);
+        expect(finished.settlement).toMatchObject({ complete: 1 });
+        evidence.push(finished.evidenceId);
       }
       const oldUnits = () => db.execute(sql`SELECT u.* FROM progressive_cfd_units u
         JOIN progressive_work w ON w.id = u.work_id
@@ -20203,12 +20231,16 @@ describe("subsonic through precise priority", () => {
         AND dirty AND checked_at IS NULL AND cardinality(ready_ids) = 0`)).toHaveLength(3);
       expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 0, admitted: 0 });
 
-      // Exercise the stage reader's persisted planner contract independently.
-      // Both single-angle low targets above have stored accepted RANS and a stop.
-      const covered = await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty = false,
-        checked_at = clock_timestamp(), credited = required WHERE campaign_id = ${campaignId} AND NOT high
-        RETURNING work_id`);
+      await registerFastArchive(evidence[0]);
+      await refreshFastPassTargets(db, identity.epochId);
+      expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 0, admitted: 0 });
+      await registerFastArchive(evidence[1]);
+      await refreshFastPassTargets(db, identity.epochId);
+      const covered = await db.execute(sql`SELECT work_id FROM progressive_fast_pass_targets WHERE campaign_id = ${campaignId}
+        AND NOT high AND NOT dirty AND credited = required`);
       expect(covered).toHaveLength(2);
+      await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty = true,ready_ids = '{}'
+        WHERE campaign_id = ${campaignId} AND high`);
       const hold = async (change: SQL) => {
         const rollback = new Error("restore exact FAST page");
         await expect(db.transaction(async raw => {
@@ -20226,6 +20258,10 @@ describe("subsonic through precise priority", () => {
       await hold(sql`UPDATE progressive_scope_requests SET requested_version = requested_version + 1
         WHERE campaign_id = ${campaignId}`);
       expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 2, admitted: 0 });
+      // Changing work state can invalidate the projection. A clean recheck
+      // must advance the speed cursor without another decision or receipt.
+      await refreshFastPassTargets(db, identity.epochId);
+      expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 0, admitted: 0 });
       expect(await db.execute(sql`SELECT cohort,stage,status FROM progressive_generation_cohorts
         WHERE generation_id = ${generation.generationId} ORDER BY cohort`)).toEqual([
         { cohort: "high", stage: 2, status: "active" }, { cohort: "low", stage: 3, status: "active" },
@@ -20244,6 +20280,7 @@ describe("subsonic through precise priority", () => {
       expect(additional).toMatchObject({ campaignId, error: null });
       expect(additional.generationId).not.toBe(generation.generationId);
       await expect(activateFastPassPolicy(db, identity, preview.reviewSha256)).rejects.toThrow("scope changed");
+      await refreshFastPassTargets(db, identity.epochId);
       expect(await db.execute(sql`SELECT 1 FROM progressive_fast_pass_targets WHERE generation_id = ${additional.generationId}
         AND dirty AND credited = 0 AND cardinality(ready_ids) = 0`)).toHaveLength(3);
       expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 0, admitted: 0 });
