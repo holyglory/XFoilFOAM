@@ -20,14 +20,19 @@ export async function deferProgressiveAdaptiveFastUnits(
       SELECT status, current_plan_revision_id FROM sim_campaigns
       WHERE id = ${campaignId}::uuid FOR UPDATE
     `);
+    // Read again after the campaign lock. Activation may have committed
+    // while this transaction was waiting for the same campaign.
     const [policy] = await connection.execute(sql`
-      SELECT policy FROM campaign_progressive_execution_policies
-      WHERE campaign_id = ${campaignId}::uuid
+      SELECT (SELECT policy FROM campaign_progressive_execution_policies
+        WHERE campaign_id = ${campaignId}::uuid) AS policy,
+        EXISTS (SELECT FROM campaign_fast_pass_policies
+          WHERE campaign_id = ${campaignId}::uuid) AS managed
     `);
+    if (policy?.managed !== false)
+      throw new Error("Adaptive fast deferral is unavailable for steady FAST pass campaigns");
     if (
       !epoch ||
       !campaign ||
-      !policy ||
       String(policy.policy) !== SUBSONIC_THROUGH_PRECISE_POLICY ||
       !["active", "attention", "paused"].includes(String(campaign.status))
     )

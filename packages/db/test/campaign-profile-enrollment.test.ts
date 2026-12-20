@@ -1531,7 +1531,7 @@ async function campaign(
       },
       numerics,
     },
-  });
+  }, "legacy-progressive-fixture");
   const id = launch.campaign.id;
   campaignIds.push(id);
   if (status !== "active")
@@ -23515,7 +23515,32 @@ describe("subsonic through precise priority", () => {
     expect(await db.execute(sql`SELECT count(*)::int AS count FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
       WHERE work.generation_id = ${fixture.generationId} AND work.target_id <> ${first.targetId} AND unit.state = 'pending'`))
       .toEqual([{ count: 4 }]);
-    expect(await claimCfd()).toMatchObject({ targetId: first.targetId, alpha: -2, stage: 2 });
+    // Keep the eligible legacy claim pending for the same operator journey
+    // before and after explicit adoption.
+    const claimed = await completionRollback(connection => claimProgressiveCfdUnit(connection, {
+      owner: "isolated-cfd", leaseSeconds: 120, localTimeStepVersion: 1,
+    }));
+    expect(claimed).toMatchObject({ targetId: first.targetId, alpha: -2, stage: 2 });
+    const command = (mode: "--dry-run" | "--apply") => execFileSync(process.execPath,
+      ["--import", "tsx", "src/defer-progressive-adaptive.ts", fixture.campaignId, mode],
+      { cwd: resolve(ROOT, "packages/db"), env: { ...process.env, DATABASE_URL: targetUrl.toString() },
+        timeout: 45_000, encoding: "utf8", stdio: "pipe" });
+    expect(JSON.parse(command("--dry-run")).result).toMatchObject({ deferred: 1 });
+    const [campaign] = await db.execute(sql`SELECT current_plan_revision_id FROM sim_campaigns
+      WHERE id = ${fixture.campaignId}`);
+    const identity = { campaignId: fixture.campaignId, epochId: fixture.epochId,
+      planRevisionId: String(campaign.current_plan_revision_id) };
+    const review = await previewFastPassPolicy(db, identity);
+    await activateFastPassPolicy(db, identity, review.reviewSha256);
+    const state = () => db.execute(sql`SELECT u.state, u.error, w.error AS work_error, c.adaptive_fast_deferred,
+        (SELECT enabled FROM sweeper_state WHERE id = 1) AS enabled
+      FROM progressive_cfd_units u JOIN progressive_work w ON w.id = u.work_id
+      JOIN progressive_generation_cohorts c ON c.generation_id = w.generation_id AND c.cohort = 'low'
+      WHERE u.id = ${claimed!.id}`);
+    const before = await state();
+    expect(before).toMatchObject([{ state: "pending", adaptive_fast_deferred: false }]);
+    expect(() => command("--apply")).toThrow("Adaptive fast deferral is unavailable for steady FAST pass campaigns");
+    expect(await state()).toEqual(before);
   }, 120_000);
 
   async function activatePasses(fixture: Awaited<ReturnType<typeof scope>>) {

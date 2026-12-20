@@ -110,6 +110,7 @@ async function launchCampaign(
   name: string,
   speed: number,
   idemKey: string,
+  mode?: "legacy-progressive-fixture",
 ): Promise<string> {
   const launch = await materializeCampaignLaunch(db, {
     name,
@@ -136,7 +137,7 @@ async function launchCampaign(
         outputProfileId: profileIds.output,
       },
     },
-  });
+  }, mode);
   return launch.campaign.id;
 }
 
@@ -333,6 +334,7 @@ async function progressiveLostJobFixture(stage: 2 | 3 = 2) {
     `${PREFIX} progressive ${identity}`,
     21.43 + progressiveCampaignIds.length / 100,
     identity,
+    "legacy-progressive-fixture",
   );
   progressiveCampaignIds.push(campaignId);
   await materializeProgressiveCampaignScope(db, campaignId);

@@ -741,6 +741,8 @@ try {
     .set({ gasThermodynamics: gasModel })
     .where(eq(mediums.id, medium.id));
   report.selectedMaterialModel = gasModel;
+  // The explicit URANS history canary needs the old failed-anchor path.
+  // Ordinary FAST and certified RANS journeys use the launch default.
   const launched = await materializeCampaignLaunch(db, {
     name: prefix,
     priority: 5,
@@ -772,7 +774,7 @@ try {
         outputProfileId: output.id,
       },
     },
-  });
+  }, requireUransHistories ? "legacy-progressive-fixture" : undefined);
   campaignId = launched.campaign.id;
   const [scope] =
     await db.execute(sql`SELECT count(DISTINCT airfoil_id)::int AS profiles

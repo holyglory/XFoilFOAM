@@ -10,7 +10,9 @@ import { createHash } from "node:crypto";
 import {
   progressiveCampaignActiveStageSql,
   progressiveFastPassPolicySql,
+  SUBSONIC_THROUGH_PRECISE_POLICY,
 } from "./progressive-execution-policy";
+import { FAST_PASS_POLICY } from "./progressive-fast-pass-policy";
 
 import {
   AUTO_PRECALC_CONTINUATION_BUDGET_S,
@@ -2673,6 +2675,9 @@ async function validateCampaignAirfoils(
 export async function materializeCampaignLaunch(
   db: DB,
   input: CampaignLaunchInput,
+  // Only isolated fixtures reconstruct the pre-adoption scheduler. Keep this
+  // out of request data, the saved physical plan and the idempotency key.
+  launchMode: "ordinary" | "legacy-progressive-fixture" = "ordinary",
 ): Promise<CampaignLaunchResult> {
   const plan = normalizeCampaignPlan(input.plan);
   if (!input.idempotencyKey || input.idempotencyKey.length < 8) {
@@ -2792,6 +2797,20 @@ export async function materializeCampaignLaunch(
       .where(eq(simCampaigns.id, campaign.id));
 
     await recordDefaultLocalStepPolicy(asDb(tx), campaign.id, planRevision.id);
+
+    // Both policies belong to the campaign and cover later enrollment and
+    // plan revisions. Replays return above, and benchmarks launch separately.
+    if (launchMode !== "legacy-progressive-fixture") {
+      await asDb(tx).execute(sql`
+        WITH priority AS (
+          INSERT INTO campaign_progressive_execution_policies(campaign_id, policy)
+          VALUES (${campaign.id}::uuid, ${SUBSONIC_THROUGH_PRECISE_POLICY})
+          RETURNING campaign_id
+        )
+        INSERT INTO campaign_fast_pass_policies(campaign_id, policy)
+        SELECT campaign_id, ${FAST_PASS_POLICY} FROM priority
+      `);
+    }
 
     await asDb(tx)
       .insert(simCampaignAirfoils)

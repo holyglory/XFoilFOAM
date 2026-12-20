@@ -169,7 +169,7 @@ const points = [
   { x: 1, y: 0 },
 ];
 
-async function launch(label: string, speed: number) {
+async function launch(label: string, speed: number, mode?: "legacy-progressive-fixture") {
   const launched = await materializeCampaignLaunch(db, {
     name: `${PREFIX} ${label}`,
     priority: 8,
@@ -202,7 +202,7 @@ async function launch(label: string, speed: number) {
         outputProfileId: profileIds.output,
       },
     },
-  });
+  }, mode);
   campaignIds.push(launched.campaign.id);
   return launched.campaign.id;
 }
@@ -714,7 +714,7 @@ describe("campaign compose→submit lifecycle boundary", () => {
   }, 120000);
 
   it("keeps progressive batch retry claims tied to each exact live unit and token", async () => {
-    const campaignId = await launch("bulk-progressive-retry", 18.1371);
+    const campaignId = await launch("bulk-progressive-retry", 18.1371, "legacy-progressive-fixture");
     const original = await progressiveSubmissionFixture(campaignId);
     expect(original.leases.length).toBeGreaterThan(1);
     const before = await db
@@ -877,7 +877,7 @@ describe("campaign compose→submit lifecycle boundary", () => {
   }, 120000);
 
   it("persists progressive RANS compensation and holds execution ownership when pause commits during submit", async () => {
-    const campaignId = await launch("pause-rans", 18.137);
+    const campaignId = await launch("pause-rans", 18.137, "legacy-progressive-fixture");
     const prepared = await progressiveSubmissionFixture(campaignId);
     const cancelledEngineIds: string[] = [];
     const engineJobId = prepared.jobId;
@@ -2988,7 +2988,7 @@ describe("campaign compose→submit lifecycle boundary", () => {
   }, 120000);
 
   it("retries persisted compensating cancellation even when the engine queue omits the task", async () => {
-    const campaignId = await launch("durable-compensation", 22.137);
+    const campaignId = await launch("durable-compensation", 22.137, "legacy-progressive-fixture");
     const setup = await setupFor(campaignId);
     const prepared = await progressiveSubmissionFixture(campaignId);
     const [job] = await db
