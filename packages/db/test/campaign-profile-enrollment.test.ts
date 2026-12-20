@@ -2214,6 +2214,7 @@ function executionStopProof(engineJobId: string): EngineExecutionStopProof {
 async function addNeverStartedAttemptHistory(
   fixture: { composed: { jobId: string } },
   lease: ProgressiveCfdLease,
+  options: { targetId?: string } = {},
 ) {
   const [currentJob] = await db.execute(sql`
     SELECT airfoil_id, bc_ids, reference_chord_m, campaign_id,
@@ -2229,6 +2230,17 @@ async function addNeverStartedAttemptHistory(
   `);
   const priorJobId = randomUUID();
   const priorToken = randomUUID();
+  const payload = structuredClone(currentJob.request_payload) as {
+    engineRequest: { execution_id: string };
+    progressive: { executionId: string; targetId: string; tokens: string[];
+      units: Array<{ unitId: string; token: string }> };
+  };
+  payload.engineRequest.execution_id = priorJobId;
+  payload.progressive.executionId = priorJobId;
+  payload.progressive.targetId = options.targetId ?? payload.progressive.targetId;
+  payload.progressive.tokens = [priorToken];
+  payload.progressive.units = payload.progressive.units.filter(unit => unit.unitId === lease.id)
+    .map(unit => ({ ...unit, token: priorToken }));
   const proof = {
     ...executionStopProof(priorJobId),
     fence: "cancel_marker" as const,
@@ -2243,7 +2255,7 @@ async function addNeverStartedAttemptHistory(
       ${JSON.stringify(currentJob.bc_ids)}::jsonb, ${currentJob.reference_chord_m},
       ${currentJob.campaign_id}, ${currentJob.simulation_preset_revision_id},
       'cancelled'::sim_job_status, 'cancelled',
-      ${JSON.stringify(currentJob.request_payload)}::jsonb,
+      ${JSON.stringify(payload)}::jsonb,
       clock_timestamp(), clock_timestamp())
   `);
   await db.execute(sql`
@@ -2262,6 +2274,7 @@ async function addNeverStartedAttemptHistory(
     VALUES (${priorJobId}::uuid, ${priorJobId}, ${currentEpoch.epoch_id}::uuid,
       ${JSON.stringify(proof)}::jsonb, ${analysisContentHash(proof)}, clock_timestamp())
   `);
+  return { jobId: priorJobId, token: priorToken };
 }
 
 describe("progressive durable stage transitions", () => {
@@ -3474,9 +3487,18 @@ describe("progressive durable stage transitions", () => {
     })).rejects.toBe(rollback);
   }, 120_000);
 
-  it("caps repeated never-started submissions with a stranded FAST gap operator", async () => {
+  async function noStartGapFixture(runtimeSeconds: number | null, wrongTarget = false) {
     const fixture = await fitFixture(2, false, [0]);
     const lease = fixture.leases[0]!;
+    if (runtimeSeconds !== null) {
+      const allocation = fixture.composed.request.resources!.case_solver_allocations![0]!;
+      expect(await recordProgressiveCfdRuntimeProgress(db, {
+        simJobId: fixture.composed.jobId, engineJobId: fixture.engineJobId,
+        progress: { version: 1, job_id: fixture.engineJobId,
+          observed_at: new Date().toISOString(), cases: [{ ...allocation,
+            solver_active_seconds: runtimeSeconds, solver_running: true }] },
+      })).toMatchObject({ updated: 1 });
+    }
     const evidence = await fixture.save(60, "rans", 0, {
       fidelity: "rans",
       failure_disposition: "none",
@@ -3498,15 +3520,16 @@ describe("progressive durable stage transitions", () => {
     await fixture.record([evidence]);
     await acknowledgeProgressiveCfdExecutionStop(db, {
       simJobId: fixture.composed.jobId,
-      proof: executionStopProof(fixture.engineJobId),
+      proof: { ...executionStopProof(fixture.engineJobId), ownership_basis: "recorded_execution_namespace" },
     });
     await db
       .update(simJobs)
       .set({ status: "failed", engineState: "failed", ingestedAt: new Date() })
       .where(eq(simJobs.id, fixture.composed.jobId));
     expect(await recordProgressiveCfdRecoveryPlans(db, fixture.composed.jobId)).toBe(1);
-    await addNeverStartedAttemptHistory(fixture, lease);
-    await addNeverStartedAttemptHistory(fixture, lease);
+    const firstNoStart = await addNeverStartedAttemptHistory(fixture, lease,
+      wrongTarget ? { targetId: "0".repeat(64) } : {});
+    const secondNoStart = await addNeverStartedAttemptHistory(fixture, lease);
     await db.execute(sql`UPDATE progressive_cfd_units SET attempts = 3 WHERE id = ${lease.id}::uuid`);
 
     expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId)).toMatchObject({
@@ -3525,6 +3548,11 @@ describe("progressive durable stage transitions", () => {
     await db.execute(sql`UPDATE progressive_cfd_units SET state = 'pending',
       error = 'stored RANS diagnosis; bounded immutable URANS recovery admitted'
       WHERE id = ${lease.id}::uuid`);
+    return { fixture, lease, evidence, firstNoStart, secondNoStart };
+  }
+
+  it.each([null, 0, 45, 60])("caps repeated never-started submissions with a stranded FAST gap operator (parent runtime %s)", async runtimeSeconds => {
+    const { fixture, lease } = await noStartGapFixture(runtimeSeconds);
     const before = await db.execute(sql`
       SELECT to_jsonb(unit) AS unit, to_jsonb(attempt) AS attempts
       FROM progressive_cfd_units unit
@@ -3570,12 +3598,87 @@ describe("progressive durable stage transitions", () => {
       SELECT to_jsonb(attempt) AS attempts
       FROM progressive_cfd_attempts attempt WHERE attempt.unit_id = ${lease.id}::uuid
       ORDER BY attempt.started_at, attempt.token
-    `)).toHaveLength(3);
+    `)).toEqual(before.map(row => ({ attempts: row.attempts })));
     await expect(recoverProgressiveFastNoStartGaps(db, {
       campaignId: fixture.campaignId,
       expectedCount: 2,
       unitIds: [lease.id],
     })).rejects.toThrow("unique, exact, bounded reviewed unit list");
+  }, 120_000);
+
+  it.each(["target", "runtime-owner", "runtime-signature", "runtime-credit", "unit-credit",
+    "runtime-allocation", "runtime-after-stop", "no-start-work", "no-start-runtime", "no-start-running",
+    "no-start-evidence", "no-start-artifact",
+    "three-no-starts"] as const)("caps repeated never-started submissions: refuses %s without mutation", async fault => {
+    const { fixture, lease, evidence, firstNoStart } = await noStartGapFixture(45, fault === "target");
+    if (fault === "three-no-starts") {
+      await addNeverStartedAttemptHistory(fixture, lease);
+      await db.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id=${lease.id}::uuid`);
+    }
+    const rollback = new Error("rollback isolated no-start history refusal");
+    await expect(db.transaction(async raw => {
+      const tx = raw as unknown as DB;
+      if (fault === "runtime-owner")
+        await tx.execute(sql`UPDATE progressive_cfd_runtime_progress SET engine_job_id=${randomUUID()} WHERE attempt_token=${lease.token}::uuid`);
+      else if (fault === "runtime-signature")
+        await tx.execute(sql`UPDATE progressive_cfd_runtime_progress SET observation_signature=${"0".repeat(64)} WHERE attempt_token=${lease.token}::uuid`);
+      else if (fault === "runtime-credit") {
+        // Keep the unit/attempt sum internally consistent, but below the
+        // authentic 45-second runtime. This cannot forgive uncharged work.
+        await tx.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=44 WHERE token=${lease.token}::uuid`);
+        await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=44 WHERE id=${lease.id}::uuid`);
+      } else if (fault === "unit-credit")
+        await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=59 WHERE id=${lease.id}::uuid`);
+      else if (fault === "runtime-allocation") {
+        const [row] = await tx.execute(sql`SELECT observation FROM progressive_cfd_runtime_progress WHERE attempt_token=${lease.token}::uuid`);
+        const observation = structuredClone(row.observation) as { case: { limit_seconds: number } };
+        observation.case.limit_seconds -= 1;
+        await tx.execute(sql`UPDATE progressive_cfd_runtime_progress SET limit_seconds=${observation.case.limit_seconds},
+          observation=${JSON.stringify(observation)}::jsonb, observation_signature=${analysisContentHash(observation)}
+          WHERE attempt_token=${lease.token}::uuid`);
+      } else if (fault === "runtime-after-stop") {
+        const [row] = await tx.execute(sql`SELECT observation FROM progressive_cfd_runtime_progress WHERE attempt_token=${lease.token}::uuid`);
+        const observation = structuredClone(row.observation) as { observed_at: string };
+        observation.observed_at = "2099-01-01T00:00:00Z";
+        await tx.execute(sql`UPDATE progressive_cfd_runtime_progress SET observed_at=${observation.observed_at}::timestamptz,
+          observation=${JSON.stringify(observation)}::jsonb, observation_signature=${analysisContentHash(observation)}
+          WHERE attempt_token=${lease.token}::uuid`);
+      } else if (fault === "no-start-work") {
+        await tx.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=1 WHERE token=${firstNoStart.token}::uuid`);
+        await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=61 WHERE id=${lease.id}::uuid`);
+      } else if (fault === "no-start-runtime" || fault === "no-start-running") {
+        const allocation = fixture.composed.request.resources!.case_solver_allocations![0]!;
+        const seconds = fault === "no-start-runtime" ? 1 : 0;
+        const running = fault === "no-start-running";
+        const observation = { job_id: firstNoStart.jobId, observed_at: new Date(0).toISOString(),
+          case: { ...allocation, solver_active_seconds: seconds, solver_running: running } };
+        await tx.execute(sql`INSERT INTO progressive_cfd_runtime_progress(attempt_token,engine_job_id,observed_at,
+          active_seconds,limit_seconds,solver_running,observation,observation_signature)
+          VALUES(${firstNoStart.token}::uuid,${firstNoStart.jobId},${observation.observed_at}::timestamptz,${seconds},
+          ${allocation.limit_seconds},${running},${JSON.stringify(observation)}::jsonb,${analysisContentHash(observation)})`);
+      } else if (fault === "no-start-evidence") {
+        await tx.execute(sql`INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,simulation_preset_revision_id,
+          aoa_deg,sim_job_id,engine_job_id,status,source,regime,error)
+          SELECT ${randomUUID()}::uuid,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
+            ${firstNoStart.jobId}::uuid,${firstNoStart.jobId},'failed','queued','rans','synthetic contradictory evidence'
+          FROM result_attempts WHERE id=${evidence}::uuid`);
+      } else if (fault === "no-start-artifact") {
+        await tx.execute(sql`INSERT INTO solver_evidence_artifacts(airfoil_id,sim_job_id,engine_job_id,
+          kind,storage_key,mime_type,sha256,byte_size)
+          SELECT airfoil_id,${firstNoStart.jobId}::uuid,${firstNoStart.jobId},'manifest',
+            ${`no-start-contradiction/${randomUUID()}`},'application/json',${"a".repeat(64)},1
+          FROM result_attempts WHERE id=${evidence}::uuid`);
+      }
+      const snapshot = () => tx.execute(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(attempt) AS attempt
+        FROM progressive_cfd_units unit JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+        WHERE unit.id=${lease.id}::uuid ORDER BY attempt.token`);
+      const before = await snapshot();
+      for (const apply of [false, true])
+        await expect(recoverProgressiveFastNoStartGaps(tx, { campaignId: fixture.campaignId,
+          expectedCount: 1, unitIds: [lease.id], apply })).rejects.toThrow("reviewed proof set failed closed");
+      expect(await snapshot()).toEqual(before);
+      throw rollback;
+    })).rejects.toBe(rollback);
   }, 120_000);
 
   describe("bounded completion retry eligibility", () => {
