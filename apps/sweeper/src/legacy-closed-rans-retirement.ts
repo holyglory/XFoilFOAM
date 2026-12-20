@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { canonicalAnalysisJson, type DB } from "@aerodb/db";
+import type { Sql } from "@aerodb/db/client";
+import { withProgressiveReportReadSignal, withWorkerReportDeliveryReads } from "@aerodb/db/progressive-report-reader";
 import { sql } from "drizzle-orm";
 import { configuredDeploymentRole } from "./config";
-import { inspectLegacyClosedRansCustody, isClosedProgressiveNativeOwner } from "./closed-progressive-retention";
+import { inspectLegacyClosedRansCustody, isClosedProgressiveNativeOwner, withClosedWorkerRetentionLease } from "./closed-progressive-retention";
 import { RetentionFiles, type LegacyClosedRansInventory } from "./retention-files";
 import { callNative, readLegacyClosedRansState, type LegacyClosedRansState } from "./worker-retirement";
 import { assertOrdinaryRegisteredCustody, assertRegisteredCheckpointReleased } from "./registered-retention-owner";
@@ -17,11 +19,12 @@ const sha = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest = (value: unknown) => createHash("sha256").update(canonicalAnalysisJson(value)).digest("hex");
 type Options = {
-  action: "preview" | "prepare" | "apply" | "recover";
+  action: "preview" | "prepare" | "prepare-preview" | "apply" | "recover";
   volume: string;
   timeoutMs: number;
   signal: AbortSignal;
   plan?: string;
+  retentionSql?: Sql;
 };
 type NativeReceipt = {version:1;job:string;plan:string;files:number;allocatedBytes:number;status:"planned"|"removed"};
 type Adoption = {inventorySha256:string;scientificSha256:string;originalStripSha256:string;strippedAt:string};
@@ -119,13 +122,10 @@ async function native(options: Options, packet: Record<string, unknown>, expecte
   return result;
 }
 
-/** Manual only. No automatic selector, cleanup tick, or normal retirement calls
- * this function. PREPARE can create only missing original-media custody; it
- * cannot authorize a detach. PREVIEW writes neither local metadata nor bytes. */
-export async function retireLegacyClosedRansJob(db: DB, job: string, options: Options) {
+async function retireLegacyClosedRansJobInternal(db: DB, job: string, options: Options) {
   const {action,signal,timeoutMs} = options;
   if (configuredDeploymentRole() !== "remote-solver" || !uuid.test(job) || !isAbsolute(options.volume) ||
-      !["preview","prepare","apply","recover"].includes(action) || !Number.isSafeInteger(timeoutMs) ||
+      !["preview","prepare","prepare-preview","apply","recover"].includes(action) || !Number.isSafeInteger(timeoutMs) ||
       timeoutMs < 1 || timeoutMs > 120_000 ||
       (["apply","recover"].includes(action) ? !sha.test(options.plan ?? "") : options.plan !== undefined))
     throw Error("Invalid explicit legacy RANS retirement scope");
@@ -139,6 +139,8 @@ export async function retireLegacyClosedRansJob(db: DB, job: string, options: Op
   });
   const authority = identity(prior);
   let authorization = prior.retirement as Authorization | null;
+  if (action === "prepare-preview" && prior.retirement != null)
+    throw Error("Legacy retirement already authorized, use explicit apply or recover");
   if (authorization && (authorization.kind !== kind || authorization.state !== "authorized" ||
       authorization.status !== "planned" || authorization.authority !== authority ||
       authorization.job !== job || authorization.version !== 1 || !sha.test(authorization.plan) ||
@@ -171,8 +173,8 @@ export async function retireLegacyClosedRansJob(db: DB, job: string, options: Op
     const prepared = await prepareWorkerRetirementDualMedia(db,job,{rows:prior.media,
       files:proof.inventory.mediaFiles,points:proof.points,signal,prior:authorization?.originalMedia,
       selectedPrior:authorization?.selectedMedia,aggregate:legacyMediaAggregate(mediaAuthority),
-      legacyNativeAuthority:mediaAuthority,allowSmallPngWaves:action === "prepare" && !authorization,
-      ...(action === "prepare" && !authorization ? {transfer:{mediaRoot:options.volume}} : {})});
+      legacyNativeAuthority:mediaAuthority,allowSmallPngWaves:["prepare","prepare-preview"].includes(action) && !authorization,
+      ...(["prepare","prepare-preview"].includes(action) && !authorization ? {transfer:{mediaRoot:options.volume}} : {})});
     const originalMedia = prepared.originalMedia;
     await owner(db,job,prior,signal);
     const current = await readLegacyClosedRansState(db,job);
@@ -186,7 +188,18 @@ export async function retireLegacyClosedRansJob(db: DB, job: string, options: Op
     const preview = await native(options,packet,authorization ?? undefined);
     if (options.plan && preview.plan !== options.plan) throw Error("Legacy physical plan changed");
     await owner(db,job,prior,signal);
-    if (action === "preview") return {kind,...preview,inventorySha256:adoption.inventorySha256};
+    if (action === "prepare-preview") {
+      signal.throwIfAborted();
+      await db.transaction(async raw => {
+        const tx = raw as unknown as DB;
+        await limits(tx,timeoutMs);
+        const current = await readLegacyClosedRansState(tx,job);
+        if (!isDeepStrictEqual(current,prior)) throw Error("Legacy custody changed after preview");
+        await references(tx,job);
+      });
+    }
+    if (action === "preview" || action === "prepare-preview")
+      return {kind,...preview,inventorySha256:adoption.inventorySha256};
     if (!authorization) {
       const intent: Authorization = {...preview,kind,state:"authorized",authority,authorizedAt:new Date().toISOString(),
         originalStrip:prior.originalStrip,inventory:proof.inventory,adoption,restoreSha256,
@@ -206,4 +219,17 @@ export async function retireLegacyClosedRansJob(db: DB, job: string, options: Op
     await persist(tx,job,{...pinned,...removed,state:"removed",removedAt:new Date().toISOString()});
     return {kind,...removed,inventorySha256:pinned.adoption.inventorySha256};
   });
+}
+
+/** Manual only. PREPARE and PREPARE-PREVIEW create only missing media custody.
+ * The combined action shares one bounded read session and job lease, returns
+ * the ordinary native preview, and never persists retirement authorization. */
+export async function retireLegacyClosedRansJob(db: DB, job: string, options: Options) {
+  if (options.action !== "prepare-preview")
+    return retireLegacyClosedRansJobInternal(db,job,options);
+  if (!options.retentionSql) throw Error("Combined legacy preview requires its retention lease");
+  return withClosedWorkerRetentionLease(options.retentionSql,job,options.signal,() =>
+    withWorkerReportDeliveryReads(db,() =>
+      withProgressiveReportReadSignal(options.signal,() => retireLegacyClosedRansJobInternal(db,job,options)),
+    {signal:options.signal}));
 }

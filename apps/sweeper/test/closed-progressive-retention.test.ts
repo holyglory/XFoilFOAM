@@ -1,7 +1,8 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtemp, mkdir, readFile, rm, writeFile, utimes } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -69,6 +70,7 @@ import {
 } from "@aerodb/db/progressive-report-reader";
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
+import { databaseUrl } from "../../../packages/db/src/env";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
 import { findNextClosedWorkingFileReverification } from "../src/closed-working-file-reverification-lane";
 
@@ -1766,6 +1768,8 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
   const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
   const connection = createClient({max:2,connection:{search_path:schema+",public"}});
+  const readOnly = createClient({max:2,connection:{search_path:schema+",public",default_transaction_read_only:"on"}});
+  const lease = createClient({max:1,connection:{default_transaction_read_only:"on"}});
   const db = connection.db, job = randomUUID(), campaign = randomUUID(), revision = randomUUID();
   const rootPath = fileURLToPath(new URL("../../../",import.meta.url));
   const python = process.env.AIRFOILFOAM_RETENTION_PYTHON || join(rootPath,".venv/bin/python");
@@ -1937,6 +1941,9 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     // earlier transfer wave must not consume the next call's abort signal.
     // The test itself still has its own wall-clock deadline.
     const opts = {volume,timeoutMs:10000,get signal() { return AbortSignal.timeout(180000); }};
+    const preparePreview = (signal = opts.signal) => retireLegacyClosedRansJob(readOnly.db,job,{
+      ...opts,signal,action:"prepare-preview",retentionSql:lease.sql,
+    });
     const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
     const original = await snapshot();
     if (dual) {
@@ -1984,13 +1991,31 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     expect(await retireNextWorkerJob(db,opts.signal,volume)).toBeNull();
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/409/);
     expect(await snapshot()).toEqual(original);
-    const preparation = retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"});
+    const beforeCombined = archiveReads;
+    await expect(retireLegacyClosedRansJob(readOnly.db,job,{...opts,action:"prepare-preview"}))
+      .rejects.toThrow("Combined legacy preview requires its retention lease");
+    await expect(preparePreview(AbortSignal.abort(Error("cancel combined preview"))))
+      .rejects.toThrow("cancel combined preview");
+    await withClosedWorkerRetentionLease(connection.sql,job,opts.signal,async () => {
+      await expect(preparePreview()).rejects.toBeInstanceOf(ClosedWorkerRetentionBusy);
+    });
+    expect(archiveReads).toBe(beforeCombined);
+    const combinedPreparation = count === 2 || selectedMissing;
+    const preparation = combinedPreparation ? preparePreview() : retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"});
+    let combined: Awaited<ReturnType<typeof retireLegacyClosedRansJob>> | undefined;
     if (selectedMissing) {
       await expect(preparation).rejects.toThrow(/transfer budget/);
+      expect(archiveReads-beforeCombined).toBe(count);
       expect(cloud.state.uploads).toBe(64);
-      expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"})).toMatchObject({
-        status:"prepared",originals:count*8,
-      });
+      expect(await snapshot()).toEqual(original);
+      const beforeTail = archiveReads;
+      combined = await preparePreview();
+      expect(archiveReads-beforeTail).toBe(count);
+      expect(combined).toMatchObject({status:"planned"});
+    } else if (combinedPreparation) {
+      combined = await preparation;
+      expect(combined).toMatchObject({status:"planned"});
+      expect(archiveReads-beforeCombined).toBe(count);
     } else {
       expect(await preparation).toMatchObject({status:"prepared",originals:count*8});
     }
@@ -1998,13 +2023,50 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     expect(await snapshot()).toEqual(original);
     archiveFault="generation";
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
+    await expect(preparePreview()).rejects.toThrow();
     archiveFault=null;
     cloud.state.failTail=true;
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
+    await expect(preparePreview()).rejects.toThrow();
     cloud.state.failTail=false;
     let preview = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
     expect(preview).toMatchObject({kind:"legacy-closed-rans-retirement",status:"planned"});
     if (!("plan" in preview)) throw Error("Missing legacy preview plan");
+    if (combined) expect(combined).toEqual(preview);
+    expect(await preparePreview()).toEqual(preview);
+    expect(await snapshot()).toEqual(original);
+    expect(existsSync(join(volume,"submissions",job,".retirement-intent"))).toBe(false);
+    expect(existsSync(join(volume,"submissions",job,".retiring"))).toBe(false);
+    if (count === 2) {
+      // Exercise the real CLI against this exact isolated schema and HTTP peer.
+      const url = new URL(databaseUrl());
+      url.searchParams.set("search_path",schema+",public");
+      const beforeCli = archiveReads;
+      const result = await promisify(execFile)(process.execPath,["--import","tsx",
+        fileURLToPath(new URL("../src/retire-worker-job.ts",import.meta.url)),"--legacy-rans-prepare-preview",job],{
+        cwd:rootPath,env:{...process.env,DATABASE_URL:url.toString(),MEDIA_DIR:volume,
+          AIRFOILFOAM_RETENTION_PYTHON:python},timeout:180000,
+      });
+      expect(JSON.parse(result.stdout.trim().split("\n").at(-1)!)).toEqual(preview);
+      expect(archiveReads-beforeCli).toBe(count);
+      expect(await snapshot()).toEqual(original);
+      const peer = await import("../src/worker-retirement");
+      const originalNative = peer.callNative;
+      const reference = `jobs/${job}/cases/foil/a0/images/pressure.png`;
+      const afterNative = vi.spyOn(peer,"callNative").mockImplementation(async (...args) => {
+        const result = await originalNative(...args);
+        await db.execute(sql`INSERT INTO field_render_cache(storage_key) VALUES(${reference})`);
+        return result;
+      });
+      try {
+        await expect(preparePreview()).rejects.toThrow("Legacy files have independent live references");
+        expect(afterNative).toHaveBeenCalledOnce();
+        expect(await snapshot()).toEqual(original);
+      } finally {
+        afterNative.mockRestore();
+        await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${reference}`);
+      }
+    }
     if (count === 8) {
       const nativeResult = await readFile(join(volume,"jobs",job,"result.json"));
       await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);
@@ -2200,6 +2262,9 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
         .rejects.toThrow("interrupted after native unlink");
       expect(existsSync(join(volume,"jobs",job))).toBe(false);
       expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized",originalStrip:{report:old}}});
+      const beforeAuthorized = archiveReads;
+      await expect(preparePreview()).rejects.toThrow("Legacy retirement already authorized, use explicit apply or recover");
+      expect(archiveReads).toBe(beforeAuthorized);
       if (count === 8) {
         const reads = archiveReads;
         await db.execute(sql`UPDATE result_classifications SET state='accepted'`);
@@ -2224,7 +2289,7 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     expect((await db.execute(sql`SELECT count(*)::int AS n FROM result_media WHERE storage_key LIKE ${`jobs/${job}/%`}`))[0]!.n).toBe(count*8);
     expect(await scientificRows()).toEqual(preservedScience);
   } finally {
-    await app.close();await connection.sql.end();
+    await app.close();await readOnly.sql.end();await lease.sql.end();await connection.sql.end();
     await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS "+schema+" CASCADE"));
     await rm(volume,{recursive:true,force:true});
   }
