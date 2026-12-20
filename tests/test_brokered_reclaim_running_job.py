@@ -356,9 +356,17 @@ def _registered_raw(tmp_path, monkeypatch, p, tool):
 
 
 @pytest.mark.parametrize("watchdog", [False, True])
-def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_gates(tmp_path, monkeypatch, watchdog):
+def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_gates(tmp_path, monkeypatch, watchdog, capsys):
     from test_evidence_store import _raw_driver_fixture, _sha
     assert os.environ["DEVCOORDINATOR_RUN_ID"] and os.environ["DATABASE_URL"]
+    started = time.monotonic()
+
+    def progress(phase):
+        # Report between real operations, outside the short database fence.
+        with capsys.disabled():
+            print(f"\nRaw release watchdog={watchdog} phase={phase} elapsed={time.monotonic()-started:.1f}s", flush=True)
+
+    progress("postgres-fixture")
     tool = _raw_operator()
     root = Path(__file__).resolve().parents[1]
     d = tool.load(root / "scripts/deploy/raw_interrupted_operator.py")
@@ -367,6 +375,7 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
     p = _raw_driver_fixture(tmp_path, monkeypatch, database=True, persistent=True,
                             engine_hashes_override=hashes, watchdog=watchdog)
     try:
+        progress("capture-and-register")
         run, events = _registered_raw(tmp_path, monkeypatch, p, tool)
         journal = p.submission / tool.JOURNAL
         def tree():
@@ -374,12 +383,15 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
                     for f in p.source.rglob("*") if f.is_symlink() or f.is_file()}
         before = tree()
         fences = {f.name:f.read_bytes() for f in p.submission.iterdir()}
+        progress("preview")
         plan = run("preview")
         assert plan["files"] == (9 if watchdog else 4) and plan["links"] == 2
         assert tree() == before and not journal.exists()
         assert ("hz","raw-lock") not in events
         if not watchdog:
+            progress("preview-cli")
             assert run("preview-cli") == plan
+            progress("reject-drift-and-corruption")
             with pytest.raises(ValueError):
                 run("apply", {**plan, "files":plan["files"]+1})
             for obj in p.client.objects.values():
@@ -388,6 +400,7 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
                     with pytest.raises(ValueError):
                         run("apply", plan)
                 assert tree() == before and not journal.exists()
+            progress("reject-owner-changes")
             job = p.source.name
             for role, insert, remove in (
                 ("hub",f"INSERT INTO progressive_cfd_budget_extensions(source_engine_job_id,state) VALUES ('{job}','exhausted')",
@@ -406,6 +419,7 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
                     run("apply", plan)
                 _fixture_query(p.fixture_schemas[role], remove)
                 assert tree() == before and not journal.exists()
+            progress("reject-late-reference-and-active-source")
             # A reference inserted after both standalone proofs must also
             # refuse at the actual commit fence, before the first unlink.
             with monkeypatch.context() as change:
@@ -425,6 +439,7 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
                 run("apply", plan)
             extra.unlink()
             assert tree() == before and not journal.exists()
+            progress("interruption-and-recovery")
             unlink = tool.unlink_leaf
             def interrupted(*args):
                 unlink(*args)
@@ -442,11 +457,13 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
             assert tree() == survivor
             assert run("recover",plan) == plan
         else:
+            progress("apply")
             assert run("apply",plan) == plan
         assert not journal.exists()
         assert tree() == {name:data for name,data in before.items() if not name.startswith(("cases/","meshes/"))}
         assert {f.name:f.read_bytes() for f in p.submission.iterdir()} == fences
         assert events.count(("hz","raw-commit")) == events.count(("hub","raw-commit")) == 1
+        progress("replay")
         assert run("recover",plan) == plan and events.count(("hz","raw-commit")) == 1
         assert len(p.client.objects) == 3
     finally:
