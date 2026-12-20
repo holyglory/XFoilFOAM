@@ -1225,6 +1225,8 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
         expect(archiveReads).toBe(before+4);
         expect(existsSync(join(volume,"jobs",id))).toBe(false);
         expect(await report()).toMatchObject({workerRetirement:{state:"removed",queueLane:"new"}});
+        // Include the unread fixture's real attempt in the conservation proof.
+        const queuedScience = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
 
         // Continue this real registration/native-retirement journey with the
         // observed queue shape. These candidates deliberately lack scientific
@@ -1270,6 +1272,7 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
             'after',clock_timestamp()+interval '1 hour')) WHERE id=${deferred}`);
 
         const selected: string[] = [], dialect = new PgDialect();
+        let selectorStatement = "";
         const observeQueue = new Proxy(db,{get(target,key) {
           if (key!=="transaction") return Reflect.get(target,key);
           return (fn: Parameters<DB["transaction"]>[0]) => target.transaction(tx => fn(new Proxy(tx,{get(connection,prop) {
@@ -1278,7 +1281,8 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
               const statement = typeof query==="string" ? query : dialect.sqlToQuery(query.getSQL()).sql;
               const rows = await connection.execute(query);
               if (statement.startsWith("WITH queued AS MATERIALIZED")) {
-                expect(statement.match(/FROM sim_jobs j/g)).toHaveLength(1);
+                expect(statement.match(/FROM sim_jobs\b/g)).toHaveLength(1);
+                selectorStatement = statement;
                 if (rows[0]) selected.push(String(rows[0].id));
               }
               return rows;
@@ -1311,7 +1315,60 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
         }
         expect(selected).not.toContain(deferred);
         expect(archiveReads).toBe(before+4);
-        expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+
+        // Compare the actual selector's unchanged eligibility predicate before
+        // and after the index/detoast fence, including SQL/JSON null, scalar,
+        // array, unknown and malformed nested input. None is sent to removal.
+        const malformed = [undefined,null,false,true,0,"closedWorkingFileRead","processorRegistered",[],
+          ["closedWorkingFileRead","processorRegistered","remoteProgressiveExecution"],[request,indexedReport],{}];
+        const requestVariants = [
+          ...malformed.map(value => ({value,eligible:false})),
+          {value:request,eligible:true},
+          {value:{...(request as Record<string,unknown>),unknown:{nested:[null,"future"]}},eligible:true},
+          {value:{remoteSolver:true,remoteProgressiveExecution:null},eligible:true},
+          {value:{remoteSolver:"true",remoteProgressiveExecution:[]},eligible:true},
+          {value:{remoteSolver:false,remoteProgressiveExecution:{}},eligible:false},
+          {value:{remoteSolver:[true],remoteProgressiveExecution:{}},eligible:false},
+          {value:{remoteSolver:true},eligible:false},
+        ];
+        const withoutRead = {...indexedReport} as Record<string,unknown>;
+        delete withoutRead.closedWorkingFileRead;
+        const reportVariants = [
+          ...malformed.map(value => ({value,eligible:false})),
+          {value:indexedReport,eligible:true},
+          {value:{...indexedReport,unknown:{nested:[null,"future"]}},eligible:true},
+          {value:{...indexedReport,closedWorkingFileRead:null},eligible:true},
+          {value:{...withoutRead,closedProcessorFileRead:{},processorRegistered:true},eligible:false},
+          {value:{...indexedReport,closedProgressiveFiles:[]},eligible:false},
+          {value:{...indexedReport,closedProgressiveFiles:{...original.closedProgressiveFiles,complete:1}},eligible:false},
+          {value:{...indexedReport,closedProgressiveFiles:{...original.closedProgressiveFiles,
+            automaticVerification:{state:"unknown"}}},eligible:false},
+        ];
+        const semanticCases = requestVariants.flatMap(req => reportVariants.map(rep => ({id:randomUUID(),
+          request:req.value,report:rep.value,eligible:req.eligible && rep.eligible})));
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,engine_job_id,request_payload,"ingestedAt",strip_report)
+          SELECT (v->>'id')::uuid,'cancelled','completed',v->>'id',v->'request',clock_timestamp(),v->'report'
+          FROM jsonb_array_elements(${JSON.stringify(semanticCases)}::jsonb) rows(v)`);
+        const endOfQueue = selectorStatement.indexOf("), classified AS MATERIALIZED");
+        expect(endOfQueue).toBeGreaterThan(0);
+        const fencedQuery = selectorStatement.slice(0,endOfQueue+1)+" SELECT * FROM queued ORDER BY id";
+        expect(fencedQuery).not.toMatch(/\$\d+/);
+        const fencedSource = fencedQuery.match(/FROM \(SELECT id,status,engine_state[\s\S]*?OFFSET 0\) j/)?.[0];
+        expect(fencedSource).toContain("request_payload || '{}'::jsonb AS request_payload");
+        expect(fencedSource).toContain("strip_report || '{}'::jsonb AS strip_report");
+        const originalQuery = fencedQuery.replace(fencedSource!,"FROM sim_jobs j");
+        const fencedRows = await db.execute(sql.raw(fencedQuery));
+        expect(fencedRows).toEqual(await db.execute(sql.raw(originalQuery)));
+        const semanticIds = new Set(semanticCases.map(v => v.id));
+        expect(fencedRows.filter(v => semanticIds.has(String(v.id))).map(v => String(v.id)).sort())
+          .toEqual(semanticCases.filter(v => v.eligible).map(v => v.id).sort());
+        // Bad numeric proof on an otherwise eligible row must still fail closed.
+        const malformedProof = semanticCases.find(v => v.eligible)!;
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+          '{closedProgressiveFiles,bytes}',to_jsonb('malformed'::text)) WHERE id=${malformedProof.id}::uuid`);
+        await expect(db.execute(sql.raw(fencedQuery))).rejects.toMatchObject({code:"22P02"});
+        await expect(db.execute(sql.raw(originalQuery))).rejects.toMatchObject({code:"22P02"});
+        expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(queuedScience);
         expect((await db.execute(sql`SELECT count(*)::int AS count FROM sim_jobs
           WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(candidates)}::jsonb))
             AND strip_report#>>'{workerRetirement,state}'='removed'`))[0]!.count).toBe(0);

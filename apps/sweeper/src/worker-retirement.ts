@@ -1160,7 +1160,13 @@ async function findNextWorkerRetirement(db: DB) {
         j.strip_report->'workerRetirementRetry' AS retry,
         j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS ordinary,
         (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint AS bytes
-      FROM sim_jobs j WHERE ${eligible}
+      -- Expose the existing partial-index predicate, then detoast each JSON
+      -- object once. OFFSET 0 retains that boundary without changing eligible.
+      FROM (SELECT id,status,engine_state,engine_job_id,"ingestedAt",stripped_at,
+        request_payload || '{}'::jsonb AS request_payload,
+        strip_report || '{}'::jsonb AS strip_report,ingest_lease_token,ingest_lease_expires_at
+        FROM sim_jobs WHERE strip_report ?| ARRAY['closedProcessorFileRead','closedWorkingFileRead','processorRegistered'] OFFSET 0) j
+      WHERE ${eligible}
     ), classified AS MATERIALIZED (
       SELECT *,CASE WHEN retry IS NULL THEN 0
         WHEN retry->>'reason' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
