@@ -2516,10 +2516,25 @@ describe("progressive durable stage transitions", () => {
     await reconcileCampaigns(db);
     expect(await snapshot()).toEqual([expected, expected].map(counts => ({ ...counts, untouched: true })));
 
-    // A stale reason counter alone is sufficient to require the full projection.
+    // Keep the reason breakdown consistent with the blocked total, but
+    // deliberately inconsistent with the underlying campaign points.
     await db.execute(sql`
-      UPDATE sim_campaign_progress SET blocked_other = 1
+      UPDATE sim_campaign_progress SET blocked = 1, blocked_other = 1
       WHERE campaign_id = ${fixture.campaignId} AND condition_id = ${condition.id}
+    `);
+    await reconcileCampaigns(db);
+    expect(await snapshot()).toEqual([expected, expected]);
+
+    // A changed source point invalidates a previously exact projection.
+    await db.execute(sql`
+      UPDATE sim_campaign_points SET state = 'released'
+      WHERE campaign_id = ${fixture.campaignId} AND condition_id = ${condition.id} AND aoa_deg = 0
+    `);
+    await reconcileCampaigns(db);
+    expect((await snapshot()).map(row => row.requested).sort()).toEqual([2, 3]);
+    await db.execute(sql`
+      UPDATE sim_campaign_points SET state = 'requested'
+      WHERE campaign_id = ${fixture.campaignId} AND condition_id = ${condition.id} AND aoa_deg = 0
     `);
     await reconcileCampaigns(db);
     expect(await snapshot()).toEqual([expected, expected]);
