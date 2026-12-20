@@ -963,12 +963,39 @@ it.each(["source", "keys"] as const)("gives named skipped snapshots a bounded tu
       FROM generate_series(1,300)n`);
     await db.execute(sql`INSERT INTO progressive_worker_evidence_receipts
       SELECT ${liveStop.id}::uuid,n FROM generate_series(2,300)n`);
+    if (reads === "keys") {
+      // The key projection is an explicit materialized test surface. Refresh
+      // it after replacing the source report set so both variants inspect the
+      // same current candidate identities.
+      await db.execute(sql`DELETE FROM fixture_staging_keys WHERE sim_job_id=${liveStop.id}::uuid`);
+      await db.execute(sql`INSERT INTO fixture_staging_keys
+        SELECT sim_job_id,sequence,created_at,stopped_engine_job_id
+        FROM progressive_worker_reports WHERE sim_job_id=${liveStop.id}::uuid`);
+      await db.execute(sql`ANALYZE fixture_staging_keys`);
+    }
     for (const [preferActive, selected] of [[true, liveStop.id], [false, liveStop.id]] as const) {
       const [terminal] = await db.execute(
         progressiveStagingSelectionSql(preferActive, preferActive ? undefined : hint),
       );
       expect(terminal).toMatchObject({sim_job_id:selected,sequence:"1"});
     }
+    const latestTerminalRollback = new Error("restore latest terminal priority fixture");
+    await expect(db.transaction(async transaction => {
+      const nested = transaction as unknown as DB;
+      await nested.execute(sql`UPDATE progressive_worker_reports SET stopped_engine_job_id=${liveStop.id}::text
+        WHERE sim_job_id=${liveStop.id}::uuid AND sequence=2`);
+      await nested.execute(sql`DELETE FROM progressive_worker_evidence_receipts
+        WHERE sim_job_id=${liveStop.id}::uuid AND sequence=2`);
+      if (reads === "keys") await nested.execute(sql`UPDATE fixture_staging_keys SET stopped_engine_job_id=${liveStop.id}::text
+        WHERE sim_job_id=${liveStop.id}::uuid AND sequence=2`);
+      for (const [preferActive, selected] of [[true, liveStop.id], [false, liveStop.id]] as const) {
+        const [terminal] = await nested.execute(
+          progressiveStagingSelectionSql(preferActive, preferActive ? undefined : hint),
+        );
+        expect(terminal).toMatchObject({sim_job_id:selected,sequence:"2"});
+      }
+      throw latestTerminalRollback;
+    })).rejects.toBe(latestTerminalRollback);
   });
 });
 
