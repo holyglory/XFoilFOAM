@@ -2507,6 +2507,13 @@ def test_raw_remote_child_failure_and_stderr_never_escape_cli(tmp_path, monkeypa
 @pytest.mark.parametrize("partial,watchdog", [(False, False), (True, False), (False, True)])
 def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tmp_path, monkeypatch, partial, watchdog):
     p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True, acknowledgement=True, watchdog=watchdog)
+    if watchdog:
+        # Exercise the multi-block writer inside the registered-owner journey,
+        # including the signed failure, partial Zstandard frame and cloud restore.
+        monkeypatch.setattr(p.module, "PARALLEL_GZIP_MIN_BYTES", 1)
+        name = "cases/c12_u34/transient_a0/0.25/pressure"
+        p.files[name] = b"field bytes\n" * 200_000
+        (p.source / name).write_bytes(p.files[name])
     before = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
               for path in p.source.rglob("*")}
     review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
@@ -2632,8 +2639,10 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         # Generate receipts with the exact pinned driver and native guard.
         # Exercise both original seven-file and catalogue-aware v2 packages.
         assert set(history["sources"]) == set(d.FILES if watchdog else d.ack.HISTORICAL_FILES)
-        for key in ("host", "base", "raw"):
+        for key in ("host", "base"):
             assert _sha((root / d.ack.HISTORICAL_FILES[key]).read_bytes()) == history["hashes"][key]
+        assert _sha(git("show", historical_revision + ":" + d.ack.HISTORICAL_FILES["raw"])) == history["hashes"]["raw"]
+        historical_raw = d.ack.history_codec(d, history)
         if watchdog:
             assert history == d.source_package(root, historical_revision, old_servers)
         else:
@@ -2645,12 +2654,15 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         legacy.__file__ = str(root / d.ack.HISTORICAL_FILES["driver"])
         monkeypatch.setitem(sys.modules, legacy.__name__, legacy)
         exec(compile(git("show", historical_revision + ":" + d.ack.HISTORICAL_FILES["driver"]), legacy.__file__, "exec"), vars(legacy))
-        monkeypatch.setattr(legacy, "raw", p.module)
+        monkeypatch.setattr(legacy, "raw", historical_raw)
         original_endpoint = d.endpoint
         monkeypatch.setattr(legacy, "endpoint", original_endpoint)
-        review = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
-        review_sha = legacy.write_private(p.operation / "review.json", p.module.canonical(review))
-        capture = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+        # The source peer also needs the exact writer from the original release.
+        with monkeypatch.context() as original:
+            original.setattr(p, "module", historical_raw)
+            review = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+            review_sha = legacy.write_private(p.operation / "review.json", p.module.canonical(review))
+            capture = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
         p.source_peer.historical_native = None
         capture_sha = legacy.write_private(p.operation / "capture.json", p.module.canonical(capture))
         old_hub = tmp_path / "legacy-hub"
@@ -2846,6 +2858,8 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         preview = json.loads(preview_bytes)
         assert preview["anchors"]["readers"]["historical"]["revision"] == historical_revision
         assert preview["anchors"]["readers"]["current"]["revision"] == current_revision
+        assert preview["anchors"]["readers"]["historical"]["rawSha256"] == history["hashes"]["raw"]
+        assert preview["anchors"]["readers"]["current"]["rawSha256"] == _sha((root / d.FILES["raw"]).read_bytes())
         assert preview["anchors"]["owners"]["captured"] != preview["anchors"]["owners"]["current"]
         register_args = ["acknowledge", *args, *legacy_args, "--ack-review-sha256", _sha(preview_bytes),
             "--acknowledgement-sha256", preview["acknowledgementSha256"]]
@@ -3161,8 +3175,9 @@ def test_raw_manual_stream_protocol_keeps_coalesced_tar_and_next_frame(tmp_path,
 def test_raw_compressed_capture_uses_actual_controller_and_host_relay_without_source_files(tmp_path, monkeypatch):
     import random
     p = _raw_driver_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(p.module, "PARALLEL_GZIP_MIN_BYTES", 1)
     extra = p.source / "cases/c12_u34/transient_a0/0.25/binary-field"
-    body = random.Random(123).randbytes(180_000)
+    body = random.Random(123).randbytes(2 * 1024**2 + 180_000)
     extra.write_bytes(body)
     p.files[extra.relative_to(p.source).as_posix()] = body
     p = _raw_encode(p, tmp_path)
@@ -3389,6 +3404,7 @@ def test_raw_manual_cloud_checks_actual_sdk_workload_account_and_deployment_buck
 def test_raw_forensic_stream_matches_offline_envelope_without_source_writes(tmp_path, monkeypatch):
     p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True), tmp_path)
     original = p.archive.read_bytes()
+    assert original == _raw_gzip_bytes(_raw_plain_stream(p))  # Keep the serial path for small captures.
     def forbidden(*args, **kwargs):
         pytest.fail("stream capture must create no scratch files")
     monkeypatch.setattr(p.module.tempfile, "TemporaryDirectory", forbidden)
@@ -3432,10 +3448,217 @@ def test_raw_forensic_compression_has_independent_deterministic_pins_and_preserv
             assert tar.extractfile("files/" + name).read() == (p.source / name).read_bytes()
 
 
-@pytest.mark.parametrize("fault", ["concatenated", "trailing", "zero trailer", "truncated", "checksum", "deflate", "plain TAR",
+@pytest.mark.parametrize("residual", [0, 1])
+def test_raw_parallel_deflate_is_bounded_and_independent_of_writes_and_completion_order(tmp_path, monkeypatch, residual):
+    import random
+    import zlib
+
+    raw = _raw_forensic(tmp_path, monkeypatch).module
+    monkeypatch.setattr(raw, "PARALLEL_GZIP_MIN_BYTES", 1)
+    block_size = raw.DEFLATE_BLOCK_BYTES
+    assert (block_size, raw.DEFLATE_WORKERS, raw.DEFLATE_IN_FLIGHT) == (1024**2, 4, 8)
+    # A match straddling a boundary requires the actual previous window.
+    history = random.Random(123).randbytes(32768)
+    match = history[-16384:]
+    assert len(raw._deflate_block(match, history, True)) < len(raw._deflate_block(match, b"", True)) // 10
+    data = b"".join(bytes([n]) + match + bytes(block_size - 49153) + history for n in range(10)) + b"!" * residual
+    reference = io.BytesIO()
+    with raw._gzip_writer(reference, len(data)) as write:
+        assert write(data) == len(data)
+
+    # Hold the first result until a later block has finished and the queue
+    # is full. Count outstanding futures, including completed but unspent ones.
+    full, later = threading.Event(), threading.Event()
+    submitted, emitted = [], []
+    compress = raw._deflate_block
+    def reorder(block, previous, final):
+        if block[0] == 0:
+            assert later.wait(10) and full.wait(10)
+        result = compress(block, previous, final)
+        if block[0] == 1:
+            later.set()
+        return result
+    class Pool(raw.ThreadPoolExecutor):
+        def submit(self, fn, *args):
+            future = super().submit(fn, *args)
+            submitted.append(future)
+            assert len(submitted) - len(emitted) <= 8
+            if len(submitted) == 8:
+                full.set()
+            return future
+    class Sink(io.BytesIO):
+        def write(self, block):
+            if self.tell() and len(emitted) < len(submitted):
+                emitted.append(len(block))
+            return super().write(block)
+    monkeypatch.setattr(raw, "ThreadPoolExecutor", Pool)
+    monkeypatch.setattr(raw, "_deflate_block", reorder)
+    sink = Sink()
+    with raw._gzip_writer(sink, len(data)) as write:
+        for offset in range(0, len(data), 65537):
+            part = data[offset:offset + 65537]
+            assert write(part) == len(part)
+    assert len(emitted) == len(submitted) == 10 + residual
+    assert full.is_set() and later.is_set() and all(f.done() for f in submitted)
+    assert sink.getvalue() == reference.getvalue()
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    assert decoder.decompress(sink.getvalue()) == data
+    assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail
+
+
+def test_raw_parallel_gzip_verifies_one_trailer_across_four_gibibytes(tmp_path, monkeypatch):
+    """Cross the incident's first ISIZE wrap without a multi-GiB file or buffer."""
+    import zlib
+    raw = _raw_forensic(tmp_path, monkeypatch).module
+    chunk = bytes(raw.DEFLATE_BLOCK_BYTES)
+    remainder = b"final USTAR record".ljust(10240, b"\0")
+    total = 2**32 + len(remainder)
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    class Sink:
+        decoded = 0
+        trailer = None
+        def write(self, block):
+            output = decoder.decompress(block, len(chunk) + 1)
+            assert not decoder.unconsumed_tail and not decoder.unused_data
+            assert not output or output == (chunk if self.decoded < 2**32 else remainder)
+            self.decoded += len(output)
+            self.trailer = block
+            return len(block)
+    sink = Sink()
+    with raw._gzip_writer(sink, total) as write:
+        for _ in range(2**32 // len(chunk)):
+            write(chunk)
+        write(remainder)
+    assert decoder.eof and sink.decoded == total
+    assert len(sink.trailer) == 8 and int.from_bytes(sink.trailer[4:], "little") == len(remainder)
+
+
+@pytest.mark.parametrize("fault", ["worker", "deadline", "broken-pipe", "short-write"])
+def test_raw_parallel_capture_joins_workers_before_releasing_source_on_failure(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    raw = p.module
+    monkeypatch.setattr(raw, "PARALLEL_GZIP_MIN_BYTES", 1)
+    (p.source / "cases/c12_u34/transient_a0/0.25/pressure").write_bytes(b"p" * (10 * 1024**2))
+    review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    submitted, workers, at_close = [], set(), []
+    class Pool(raw.ThreadPoolExecutor):
+        def submit(self, fn, *args):
+            future = super().submit(fn, *args)
+            submitted.append(future)
+            return future
+    compress = raw._deflate_block
+    def fail(block, history, final):
+        workers.add(threading.current_thread())
+        if fault == "worker" and not history:
+            raise RuntimeError("private worker detail")
+        return compress(block, history, final)
+    class Sink:
+        def write(self, data):
+            if data == raw.GZIP_HEADER:
+                return len(data)
+            if fault == "deadline":
+                raise TimeoutError()
+            if fault == "broken-pipe":
+                raise BrokenPipeError()
+            return len(data) - 1
+    @contextmanager
+    def output(path):
+        try:
+            yield Sink()
+        finally:
+            at_close.append((p.source_peer.held, bool(p.locked), any(t.is_alive() for t in workers),
+                             all(f.done() for f in submitted)))
+    monkeypatch.setattr(raw, "ThreadPoolExecutor", Pool)
+    monkeypatch.setattr(raw, "_deflate_block", fail)
+    monkeypatch.setattr(p.driver, "private_output", output)
+    with pytest.raises(p.driver.OperatorFailure) as refused:
+        p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+    assert refused.value.reason == {"deadline": "deadline", "broken-pipe": "transport-closed"}.get(fault, "integrity")
+    assert 0 < len(workers) <= 4 and len(submitted) == 8
+    assert at_close == [(True, False, False, True)]
+    if fault == "worker":
+        assert isinstance(submitted[0].exception(), RuntimeError)
+    assert not p.source_peer.held and not p.locked and not p.client.objects
+    assert not (p.operation / "capture.json").exists()
+
+
+def test_raw_large_capture_replays_v2_in_both_directions(tmp_path, monkeypatch, capsys):
+    """Compare real source snapshots and compression in independent processes.
+
+    Numerical text plus opaque binary content approximates the incident mix.
+    Throughput is evidence, never a pass/fail threshold on a shared host.
+    """
+    import random
+    p = _raw_forensic(tmp_path, monkeypatch, real_links=True)
+    random_bytes = random.Random(123)
+    field = b"".join(b"%.9f\n" % random_bytes.random() for _ in range(78_643))
+    for i in range(64):
+        path = p.source / f"cases/c12_u34/transient_a0/0.25/field-{i}"
+        path.write_bytes(field + random_bytes.randbytes(1024**2 - len(field)))
+    inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+    approved = p.module.stream_size(p.raw, inventory)
+    assert approved >= p.module.PARALLEL_GZIP_MIN_BYTES == 64 * 1024**2
+    root = Path(__file__).parents[1]
+    script = "scripts/deploy/raw_interrupted_forensic.py"
+    old = subprocess.check_output(["git", "show", "4b8c2d29:" + script], cwd=root, timeout=30)
+    legacy = type(sys)("legacy_raw_v2")
+    legacy._pinned_raw_contract = p.module.base
+    exec(compile(old, "<pre-parallel v2>", "exec"), vars(legacy))
+    measure = r'''
+from contextlib import contextmanager
+import json, os, sys, time
+from pathlib import Path
+job, destination, path = map(Path, sys.argv[1:])
+args = json.load(sys.stdin)
+raw = {"__file__": str(path), "__name__": "local_snapshot_codec"}
+exec(compile(args["writer"], str(path), "exec"), raw)
+@contextmanager
+def fixture(selected):
+    assert selected == json.loads(args["scope"])
+    yield lambda: True
+inventory = args["inventory"].encode()
+wall, cpu = time.monotonic(), time.process_time()
+with destination.open("xb") as out:
+    os.fchmod(out.fileno(), 0o400)
+    proof = raw["stream_capture"](job, args["scope"].encode(), inventory, out, pins=args["pins"],
+        inventory_sha256=raw["sha"](inventory), authority=fixture)
+    out.flush()
+    os.fsync(out.fileno())
+elapsed, cpu = time.monotonic() - wall, time.process_time() - cpu
+rss = next(int(line.split()[1]) for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("VmHWM:"))
+print(json.dumps([proof, dict(wall_s=elapsed, cpu_s=cpu, peak_kib=rss, stored_bytes=proof["envelopeBytes"],
+                              stream_bytes=proof["streamBytes"], mb_s=proof["streamBytes"] / 1e6 / elapsed)]))
+'''
+    streams = []
+    for name, writer, reader in (("serial", old, p.module), ("parallel", (root / script).read_bytes(), legacy)):
+        archive = tmp_path / (name + p.module.SUFFIX)
+        run = subprocess.run([sys.executable, "-B", "-c", measure, p.source, archive, root / script],
+            input=json.dumps(dict(writer=writer.decode(), scope=p.raw.decode(), inventory=inventory.decode(), pins=p.pins)),
+            text=True, capture_output=True, check=True, timeout=120)
+        proof, metrics = json.loads(run.stdout)
+        with capsys.disabled():
+            print("Raw v2 capture", name, json.dumps(metrics, sort_keys=True), flush=True)
+        assert proof["streamBytes"] == approved
+        streams.append(proof["streamSha256"])
+        restored = reader.restore(archive, p.raw, inventory, tmp_path / (name + "-restore"), pins=p.pins,
+            inventory_sha256=p.module.sha(inventory), envelope_sha256=proof["envelopeSha256"],
+            envelope_bytes=proof["envelopeBytes"], stream_sha256=proof["streamSha256"], stream_bytes=approved,
+            authority=p.authority)
+        assert restored["restoredFiles"] == 64 + len(p.files) and restored["verifiedLinks"] == 2
+        assert restored["authorizesRegistration"] is restored["authorizesCleanup"] is False
+    assert streams[0] == streams[1]
+
+
+@pytest.mark.parametrize("fault", ["concatenated", "trailing", "zero trailer", "truncated", "checksum", "isize", "deflate", "plain TAR",
                                    "mtime", "filename", "stream digest", "stream short", "stream long", "expansion"])
 def test_raw_compressed_envelope_refuses_corruption_before_cloud_and_on_fresh_readback(tmp_path, monkeypatch, fault):
-    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True, real_links=True), tmp_path)
+    p = _raw_forensic(tmp_path, monkeypatch, partial=True, real_links=True)
+    if fault in {"concatenated", "truncated", "checksum", "isize", "deflate"}:
+        monkeypatch.setattr(p.module, "PARALLEL_GZIP_MIN_BYTES", 1)
+        name = "cases/c12_u34/transient_a3/0.25/p"
+        p.files[name] = b"field\n" * 200_000
+        (p.source / name).write_bytes(p.files[name])
+    p = _raw_encode(p, tmp_path)
     payload = p.archive.read_bytes()
     proof = dict(p.proof)
     if fault == "concatenated":
@@ -3448,6 +3671,8 @@ def test_raw_compressed_envelope_refuses_corruption_before_cloud_and_on_fresh_re
         payload = payload[:-1]
     elif fault == "checksum":
         payload = payload[:-8] + bytes([payload[-8] ^ 1]) + payload[-7:]
+    elif fault == "isize":
+        payload = payload[:-1] + bytes([payload[-1] ^ 1])
     elif fault == "deflate":
         index = len(payload) // 2
         payload = payload[:index] + bytes([payload[index] ^ 255]) + payload[index + 1:]
@@ -3487,8 +3712,11 @@ def test_raw_compressed_envelope_refuses_corruption_before_cloud_and_on_fresh_re
         p.module.copy_to_google(bad, p.raw, p.inventory, cloud=cloud, **arguments)
     assert not cloud_calls and not p.client.objects
     receipt = _raw_fake_cloud_envelope(p, bad, proof)
+    before = p.client.downloads
     with pytest.raises(ValueError):
         _raw_restore(p, receipt, tmp_path / "bad-cloud-restore")
+    if fault not in {"stream short", "stream long"}:
+        assert p.client.downloads == before + 2  # Reached the proof and corrupt envelope, past metadata checks.
     assert not (tmp_path / "bad-cloud-restore").exists()
 
 

@@ -83,10 +83,26 @@ There is deliberately no JSON `authenticated` flag or unauthenticated CLI mode.
 
 New envelopes use `envelopeFormat: raw-interrupted-ustar-gzip-v2`: deterministic
 USTAR inside one Python-standard-library gzip member, level 9, mtime 0, no
-filename, fixed header and no chunk-dependent compression flushes. No additional
-native library or pip installation is needed. Original file and link-target
-bytes are unchanged. Compression is outside the original members; an original
+filename and a fixed header. No additional native library or pip installation
+is needed. Original file and link-target bytes are unchanged. Compression is
+outside the original members. An original
 gzip/Zstandard/blob member is not unpacked or rewritten.
+
+The approved padded USTAR length selects the writer. Below 64 MiB the original
+serial writer remains in use. At or above 64 MiB, up to four compression threads
+process fixed 1 MiB blocks of the same stream with at most eight outstanding.
+Each raw DEFLATE block uses the previous 32 KiB of USTAR as its dictionary.
+Only nonfinal logical blocks use a byte-aligning sync flush. The final block
+ends the stream. Neither file, write nor SSH frame boundaries determine the
+compression layout. The caller emits blocks in order and writes one CRC32 and
+one modulo-2³² size trailer. On failure it cancels pending work and joins the
+threads before leaving the source guard. The original command deadline applies.
+
+The large writer can produce a different compressed digest from an older
+writer for the same USTAR. Existing v2 objects keep their original receipts
+and exact bytes. After a failed capture start a new review in a new operation
+directory at the intended tool revision and independently pin the new capture.
+Never resume a partial envelope or transfer a compressed pin between captures.
 
 Independent capture pins contain `envelopeSha256`/`envelopeBytes` for the stored
 gzip and `streamSha256`/`streamBytes` for the exact decompressed USTAR, plus
