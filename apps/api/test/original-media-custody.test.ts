@@ -1392,11 +1392,12 @@ it("prepares 64 missing native PNGs with 64 retained selected PNGs through regis
         expect(putCalls).toBe(64);
       }
       nativeFault = "put";
+      const cloudUploads = x.cloud.state.uploads;
       const uploadError = await putNativeOriginalMediaCustody(x.db, root, binding).catch(error => error);
       expect(uploadError).toBeInstanceOf(Error);
       expect(workerRetirementDiagnostic(uploadError)).toMatchObject({ phase: "upload", code: "http-503", httpStatus: 503 });
       expect(putCalls).toBe(65); // One failed PUT, never replayed.
-      expect(x.cloud.state.uploads).toBe(64);
+      expect(x.cloud.state.uploads).toBe(cloudUploads);
       nativeFault = "";
       const privateError = Object.assign(Error("private harmless looking secret"), {
         cause: Object.assign(Error("private query"), { code: "55P03", sql: "never-log-sql" }),
@@ -2580,6 +2581,27 @@ it("uploads and freshly verifies through the real worker client using only its e
         );
         expect(fresh.object.generation).toBe(receipt.object.generation);
         expect(fresh.challengeId).toMatch(/^[a-f0-9-]{36}$/);
+        // The metadata deadline includes pool acquisition, not just row waits.
+        // Advance only this fixture's monotonic clock while a real nested
+        // transaction is acquired; no budget is enlarged and no cloud replay.
+        const warmReceipt = await x.uploadReceipt(source);
+        expect(warmReceipt.status).toBe(200);
+        await warmReceipt.json();
+        const receiptWarnings = vi.spyOn(x.app.log, "warn");
+        const transact = x.db.transaction.bind(x.db);
+        const waitingPool = vi.spyOn(x.db, "transaction").mockImplementation(async (run) => {
+          clockOffset += 8_001;
+          return transact(run);
+        });
+        const beforePoolReads = x.cloud.state.reads;
+        try {
+          const heldReceipt = await x.uploadReceipt(source);
+          expect(heldReceipt.status).toBe(503);
+          expect(await heldReceipt.json()).toEqual({ error: "Original media custody or exact cloud verification failed" });
+          expect(receiptWarnings.mock.lastCall).toEqual([{ event: "original_media_receipt_failed", stage: "pool-acquire", failure: "timeout" }]);
+          expect(waitingPool).toHaveBeenCalledTimes(1);
+          expect(x.cloud.state.reads).toBe(beforePoolReads);
+        } finally { waitingPool.mockRestore(); }
         const readsBeforePushOff = x.cloud.state.reads;
         x.state.push = false;
         const pushOffReceipt = await x.uploadReceipt(source);

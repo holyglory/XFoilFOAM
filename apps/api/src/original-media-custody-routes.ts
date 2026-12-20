@@ -195,20 +195,29 @@ export async function registerOriginalMediaCustodyRoutes(
       "application/octet-stream",
       (_req, body, done) => done(null, body),
     );
-    type VerifyStage = "receipt" | "source-prepare" | "cloud-readback" | "owner-recheck" | "response";
+    type VerifyStage = "receipt" | "source-prepare" | "cloud-readback" | "pool-acquire" | "owner-recheck" | "response";
     const verificationStages = new WeakMap<object, VerifyStage>();
-    const fail = (reply: FastifyReply, error: unknown, verification = false) => {
-      if (verification) {
+    const ownerDeadlines = new WeakSet<object>();
+    const ownerDeadlineError = () => {
+      const error = Error("Original media owner recheck deadline exceeded");
+      ownerDeadlines.add(error);
+      return error;
+    };
+    const logReadFailure = (operation: "verify" | "receipt", error: unknown, stage: VerifyStage) => {
         const codes = putFailureCode(error);
         // App logger only: no request child identity, Error, message, path,
         // URL, cloud object or authenticated source is supplied to the logger.
-        app.log.warn({ event: "original_media_verify_failed",
-          stage: error && typeof error === "object" ? verificationStages.get(error) ?? "receipt" : "receipt",
+        app.log.warn({ event: operation === "verify" ? "original_media_verify_failed" : "original_media_receipt_failed", stage,
           failure: error instanceof OriginalMediaCustodyConflict ? "source-conflict" : codes.sqlState ? "database"
+            : error && typeof error === "object" && ownerDeadlines.has(error) ? "timeout"
             : error instanceof Error && error.name === "TimeoutError" ? "timeout"
             : error instanceof Error && error.name === "AbortError" ? "cancelled"
             : codes.httpStatus ? "cloud-http" : "verification",
           ...codes });
+    };
+    const fail = (reply: FastifyReply, error: unknown, operation?: "verify" | "receipt") => {
+      if (operation) {
+        logReadFailure(operation, error, error && typeof error === "object" ? verificationStages.get(error) ?? "receipt" : "receipt");
       }
       return reply
         .code(error instanceof OriginalMediaCustodyConflict ? 409 : 503)
@@ -222,6 +231,7 @@ export async function registerOriginalMediaCustodyRoutes(
       prepared: Awaited<ReturnType<typeof prepareOriginalMediaCustody>>,
       action: (db: DB) => Promise<T>,
       retrySignal?: AbortSignal,
+      observe?: (stage: "pool-acquire" | "owner-recheck") => void,
     ) => {
       const { sql } = await import("drizzle-orm");
       const deadline = performance.now() + 8_000;
@@ -230,7 +240,11 @@ export async function registerOriginalMediaCustodyRoutes(
         assertSyncClientActive();
         let ownerLockError: unknown;
         try {
+          observe?.("pool-acquire");
           return await access.db.transaction(async (transaction) => {
+            // Observation only: the existing deadline already includes pool
+            // acquisition. Do not relabel an expired acquisition as a row wait.
+            if (!retrySignal || performance.now() < deadline) observe?.("owner-recheck");
             const db = transaction as unknown as DB;
             // Metadata replays share eight seconds including pool admission.
             // A restore keeps its single fifteen-second budget after admission.
@@ -240,7 +254,7 @@ export async function registerOriginalMediaCustodyRoutes(
               assertSyncClientActive();
               const now = performance.now();
               if (ownerDeadline !== undefined && now >= ownerDeadline)
-                throw new Error("Original media owner recheck deadline exceeded");
+                throw ownerDeadlineError();
               const remaining =
                 ownerDeadline === undefined
                   ? 15_000
@@ -274,7 +288,7 @@ export async function registerOriginalMediaCustodyRoutes(
             retrySignal?.throwIfAborted();
             assertSyncClientActive();
             if (ownerDeadline !== undefined && performance.now() >= ownerDeadline)
-              throw new Error("Original media owner recheck deadline exceeded");
+              throw ownerDeadlineError();
             return action(db);
           });
         } catch (error) {
@@ -359,7 +373,7 @@ export async function registerOriginalMediaCustodyRoutes(
             signal,
           );
           stage = "owner-recheck";
-          await locked(owner, receipt.source, prepared, async () => {}, signal);
+          await locked(owner, receipt.source, prepared, async () => {}, signal, observed => { stage = observed; });
           return object;
         });
         stage = "response";
@@ -428,11 +442,13 @@ export async function registerOriginalMediaCustodyRoutes(
             for (const group of groups.values()) {
               signal.throwIfAborted();
               const source = group[0]!.source;
+              let stage: VerifyStage = "source-prepare";
               try {
                 const prepared = await prepareOriginalMediaCustody(access.db, owner, source);
-                await locked(owner, source, prepared, async () => {}, signal);
+                await locked(owner, source, prepared, async () => {}, signal, observed => { stage = observed; });
               } catch (error) {
                 signal.throwIfAborted();
+                logReadFailure("receipt", error, stage);
                 const status = error instanceof OriginalMediaCustodyConflict ? 409 : 503;
                 for (const { index } of group) items[index] = { sourceSha256: items[index]!.sourceSha256, status };
               }
@@ -446,7 +462,7 @@ export async function registerOriginalMediaCustodyRoutes(
             return reply.code(413).send({ error: "Original media receipts exceed the byte limit" });
           return reply.send(response);
         } catch (error) {
-          return fail(reply, error);
+          return fail(reply, error, "receipt");
         }
       },
     );
@@ -619,19 +635,22 @@ export async function registerOriginalMediaCustodyRoutes(
           return reply.code(400).send({
             error: "An exact original media upload acknowledgement is required",
           });
+        let stage: VerifyStage = "receipt";
         try {
           const receipt = await exactReceipt(owner, source);
+          stage = "source-prepare";
           const prepared = await prepareOriginalMediaCustody(
             access.db,
             owner,
             source,
           );
           await withMediaRequest(req, reply, (signal) =>
-            locked(owner, source, prepared, async () => {}, signal),
+            locked(owner, source, prepared, async () => {}, signal, observed => { stage = observed; }),
           );
           return reply.send(receipt);
         } catch (error) {
-          return fail(reply, error);
+          if (error && typeof error === "object") verificationStages.set(error, stage);
+          return fail(reply, error, "receipt");
         }
       },
     );
@@ -657,7 +676,7 @@ export async function registerOriginalMediaCustodyRoutes(
             await verifyReceipt(req, reply, owner, receipt, request.data),
           );
         } catch (error) {
-          return fail(reply, error, true);
+          return fail(reply, error, "verify");
         }
       },
     );
@@ -682,7 +701,7 @@ export async function registerOriginalMediaCustodyRoutes(
             await verifyReceipt(req, reply, owner, receipt, request.data),
           );
         } catch (error) {
-          return fail(reply, error, true);
+          return fail(reply, error, "verify");
         }
       },
     );
