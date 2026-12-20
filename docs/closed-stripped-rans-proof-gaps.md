@@ -49,7 +49,7 @@ changed-generation, corrupt/missing archive, original-media and owner refusal
 cases run alongside these regressions. These are isolated fixture boundaries,
 not evidence that the production cohort is deletable.
 
-## Explicit adoption of fully accepted RANS survivors
+## Explicit adoption of complete converged RANS survivors
 
 The manual `retire-worker-job` entry point has a separate legacy path. It is not
 called by retention ticks, automatic selection, or ordinary retirement. The
@@ -73,12 +73,22 @@ Repeat preparation explicitly, then obtain a successful preview. Apply requires
 the exact preview plan and repeats archive restoration, scientific comparison,
 original-media challenges, and current owner/checkpoint checks.
 
-The first supported scope is an ingested, locally cancelled, engine-completed
+The supported scope is an ingested, locally cancelled, engine-completed
 registered execution with a cancelled/expired local promise: every attempt must
-be current, accepted, converged steady RANS, with no error or stall, exact archive
-and retained-hub receipts, and all eight original PNG fields. The existing
+be current, done, converged steady RANS with `valid_for_polar=true`, no error or
+stall, exact archive and retained-hub receipts, and all eight original PNG fields.
+The explicit legacy path also admits `needs_urans` only when the separate result
+and attempt classifications agree on that state, classifier version, physical
+identity and owner, with no supersession. Pairs may independently be `accepted`
+or `needs_urans`; an all-`needs_urans` job is supported. Existing accepted combined
+classification records retain their compatibility, but a lone or combined
+`needs_urans` record never grants authority. A disagreement or an unknown/rejected
+state holds the whole job. The classifications are bound and rechecked without
+changing them, signed solver points, or public polar eligibility. A provisional
+classification never grants accepted-CFD publication or ordinary retirement.
+The existing
 delivery, ingestion, child-job, checkpoint, continuation, repair, recovery,
-reference and quarantine holds still apply. Mixed, failed, URANS, historical-raw,
+reference and quarantine holds still apply. Failed, stalled, URANS, historical-raw,
 or ambiguous inventories remain held. The bounded implementation permits up to
 32 such attempts; the focused fixtures exercise two and eight.
 
@@ -109,3 +119,8 @@ The existing governed `original-media-custody` graph covers this path through
 `retirement-compat`, `native-originals` and `types`. Its fixture boundaries do
 not establish that any production job is eligible; deployment and operational
 application remain separate actions.
+
+The eight-attempt journey also previews paired provisional and mixed
+accepted/provisional jobs, removes an all-provisional job without relabeling
+scientific rows, and holds a classification change during archive readback.
+Failed/image-free mixtures and ordinary admission remain negative controls.

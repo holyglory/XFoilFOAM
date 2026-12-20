@@ -6767,7 +6767,6 @@ def test_worker_retirement_vtk_seals_content_and_recovers_partial_unlink(worker_
 @pytest.mark.parametrize("worker_retirement_job", [{"vtk": True}], indirect=True)
 @pytest.mark.parametrize("fault", ["live-content", "detached-content", "takeover"])
 def test_worker_retirement_vtk_rechecks_sealed_bytes_and_owner(worker_retirement_job, monkeypatch, fault):
-    from contextlib import contextmanager
     from copy import deepcopy
     state = worker_retirement_job
     apply = {**state.packet, **state.call()["result"], "action": "apply"}
@@ -6806,11 +6805,24 @@ def test_worker_retirement_vtk_rechecks_sealed_bytes_and_owner(worker_retirement
                     return getattr(self.value, key)
                 def stat(self, **kwargs):
                     return st if self.value.path == str(path) else self.value.stat(**kwargs)
-            @contextmanager
-            def stable_metadata(directory):
-                with original_scan(directory) as entries:
-                    yield (Entry(entry) for entry in entries)
-            monkeypatch.setattr(os, "scandir", stable_metadata)
+            class StableMetadataScan:
+                # scandir is both an iterator and a context manager. Path.walk
+                # iterates the original object; other consumers use __enter__'s
+                # result. Preserve both contracts on Python 3.12 and 3.13.
+                def __init__(self, directory):
+                    self.entries = original_scan(directory)
+                def __iter__(self):
+                    return self
+                def __next__(self):
+                    return Entry(next(self.entries))
+                def __enter__(self):
+                    self.entries.__enter__()
+                    return self
+                def __exit__(self, *error):
+                    return self.entries.__exit__(*error)
+                def close(self):
+                    self.entries.close()
+            monkeypatch.setattr(os, "scandir", StableMetadataScan)
     before = _retention_snapshot(tree)
     assert "refused" in state.call(packet)
     assert _retention_snapshot(tree) == before
@@ -6861,7 +6873,7 @@ def test_worker_retirement_legacy_rans_holds_old_roots_without_a_publication_loc
 
 @pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 8}], indirect=True)
 @pytest.mark.parametrize("fault", ["original", "initializer", "unknown-dictionary", "scaled", "missing-attempt",
-    "failed-attempt", "false-urans", "missing-read", "missing-original-receipt", "science", "owner", "stale-read",
+    "failed-attempt", "stalled-attempt", "unsteady-attempt", "error-attempt", "false-urans", "missing-read", "missing-original-receipt", "science", "owner", "stale-read",
     "duplicate-point-aoa", "duplicate-attempt-aoa", "missing-point-record", "missing-attempt-record",
     "nonfinite-aoa", "wrong-aoa-type", "point-attempt-aoa-differ", "point-attempt-field-differ", "invalid-record-type"])
 def test_worker_retirement_legacy_rans_holds_every_unverified_survivor(worker_retirement_job, fault):
@@ -6883,11 +6895,17 @@ def test_worker_retirement_legacy_rans_holds_every_unverified_survivor(worker_re
     elif fault in {"missing-attempt", "missing-read", "missing-original-receipt"}:
         packet[{"missing-attempt": "manifests", "missing-read": "readbacks",
                 "missing-original-receipt": "originalMedia"}[fault]].pop()
-    elif fault in {"failed-attempt", "false-urans"}:
+    elif fault in {"failed-attempt", "stalled-attempt", "unsteady-attempt", "error-attempt", "false-urans"}:
         path = state.root / "result.json"
         value = json.loads(path.read_bytes())
         point = value["polars"][0]["attempts"][-1]
-        point.update(converged=False, error="retained failed attempt") if fault == "failed-attempt" else point.update(method_key="openfoam.urans")
+        point.update({
+            "failed-attempt": {"converged": False, "error": "retained failed attempt"},
+            "stalled-attempt": {"stalled": True},
+            "unsteady-attempt": {"unsteady": True},
+            "error-attempt": {"error": "retained solver failure"},
+            "false-urans": {"method_key": "openfoam.urans"},
+        }[fault])
         value["polars"][0]["points"] = value["polars"][0]["attempts"]
         _write_json(path, value)
     elif fault == "science":

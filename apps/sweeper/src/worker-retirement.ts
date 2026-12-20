@@ -441,10 +441,12 @@ async function readState(
       SELECT a.id,a.result_id,a.sim_job_id,a.engine_job_id,a.regime,a.status,a.engine_case_slug,a.aoa_deg,a.cl,a.cd,a.cm,
         encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex') AS payload_sha
       FROM result_attempts a WHERE a.sim_job_id=${job}::uuid OR a.engine_job_id=${job}
-    ), selected_media AS MATERIALIZED ${selectedMediaIds}, accepted_pair AS MATERIALIZED (
+    ), selected_media AS MATERIALIZED ${selectedMediaIds}, classified_pair AS MATERIALIZED (
       -- A result and its selected attempt can have separate classifications.
       -- Both records are locked and included in the binding below. A lone row,
       -- another owner or disagreement at either level must still prevent cleanup.
+      -- Only explicit legacy adoption admits matching needs_urans pairs. The
+      -- physical RANS, media and custody requirements below remain identical.
       SELECT a.id FROM owned a
       JOIN result_attempts raw ON raw.id=a.id
       JOIN result_classifications c ON c.result_attempt_id=a.id OR c.result_id=a.result_id
@@ -453,7 +455,9 @@ async function readState(
       HAVING count(*)=2
         AND count(*) FILTER (WHERE c.result_attempt_id=a.id AND c.result_id IS NULL)=1
         AND count(*) FILTER (WHERE c.result_id=a.result_id AND c.result_attempt_id IS NULL)=1
-        AND count(*) FILTER (WHERE c.state='accepted' AND to_jsonb(c)->>'regime'='rans'
+        AND count(DISTINCT c.state)=1
+        AND count(*) FILTER (WHERE (c.state='accepted' OR (${legacy} AND c.state='needs_urans'))
+          AND to_jsonb(c)->>'regime'='rans'
           AND to_jsonb(c)->>'airfoil_id'=to_jsonb(raw)->>'airfoil_id'
           AND to_jsonb(c)->>'simulation_preset_revision_id'=to_jsonb(raw)->>'simulation_preset_revision_id'
           AND (to_jsonb(c)->>'aoa_deg')::float8=a.aoa_deg
@@ -498,7 +502,7 @@ async function readState(
         AND NOT EXISTS(SELECT FROM result_media_storage_bindings b JOIN ${selectedMediaRows} ON b.result_media_id=m.id)
         AND NOT EXISTS(SELECT FROM result_media_storage_uploads u JOIN ${selectedMediaRows} ON u.result_media_id=m.id)
         AND NOT EXISTS(SELECT FROM owned a WHERE a.regime IS DISTINCT FROM 'rans' OR a.status IS DISTINCT FROM 'done'
-          OR (NOT EXISTS(SELECT FROM accepted_pair p WHERE p.id=a.id)
+          OR (NOT EXISTS(SELECT FROM classified_pair p WHERE p.id=a.id)
             AND NOT EXISTS(SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id
               AND c.result_id=a.result_id AND c.state='accepted'))
           OR (SELECT count(*) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8
@@ -520,7 +524,7 @@ async function readState(
           AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
             AND r.sim_job_id=a.sim_job_id AND r.engine_job_id=a.engine_job_id AND r.engine_case_slug=a.engine_case_slug
             AND to_jsonb(r)->>'status'='done')
-          AND (EXISTS(SELECT FROM accepted_pair p WHERE p.id=a.id)
+          AND (EXISTS(SELECT FROM classified_pair p WHERE p.id=a.id)
             OR NOT EXISTS(SELECT FROM result_classifications c WHERE (c.result_attempt_id=a.id OR c.result_id=a.result_id)
               AND (c.state IS DISTINCT FROM 'accepted' OR c.result_id IS DISTINCT FROM a.result_id
                 OR c.result_attempt_id IS DISTINCT FROM a.id)))))

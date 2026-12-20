@@ -105,7 +105,7 @@ def inventory(root, proofs, *, readbacks=None, scientific_points=None):
     """
     require(isinstance(proofs, list) and 1 <= len(proofs) <= 32 and
             all(not p.get("historicalRaw") and "regime" not in p and "keepMedia" in p for p in proofs),
-            "legacy adoption requires accepted RANS original-media proofs")
+            "legacy adoption requires complete steady RANS original-media proofs")
     expected = {p["directory"]: p for p in proofs}
     require(len(expected) == len(proofs) and all(re.fullmatch(
         r"cases/[^/]+/(?:a[0-9]+|attempt-[a-f0-9]{32})/evidence", path) for path in expected),
@@ -155,10 +155,13 @@ def inventory(root, proofs, *, readbacks=None, scientific_points=None):
     require(type(result.get("polars")) is list, "legacy result has invalid polars")
     for polar in result["polars"]:
         for point in _polar_attempts(polar):
+            # accepted/needs_urans is an ingestion-owned classification, bound
+            # by the controller. Never rewrite the signed producer record or
+            # relax these physical checks to accommodate that classification.
             require(point.get("method_key") == "openfoam.rans" and point.get("unsteady") is False and
                     point.get("converged") is True and point.get("error") is None and
                     point.get("stalled", False) is False and not point.get("mean_images") and not point.get("video"),
-                    "legacy job contains an unaccepted or non-RANS attempt")
+                    "legacy job contains an unconverged, stalled or non-steady-RANS attempt")
             records = [a for a in point["evidence_artifacts"] if a["kind"] == "manifest"]
             require(len(records) == 1, "legacy attempt has no unique manifest")
             place = str(PurePosixPath("cases") / point["case_slug"] / PurePosixPath(records[0]["path"]).parent)

@@ -1553,7 +1553,7 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
   }
 },180000);
 
-it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption verifies every survivor (%i accepted attempts)", async count => {
+it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption verifies every survivor (%i complete RANS attempts)", async count => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
   const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
   const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
@@ -1712,6 +1712,10 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     const original = await snapshot();
     for (const [bad,restore] of [
       ...(count===8 ? [
+        [sql`UPDATE result_classifications SET state='needs_urans' WHERE result_attempt_id=${points[0]!.attempt}`,
+          sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id=${points[0]!.attempt}`],
+        [sql`UPDATE result_classifications SET state='needs_urans' WHERE result_attempt_id IS NULL`,
+          sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id IS NULL`],
         [sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id=${points[0]!.attempt}`,
           sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id=${points[0]!.attempt}`],
         [sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id IS NULL`,
@@ -1752,18 +1756,72 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     cloud.state.failTail=true;
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
     cloud.state.failTail=false;
-    const preview = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
+    let preview = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
     expect(preview).toMatchObject({kind:"legacy-closed-rans-retirement",status:"planned"});
     if (!("plan" in preview)) throw Error("Missing legacy preview plan");
+    if (count === 8) {
+      const nativeResult = await readFile(join(volume,"jobs",job,"result.json"));
+      await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);
+      const beforeOrdinary = archiveReads;
+      await expect(retireClosedWorkerJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+      expect(await retireNextWorkerJob(db,opts.signal,volume)).toBeNull();
+      expect(archiveReads).toBe(beforeOrdinary);
+      // Classification does not make failed, stalled, incomplete or ambiguously
+      // paired evidence disposable. These refusals must precede remote IO.
+      for (const [bad,restore] of [
+        [sql`UPDATE result_classifications SET result_id=${points[0]!.signed.receipt.source.remoteResultId}::uuid
+          WHERE result_attempt_id=${points[0]!.attempt}`,sql`UPDATE result_classifications SET result_id=NULL WHERE result_attempt_id=${points[0]!.attempt}`],
+        [sql`UPDATE result_classifications SET state='rejected'`,sql`UPDATE result_classifications SET state='needs_urans'`],
+        [sql`UPDATE result_classifications SET state='superseded_by_urans'`,sql`UPDATE result_classifications SET state='needs_urans'`],
+        [sql`UPDATE result_attempts SET status='failed' WHERE id=${points[0]!.attempt}`,sql`UPDATE result_attempts SET status='done' WHERE id=${points[0]!.attempt}`],
+        [sql`UPDATE result_attempts SET stalled=true WHERE id=${points[0]!.attempt}`,sql`UPDATE result_attempts SET stalled=false WHERE id=${points[0]!.attempt}`],
+        [sql`UPDATE result_attempts SET converged=false WHERE id=${points[0]!.attempt}`,sql`UPDATE result_attempts SET converged=true WHERE id=${points[0]!.attempt}`],
+        [sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${points[0]!.attempt}`,sql`UPDATE result_attempts SET valid_for_polar=true WHERE id=${points[0]!.attempt}`],
+        [sql`UPDATE result_attempts SET unsteady=true WHERE id=${points[0]!.attempt}`,sql`UPDATE result_attempts SET unsteady=false WHERE id=${points[0]!.attempt}`],
+        [sql`UPDATE result_attempts SET error='solver failure' WHERE id=${points[0]!.attempt}`,sql`UPDATE result_attempts SET error=NULL WHERE id=${points[0]!.attempt}`],
+      ]) {
+        const reads = archiveReads;
+        await db.execute(bad!);
+        await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+        expect(archiveReads).toBe(reads);
+        await db.execute(restore!);
+      }
+      const provisional = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
+      expect(provisional).toMatchObject({status:"planned",plan:preview.plan});
+      // Also admit a genuine accepted/provisional mixture, without changing
+      // the original signed point bytes, physical inventory or native plan.
+      await db.execute(sql`UPDATE result_classifications SET state='accepted'
+        WHERE result_attempt_id=${points[0]!.attempt} OR result_id=${points[0]!.signed.receipt.source.remoteResultId}::uuid`);
+      expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"}))
+        .toMatchObject({status:"planned",plan:preview.plan});
+      await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);
+      expect(await readFile(join(volume,"jobs",job,"result.json"))).toEqual(nativeResult);
+      preview = provisional;
+      if (!("plan" in preview)) throw Error("Missing provisional preview plan");
+    }
     expect(await snapshot()).toEqual(original);
     expect(existsSync(join(volume,"jobs",job,".stripped.json"))).toBe(false);
     const reads = archiveReads;
-    afterArchive = async () => {afterArchive=undefined;await db.execute(sql`UPDATE result_attempts SET converged=false WHERE id=${points[count-1]!.attempt}`);};
+    afterArchive = async () => {
+      afterArchive=undefined;
+      // Both states are eligible, but a classification change must invalidate
+      // the exact DB binding even when the scientific source stays identical.
+      await db.execute(count===8 ? sql`UPDATE result_classifications SET state='accepted'` :
+        sql`UPDATE result_attempts SET converged=false WHERE id=${points[count-1]!.attempt}`);
+    };
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"apply",plan:preview.plan})).rejects.toThrow();
     expect(await snapshot()).toEqual(original);
     expect(existsSync(join(volume,"jobs",job))).toBe(true);
-    await db.execute(sql`UPDATE result_attempts SET converged=true WHERE id=${points[count-1]!.attempt}`);
-    if (count === 2) {
+    await db.execute(count===8 ? sql`UPDATE result_classifications SET state='needs_urans'` :
+      sql`UPDATE result_attempts SET converged=true WHERE id=${points[count-1]!.attempt}`);
+    const scientificRows = () => db.execute(sql`SELECT
+      (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a) AS attempts,
+      (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r) AS results,
+      (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c) AS classifications`);
+    const preservedScience = await scientificRows();
+    {
+      // Exercise the same atomic rollback and recovery with both the original
+      // accepted records and the eight paired needs_urans classifications.
       let transactions = 0;
       const crashDb = new Proxy(db,{get(target,key) {
         if (key !== "transaction") return Reflect.get(target,key);
@@ -1781,9 +1839,16 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
         .rejects.toThrow("interrupted after native unlink");
       expect(existsSync(join(volume,"jobs",job))).toBe(false);
       expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized",originalStrip:{report:old}}});
+      if (count === 8) {
+        const reads = archiveReads;
+        await db.execute(sql`UPDATE result_classifications SET state='accepted'`);
+        await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan}))
+          .rejects.toThrow(/authority changed/);
+        expect(archiveReads).toBe(reads);
+        expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized"}});
+        await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);
+      }
       expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan})).toMatchObject({status:"removed",plan:preview.plan});
-    } else {
-      expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"apply",plan:preview.plan})).toMatchObject({status:"removed",plan:preview.plan});
     }
     const removed = await snapshot() as {at:string;report:Record<string,unknown>};
     expect(removed.at).toBe(original.at);
@@ -1796,6 +1861,7 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     expect(archiveReads).toBeGreaterThan(reads);
     expect((await db.execute(sql`SELECT count(*)::int AS n FROM result_attempts WHERE sim_job_id=${job}`))[0]!.n).toBe(count);
     expect((await db.execute(sql`SELECT count(*)::int AS n FROM result_media WHERE storage_key LIKE ${`jobs/${job}/%`}`))[0]!.n).toBe(count*8);
+    expect(await scientificRows()).toEqual(preservedScience);
   } finally {
     await app.close();await connection.sql.end();
     await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS "+schema+" CASCADE"));

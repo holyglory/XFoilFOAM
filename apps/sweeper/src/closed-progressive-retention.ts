@@ -2846,12 +2846,14 @@ export async function inspectLegacyClosedRansCustody(
 ) {
   if (!engine.restoreArchive) throw Error("Legacy adoption requires the native all-member reader");
   const load = async () => {
+    // The explicit legacy controller binds the unchanged accepted/needs_urans
+    // classifications. They do not change signed solver points or image proof.
     const media = await registeredImages(db,id,false,true);
     const source = await proofs(db,id,media,undefined,true,false);
     if (!source.archives.length || source.archives.length > 32 || source.archives.some(a =>
       a.point.regime !== "rans" || a.point.status !== "done" || a.manifest.historicalRaw ||
       a.manifest.regime !== undefined || a.manifest.keepMedia?.length !== 8))
-      throw Error("Legacy adoption requires only fully accepted RANS attempts");
+      throw Error("Legacy adoption requires complete RANS attempts with eight original images");
     return source;
   };
   const source = await load();
