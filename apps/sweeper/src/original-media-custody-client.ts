@@ -140,6 +140,7 @@ export async function readOriginalMediaMetadata(
   try {
     for (;;) {
       request.signal.throwIfAborted();
+      lastStatus = undefined;
       const response = await fetch(url, request);
       lastStatus = response.status;
       const context: MediaResponseContext = { phase, httpStatus: response.status,

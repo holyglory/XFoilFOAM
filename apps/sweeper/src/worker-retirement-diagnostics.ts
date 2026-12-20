@@ -39,10 +39,11 @@ export async function inRetirementPhase<T>(phase: RetirementPhase, action: () =>
   catch (error) { throw markRetirementFailure(error, { phase }); }
 }
 export function workerRetirementDiagnostic(error: unknown, fallback: RetirementPhase = "retirement") {
-  let context: Context | undefined, inferred: RetirementFailureCode = "verification";
+  let context: Context | undefined, inferred: RetirementFailureCode = "verification", transferBudget = false;
   for (let depth = 0, current = error; depth < 8 && current && typeof current === "object"; depth++) {
     context ??= contexts.get(current);
     const name = current instanceof Error ? current.name : undefined;
+    if (name === "WorkerOriginalMediaTransferBudget") transferBudget = true;
     const code = field(current, "code");
     if (name === "TimeoutError" || code === "ETIMEDOUT") inferred = "timeout";
     else if (name === "AbortError" && inferred === "verification") inferred = "cancelled";
@@ -54,11 +55,11 @@ export function workerRetirementDiagnostic(error: unknown, fallback: RetirementP
   }
   const database = retirementSqlState(error);
   const bounded = (value: unknown, max: number) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
-  const phase = context && phases.has(context.phase) ? context.phase : phases.has(fallback) ? fallback : "retirement";
+  const phase = transferBudget ? "upload" : context && phases.has(context.phase) ? context.phase : phases.has(fallback) ? fallback : "retirement";
   return {
     version: 1 as const,
     phase,
-    code: context?.code && codes.has(context.code) ? context.code : database ? "database"
+    code: transferBudget ? "bounded-transfer" : context?.code && codes.has(context.code) ? context.code : database ? "database"
       : inferred !== "verification" ? inferred : phase === "checkpoint" ? "checkpoint-held"
       : phase === "local-ownership" ? "local-ownership" : inferred,
     ...(database ? { database } : {}),

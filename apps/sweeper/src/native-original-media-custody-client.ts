@@ -211,11 +211,12 @@ export async function putNativeOriginalMediaCustody(
     const size = source.byteSize;
     const started = Date.now();
     body = ownReadable(file.createReadStream({ start: 0, end: size - 1, autoClose: false }));
+    const uploadBody = body.stream;
     const raw = await response(await inRetirementPhase("upload", () => fetch(url(owner.baseUrl, source), {
       method: "PUT", redirect: "error", signal: AbortSignal.timeout(10 * 60_000),
       headers: { "x-xfoilfoam-solver-token": owner.authToken, "content-type": "application/octet-stream",
         "content-length": String(size), [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source) },
-      body: body.stream as unknown as RequestInit["body"], duplex: "half",
+      body: uploadBody as unknown as RequestInit["body"], duplex: "half",
     } as RequestInit & { duplex: "half" })), "upload");
     body.throwIfFailed();
     // Reuse the existing receipt reader's complete source/object validation.
