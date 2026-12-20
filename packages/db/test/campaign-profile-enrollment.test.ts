@@ -15589,7 +15589,12 @@ describe("persistent progressive polar cache", () => {
             [unsteady ? "force_history" : "steady_history"]: {
               ...(unsteady
                 ? { t: coordinate, window_start: 2 }
-                : { iterations: coordinate, window: { start_iter: 2 } }),
+                : {
+                    iterations: coordinate,
+                    window: { start_iter: 2, end_iter: coordinate.at(-1)! },
+                    mean_stable: false,
+                    note: "Unconverged steady lineage fixture",
+                  }),
               cl: coordinate.map((time) => 0.7 + 0.03 * Math.sin(time)),
               cd: coordinate.map(() => 0.025),
               cm: coordinate.map(() => -0.03),
@@ -15603,6 +15608,8 @@ describe("persistent progressive polar cache", () => {
     const request = buildProgressiveFitRequest(lease);
     expect(request.histories).toHaveLength(1);
     expect(request.histories[0]).toMatchObject({
+      coordinate_kind: "physical_time",
+      observation: { attempt_id: ids[1] },
       informative_start: 2,
       correlation_time: null,
       correlation_evidence_id: null,
@@ -15635,6 +15642,21 @@ describe("persistent progressive polar cache", () => {
     history.t = history.t.map((time) => (time * transit) / 1400);
     history.window_start *= transit / 1400;
     const excludedStartup = buildProgressiveFitRequest(startup);
+    // Excluding the newer transient exposes the earlier steady history.
+    // Its stored end must be present even when no sample reduction is needed.
+    expect(excludedStartup.histories).toMatchObject([{
+      coordinate_kind: "iteration",
+      observation: { attempt_id: ids[0] },
+      informative_start: 2,
+    }]);
+    const incomplete = structuredClone(startup);
+    const steady = incomplete.source.evidence.find(
+      (source) => source.resultAttemptId === ids[0],
+    )!.payload.steady_history as { window: { end_iter?: number } };
+    delete steady.window.end_iter;
+    expect(() => buildProgressiveFitRequest(incomplete)).toThrow(
+      "Steady history window differs from its immutable payload",
+    );
     expect(excludedStartup.observations).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
