@@ -5,7 +5,9 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { inspectOwner, lockedOwner, cloudBinding, compareOwners, OwnerRefusal, OWNER_FAILURE_REASONS } from "../../scripts/deploy/raw-interrupted-owner.mjs";
+import { canonical, parseFrame, PrivateFrames } from "../../scripts/deploy/hz-held-node.mjs";
 const root = resolve(import.meta.dirname, "../..");
 const require = createRequire(root + "/packages/db/package.json");
 const postgres = require("postgres"), { drizzle } = require("drizzle-orm/postgres-js"), { sql } = require("drizzle-orm");
@@ -22,9 +24,14 @@ const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = ran
 // ORDER BY sequence can bind the text projection and sort 1,10,100,...,2.
 b.stop.sequence = 111;
 const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
+const geometryRows = readFileSync(root + "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat", "utf8")
+  .trim().split(/\r?\n/).map(line => line.trim().split(/\s+/).map(Number))
+  .filter(row => row.length === 3 && row.every(Number.isFinite));
+assert.ok(geometryRows.length > 10 && geometryRows.every(row => row[2] === 0));
+const geometry = geometryRows.map(row => row.slice(0, 2).map(value => Object.is(value, -0) ? 0 : value));
 const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
   expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
-  airfoil: { name: "existing-naca0012-test-fixture", coordinates: readFileSync(root + "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat", "utf8") }, chord_lengths: [12], speeds: [34],
+  airfoil: { name: "existing-naca0012-test-fixture", points: geometry }, chord_lengths: [12], speeds: [34],
   fluid: { rho: 1.225, nu: 1.5e-5 },
   aoa: { angles: units.map(unit => unit.alpha) }, solver: { warm_start: true },
   resources: { case_concurrency: 1, case_solver_allocations: units.map(unit =>
@@ -137,6 +144,23 @@ try {
         ? b.stop.contentSignature : analysisContentHash({ sequence }) };
     });
     assert.equal(proof.reportsSha256, analysisContentHash(expectedReports));
+    // Both empty and populated real driver Results must remain forbidden by
+    // the shared canonical codec. The ACTUAL owner response must serialize,
+    // preserving every tuple, after assembly into a plain array.
+    for (const statement of [sql`SELECT 1 AS n WHERE false`, sql`SELECT 1 AS n`]) {
+      const tuples = await db.execute(statement);
+      assert.equal(Array.isArray(tuples), true);
+      assert.notEqual(Object.getPrototypeOf(tuples), Array.prototype);
+      assert.throws(() => canonical(tuples));
+    }
+    assert.equal(Object.getPrototypeOf(proof.points), Array.prototype);
+    assert.equal(Reflect.ownKeys(proof.points).length, proof.points.length + 1);
+    const incoming = new PassThrough(), outgoing = new PassThrough(), chunks = [];
+    outgoing.on("data", chunk => chunks.push(chunk));
+    const privateFrames = new PrivateFrames(incoming, outgoing, Date.now() + 30000);
+    try { await privateFrames.send(proof, 2097152); }
+    finally { privateFrames.close(); incoming.destroy(); outgoing.end(); }
+    assert.deepEqual(parseFrame(Buffer.concat(chunks), 2097152), proof);
     if (role === "hz") {
       assert.equal(proof.localCampaignId, null);
       assert.equal(proof.campaignOwner, null);

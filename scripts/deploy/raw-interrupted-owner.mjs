@@ -235,7 +235,10 @@ export async function inspectOwner(db, input, deps) {
     authorizationSha256: hash(authorization),
     localCampaignId: job.campaign_id, campaignOwner, assignmentOwner,
     engineRequest: envelope.request, stopProof: stop,
-    envelopeSha256: hash(envelope), reportsSha256: hash(reports), points,
+    // postgres-js Result extends Array and carries driver metadata. Keep its
+    // exact tuple values, but never send that driver-specific container through
+    // the private protocol's intentionally strict plain-array validator.
+    envelopeSha256: hash(envelope), reportsSha256: hash(reports), points: Array.from(points),
     ownerSha256: hash({ job: identityJob, campaignOwner, assignmentOwner, authorization, nodeRuntimeSha256: input.nodeRuntimeSha256, promise: [row.promise_id,row.promise_status],
       instance: row.instance_id, envelope, reports, points }) };
 }
