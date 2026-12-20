@@ -391,8 +391,14 @@ Expired assignments remain discoverable until their exact physical stop has been
 acknowledged. Discovery never creates solved points or changes execution status.
 The active intake feed retains its existing population and durable cursor. A
 separate authenticated `expiredPending=true` scan recovers at most four expired,
-pending, unbound dispatches per page, with expired exact zero-work case ownership
-and no received reports, runtime or result evidence. Its independent worker loop
+unbound dispatches per page, with expired exact zero-work case ownership and no
+received reports, runtime or result evidence. Alongside pending jobs it can
+discover a job cancelled by a campaign pause before submission. This requires
+the current paused plan and pause event, the original assignment and expired
+attempt leases, and no start authorization. Earlier attempts retain all their
+charges. A signed never-started stop releases the lease through ordinary
+settlement, which may leave a gap if the retry budget is spent. The campaign
+stays paused. The independent worker loop
 checks one candidate at a time without delaying active intake or submission; its
 scan may safely restart after a worker restart. A refusal advances the scan and
 is retried on the next cycle. An already submitted worker execution remains on

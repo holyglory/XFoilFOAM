@@ -6,6 +6,57 @@ import {
 } from "./progressive-remote-execution";
 import { readProgressiveFailedContinuationSetSignature, readProgressiveFailedRenderSetSignature } from "./progressive-render-receipts";
 
+// pauseCampaign can cancel the pending hub projection before the worker has
+// received its dispatch. Only discover that expired assignment for the existing
+// worker fence. Neither the pause nor absence of a start grant proves a stop.
+// Gate payload comparisons and history probes on the narrow lifecycle shape.
+const pausedBeforeRemoteStart = sql`CASE WHEN
+    job.status = 'cancelled' AND job.engine_state = 'cancelled'
+    AND job.error = 'campaign paused before engine submission'
+    AND job."submittedAt" IS NULL AND job."ingestedAt" IS NULL AND job."finishedAt" IS NOT NULL
+    AND job.ingest_lease_token IS NULL AND job.ingest_lease_expires_at IS NULL
+    AND job.ingest_lease_previous_status IS NULL AND job.ingest_lease_claimed_at IS NULL
+    AND job.completed_cases = 0 AND job.total_cases BETWEEN 1 AND 512
+  THEN
+    promise.airfoil_id = job.airfoil_id
+    AND promise.simulation_preset_revision_id = job.simulation_preset_revision_id
+    AND promise.aoa_count = job.total_cases
+    AND dispatch.envelope->>'solverId' = dispatch.solver_id::text
+    AND dispatch.envelope->>'promiseId' = promise.id::text
+    AND dispatch.envelope#>>'{scope,executionId}' = job.id::text
+    AND NOT (job.request_payload ? 'remoteStartAuthorization')
+    AND job.request_payload->'progressive' = dispatch.envelope->'scope'
+    AND job.request_payload->'engineRequest' = dispatch.envelope->'request'
+    AND job.total_cases = CASE WHEN jsonb_typeof(dispatch.envelope#>'{scope,units}') = 'array'
+      THEN jsonb_array_length(dispatch.envelope#>'{scope,units}') END
+    AND EXISTS (
+      SELECT 1 FROM sim_campaigns c
+      JOIN progressive_generations g ON g.campaign_id = c.id AND g.plan_revision_id = c.current_plan_revision_id
+      JOIN calculation_epochs epoch ON epoch.id = g.epoch_id AND epoch.current
+      WHERE c.id = job.campaign_id AND c.status = 'paused' AND g.status = 'active'
+        AND g.id::text = dispatch.envelope#>>'{scope,generationId}'
+        AND epoch.id::text = dispatch.envelope#>>'{scope,epochId}'
+        AND EXISTS (SELECT 1 FROM sim_campaign_lifecycle_events event
+          WHERE event.campaign_id = c.id AND event.action = 'pause'
+            AND event.from_status IN ('active', 'attention') AND event.to_status = 'paused'
+            AND event."createdAt" >= job."createdAt")
+    )
+    AND NOT EXISTS (SELECT 1 FROM progressive_cfd_execution_stops s WHERE s.sim_job_id = job.id)
+    AND (SELECT count(*) = job.total_cases AND bool_and((
+        a.finished_at IS NULL AND a.lease_until <= clock_timestamp()
+        AND u.lease_owner = a.owner
+        AND a.execution_recipe_id = dispatch.envelope#>>'{scope,recipeId}'
+        AND w.generation_id::text = dispatch.envelope#>>'{scope,generationId}'
+        AND w.target_id = dispatch.envelope#>>'{scope,targetId}'
+        AND w.stage::text = dispatch.envelope#>>'{scope,stage}' AND w.state = 'pending'
+        AND dispatch.envelope#>'{scope,units}' @> jsonb_build_array(jsonb_build_object(
+          'token', a.token, 'unitId', u.id, 'alpha', u.aoa_deg))) IS TRUE)
+      FROM progressive_cfd_attempts a
+      JOIN progressive_cfd_units u ON u.id = a.unit_id
+      JOIN progressive_work w ON w.id = u.work_id
+      WHERE a.sim_job_id = job.id)
+  ELSE false END`;
+
 export async function listProgressiveRemoteAssignments(
   db: DB,
   input: {
@@ -42,7 +93,8 @@ export async function listProgressiveRemoteAssignments(
         input.expiredPending
           ? sql`
         AND promise.status IN ('active', 'expired') AND promise."expiresAt" <= clock_timestamp()
-        AND job.status = 'pending' AND job.engine_job_id IS NULL AND job.engine_state IS NULL
+        AND job.engine_job_id IS NULL
+        AND ((job.status = 'pending' AND job.engine_state IS NULL) OR ${pausedBeforeRemoteStart})
         AND EXISTS (SELECT 1 FROM progressive_cfd_attempts a WHERE a.sim_job_id = job.id)
         AND NOT EXISTS (
           SELECT 1 FROM progressive_cfd_attempts a

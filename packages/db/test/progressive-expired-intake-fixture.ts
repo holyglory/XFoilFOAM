@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { expect, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import type { DB } from "../src/client";
+import { pauseCampaign } from "../src/campaigns";
+import { authorizeProgressiveRemoteStart } from "../src/progressive-remote-start";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import { listProgressiveRemoteAssignments } from "../src/progressive-remote-delivery";
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
@@ -17,6 +19,15 @@ import { withRegisteredRoundDatabases } from "./registered-replacement-db-fixtur
 export async function verifyExpiredProgressiveIntake(
   source: DB,
   envelope: ProgressiveRemoteExecutionEnvelope,
+) {
+  await expiredRound(source, envelope, false);
+  await expiredRound(source, envelope, true);
+}
+
+async function expiredRound(
+  source: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  paused: boolean,
 ) {
   await withRegisteredRoundDatabases(source, async (hub, worker, base) => {
     const { solverId, promiseId } = envelope;
@@ -51,14 +62,47 @@ export async function verifyExpiredProgressiveIntake(
         })
       ).status,
     ).toBe(401);
-    await hub.sql`UPDATE sync_sweep_promises SET status='expired',"expiresAt"=clock_timestamp()-interval '1 hour' WHERE id=${promiseId}`;
+    const [job] = await hub.sql`SELECT campaign_id FROM sim_jobs WHERE id=${executionId}`;
+    const campaignId = String(job.campaign_id);
+    if (paused) {
+      const pause = await pauseCampaign(hub.db, campaignId, { actor: "staff", reason: "maintenance" });
+      expect(pause.campaign.status).toBe("paused");
+      expect(pause.cancelledPendingJobs).toBe(1);
+      expect(await hub.sql`SELECT status,engine_state,engine_job_id,error,
+        request_payload ? 'remoteStartAuthorization' AS authorized FROM sim_jobs WHERE id=${executionId}`)
+        .toEqual([{ status: "cancelled", engine_state: "cancelled", engine_job_id: null,
+          error: "campaign paused before engine submission", authorized: false }]);
+      expect(await authorizeProgressiveRemoteStart(hub.db, {
+        solverId, executionId, contentSignature: envelope.contentSignature,
+      })).toMatchObject({ kind: "stop" });
+      expect((await feed()).body.items).toHaveLength(0);
+    }
+    await hub.sql`UPDATE sync_sweep_promises SET status=${paused ? "active" : "expired"},
+      "expiresAt"=clock_timestamp()-interval '1 hour' WHERE id=${promiseId}`;
     expect((await feed()).body.items).toHaveLength(0); // still-owned fresh case leases
-    await hub.sql`UPDATE progressive_cfd_units u SET lease_until=clock_timestamp()-interval '1 minute',active_seconds=17.25,attempts=2
-      FROM progressive_cfd_attempts a WHERE a.unit_id=u.id AND a.sim_job_id=${executionId}`;
-    await hub.sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,active_seconds,started_at,finished_at)
-      SELECT gen_random_uuid(),unit_id,'retained-prior-work',clock_timestamp()-interval '2 hour','failed',17.25,
-        clock_timestamp()-interval '3 hour',clock_timestamp()-interval '2 hour'
-      FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}`;
+    if (paused) {
+      // Only the third attempt is unstarted. Expire the original claim too,
+      // without changing the registered request or the earlier compute charges.
+      await hub.sql`UPDATE progressive_cfd_units u SET lease_until=clock_timestamp()-interval '1 minute',
+        active_seconds=153.83,attempts=3 FROM progressive_cfd_attempts a
+        WHERE a.unit_id=u.id AND a.sim_job_id=${executionId}`;
+      expect((await feed()).body.items).toHaveLength(0); // attempt lease still fresh
+      await hub.sql`UPDATE progressive_cfd_attempts SET lease_until=clock_timestamp()-interval '1 minute'
+        WHERE sim_job_id=${executionId}`;
+      await hub.sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,active_seconds,started_at,finished_at)
+        SELECT gen_random_uuid(),a.unit_id,'retained-prior-work',h.ended,'failed',h.seconds,
+          h.ended-interval '5 minutes',h.ended
+        FROM progressive_cfd_attempts a CROSS JOIN (VALUES
+          (91.71,clock_timestamp()-interval '3 hours'),(62.12,clock_timestamp()-interval '2 hours')
+        ) h(seconds,ended) WHERE a.sim_job_id=${executionId}`;
+    } else {
+      await hub.sql`UPDATE progressive_cfd_units u SET lease_until=clock_timestamp()-interval '1 minute',active_seconds=17.25,attempts=2
+        FROM progressive_cfd_attempts a WHERE a.unit_id=u.id AND a.sim_job_id=${executionId}`;
+      await hub.sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,active_seconds,started_at,finished_at)
+        SELECT gen_random_uuid(),unit_id,'retained-prior-work',clock_timestamp()-interval '2 hour','failed',17.25,
+          clock_timestamp()-interval '3 hour',clock_timestamp()-interval '2 hour'
+        FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}`;
+    }
     const conserve = async () => ({
       units:
         await hub.sql`SELECT u.id,u.attempts,u.active_seconds,u.active_budget_seconds,u.recipe
@@ -96,6 +140,29 @@ export async function verifyExpiredProgressiveIntake(
         }),
       ).rejects.toBe(rollback);
     };
+    if (paused) {
+      for (const change of [
+        sql`UPDATE sim_jobs SET error='staff cancelled' WHERE id=${executionId}::uuid`,
+        sql`UPDATE sim_jobs SET engine_state='cancel_pending' WHERE id=${executionId}::uuid`,
+        sql`UPDATE sim_jobs SET "submittedAt"=clock_timestamp() WHERE id=${executionId}::uuid`,
+        sql`UPDATE sim_jobs SET "ingestedAt"=clock_timestamp() WHERE id=${executionId}::uuid`,
+        sql`UPDATE sim_jobs SET completed_cases=1 WHERE id=${executionId}::uuid`,
+        sql`UPDATE sim_jobs SET request_payload=request_payload || '{"remoteStartAuthorization":null}'::jsonb
+          WHERE id=${executionId}::uuid`,
+        sql`UPDATE sim_jobs SET request_payload=request_payload || '{"remoteStartAuthorization":{"kind":"authorized"}}'::jsonb
+          WHERE id=${executionId}::uuid`,
+        sql`UPDATE sim_jobs SET request_payload=request_payload - 'engineRequest' WHERE id=${executionId}::uuid`,
+        sql`UPDATE sync_sweep_promises SET aoa_count=aoa_count+1 WHERE id=${promiseId}::uuid`,
+        sql`UPDATE sim_campaigns SET status='active' WHERE id=${campaignId}::uuid`,
+        sql`UPDATE sim_campaign_lifecycle_events SET "createdAt"='2000-01-01' WHERE campaign_id=${campaignId}::uuid`,
+        sql`UPDATE progressive_cfd_units SET lease_owner='different-owner' WHERE id=${envelope.scope.units[0]!.unitId}::uuid`,
+        sql`UPDATE progressive_cfd_attempts SET finished_at=clock_timestamp() WHERE sim_job_id=${executionId}::uuid`,
+      ]) await excluded((db) => db.execute(change));
+      // Both database expiry representations use the same stop-only feed.
+      await hub.sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${promiseId}`;
+      expect((await feed()).body.items.map((row: { executionId: string }) => row.executionId)).toEqual([executionId]);
+      await hub.sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseId}`;
+    }
     await excluded((db) =>
       db.execute(
         sql`UPDATE sim_jobs SET status='running' WHERE id=${executionId}::uuid`,
@@ -168,7 +235,8 @@ export async function verifyExpiredProgressiveIntake(
     expect(
       await worker.sql`SELECT id FROM sim_jobs WHERE id=${executionId}`,
     ).toHaveLength(0);
-    await hub.sql`UPDATE sync_sweep_promises SET status='expired',"expiresAt"=clock_timestamp()-interval '1 hour' WHERE id=${promiseId}`;
+    await hub.sql`UPDATE sync_sweep_promises SET status=${paused ? "active" : "expired"},
+      "expiresAt"=clock_timestamp()-interval '1 hour' WHERE id=${promiseId}`;
 
     const proof = {
       version: 1,
@@ -321,14 +389,16 @@ export async function verifyExpiredProgressiveIntake(
     ).toMatchObject({
       kind: "applied",
       stopped: true,
-      settled: { retry: envelope.scope.units.length },
+      settled: paused
+        ? { gaps: envelope.scope.units.length, retry: 0 }
+        : { retry: envelope.scope.units.length, gaps: 0 },
     });
     expect((await recovery(hub.db)).items).toHaveLength(0);
     expect(await conserve()).toEqual(before);
     const units =
       await hub.sql`SELECT u.state,u.lease_token FROM progressive_cfd_units u JOIN progressive_cfd_attempts a ON a.unit_id=u.id WHERE a.sim_job_id=${executionId}`;
     expect(
-      units.every((u) => u.state === "pending" && u.lease_token === null),
+      units.every((u) => u.state === (paused ? "gap" : "pending") && u.lease_token === null),
     ).toBe(true);
     const attempts =
       await hub.sql`SELECT outcome,active_seconds FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}`;
@@ -340,7 +410,14 @@ export async function verifyExpiredProgressiveIntake(
     expect(
       await publishProgressiveWorkerReport(worker.db, executionId),
     ).toMatchObject({ kind: "idle" });
-    await applyProgressiveRemoteProgress(hub.db, executionId);
+    expect(await applyProgressiveRemoteProgress(hub.db, executionId)).toMatchObject({ kind: "idle" });
+    if (paused) {
+      expect(await hub.sql`SELECT status FROM sim_campaigns WHERE id=${campaignId}`).toEqual([{ status: "paused" }]);
+      expect(await hub.sql`SELECT proof->>'ownership_basis' AS basis FROM progressive_cfd_execution_stops
+        WHERE sim_job_id=${executionId}`).toEqual([{ basis: "never_started_cancellation_fence" }]);
+      expect((await feed()).body.items).toHaveLength(0);
+      expect(engine.submitPolar).not.toHaveBeenCalled();
+    }
     expect(await conserve()).toEqual(before);
   });
 }
