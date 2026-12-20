@@ -28,6 +28,8 @@ import {
   readWorkerReportArchiveText,
   type ProgressiveReportArchiveIdentity,
 } from "../src/report-archive-broker-client";
+import { makeWorkerDeliveryArchiveReader } from "../src/progressive-worker-report-read";
+import { storeWorkerReportVolume } from "../src/worker-report-volume";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -351,6 +353,69 @@ it("restores exact PostgreSQL text and delta members after closure through both 
   await expect(
     readWorkerArchivedReport(f.db, f.archive, f.member),
   ).resolves.toEqual(f.reports[1]);
+});
+
+it("isolates exact local worker JSONL delivery while preserving EOF rejection", async () => {
+  const f = await fixture();
+  const volume = await mkdtemp(join(tmpdir(), "report-broker-local-volume-"));
+  directories.push(volume);
+  vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", volume);
+  const reader = makeWorkerDeliveryArchiveReader(f.db);
+  const deadlineAtMs = Date.now() + 10_000;
+
+  const raw = new Error("raw owner diagnostic must stay inside the child");
+  f.execute.mockImplementationOnce(async () => {
+    throw raw;
+  });
+  const firstSignal = new AbortController();
+  await expect(
+    reader.read(
+      { ...f.identity, signal: firstSignal.signal },
+      f.db,
+      { deadlineAtMs },
+    ),
+  ).rejects.toMatchObject({
+    message: "Worker report restoration process failed",
+  });
+  await reader.join(firstSignal.signal);
+
+  await storeWorkerReportVolume(Readable.from([f.bytes]), f.archive);
+  const signal = new AbortController();
+  await expect(
+    reader.read(
+      { ...f.identity, signal: signal.signal },
+      f.db,
+      { deadlineAtMs: Date.now() + 10_000 },
+    ),
+  ).resolves.toBe(f.texts[1]);
+  await reader.join(signal.signal);
+
+  const damaged = Buffer.from(f.bytes);
+  damaged[damaged.length - 1] ^= 1;
+  const damagedSha256 = createHash("sha256").update(damaged).digest("hex");
+  const damagedArchive = {
+    ...f.archive,
+    storedSha256: damagedSha256,
+    storedByteSize: damaged.length,
+    crc32c: checksum(damaged),
+    objectKey: f.archive.objectKey.replace(f.sha256, damagedSha256),
+  };
+  await storeWorkerReportVolume(Readable.from([damaged]), damagedArchive);
+  const damagedSignal = new AbortController();
+  await expect(
+    reader.read(
+      {
+        ...f.identity,
+        ...damagedArchive,
+        signal: damagedSignal.signal,
+      },
+      f.db,
+      { deadlineAtMs: Date.now() + 10_000 },
+    ),
+  ).rejects.toMatchObject({
+    message: "Worker report restoration process failed",
+  });
+  await reader.join(damagedSignal.signal);
 });
 
 it("rejects changed restore headers and mismatched exact member identities", async () => {
