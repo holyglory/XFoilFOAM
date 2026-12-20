@@ -13828,6 +13828,70 @@ def test_started_zero_output_cancellation_retirement_keeps_fences_and_orders_mis
     ]
 
 
+_FAST_V2_ADOPTION_HELD = ("disposal adoption held: transactions predating preparation or unfinished writers remain, "
+                          "or visibility is incomplete")
+
+
+def _fast_v2_adoption_state(query):
+    # Inspect the readiness statement's transaction-local activity snapshot
+    # before ROLLBACK. Never clear it or infer exclusivity from a limited log.
+    # A client transaction disqualifies a retry even if its xmin is newer.
+    return query("""SELECT CASE
+        WHEN NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND
+          (rolsuper OR pg_has_role(current_user,'pg_read_all_stats','MEMBER')))
+          OR NOT EXISTS (SELECT FROM retired_fast_v2_scratch_fence
+            WHERE age(publication_xid) BETWEEN 0 AND 1000000000)
+          OR EXISTS (SELECT FROM pg_prepared_xacts WHERE database=current_database()) THEN 'held'
+        WHEN count(*)=0 THEN 'clear'
+        WHEN bool_and((a.backend_type='autovacuum worker' AND a.state='active') IS TRUE) THEN 'vacuum'
+        ELSE 'held' END
+      FROM pg_stat_activity a CROSS JOIN retired_fast_v2_scratch_fence f
+      WHERE a.datname=current_database() AND a.pid<>pg_backend_pid()
+        AND (a.backend_xid IS NOT NULL OR (a.backend_xmin IS NOT NULL
+          AND age(a.backend_xmin)>=age(f.publication_xid))
+          OR (a.backend_type='client backend' AND a.xact_start IS NOT NULL))""")
+
+
+@contextlib.contextmanager
+def _fast_v2_fixture_adoption(adopted, query, role, plan, ids, timer):
+    deadline = timer.monotonic() + 3
+    with contextlib.ExitStack() as stack:
+        for attempt in range(3):
+            vacuum_only = rolled_back = False
+
+            def observed(statement):
+                nonlocal vacuum_only, rolled_back
+                rows = query(statement)
+                if statement == "ROLLBACK":
+                    rolled_back = rows == []
+                elif rows == ["false"] and "FROM pg_stat_activity a,retired_fast_v2_scratch_fence f" in statement:
+                    vacuum_only = _fast_v2_adoption_state(query) == ["vacuum"]
+                return rows
+
+            try:
+                stack.enter_context(adopted(observed, role, plan, ids))
+                break
+            except ValueError as error:
+                if (type(error) is not ValueError or error.args != (_FAST_V2_ADOPTION_HELD,)
+                        or not vacuum_only or not rolled_back
+                        or attempt == 2 or timer.monotonic() >= deadline):
+                    raise
+                # Autocommit probes after rollback see fresh activity. Never
+                # wait with the fence locked or restart the three-second budget.
+                while True:
+                    state = _fast_v2_adoption_state(query)
+                    remaining = deadline - timer.monotonic()
+                    if remaining <= 0 or state not in (["clear"], ["vacuum"]):
+                        raise
+                    if state == ["clear"]:
+                        break
+                    timer.sleep(min(0.05, remaining))
+                    if timer.monotonic() >= deadline:
+                        raise
+        # Body, activation and commit are outside the entry retry handler.
+        yield
+
+
 @pytest.fixture
 def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     """Extend the existing governed DB/file boundary, replacing transport only.
@@ -14080,31 +14144,10 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
                     OR (a.backend_xmin IS NOT NULL AND age(a.backend_xmin)>=age(f.publication_xid)))
                 ORDER BY a.pid LIMIT 32""")
 
-        def wait_for_transient_autovacuum(query, role):
-            started = time.monotonic()
-            last = []
-            while True:
-                last = adoption_activity(query)
-                vacuum = [row for row in last
-                          if len(row.split('|')) == 9
-                          and row.split('|')[1].startswith('autovacuum')
-                          and row.split('|')[-1] == 'true']
-                if not vacuum or time.monotonic() - started >= 3:
-                    break
-                time.sleep(0.05)
-            waited = time.monotonic() - started
-            if waited >= 0.05:
-                print("fast-v2-adoption-autovacuum-wait " + json.dumps({
-                    "role": role, "resolved": not bool(vacuum),
-                    "waitedMs": round(waited * 1000),
-                    "remaining": vacuum,
-                }, sort_keys=True), flush=True)
-
         @contextlib.contextmanager
         def adoption_diagnostic(query, role, plan, ids):
-            wait_for_transient_autovacuum(query, role)
             try:
-                with adopted(query, role, plan, ids):
+                with _fast_v2_fixture_adoption(adopted, query, role, plan, ids, time):
                     yield
             except BaseException:
                 try:
@@ -14782,6 +14825,72 @@ def test_fast_v2_two_host_discard_is_cloud_independent_and_resumes_only_sealed_f
     assert p['gcs_reads'] == []
 
 
+@pytest.mark.parametrize("scenario,starts,bodies", [
+    ("drains", 2, 1), ("mixed", 1, 0), ("no-witness", 1, 0), ("client-arrives", 1, 0),
+    ("expires", 1, 0), ("churn", 3, 0), ("other-error", 1, 0), ("rollback-error", 1, 0),
+    ("body-error", 2, 1), ("commit-error", 2, 1),
+])
+def test_fast_v2_fixture_retries_only_pre_entry_vacuum(scenario, starts, bodies):
+    """Drive the real context manager with a scripted transaction trace, without a second DB fixture."""
+    import runpy
+    from types import SimpleNamespace
+
+    adopted = runpy.run_path(str(Path(__file__).parents[1] /
+                                 "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))["_adopt_fence"]
+    events = []
+    now = 0.0
+    in_transaction = False
+
+    def sleep(seconds):
+        nonlocal now
+        assert not in_transaction and 0 < seconds <= 0.05
+        now += 3 if scenario == "expires" else seconds
+
+    def query(statement):
+        nonlocal in_transaction
+        events.append(statement)
+        if statement.startswith("BEGIN"):
+            assert not in_transaction
+            in_transaction = True
+        elif statement.startswith("SELECT (proof_hash="):
+            return ["true|true|false"]
+        elif "FROM pg_stat_activity a,retired_fast_v2_scratch_fence f" in statement:
+            if scenario == "other-error":
+                raise ValueError("statement timeout")
+            return ["false" if scenario == "churn" or "ROLLBACK" not in events else "true"]
+        elif statement.startswith("SELECT CASE"):
+            if in_transaction:
+                return [{"mixed": "held", "no-witness": "clear"}.get(scenario, "vacuum")]
+            if scenario == "client-arrives":
+                return ["held"]
+            return ["vacuum" if not now else "clear"]
+        elif statement == "ROLLBACK":
+            if scenario == "rollback-error":
+                raise ValueError("rollback failed")
+            in_transaction = False
+        elif statement == "COMMIT":
+            if scenario == "commit-error":
+                raise ValueError(_FAST_V2_ADOPTION_HELD)
+            in_transaction = False
+        return []
+
+    timer = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    outcome = contextlib.nullcontext() if scenario == "drains" else pytest.raises(ValueError)
+    with outcome as failure:
+        with _fast_v2_fixture_adoption(adopted, query, "hub", "a" * 64, {}, timer):
+            events.append("BODY")
+            if scenario == "body-error":
+                raise ValueError(_FAST_V2_ADOPTION_HELD)
+    if failure is not None:
+        errors = {"other-error": "statement timeout", "rollback-error": "rollback failed"}
+        assert failure.value.args == (errors.get(scenario, _FAST_V2_ADOPTION_HELD),)
+    assert events.count("BEGIN ISOLATION LEVEL READ COMMITTED") == starts
+    assert events.count("SELECT check_retired_fast_v2_scratch_guards()") == starts
+    assert events.count("BODY") == bodies
+    assert events.count("COMMIT") == int(scenario in ("drains", "commit-error"))
+    assert events.count("ROLLBACK") == starts - int(scenario == "drains")
+
+
 def test_fast_v2_adoption_waits_for_old_snapshots_without_holding_shared_writers(
     fast_v2_two_host_peer, monkeypatch, capsys,
 ):
@@ -14794,6 +14903,9 @@ def test_fast_v2_adoption_waits_for_old_snapshots_without_holding_shared_writers
         preview = _fast_v2_cli(p, monkeypatch, capsys)
         with pytest.raises(ValueError, match='transactions predating preparation'):
             _fast_v2_cli(p, monkeypatch, capsys, preview['reviewed'], preview['sha'])
+        # A deliberate old client must refuse immediately, even alongside vacuum.
+        assert sum("FROM pg_stat_activity a,retired_fast_v2_scratch_fence f" in statement
+                   for schema, statement in p["events"] if schema == hub) == 1
         assert _retention_snapshot(volume) == before
         assert sql(f"SELECT (active_at IS NULL)::text FROM {hub}.retired_fast_v2_scratch_fence") == 'true'
         sql(f"BEGIN; SET LOCAL lock_timeout='100ms'; UPDATE {hub}.sim_campaigns SET notes='still writable' WHERE id='{op['SOURCE_CAMPAIGN']}'; COMMIT")
