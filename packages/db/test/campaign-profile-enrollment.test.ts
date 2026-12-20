@@ -20900,6 +20900,85 @@ describe("subsonic through precise priority", () => {
       expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(0);
     }, 120_000);
 
+    it("bounds late FAST proof pages, restores join settings and publishes only whole grids", async () => {
+      const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
+      const fixture = await scope(true, Array.from({ length: 54 }, (_, i) => (i - 20) / 2), 2);
+      await adoptPasses(fixture);
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(6);
+      expect(await refreshFastPassTargets(db, fixture.epochId)).toBe(9);
+      await completionRollback(async connection => {
+        // Two 26-position prefixes and one oversized grid. Deliberately omit
+        // evidence: completed scheduling rows alone cannot earn any credit.
+        const low = sql`campaign_id=${fixture.campaignId}::uuid AND NOT high`;
+        const pending = sql`SELECT work_id FROM progressive_fast_pass_targets WHERE ${low} AND dirty`;
+        await connection.execute(sql`INSERT INTO progressive_cfd_units
+          (work_id,aoa_deg,ordinal,purpose,recipe,reason,active_budget_seconds,policy_version)
+          SELECT p.work_id,missing.alpha,1+(row_number() OVER (PARTITION BY p.work_id ORDER BY missing.alpha))::int,
+            'adaptive',base.recipe,base.reason,base.active_budget_seconds,base.policy_version
+          FROM (SELECT *,row_number() OVER (ORDER BY work_id) AS n FROM progressive_fast_pass_targets WHERE ${low}) p
+          JOIN progressive_generation_targets grid ON grid.generation_id=p.generation_id AND grid.target_id=p.target_id
+          JOIN progressive_cfd_units base ON base.work_id=p.work_id AND base.ordinal=0
+          CROSS JOIN LATERAL (
+            SELECT alpha FROM unnest(grid.angles) alpha
+            WHERE NOT EXISTS (SELECT FROM progressive_cfd_units u WHERE u.work_id=p.work_id AND u.aoa_deg=alpha)
+            ORDER BY alpha LIMIT CASE WHEN p.n=3 THEN 52 ELSE 24 END
+          ) missing`);
+        await connection.execute(sql`UPDATE progressive_cfd_units SET state='complete' WHERE work_id IN (${pending})`);
+        await connection.execute(sql`SET LOCAL join_collapse_limit=7`);
+        await connection.execute(sql`SET LOCAL from_collapse_limit=6`);
+        const limits = sql`SELECT current_setting('join_collapse_limit') AS j, current_setting('from_collapse_limit') AS f`;
+        const original = [{ j: "7", f: "6" }];
+        const sizes: number[] = [];
+        let failAt = 0;
+        const observe = (current: DB): DB => ({
+          execute: async (statement: SQL) => {
+            const query = new PgDialect().sqlToQuery(statement).sql;
+            if (query.includes("fr_owner")) {
+              expect(await current.execute(limits)).toEqual([{ j: "1", f: "1" }]);
+              if (failAt === sizes.length + 1) return current.execute(sql`SELECT 1/0`);
+              const rows = await current.execute(statement);
+              sizes.push(rows.length);
+              return rows;
+            }
+            if (query.includes("AS positions") || query.includes("UPDATE progressive_fast_pass_targets pass"))
+              expect(await current.execute(limits)).toEqual(original);
+            return current.execute(statement);
+          },
+          transaction: (run: (transaction: DB) => Promise<unknown>) =>
+            current.transaction(tx => run(observe(tx as unknown as DB))),
+        }) as unknown as DB;
+        const turn = () => refreshFastPassTargets(observe(connection), fixture.epochId);
+        expect(await turn()).toBeGreaterThan(0);
+        expect(sizes.splice(0)).toEqual([52]);
+        const last = await connection.execute(pending);
+        expect(last).toHaveLength(1);
+        failAt = 2;
+        await expect(turn()).rejects.toThrow(/division by zero|SELECT 1\/0/);
+        expect(sizes.splice(0)).toEqual([52]);
+        expect(await connection.execute(limits)).toEqual(original);
+        expect(await connection.execute(pending)).toEqual(last);
+        failAt = 0;
+        expect(await turn()).toBeGreaterThan(0);
+        expect(sizes.splice(0)).toEqual([52, 2]);
+        expect(await connection.execute(limits)).toEqual(original);
+        // The oversized target occupied a whole turn. The six inactive
+        // high-speed projections can now settle without any proof reads.
+        expect(await turn()).toBe(6);
+        expect(sizes).toEqual([]);
+        expect(await connection.execute(sql`SELECT credited,cardinality(ready_ids) AS ready
+          FROM progressive_fast_pass_targets WHERE ${low} AND NOT dirty ORDER BY work_id`)).toEqual([
+          { credited: 0, ready: 2 }, { credited: 0, ready: 2 }, { credited: 0, ready: 0 },
+        ]);
+        // An unchanged overdue prefix must yield a continuation for the
+        // clipped tail, then stop once the last unfillable grid is checked.
+        await connection.execute(sql`UPDATE progressive_fast_pass_targets
+          SET checked_at=statement_timestamp()-interval '11 minutes' WHERE ${low}`);
+        expect(await turn()).toBeGreaterThan(0);
+        expect(await turn()).toBe(0);
+        expect(sizes).toEqual([52, 52, 2]);
+      });
+    }, 120_000);
+
     it("preserves legacy anchors and fills the vacancy beside an actual held URANS recovery", async () => {
       const fixture = await scope(true, [-5, 0, 7, 15, 20]);
       expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(6);

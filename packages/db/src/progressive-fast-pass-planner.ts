@@ -14,6 +14,7 @@ import {
   effectiveProgressiveStageSql,
   progressiveCfdAdmissionSql,
   progressiveLowPreciseOutstandingSql,
+  progressiveSpeedAdmissionSql,
 } from "./progressive-execution-policy";
 import { fastPassFrontierSql } from "./progressive-fast-pass-admission";
 import { fastRansCreditSql } from "./progressive-fast-rans-credit";
@@ -22,6 +23,9 @@ const POLICY = "steady-fast-passes-v1";
 const PROJECT_PAGE = 256;
 const CHECK_PAGE = 32;
 const MAX_PAGE_ANGLES = 2048;
+// Budget the expensive proof by completed positions, including unverified
+// completions and reuse. Two full 26-angle grids still fit in one turn.
+const MAX_CREDIT_CANDIDATES = 52;
 
 const PERCENTAGES = [20, 50, 80];
 
@@ -46,10 +50,9 @@ const settledScope = sql`NOT EXISTS (SELECT FROM progressive_scope_requests requ
   WHERE request.campaign_id = generation.campaign_id
     AND (request.requested_version > request.processed_version OR request.error IS NOT NULL))`;
 
-// This producer must be able to populate a missing or dirty page. The full
-// stage-2 claimant requires an already clean page in its admission frontier.
-// Check the sealed cohort and both expansion and low-precise barriers here.
-const allowedCohort = sql`(${settledScope} AND EXISTS (
+// The planner produces clean pages. Only the claimant can require an existing
+// clean page. Retain the exact speed membership and both admission barriers.
+const allowedCohort = sql`(${progressiveSpeedAdmissionSql()} AND ${settledScope} AND EXISTS (
     SELECT FROM progressive_generation_cohort_targets member
     WHERE member.generation_id = generation.id AND member.target_id = work.target_id
       AND (member.cohort = 'high') = frontier.high
@@ -162,6 +165,9 @@ interface Target {
   ready_ids: string[];
   dirty: boolean;
   quota: number | null;
+  candidates: number;
+  active_band: boolean;
+  overdue: boolean;
 }
 
 async function targetsToCheck(db: DB, epochId: string) {
@@ -172,8 +178,10 @@ async function targetsToCheck(db: DB, epochId: string) {
     AND frontier.high = pass.high AND frontier.quota = greatest(2, pass.credited + 1)
     AND pass.credited < pass.required)`;
   const rows = await db.execute<Target & Record<string, unknown>>(sql`
-    WITH ${fastPassFrontierSql(epochId)}
+    WITH ${fastPassFrontierSql(epochId)}, locked_page AS MATERIALIZED (
     SELECT pass.work_id, pass.required, pass.credited, to_jsonb(pass.ready_ids) AS ready_ids, pass.dirty,
+      pass.checked_at, (pass.checked_at < statement_timestamp() - interval '30 seconds') IS TRUE AS overdue,
+      (frontier.high = pass.high AND generation.stage >= 2 AND (pass.dirty OR ${frontier})) IS TRUE AS active_band,
       CASE WHEN ${frontier} AND ${allowedCohort} THEN least(pass.required, frontier.quota) END AS quota
     ${current(epochId)}
     ${projected}
@@ -181,7 +189,7 @@ async function targetsToCheck(db: DB, epochId: string) {
     WHERE pass.dirty OR pass.checked_at IS NULL
       OR (cardinality(pass.ready_ids) > 0 AND ${frontier} IS NOT TRUE)
       OR pass.checked_at < statement_timestamp() - interval '10 minutes'
-      OR (${frontier}
+      OR (${frontier} AND ${settledScope}
         AND cardinality(pass.ready_ids) + pass.credited < least(pass.required, frontier.quota)
         AND EXISTS (SELECT FROM progressive_cfd_units base
           WHERE base.work_id = work.id AND base.purpose = 'initial' AND ${steady(sql`base.recipe`)})
@@ -189,31 +197,45 @@ async function targetsToCheck(db: DB, epochId: string) {
           WHERE waiting.work_id = work.id AND waiting.state = 'pending'
             AND NOT (waiting.id = ANY(pass.ready_ids))
             AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = waiting.id)
+            AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review WHERE review.unit_id = waiting.id)
+            AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions extension
+              WHERE extension.unit_id = waiting.id AND extension.state IN ('pending','claimed'))
             AND (waiting.retry_after IS NULL OR waiting.retry_after <= statement_timestamp())
             AND (waiting.attempts = 0 OR waiting.active_seconds = 0 OR waiting.retry_after > pass.checked_at
               OR pass.checked_at < statement_timestamp() - interval '30 seconds'))
           OR ((SELECT count(*) FROM progressive_cfd_units taken WHERE taken.work_id = work.id) < pass.required
             AND NOT EXISTS (SELECT FROM progressive_cfd_units live
               WHERE live.work_id = work.id AND live.state = 'leased'))))
-    ORDER BY pass.dirty DESC, pass.checked_at NULLS FIRST, pass.work_id
-    LIMIT ${CHECK_PAGE} FOR UPDATE OF campaign, generation, work, pass SKIP LOCKED
+    -- A newly dirty inactive cohort must not bury supply at the current
+    -- frontier. Rotate rechecks by age even if the same targets keep changing.
+    ORDER BY active_band DESC, pass.checked_at NULLS FIRST, pass.work_id
+    LIMIT ${CHECK_PAGE + 1} FOR UPDATE OF campaign, generation, work, pass SKIP LOCKED
+    )
+    SELECT p.*, (SELECT count(*)::int FROM progressive_cfd_units done
+      WHERE done.work_id = p.work_id AND done.state = 'complete') AS candidates
+    FROM locked_page p ORDER BY active_band DESC, checked_at NULLS FIRST, work_id
   `);
-  // A single large grid must still make progress. Bound the total metadata
-  // loaded for the common case of many smaller polars.
+  // Count with the complete-unit index only after the bounded lock probe.
+  // A large first grid is indivisible for publication, but not for proof reads.
   let angles = 0;
+  let candidates = 0;
   const page: Target[] = [];
   for (const row of rows) {
-    if (page.length && angles + row.required > MAX_PAGE_ANGLES) break;
+    if (page.length && (page.length === CHECK_PAGE || angles + row.required > MAX_PAGE_ANGLES
+      || candidates + row.candidates > MAX_CREDIT_CANDIDATES)) break;
     page.push(row);
     angles += row.required;
+    candidates += row.candidates;
   }
-  return page;
+  const remaining = rows.slice(page.length);
+  return { page, more: remaining.length > 0, dirtyAhead: remaining.some(row => row.active_band && row.dirty) };
 }
 
 interface Position {
   id: string;
   angle: number;
   ordinal: number;
+  complete: boolean;
   credited: boolean;
   leased: boolean;
   pending: boolean;
@@ -261,7 +283,7 @@ function retryProvenSql() {
 // Recheck only the locked page. Do not copy solver evidence, reports or full
 // execution recipes to JavaScript. Never reconcile a partially locked grid.
 async function readGrids(db: DB, page: Target[]) {
-  return db.execute<Grid & Record<string, unknown>>(sql`
+  const grids = await db.execute<Grid & Record<string, unknown>>(sql`
     SELECT work.id AS work_id, to_jsonb(scope.angles) AS angles, template.id AS template_id,
       (SELECT count(*)::int FROM progressive_cfd_units all_units
         WHERE all_units.work_id = work.id) AS unit_count,
@@ -270,7 +292,7 @@ async function readGrids(db: DB, page: Target[]) {
       coalesce((
         SELECT jsonb_agg(jsonb_build_object(
           'id', unit.id, 'angle', unit.aoa_deg, 'ordinal', unit.ordinal,
-          'credited', (${fastRansCreditSql("unit", "work", "generation")}) IS TRUE,
+          'complete', unit.state = 'complete', 'credited', false,
           'leased', unit.state = 'leased' AND ${steady(sql`effective.recipe`)},
           'fresh', unit.attempts = 0 AND unit.active_seconds = 0,
           'pending', CASE WHEN unit.state = 'pending' AND ${steady(sql`effective.recipe`)}
@@ -297,6 +319,40 @@ async function readGrids(db: DB, page: Target[]) {
     ) template ON true
     WHERE work.id IN (${sql.join(page.map(p => sql`${p.work_id}::uuid`), sql`,`)})
   `);
+  // The full witness already requires a complete unit. Keep it out of the
+  // metadata query entirely for empty grids, pending anchors and held gaps.
+  const locked = grids.filter(grid => grid.unit_count === grid.positions.length);
+  const candidates = locked.flatMap(grid => grid.positions.filter(position => position.complete));
+  if (!candidates.length) return locked;
+
+  // Constrain join search only for the exact witness, after locking the page
+  // and all its units. Save the caller's values before changing either one.
+  // A failure rolls back the enclosing transaction (or nested savepoint),
+  // including SET LOCAL. Do not mask an aborted statement with another query.
+  const [prior] = await db.execute(sql`
+    WITH saved AS MATERIALIZED (SELECT current_setting('join_collapse_limit') AS joins,
+      current_setting('from_collapse_limit') AS sources)
+    SELECT saved.*, set_config('join_collapse_limit','1',true) AS local_joins,
+      set_config('from_collapse_limit','1',true) AS local_sources FROM saved
+  `);
+  for (let offset = 0; offset < candidates.length; offset += MAX_CREDIT_CANDIDATES) {
+    const chunk = candidates.slice(offset, offset + MAX_CREDIT_CANDIDATES);
+    const verified = await db.execute<{ id: string; credited: boolean }>(sql`
+      SELECT unit.id, (${fastRansCreditSql()}) IS TRUE AS credited
+      FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_generations generation ON generation.id = work.generation_id
+      WHERE unit.id = ANY(${sql.param(chunk.map(position => position.id))}::uuid[]) AND unit.state = 'complete'
+    `);
+    const credits = new Map(verified.map(row => [row.id, row.credited]));
+    for (const position of chunk) {
+      const credited = credits.get(position.id);
+      if (credited === undefined) throw new Error("Missing locked FAST pass position");
+      position.credited = credited;
+    }
+  }
+  await db.execute(sql`SELECT set_config('join_collapse_limit',${prior.joins},true),
+    set_config('from_collapse_limit',${prior.sources},true)`);
+  return locked;
 }
 
 // Keep the full physical range when a failed endpoint drops out of the
@@ -397,13 +453,10 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
 }
 
 async function refreshPage(db: DB, epochId: string): Promise<number> {
-  const selected = await targetsToCheck(db, epochId);
+  const { page: selected, more, dirtyAhead } = await targetsToCheck(db, epochId);
   if (!selected.length) return 0;
   const grids = new Map((await readGrids(db, selected)).map(row => [row.work_id, row]));
-  const page = selected.filter(pass => {
-    const grid = grids.get(pass.work_id);
-    return grid && grid.unit_count === grid.positions.length;
-  });
+  const page = selected.filter(pass => grids.has(pass.work_id));
   if (!page.length) return 0;
   const additions: Addition[] = [];
   const plans = page.map(pass => planTarget(pass, grids.get(pass.work_id)!, additions));
@@ -436,13 +489,16 @@ async function refreshPage(db: DB, epochId: string): Promise<number> {
     WHERE pass.work_id = plan.work_id RETURNING pass.work_id
   `);
   if (updated.length !== plans.length) throw new Error("Missing FAST pass projection");
-  // A stale check with no change must not wake the service again.
-  return additions.length + plans.filter((plan, index) => {
+  const changed = additions.length + plans.filter((plan, index) => {
     const prior = page[index];
     return prior.dirty || prior.credited !== plan.credited ||
       prior.ready_ids.length !== plan.ready_ids.length ||
       prior.ready_ids.some((id, i) => id !== plan.ready_ids[i]);
   }).length;
+  // An unchanged prefix may hide a runnable target beyond the proof budget.
+  // Continue if dirty active work is waiting or this turn retired overdue
+  // checks. Freshly inspected but unfillable targets cannot self-schedule.
+  return changed || (dirtyAhead || (more && page.some(pass => pass.overdue)) ? 1 : 0);
 }
 
 export async function refreshFastPassTargets(db: DB, epochId: string): Promise<number> {
