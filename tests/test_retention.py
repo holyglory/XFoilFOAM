@@ -11116,7 +11116,8 @@ def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_pat
     (working.parent / "link").symlink_to(live)
     for name in ("accepted", "cancelled"):
         _write_json(sub / (".submission-" + name + ".json"), {"execution_id": job, "state": name})
-    locks = [_write(p) for p in (sub / ".submission.lock", root / ".execute.lock", root / ".publication.lock")]
+    # Producers create empty flock files; _write's default is retained data.
+    locks = [_write(p, b"") for p in (sub / ".submission.lock", root / ".execute.lock", root / ".publication.lock")]
     _write_json(root / "request.json", {"execution_id": job})
     state = {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 0}
     _write_json(root / "status.json", state)
@@ -11126,6 +11127,23 @@ def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_pat
     assert working.is_file()
     (working.parent / "link").unlink()
     working.unlink()
+    for path in locks[1:]:
+        path.write_bytes(b"unknown producer lock metadata")
+        for apply in (False, True):
+            with pytest.raises(ValueError, match="scientific or unknown"):
+                discard(tmp_path, job, apply, set(), lambda: True)
+            assert path.read_bytes() == b"unknown producer lock metadata" and root.is_dir()
+            assert not (sub / module["STAGE"]).exists()
+        path.write_bytes(b"")
+    coefficients = b"# Time\tCd\tCs\tCl\tCmRoll\tCmPitch\tCmYaw\n0\t0.018\t0\t0.43\t0\t-0.03\t0\n"
+    force = _write(working.parent / "postProcessing/forceCoeffs/0/coefficient.dat", coefficients)
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="scientific or unknown"):
+            discard(tmp_path, job, apply, set(), lambda: True)
+        assert force.read_bytes() == coefficients and root.is_dir()
+        assert not (sub / module["STAGE"]).exists()
+    force.unlink()
+    assert discard(tmp_path, job, False, set(), lambda: True) == "planned"
     for path in locks:
         with path.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
