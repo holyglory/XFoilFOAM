@@ -26,7 +26,9 @@ async function reconcilePriorPromise(
     bounded: true,
   });
   if (signal?.aborted) return;
-  if (priority) {
+  const missedTurn = receipt.outcome === "busy" &&
+    "retryNextPass" in receipt && receipt.retryNextPass;
+  if (priority && !missedTurn) {
     priority.clear(promiseId);
     // Missing original staging proof can block settlement before report proof
     // is scanned. Both outcomes need the same guarded native staging turn.
@@ -43,6 +45,9 @@ async function reconcilePriorPromise(
   }
   if (["reconciled", "no-candidate"].includes(receipt.outcome))
     queue!.delete(promiseId);
+  // A contended handoff ran no proof. Keep its place in the rotation and
+  // retry on the next ordinary poll, without dropping any staging request.
+  else if (missedTurn) queue!.set(promiseId, 0);
   else if (
     receipt.outcome === "checking" &&
     "progressed" in receipt &&
