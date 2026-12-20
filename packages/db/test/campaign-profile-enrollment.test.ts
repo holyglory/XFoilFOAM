@@ -11608,7 +11608,7 @@ describe("progressive execution stop and settlement", () => {
 });
 
 describe("bounded progressive numerical recovery", () => {
-  it("rotates late precise rhoPimple pages past refused duplicate histories and wraps with exact timestamps", async () => {
+  it("rotates late precise rhoPimple pages past refused duplicate histories and wraps with exact timestamps", isolatedCfdCase(async () => {
     const fixtures = [];
     for (const speed of [166.1951, 177.1952]) {
       const fixture = await cfdEvidenceFixture(speed, 3, [], [0, 1], false, undefined, { chordM: speed / 100 }, 2,
@@ -11658,6 +11658,10 @@ describe("bounded progressive numerical recovery", () => {
         WHERE id IN (${head.composed.jobId}::uuid,${tail.composed.jobId}::uuid)`);
       await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds
         WHERE id IN (${head.leases[0].id}::uuid,${head.leases[1].id}::uuid)`);
+      // The session-local copies have no inherited statistics and cannot be
+      // autoanalyzed. Plan each recovery pass against the populated fixture.
+      await connection.execute(sql`ANALYZE pg_temp.sim_jobs, pg_temp.progressive_cfd_units,
+        pg_temp.progressive_cfd_attempts, pg_temp.progressive_cfd_evidence`);
       const ordered = await connection.execute(sql`SELECT id,"updatedAt"::text AS stamp FROM sim_jobs
         WHERE id IN (SELECT job_id FROM late_rho_page) OR id IN (${head.composed.jobId}::uuid,${tail.composed.jobId}::uuid)
         ORDER BY "updatedAt",id`);
@@ -11702,7 +11706,7 @@ describe("bounded progressive numerical recovery", () => {
         expect(await science()).toEqual(before);
       } finally { observed.mockRestore(); }
     });
-  }, 120_000);
+  }), 120_000);
 
   it("recovers late precise rhoPimple diagnostics after settlement through maintenance claim and dispatch", async () => {
     const angles = [0, 1, 2, 3, 4, 5, 6, 7];
