@@ -83,6 +83,14 @@ case "$1" in
   stopped-history-consumers)
     exec /bin/bash -c 'export PATH="$PWD/.venv/bin:$PATH"; exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t '"'"'shortens and replays a stopped progressive stage-3 history|republishes current-scope storage-only evidence append-only and remains idempotent [(](accepted|rejected)[)]'"'"' --reporter=default --reporter=junit --outputFile.junit="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"'
     ;;
+  # test.progressive / rejected-media-callback
+  rejected-media-callback)
+    exec /bin/bash scripts/dev/run-vitest-with-diagnostics.sh @aerodb/db test/campaign-profile-enrollment.test.ts -t 'settles a rejected retired-scale callback|refuses rejected callback settlement|authenticates preserved callback bytes|rolls back both rejected callback writes'
+    ;;
+  # test.progressive / never-started-settlement
+  never-started-settlement)
+    exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/campaign-profile-enrollment.test.ts -t 'keeps never-started retry accounting attempt-local|caps repeated never-started submissions|only retries diagnosed infrastructure|requires a persisted exact physical stop'
+    ;;
   *)
     printf 'Unknown narrow check: %s\n' "$1" >&2
     exit 64

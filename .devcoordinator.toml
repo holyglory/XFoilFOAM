@@ -2282,13 +2282,13 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 name="rejected-media-callback"
 tier="development"
 requires=["dependencies","fixture-ownership"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","settles a rejected retired-scale callback|refuses rejected callback settlement|authenticates preserved callback bytes|rolls back both rejected callback writes"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","rejected-media-callback"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive.check]]
 name="never-started-settlement"
 tier="development"
 requires=["dependencies","workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","keeps never-started retry accounting attempt-local|caps repeated never-started submissions|only retries diagnosed infrastructure|requires a persisted exact physical stop"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","never-started-settlement"]
 [[test.progressive.check]]
 name="types"
 requires=["workspace"]
