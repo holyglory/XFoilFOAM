@@ -1877,6 +1877,7 @@ it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleM
           [sql`UPDATE result_attempts SET evidence_payload='{}'::jsonb WHERE id=${attempt}`,sql`UPDATE result_attempts SET evidence_payload='{"fidelity":"rans"}'::jsonb WHERE id=${attempt}`],
           [sql`UPDATE result_classifications SET reasons=ARRAY['different'] WHERE result_attempt_id=${attempt}`,sql`UPDATE result_classifications SET reasons=ARRAY['post-stall RANS needs URANS'] WHERE result_attempt_id=${attempt}`],
           [sql`UPDATE result_classifications SET classifier_version='other' WHERE result_attempt_id=${attempt}`,sql`UPDATE result_classifications SET classifier_version='v9' WHERE result_attempt_id=${attempt}`],
+          [sql`UPDATE result_classifications SET classifier_version=''`,sql`UPDATE result_classifications SET classifier_version='v9'`],
           [sql`UPDATE result_classifications SET state='accepted'`,sql`UPDATE result_classifications SET state='needs_urans'`],
           [sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}`,sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${promiseId}`],
           [sql`UPDATE sync_sweep_promises SET request_payload='{}'::jsonb WHERE id=${promiseId}`,sql`UPDATE sync_sweep_promises SET request_payload=${JSON.stringify({remoteSolver:true,progressiveExecutionId:job})}::jsonb WHERE id=${promiseId}`],

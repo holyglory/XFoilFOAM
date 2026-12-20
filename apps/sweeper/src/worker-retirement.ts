@@ -478,6 +478,7 @@ async function readState(
         AND count(to_jsonb(c)->>'classifier_version')=2
         AND (NOT ${legacy} OR bool_and(c.state<>'needs_urans') OR
           (bool_and(jsonb_typeof(to_jsonb(c)->'reasons')='array')
+            AND bool_and(length(btrim(to_jsonb(c)->>'classifier_version'))>0)
             AND count(to_jsonb(c)->'reasons')=2 AND count(DISTINCT to_jsonb(c)->'reasons')=1))
     ), legacy_stale_mirror AS MATERIALIZED (
       -- releaseUnacceptedPromiseResults changes only status/source/error. An
@@ -547,8 +548,10 @@ async function readState(
           FROM results r WHERE r.id IN (SELECT result_id FROM owned))) ELSE '[]'::jsonb END
         || CASE WHEN EXISTS(SELECT FROM legacy_stale_mirror) THEN jsonb_build_array(
           to_jsonb(j)->'airfoil_id',to_jsonb(j)->'simulation_preset_revision_id',to_jsonb(j)->'bc_ids',to_jsonb(p),
-          (SELECT jsonb_agg(to_jsonb(raw) ORDER BY raw.id) FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)),
-          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.id IN (SELECT result_id FROM owned)))
+          (SELECT jsonb_agg(jsonb_build_array(raw.id,encode(sha256(convert_to(to_jsonb(raw)::text,'UTF8')),'hex')) ORDER BY raw.id)
+            FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)),
+          (SELECT jsonb_agg(jsonb_build_array(r.id,encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex')) ORDER BY r.id)
+            FROM results r WHERE r.id IN (SELECT result_id FROM owned)))
           ELSE '[]'::jsonb END)::text,'UTF8')),'hex') AS binding
     FROM sim_jobs j
     JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
