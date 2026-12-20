@@ -20957,6 +20957,7 @@ describe("subsonic through precise priority", () => {
           const c=tx as unknown as DB;
           await change(c);
           let ordinaryKind='',ordinaryUnits:string[]=[],ordinaryRanks:number|undefined;
+          let ordinaryClassTurn:unknown;
           const baseline=new Error('rollback ordinary policy comparison');
           await expect(c.transaction(async ordinaryTx=>{
             const ordinaryConnection=ordinaryTx as unknown as DB;
@@ -20970,6 +20971,8 @@ describe("subsonic through precise priority", () => {
               ordinaryUnits=ordinary.envelope.scope.units.map(unit=>unit.unitId);
               ordinaryRanks=ordinary.envelope.request.resources?.solver_processes;
             }
+            ordinaryClassTurn=await ordinaryConnection.execute(sql`SELECT last_stage,last_precise_measured
+              FROM progressive_cfd_claim_turns WHERE campaign_id=${fixture.campaignId}::uuid`);
             throw baseline;
           })).rejects.toBe(baseline);
           const turn=await completionCursor(fixture.campaignId,c);
@@ -20979,7 +20982,15 @@ describe("subsonic through precise priority", () => {
             expect(result.envelope.scope.units.map(unit=>unit.unitId),label).toEqual(ordinaryUnits);
             expect(result.envelope.request.resources?.solver_processes,label).toBe(ordinaryRanks);
           }
-          if (label==='no fitting steady') expect(await completionCursor(fixture.campaignId,c)).toEqual(turn);
+          expect(await c.execute(sql`SELECT last_stage,last_precise_measured FROM progressive_cfd_claim_turns
+            WHERE campaign_id=${fixture.campaignId}::uuid`),label).toEqual(ordinaryClassTurn);
+          if (label==='no fitting steady') {
+            // The ordinary recovery may create its first class-turn row.
+            // Absence and an empty cursor both leave the first completion
+            // opportunity unspent; stage/class turns must still match above.
+            const after=await completionCursor(fixture.campaignId,c);
+            expect(after[0]?.precise_completion_cursor ?? {}).toEqual(turn[0]?.precise_completion_cursor ?? {});
+          }
           expect(await c.execute(sql`SELECT * FROM progressive_steady_vacancy_diversions WHERE solver_id=${solverId}::uuid`),label).toEqual([]);
           throw sentinel;
         })).rejects.toBe(sentinel);
