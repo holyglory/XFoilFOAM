@@ -1,4 +1,8 @@
-import { assertOrdinaryRegisteredCustody, assertRegisteredCheckpointReleased } from "./registered-retention-owner";
+import {
+  ArchiveAdmissionBusy,
+  assertOrdinaryRegisteredCustody,
+  assertRegisteredCheckpointReleased,
+} from "./registered-retention-owner";
 import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
@@ -31,6 +35,50 @@ import {
   verifyProgressiveArchiveResponse,
 } from "./progressive-archive-reclaim";
 import { progressiveReportedPointSources } from "@aerodb/db/progressive-remote-report";
+import { setTimeout as delay } from "node:timers/promises";
+
+const CLOSED_PROGRESSIVE_ARCHIVE_ADMISSION_PASSES = 3;
+
+type ClosedProgressiveArchiveAdmissionWait = (
+  retryAfterMs: number,
+  signal: AbortSignal,
+) => Promise<void>;
+
+const waitForClosedProgressiveArchiveAdmission: ClosedProgressiveArchiveAdmissionWait = (
+  retryAfterMs,
+  signal,
+) => delay(retryAfterMs, undefined, { signal });
+
+/** Retry only the pre-body archive admission phase for long-lived closed-job
+ * restore/adoption. The underlying reader already owns one bounded four-request
+ * pass; a final busy response is the only point that can safely start another
+ * pass. The caller's signal remains the sole operation deadline, and the
+ * returned stream is handed to its consumer without another retry boundary. */
+export async function withClosedProgressiveArchiveAdmissionRetry<T>(
+  open: () => Promise<T>,
+  signal: AbortSignal,
+  wait: ClosedProgressiveArchiveAdmissionWait =
+    waitForClosedProgressiveArchiveAdmission,
+): Promise<T> {
+  for (
+    let pass = 0;
+    pass < CLOSED_PROGRESSIVE_ARCHIVE_ADMISSION_PASSES;
+    pass += 1
+  ) {
+    signal.throwIfAborted();
+    try {
+      return await open();
+    } catch (error) {
+      if (
+        !(error instanceof ArchiveAdmissionBusy) ||
+        pass + 1 >= CLOSED_PROGRESSIVE_ARCHIVE_ADMISSION_PASSES
+      )
+        throw error;
+      await wait(error.retryAfterMs, signal);
+    }
+  }
+  throw new Error("Closed progressive archive admission retry loop exhausted");
+}
 
 type HistoricalReceipt = {
   sim_job_id: string;
@@ -2819,7 +2867,10 @@ export async function inspectLegacyClosedRansCustody(
   for (const archive of source.archives) {
     signal.throwIfAborted();
     const url = new URL(`/api/sync/v1/evidence-uploads/${archive.manifest.brokeredUploadId}/download`,source.base);
-    const body = await openProgressiveArchive(url.toString(),source.token,archive.remote,signal);
+    const body = await withClosedProgressiveArchiveAdmissionRetry(
+      () => openProgressiveArchive(url.toString(), source.token, archive.remote, signal),
+      signal,
+    );
     let restored: VerifiedArchiveRestore;
     try { restored = await engine.restoreArchive(id,archive.manifest,archive.remote,body,signal); }
     finally { await body.cancel().catch(() => undefined); }
@@ -3220,7 +3271,10 @@ export async function closedProgressiveJob(
           source.base,
         );
         if (verifyNative) {
-          const body = await openProgressiveArchive(url.toString(), source.token, archive.remote, signal);
+          const body = await withClosedProgressiveArchiveAdmissionRetry(
+            () => openProgressiveArchive(url.toString(), source.token, archive.remote, signal),
+            signal,
+          );
           try {
             restored = await engine.restoreArchive!(id, archive.manifest, archive.remote, body, signal);
           } finally {

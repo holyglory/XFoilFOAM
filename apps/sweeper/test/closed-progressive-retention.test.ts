@@ -36,7 +36,9 @@ import {
   registeredMediaIds,
   reverifyClosedWorkingFileRead,
   stripClosedProgressiveJobs,
+  withClosedProgressiveArchiveAdmissionRetry,
 } from "../src/closed-progressive-retention";
+import { ArchiveAdmissionBusy } from "../src/registered-retention-owner";
 import {
   knownTerminalRankForeignOwner,
   normalizedTerminalRankIndexExpression,
@@ -4886,6 +4888,84 @@ it("lets a delayed archive response finish inside the proof deadline and restore
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 15_000);
+
+it("retries only pre-body closed archive admission with the exact retry-after and preserves the stream", async () => {
+  const controller = new AbortController();
+  const body = new ReadableStream<Uint8Array>();
+  let opens = 0;
+  const waits: Array<{ retryAfterMs: number; signal: AbortSignal }> = [];
+  const opened = await withClosedProgressiveArchiveAdmissionRetry(
+    async () => {
+      opens += 1;
+      if (opens === 1) throw new ArchiveAdmissionBusy(2300);
+      if (opens === 2) throw new ArchiveAdmissionBusy(4700);
+      return body;
+    },
+    controller.signal,
+    async (retryAfterMs, signal) => {
+      waits.push({ retryAfterMs, signal });
+      signal.throwIfAborted();
+    },
+  );
+  expect(opened).toBe(body);
+  expect(opens).toBe(3);
+  expect(waits.map(wait => wait.retryAfterMs)).toEqual([2300, 4700]);
+  expect(waits.every(wait => wait.signal === controller.signal)).toBe(true);
+});
+
+it("does not retry other errors, retries at most three passes, and honors abort during admission backoff", async () => {
+  const signal = new AbortController().signal;
+  const permanent = new Error("archive transport failed");
+  let opens = 0;
+  const waits: number[] = [];
+  await expect(
+    withClosedProgressiveArchiveAdmissionRetry(
+      async () => {
+        opens += 1;
+        throw permanent;
+      },
+      signal,
+      async retryAfterMs => {
+        waits.push(retryAfterMs);
+      },
+    ),
+  ).rejects.toBe(permanent);
+  expect(opens).toBe(1);
+  expect(waits).toEqual([]);
+
+  opens = 0;
+  await expect(
+    withClosedProgressiveArchiveAdmissionRetry(
+      async () => {
+        opens += 1;
+        throw new ArchiveAdmissionBusy(1900);
+      },
+      signal,
+      async retryAfterMs => {
+        waits.push(retryAfterMs);
+      },
+    ),
+  ).rejects.toBeInstanceOf(ArchiveAdmissionBusy);
+  expect(opens).toBe(3);
+  expect(waits).toEqual([1900, 1900]);
+
+  const controller = new AbortController();
+  opens = 0;
+  await expect(
+    withClosedProgressiveArchiveAdmissionRetry(
+      async () => {
+        opens += 1;
+        throw new ArchiveAdmissionBusy(9000);
+      },
+      controller.signal,
+      async (_retryAfterMs, waitSignal) => {
+        controller.abort();
+        waitSignal.throwIfAborted();
+      },
+    ),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(opens).toBe(1);
+});
 
 // Separate connections are essential here: intent and the one-use apply fence
 // must really commit before the guarded native callback is allowed to run.
