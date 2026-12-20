@@ -154,7 +154,14 @@ export async function readTargetedDiagnosticState(
     FROM progressive_cfd_execution_recipes recipe JOIN simulation_preset_revisions revision ON revision.id=recipe.execution_revision_id
     WHERE recipe.id IN (${sql.join(recipeIds.map(id => sql`${id}`), sql`, `)}) ORDER BY recipe.id
     ${lock ? sql`FOR SHARE OF recipe,revision` : sql``}`) : [];
-  const jobs = await read<DiagnosticRow>(sql`SELECT job.id,job.campaign_id,job.airfoil_id,job.simulation_preset_revision_id,
+  const jobs = await read<DiagnosticRow>(sql`WITH conflict_owners AS MATERIALIZED (
+      SELECT conflict.incoming_payload->>'engineJobId' AS engine_job_id,
+        conflict.incoming_payload->>'executionId' AS execution_id,
+        conflict.artifact_manifest->>'promiseId' AS promise_id
+      FROM sync_import_conflicts conflict
+      WHERE conflict.status='pending' AND conflict.data_type='polars'
+    )
+    SELECT job.id,job.campaign_id,job.airfoil_id,job.simulation_preset_revision_id,
       job.parent_job_id,job.engine_job_id,job.status,job.engine_state,job.reference_chord_m,job.request_payload,
       job.total_cases,job.completed_cases,job."ingestedAt" AS ingested_at,job.ingest_lease_token,job.ingest_lease_expires_at,
       concat_ws(':',job.tableoid,job.xmin,job.ctid) AS tuple_version,
@@ -176,10 +183,10 @@ export async function readTargetedDiagnosticState(
         OR EXISTS (SELECT FROM progressive_cfd_runtime_progress runtime JOIN progressive_cfd_attempts attempt
           ON attempt.token=runtime.attempt_token WHERE attempt.sim_job_id=job.id AND (runtime.active_seconds>0 OR runtime.solver_running))) AS no_start_contradiction,
       EXISTS (SELECT FROM progressive_remote_report_obligations pending WHERE pending.sim_job_id=job.id) AS pending_report,
-      EXISTS (SELECT FROM sync_import_conflicts conflict WHERE conflict.status='pending' AND conflict.data_type='polars'
-        AND (conflict.incoming_payload->>'engineJobId'=job.id::text
-          OR conflict.incoming_payload->>'executionId'=job.id::text
-          OR conflict.artifact_manifest->>'promiseId'=(SELECT promise_id::text FROM progressive_remote_dispatches WHERE sim_job_id=job.id))) AS conflict,
+      EXISTS (SELECT FROM conflict_owners conflict
+        WHERE conflict.engine_job_id=job.id::text
+          OR conflict.execution_id=job.id::text
+          OR conflict.promise_id=(SELECT promise_id::text FROM progressive_remote_dispatches WHERE sim_job_id=job.id)) AS conflict,
       EXISTS (SELECT FROM results cell WHERE cell.sim_job_id=job.id AND cell.status IN ('queued','running')) AS result_owner,
       EXISTS (SELECT FROM sim_jobs child WHERE child.parent_job_id=job.id) AS child,
       EXISTS (SELECT FROM progressive_cfd_runtime_progress runtime JOIN progressive_cfd_attempts attempt ON attempt.token=runtime.attempt_token
