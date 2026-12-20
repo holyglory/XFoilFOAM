@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   initialFastAnchors,
+  nextEvenFastAngle,
   nextFastAnchor,
   selectProgressiveSolver,
   progressiveSolverIsTransient,
@@ -105,6 +106,45 @@ describe("progressive solver routing", () => {
 
 describe("fast polar coverage", () => {
   const angles = [-4, -2, 0, 2, 4, 6, 8, 10, 12];
+  it("fills endpoints and breaks equal-distance ties toward the midpoint then lower angle", () => {
+    const occupied: number[] = [];
+    for (const expected of [-4, 12, 4, 0, 8, 2, 6, -2, 10]) {
+      expect(nextEvenFastAngle(angles, occupied)).toBe(expected);
+      occupied.push(expected);
+    }
+    expect(nextEvenFastAngle(angles, occupied)).toBeNull();
+  });
+  it("measures irregular spacing in degrees without interpolating or changing either input", () => {
+    const requested = [9, -9.75, -10, -8, 4, 10, -7, -9.5, 4];
+    const occupied = [10, -10, 10];
+    Object.freeze(requested);
+    Object.freeze(occupied);
+    expect(nextEvenFastAngle(requested, occupied)).toBe(4);
+    expect(nextEvenFastAngle([0, 0.125, 0.375, 0.5], [0, 0.5])).toBe(0.125);
+  });
+  it("keeps legacy interior anchors when filling missing endpoints and subsequent gaps", () => {
+    const grid = [-5, -4, -1, 0, 1, 2, 2.5, 3, 6, 9, 10];
+    expect(nextEvenFastAngle(grid, [2, 1])).toBe(-5);
+    expect(nextEvenFastAngle(grid, [-5, 2, 1])).toBe(10);
+    expect(nextEvenFastAngle(grid, [10, 1, 2, -5])).toBe(6);
+  });
+  it("returns a single requested angle once, including duplicate entries", () => {
+    expect(nextEvenFastAngle([2, 2], [])).toBe(2);
+    expect(nextEvenFastAngle([2], [2, 2])).toBeNull();
+  });
+  it("validates the full requested and occupied scope before choosing any endpoint", () => {
+    expect(() => nextEvenFastAngle([], [])).toThrow("finite requested");
+    for (const invalid of [NaN, Infinity, -Infinity]) {
+      expect(() => nextEvenFastAngle([0, invalid], [])).toThrow(
+        "finite requested",
+      );
+      expect(() => nextEvenFastAngle(angles, [invalid])).toThrow("outside");
+    }
+    expect(() => nextEvenFastAngle(angles, [1])).toThrow("outside");
+    expect(() => nextEvenFastAngle([0, 1], [0, 1, 1 + Number.EPSILON])).toThrow(
+      "outside",
+    );
+  });
   const prediction = angles.map((alpha) => ({
     alpha,
     cl: 0.1 * (alpha + 1),

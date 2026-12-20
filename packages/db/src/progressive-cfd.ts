@@ -165,6 +165,8 @@ export async function initializeProgressiveCfdWork(
   db: DB,
   campaignId?: string,
 ): Promise<number> {
+  const { fastPassInitializationSql, initialEvenFastAnchors } =
+    await import("./progressive-fast-pass-planner");
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
     if (!(await tryProgressiveAdmissionLock(connection))) return 0;
@@ -172,21 +174,25 @@ export async function initializeProgressiveCfdWork(
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
+    const pass = fastPassInitializationSql(String(epoch.id));
     const [campaign] = await connection.execute(sql`
+      WITH ${pass.frontier}
       SELECT campaign.id FROM sim_campaigns campaign WHERE campaign.status IN ('active', 'attention', 'paused')
         ${campaignId ? sql`AND campaign.id = ${campaignId}::uuid` : sql``}
         AND EXISTS (
           SELECT 1 FROM progressive_generations generation JOIN progressive_work work ON work.generation_id = generation.id
           WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
             AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
-            AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
+            AND work.stage IN (2, 3) AND ${pass.eligible} AND work.state = 'pending'
             AND (generation.benchmark_only = false OR work.stage = 2)
             AND NOT EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id)
         ) ORDER BY campaign.priority DESC, campaign."createdAt", campaign.id LIMIT 1 FOR UPDATE SKIP LOCKED
     `);
     if (!campaign) return 0;
     const scopes = (await connection.execute(sql`
+      WITH ${pass.frontier}
       SELECT work.id, work.generation_id, work.target_id, work.stage, scope.angles, scope.recipes, target.physical,
+        ${pass.managed} AS managed,
         prediction.payload AS prediction
       FROM progressive_work work JOIN progressive_generations generation ON generation.id = work.generation_id
       JOIN progressive_generation_targets scope ON scope.generation_id = generation.id AND scope.target_id = work.target_id
@@ -196,24 +202,26 @@ export async function initializeProgressiveCfdWork(
       LEFT JOIN neuralfoil_predictions prediction ON prediction.id = link.prediction_id AND prediction.epoch_id = generation.epoch_id
       WHERE generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
         AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
-        AND generation.status = 'active' AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
+        AND generation.status = 'active' AND work.stage IN (2, 3) AND ${pass.eligible} AND work.state = 'pending'
         AND (generation.benchmark_only = false OR work.stage = 2)
         AND NOT EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id)
         ORDER BY generation.created_at, generation.id, work.target_id LIMIT 8192 FOR UPDATE OF generation, work SKIP LOCKED
-    `)) as unknown as WorkScope[];
+    `)) as unknown as Array<WorkScope & { managed: boolean }>;
     let inserted = 0;
     for (const scope of scopes) {
       const anchors =
-        scope.stage === 2
-          ? initialFastAnchors(
-              scope.angles,
-              scope.prediction?.alpha.map((alpha, index) => ({
-                alpha,
-                cl: scope.prediction!.coefficients[index][0],
-                cd: scope.prediction!.coefficients[index][1],
-              })) ?? null,
-            )
-          : { angles: scope.angles, reason: "precise_requested_grid" };
+        scope.stage === 3
+          ? { angles: scope.angles, reason: "precise_requested_grid" }
+          : scope.managed
+            ? initialEvenFastAnchors(scope.angles)
+            : initialFastAnchors(
+                scope.angles,
+                scope.prediction?.alpha.map((alpha, index) => ({
+                  alpha,
+                  cl: scope.prediction!.coefficients[index][0],
+                  cd: scope.prediction!.coefficients[index][1],
+                })) ?? null,
+              );
       const critical =
         scope.prediction?.compressibility_diagnostics?.critical_mach;
       const minimumCriticalMach =
