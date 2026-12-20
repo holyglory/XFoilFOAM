@@ -460,6 +460,18 @@ def snapshot_authority(directory, capture_sha, review_sha, package_sha, *, requi
     return capture, review, scope_bytes, inventory, authority
 
 
+def source_request(request, pins, owners, terminal_bytes):
+    """Only after both signed readers agree. Send no report bytes to the worker."""
+    opening = {"op": "open", "scope": request["scope"], "pins": pins,
+               "engineRequest": owners[0]["engineRequest"], "stopProof": owners[0]["stopProof"]}
+    if len(opening["engineRequest"]["aoa"]["angles"]) == 1:
+        require(digest(terminal_bytes) == request["terminalSha256"])
+        report = decode(terminal_bytes)
+        require(report["stopProof"] == opening["stopProof"])
+        opening["watchdogSha256"] = native.watchdog_pin(raw, report["status"], report["result"])
+    return opening
+
+
 @classified("owner-check", "not-eligible")
 def inspect(owner_hz, owner_hub, source, scope_bytes, pins, terminal_bytes, servers, package_sha):
     scope = raw.scope_input(scope_bytes, pins)
@@ -470,8 +482,7 @@ def inspect(owner_hz, owner_hub, source, scope_bytes, pins, terminal_bytes, serv
     owners = [peer.ask({"op": "inspect", **request}) for peer in (owner_hz, owner_hub)]
     compare_owners(*owners, pins)
     require(digest(raw.canonical(source.engine_hashes)) == scope["binding"]["engineSourceSha256"])
-    opened = source.ask({"op": "open", "scope": request["scope"], "pins": pins,
-                         "engineRequest": owners[0]["engineRequest"], "stopProof": owners[0]["stopProof"]})
+    opened = source.ask(source_request(request, pins, owners, terminal_bytes))
     inventory = source.ask({"op": "inventory"})
     body = base64.b64decode(inventory["inventory"], validate=True)
     raw.inventory_input(body, inventory["inventorySha256"], scope, pins["scopeSha256"])
@@ -744,7 +755,8 @@ def source_engine(boot):
     scope = raw.scope_input(scope_bytes, pins)
     require(runtime["sourceSha256"] == scope["binding"]["engineSourceSha256"])
     deadline = host.Deadline(boot["deadlineAt"])
-    with native.source_guard(raw, scope_bytes, pins, first["engineRequest"], first["stopProof"]) as (root, identity, recheck):
+    with native.source_guard(raw, scope_bytes, pins, first["engineRequest"], first["stopProof"],
+                             signed_pin=first.get("watchdogSha256")) as (root, identity, recheck, inspect_inventory):
         require(root == DATA / "jobs" / scope["binding"]["engineJobId"])
         source = {"native": identity, "runtime": runtime}
         frame_send(sys.stdout.buffer, source, deadline)
@@ -760,7 +772,7 @@ def source_engine(boot):
             op = request["op"]
             if op == "inventory":
                 with phase("source-inventory", "not-eligible", deadline):
-                    original = raw.inspect_source(root, scope_bytes, pins=pins, authority=authority)
+                    original = inspect_inventory(authority)
                 frame_send(sys.stdout.buffer, {"inventory": base64.b64encode(original).decode(), "inventorySha256": digest(original)}, deadline)
             elif op == "stream":
                 inventory = base64.b64decode(request["inventory"], validate=True)
@@ -774,8 +786,9 @@ def source_engine(boot):
                 require(op in {"check", "finish"} and original is not None)
                 recheck()
                 if op == "finish":
+                    # The complete inventory includes the exact hashes of
+                    # the validated sidecar, every member and partial frame.
                     require(raw.inspect_source(root, scope_bytes, pins=pins, authority=authority) == original)
-                if op == "finish":
                     break
                 frame_send(sys.stdout.buffer, source, deadline)
     # Do not acknowledge the seal until all native lock/namespace/directory

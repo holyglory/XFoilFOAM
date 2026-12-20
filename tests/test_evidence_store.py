@@ -1839,8 +1839,41 @@ def _raw_fake_cloud_envelope(p, path, proof):
         return p.module.canonical({**receipt, "proofObject": ref})
 
 
-def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False, acknowledgement=False, persistent=False, engine_hashes_override=None):
+def _raw_watchdog_files(p, terminal):
+    case = "cases/c12_u34"
+    path = "/data/airfoilfoam/jobs/" + p.source.name + "/" + case
+    evidence = case + "/a0/evidence/"
+    members = {"time_directories/0.25/U": b"original field bytes\n",
+               "openfoam/postProcessing/forceCoeffs/0/coefficient.dat": b"# Time Cd Cl\n0.25 0.02 0.1\n",
+               "frames/T/f0000.png": b"separately preserved frame"}
+    manifest = {"schemaVersion": 2, "casePath": path, "postPath": path + "/transient_a0",
+                "engine": terminal["status"]["engine"], "methodKey": "openfoam.urans", "unsteady": True,
+                "chordM": 12, "speedMps": 34, "aoaDeg": p.scope["binding"]["units"][0]["alpha"],
+                "bundleExcludes": ["frames"], "files": [
+                    {"path": name, "role": role, "byteSize": len(body), "sha256": _sha(body)}
+                    for (name, body), role in zip(members.items(), ("time_directory", "coefficient", "frame_image"))]}
+    # Truncate an actual Zstandard frame. Restore must preserve the damaged
+    # bytes verbatim, including the temporary filename.
+    members[".engine_evidence.tar.zst.0123456789ab4def8123456789abcdef.tmp"] = zstandard.ZstdCompressor().compress(
+        b"interrupted original compression" * 10000)[:-5]
+    members["evidence_manifest.json"] = json.dumps(manifest).encode()
+    for name, body in members.items():
+        target = p.source / evidence / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        p.files[evidence + name] = body
+
+
+def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False, acknowledgement=False, persistent=False,
+                        engine_hashes_override=None, watchdog=False):
     p = _raw_forensic(tmp_path, monkeypatch, partial=partial, real_links=database)
+    failure = None
+    if watchdog:
+        assert not partial
+        p.scope["binding"]["units"] = p.scope["binding"]["units"][:1]
+        failure = {"state": "failed", "phase": "failed", "message": "stalled in postprocessing — no progress for 20m",
+                   "active_pids": [], "started_at": "2026-01-01T00:01:00Z", "phase_started_at": "2026-01-01T09:40:00Z",
+                   "last_progress_at": "2026-01-01T10:00:04Z", "updated_at": "2026-01-01T10:00:04Z"}
     spec = importlib.util.spec_from_file_location("raw_driver", Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_operator.py")
     driver = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, driver)
@@ -1862,7 +1895,8 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
         # PostgreSQL, never a developer/production database or a second run.
         assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
         result = subprocess.run([shutil.which("node"), "--import", "tsx", "tests/fixtures/raw-interrupted-owner.mjs"],
-                cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64, "acknowledgement": acknowledgement, "persistent": persistent}),
+                cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64,
+                    "acknowledgement": acknowledgement, "persistent": persistent, "watchdog": failure}),
             text=True, capture_output=True, timeout=120)
         assert result.returncode == 0, result.stderr
         verified = json.loads(result.stdout)
@@ -1870,6 +1904,13 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
         p.scope.update(verified["scope"])
         request, terminal, hub, owners = (verified[k] for k in ("engineRequest", "terminal", "hub", "owners"))
         stop = terminal["stopProof"]
+    elif watchdog:
+        stop.update(version=1, fence="terminal_result", observed_at="2026-01-01T10:01:00Z")
+        runtime_id = {"build_id": "test", "application_source_sha256": "9" * 64}
+        job = p.scope["binding"]["engineJobId"]
+        terminal = {"status": {**failure, "job_id": job, "total_cases": 1, "completed_cases": 0, "engine": runtime_id},
+                    "result": {"job_id": job, "state": "failed", "message": failure["message"], "polars": [], "engine": runtime_id},
+                    "stopProof": stop}
     p.raw = p.module.canonical(p.scope)
     p.pins = {"scopeSha256": p.module.sha(p.raw), "bindingSha256": p.module.sha(p.module.canonical(p.scope["binding"]))}
     b = p.scope["binding"]
@@ -1903,9 +1944,15 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
     records = {"request.json": request_model.model_dump(mode="json"), ".execution-owner.json": namespace,
                "status.json": {"job_id": b["engineJobId"], "state": "cancelled", "completed_cases": b["completedCases"], "active_pids": []},
                "runtime.json": {"job_id": b["engineJobId"], "phase": "cancelled", "process_count": 0, "processes": []}}
+    if watchdog:
+        records.update({"status.json": terminal["status"], "result.json": terminal["result"]})
+        records["runtime.json"].update(phase="postprocessing", worker_pid=2**31 - 1,
+            heartbeat_at="2026-01-01T10:00:03+00:00", last_progress_at="2026-01-01T09:40:00+00:00")
+        _raw_watchdog_files(p, terminal)
+    else:
+        (source / "cancelled").write_text("synthetic closed source")
     for name, value in records.items():
         (source / name).write_text(json.dumps(value))
-    (source / "cancelled").write_text("synthetic closed source")
     for name in (".execute.lock", ".publication.lock"):
         (source / name).touch()
     submission = data / "submissions" / b["engineJobId"]
@@ -1913,6 +1960,8 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
     (submission / ".submission.lock").touch()
     for state, extra in (("dispatching", {"request_sha256": hashlib.sha256(request_model.model_dump_json().encode()).hexdigest()}), ("accepted", {}),
                          ("cancelled", {"requested_engine": request_model.model_dump(mode="json")["expected_engine"]})):
+        if watchdog and state == "cancelled":
+            continue
         (submission / f".submission-{state}.json").write_text(json.dumps({"version": 1, "state": state, "job_id": b["engineJobId"], **extra}))
     runtime = lambda: (settings, store, PolarRequest, lambda: dict(namespace))
     servers = {"schemaVersion": 1, "hz": {"alias": "hz-solver2", "project": "hz-solver2", "instanceId": b["sourceInstanceId"],
@@ -1941,6 +1990,7 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
             return {"released": True}
 
     class Source:
+        historical_native = None
         def __init__(self):
             self.guard = None
             self.held = False
@@ -1950,14 +2000,21 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
             events.append("source:" + op)
             if op == "open":
                 assert message["scope"] == base64.b64encode(p.raw).decode() and message["pins"] == p.pins
-                self.guard = driver.native.source_guard(p.module, p.raw, p.pins, request, stop, runtime=runtime)
-                self.root, native_identity, self.recheck = self.guard.__enter__()
+                assert message["engineRequest"] == request and message["stopProof"] == stop
+                if self.historical_native is not None:
+                    self.guard = self.historical_native.source_guard(p.module, p.raw, p.pins, request, stop, runtime=runtime)
+                    self.root, native_identity, self.recheck = self.guard.__enter__()
+                    self.inspect_inventory = lambda authority: p.module.inspect_source(self.root, p.raw, pins=p.pins, authority=authority)
+                else:
+                    self.guard = driver.native.source_guard(p.module, p.raw, p.pins, request, stop, runtime=runtime,
+                                                           signed_pin=message.get("watchdogSha256"))
+                    self.root, native_identity, self.recheck, self.inspect_inventory = self.guard.__enter__()
                 self.held = True
                 self.identity = {"native": native_identity, "runtime": {"sourceSha256": b["engineSourceSha256"]}}
                 return deepcopy(self.identity)
             self.recheck()
             if op == "inventory":
-                self.inventory = p.module.inspect_source(self.root, p.raw, pins=p.pins, authority=self.authority)
+                self.inventory = self.inspect_inventory(self.authority)
                 return {"inventory": base64.b64encode(self.inventory).decode(), "inventorySha256": p.module.sha(self.inventory)}
             if op == "finish":
                 assert p.module.inspect_source(self.root, p.raw, pins=p.pins, authority=self.authority) == self.inventory
@@ -2447,19 +2504,36 @@ def test_raw_remote_child_failure_and_stderr_never_escape_cli(tmp_path, monkeypa
         assert secret not in output.err
 
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tmp_path, monkeypatch, partial):
-    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True, acknowledgement=True)
+@pytest.mark.parametrize("partial,watchdog", [(False, False), (True, False), (False, True)])
+def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tmp_path, monkeypatch, partial, watchdog):
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True, acknowledgement=True, watchdog=watchdog)
     before = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
               for path in p.source.rglob("*")}
     review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
     assert not p.source_peer.held and not p.locked
+    if watchdog:
+        rows = json.loads(base64.b64decode(review["inventory"]))["entries"]
+        assert {row["path"]: row["sha256"] for row in rows if row["kind"] == "file"} == {
+            name: _sha(body) for name, body in p.files.items()}
     review_sha = p.driver.write_private(p.operation / "review.json", p.module.canonical(review))
     capture = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
     capture_sha = p.driver.write_private(p.operation / "capture.json", p.module.canonical(capture))
     package_sha = p.module.sha(p.module.canonical(p.package))
     sealed, _, scope, inventory, authority = p.driver.snapshot_authority(p.operation, capture_sha, review_sha, package_sha)
     assert sealed == capture and scope == p.raw
+    if watchdog:
+        # A separate native acknowledgement read must still see the signed
+        # failed lifecycle and the exact reviewed manifest and partial frame.
+        context = {"capture": sealed, "review": review}
+        request = p.driver.ack.owner_request(p.driver, context, p.terminal, p.servers["hub"]["instanceId"])
+        opening = p.driver.source_request(request, p.pins, review["owners"], p.terminal)
+        assert "terminal" not in opening and len(opening["watchdogSha256"]) == 64
+        with p.driver.ack.native_review(p.driver, p.package, p.servers, context, opening) as opened:
+            assert opened == sealed["source"] and p.source_peer.held
+        for pin in (None, "0" * 64):
+            with pytest.raises(ValueError):
+                with p.driver.ack.native_review(p.driver, p.package, p.servers, context, {**opening, "watchdogSha256": pin}):
+                    pytest.fail("unbound signed failure reached acknowledgement")
     assert p.events.index("source:stream") < p.events.index("row-lock:hz", p.events.index("source:stream"))
     assert not p.source_peer.held and not p.locked
     proof = capture["envelope"]
@@ -2522,6 +2596,9 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
     assert Path(restored["restoreDirectory"]).is_dir()
     assert verified["restoredFiles"] == len(p.files) and verified["verifiedLinks"] == (1 if partial else 2)
     assert verified["authorizesRegistration"] is verified["authorizesCleanup"] is False
+    if watchdog:
+        for name, body in p.files.items():
+            assert (Path(restored["restoreDirectory"]) / "files" / name).read_bytes() == body
     after = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
              for path in p.source.rglob("*")}
     assert before.keys() == after.keys()
@@ -2530,20 +2607,21 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
         assert target == after[name][1]
 
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_without_source(tmp_path, monkeypatch, partial):
+@pytest.mark.parametrize("partial,watchdog", [(False, False), (True, False), (False, True)])
+def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_without_source(tmp_path, monkeypatch, partial, watchdog):
     assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
     root = Path(__file__).resolve().parents[1]
     def git(*args):
         return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, timeout=30).stdout
-    historical_revision = git("rev-parse", "1493090a").decode().strip()
+    historical_revision = git("rev-parse", "HEAD" if watchdog else "1493090a").decode().strip()
     engine_revision = git("rev-parse", "279c8357").decode().strip()
     current_revision = git("rev-parse", "HEAD").decode().strip()
     tree = ast.parse((root / "scripts/deploy/raw_interrupted_operator.py").read_bytes())
     names = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "ENGINE" for target in node.targets)))
     engine_hashes = {name: _sha(git("show", engine_revision + ":src/airfoilfoam/" + name.replace(".", "/") + ".py")) for name in names}
-    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True, persistent=True, engine_hashes_override=engine_hashes)
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True, persistent=True,
+                            engine_hashes_override=engine_hashes, watchdog=watchdog)
     d = p.driver
     try:
         for role in ("hz", "hub"):
@@ -2551,10 +2629,18 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         old_servers = deepcopy(p.servers)
         history, _ = d.ack.historical_package(d, root, historical_revision, old_servers)
         p.package.clear(); p.package.update(history)
-        # Generate the old receipts with the actual old DRIVER, not fabricated
-        # JSON. Its four native helpers are byte-identical to this checkout.
-        for key in ("host", "base", "raw", "source"):
+        # Generate receipts with the exact pinned driver and native guard.
+        # Exercise both original seven-file and catalogue-aware v2 packages.
+        assert set(history["sources"]) == set(d.FILES if watchdog else d.ack.HISTORICAL_FILES)
+        for key in ("host", "base", "raw"):
             assert _sha((root / d.ack.HISTORICAL_FILES[key]).read_bytes()) == history["hashes"][key]
+        if watchdog:
+            assert history == d.source_package(root, historical_revision, old_servers)
+        else:
+            source = base64.b64decode(history["sources"]["source"], validate=True)
+            assert _sha(source) == history["hashes"]["source"]
+            p.source_peer.historical_native = type(sys)("raw_native_historical_fixture")
+            exec(compile(source, "<original-native-guard>", "exec"), vars(p.source_peer.historical_native))
         legacy = type(sys)("raw_ack_historical_fixture")
         legacy.__file__ = str(root / d.ack.HISTORICAL_FILES["driver"])
         monkeypatch.setitem(sys.modules, legacy.__name__, legacy)
@@ -2565,6 +2651,7 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         review = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
         review_sha = legacy.write_private(p.operation / "review.json", p.module.canonical(review))
         capture = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+        p.source_peer.historical_native = None
         capture_sha = legacy.write_private(p.operation / "capture.json", p.module.canonical(capture))
         old_hub = tmp_path / "legacy-hub"
         monkeypatch.setattr(legacy, "HUB_PRIVATE", old_hub)
@@ -2603,7 +2690,7 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         with pytest.raises(ValueError):
             d.ack.context_from_operation(d, p.operation, {**provenance_pins, "manualRestoreSha256": "0" * 64}, history)
         wrong_reader = deepcopy(history)
-        wrong_reader["revision"] = current_revision
+        wrong_reader["revision"] = engine_revision if watchdog else current_revision
         with pytest.raises(ValueError):
             d.ack.context_from_operation(d, p.operation, provenance_pins, wrong_reader)
         corrupt_reader = deepcopy(history)
@@ -2799,12 +2886,12 @@ try {
                 assert not transport.locked and not p.source_peer.held and p.events[-1] == "source:finish"
                 transport.pauses += 1
                 assert transport.rolled_back == transport.pauses == transport.registered
-                if partial:
+                if partial or watchdog:
                     release_campaign()
                 pause(deadline)
             adapter.setattr(d.ack, "retry_pause", checked_pause)
             transport.paired = 0
-            if not partial:
+            if not partial and not watchdog:
                 # Exercise the controller's failure paths against real, already
                 # rolled-back registrations. Corrupt only the final reply on
                 # one leg at a time. No ambiguous response may start a retry.
@@ -2849,9 +2936,9 @@ try {
                 assert not (operation / "acknowledgement.json").exists()
                 release_campaign()
             assert d.ack.main(d, register_args) == 0
-            assert transport.registered == len(transport.stages) == (2 if partial else 6)
-            assert transport.paired == (6 if partial else 16)
-            assert transport.rolled_back == (1 if partial else 5)
+            assert transport.registered == len(transport.stages) == (2 if partial or watchdog else 6)
+            assert transport.paired == (6 if partial or watchdog else 16)
+            assert transport.rolled_back == (1 if partial or watchdog else 5)
         acknowledgement_bytes = (operation / "acknowledgement.json").read_bytes()
         assert b"terminalStage" not in preview_bytes + acknowledgement_bytes
         assert b"raw-fixture-private-" not in preview_bytes + acknowledgement_bytes
@@ -2872,6 +2959,10 @@ try {
         assert result["verification"]["verifiedLinks"] == (1 if partial else 2)
         restored = Path(result["restoreDirectory"])
         assert restored.is_dir() and not any(path.is_symlink() for path in restored.rglob("*"))
+        if watchdog:
+            assert any(name.endswith(".tmp") for name in p.files)
+            for name, body in p.files.items():
+                assert (restored / "files" / name).read_bytes() == body
         assert result["authorizesCleanup"] is result["authorizesPublication"] is result["authorizesReplay"] is False
         # A local prior success cannot cover changed Google bytes: repeat the
         # SAME registered generation while old workspaces remain unavailable.
@@ -2951,6 +3042,89 @@ def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tm
         p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
     assert not (p.operation / "capture.json").exists()
     assert p.client.objects == {} and not p.locked
+
+
+@pytest.mark.parametrize("fault", [
+    "live pid", "process", "missing process list", "wrong phase", "fresh progress", "late heartbeat",
+    "stop before failure", "cancel fence", "unpaired stop", "changed signed result", "wrong message",
+    "not failed", "polar", "wrong case", "wrong angle", "wrong engine", "missing time field", "changed frame",
+    "duplicate entry", "unlisted file", "extra angle", "final archive", "two partials", "foreign blob",
+    "complete temporary", "trailing temporary", "empty prefix",
+])
+def test_raw_watchdog_review_fails_closed(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch, watchdog=True)
+    evidence = p.source / "cases/c12_u34/a0/evidence"
+    manifest = evidence / "evidence_manifest.json"
+    blob = next(evidence.glob(".engine_evidence.*.tmp"))
+    def update(path, **values):
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), **values}))
+    heartbeat = p.source / "runtime.json"
+    terminal = json.loads(p.terminal)
+    if fault == "live pid":
+        update(heartbeat, worker_pid=os.getpid())
+    elif fault == "process":
+        p.process_ids.append(10001)
+    elif fault == "missing process list":
+        value = json.loads(heartbeat.read_bytes())
+        del value["processes"]
+        heartbeat.write_text(json.dumps(value))
+    elif fault == "wrong phase":
+        update(heartbeat, phase="solving_urans")
+    elif fault == "fresh progress":
+        update(heartbeat, last_progress_at="2026-01-01T10:00:02Z")
+    elif fault == "late heartbeat":
+        update(heartbeat, heartbeat_at="2026-01-01T10:00:05Z")
+    elif fault in ("stop before failure", "cancel fence", "unpaired stop"):
+        if fault == "stop before failure":
+            p.stop["observed_at"] = "2026-01-01T10:00:02Z"
+        elif fault == "cancel fence":
+            (p.source / "cancelled").write_text("cancelled")
+            p.stop["fence"] = "cancel_marker"
+        else:
+            p.owner_peers[1].value["stopProof"] = {**p.stop, "execution_stopped": False}
+        terminal["stopProof"] = p.stop
+    elif fault == "changed signed result":
+        terminal["result"]["message"] = "different terminal"
+    elif fault == "wrong message":
+        for key in ("status", "result"):
+            terminal[key]["message"] = "stalled in postprocessing — no progress for 21m"
+            update(p.source / (key + ".json"), message=terminal[key]["message"])
+    elif fault in ("not failed", "polar"):
+        terminal["result"].update({"state": "completed"} if fault == "not failed" else {"polars": [{"points": []}]})
+        update(p.source / "result.json", **terminal["result"])
+    elif fault == "wrong case":
+        update(manifest, postPath="/data/airfoilfoam/jobs/another-job/cases/c12_u34/transient_a0")
+    elif fault == "wrong angle":
+        update(manifest, aoaDeg=3)
+    elif fault == "wrong engine":
+        update(manifest, engine={"build_id": "different"})
+    elif fault == "missing time field":
+        (evidence / "time_directories/0.25/U").unlink()
+    elif fault == "changed frame":
+        frame = evidence / "frames/T/f0000.png"
+        frame.write_bytes(b"x" * frame.stat().st_size)
+    elif fault == "duplicate entry":
+        rows = json.loads(manifest.read_bytes())["files"]
+        update(manifest, files=[rows[0], rows[0], rows[2]])
+    elif fault == "unlisted file":
+        (evidence / "openfoam/unknown").write_bytes(b"unexpected")
+    elif fault == "extra angle":
+        (evidence.parent.parent / "transient_a1").mkdir()
+    elif fault == "final archive":
+        (evidence / "engine_evidence.tar.zst").write_bytes(blob.read_bytes())
+    elif fault == "two partials":
+        blob.with_name(blob.name.replace("01234567", "11234567")).write_bytes(blob.read_bytes())
+    elif fault in ("complete temporary", "trailing temporary"):
+        complete = zstandard.ZstdCompressor().compress(b"already complete")
+        blob.write_bytes(complete + (b"tail" if fault == "trailing temporary" else b""))
+    elif fault == "empty prefix":
+        blob.write_bytes(blob.read_bytes()[:8])
+    else:
+        blob.write_bytes(b"foreign bytes")
+    with pytest.raises(p.driver.OperatorFailure):
+        p.driver.collect(p.package, p.servers, p.raw, p.pins, p.module.canonical(terminal), p.operation)
+    assert not p.source_peer.held and not p.locked and not p.client.objects
+    assert not list(p.operation.iterdir()) and "source:stream" not in p.events
 
 
 def test_raw_manual_driver_refuses_same_device_bind_mount_and_unknown_mesh_closure(tmp_path, monkeypatch):

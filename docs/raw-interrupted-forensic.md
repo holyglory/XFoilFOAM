@@ -217,6 +217,35 @@ Only the two approved selections are accepted. At least one nonempty original
 force-history file is required. A partial selection's mesh roots must be reached
 through its actual internal link closure; unrelated mesh roots refuse.
 
+### Interrupted URANS compression
+
+The worker stall watchdog can write a failed status and result and then exit
+before the final runtime heartbeat. The manual operator recognizes this one
+case within `whole-unreported-job`. It requires a single signed angle, zero
+completed cases, empty result polars and a recorded execution namespace with
+the signed `terminal_result` fence. Both failed records must carry the exact
+message `stalled in postprocessing — no progress for 20m`. Their lifecycle
+and engine fields must match the independently verified terminal report.
+The stale heartbeat must name postprocessing, have an empty process list and
+precede failure by less than a minute. Check the start, phase, last progress,
+heartbeat, failure and observed stop times in order. The worker PID must be
+absent in the recorded namespace throughout the read. All ordinary process,
+ownership, submission and lock checks still apply.
+
+Review the one `a0/evidence` manifest and the one temporary Zstandard file
+against independently recorded lengths and SHA-256 digests. The manifest
+must identify the exact case, transient directory, worker and operating point.
+Every file it declares, including frames excluded from the solver bundle,
+must match a distinct inventoried regular file by path, size and digest.
+Unlisted evidence, sibling angles, a completed archive or a second partial
+refuses capture. The worker checks for one Zstandard frame with readable data
+and premature EOF under bounded decoding. The decoder discards its output.
+The forensic copy retains the original compressed bytes and filename.
+Use the ordinary review, capture, copy, restore and separate acknowledgement
+steps. The raw receipt cannot activate a result or authorize cleanup.
+
+### Capture and cloud verification
+
 The controller seals only after complete restore, final paired NOWAIT identity
 checks, final source hashing and successful native/deployment lock release.
 Cloud work then contacts Hub alone. Hub rechecks its registered-source binding
@@ -362,7 +391,10 @@ Google references, reader/source hashes and complete-restore proof hashes do.
 
 The historical tool package is reconstructed from independently pinned Git
 objects, including its original file layout and per-server Node/engine source
-manifests. Its package SHA must equal the original reviewed capture. Both the
+manifests. The two supported v2 layouts pin the original seven files or all
+nine files including both acknowledgement helpers. Use the actual capture
+revision even if it matches the current tool revision. The full package SHA
+must equal the original reviewed capture. Both the
 actual historical signed-reader functions and the independently pinned installed
 current reader recheck both databases. Historical dependencies come from those
 authenticated source bytes, with installed dependency versions/entries checked
