@@ -5406,6 +5406,128 @@ describe("progressive durable stage transitions", () => {
 });
 
 describe("progressive live solver accounting", () => {
+  it.each([1, 8])("accounts a precise report atomically across microsecond replays and concurrent writers (angles=%i)", async (size) => {
+    const scope = await fitFixture(3, false, Array.from({ length: size }, (_, i) => i), size);
+    expect(scope.leases).toHaveLength(size);
+    const { engineJobId } = scope;
+    const cases = scope.leases.map((lease, i) => ({
+      aoa_deg: lease.alpha, chord: scope.execution.snapshot.referenceGeometry.referenceLengthM,
+      speed: scope.execution.snapshot.flowState.speedMps, limit_seconds: lease.remainingActiveSeconds,
+      solver_active_seconds: 10.125 + i, solver_running: i === 0,
+    }));
+    const sample = (us: number, selected = cases) => ({
+      simJobId: scope.composed.jobId, engineJobId,
+      progress: { version: 1 as const, job_id: engineJobId, cases: selected,
+        observed_at: "2026-09-07T06:00:00." + String(us).padStart(6, "0") + "Z" },
+    });
+    const read = () => db.execute(sql`
+      SELECT u.aoa_deg, u.active_seconds AS total, a.active_seconds AS charged, r.active_seconds AS sampled,
+        r.observation_signature, r.observed_at::text AS observed, u.state, u.lease_token,
+        extract(epoch FROM u.lease_until)::double precision AS unit_until,
+        extract(epoch FROM a.lease_until)::double precision AS attempt_until
+      FROM progressive_cfd_attempts a JOIN progressive_cfd_units u ON u.id=a.unit_id
+      JOIN progressive_cfd_runtime_progress r ON r.attempt_token=a.token
+      WHERE a.sim_job_id=${scope.composed.jobId}::uuid ORDER BY u.aoa_deg`);
+    type Sample = ReturnType<typeof sample>;
+    const record = (input: Sample) => recordProgressiveCfdRuntimeProgress(db, input);
+    // Measure statements inside each transaction. A newly opened connection
+    // also discovers PostgreSQL types before BEGIN, outside runtime accounting.
+    // Wall time is diagnostic only. Check bounds independently of machine load.
+    const measure = async (label: string, input: Sample | ((i: number) => Sample), expected: {
+      updated: number; replayed: number; stale: number;
+    }, repetitions = 1, concurrent?: Sample) => {
+      const times: number[] = [], scopeTimes: number[] = [];
+      let total = 0, accounting = 0;
+      for (let i = 0; i < repetitions; i++) {
+        const scopeStart = new Map<number, number>();
+        const sessions = new Set<number>();
+        const observation = typeof input === "function" ? input(i) : input;
+        total = accounting = 0;
+        const debug = client.sql.options.debug;
+        client.sql.options.debug = (id, query, params, types) => {
+          if (typeof debug === "function") debug(id, query, params, types);
+          if (/^\s*begin\b/i.test(query)) sessions.add(id);
+          if (!sessions.has(id)) return;
+          const started = scopeStart.get(id);
+          if (started !== undefined) { scopeTimes.push(performance.now() - started); scopeStart.delete(id); }
+          if (query.includes("SELECT attempt.token, attempt.owner, unit.id AS unit_id"))
+            scopeStart.set(id, performance.now());
+          if (/^\s*(SELECT|UPDATE|INSERT|WITH)\b/i.test(query)) total++;
+          if (query.includes("INSERT INTO progressive_cfd_runtime_progress(") ||
+              /^\s*SELECT attempt_token, engine_job_id, active_seconds/.test(query)) accounting++;
+        };
+        try {
+          const start = performance.now();
+          const results = await Promise.all((concurrent ? [observation, concurrent] : [observation]).map(record));
+          times.push(performance.now() - start);
+          expect(sessions.size).toBe(results.length);
+          if (concurrent)
+            expect(results).toContainEqual({ updated: 0, replayed: size, stale: 0 });
+          expect(results).toContainEqual(expected);
+          expect(accounting).toBe(results.length + (expected.updated ? 1 : 0));
+          expect(total).toBeLessThanOrEqual(5 * results.length + accounting);
+        } finally { client.sql.options.debug = debug; }
+      }
+      const median = (a: number[]) => Number(a.sort((a, b) => a - b)[Math.floor(a.length / 2)]!.toFixed(2));
+      console.info("runtime accounting", JSON.stringify({ size, label, total, accounting,
+        samples: times.length, ms: median(times), scopeMs: median(scopeTimes) }));
+    };
+    await measure("first", sample(1), { updated: size, replayed: 0, stale: 0 });
+    const initial = await read();
+    expect(initial).toHaveLength(size);
+    for (const [i, row] of initial.entries()) {
+      const item = cases[i]!;
+      expect(row).toMatchObject({ total: item.solver_active_seconds, charged: item.solver_active_seconds,
+        sampled: item.solver_active_seconds, lease_token: scope.leases[i]!.token,
+        observation_signature: analysisContentHash({ job_id: engineJobId, observed_at: sample(1).progress.observed_at, case: item }) });
+    }
+    await measure("replay", sample(1), { updated: 0, replayed: size, stale: 0 }, 5);
+    await measure("stale", sample(0), { updated: 0, replayed: 0, stale: size }, 5);
+    expect(await read()).toEqual(initial);
+    await measure("renew", i => sample(2 + i), { updated: size, replayed: 0, stale: 0 }, 5);
+    const renewed = await read();
+    for (const [i, row] of renewed.entries()) {
+      expect(row.total).toBe(initial[i]!.total);
+      expect(row.unit_until).toBeGreaterThan(Number(initial[i]!.unit_until));
+      expect(row.attempt_until).toBeGreaterThan(Number(initial[i]!.attempt_until));
+    }
+    if (size === 8) {
+      await record(sample(8, cases.slice(0, 2)));
+      await record(sample(7, cases.slice(2, 4)));
+      const before = await read();
+      const mixed = sample(7, [...cases].reverse());
+      await measure("mixed", mixed, { updated: 4, replayed: 2, stale: 2 });
+      const after = await read();
+      expect(after.slice(0, 4)).toEqual(before.slice(0, 4));
+      expect(after.slice(4).every((row, i) => row.observed !== before[i + 4]!.observed)).toBe(true);
+      const bad = structuredClone(sample(8, [...cases].reverse()));
+      bad.progress.cases.at(-1)!.solver_running = false;
+      await expect(record(bad)).rejects.toThrow("replay changed");
+      const regression = structuredClone(sample(9));
+      const last = scope.leases.map(lease => lease.token).sort().at(-1);
+      regression.progress.cases[scope.leases.findIndex(lease => lease.token === last)]!.solver_active_seconds = 0;
+      await expect(record(regression)).rejects.toThrow("regressed");
+      expect(await read()).toEqual(after);
+    }
+    // The second session sees only the committed observation, never a partial
+    // prefix. Both submit the same sample in opposite physical case order.
+    const next = cases.map(item => ({ ...item, solver_active_seconds: item.solver_active_seconds + 0.125 }));
+    const first = sample(9, next), other = sample(9, [...next].reverse());
+    await measure("concurrent", first, { updated: size, replayed: 0, stale: 0 }, 1, other);
+    const final = await read();
+    expect(final.map(r => r.total)).toEqual(next.map(item => item.solver_active_seconds));
+    const stopped = sample(10, next.map((item, i) => ({ ...item, solver_running: false,
+      solver_active_seconds: i === 0 ? item.limit_seconds : item.solver_active_seconds + 1 })));
+    const proof = { ...executionStopProof(engineJobId), ownership_basis: "recorded_execution_namespace" as const };
+    expect(await recordProgressiveCfdRuntimeProgress(db, { ...stopped, stoppedCancellation: { proof, acceptsProgress: true } }))
+      .toEqual({ updated: size, replayed: 0, stale: 0 });
+    const closed = await read();
+    expect(closed[0]).toMatchObject({ state: "blocked", lease_token: null, unit_until: null, total: cases[0]!.limit_seconds });
+    for (let i = 1; i < size; i++) expect(closed[i]).toMatchObject({
+      unit_until: final[i]!.unit_until, attempt_until: final[i]!.attempt_until, total: next[i]!.solver_active_seconds + 1,
+    });
+  }, 120_000);
+
   it("marches unequal remaining allocations together and validates each exact case receipt", async () => {
     const scope = await cfdEvidenceFixture(
       32.173 + (sequence + 1) / 100,

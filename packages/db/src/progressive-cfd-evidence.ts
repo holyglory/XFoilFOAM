@@ -1,5 +1,5 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest, originalAttemptDigest } from "./attempt-evidence-digest";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
@@ -193,6 +193,9 @@ async function lockJobScope(
     ? await readProgressiveDiagnosticRecoverySources(db, simJobId, options.diagnosticRecovery)
     : null;
   if (options.diagnosticRecovery && !diagnosticRecovery) return null;
+  // Runtime needs the exact physical allocation and effective budget, but
+  // only evidence linkage consumes the prior budget-guard receipt or Mach.
+  const runtimeOnly = policy === "runtime" || policy === "cancelled-runtime";
   const units = (await db.execute(sql`
     SELECT attempt.token, attempt.owner, unit.id AS unit_id, unit.aoa_deg, attempt.active_seconds, unit.active_seconds AS unit_seconds,
       unit.active_budget_seconds, ${progressiveCfdEffectiveBudgetSql(sql`unit`)} AS effective_budget_seconds,
@@ -206,10 +209,12 @@ async function lockJobScope(
         OR EXISTS (SELECT 1 FROM progressive_cfd_runtime_progress runtime
           JOIN progressive_cfd_attempts history ON history.token = runtime.attempt_token
           WHERE history.unit_id = unit.id AND runtime.active_seconds > 0))` : sql`false`} AS has_case_history,
-      (EXISTS (SELECT 1 FROM progressive_cfd_evidence receipt WHERE receipt.attempt_token = attempt.token
+      ${runtimeOnly ? sql`false` : sql`(EXISTS (SELECT 1 FROM progressive_cfd_evidence receipt WHERE receipt.attempt_token = attempt.token
         AND receipt.budget_guard_exhausted) OR EXISTS (SELECT 1 FROM progressive_cfd_runtime_progress runtime
-        WHERE runtime.attempt_token = attempt.token AND runtime.engine_job_id = ${engineJobId})) AS budget_guard_confirmed,
-      generation.id AS generation_id, generation.epoch_id, work.target_id, work.stage, attempt.execution_recipe_id, revision.snapshot
+        WHERE runtime.attempt_token = attempt.token AND runtime.engine_job_id = ${engineJobId}))`} AS budget_guard_confirmed,
+      generation.id AS generation_id, generation.epoch_id, work.target_id, work.stage, attempt.execution_recipe_id,
+      ${runtimeOnly ? sql`jsonb_build_object('flowState', revision.snapshot->'flowState',
+        'referenceGeometry', revision.snapshot->'referenceGeometry')` : sql`revision.snapshot`} AS snapshot
     FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
     JOIN progressive_work work ON work.id = unit.work_id JOIN progressive_generations generation ON generation.id = work.generation_id
     JOIN progressive_cfd_execution_recipes recipe ON recipe.id = attempt.execution_recipe_id
@@ -269,7 +274,7 @@ async function lockJobScope(
               : unit.lease_token != null || unit.lease_until != null)
           : policy === "stopped-failed-storage"
             ? selectedAoas!.has(unit.aoa_deg) && !isStoppedFailedStorageUnit(unit)
-          : policy === "runtime" || policy === "cancelled-runtime"
+          : runtimeOnly
             ? !isRuntimeProgressActiveUnit(unit) &&
               !isRuntimeProgressObsoleteUnit(unit)
             : !retainedDiagnostics.has(unit.token) && !terminalRecovery.has(unit.token) &&
@@ -693,6 +698,7 @@ export async function recordProgressiveCfdRuntimeProgress(
       );
     const receipt = { updated: 0, replayed: 0, stale: 0 };
     const seen = new Set<number>();
+    const activeCases: { unit: BoundUnit; observed: (typeof progress.cases)[number] }[] = [];
     for (const observed of progress.cases) {
       const unit = scope.units.find(
         (candidate) => candidate.aoa_deg === observed?.aoa_deg,
@@ -727,6 +733,25 @@ export async function recordProgressiveCfdRuntimeProgress(
         ? unit.lease_token !== unit.token || unit.lease_owner !== unit.owner || unit.lease_until == null
         : unit.lease_token != null || unit.lease_owner != null || unit.lease_until != null))
         throw new Error("Runtime budget observation has no exact current case owner");
+      activeCases.push({ unit, observed });
+    }
+    if (!activeCases.length) return receipt;
+
+    // lockJobScope already holds the job's units and attempts in ordinal order.
+    // Lock observations in token order, independently of report order. Compare
+    // timestamps in PostgreSQL so two samples one microsecond apart stay distinct.
+    activeCases.sort((a, b) => a.unit.token < b.unit.token ? -1 : a.unit.token > b.unit.token ? 1 : 0);
+    const rows = await connection.execute(sql`
+      SELECT attempt_token, engine_job_id, active_seconds, limit_seconds, observation_signature,
+        observed_at > ${progress.observed_at}::timestamptz AS newer,
+        observed_at = ${progress.observed_at}::timestamptz AS same_time
+      FROM progressive_cfd_runtime_progress
+      WHERE attempt_token IN (${sql.join(activeCases.map(({ unit }) => sql`${unit.token}::uuid`), sql`, `)})
+      ORDER BY attempt_token FOR UPDATE
+    `);
+    const prior = new Map(rows.map(row => [String(row.attempt_token), row] as const));
+    const changes: SQL[] = [];
+    for (const { unit, observed } of activeCases) {
       // Preserve the actual sampled flag and timestamp, even if the producer
       // later died. The signed observation must replay identically to a live poll.
       const observation = {
@@ -735,12 +760,7 @@ export async function recordProgressiveCfdRuntimeProgress(
         case: observed,
       };
       const signature = analysisContentHash(observation);
-      const [previous] = await connection.execute(sql`
-        SELECT engine_job_id, active_seconds, limit_seconds, observation_signature,
-          observed_at > ${progress.observed_at}::timestamptz AS newer,
-          observed_at = ${progress.observed_at}::timestamptz AS same_time FROM progressive_cfd_runtime_progress
-        WHERE attempt_token = ${unit.token} FOR UPDATE
-      `);
+      const previous = prior.get(unit.token);
       if (previous) {
         if (
           previous.engine_job_id !== input.engineJobId ||
@@ -762,14 +782,6 @@ export async function recordProgressiveCfdRuntimeProgress(
         if (observed.solver_active_seconds < Number(previous.active_seconds))
           throw new Error("Cumulative runtime solver time regressed");
       }
-      await connection.execute(sql`
-        INSERT INTO progressive_cfd_runtime_progress(attempt_token, engine_job_id, observed_at, active_seconds, limit_seconds,
-          solver_running, observation, observation_signature)
-        VALUES (${unit.token}, ${input.engineJobId}, ${progress.observed_at}::timestamptz, ${observed.solver_active_seconds},
-          ${observed.limit_seconds}, ${observed.solver_running}, ${canonicalAnalysisJson(observation)}::jsonb, ${signature})
-        ON CONFLICT (attempt_token) DO UPDATE SET observed_at = excluded.observed_at, active_seconds = excluded.active_seconds,
-          solver_running = excluded.solver_running, observation = excluded.observation, observation_signature = excluded.observation_signature
-      `);
       const measured = Math.max(
         Number(unit.active_seconds),
         observed.solver_active_seconds,
@@ -777,23 +789,52 @@ export async function recordProgressiveCfdRuntimeProgress(
       const total =
         Number(unit.unit_seconds) + (measured - Number(unit.active_seconds));
       const exhausted = total >= Number(unit.effective_budget_seconds);
-      const expiry = stop ? sql`least(lease_until, clock_timestamp())` : sql`clock_timestamp()`;
-      await connection.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds = ${measured},
-        lease_until = CASE WHEN ${exhausted} THEN ${expiry} WHEN ${!!stop} THEN lease_until
-          ELSE clock_timestamp() + interval '120 seconds' END
-        WHERE token = ${unit.token}`);
-      await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds = ${total},
-        state = CASE WHEN ${exhausted} THEN 'blocked' ELSE state END,
-        lease_token = CASE WHEN ${exhausted} THEN NULL ELSE lease_token END,
-        lease_owner = CASE WHEN ${exhausted} THEN NULL ELSE lease_owner END,
-        lease_until = CASE WHEN ${exhausted} THEN NULL WHEN ${!!stop} THEN lease_until
-          ELSE clock_timestamp() + interval '120 seconds' END,
-        error = CASE WHEN ${exhausted} THEN 'active compute budget exhausted; engine guard owns case stop' ELSE error END
-        WHERE id = ${unit.unit_id}`);
-      unit.active_seconds = measured;
-      unit.unit_seconds = total;
-      receipt.updated += 1;
+      changes.push(sql`(${unit.token}::uuid, ${unit.unit_id}::uuid,
+        ${observed.solver_active_seconds}::double precision, ${observed.limit_seconds}::double precision,
+        ${observed.solver_running}::boolean, ${canonicalAnalysisJson(observation)}::jsonb, ${signature}::text,
+        ${measured}::double precision, ${total}::double precision, ${exhausted}::boolean)`);
     }
+    if (!changes.length) return receipt;
+
+    // Charge only successfully stored observations, then only their own units.
+    // A missing link rolls back the entire report, including any lease renewals.
+    const expiry = stop ? sql`least(attempt.lease_until, clock_timestamp())` : sql`clock_timestamp()`;
+    const updated = await connection.execute(sql`
+      WITH batch(token, unit_id, sampled, limit_seconds, running, observation, signature, measured, total, exhausted) AS (
+        VALUES ${sql.join(changes, sql`, `)}
+      ), stored AS (
+        INSERT INTO progressive_cfd_runtime_progress(attempt_token, engine_job_id, observed_at, active_seconds, limit_seconds,
+          solver_running, observation, observation_signature)
+        SELECT token, ${input.engineJobId}, ${progress.observed_at}::timestamptz, sampled, limit_seconds,
+          running, observation, signature FROM batch ORDER BY token
+        ON CONFLICT (attempt_token) DO UPDATE SET observed_at = excluded.observed_at, active_seconds = excluded.active_seconds,
+          solver_running = excluded.solver_running, observation = excluded.observation, observation_signature = excluded.observation_signature
+        WHERE progressive_cfd_runtime_progress.engine_job_id = excluded.engine_job_id
+          AND progressive_cfd_runtime_progress.limit_seconds = excluded.limit_seconds
+          AND progressive_cfd_runtime_progress.observed_at < excluded.observed_at
+          AND progressive_cfd_runtime_progress.active_seconds <= excluded.active_seconds
+        RETURNING attempt_token
+      ), charged AS (
+        UPDATE progressive_cfd_attempts attempt SET active_seconds = batch.measured,
+          lease_until = CASE WHEN batch.exhausted THEN ${expiry} WHEN ${!!stop} THEN attempt.lease_until
+            ELSE clock_timestamp() + interval '120 seconds' END
+        FROM batch JOIN stored ON stored.attempt_token = batch.token
+        WHERE attempt.token = batch.token AND attempt.unit_id = batch.unit_id AND attempt.sim_job_id = ${input.simJobId}::uuid
+        RETURNING attempt.unit_id
+      )
+      UPDATE progressive_cfd_units unit SET active_seconds = batch.total,
+        state = CASE WHEN batch.exhausted THEN 'blocked' ELSE unit.state END,
+        lease_token = CASE WHEN batch.exhausted THEN NULL ELSE unit.lease_token END,
+        lease_owner = CASE WHEN batch.exhausted THEN NULL ELSE unit.lease_owner END,
+        lease_until = CASE WHEN batch.exhausted THEN NULL WHEN ${!!stop} THEN unit.lease_until
+          ELSE clock_timestamp() + interval '120 seconds' END,
+        error = CASE WHEN batch.exhausted THEN 'active compute budget exhausted; engine guard owns case stop' ELSE unit.error END
+      FROM batch JOIN charged ON charged.unit_id = batch.unit_id WHERE unit.id = batch.unit_id
+      RETURNING unit.id
+    `);
+    if (updated.length !== changes.length)
+      throw new Error("Runtime budget observation changed its execution ownership");
+    receipt.updated = updated.length;
     return receipt;
   });
 }
