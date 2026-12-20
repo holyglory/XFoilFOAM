@@ -78,7 +78,11 @@ export async function inspectOwner(db, input, deps) {
     && job.completed_cases === b.completedCases && job.total_cases === b.units.length);
   const authorization = row.authorization;
   requireProof(authorization?.kind === "authorized" && authorization.executionId === id
-    && authorization.contentSignature === b.assignmentSignature);
+    && authorization.contentSignature === b.assignmentSignature
+    && same(Object.keys(authorization).sort(), ["authorizedAt", "contentSignature", "executionId", "expiresAt", "kind"])
+    && typeof authorization.authorizedAt === "string" && typeof authorization.expiresAt === "string"
+    && Number.isFinite(Date.parse(authorization.authorizedAt))
+    && Date.parse(authorization.expiresAt) > Date.parse(authorization.authorizedAt));
   const envelope = verifyProgressiveRemoteExecution(row.envelope, {
     executionId: id, solverId: b.registeredSolverId, promiseId: b.promiseId, contentSignature: b.assignmentSignature,
   });
@@ -183,6 +187,7 @@ export async function inspectOwner(db, input, deps) {
   const { polledAt, updatedAt, ...identityJob } = job;
   return { role, scopeSha256: input.scopeSha256, workerInstanceId: b.sourceInstanceId, hubInstanceId,
     nodeRuntimeSha256: input.nodeRuntimeSha256,
+    authorizationSha256: hash(authorization),
     engineRequest: envelope.request, stopProof: stop,
     envelopeSha256: hash(envelope), reportsSha256: hash(reports), points,
     ownerSha256: hash({ job: identityJob, authorization, nodeRuntimeSha256: input.nodeRuntimeSha256, promise: [row.promise_id,row.promise_status],
@@ -221,5 +226,5 @@ export async function lockedOwner(db, input, expected, perform, deps) {
     const current = await inspectOwner(transaction, input, deps);
     requireProof(current.ownerSha256 === expected.ownerSha256 && same(current, expected));
     return perform(current);
-  });
+  }, { isolationLevel: "repeatable read" });
 }

@@ -236,7 +236,7 @@ def source_package(repo, revision, servers):
 
 def compare_owners(hz, hub, pins):
     require(hz["role"] == "hz" and hub["role"] == "hub")
-    for key in ("scopeSha256", "workerInstanceId", "hubInstanceId", "envelopeSha256", "reportsSha256", "points", "engineRequest", "stopProof"):
+    for key in ("scopeSha256", "workerInstanceId", "hubInstanceId", "authorizationSha256", "envelopeSha256", "reportsSha256", "points", "engineRequest", "stopProof"):
         require(hz[key] == hub[key])
     require(hz["scopeSha256"] == pins["scopeSha256"])
 
@@ -641,7 +641,7 @@ try {
   const report=Buffer.from(request.terminal,'base64');need(report.length<=536870912&&sha(report)===request.terminalSha256);
   const input={role:boot.role,scope:JSON.parse(Buffer.from(request.scope,'base64').toString('utf8')),
    scopeSha256:request.scopeSha256,hubInstanceId:request.hubInstanceId,terminalReport:JSON.parse(report.toString('utf8')),nodeRuntimeSha256:runtime};
-  if(request.op==='inspect')await frames.send(await db.transaction(tx=>owner.inspectOwner(tx,input,deps),{accessMode:'read only'}),boot.maxFrame);
+  if(request.op==='inspect')await frames.send(await db.transaction(tx=>owner.inspectOwner(tx,input,deps),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
   else {await owner.lockedOwner(db,input,request.expected,async value=>{
     const release=frames.next();release.catch(()=>{});await frames.send(value,boot.maxFrame);
     need((await release).op==='release');return true;},deps);await frames.send({released:true});}

@@ -1826,6 +1826,7 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False)
     b = p.scope["binding"]
     if owners is None:
         common = {"scopeSha256": p.pins["scopeSha256"], "workerInstanceId": b["sourceInstanceId"],
+                  "authorizationSha256": "5" * 64,
                   "hubInstanceId": hub, "envelopeSha256": "1" * 64, "reportsSha256": "2" * 64,
                   "points": [], "engineRequest": request, "stopProof": stop}
         owners = [{**common, "role": role, "ownerSha256": ("3" if role == "hz" else "4") * 64} for role in ("hz", "hub")]

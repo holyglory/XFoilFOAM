@@ -14,12 +14,15 @@ const reports = require("./src/progressive-remote-report.ts");
 const { analysisContentHash } = require("./src/analysis-target.ts");
 const { registeredWorkerArchiveOwner } = require("./src/registered-worker-archive-owner.ts");
 const { OPENCFD_2606_ENGINE } = require("../engine-client/src/engine-identity.ts");
+const { REMOTE_HUB_SYNC_PATH } = require("@aerodb/core");
+const hubBase = "https://hub.example.org" + REMOTE_HUB_SYNC_PATH;
 const input = JSON.parse(readFileSync(0, "utf8"));
 const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = randomUUID();
 const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
 const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
   expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
   airfoil: { name: "existing-naca0012-test-fixture", coordinates: readFileSync(root + "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat", "utf8") }, chord_lengths: [12], speeds: [34],
+  fluid: { rho: 1.225, nu: 1.5e-5 },
   aoa: { angles: units.map(unit => unit.alpha) }, solver: { warm_start: true },
   resources: { case_concurrency: 1, case_solver_allocations: units.map(unit =>
     ({ chord: 12, speed: 34, aoa_deg: unit.alpha, limit_seconds: unit.activeBudgetSeconds })) } };
@@ -35,7 +38,7 @@ const runtime = { ...OPENCFD_2606_ENGINE, build_id: "synthetic-only", applicatio
 const terminal = { version: 1, solverId: b.registeredSolverId, promiseId: b.promiseId, executionId: b.engineJobId,
   assignmentSignature: b.assignmentSignature, sequence: b.stop.sequence,
   status: { job_id: b.engineJobId, state: "cancelled", total_cases: units.length, completed_cases: b.completedCases },
-  result: { job_id: b.engineJobId, state: "cancelled", engine: runtime, polars: b.completedCases ? [{ chord: 12, speed: 34,
+  result: { job_id: b.engineJobId, state: "cancelled", engine: runtime, polars: b.completedCases ? [{ chord: 12, speed: 34, reynolds: 12 * 34 / 1.5e-5,
     points: units.slice(0, b.completedCases).map(unit => ({ aoa_deg: unit.alpha, case_slug: "c12_u34",
       converged: false, unsteady: true, solver_active_seconds: 900, engine: runtime })) }] : [] }, stopProof };
 b.stop.contentSignature = reports.validateProgressiveRemoteReport(terminal, envelope).contentSignature;
@@ -78,16 +81,17 @@ try {
       CREATE TABLE progressive_remote_evidence_receipts (sim_job_id uuid,result_attempt_id uuid,remote_result_attempt_id uuid,point_content_signature text);
       CREATE TABLE progressive_remote_report_sources (sim_job_id uuid,point_content_signature text);
     `);
-    const authorization = { kind: "authorized", executionId: b.engineJobId, contentSignature: b.assignmentSignature };
+    const authorization = { kind: "authorized", executionId: b.engineJobId, contentSignature: b.assignmentSignature,
+      authorizedAt: "2026-01-01T00:00:00Z", expiresAt: "2026-01-01T00:15:00Z" };
     const payload = role === "hz" ? { remoteSolver: true, syncPromiseId: b.promiseId,
-      upstreamBaseUrl: "https://hub.example.org/api/sync", remoteProgressiveExecution: envelope }
+      upstreamBaseUrl: hubBase, remoteProgressiveExecution: envelope }
       : { engineRequest, remoteStartAuthorization: authorization };
     await db.execute(sql`INSERT INTO sim_jobs VALUES (${b.engineJobId}::uuid,${b.engineJobId},'cancelled','cancelled',
       now(),now(),now(),now(),NULL,NULL,${b.completedCases},${units.length},${campaign}::uuid,NULL,${JSON.stringify(payload)}::jsonb)`);
     await db.execute(sql`INSERT INTO sync_api_settings VALUES (1,${role === "hz" ? b.sourceInstanceId : hub},
-      ${b.registeredSolverId}::uuid,${role === "hz"},'https://hub.example.org/api/sync','synthetic-private-worker-token')`);
+      ${b.registeredSolverId}::uuid,${role === "hz"},${hubBase},'synthetic-private-worker-token')`);
     await db.execute(sql`INSERT INTO sync_sweep_promises VALUES (${b.promiseId}::uuid,'cancelled',${b.registeredSolverId}::uuid,
-      ${b.sourceInstanceId},'https://hub.example.org/api/sync')`);
+      ${b.sourceInstanceId},${hubBase})`);
     await db.execute(sql`INSERT INTO registered_remote_solvers VALUES (${b.registeredSolverId}::uuid,${b.sourceInstanceId},NULL)`);
     await db.execute(sql`INSERT INTO progressive_worker_submission_intents VALUES (${b.engineJobId}::uuid,
       ${b.assignmentSignature},${JSON.stringify(authorization)}::jsonb)`);
