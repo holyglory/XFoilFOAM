@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import ast
 from copy import deepcopy
 from contextlib import contextmanager, ExitStack
 import errno
@@ -13,7 +14,9 @@ import io
 import json
 import os
 import shutil
+import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -1995,6 +1998,202 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False)
         namespace=namespace, process_ids=process_ids, request=request, stop=stop, submission=submission, operation=operation)
 
 
+def _raw_boot_package(driver, *, old=False, fault=None):
+    root = Path(__file__).parents[1]
+    def source(path):
+        if not old:
+            return (root / path).read_bytes()
+        return subprocess.run(["git", "show", "14f7c8f9:" + path], cwd=root, check=True,
+                              capture_output=True, timeout=10).stdout
+    sources = {key: source(path) for key, path in driver.FILES.items()}
+    tree = ast.parse(sources["driver"])
+    boot = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "BOOT" for target in node.targets)))
+    # These are test-only, hash-bound transport peers. Real module imports and
+    # BOOT bytes are untouched; Docker, SSH, DB, GCS and source jobs are unused.
+    shim = b'''
+@contextmanager
+def owner_channel(boot, side):
+    def ask(value):
+        return {"closed": True} if value["op"] == "close" else {"fixtureOwner": "verified"}
+    yield ask
+def source_engine(boot):
+    native.native_runtime()
+    engine_runtime(boot["package"], "hz")
+    deadline = host.Deadline(boot["deadlineAt"])
+    if "ready" in globals(): frame_send(sys.stdout.buffer, ready("engine-source", "runtime"), deadline)
+    require(frame_read(sys.stdin.buffer, deadline) == {"op": "inspect"})
+    frame_send(sys.stdout.buffer, {"fixtureRuntime": "imports-ready"}, deadline)
+'''
+    if fault == "runtime":
+        shim += b'\ndef owner_host(role, boot):\n    raise RuntimeError("synthetic-private-exception-token")\n'
+    sources["driver"] += shim
+    engine = {name: _sha(Path(importlib.util.find_spec("airfoilfoam." + name).origin).read_bytes()) for name in driver.ENGINE}
+    package = {"sources": {key: base64.b64encode(body).decode() for key, body in sources.items()},
+               "hashes": {key: _sha(body) for key, body in sources.items()},
+               "runtimes": {role: {"engineHashes": engine} for role in ("hz", "hub")}}
+    if fault == "integrity":
+        package["hashes"]["driver"] = "0" * 64
+    return boot, package
+
+
+def _raw_boot_run(driver, package, boot, tmp_path, *, role="owner-hz", minimal=True, block_zlib=False):
+    packet = driver.host.canonical({"package": package, "servers": {}, "deadlineAt": driver.host.Deadline().end_at}) + b"\n"
+    frames = [{"op": "inspect"}, {"op": "close"}] if role == "owner-hz" else [{"op": "inspect"}]
+    payload = len(packet).to_bytes(4, "big") + packet + b"".join(driver.host.canonical(value) + b"\n" for value in frames)
+    prefix = "import sys;sys.modules['zlib']=None;" if block_zlib else ""
+    return subprocess.run([sys.executable, "-IBS" if minimal else "-IB", "-c", prefix + boot, _sha(packet), role],
+        input=payload, cwd=tmp_path, env={"PATH": os.defpath, "AIRFOILFOAM_DATA_DIR": str(tmp_path / "unused-native")},
+        capture_output=True, timeout=30)
+
+
+def test_raw_pinned_bootstrap_reproduces_host_import_risk_and_preserves_newline_semantics(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    old_boot, old_package = _raw_boot_package(p.driver, old=True)
+    guards = [ast.literal_eval(node.args[0]) for node in ast.walk(ast.parse(old_boot))
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "endswith"]
+    assert guards == [b"\n"]  # The shipped newline guard was correct.
+    normal = _raw_boot_run(p.driver, old_package, old_boot, tmp_path)
+    assert normal.returncode == 0 and normal.stderr == b""
+    assert [json.loads(line) for line in normal.stdout.splitlines()] == [{"fixtureOwner": "verified"}, {"closed": True}]
+    minimal = _raw_boot_run(p.driver, old_package, old_boot, tmp_path, block_zlib=True)
+    assert minimal.returncode == 1 and minimal.stdout == minimal.stderr == b""
+    boot, package = _raw_boot_package(p.driver)
+    fixed = _raw_boot_run(p.driver, package, boot, tmp_path, block_zlib=True)
+    assert fixed.returncode == 0 and fixed.stderr == b""
+    assert [json.loads(line) for line in fixed.stdout.splitlines()] == [p.driver.ready("owner-hz", "bootstrap"),
+        p.driver.ready("owner-hz", "runtime"), {"fixtureOwner": "verified"}, {"closed": True}]
+
+
+def test_raw_bootstrap_uses_isolated_real_engine_imports_and_reports_missing_sdk_safely(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    boot, package = _raw_boot_package(p.driver)
+    good = _raw_boot_run(p.driver, package, boot, tmp_path, role="engine-source", minimal=False)
+    assert good.returncode == 0, good.stderr
+    assert good.stderr == b""
+    assert [json.loads(line) for line in good.stdout.splitlines()] == [p.driver.ready("engine-source", "bootstrap"),
+        p.driver.ready("engine-source", "runtime"), {"fixtureRuntime": "imports-ready"}]
+    bad = _raw_boot_run(p.driver, package, boot, tmp_path, role="engine-source")
+    assert bad.returncode == 1 and bad.stderr == b""
+    assert json.loads(bad.stdout) == {"error": p.driver.ERROR_KIND, "phase": "engine-bootstrap", "reason": "dependency-missing"}
+    assert not (tmp_path / "unused-native").exists()
+
+
+@pytest.mark.parametrize("fault,expected", [("runtime", "runtime-unavailable"), ("integrity", "integrity")])
+def test_raw_bootstrap_reports_only_whitelisted_failure_codes(tmp_path, monkeypatch, fault, expected):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    boot, package = _raw_boot_package(p.driver, fault=fault)
+    result = _raw_boot_run(p.driver, package, boot, tmp_path)
+    assert result.returncode == 1 and result.stderr == b""
+    values = [json.loads(line) for line in result.stdout.splitlines()]
+    assert values[-1] == {"error": p.driver.ERROR_KIND,
+        "phase": "host-runtime" if fault == "runtime" else "host-bootstrap", "reason": expected}
+    assert b"synthetic-private-exception-token" not in result.stdout
+
+
+def test_raw_node_preload_resolves_only_in_deployed_workspace_and_driver_pins_cwd(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    root = Path(__file__).parents[1]
+    argv = [shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", 'process.stdout.write("ready")']
+    environment = {"PATH": os.defpath, "TSX_DISABLE_CACHE": "1", "NODE_DISABLE_COMPILE_CACHE": "1"}
+    empty = subprocess.run(argv, cwd=tmp_path, env=environment, capture_output=True, timeout=15)
+    assert empty.returncode != 0 and b"ERR_MODULE_NOT_FOUND" in empty.stderr and empty.stdout == b""
+    deployed = subprocess.run(argv, cwd=root / "apps/sweeper", env=environment, capture_output=True, timeout=15)
+    assert deployed.returncode == 0 and deployed.stdout == b"ready" and deployed.stderr == b""
+    seen = []
+    @contextmanager
+    def child(command):
+        seen.append(command)
+        yield SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+    monkeypatch.setattr(p.driver.host, "child", child)
+    monkeypatch.setattr(p.driver.host, "containers", lambda *a: {"sweeper": {"id": "e" * 64}})
+    monkeypatch.setattr(p.driver, "marker", lambda *a: "d" * 64)
+    monkeypatch.setattr(p.driver.host, "write_bytes", lambda *a: None)
+    monkeypatch.setattr(p.driver.host, "finish", lambda *a: None)
+    responses = iter([{"ready": True}, {"closed": True}])
+    monkeypatch.setattr(p.driver, "frame_read", lambda *a: next(responses))
+    _, package = _raw_boot_package(p.driver)
+    package["runtimes"]["hz"]["nodeHashes"] = {}
+    with p.driver.owner_channel({"servers": p.servers, "package": package, "deadlineAt": p.driver.host.Deadline().end_at}, "hz"):
+        pass
+    assert seen[0][seen[0].index("-w") + 1] == p.driver.NODE_CWD == "/app/apps/sweeper"
+    assert "--import" in seen[0] and "tsx" in seen[0]
+    assert "process.cwd()==='/app/apps/sweeper'" in p.driver.NODE_BOOT
+    assert "entries.tsxVersion=loaderVersion" in p.driver.NODE_BOOT
+
+
+def test_raw_driver_cli_diagnostics_never_include_caller_paths_or_exception_details(tmp_path, monkeypatch, capsys):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    assert p.driver.main(["--synthetic-private-caller-path"]) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert json.loads(result.err) == {"error": p.driver.ERROR_KIND, "phase": "local-input", "reason": "input-invalid"}
+    for frame in ({"error": p.driver.ERROR_KIND, "phase": "secret-path", "reason": "secret-token"},
+                  {"error": p.driver.ERROR_KIND, "phase": "host-runtime", "reason": "protocol", "detail": "private"}):
+        with pytest.raises(p.driver.OperatorFailure) as refused:
+            p.driver.check_error(frame)
+        assert refused.value.frame() == {"error": p.driver.ERROR_KIND, "phase": "host-runtime", "reason": "protocol"}
+
+
+def test_raw_remote_waits_for_real_local_bootstrap_before_first_owner_frame(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    _, package = _raw_boot_package(p.driver)
+    original_child = p.driver.host.child
+    @contextmanager
+    def local_child(command):
+        # Replace SSH transport only; run the exact pinned BOOT and real host
+        # modules with no site packages and no zlib. No server is contacted.
+        script, pin, role = shlex.split(command[-1])[-3:]
+        assert script == p.driver.BOOT and role == "owner-hz"
+        with original_child([sys.executable, "-IBS", "-c", "import sys;sys.modules['zlib']=None;" + script, pin, role]) as process:
+            assert process.stderr is None  # The existing child supervisor discards it.
+            yield process
+    monkeypatch.setattr(p.driver.host, "child", local_child)
+    peer = p.driver.Remote("owner-hz", package, p.servers)
+    try:
+        assert peer.ask({"op": "inspect"}) == {"fixtureOwner": "verified"}
+        assert peer.ask({"op": "close"}) == {"closed": True}
+        assert peer.completed
+    finally:
+        peer.close()
+
+
+def test_raw_remote_child_failure_and_stderr_never_escape_cli(tmp_path, monkeypatch, capsys):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    _, package = _raw_boot_package(p.driver)
+    original_child = p.driver.host.child
+    @contextmanager
+    def failed_child(command):
+        script = 'import sys;print("synthetic-private-stderr-token",file=sys.stderr);raise RuntimeError("synthetic-private-exception-token")'
+        with original_child([sys.executable, "-IBS", "-c", script]) as process:
+            assert process.stderr is None
+            yield process
+    monkeypatch.setattr(p.driver.host, "child", failed_child)
+    def collect(*args, **kwargs):
+        return p.driver.Remote("owner-hz", package, p.servers)
+    monkeypatch.setattr(p.driver, "collect", collect)
+    monkeypatch.setattr(p.driver, "source_package", lambda *a: package)
+    inputs = {}
+    for name, body in (("servers", p.module.canonical(p.servers)), ("scope", p.raw), ("terminal-report", p.terminal)):
+        path = tmp_path / (name + ".json")
+        path.write_bytes(body)
+        path.chmod(0o400)
+        inputs[name] = path
+    result = p.driver.main(["review", "--repository", str(Path(__file__).parents[1]), "--tool-revision", "1" * 40,
+        "--servers", str(inputs["servers"]), "--servers-sha256", _sha(inputs["servers"].read_bytes()),
+        "--operation-dir", str(tmp_path / "private-review"), "--scope", str(inputs["scope"]),
+        "--scope-sha256", p.pins["scopeSha256"], "--binding-sha256", p.pins["bindingSha256"],
+        "--terminal-report", str(inputs["terminal-report"]), "--terminal-sha256", _sha(p.terminal)])
+    output = capsys.readouterr()
+    assert result == 1 and output.out == ""
+    safe = json.loads(output.err)
+    assert safe["error"] == p.driver.ERROR_KIND and safe["phase"] == "host-bootstrap"
+    assert safe["reason"] in {"transport-closed", "child-exited"}
+    assert len(output.err.encode()) <= 192
+    for secret in ("synthetic-private-stderr-token", "synthetic-private-exception-token", str(tmp_path), str(inputs["scope"])):
+        assert secret not in output.err
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tmp_path, monkeypatch, partial):
     p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True)
@@ -2040,6 +2239,7 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
                 adapter.setattr(p.driver, "transfer", receive)
                 p.driver.cloud_engine({"package": p.package, "servers": p.servers,
                                        "deadlineAt": p.driver.host.Deadline().end_at})
+            assert responses.pop(0) == p.driver.ready("engine-cloud", "runtime")
             assert len(responses) == (2 if archive else 1)
             if archive:
                 assert responses[0] == {"ready": True}
@@ -2060,8 +2260,9 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
     cloud_reads = p.client.downloads
     (p.operation / "snapshot.raw-forensic.tar.gz").unlink()
     (hub_private / capture_sha / "snapshot.raw-forensic.tar.gz").unlink()
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(p.driver.OperatorFailure) as missing:
         p.driver.snapshot_authority(p.operation, capture_sha, review_sha, package_sha)
+    assert missing.value.phase == "capture-verify" and missing.value.reason == "io-failed"
     restored = p.driver.cloud_operation("restore", p.operation, capture_sha, review_sha, p.package, p.servers, cloud_sha=cloud_sha)
     verified = restored["verified"]
     assert p.client.downloads > cloud_reads
@@ -2254,8 +2455,9 @@ def test_raw_manual_driver_will_not_wait_for_busy_native_execution_or_create_mis
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     with (p.source / ".execute.lock").open("rb") as producer:
         fcntl.flock(producer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(BlockingIOError):
+        with pytest.raises(p.driver.OperatorFailure) as busy:
             p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+        assert busy.value.reason == "busy"
     (p.source / "cancelled").unlink()
     (p.submission / ".submission-cancelled.json").unlink()
     with pytest.raises(ValueError):

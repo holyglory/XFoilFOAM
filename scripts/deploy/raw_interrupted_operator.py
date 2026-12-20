@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import contextmanager, ExitStack
+from functools import wraps
 import hashlib
 import importlib.util
 import io
@@ -24,7 +25,6 @@ import signal
 import sys
 import time
 import weakref
-import zlib
 
 FILES = {
     "host": "scripts/deploy/hz-held-maintenance.py",
@@ -43,6 +43,79 @@ MAX_REPORT = 512 * 1024**2
 MAX_FRAME = 2 * MAX_REPORT + 64 * 1024**2
 BOOT_LIMIT = 2 * 1024**2
 REFUSED = "Raw preservation refused; original source remains required"
+ERROR_KIND = "raw-preservation-error-v1"
+PHASES = frozenset(("local-input", "package", "receipt", "host-bootstrap", "engine-bootstrap", "host-runtime",
+    "engine-runtime", "owner-runtime", "owner-check", "owner-recheck", "source-open", "source-inventory",
+    "source-capture", "source-check", "source-finalize", "capture-verify", "cloud-binding", "cloud-copy", "cloud-restore"))
+REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency-missing", "runtime-unavailable",
+    "runtime-mismatch", "not-eligible", "busy", "deadline", "child-start", "child-exited", "transport-closed",
+    "protocol", "access-refused", "io-failed", "operation-failed"))
+
+
+class OperatorFailure(ValueError):
+    """Only fixed enum codes may leave a child or the local CLI."""
+    def __init__(self, phase, reason):
+        self.phase = phase if phase in PHASES else "host-runtime"
+        self.reason = reason if reason in REASONS else "operation-failed"
+        super().__init__(REFUSED)
+    def frame(self):
+        return {"error": ERROR_KIND, "phase": self.phase, "reason": self.reason}
+
+
+class TransportClosed(ValueError):
+    pass
+
+
+def failure(error, phase, reason="operation-failed", deadline=None):
+    if isinstance(error, OperatorFailure):
+        return error
+    if isinstance(error, TransportClosed):
+        reason = "child-exited"
+    elif isinstance(error, (BrokenPipeError, ConnectionResetError, EOFError)):
+        reason = "transport-closed"
+    elif isinstance(error, TimeoutError) or (deadline is not None and time.time() * 1000 >= deadline.end_at):
+        reason = "deadline"
+    elif isinstance(error, ImportError):
+        reason = "dependency-missing"
+    elif isinstance(error, BlockingIOError):
+        reason = "busy"
+    elif isinstance(error, PermissionError):
+        reason = "access-refused"
+    elif isinstance(error, OSError):
+        reason = "io-failed"
+    return OperatorFailure(phase, reason)
+
+
+@contextmanager
+def phase(name, reason="operation-failed", deadline=None):
+    try:
+        yield
+    except Exception as error:
+        raise failure(error, name, reason, deadline) from None
+
+
+def classified(name, reason):
+    def decorate(function):
+        @wraps(function)
+        def run(*args, **kwargs):
+            with phase(name, reason):
+                return function(*args, **kwargs)
+        return run
+    return decorate
+
+
+def check_error(value):
+    if type(value) is dict and "error" in value:
+        if (set(value) == {"error", "phase", "reason"} and value["error"] == ERROR_KIND
+                and type(value["phase"]) is str and type(value["reason"]) is str
+                and value["phase"] in PHASES and value["reason"] in REASONS):
+            raise OperatorFailure(value["phase"], value["reason"])
+        raise OperatorFailure("host-runtime", "protocol")
+    return value
+
+
+def ready(role, stage):
+    return {"ready": "raw-private-" + stage + "-v1", "role": role}
 
 
 def load_modules():
@@ -60,12 +133,20 @@ def load_modules():
     return result
 
 
-M = load_modules()
+try:
+    M = load_modules()
+except Exception as error:
+    safe = failure(error, "local-input", "runtime-unavailable")
+    if __name__ == "__main__":
+        print(json.dumps(safe.frame(), sort_keys=True), file=sys.stderr)
+        raise SystemExit(1) from None
+    raise safe from None
 host, raw, native = M["host"], M.get("raw"), M.get("source")
 MAX_STREAM = 16 * 1024**3 + 32 * 1024**2 + 100_000 * 1024
 MAX_ENVELOPE = MAX_STREAM + (MAX_STREAM + 999) // 1000 + 65536
 FORMAT = "raw-interrupted-ustar-gzip-v2"
 SUFFIX = ".raw-forensic.tar.gz"
+NODE_CWD = "/app/apps/sweeper"
 CHUNK_BYTES = 64 * 1024
 READ_AHEAD = weakref.WeakKeyDictionary()
 
@@ -123,12 +204,13 @@ def frame_read(pipe, deadline, limit=MAX_FRAME):
         if end >= 0:
             line = bytes(pending[:end + 1])
             del pending[:end + 1]
-            return host.parse_frame(line, limit)
+            return check_error(host.parse_frame(line, limit))
         require(len(pending) <= limit)
         ready, _, _ = select.select([pipe], [], [], deadline.remaining())
         require(ready)
         block = os.read(pipe.fileno(), min(65536, limit + 1 - len(pending)))
-        require(block)
+        if not block:
+            raise TransportClosed()
         pending.extend(block)
 
 
@@ -276,6 +358,7 @@ def validate_servers(servers, scope):
             and re.fullmatch(r"(?:[a-z0-9-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com|[0-9]+-compute@developer\.gserviceaccount\.com)", servers["hub"]["account"]))
 
 
+@classified("package", "integrity")
 def source_package(repo, revision, servers):
     repo = Path(repo).absolute()
     require(re.fullmatch(r"[a-f0-9]{40}", revision) and all(
@@ -295,7 +378,8 @@ def source_package(repo, revision, servers):
         version = server["deploymentRevision"]
         node_paths = git("ls-tree", "-r", "--name-only", version, "--", "packages/db/src", "packages/core/src", "packages/engine-client/src").decode().splitlines()
         node_paths = sorted({path for path in node_paths if path.endswith(".ts")} | {
-            "pnpm-lock.yaml", "package.json", "apps/sweeper/package.json", "packages/db/package.json", "packages/core/package.json", "packages/engine-client/package.json"})
+            "pnpm-lock.yaml", "package.json", "apps/sweeper/package.json", "tsconfig.base.json", "apps/sweeper/tsconfig.json",
+            "packages/db/package.json", "packages/core/package.json", "packages/engine-client/package.json"})
         runtimes[role] = {
             "nodeHashes": {path: digest(git("show", version + ":" + path)) for path in node_paths},
             "engineHashes": {name: digest(git("show", server["engineRevision"] + ":src/airfoilfoam/" + name.replace(".", "/") + ".py")) for name in ENGINE},
@@ -315,6 +399,7 @@ def compare_owners(hz, hub, pins):
             and hub["campaignOwner"]["epochId"] == hz["assignmentOwner"]["epochId"])
 
 
+@classified("capture-verify", "integrity")
 def snapshot_authority(directory, capture_sha, review_sha, package_sha, *, require_envelope=True):
     directory = Path(directory)
     capture_bytes = read_private(directory / "capture.json", capture_sha)
@@ -356,6 +441,7 @@ def snapshot_authority(directory, capture_sha, review_sha, package_sha, *, requi
     return capture, review, scope_bytes, inventory, authority
 
 
+@classified("owner-check", "not-eligible")
 def inspect(owner_hz, owner_hub, source, scope_bytes, pins, terminal_bytes, servers, package_sha):
     scope = raw.scope_input(scope_bytes, pins)
     validate_servers(servers, scope)
@@ -377,6 +463,7 @@ def inspect(owner_hz, owner_hub, source, scope_bytes, pins, terminal_bytes, serv
             "inventory": inventory["inventory"], "inventorySha256": inventory["inventorySha256"]}
 
 
+@classified("owner-recheck", "not-eligible")
 def final_owners(peers, owners, request):
     acquired = []
     try:
@@ -392,6 +479,7 @@ def final_owners(peers, owners, request):
             require(peer.ask({"op": "release"}) == {"released": True})
 
 
+@classified("capture-verify", "integrity")
 def run_capture(peers, source, review, scope_bytes, pins, terminal_bytes, directory, *, capture=False):
     # Live source locks remain held; NO SQL lock exists during file streaming,
     # controller restore, hashing or filesystem publication.
@@ -433,31 +521,54 @@ def run_capture(peers, source, review, scope_bytes, pins, terminal_bytes, direct
 
 # Bootstrap loads only the fixed reviewed files in memory. In particular no
 # helper or pycache file is installed on HZ. The first line is hash-bound.
-BOOT = r'''import base64,hashlib,json,os,sys,types
+BOOT = r'''import base64,hashlib,json,os,signal,sys,time,types
 sys.dont_write_bytecode=True
+mods={};stage='host-bootstrap';reason='packet-invalid'
+def emit(value):
+ try:os.write(1,(json.dumps(value,sort_keys=True,separators=(',',':'))+'\n').encode('ascii'))
+ except BaseException:pass
 def exact(n):
  out=bytearray()
  while len(out)<n:
   part=os.read(0,min(65536,n-len(out)))
-  if not part:raise SystemExit(1)
+  if not part:raise ValueError()
   out.extend(part)
  return bytes(out)
-n=int.from_bytes(exact(4),'big')
-if not 0<n<=2097152:raise SystemExit(1)
-line=exact(n)
-if not line.endswith(b'\n') or hashlib.sha256(line).hexdigest()!=sys.argv[1]:raise SystemExit(1)
 try:
- p=json.loads(line);mods={};engine=sys.argv[2] in ('engine-source','engine-probe','engine-cloud')
+ signal.signal(signal.SIGALRM,lambda *_:(_ for _ in ()).throw(TimeoutError()));signal.alarm(1800)
+ role=sys.argv[2]
+ if role not in ('owner-hz','owner-hub','source','cloud','engine-source','engine-probe','engine-cloud'):raise ValueError()
+ engine=role in ('engine-source','engine-probe','engine-cloud');stage='engine-bootstrap' if engine else 'host-bootstrap'
+ n=int.from_bytes(exact(4),'big')
+ if not 0<n<=2097152:raise ValueError()
+ line=exact(n)
+ if not line.endswith(b'\n') or hashlib.sha256(line).hexdigest()!=sys.argv[1]:raise ValueError()
+ p=json.loads(line)
+ reason='deadline'
+ if type(p.get('deadlineAt')) is not int or not 0<p['deadlineAt']/1000-time.time()<=1800:raise ValueError()
  for name in ('host','base','raw','source','driver'):
+  reason='integrity'
   body=base64.b64decode(p['package']['sources'][name],validate=True)
   if hashlib.sha256(body).hexdigest()!=p['package']['hashes'][name]:raise ValueError()
   if not engine and name in ('base','raw','source'):continue
+  reason='runtime-unavailable'
   m=types.ModuleType('_pinned_'+name);m.__file__='/raw-private/'+name+'.py'
   if name=='raw':m._pinned_raw_contract=mods['base']
   if name=='driver':m._pinned_modules=mods
-  exec(compile(body,m.__file__,'exec'),m.__dict__);mods[name]=m
- mods['driver'].remote_main(sys.argv[2],p)
-except BaseException:raise SystemExit(1) from None
+  mods[name]=m;sys.modules[m.__name__]=m
+  exec(compile(body,m.__file__,'exec'),m.__dict__)
+ emit(mods['driver'].ready(role,'bootstrap'))
+ stage='engine-runtime' if engine else 'host-runtime';reason='runtime-unavailable'
+ mods['driver'].remote_main(role,p)
+except BaseException as error:
+ driver=mods.get('driver')
+ if driver is not None and hasattr(driver,'OperatorFailure') and isinstance(error,driver.OperatorFailure):value=error.frame()
+ else:
+  if isinstance(error,ImportError):reason='dependency-missing'
+  elif isinstance(error,TimeoutError):reason='deadline'
+  value={'error':'raw-preservation-error-v1','phase':stage,'reason':reason}
+ emit(value);raise SystemExit(1) from None
+finally:signal.alarm(0)
 '''
 
 
@@ -472,27 +583,41 @@ class Remote:
         require(len(boot) <= BOOT_LIMIT)
         argv = [*host.SSH, servers[side]["alias"], shlex.join(["python3", "-IB", "-c", BOOT, digest(boot), role])]
         self.context = host.child(argv)
-        self.process = self.context.__enter__()
-        host.write_bytes(self.process.stdin, len(boot).to_bytes(4, "big") + boot, self.deadline)
+        with phase("host-bootstrap", "child-start", self.deadline):
+            self.process = self.context.__enter__()
+        try:
+            with phase("host-bootstrap", "protocol", self.deadline):
+                host.write_bytes(self.process.stdin, len(boot).to_bytes(4, "big") + boot, self.deadline)
+                require(frame_read(self.process.stdout, self.deadline, 1024) == ready(role, "bootstrap"))
+                require(frame_read(self.process.stdout, self.deadline, 1024) == ready(role, "runtime"))
+        except BaseException:
+            self.close()
+            raise
     def ask(self, value):
-        frame_send(self.process.stdin, value, self.deadline)
-        result = frame_read(self.process.stdout, self.deadline)
-        if value["op"] in {"finish", "close", "restore"}:
-            self.finish()
-        return result
+        name = {"inspect": "owner-check", "lock": "owner-recheck", "release": "owner-recheck", "close": "owner-runtime",
+                "open": "source-open", "inventory": "source-inventory", "check": "source-check", "finish": "source-finalize",
+                "restore": "cloud-restore"}.get(value["op"], "host-runtime")
+        with phase(name, "protocol", self.deadline):
+            frame_send(self.process.stdin, value, self.deadline)
+            result = frame_read(self.process.stdout, self.deadline)
+            if value["op"] in {"finish", "close", "restore"}:
+                self.finish()
+            return result
     def capture(self, inventory, pin, output, *, stream_bytes):
-        frame_send(self.process.stdin, {"op": "stream", "inventory": inventory, "inventorySha256": pin}, self.deadline)
-        return receive_capture(self.process.stdout, output, stream_bytes, self.deadline)
+        with phase("source-capture", "protocol", self.deadline):
+            frame_send(self.process.stdin, {"op": "stream", "inventory": inventory, "inventorySha256": pin}, self.deadline)
+            return receive_capture(self.process.stdout, output, stream_bytes, self.deadline)
     def send_archive(self, request, path, size):
-        frame_send(self.process.stdin, request, self.deadline)
-        require(frame_read(self.process.stdout, self.deadline) == {"ready": True})
-        path = Path(path)
-        with raw.directory(path.parent, private=True) as parent, raw.base._regular(parent, path.name, size) as (fd, _):
-            with os.fdopen(os.dup(fd), "rb") as source:
-                transfer(source, self.process.stdin, size, self.deadline)
-        result = frame_read(self.process.stdout, self.deadline)
-        self.finish()
-        return result
+        with phase("cloud-copy", "protocol", self.deadline):
+            frame_send(self.process.stdin, request, self.deadline)
+            require(frame_read(self.process.stdout, self.deadline) == {"ready": True})
+            path = Path(path)
+            with raw.directory(path.parent, private=True) as parent, raw.base._regular(parent, path.name, size) as (fd, _):
+                with os.fdopen(os.dup(fd), "rb") as source:
+                    transfer(source, self.process.stdin, size, self.deadline)
+            result = frame_read(self.process.stdout, self.deadline)
+            self.finish()
+            return result
     def finish(self):
         require(not READ_AHEAD.get(self.process.stdout))
         host.finish(self.process, self.deadline)
@@ -513,9 +638,11 @@ def endpoint(role, package, servers, deadline):
         peer.close()
 
 
+@classified("engine-runtime", "runtime-mismatch")
 def engine_runtime(package, side):
     import importlib.util
     import importlib.metadata
+    import zlib
     expected = package["runtimes"][side]["engineHashes"]
     require(set(expected) == set(ENGINE))
     actual = {}
@@ -542,9 +669,19 @@ def engine_argv(container, boot, role):
     return ["docker", "exec", "-i", "-w", "/", container, "python", "-IB", "-c", BOOT, digest(packet), role], len(packet).to_bytes(4, "big") + packet
 
 
+def start_engine(process, packet, role, deadline):
+    with phase("engine-bootstrap", "protocol", deadline):
+        host.write_bytes(process.stdin, packet, deadline)
+        require(frame_read(process.stdout, deadline, 1024) == ready(role, "bootstrap"))
+    with phase("engine-runtime", "protocol", deadline):
+        require(frame_read(process.stdout, deadline, 1024) == ready(role, "runtime"))
+
+
+@classified("source-open", "not-eligible")
 def source_engine(boot):
     require(Path.cwd() == Path("/") and not Path("/.env").exists())
     runtime = engine_runtime(boot["package"], "hz")
+    frame_send(sys.stdout.buffer, ready("engine-source", "runtime"), host.Deadline(boot["deadlineAt"]))
     first = frame_read(sys.stdin.buffer, host.Deadline(boot["deadlineAt"]))
     scope_bytes = base64.b64decode(first["scope"], validate=True)
     pins = first["pins"]
@@ -566,14 +703,16 @@ def source_engine(boot):
             request = frame_read(sys.stdin.buffer, deadline)
             op = request["op"]
             if op == "inventory":
-                original = raw.inspect_source(root, scope_bytes, pins=pins, authority=authority)
+                with phase("source-inventory", "not-eligible", deadline):
+                    original = raw.inspect_source(root, scope_bytes, pins=pins, authority=authority)
                 frame_send(sys.stdout.buffer, {"inventory": base64.b64encode(original).decode(), "inventorySha256": digest(original)}, deadline)
             elif op == "stream":
                 inventory = base64.b64decode(request["inventory"], validate=True)
                 require(original == inventory and digest(inventory) == request["inventorySha256"])
                 frame_send(sys.stdout.buffer, capture_header(raw.stream_size(scope_bytes, inventory)), deadline)
-                result = raw.stream_capture(root, scope_bytes, inventory, CaptureOutput(sys.stdout.buffer, deadline), pins=pins,
-                    inventory_sha256=digest(inventory), authority=authority)
+                with phase("source-capture", "integrity", deadline):
+                    result = raw.stream_capture(root, scope_bytes, inventory, CaptureOutput(sys.stdout.buffer, deadline), pins=pins,
+                        inventory_sha256=digest(inventory), authority=authority)
                 frame_send(sys.stdout.buffer, {"complete": result}, deadline)
             else:
                 require(op in {"check", "finish"} and original is not None)
@@ -588,16 +727,18 @@ def source_engine(boot):
     frame_send(sys.stdout.buffer, {"released": True, "source": source}, deadline)
 
 
+@classified("host-runtime", "runtime-mismatch")
 def source_host(boot):
     deadline = host.Deadline(boot["deadlineAt"])
     server = boot["servers"]["hz"]
     with host.deployment_lock():
         topology = host.containers(server["project"], ("worker", "api", "sweeper", "node-api"), deadline)
         deployed = marker(server)
+        frame_send(sys.stdout.buffer, ready("source", "runtime"), deadline)
         first = frame_read(sys.stdin.buffer, deadline)
         argv, packet = engine_argv(topology["worker"]["id"], boot, "engine-source")
         with host.child(argv) as process:
-            host.write_bytes(process.stdin, packet, deadline)
+            start_engine(process, packet, "engine-source", deadline)
             frame_send(process.stdin, first, deadline)
             opened = frame_read(process.stdout, deadline)
             # The API reader must see the same volume/job and original locks.
@@ -607,7 +748,12 @@ def source_host(boot):
             job = decode(scope_body)["binding"]["engineJobId"]
             require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", job))
             probe = {"job": job}
-            api = decode(host.command(argv_api, packet_api + host.canonical(probe) + b"\n", deadline=deadline, limit=BOOT_LIMIT))
+            with host.child(argv_api) as api_process:
+                start_engine(api_process, packet_api, "engine-probe", deadline)
+                frame_send(api_process.stdin, probe, deadline)
+                api = frame_read(api_process.stdout, deadline, BOOT_LIMIT)
+                require(not READ_AHEAD.get(api_process.stdout))
+                host.finish(api_process, deadline)
             worker_volume = opened["native"]["volume"]
             require(all(api["volume"][name][key] == worker_volume[name][key]
                         for name in ("data", "jobs", "job", ".execute.lock", ".publication.lock") for key in ("device", "inode")))
@@ -647,6 +793,7 @@ def remote_main(role, boot):
             source_engine(boot)
         elif role == "engine-probe":
             runtime = engine_runtime(boot["package"], "hz")
+            frame_send(sys.stdout.buffer, ready(role, "runtime"), deadline)
             job = frame_read(sys.stdin.buffer, deadline)["job"]
             volume = host.volume_identity(job)
             names = {"execute": ".execute.lock", "publication": ".publication.lock"}
@@ -677,21 +824,27 @@ async function take(n){let out=[],size=0;while(size<n){const part=process.stdin.
  if(part===null){if(process.stdin.readableEnded)throw Error();await once(process.stdin,'readable');continue;}
  out.push(part);size+=part.length;}return Buffer.concat(out,size);}
 let timer=setTimeout(()=>process.exit(1),1800000), client, frames;
+let phase='owner-runtime',reason='runtime-unavailable';
 try {
  const n=(await take(4)).readUInt32BE();need(n>0&&n<=2097152);const bytes=await take(n);
  need(sha(bytes)===process.argv[1]);const boot=JSON.parse(bytes.toString('utf8'));
+ need(process.cwd()==='/app/apps/sweeper'&&realpathSync(process.cwd())===process.cwd());
  for(const name of ['frames','owner'])need(sha(Buffer.from(boot.sources[name],'base64'))===boot.hashes[name]);
  const protocol=await import('data:text/javascript;base64,'+boot.sources.frames);
  const owner=await import('data:text/javascript;base64,'+boot.sources.owner);
  frames=new protocol.PrivateFrames(process.stdin,process.stdout,boot.deadlineAt);
+ reason='runtime-mismatch';
  const actual={};
  for(const [path,pin] of Object.entries(boot.nodeHashes)){
-  need(/^(packages\/(db|core|engine-client)\/src\/[A-Za-z0-9_./-]+\.ts|(?:packages\/(db|core|engine-client)|apps\/sweeper)\/package\.json|pnpm-lock\.yaml|package\.json)$/.test(path)&&!path.split('/').includes('..'));
+  need(/^(packages\/(db|core|engine-client)\/src\/[A-Za-z0-9_./-]+\.ts|(?:packages\/(db|core|engine-client)|apps\/sweeper)\/package\.json|apps\/sweeper\/tsconfig\.json|tsconfig\.base\.json|pnpm-lock\.yaml|package\.json)$/.test(path)&&!path.split('/').includes('..'));
   const file='/app/'+path;need(realpathSync(file)===file&&lstatSync(file).isFile());actual[path]=sha(readFileSync(file));need(actual[path]===pin);
  }
- need(Object.hasOwn(actual,'pnpm-lock.yaml')&&Object.hasOwn(actual,'packages/db/src/progressive-remote-execution.ts')
+ need(process.env.TSX_TSCONFIG_PATH==='/app/apps/sweeper/tsconfig.json'
+  &&Object.hasOwn(actual,'tsconfig.base.json')&&Object.hasOwn(actual,'apps/sweeper/tsconfig.json')
+  &&Object.hasOwn(actual,'pnpm-lock.yaml')&&Object.hasOwn(actual,'packages/db/src/progressive-remote-execution.ts')
   &&Object.hasOwn(actual,'packages/db/src/progressive-remote-report.ts')&&Object.hasOwn(actual,'packages/db/src/registered-worker-archive-owner.ts'));
  const dbRequire=createRequire('/app/packages/db/package.json'),appRequire=createRequire('/app/apps/sweeper/package.json');
+ reason='dependency-missing';
  const deps={sql:appRequire('drizzle-orm').sql,
   verifyProgressiveRemoteExecution:dbRequire('./src/progressive-remote-execution.ts').verifyProgressiveRemoteExecution,
   validateProgressiveRemoteReport:dbRequire('./src/progressive-remote-report.ts').validateProgressiveRemoteReport,
@@ -699,7 +852,13 @@ try {
   progressiveReportedPointSources:dbRequire('./src/progressive-remote-report.ts').progressiveReportedPointSources,
   registeredWorkerArchiveOwner:dbRequire('./src/registered-worker-archive-owner.ts').registeredWorkerArchiveOwner};
  const entries={};for(const name of ['postgres','drizzle-orm/postgres-js'])entries[name]=sha(readFileSync(dbRequire.resolve(name)));
+ const loader=realpathSync(appRequire.resolve('tsx'));need(loader.startsWith('/app/')&&lstatSync(loader).isFile());
+ entries.tsx=sha(readFileSync(loader));entries.tsxManifest=sha(readFileSync(appRequire.resolve('tsx/package.json')));
+ const loaderVersion=appRequire('tsx/package.json').version;
+ need(typeof loaderVersion==='string'&&readFileSync('/app/pnpm-lock.yaml','utf8').includes('\n  tsx@'+loaderVersion+':\n'));
+ entries.tsxVersion=loaderVersion;
  const runtime=sha(Buffer.from(protocol.canonical({sources:actual,entries,binary:sha(readFileSync(process.execPath)),versions:process.versions},2097152)));
+ reason='runtime-mismatch';
  need((process.env.AIRFOILFOAM_DEPLOYMENT_ROLE??'hub')===(boot.role==='hz'?'remote-solver':'hub'));
  client=dbRequire('postgres')(process.env.DATABASE_URL,{max:1,onnotice:()=>{},connection:{application_name:'raw_forensic_owner',statement_timeout:'5s',lock_timeout:'50ms',idle_in_transaction_session_timeout:'5s'}});
  const db=dbRequire('drizzle-orm/postgres-js').drizzle(client);
@@ -708,6 +867,7 @@ try {
  await frames.send({ready:true});
  while(true){
   const request=await frames.next(boot.maxFrame);
+  phase=request.op==='lock'?'owner-recheck':request.op==='binding'?'cloud-binding':'owner-check';reason='not-eligible';
   need(['inspect','lock','binding','close'].includes(request.op));
   if(request.op==='close'){await frames.send({closed:true});break;}
   if(request.op==='binding'){need(boot.role==='hub');await frames.send(await db.transaction(tx=>owner.cloudBinding(tx,
@@ -720,7 +880,14 @@ try {
     const release=frames.next();release.catch(()=>{});await frames.send(value,boot.maxFrame);
     need((await release).op==='release');return true;},deps);await frames.send({released:true});}
  }
-} catch {process.exitCode=1;}
+} catch(error) {
+ if(['MODULE_NOT_FOUND','ERR_MODULE_NOT_FOUND'].includes(error?.code))reason='dependency-missing';
+ else if(['55P03','40001'].includes(error?.code??error?.cause?.code))reason='busy';
+ else if(['57014','25P03'].includes(error?.code??error?.cause?.code))reason='deadline';
+ const safe={error:'raw-preservation-error-v1',phase,reason};
+ try {if(frames&&!frames.failed)await frames.send(safe,1024);else process.stdout.write(JSON.stringify(safe)+'\n');}catch{}
+ process.exitCode=1;
+}
 finally {clearTimeout(timer);frames?.close();if(client)await client.end({timeout:2});process.stdin.destroy();}
 '''
 
@@ -737,7 +904,8 @@ def owner_channel(boot, side):
                  "databaseName": server["databaseName"], "deadlineAt": boot["deadlineAt"], "maxFrame": MAX_FRAME}
     packet = host.canonical(node_boot) + b"\n"
     require(len(packet) <= BOOT_LIMIT)
-    argv = ["docker", "exec", "-i", "-w", "/", "-e", "TSX_DISABLE_CACHE=1", "-e", "NODE_DISABLE_COMPILE_CACHE=1",
+    argv = ["docker", "exec", "-i", "-w", NODE_CWD, "-e", "TSX_DISABLE_CACHE=1", "-e", "NODE_DISABLE_COMPILE_CACHE=1",
+            "-e", "TSX_TSCONFIG_PATH=/app/apps/sweeper/tsconfig.json",
             topology["sweeper"]["id"], "node", "--import", "tsx", "--input-type=module", "-e", NODE_BOOT, digest(packet)]
     with host.child(argv) as process:
         host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
@@ -758,9 +926,11 @@ def owner_channel(boot, side):
         host.finish(process, deadline)
 
 
+@classified("owner-runtime", "runtime-mismatch")
 def owner_host(role, boot):
     deadline = host.Deadline(boot["deadlineAt"])
     with owner_channel(boot, "hz" if role == "owner-hz" else "hub") as ask:
+        frame_send(sys.stdout.buffer, ready(role, "runtime"), deadline)
         while True:
             request = frame_read(sys.stdin.buffer, deadline)
             response = ask(request)
@@ -804,11 +974,13 @@ def cloud_binding(server, work):
     require(credentials.service_account_email == server["account"])
 
 
+@classified("cloud-copy", "integrity")
 def cloud_engine(boot):
     import tempfile
     require(Path.cwd() == Path("/") and not Path("/.env").exists())
     runtime = engine_runtime(boot["package"], "hub")
     deadline = host.Deadline(boot["deadlineAt"])
+    frame_send(sys.stdout.buffer, ready("engine-cloud", "runtime"), deadline)
     request = frame_read(sys.stdin.buffer, deadline)
     require(request["op"] in {"copy", "restore"})
     capture_bytes = base64.b64decode(request["capture"], validate=True)
@@ -898,8 +1070,10 @@ def cloud_engine(boot):
         frame_send(sys.stdout.buffer, result, deadline)
 
 
+@classified("cloud-binding", "not-eligible")
 def cloud_host(boot):
     deadline = host.Deadline(boot["deadlineAt"])
+    frame_send(sys.stdout.buffer, ready("cloud", "runtime"), deadline)
     request = frame_read(sys.stdin.buffer, deadline)
     review = decode(base64.b64decode(request["review"], validate=True))
     scope = review["scope"]
@@ -913,7 +1087,7 @@ def cloud_host(boot):
         before = ask(binding_request)
         argv, packet = engine_argv(topology["worker"]["id"], boot, "engine-cloud")
         with host.child(argv) as process:
-            host.write_bytes(process.stdin, packet, deadline)
+            start_engine(process, packet, "engine-cloud", deadline)
             frame_send(process.stdin, request, deadline)
             if request["op"] == "copy":
                 require(frame_read(process.stdout, deadline) == {"ready": True})
@@ -973,8 +1147,13 @@ def cloud_operation(operation, directory, capture_sha, review_sha, package, serv
     return result
 
 
+class PrivateParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise OperatorFailure("local-input", "input-invalid")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = PrivateParser(description=__doc__)
     parser.add_argument("action", choices=("review", "capture", "copy", "restore"))
     parser.add_argument("--repository", type=Path, required=True)
     parser.add_argument("--tool-revision", required=True)
@@ -990,8 +1169,8 @@ def main(argv=None):
     parser.add_argument("--inventory-sha256")
     parser.add_argument("--capture-sha256")
     parser.add_argument("--cloud-sha256")
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         servers = raw.parsed(read_private(args.servers, args.servers_sha256), args.servers_sha256)
         directory = args.operation_dir.absolute()
         if args.action == "review":
@@ -1032,8 +1211,8 @@ def main(argv=None):
         print(json.dumps({"receipt": name, "sha256": pin,
                           "authorizesRegistration": False, "authorizesCleanup": False}, sort_keys=True))
         return 0
-    except Exception:
-        print(REFUSED, file=sys.stderr)
+    except Exception as error:
+        print(json.dumps(failure(error, "local-input", "input-invalid").frame(), sort_keys=True), file=sys.stderr)
         return 1
 
 

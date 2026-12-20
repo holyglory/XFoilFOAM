@@ -254,9 +254,42 @@ The bundle's `engineSourceSha256` is distinct from a stored solver runtime's
 those scientific provenance fields remain unchanged.
 
 Node runs the actual `/app/packages/{db,core,engine-client}/src` exports in the
-installed sweeper through tsx. Sources, manifests and lockfile are hash-pinned
+installed sweeper through tsx, with working directory pinned to
+`/app/apps/sweeper` and `TSX_TSCONFIG_PATH` fixed to its pinned `tsconfig.json`.
+Starting Node with `--import tsx` from `/` cannot resolve the workspace preload.
+The sweeper tsconfig and its root base config, sources, manifests and lockfile are hash-pinned
 to the Node revision; Node binary/runtime and database-driver entry hashes enter
-the owner proof. The limited `/opt/airfoilfoam-retention` Python environment in
+the owner proof together with the resolved tsx entry, package manifest and exact
+lockfile version. Python remains isolated outside the application directory.
+The limited `/opt/airfoilfoam-retention` Python environment in
 the Node image is not used for raw capture or GCS. Actual Python SDK/package
 versions enter the source/cloud runtime proof; API and worker versions need not
 be equal, but each reviewed identity must remain exact throughout its command.
+
+## Safe failure diagnostics
+
+Host and engine Python bootstraps acknowledge hash-checked module startup before
+the parent writes any request. Runtime readiness is separate: the owner waits
+for the installed Node reader, and nested workers acknowledge their isolated
+runtime before receiving scope/transfer input. Early child failure cannot be
+mistaken for eligibility or successful capture. Module hashes, fixed roles,
+private framing and the established deadline are required at every stage.
+Host Python imports no solver/GCS SDK or zlib; engine imports remain checked.
+
+Failures emit only `error: raw-preservation-error-v1`, a fixed `phase`, and a
+fixed `reason`. Phases identify local input/package, host/engine bootstrap or
+runtime, owner check/recheck, source open/inventory/capture/check/finalize,
+capture verification, cloud binding/copy/restore, or receipt handling. Reasons
+are bounded enums for invalid input/packet, integrity, missing dependency,
+unavailable/mismatched runtime, ineligibility, contention, deadline, child
+start/exit, closed transport, protocol, access, I/O or generic operation failure.
+Unknown or extra diagnostic fields refuse as protocol errors. These are safe
+categories, not underlying exception messages or claims that a retry is safe.
+
+The local CLI prints one bounded JSON diagnostic on stderr and no failure
+payload on stdout. SSH/Docker/Node/Python child stderr remains discarded.
+Provider text, SQL, stack traces, credentials, caller paths, report/source
+contents and request details never pass through these diagnostics. Failed
+startup/eligibility/transfer still grants no receipt, cloud custody, publication
+or cleanup authority. Use a new reviewed operation directory after a failed
+review; do not overwrite partial artifacts or bypass a refusal.
