@@ -73,11 +73,7 @@ export function progressiveDiagnosticStopPendingSql(
     ) END IS TRUE)`;
 }
 
-export function progressiveDeliverySelectionSql(
-  preferActive: boolean,
-  claimToken?: string,
-  hasArchivePointer = false,
-) {
+function pendingDeliveryBindingsSql() {
   // Classify cheap point-level blockers before reading the attempt or expanding report aliases.
   // NULL excludes this binding, false admits the ordinary retry path, and true requires the exact diagnostic proof.
   const needsDiagnostic = sql`CASE
@@ -87,7 +83,7 @@ export function progressiveDeliverySelectionSql(
       '%aborted%','%timeout%','%timed out%','%source is not retained yet%']) THEN false
     WHEN ${closedScopeFailureSql("failure")} AND disposition.material_domain IS DISTINCT FROM false THEN true
     END`;
-  const pointSources = sql`pending_bindings AS MATERIALIZED (
+  return sql`pending_bindings AS MATERIALIZED (
     SELECT p.sim_job_id,p.point_content_signature,b.result_attempt_id,
       failure.sim_job_id IS NOT NULL AS is_retry, ${needsDiagnostic} AS needs_diagnostic
     FROM progressive_worker_delivery_points p
@@ -99,7 +95,23 @@ export function progressiveDeliverySelectionSql(
       AND NOT EXISTS(SELECT FROM progressive_worker_hub_receipts h WHERE (h.sim_job_id,h.point_content_signature)=(p.sim_job_id,p.point_content_signature))
       AND (claim.claim_token IS NULL OR claim.claim_expires_at<=clock_timestamp())
       AND (failure.retry_after IS NULL OR failure.retry_after<=clock_timestamp())
-  ), eligible_bindings AS MATERIALIZED (
+  )`;
+}
+
+// Even an INSERT ... SELECT with no rows locks the claim table against the
+// short retirement fence. Skip that write when every binding is blocked.
+// A positive probe only triggers the full, locked query in a fresh statement.
+export function progressiveDeliveryProbeSql() {
+  return sql`WITH ${pendingDeliveryBindingsSql()}
+    SELECT 1 FROM pending_bindings WHERE needs_diagnostic IS NOT NULL LIMIT 1`;
+}
+
+export function progressiveDeliverySelectionSql(
+  preferActive: boolean,
+  claimToken?: string,
+  hasArchivePointer = false,
+) {
+  const pointSources = sql`${pendingDeliveryBindingsSql()}, eligible_bindings AS MATERIALIZED (
     SELECT b.sim_job_id,b.point_content_signature,b.result_attempt_id,b.is_retry,attempt.aoa_deg
     FROM pending_bindings b JOIN LATERAL (
       SELECT a.* FROM result_attempts a WHERE a.id=b.result_attempt_id OFFSET 0

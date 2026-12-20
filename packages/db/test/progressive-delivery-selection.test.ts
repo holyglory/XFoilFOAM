@@ -10,7 +10,7 @@ import { prepareProgressiveArchiveSelectionIndexes } from "../src/online-partial
 import { deliveryIndexMigration, installDeliveryIndexFixture } from "../test-support/progressive-worker-delivery-index";
 import { previousProgressiveSettlementJobsSql } from "../test-support/progressive-progress-selection-baseline";
 import { reconcileProgressiveRemoteProgress, selectProgressiveRemoteProgressJobs } from "../../../apps/sweeper/src/progressive-remote-progress";
-import { progressiveDeliverySelectionSql } from "../../../apps/sweeper/src/progressive-delivery-selection";
+import { progressiveDeliveryProbeSql, progressiveDeliverySelectionSql } from "../../../apps/sweeper/src/progressive-delivery-selection";
 import {
   progressiveAdmissionReportPressureSql,
   progressiveReportJobsSql,
@@ -2718,8 +2718,12 @@ it("preserves exact eligible deliveries, active priority, fallback and cumulativ
     await transaction.execute(sql`CREATE INDEX fixture_worker_attempt_idx ON progressive_worker_evidence_attempts(result_attempt_id)`);
     await installDeliveryStopFixture(transaction);
     await installDeliveryIndexFixture(transaction);
-    const selected = (active: boolean) =>
-      transaction.execute(progressiveDeliverySelectionSql(active));
+    const selected = async (active: boolean) => {
+      const possible = await transaction.execute(progressiveDeliveryProbeSql());
+      const rows = await transaction.execute(progressiveDeliverySelectionSql(active));
+      if (rows.length) expect(possible).toHaveLength(1);
+      return rows;
+    };
     const expected = (active: boolean) =>
       transaction.execute(sql`
       SELECT source.sim_job_id,source.sequence,source.result_attempt_id,source.point_content_signature,
@@ -2873,8 +2877,10 @@ it("preserves exact eligible deliveries, active priority, fallback and cumulativ
         VALUES(${p.sim_job_id}::uuid,2,md5('alternate-scope-diagnostic')::uuid,${p.point_content_signature})`);
       const [eligible] = await pick();
       expect(eligible).toMatchObject({sim_job_id:p.sim_job_id,sequence:2,point_content_signature:p.point_content_signature});
+      expect(await nested.execute(progressiveDeliveryProbeSql())).toHaveLength(1);
       expect(eligible.result_attempt_id).not.toBe(p.result_attempt_id);
       await nested.execute(sql`DELETE FROM progressive_worker_delivery_diagnostics WHERE result_attempt_id=md5('alternate-scope-diagnostic')::uuid`);
+      expect(await nested.execute(progressiveDeliveryProbeSql())).toHaveLength(1);
       expect((await pick())[0]).toEqual(eligible);
       const claimed = await nested.execute(progressiveDeliverySelectionSql(true,"44444444-4444-4444-8444-444444444444"));
       expect(claimed).toEqual([eligible]);

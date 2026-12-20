@@ -7179,7 +7179,21 @@ describe("remote solver push validation regressions", () => {
             const point = body.results[0];
             if (!point.progressiveArchiveOnly) {
               const calls = fetchMock.mock.calls.length;
-              expect(await deliverNextProgressiveWorkerEvidence(db)).toBe(false);
+              // The first lane has committed a live claim. A competing empty
+              // poll must leave the claims table available for retirement.
+              // An outer transaction makes even an empty INSERT's lock visible.
+              await db.transaction(async (tx) => {
+                await tx.execute(dsql`SET LOCAL statement_timeout='11s'`);
+                expect(await deliverNextProgressiveWorkerEvidence(tx as unknown as DB)).toBe(false);
+                const [poll] = await tx.execute(dsql`
+                  SELECT current_setting('statement_timeout') AS deadline,
+                    bool_or(mode='AccessShareLock') AS inspected,
+                    bool_or(mode='RowExclusiveLock') AS wrote
+                  FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+                    AND relation='progressive_worker_evidence_delivery_claims'::regclass
+                `);
+                expect(poll).toEqual({ deadline: "11s", inspected: true, wrote: false });
+              });
               expect(fetchMock).toHaveBeenCalledTimes(calls);
               blockedEvidenceOverlaps++;
               const canonical = {

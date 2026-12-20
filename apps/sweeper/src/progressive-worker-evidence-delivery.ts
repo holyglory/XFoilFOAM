@@ -22,7 +22,7 @@ import {
 import { sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { assertProgressiveWorkerEvidenceJob } from "./progressive-remote-jobs";
-import { progressiveDeliverySelectionSql, workerEvidenceStorageColumns } from "./progressive-delivery-selection";
+import { progressiveDeliveryProbeSql, progressiveDeliverySelectionSql, workerEvidenceStorageColumns } from "./progressive-delivery-selection";
 import { recordInactiveStoppedPromise } from "./progressive-inactive-promise";
 import {
   progressiveStoppedStorageEligible,
@@ -58,8 +58,11 @@ async function claimNextProgressiveWorkerDelivery(
     `);
     const timeout = Math.min(Number(previous.milliseconds) || DELIVERY_CLAIM_TIMEOUT_MS, DELIVERY_CLAIM_TIMEOUT_MS);
     await connection.execute(sql`SELECT set_config('statement_timeout', ${`${timeout}ms`}, true)`);
-    const columns = await workerEvidenceStorageColumns(connection);
-    const rows = await connection.execute(progressiveDeliverySelectionSql(preferActive, claimToken, columns.attempts));
+    const [possible] = await connection.execute(progressiveDeliveryProbeSql());
+    const columns = possible && await workerEvidenceStorageColumns(connection);
+    const rows = columns
+      ? await connection.execute(progressiveDeliverySelectionSql(preferActive, claimToken, columns.attempts))
+      : [];
     // Successful nested calls must restore their caller's setting. A failure
     // rolls back this transaction/savepoint, including its local GUC and claim.
     await connection.execute(sql`SELECT set_config('statement_timeout', ${String(previous.value)}, true)`);
