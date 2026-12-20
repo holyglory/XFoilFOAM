@@ -948,6 +948,27 @@ it.each(["source", "keys"] as const)("gives named skipped snapshots a bounded tu
     const [stop] = await pick(false);
     expect(stop).toMatchObject({ sequence: "63" });
     expect(stop.sim_job_id).not.toBe(identity.executionId);
+
+    // Put an active terminal report below the newest-256 window. Both the
+    // active branch and the named-prior branch must find it through the
+    // per-owner terminal lookup before considering recent keys or the prior.
+    const [liveStop] = await db.execute(sql`SELECT id FROM priority_jobs WHERE variant='live-stop'`);
+    await db.execute(sql`DELETE FROM progressive_worker_evidence_receipts WHERE sim_job_id=${liveStop.id}::uuid`);
+    await db.execute(sql`DELETE FROM progressive_worker_reports WHERE sim_job_id=${liveStop.id}::uuid`);
+    await db.execute(sql`INSERT INTO progressive_worker_reports
+      (sim_job_id,sequence,acknowledged_at,assignment_signature,report,stopped_engine_job_id,created_at)
+      SELECT ${liveStop.id}::uuid,n,clock_timestamp(),repeat('a',64),'{"result":{}}'::jsonb,
+        CASE WHEN n=1 THEN ${liveStop.id}::text END,
+        timestamptz '2025-01-01T00:00:00Z'+n*interval '1 second'
+      FROM generate_series(1,300)n`);
+    await db.execute(sql`INSERT INTO progressive_worker_evidence_receipts
+      SELECT ${liveStop.id}::uuid,n FROM generate_series(2,300)n`);
+    for (const [preferActive, selected] of [[true, liveStop.id], [false, liveStop.id]] as const) {
+      const [terminal] = await db.execute(
+        progressiveStagingSelectionSql(preferActive, preferActive ? undefined : hint),
+      );
+      expect(terminal).toMatchObject({sim_job_id:selected,sequence:"1"});
+    }
   });
 });
 

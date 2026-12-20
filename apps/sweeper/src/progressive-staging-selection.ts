@@ -227,20 +227,26 @@ export function progressiveStagingSelectionSql(
     FROM settings JOIN sync_sweep_promises promise ON ${registeredPromise}
     WHERE ${enabled} AND ${livePromise}`;
   const activeJobs = sql`SELECT job.id FROM active_promises promise
-    JOIN sim_jobs job ON job.request_payload->>'syncPromiseId' = promise.id::text
-    WHERE ${workerAt(sql`promise.upstream_base_url`)} AND ${leaseAvailable}`;
+    CROSS JOIN LATERAL (
+      SELECT job.id FROM sim_jobs job
+      WHERE job.request_payload->>'syncPromiseId' = promise.id::text
+        AND ${workerAt(sql`promise.upstream_base_url`)} AND ${leaseAvailable}
+      OFFSET 0
+    ) job`;
+  const activeTerminal = sql`SELECT found.sim_job_id,found.sequence,found.created_at
+    FROM active_jobs job CROSS JOIN LATERAL (
+      SELECT report.sim_job_id,report.sequence,report.created_at FROM ${candidates} report
+      ${failures} WHERE report.sim_job_id=job.id
+        AND report.stopped_engine_job_id IS NOT DISTINCT FROM job.id::text
+        AND ${outstanding}
+      ORDER BY report.created_at DESC,report.sequence DESC LIMIT 1
+    ) found
+    ORDER BY found.created_at DESC,found.sim_job_id DESC,found.sequence DESC LIMIT 1`;
   if (!preferActive && prior) {
     const noPriority = sql`NOT EXISTS (SELECT 1 FROM active_terminal) AND NOT EXISTS (SELECT 1 FROM prior)`;
     return sql`WITH settings AS MATERIALIZED (${settings}),
       active_promises AS MATERIALIZED (${activePromises}), active_jobs AS MATERIALIZED (${activeJobs}),
-      active_terminal AS MATERIALIZED (
-        SELECT found.* FROM active_jobs job CROSS JOIN LATERAL (
-          SELECT report.sim_job_id,report.sequence,report.created_at FROM ${candidates} report
-          ${failures} WHERE report.sim_job_id=job.id AND report.stopped_engine_job_id=job.id::text
-            AND ${outstanding}
-          ORDER BY report.created_at DESC,report.sequence DESC LIMIT 1
-        ) found ORDER BY found.created_at DESC,found.sim_job_id DESC,found.sequence DESC LIMIT 1
-      ),
+      active_terminal AS MATERIALIZED (${activeTerminal}),
       owner AS MATERIALIZED (${priorPromiseStagingOwnerSql(prior, prior)}),
       prior AS MATERIALIZED (
         SELECT pending.* FROM owner CROSS JOIN LATERAL (${priorPromiseStagingCandidateSql(prior)}) pending
@@ -273,10 +279,10 @@ export function progressiveStagingSelectionSql(
     ) found
     ORDER BY found.created_at DESC, found.sim_job_id DESC, found.sequence DESC LIMIT 1`;
   return sql`WITH settings AS MATERIALIZED (${settings}),
-    active_terminal AS MATERIALIZED (${report(true, true)}),
+    active_promises AS MATERIALIZED (${activePromises}), active_jobs AS MATERIALIZED (${activeJobs}),
+    active_terminal AS MATERIALIZED (${activeTerminal}),
     recent_keys AS MATERIALIZED (${recentKeys}),
     active_recent AS MATERIALIZED (${report(true, false, sql`recent_keys`)}),
-    active_promises AS MATERIALIZED (${activePromises}), active_jobs AS MATERIALIZED (${activeJobs}),
     active_by_owner AS MATERIALIZED (${perOwner}),
     active AS MATERIALIZED (
       SELECT * FROM active_terminal

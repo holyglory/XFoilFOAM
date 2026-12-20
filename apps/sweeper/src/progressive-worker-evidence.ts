@@ -358,12 +358,17 @@ export async function stageNextProgressiveWorkerEvidence(
       if (hooks.signal?.aborted) return undefined;
       if (!(await hasRegisteredWorkerJob(db))) return undefined;
       const prior = hooks.priorStaging?.next(preferActive);
-      const [selected] = await db.execute(sql`
-        SELECT pick.*,j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL AS closed_history,
-          r.archived_at IS NOT NULL AS cold_history
-        FROM (${progressiveStagingSelectionSql(preferActive, prior)}) pick
-        JOIN public.sim_jobs j ON j.id=pick.sim_job_id
-        JOIN public.progressive_worker_reports r ON r.sim_job_id=pick.sim_job_id AND r.sequence=pick.sequence`);
+      // Keep planner tuning local to this selector-only read transaction. The
+      // subsequent claim and upload paths use their own transactions/settings.
+      const [selected] = await db.transaction(async (selector) => {
+        await selector.execute(sql`SET LOCAL jit = off`);
+        return selector.execute(sql`
+          SELECT pick.*,j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL AS closed_history,
+            r.archived_at IS NOT NULL AS cold_history
+          FROM (${progressiveStagingSelectionSql(preferActive, prior)}) pick
+          JOIN public.sim_jobs j ON j.id=pick.sim_job_id
+          JOIN public.progressive_worker_reports r ON r.sim_job_id=pick.sim_job_id AND r.sequence=pick.sequence`);
+      });
       if (!selected) return undefined;
       if (hooks.signal?.aborted) return undefined;
       pending = {
