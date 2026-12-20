@@ -9,9 +9,10 @@ import type { DB } from "@aerodb/db/client";
 import { HistoryOperationError } from "@aerodb/core/point-history-protocol";
 import { getAttemptEvidenceArchive } from "@aerodb/db/attempt-evidence-catalog";
 import { attemptRpc, exactId, packedBytes } from "./hz-attempt-wire";
+import type { ConfirmTrace } from "./hz-attempt-confirmation";
 export { attemptRpc } from "./hz-attempt-wire";
 
-export async function attemptWorkerOperation(db: DB, r: Record<string, any>) {
+export async function attemptWorkerOperation(db: DB, r: Record<string, any>, trace?: ConfirmTrace) {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Unexpected worker role");
   // Load the scientific consumers only on the worker. Each request receives
@@ -158,12 +159,15 @@ export async function attemptWorkerOperation(db: DB, r: Record<string, any>) {
         throw e;
       }
     case "confirm":
+      if (exactId(r.archiveId) !== r.app?.archiveId) throw Error("Confirmation archive differs");
       await confirmHzAttempt(
         db,
         exactId(r.attemptId),
         exactId(r.eventId),
         r.app,
         owner,
+        trace,
+        r.confirmOwnerProtocol === 1 && r.requireTransfers === true && !!owner,
       );
       return { confirmed: true };
     case "restore":
@@ -174,7 +178,8 @@ export async function attemptWorkerOperation(db: DB, r: Record<string, any>) {
         exactId(r.eventId),
         { ...r.identity, verifiedAt: new Date(r.identity.verifiedAt) },
         packedBytes(r.packed),
-        r.pending === true,
+        r.pending === true ? "automatic" :
+          r.pending === false && r.manualRestore === 1 ? "manual" : "legacy",
       );
     case "catalog":
       return getAttemptEvidenceArchive(db, exactId(r.archiveId));
@@ -226,7 +231,7 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  await attemptRpc(async (r) => {
+  await attemptRpc(async (r, trace) => {
     if (["put", "read","read-canonical-source"].includes(r.operation)) return attemptHubOperation(r);
     const write = ["stage", "commit", "confirm", "restore", "replay","canonical-bind","canonical-confirm","canonical-restore"].includes(
       r.operation,
@@ -252,7 +257,7 @@ if (
             readStoredWorkerArchiveText(connection, identity),
         });
       }
-      return await attemptWorkerOperation(client.db, r);
+      return await attemptWorkerOperation(client.db, r, trace);
     } finally {
       await client.sql.end({ timeout: 1 });
     }

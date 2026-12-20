@@ -5,6 +5,7 @@ import type { AttemptEvidenceArchiveIdentity } from "@aerodb/db/attempt-evidence
 import type { AttemptEvidenceFreshVerification } from "@aerodb/db/attempt-evidence-projection";
 import { readAttemptEvidenceCopy } from "./attempt-evidence-archive";
 import { packedBytes } from "./hz-attempt-custody";
+import { isConfirmOwnerBusy } from "./hz-attempt-confirmation";
 import { HistoryOperationError, SETTLED_REPORT_SIZE_LIMIT } from "@aerodb/core/point-history-protocol";
 export interface AttemptRelay {
   worker: (request: Record<string, unknown>, write?: boolean) => Promise<any>;
@@ -57,10 +58,11 @@ export async function migrateHzAttempt(
   restore = false,
   registered?: RegisteredAttemptPin,
   retryOwner?: HzAttemptOwnerRetry,
+  pendingEvent?: string,
 ) {
   try {
     for (let attempt = 1; ; attempt++) {
-      const result = await transferHzAttempt(relay, id, instance, restore, registered, retryOwner);
+      const result = await transferHzAttempt(relay, id, instance, restore, registered, retryOwner, pendingEvent);
       if (!result.deferredOwner) return result;
       retryOwner = result.deferredOwner;
       if (attempt === MAX_ATTEMPT_OWNER_TRIES) return result;
@@ -70,7 +72,7 @@ export async function migrateHzAttempt(
     // Keep an observed owner race pinned across a lost retry/read response.
     // The watch must not restart without the witness and count a limiter as a
     // finished visit. Permanent failures retain their original meaning.
-    if (retryOwner && error instanceof HistoryOperationError && error.retryable)
+    if (retryOwner && error instanceof HistoryOperationError && error.retryable && !isConfirmOwnerBusy(error.operation))
       return { deferredOwner: retryOwner };
     // A report can change representation after selection. The transition
     // restores a committed row before propagating a failed post-read.
@@ -81,10 +83,13 @@ export async function migrateHzAttempt(
   }
 }
 
-async function transferHzAttempt(relay: AttemptRelay, id: string, instance: string, restore: boolean, registered?: RegisteredAttemptPin, retryOwner?: HzAttemptOwnerRetry) {
+async function transferHzAttempt(relay: AttemptRelay, id: string, instance: string, restore: boolean,
+  registered?: RegisteredAttemptPin, retryOwner?: HzAttemptOwnerRetry, pendingEvent?: string) {
   const prep = await relay.worker({ operation: "prepare", attemptId: id,
     ...(retryOwner ? { retryOwnerProof: retryOwner.proof, ownerRetryProtocol: 1 } : {}),
   });
+  if (pendingEvent !== undefined && (prep.cold !== true || prep.eventId !== pendingEvent))
+    throw new HistoryOperationError("attempt_pending_changed", "integrity");
   if (prep.retryOwner !== undefined) return { deferredOwner: ownerRetry(prep.retryOwner, retryOwner?.proof) };
   // A retry never converts a lost source/owner into a successful limited visit.
   if (prep.limited) {
@@ -127,6 +132,7 @@ async function transferHzAttempt(relay: AttemptRelay, id: string, instance: stri
           eventId: prep.eventId,
           ...fresh,
           pending: false,
+          manualRestore: 1,
         },
         true,
       ),
@@ -149,7 +155,7 @@ async function transferHzAttempt(relay: AttemptRelay, id: string, instance: stri
           archiveId: prep.archive.id,
           eventId: prep.eventId,
           ...fresh,
-          pending: false,
+          pending: true,
         },
         true,
       );
@@ -219,7 +225,7 @@ async function transferHzAttempt(relay: AttemptRelay, id: string, instance: stri
     // rechecks ownership, source bytes, selection and job decisions each time.
     for (let attempt = 1; ; attempt++) {
       try {
-        await relay.worker({ operation: "confirm", ...owner, eventId, app }, true);
+        await relay.worker({ operation: "confirm", ...owner, eventId, app, confirmOwnerProtocol: 1 }, true);
         break;
       } catch (error) {
         if (attempt >= 3 || !(error instanceof HistoryOperationError) ||
@@ -237,7 +243,7 @@ async function transferHzAttempt(relay: AttemptRelay, id: string, instance: stri
           ...owner,
           eventId,
           ...fresh,
-          pending: !prep.cold,
+          pending: true,
         },
         true,
       );

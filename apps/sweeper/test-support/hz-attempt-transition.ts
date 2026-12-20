@@ -3,6 +3,8 @@ import { attemptEvidenceStorageMain } from "../src/attempt-evidence-storage-cli"
 import { assertShortProof, measuredFixtureFloor } from "./short-attempt-proof";
 import type { AttemptEvidenceFreshVerification } from "@aerodb/db/attempt-evidence-projection";
 import { checkHzTransferFence, hzAttemptRpcFailure } from "../src/hz-attempt-transfer-fence";
+import type { ConfirmTrace } from "../src/hz-attempt-confirmation";
+import { attemptWireFailure } from "../src/hz-attempt-wire";
 import { analysisContentHash, type ProgressiveRemoteReport } from "@aerodb/db";
 import { replayProgressiveWorkerOutbox, ProgressiveWorkerReplayNeedsFinalReport } from "../src/progressive-worker-outbox-replay";
 import { verifyOriginalCopyJourney } from "./hz-attempt-originals-fixture";
@@ -892,6 +894,125 @@ export async function verifyHzAttemptTransition(
         }
         await expect(replayProgressiveWorkerOutbox(db, input)).rejects.toBeInstanceOf(ProgressiveWorkerReplayNeedsFinalReport);
         expect(await relay.worker({operation:"replay",attemptId:id})).toEqual({replayDisposition:"nonfinal-already-received"});
+        if (!periodic) {
+          // The watcher revisits the already shortened row. A different
+          // connection takes ownership AFTER replay releases the job lock.
+          const other = createClient({max:1});
+          const writer = other.db;
+          const args = ["migrate", ...config, "--id", id, "--include-settled-receipts"];
+          let confirms = 0, replays = 0, restores = 0;
+          const stop = new AbortController();
+          const messages: Record<string,any>[] = [];
+          try {
+            await expect(migrateHzAttempt(relay,id,instance,false,undefined,undefined,randomUUID()))
+              .rejects.toMatchObject({operation:"attempt_pending_changed",category:"integrity",retryable:false});
+            await writer.execute(sql`SET search_path=${sql.identifier(fixture.namespace)},public`);
+            const release = () => writer.execute(sql`UPDATE sim_jobs SET status=${job.status}::sim_job_status,
+              ingest_lease_previous_status=NULL,ingest_lease_token=NULL,ingest_lease_claimed_at=NULL,
+              ingest_lease_expires_at=NULL WHERE id=${input.executionId}::uuid`);
+            const contested: AttemptRelay = {...relay, async worker(request,write) {
+              if (request.operation === "restore") restores++;
+              if (request.operation === "replay") replays++;
+              if (request.operation !== "confirm") return relay.worker(request,write);
+              expect(request).toMatchObject({eventId:pendingEvent,confirmOwnerProtocol:1});
+              expect(replays).toBe(1);
+              if (++confirms === 1) {
+                await writer.execute(sql`UPDATE sim_jobs SET status='ingesting',ingest_lease_previous_status=${job.status}::sim_job_status,
+                  ingest_lease_token=gen_random_uuid(),ingest_lease_claimed_at=clock_timestamp(),
+                  ingest_lease_expires_at=clock_timestamp()+interval '2 minutes' WHERE id=${input.executionId}::uuid`);
+                async function refuse(phase: ConfirmTrace["phase"], r = request) {
+                  const trace: ConfirmTrace = {phase:"request"};
+                  const error = await attemptWorkerOperation(db,r,trace).then(() => null, e => e);
+                  expect(error).toBeInstanceOf(Error);
+                  expect(attemptWireFailure("attempt_confirm",error)).toEqual({
+                    operation:"attempt_confirm",category:"integrity",retryable:false,
+                  });
+                  expect(trace.phase).toBe(phase);
+                }
+                await refuse("scope_missing",{...request,confirmOwnerProtocol:undefined});
+                await refuse("archive",{...request,app:{...(request.app as object),sourceSha256:"0".repeat(64)}});
+                await writer.execute(sql`UPDATE results SET current_result_attempt_id=NULL WHERE current_result_attempt_id=${id}::uuid`);
+                await refuse("selection");
+                await writer.execute(sql`UPDATE results SET current_result_attempt_id=${id}::uuid
+                  WHERE id=(SELECT result_id FROM result_attempts WHERE id=${id}::uuid)`);
+                const [saved] = await writer.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts WHERE result_attempt_id=${id}::uuid`);
+                await writer.execute(sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt||jsonb_build_object('resultId',gen_random_uuid())
+                  WHERE result_attempt_id=${id}::uuid`);
+                await refuse("scope_missing");
+                await writer.execute(sql`UPDATE progressive_worker_hub_receipts SET receipt=${JSON.stringify(saved.receipt)}::jsonb
+                  WHERE result_attempt_id=${id}::uuid`);
+                await writer.execute(sql`UPDATE result_media_repairs SET state='running',claim_expires_at=NULL WHERE result_attempt_id=${id}::uuid`);
+                await refuse("scope_missing");
+                await writer.execute(sql`UPDATE result_media_repairs SET state='blocked' WHERE result_attempt_id=${id}::uuid`);
+                for (const expiry of [sql`NULL`,sql`clock_timestamp()-interval '1 second'`]) {
+                  await writer.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=${expiry} WHERE id=${input.executionId}::uuid`);
+                  await refuse("scope_missing");
+                }
+                await writer.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=clock_timestamp()+interval '2 minutes'
+                  WHERE id=${input.executionId}::uuid`);
+              }
+              const trace: ConfirmTrace = {phase:"request"};
+              try { return await attemptWorkerOperation(db,request,trace); }
+              catch(error) {
+                expect(trace.phase).toBe("owner_proof");
+                expect(attemptWireFailure("attempt_confirm",error)).toEqual({
+                  operation:"attempt_confirm_ingest_active",category:"transport",retryable:true,
+                });
+                throw error;
+              }
+            }};
+            await hzAttemptStorage(["watch",...config,"--include-settled-receipts","--directory",join(root,"pending-owner")],{
+              relay:contested,signal:stop.signal,report(value) {
+                const message = value as Record<string,any>;
+                messages.push(message);
+                if (message.complete && message.activeCustody) stop.abort();
+              },
+            });
+            expect({confirms,restores}).toEqual({confirms:3,restores:0});
+            expect(messages).toContainEqual({pendingReadback:id,event:pendingEvent,operation:"attempt_confirm_ingest_active"});
+            expect(messages.at(-1)).toMatchObject({activeCustody:{pending:1},checkpoint:{complete:true}});
+            await release();
+
+            // Same event, this time a live delivery. A restart can confirm it
+            // before a delayed failure tries to restore the previous snapshot.
+            let winner: Record<string,unknown> | undefined;
+            const racing: AttemptRelay = {...relay, async worker(request,write) {
+              if (request.operation === "confirm") {
+                expect(request.eventId).toBe(pendingEvent);
+                if (!winner) {
+                  winner = request;
+                  await writer.execute(sql`INSERT INTO progressive_worker_evidence_delivery_claims
+                    SELECT sim_job_id,sequence,result_attempt_id,point_content_signature,gen_random_uuid(),clock_timestamp()+interval '2 minutes'
+                    FROM progressive_worker_hub_receipts WHERE result_attempt_id=${id}::uuid`);
+                  try { return await relay.worker(request,write); }
+                  catch (error) {
+                    expect(error).toMatchObject({operation:"attempt_confirm_delivery_active",category:"database_busy",retryable:true});
+                    throw error;
+                  } finally {
+                    await writer.execute(sql`DELETE FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=${input.executionId}::uuid`);
+                  }
+                }
+                throw Error("Permanent confirmation refusal");
+              }
+              if (request.operation === "restore") {
+                restores++;
+                expect(request).toMatchObject({pending:true,eventId:pendingEvent});
+                expect(await attemptWorkerOperation(writer,winner!)).toEqual({confirmed:true});
+                await expect(relay.worker({...request,pending:false},write)).rejects.toThrow("explicit manual restore");
+                const stale = await relay.worker(request,write);
+                expect(stale).toEqual({alreadyConfirmed:true});
+                return stale;
+              }
+              return relay.worker(request,write);
+            }};
+            await expect(hzAttemptStorage(args,{...io,relay:racing})).rejects.toThrow("Permanent confirmation refusal");
+            expect(restores).toBe(1);
+            expect(await relay.worker({operation:"pending",attemptId:id})).toEqual([]);
+            expect((await relay.worker({operation:"prepare",attemptId:id})).eventId).toBe(pendingEvent);
+          } finally {
+            await other.sql.end({timeout:1});
+          }
+        }
       }
       await hzAttemptStorage(["migrate", ...config, "--id", id, "--include-settled-receipts"],
         shortProofJourney ? { ...io,relay:measuredRelay } : io);

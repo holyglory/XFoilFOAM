@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isAttemptRead, type AttemptReadRole } from "./hz-attempt-read-session";
+import { confirmDiagnostic, isConfirmOwnerBusy } from "./hz-attempt-confirmation";
 import {
   HistoryMessages,
   boundedPacked,
@@ -77,7 +78,7 @@ const safeFailureOperation = (value: string) => [
   "ssh", "ssh_target", "response", "read", "send", "message", "deploy_lock", "container_restart",
   "remote_helper", "attempt_read_session_closed", "worker", "hub_history", "api_history_read",
   "worker_transfer_paused", "attempt_read_scope", "attempt_replay_ingest_active", SETTLED_REPORT_SIZE_LIMIT,
-].includes(value) || /^(worker|attempt|original)_(hello|status|scan|bound|one|page|pending|prepare|apply|stage|replay|commit|confirm|restore|science|catalog|inventory|register|registration|owner)(_(lock_timeout|serialization|deadlock))?$/.test(value)
+].includes(value) || isConfirmOwnerBusy(value) || /^(worker|attempt|original)_(hello|status|scan|bound|one|page|pending|prepare|apply|stage|replay|commit|confirm|restore|science|catalog|inventory|register|registration|owner)(_(lock_timeout|serialization|deadlock))?$/.test(value)
   || /^hub_history_(put|read)_transport$/.test(value) ? value : "remote_response";
 const boundedCounter = (value: number) => Math.min(2147483647, Math.max(0, Math.floor(value)));
 const SIGNALS = new Set(["SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL",
@@ -96,6 +97,7 @@ export interface HistoryRpcDiagnostic {
   sessionAgeMs: number;
   idleMs: number | null;
   elapsedMs: number;
+  confirm?: ReturnType<typeof confirmDiagnostic>;
 }
 /** Local controller metadata only. Never retain the exception, request, child
  * command, host, identifier, stderr or provider response in the failure. */
@@ -193,6 +195,7 @@ export class HistorySshEndpoint {
       reused = this.completedMessages > 0,
       acknowledged = this.readSessionAcknowledged;
     let stage: HistoryRpcDiagnostic["stage"] = "send";
+    let confirm: HistoryRpcDiagnostic["confirm"];
     try {
       await this.wire.send({ ...request, id });
       stage = "read";
@@ -212,6 +215,15 @@ export class HistorySshEndpoint {
           throw new HistoryOperationError("response", "integrity");
         const category = response.error.category;
         const operation = String(response.error.operation ?? "worker");
+        if (request.operation === "confirm" && response.confirm)
+          confirm = confirmDiagnostic(response.confirm.phase, response.confirm.sqlstate);
+        if (isConfirmOwnerBusy(operation)) {
+          if (request.operation !== "confirm" || request.confirmOwnerProtocol !== 1 ||
+              category !== "transport" || response.error.retryable !== true ||
+              confirm?.phase !== "owner_proof" || response.confirm.sqlstate !== null)
+            throw new HistoryOperationError("response", "integrity");
+          throw new HistoryOperationError(operation, "database_busy", true);
+        }
         if (category === "input" && operation === SETTLED_REPORT_SIZE_LIMIT && response.error.retryable === false)
           throw new HistoryOperationError(operation, "input");
         if (
@@ -297,6 +309,7 @@ export class HistorySshEndpoint {
         spawnFailed: this.spawnFailed, reused, readSessionAcknowledged: acknowledged,
         completedMessages: this.completedMessages, sessionAgeMs: boundedCounter(started - this.openedAt),
         idleMs: idle, elapsedMs: boundedCounter(performance.now() - started),
+        ...(confirm ? { confirm } : {}),
       }));
     }
   }

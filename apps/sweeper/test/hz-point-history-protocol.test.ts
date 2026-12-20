@@ -207,6 +207,37 @@ it("prints only bounded RPC diagnostics from the actual watch CLI when a real ch
   } finally { await fixture.close(); }
 }, 40_000);
 
+it.each([
+  ["ingest", "attempt_confirm_ingest_active", "database_busy", true, "owner_proof", null],
+  ["delivery", "attempt_confirm_delivery_active", "database_busy", true, "owner_proof", null],
+  ["legacy", "response", "integrity", false, "owner_proof", null],
+  ["wrong-phase", "response", "integrity", false, "scope_changed", null],
+  ["lock", "attempt_confirm_lock_timeout", "database_busy", true, "lock", "55P03"],
+  ["timeout", "attempt_confirm", "integrity", false, "decisions", "57014"],
+  ["private", "attempt_confirm", "integrity", false, "request", null],
+] as const)("bounds %s confirmation evidence across a real worker RPC", async (kind, operation, category, retryable, phase, sqlstate) => {
+  const wire = new URL("../src/hz-attempt-wire.ts", import.meta.url).href;
+  const protocol = new URL("../../../packages/core/src/point-history-protocol.ts", import.meta.url).href;
+  const fixture = await localHistoryChild(`
+    const { attemptRpc } = await import(${JSON.stringify(wire)});
+    const { HistoryOperationError } = await import(${JSON.stringify(protocol)});
+    await attemptRpc(async (r,trace) => {
+      trace.phase=r.kind==="private" ? "SECRET" : ${JSON.stringify(phase)};
+      if (r.kind==="lock" || r.kind==="timeout" || r.kind==="private")
+        throw new Error("SECRET", {cause:{code:${JSON.stringify(sqlstate ?? "SECRET")}}});
+      throw new HistoryOperationError(r.kind==="delivery" ? "attempt_confirm_delivery_active" :
+        "attempt_confirm_ingest_active","database_busy",true);
+    }, "worker");
+  `);
+  const endpoint = new HistorySshEndpoint("fixture-worker","fixture-sweeper","/app/fixture.ts",true,"worker");
+  try {
+    const error = await endpoint.ask({operation:"confirm",kind,attemptId:"SECRET",
+      ...(kind === "legacy" ? {} : {confirmOwnerProtocol:1})}).catch(e => e);
+    expect(error).toMatchObject({operation,category,retryable,rpc:{operation:"confirm",confirm:{phase,sqlstate}}});
+    expect(JSON.stringify(error)).not.toContain("SECRET");
+  } finally { await endpoint.close(); await fixture.close(); }
+});
+
 it("keeps SQL lock and exact ingest-owner retries typed across the history wire without retrying integrity failures", async () => {
   const root = await mkdtemp(join(tmpdir(), "history-replay-wire-"));
   vi.stubEnv("PATH", root + ":" + process.env.PATH);
