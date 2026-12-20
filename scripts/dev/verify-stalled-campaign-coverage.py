@@ -44,6 +44,8 @@ REQUIRED = {
          r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: complete groups and limits$", 1),
         ("registered-targeted-short-work-rechecks",
          r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: claim and dispatch rechecks$", 1),
+        ("registered-targeted-short-work-rho-rechecks",
+         r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: claim and dispatch rechecks \(rho only\)$", 1),
         ("registered-targeted-short-work-races",
          r"^test/campaign-profile-enrollment\.test\.ts (?:progressive CPU admission > )?registered targeted short-work-only: activation races$", 1),
         ("durable-stage-coverage", r"keeps campaign coverage tied to stored predictions and each current target scope", 1),

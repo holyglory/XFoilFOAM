@@ -6422,8 +6422,17 @@ describe("progressive CPU admission", () => {
     }, [32.1799]);
   }, 120_000);
 
-  it.each([false, true, "mixed stopped owners", "missing physical siblings", "missing siblings in full URANS", "RANS labels on a transient request", "retained original contours"] as const)("retains exact stopped failed attempts without canonical publication (prior raw: %s)", async (priorRaw) => {
-    const contours = priorRaw === "retained original contours";
+  // Each contour layout exercises the complete storage, operator, replay and
+  // drift matrix. Give each its own campaign and retain the same case deadline.
+  const stoppedFailedCases = [
+    false, true, "mixed stopped owners", "missing physical siblings", "missing siblings in full URANS",
+    "RANS labels on a transient request", "retained original contours (mixed paths)",
+    "retained original contours", "retained original contours (scaled paths)",
+  ] as const;
+  async function stoppedFailedCase(priorRaw: typeof stoppedFailedCases[number]) {
+    const contours = priorRaw === "retained original contours (mixed paths)" ? "retained-contours"
+      : priorRaw === "retained original contours" ? "retained-original-contours"
+      : priorRaw === "retained original contours (scaled paths)" ? "retained-scaled-contours" : null;
     const mixed = priorRaw === "mixed stopped owners";
     const fullUrans = priorRaw === "missing siblings in full URANS";
     const nonsteady = priorRaw === "RANS labels on a transient request";
@@ -6461,7 +6470,7 @@ describe("progressive CPU admission", () => {
             VALUES (${promiseId}::uuid,${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,${lease.alpha})`);
         const { envelope } = await bindProgressiveRemoteDispatch(db, { simJobId: job.id, solverId, promiseId });
         const { verifyStoppedFailedProgressiveDelivery, verifyPriorRawStoppedProgressiveSettlement, verifyCancelledAcceptedPublication, verifyRetainedAttemptContourDelivery } = await import("./progressive-stopped-failed-delivery-fixture");
-        if (contours) await verifyRetainedAttemptContourDelivery(db, envelope);
+        if (contours) await verifyRetainedAttemptContourDelivery(db, envelope, contours);
         else if (!priorRaw) {
           const { verifyHistoricalRawArchive } = await import("../../../apps/api/test/historical-raw-archive-fixture");
           await verifyHistoricalRawArchive(db, envelope);
@@ -6479,7 +6488,12 @@ describe("progressive CPU admission", () => {
     };
     if (priorRaw && !contours) await verify(true);
     else await ready(() => verify(false), [contours ? 32.18019 : 32.1801]);
-  }, 240_000);
+  }
+  it.each(stoppedFailedCases)(
+    "retains exact stopped failed attempts without canonical publication (prior raw: %s)",
+    isolatedCfdCase(stoppedFailedCase),
+    240_000,
+  );
 
   it("recovers terminal remote material failure ingestion without publishing CFD", async () => {
     await ready(async () => {
@@ -7145,12 +7159,12 @@ describe("progressive CPU admission", () => {
 
   it.each(registeredTargetedShortWorkScenarios)(
     "registered targeted short-work-only: %s",
-    async scenario => {
+    isolatedCfdCase(async (scenario: typeof registeredTargetedShortWorkScenarios[number]) => {
       const run = (scope: Parameters<typeof verifyRegisteredTargetedShortWorkOnly>[1]) =>
         verifyRegisteredTargetedShortWorkOnly(db, scope, targetUrl.toString(), scenario);
       if (scenario === "steady maintenance admissions") await ready(run, [32.1817], 2, 0.85);
       else await ready(run, [166.1817]);
-    },
+    }),
     120_000,
   );
 

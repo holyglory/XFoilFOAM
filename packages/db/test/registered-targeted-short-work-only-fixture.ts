@@ -40,7 +40,8 @@ import {
 const TARGETED = "subsonic-fast-targeted-only-v1" as const;
 const V1 = "subsonic-fast-whole-group-v1" as const;
 export const registeredTargetedShortWorkScenarios = [
-  "signed policy and transitions", "complete groups and limits", "claim and dispatch rechecks", "activation races",
+  "signed policy and transitions", "complete groups and limits", "claim and dispatch rechecks",
+  "claim and dispatch rechecks (rho only)", "activation races",
   "steady maintenance admissions",
 ] as const;
 type Scenario = typeof registeredTargetedShortWorkScenarios[number];
@@ -1157,9 +1158,13 @@ export async function verifyRegisteredTargetedShortWorkOnly(db: DB, scope: Scope
         await rhoOnlySolverFamilies(db, scope, solverId, sourceWorkId, activateFresh);
         break;
       }
+      case "claim and dispatch rechecks (rho only)": {
+        await dispatchRechecks(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activateFresh(connection, policy));
+        break;
+      }
       case "claim and dispatch rechecks": {
         await dispatchRechecks(db, scope, solverId, sourceWorkId, activateFresh);
-        await dispatchRechecks(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activateFresh(connection, policy));
+        // The foreign owner and its peer both use the original targeted policy.
         await rollback(db, async tx => {
           const peer = randomUUID();
           await tx.execute(sql`INSERT INTO registered_remote_solvers
