@@ -3506,6 +3506,33 @@ def test_raw_parallel_deflate_is_bounded_and_independent_of_writes_and_completio
     assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail
 
 
+def test_raw_parallel_gzip_verifies_one_trailer_across_four_gibibytes(tmp_path, monkeypatch):
+    """Cross the incident's first ISIZE wrap without a multi-GiB file or buffer."""
+    import zlib
+    raw = _raw_forensic(tmp_path, monkeypatch).module
+    chunk = bytes(raw.DEFLATE_BLOCK_BYTES)
+    remainder = b"final USTAR record".ljust(10240, b"\0")
+    total = 2**32 + len(remainder)
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    class Sink:
+        decoded = 0
+        trailer = None
+        def write(self, block):
+            output = decoder.decompress(block, len(chunk) + 1)
+            assert not decoder.unconsumed_tail and not decoder.unused_data
+            assert not output or output == (chunk if self.decoded < 2**32 else remainder)
+            self.decoded += len(output)
+            self.trailer = block
+            return len(block)
+    sink = Sink()
+    with raw._gzip_writer(sink, total) as write:
+        for _ in range(2**32 // len(chunk)):
+            write(chunk)
+        write(remainder)
+    assert decoder.eof and sink.decoded == total
+    assert len(sink.trailer) == 8 and int.from_bytes(sink.trailer[4:], "little") == len(remainder)
+
+
 @pytest.mark.parametrize("fault", ["worker", "deadline", "broken-pipe", "short-write"])
 def test_raw_parallel_capture_joins_workers_before_releasing_source_on_failure(tmp_path, monkeypatch, fault):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
@@ -3628,7 +3655,9 @@ def test_raw_compressed_envelope_refuses_corruption_before_cloud_and_on_fresh_re
     p = _raw_forensic(tmp_path, monkeypatch, partial=True, real_links=True)
     if fault in {"concatenated", "truncated", "checksum", "isize", "deflate"}:
         monkeypatch.setattr(p.module, "PARALLEL_GZIP_MIN_BYTES", 1)
-        (p.source / "cases/c12_u34/transient_a3/0.25/p").write_bytes(b"field\n" * 200_000)
+        name = "cases/c12_u34/transient_a3/0.25/p"
+        p.files[name] = b"field\n" * 200_000
+        (p.source / name).write_bytes(p.files[name])
     p = _raw_encode(p, tmp_path)
     payload = p.archive.read_bytes()
     proof = dict(p.proof)
@@ -3683,8 +3712,11 @@ def test_raw_compressed_envelope_refuses_corruption_before_cloud_and_on_fresh_re
         p.module.copy_to_google(bad, p.raw, p.inventory, cloud=cloud, **arguments)
     assert not cloud_calls and not p.client.objects
     receipt = _raw_fake_cloud_envelope(p, bad, proof)
+    before = p.client.downloads
     with pytest.raises(ValueError):
         _raw_restore(p, receipt, tmp_path / "bad-cloud-restore")
+    if fault not in {"stream short", "stream long"}:
+        assert p.client.downloads == before + 2  # Reached the proof and corrupt envelope, past metadata checks.
     assert not (tmp_path / "bad-cloud-restore").exists()
 
 
