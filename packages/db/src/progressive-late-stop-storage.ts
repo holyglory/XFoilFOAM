@@ -16,8 +16,14 @@ const noLiveResultClaims = sql`NOT EXISTS (
     AND result.status IN ('pending','queued','running','stale')
 )`;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const SUB_MILLISECOND_TIMESTAMP = /\.\d{4,6}(?:Z|[+-]\d{2}:\d{2})$/;
+const LEGACY_STOP_OBSERVED_AT_PROJECTION_VERSION = "legacy-js-date-ms-v1" as const;
+type StopObservedAtProjection = "exact" | typeof LEGACY_STOP_OBSERVED_AT_PROJECTION_VERSION;
 
-/** Use PostgreSQL's timestamp precision; Date.parse would hide microsecond drift. */
+/** Use PostgreSQL's timestamp precision; Date.parse would hide microsecond drift.
+ * The only non-exact match is the bounded projection emitted by the former
+ * JS-Date writer. It is derived from the authenticated signed proof, never a
+ * general timestamp tolerance. */
 async function assertStopProofTiming(
   db: DB,
   proof: EngineExecutionStopProof,
@@ -27,13 +33,21 @@ async function assertStopProofTiming(
   if ([proof.observed_at,observedAt,acknowledgedAt].some(value =>
     typeof value !== "string" || !TIMESTAMP.test(value) || !Number.isFinite(Date.parse(value))))
     throw new ProgressiveLateStopStorageRefused("Late-stop storage stop proof or immutable dispatch differs");
+  const legacyObservedAtProjection = SUB_MILLISECOND_TIMESTAMP.test(proof.observed_at)
+    ? sql`${String(observedAt)}::timestamptz=date_trunc('milliseconds',${proof.observed_at}::timestamptz)`
+    : sql`FALSE`;
   const [time] = await db.execute(sql`SELECT
-    ${proof.observed_at}::timestamptz=${String(observedAt)}::timestamptz
-      AND ${String(acknowledgedAt)}::timestamptz>=${String(observedAt)}::timestamptz
-      AND ${String(observedAt)}::timestamptz>'1970-01-01T00:00:00Z'::timestamptz
-      AND ${String(acknowledgedAt)}::timestamptz<=clock_timestamp() AS valid`);
-  if (time?.valid !== true)
+    ${String(observedAt)}::timestamptz=${proof.observed_at}::timestamptz AS exact_observed_at,
+    ${legacyObservedAtProjection} AS legacy_observed_at,
+    ${String(acknowledgedAt)}::timestamptz>=${proof.observed_at}::timestamptz AS acknowledged_after_proof,
+    ${String(observedAt)}::timestamptz>'1970-01-01T00:00:00Z'::timestamptz
+      AND ${String(acknowledgedAt)}::timestamptz<=clock_timestamp() AS valid_clock`);
+  const projection: StopObservedAtProjection | null =
+    time?.exact_observed_at === true ? "exact" :
+      time?.legacy_observed_at === true ? LEGACY_STOP_OBSERVED_AT_PROJECTION_VERSION : null;
+  if (projection === null || time?.acknowledged_after_proof !== true || time?.valid_clock !== true)
     throw new ProgressiveLateStopStorageRefused("Late-stop storage stop proof or immutable dispatch differs");
+  return projection;
 }
 
 /** Prepare the signed terminal body before taking write locks. The returned
@@ -85,13 +99,13 @@ export async function prepareProgressiveStoppedStorageProofGuard(
       canonicalAnalysisJson(payload.engineRequest) !== canonicalAnalysisJson(envelope.request) ||
       canonicalAnalysisJson(payload.progressive) !== canonicalAnalysisJson(envelope.scope))
     throw new ProgressiveLateStopStorageRefused("Late-stop storage stop proof or immutable dispatch differs");
-  await assertStopProofTiming(db,proof,owner.observed_at,owner.acknowledged_at);
   const final = validateProgressiveRemoteReport(
     await resolveStoredProgressiveReport(db,"remote",owner,envelope.scope.executionId),envelope);
   if (final.contentSignature !== owner.content_signature || final.report.sequence !== Number(owner.sequence) ||
       !isFinalProgressiveRemoteReport(final.report) || !final.report.stopProof ||
       analysisContentHash(final.report.stopProof) !== owner.proof_signature)
     throw new ProgressiveLateStopStorageRefused("Late-stop final hub report and acknowledged stop are not paired");
+  await assertStopProofTiming(db,proof,owner.observed_at,owner.acknowledged_at);
   const signature = analysisContentHash({...owner,report:null});
   return async (connection: DB) => {
     const [current] = await connection.execute(ownerQuery(false));
@@ -171,7 +185,6 @@ export async function readProgressiveLateStopStorageInspection(
       canonicalAnalysisJson(payload.engineRequest) !== canonicalAnalysisJson(envelope.request) ||
       canonicalAnalysisJson(payload.progressive) !== canonicalAnalysisJson(envelope.scope))
     throw new ProgressiveLateStopStorageRefused("Late-stop storage stop proof or immutable dispatch differs");
-  await assertStopProofTiming(db,proof,owner.observed_at,owner.acknowledged_at);
   const finalSequence = Number(owner.sequence);
   if (sequences.some(sequence => sequence > finalSequence))
     throw new ProgressiveLateStopStorageRefused("Late-stop failed source is later than the final report");
@@ -197,6 +210,7 @@ export async function readProgressiveLateStopStorageInspection(
       throw new ProgressiveLateStopStorageRefused("Late-stop final hub report and acknowledged stop are not paired");
     reports.push({ sequence:Number(row.sequence),reportContentSignature:String(row.content_signature) });
   }
+  await assertStopProofTiming(db,proof,owner.observed_at,owner.acknowledged_at);
   const [current] = await db.execute(ownerQuery);
   const currentReports = await db.execute(reportQuery(false));
   if (!current || analysisContentHash(current) !== analysisContentHash(owner) ||

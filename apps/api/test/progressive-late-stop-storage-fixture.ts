@@ -47,7 +47,7 @@ export async function verifyConvergedUransLateStopStorage(input: {
         stopProof: {
           version: 1, job_id: delivery.engineJobId, execution_stopped: true,
           producer_stopped: true, namespace_verified: true, remaining: [],
-          observed_at: new Date().toISOString(), error: null, fence: "cancel_marker",
+          observed_at: "2026-11-23T02:14:16.229101Z", error: null, fence: "cancel_marker",
           ownership_basis: "recorded_execution_namespace",
         },
       };
@@ -214,9 +214,16 @@ export async function verifyProgressiveLateStopStorage(input: {
     ["observed time differs from proof", terminal.stopProof,
       sql`${terminal.stopProof.observed_at}::timestamptz-interval '1 second'`, sql`clock_timestamp()`,
       "Late-stop storage stop proof or immutable dispatch differs"],
+    ["observed time is one microsecond off the legacy projection", terminal.stopProof,
+      sql`date_trunc('milliseconds',${terminal.stopProof.observed_at}::timestamptz)+interval '1 microsecond'`, sql`clock_timestamp()`,
+      "Late-stop storage stop proof or immutable dispatch differs"],
     ["acknowledgement precedes observation", terminal.stopProof,
       sql`${terminal.stopProof.observed_at}::timestamptz`,
       sql`${terminal.stopProof.observed_at}::timestamptz-interval '1 second'`,
+      "Late-stop storage stop proof or immutable dispatch differs"],
+    ["acknowledgement is one microsecond before signed observation", terminal.stopProof,
+      sql`date_trunc('milliseconds',${terminal.stopProof.observed_at}::timestamptz)`,
+      sql`${terminal.stopProof.observed_at}::timestamptz-interval '1 microsecond'`,
       "Late-stop storage stop proof or immutable dispatch differs"],
   ] as const) await rollbackCase(label, async (connection) => {
     const inserted = await connection.execute(sql`INSERT INTO progressive_cfd_execution_stops
@@ -239,12 +246,14 @@ export async function verifyProgressiveLateStopStorage(input: {
   // neither a forged receipt nor a manually assigned acknowledgement time is used.
   expect(await acknowledgeLatestProgressiveRemoteStop(db, executionId)).toBe(true);
   const [stop] = await db.execute(sql`SELECT proof,proof_signature,
+    to_char(observed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS observed_at,
     to_char(acknowledged_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS acknowledged_at,
     acknowledged_at>${String(failure.at)}::timestamptz AS after_failure
     FROM progressive_cfd_execution_stops WHERE sim_job_id=${executionId}::uuid`);
   expect(stop.after_failure).toBe(true);
   expect(stop.proof).toEqual(terminal.stopProof);
   expect(stop.proof_signature).toBe(analysisContentHash(terminal.stopProof));
+  expect(stop.observed_at).toBe(terminal.stopProof.observed_at);
   expect(terminal.sequence).toBeGreaterThan(failedSequence);
   const reports = await db.execute(sql`SELECT sequence,content_signature FROM progressive_remote_reports
     WHERE sim_job_id=${executionId}::uuid AND sequence IN (${failedSequence},${terminal.sequence}) ORDER BY sequence`);
@@ -280,6 +289,28 @@ export async function verifyProgressiveLateStopStorage(input: {
   expect(ordinary.statusCode, ordinary.body).toBe(409);
   expect(ordinary.json()).toEqual({ code: "promise_inactive", error: "promise is not active" });
   await assertNoImport();
+  await rollbackCase("legacy millisecond stop timestamp projection", async (connection) => {
+    await connection.execute(sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${executionId}::uuid`);
+    await connection.execute(sql`INSERT INTO progressive_cfd_execution_stops
+      (sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at,acknowledged_at)
+      SELECT sim_job_id,sim_job_id::text,(envelope->'scope'->>'epochId')::uuid,
+        ${JSON.stringify(terminal.stopProof)}::jsonb,${analysisContentHash(terminal.stopProof)},
+        date_trunc('milliseconds',${terminal.stopProof.observed_at}::timestamptz),clock_timestamp()
+      FROM progressive_remote_dispatches WHERE sim_job_id=${executionId}::uuid`);
+    const legacyInspection = await inspect();
+    expect(legacyInspection.statusCode, legacyInspection.body).toBe(200);
+    expect(legacyInspection.json().lateStopStorage).toMatchObject({
+      ...inspection.lateStopStorage,
+      stop: {
+        proof: terminal.stopProof,
+        proofSignature: analysisContentHash(terminal.stopProof),
+        acknowledgedAt: expect.any(String),
+      },
+    });
+    const legacyStorage = await storage(finalPayload);
+    expect(legacyStorage.statusCode, legacyStorage.body).toBe(200);
+    expect(legacyStorage.json().progressiveEvidenceReceipts).toHaveLength(1);
+  });
   const source = await resolveProgressiveRemoteEvidence(db, delivery);
   if (!source) throw new Error("Missing late-stop storage source");
   const projection = progressiveRemotePointProjection(source);
