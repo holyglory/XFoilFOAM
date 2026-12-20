@@ -12,16 +12,19 @@ import {
   verifyProgressiveRemoteExecution,
   validateProgressiveRemoteReport,
 } from "@aerodb/db";
+import type { Sql } from "@aerodb/db/client";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-checkpoint-authority";
 import { sql } from "drizzle-orm";
 import {
   closedProgressiveJob,
+  ClosedWorkerRetentionBusy,
   type ClosedProgressiveManifest,
   type ClosedProgressiveNativeOwner,
   type ClosedProgressiveReadback,
   type ClosedWorkingFileReverification,
   lockClosedWorkingFileReverification,
+  withClosedWorkerRetentionLease,
   withInitialRetentionFenceRetry,
   registeredMediaIds,
   assertWorkingPathsUnreferenced,
@@ -78,6 +81,7 @@ type Options = {
   plan?: string;
   ordinaryPlan?: string;
   queueLane?: WorkerRetirementQueueLane;
+  retentionSql?: Sql;
 };
 type Receipt = {
   version: 1;
@@ -1161,7 +1165,12 @@ export async function retireClosedWorkerJob(
   options: Options,
 ): Promise<Receipt> {
   return withWorkerRetentionSlot(options.signal, () =>
-    retireClosedWorkerJobInternal(db, job, options),
+    withClosedWorkerRetentionLease(
+      options.retentionSql,
+      job,
+      options.signal,
+      () => retireClosedWorkerJobInternal(db, job, options),
+    ),
   );
 }
 
@@ -1277,6 +1286,7 @@ export async function retireNextWorkerJob(
   db: DB,
   signal: AbortSignal,
   volume = process.env.MEDIA_DIR ?? "/data/airfoilfoam",
+  retentionSql?: Sql,
 ): Promise<WorkerRetentionReceipt | null> {
   if (configuredDeploymentRole() !== "remote-solver" || signal.aborted)
     return null;
@@ -1312,15 +1322,20 @@ export async function retireNextWorkerJob(
           throw Error("Invalid retirement candidate");
         const resume =
           candidate.authorization && !existsSync(resolve(volume, "jobs", job));
-        receipt = await retireClosedWorkerJobInternal(db, job, {
-          action: resume ? "recover" : "apply",
-          plan: candidate.authorization ?? undefined,
-          ordinaryPlan: candidate.ordinary,
-          queueLane: candidate.queueLane,
-          volume,
-          signal: deadline,
-          timeoutMs: 30_000,
-        });
+        receipt = await withClosedWorkerRetentionLease(
+          retentionSql,
+          job,
+          deadline,
+          () => retireClosedWorkerJobInternal(db, job, {
+            action: resume ? "recover" : "apply",
+            plan: candidate.authorization ?? undefined,
+            ordinaryPlan: candidate.ordinary,
+            queueLane: candidate.queueLane,
+            volume,
+            signal: deadline,
+            timeoutMs: 30_000,
+          }),
+        );
       } catch (error) {
         if (signal.aborted) return { selected: true, receipt: null };
         const message = error instanceof Error ? error.message : "";
@@ -1346,7 +1361,9 @@ export async function retireNextWorkerJob(
             : boundedTransferRetryReason
           : deadline.aborted
             ? "timeout"
-            : error instanceof FileRetentionHold
+            : error instanceof ClosedWorkerRetentionBusy
+              ? "worker-busy"
+              : error instanceof FileRetentionHold
               ? "local ownership or content"
               : /checkpoint|continuation|custody|authority/i.test(message)
                 ? "custody or checkpoint"
@@ -1375,7 +1392,7 @@ export async function retireNextWorkerJob(
     const chooseRead = async (): Promise<LaneAttempt> => {
       const candidate = await findNextClosedWorkingFileRead(db);
       if (!candidate) return { selected: false, receipt: null };
-      return { selected: true, receipt: await registerClosedWorkingFileCandidate(db, candidate, signal, volume) };
+      return { selected: true, receipt: await registerClosedWorkingFileCandidate(db, candidate, signal, volume, retentionSql) };
     };
     const lanes = { reverify: chooseReverification, retire: chooseRetirement, read: chooseRead };
     const order: WorkerRetentionLane[] = ["reverify", "retire", "read"];

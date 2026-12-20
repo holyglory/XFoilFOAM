@@ -26,6 +26,10 @@ const client = createClient({
   max: 1,
   connection: preview ? { default_transaction_read_only: "on" } : {},
 });
+const leaseClient = createClient({
+  max: 1,
+  connection: preview ? { default_transaction_read_only: "on" } : {},
+});
 try {
   const peer = new RetentionFiles(
     process.env.AIRFOILFOAM_DATA_DIR || "/data/airfoilfoam",
@@ -40,6 +44,8 @@ try {
     plan,
     signal,
     preview,
+    4500,
+    leaseClient.sql,
   );
   console.log(
     JSON.stringify({
@@ -52,5 +58,6 @@ try {
     }),
   );
 } finally {
+  await leaseClient.sql.end();
   await client.sql.end();
 }

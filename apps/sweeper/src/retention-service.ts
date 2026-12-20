@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { DB } from "@aerodb/db";
+import type { Sql } from "@aerodb/db/client";
 import {
   COVERED_STRIP_UNSUPPORTED_CODE,
   type EngineClient,
@@ -14,9 +15,14 @@ export async function runRetentionService(
   db: DB,
   engine: EngineClient,
   signal: AbortSignal,
+  closedWorkerRetentionSql?: Sql,
 ): Promise<void> {
   // Large archive restores must never delay cleanup of ordinary completed files.
-  await Promise.all([runFileRetention(db, engine, signal), runWorkerRetirement(db, signal), runCancellationRetirement(db, signal)]);
+  await Promise.all([
+    runFileRetention(db, engine, signal, closedWorkerRetentionSql),
+    runWorkerRetirement(db, signal, closedWorkerRetentionSql),
+    runCancellationRetirement(db, signal),
+  ]);
 }
 
 async function runCancellationRetirement(db: DB, signal: AbortSignal) {
@@ -47,12 +53,21 @@ async function runCancellationRetirement(db: DB, signal: AbortSignal) {
   }
 }
 
-async function runWorkerRetirement(db: DB, signal: AbortSignal) {
+async function runWorkerRetirement(
+  db: DB,
+  signal: AbortSignal,
+  closedWorkerRetentionSql?: Sql,
+) {
   if (configuredDeploymentRole() !== "remote-solver" || retentionConfigFromEnv().stripMaxPerTick < 1) return;
   while (!signal.aborted) {
     let wait = 15_000;
     try {
-      const receipt = await retireNextWorkerJob(db, signal);
+      const receipt = await retireNextWorkerJob(
+        db,
+        signal,
+        undefined,
+        closedWorkerRetentionSql,
+      );
       if (receipt) {
         console.log(JSON.stringify({component:"remote-workspace-retention", ...receipt}));
         wait = 1000;
@@ -66,7 +81,12 @@ async function runWorkerRetirement(db: DB, signal: AbortSignal) {
   }
 }
 
-async function runFileRetention(db: DB, engine: EngineClient, signal: AbortSignal) {
+async function runFileRetention(
+  db: DB,
+  engine: EngineClient,
+  signal: AbortSignal,
+  closedWorkerRetentionSql?: Sql,
+) {
   while (!signal.aborted) {
     let reclaimOptionalCaseState = false;
     try {
@@ -104,6 +124,7 @@ async function runFileRetention(db: DB, engine: EngineClient, signal: AbortSigna
     try {
       await retentionTick(db, engine, {
         signal,
+        closedWorkerRetentionSql,
         reclaimOptionalCaseState,
       });
     } catch {
