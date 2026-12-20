@@ -2610,6 +2610,24 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         corrupt_reader["sources"]["raw"] = base64.b64encode(b"untrusted historical bytes").decode()
         with pytest.raises(ValueError):
             d.ack.history_codec(d, corrupt_reader)
+        metadata_work = tmp_path / "metadata-identity-race"
+        metadata_work.mkdir(mode=0o700)
+        inflate = d.raw._inflate_verified
+        def substitute_metadata_file(fd, output, **pins):
+            inflate(fd, output, **pins)
+            output.flush()
+            original = Path(output.name)
+            target = tmp_path / "substituted-metadata"
+            target.write_bytes(original.read_bytes())
+            target.chmod(0o400)
+            original.unlink()
+            original.symlink_to(target)
+        with monkeypatch.context() as race:
+            race.setattr(d.raw, "_inflate_verified", substitute_metadata_file)
+            with pytest.raises(OSError) as refusal:
+                d.ack.bootstrap_inventory(d, p.operation / ("snapshot" + legacy.SUFFIX), p.raw,
+                    p.pins, review["inventorySha256"], manual["verified"], metadata_work)
+            assert refusal.value.errno == errno.ELOOP
 
         p.servers["hz"]["deploymentRevision"] = current_revision
         p.servers["hub"]["deploymentRevision"] = current_revision
