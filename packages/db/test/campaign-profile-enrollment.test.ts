@@ -4469,6 +4469,78 @@ describe("progressive durable stage transitions", () => {
     });
   }, 120_000);
 
+  it("reconciles a stranded terminal retry before normal admission under a competing campaign lock", async () => {
+    const fixture = await fitFixture(3, false, [0], 1);
+    const lease = fixture.leases[0]!;
+    const failure = "terminal execution has no measured case evidence";
+    await acknowledgeProgressiveCfdExecutionStop(db, {
+      simJobId: fixture.composed.jobId,
+      proof: executionStopProof(fixture.engineJobId),
+    });
+    // Leave the exact stranded shape: current generation/work, leased unit,
+    // running attempt, persisted stop, terminal job, and an old job timestamp.
+    await db.execute(sql`UPDATE sim_jobs SET status='failed',engine_state='failed',
+      "updatedAt"=clock_timestamp()-interval '20 minutes'
+      WHERE id=${fixture.composed.jobId}::uuid`);
+
+    const owner = createClient({ url: targetUrl.toString(), max: 1 });
+    const signal = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((ready) => { resolve = ready; });
+      return { promise, resolve };
+    };
+    const campaignLocked = signal();
+    const releaseCampaign = signal();
+    const holding = owner.db.transaction(async (transaction) => {
+      await transaction.execute(sql`SELECT id FROM sim_campaigns
+        WHERE id=${fixture.campaignId}::uuid FOR UPDATE`);
+      campaignLocked.resolve();
+      await releaseCampaign.promise;
+    });
+    let recovery: Promise<unknown> | undefined;
+    try {
+      await campaignLocked.promise;
+      recovery = db.transaction(async (transaction) => {
+        const connection = transaction as unknown as DB;
+        // The competing campaign lock must skip the stranded CTE. No stranded
+        // mutation means the later candidate page also has no transition.
+        expect(await recoverTerminalProgressiveNoEvidenceGaps(connection)).toBe(0);
+        expect(await connection.execute(sql`SELECT unit.state,attempt.outcome
+          FROM progressive_cfd_units unit
+          JOIN progressive_cfd_attempts attempt ON attempt.token=unit.lease_token
+          WHERE unit.id=${lease.id}::uuid`)).toEqual([
+          { state: "leased", outcome: "running" },
+        ]);
+      });
+      await recovery;
+      expect(await db.execute(sql`SELECT unit.state,attempt.outcome
+        FROM progressive_cfd_units unit
+        JOIN progressive_cfd_attempts attempt ON attempt.token=unit.lease_token
+        WHERE unit.id=${lease.id}::uuid`)).toEqual([
+        { state: "leased", outcome: "running" },
+      ]);
+
+      releaseCampaign.resolve();
+      await holding;
+      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(1);
+      expect(await db.execute(sql`SELECT unit.state,unit.error,attempt.outcome,attempt.error AS attempt_error
+        FROM progressive_cfd_units unit
+        JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+        WHERE unit.id=${lease.id}::uuid`)).toEqual([
+        {
+          state: "pending",
+          error: "Retrying after terminal execution without measurable case evidence",
+          outcome: "failed",
+          attempt_error: failure,
+        },
+      ]);
+    } finally {
+      releaseCampaign.resolve();
+      await Promise.allSettled([recovery, holding]);
+      await owner.sql.end();
+    }
+  }, 120_000);
+
   it("reopens one bounded stale-HZ retry at the attempt ceiling", async () => {
     const fixture = await fitFixture(2, false, [0]);
     const lease = fixture.leases[0];

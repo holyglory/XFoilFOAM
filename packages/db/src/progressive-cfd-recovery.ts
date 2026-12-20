@@ -506,7 +506,9 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
           )
         ORDER BY unit.id
         LIMIT ${PROGRESSIVE_TERMINAL_RECOVERY_UNITS_PER_PASS}
-        FOR UPDATE OF attempt, unit, job SKIP LOCKED
+        -- Campaign control owns the outer mutex before dependent stranded
+        -- attempt/unit/job rows, matching the candidate transition lock order.
+        FOR UPDATE OF campaign, attempt, unit, job SKIP LOCKED
       ), changed AS (
         UPDATE progressive_cfd_attempts attempt
         SET outcome = 'failed', finished_at = clock_timestamp(),
