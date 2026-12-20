@@ -12,6 +12,7 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 import {
   resolveProgressiveReportedPoint,
   resolveValidatedProgressivePoint,
+  progressiveReportedPointSourceSets,
   type progressiveReportedPointSources,
   validateStoredProgressiveReport,
   type ProgressiveRemoteReport,
@@ -46,6 +47,7 @@ type VerifiedMember = NonNullable<
 >;
 interface PreparedSource {
   source: PointSource;
+  validated: Awaited<ReturnType<typeof validateStoredProgressiveReport>>;
   signature: string;
   applicationSha256: string;
   storage: { member?: VerifiedMember; version: string };
@@ -67,6 +69,47 @@ const preparedReports = new WeakMap<
   ProgressiveRemoteEvidenceReference,
   PreparedSource
 >();
+
+type PreparedBody = Pick<PreparedSource, "validated" | "storage">;
+const preparationBodies = new AsyncLocalStorage<{ open: boolean; bodies: Map<string, PreparedBody> }>();
+
+/** One retention preparation only. These are authenticated bytes, never cached
+ * ownership: every receipt still checks its current dispatch, point and pin. */
+export async function withSharedProgressiveRemoteEvidencePreparation<T>(action: () => Promise<T>) {
+  const scope = { open: true, bodies: new Map<string, PreparedBody>() };
+  try { return await preparationBodies.run(scope, action); }
+  finally { scope.open = false; scope.bodies.clear(); }
+}
+
+/** Only the private prepared-reference map can supply this validation. */
+export function preparedProgressiveRemoteEvidenceValidation(reference: ProgressiveRemoteEvidenceReference) {
+  return preparedReports.get(reference)?.validated;
+}
+
+function freezeAssignment(value: unknown): void {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return;
+  for (const child of Object.values(value)) freezeAssignment(child);
+  Object.freeze(value);
+}
+
+function evidenceIdentity(input: EvidenceInput) {
+  return [input.solverId, input.promiseId, input.engineJobId, input.aoaDeg, input.engineCaseSlug,
+    input.progressiveEvidence?.sequence, input.progressiveEvidence?.reportContentSignature,
+    input.progressiveEvidence?.pointContentSignature];
+}
+
+export function freezePreparedProgressiveReportSources(report: ProgressiveRemoteReport) {
+  freezeProgressiveReport(report);
+  const sets = report.result ? progressiveReportedPointSourceSets(report.result) : undefined;
+  if (sets) {
+    for (const sources of Object.values(sets)) {
+      for (const source of sources) Object.freeze(source);
+      Object.freeze(sources);
+    }
+    Object.freeze(sets);
+  }
+  return sets;
+}
 
 /** Release the decoded body and retain only its validated storage identity.
  * This is proof of immutable bytes, never permission to use those bytes. */
@@ -166,6 +209,9 @@ async function resolveEvidence(
   input: EvidenceInput,
   prepare: boolean,
 ): Promise<PointSource | null> {
+  const scope = prepare ? preparationBodies.getStore() : undefined;
+  const originalReference = input.progressiveEvidence;
+  const originalIdentity = scope ? evidenceIdentity(input) : undefined;
   const [assigned] = await db.execute(sql`
     SELECT promise.request_payload, dispatch.sim_job_id, dispatch.solver_id,
       dispatch.content_signature, dispatch.envelope, solver.revoked_at
@@ -244,31 +290,51 @@ async function resolveEvidence(
       throw new ProgressiveRemoteEvidenceConflict("Prepared point owner or exact signed report source changed");
     return { ...source, envelope, report };
   }
-  const [stored] =
-    await db.execute(sql`SELECT resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,
-    content_signature, ${rowVersion} AS source_version FROM progressive_remote_reports
-    WHERE sim_job_id = ${input.engineJobId}::uuid AND sequence = ${reference.sequence}`);
-  if (!stored)
-    throw new ProgressiveRemoteEvidenceConflict(
-      "Progressive evidence report has not reached the hub",
+  if (scope && !scope.open) throw new ProgressiveRemoteEvidenceConflict("Report preparation scope has ended");
+  const bodyKey = `${input.engineJobId}:${reference.sequence}:${reference.reportContentSignature}:${envelope.contentSignature}`;
+  const shared = scope?.bodies.get(bodyKey);
+  let validated: PreparedSource["validated"];
+  let storage: PreparedSource["storage"];
+  let storedSignature: unknown;
+  if (shared) {
+    // Keep the existing read cancellation guard on a cache hit as well. This
+    // is the complete, private frozen body, not a header or caller substitute.
+    await resolveStoredProgressiveReport(db, "remote", { report: shared.validated.report }, input.engineJobId);
+    if (!(await pinPreparedProgressiveRemoteReport(db, shared.validated.report, shared.validated.contentSignature,
+      shared.storage.version, shared.storage.member)))
+      throw new ProgressiveRemoteEvidenceConflict("Shared signed report source changed during preparation");
+    validated = shared.validated;
+    storage = shared.storage;
+    storedSignature = validated.contentSignature;
+  } else {
+    const [stored] =
+      await db.execute(sql`SELECT resolve_progressive_report(to_jsonb(progressive_remote_reports.*)) AS report,
+      content_signature, ${rowVersion} AS source_version FROM progressive_remote_reports
+      WHERE sim_job_id = ${input.engineJobId}::uuid AND sequence = ${reference.sequence}`);
+    if (!stored)
+      throw new ProgressiveRemoteEvidenceConflict(
+        "Progressive evidence report has not reached the hub",
+      );
+    const report = await resolveStoredProgressiveReport(
+      db,
+      "remote",
+      stored,
+      input.engineJobId,
+      prepare
+        ? {
+            solverId: envelope.solverId,
+            promiseId: envelope.promiseId,
+            assignmentSignature: envelope.contentSignature,
+          }
+        : undefined,
     );
-  const report = await resolveStoredProgressiveReport(
-    db,
-    "remote",
-    stored,
-    input.engineJobId,
-    prepare
-      ? {
-          solverId: envelope.solverId,
-          promiseId: envelope.promiseId,
-          assignmentSignature: envelope.contentSignature,
-        }
-      : undefined,
-  );
-  const validated = await validateStoredProgressiveReport(report, envelope);
+    validated = await validateStoredProgressiveReport(report, envelope);
+    storage = { member: verifiedProgressiveReportMember(report), version: String(stored.source_version) };
+    storedSignature = stored.content_signature;
+  }
   if (
     validated.report.sequence !== reference.sequence ||
-    validated.contentSignature !== stored.content_signature ||
+    validated.contentSignature !== storedSignature ||
     validated.contentSignature !== reference.reportContentSignature ||
     !validated.report.result
   )
@@ -294,21 +360,47 @@ async function resolveEvidence(
     );
   const selected = { ...source, envelope, report: validated.report };
   if (prepare) {
-    const member = verifiedProgressiveReportMember(report);
     const candidate: PreparedSource = {
       source: { ...selected },
+      validated,
       signature: validated.contentSignature,
       applicationSha256: analysisContentHash(
         progressiveRemotePointProjection(selected).evidencePayload,
       ),
-      storage: { member, version: String(stored.source_version) },
+      storage,
     };
+    if (scope) {
+      // Async point hashing may yield after the first owner read. Recheck the
+      // exact dispatch before accepting either a direct or shared preparation.
+      const [owner] = await db.execute(sql`SELECT 1 FROM sync_sweep_promises promise
+        JOIN progressive_remote_dispatches dispatch ON dispatch.promise_id = promise.id
+        JOIN registered_remote_solvers solver ON solver.id = dispatch.solver_id AND solver.revoked_at IS NULL
+        WHERE promise.id = ${input.promiseId}::uuid AND dispatch.sim_job_id = ${input.engineJobId}::uuid
+          AND dispatch.solver_id = ${input.solverId}::uuid AND dispatch.content_signature = ${envelope.contentSignature}
+          AND dispatch.envelope = ${JSON.stringify(envelope)}::jsonb`);
+      if (!owner || !scope.open)
+        throw new ProgressiveRemoteEvidenceConflict("Prepared report current dispatch ownership changed");
+      await resolveStoredProgressiveReport(db, "remote", { report: validated.report }, input.engineJobId);
+    }
     if (!(await stillStored(db, candidate)))
       throw new ProgressiveRemoteEvidenceConflict(
         "Signed report changed during preparation",
       );
+    if (scope) await resolveStoredProgressiveReport(db, "remote", { report: validated.report }, input.engineJobId);
+    if (originalIdentity && (input.progressiveEvidence !== originalReference ||
+        evidenceIdentity(input).some((value, index) => value !== originalIdentity[index])))
+      throw new ProgressiveRemoteEvidenceConflict("Prepared point input identity changed during verification");
     freezeProgressiveReport(validated.report);
+    if (scope && !shared) freezePreparedProgressiveReportSources(validated.report);
+    freezeAssignment(envelope);
+    Object.freeze(validated);
+    Object.freeze(storage);
+    Object.freeze(candidate.source);
+    Object.freeze(selected);
+    if (scope && !shared && scope.bodies.size >= 2048)
+      throw new ProgressiveRemoteEvidenceConflict("Shared preparation exceeds its bounded source inventory");
     preparedReports.set(reference, candidate);
+    if (scope && !shared) scope.bodies.set(bodyKey, { validated, storage });
   }
   return selected;
 }

@@ -4,7 +4,7 @@ import { PgTransaction } from "drizzle-orm/pg-core";
 import type { DB } from "./client";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import { readProgressiveEvidenceCustodyReceipt } from "./progressive-evidence-custody";
-import { pinPreparedProgressiveRemoteReport, withPreparedProgressiveRemoteEvidenceReports, recheckPreparedEvidenceReport, prepareProgressiveRemoteEvidence, preparedProgressiveRemoteEvidenceApplicationSha256, resolveProgressiveRemoteEvidence, ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
+import { pinPreparedProgressiveRemoteReport, withPreparedProgressiveRemoteEvidenceReports, withSharedProgressiveRemoteEvidencePreparation, preparedProgressiveRemoteEvidenceValidation, freezePreparedProgressiveReportSources, recheckPreparedEvidenceReport, prepareProgressiveRemoteEvidence, preparedProgressiveRemoteEvidenceApplicationSha256, resolveProgressiveRemoteEvidence, ProgressiveRemoteEvidenceConflict } from "./progressive-remote-evidence";
 import { prepareProgressiveRemoteReceiptReplay, readProgressiveRemoteEvidenceReceipt, type ProgressiveRemoteEvidenceDelivery } from "./progressive-remote-evidence-receipts";
 import type { AttemptEvidenceArchiveReader } from "./attempt-evidence-reader";
 import { hasAttemptEvidenceStoragePointer } from "./attempt-evidence-storage";
@@ -140,7 +140,8 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     reports: new Map(),
   };
   const remember = (report: ProgressiveRemoteReport, assignment: ProgressiveRemoteExecutionEnvelope,
-    signature: string, current: (connection: DB) => Promise<boolean>) => {
+    signature: string, current: (connection: DB) => Promise<boolean>,
+    authenticated?: ReturnType<typeof preparedProgressiveRemoteEvidenceValidation>) => {
     const key = reportKey(report.executionId, report.sequence);
     if (prepared.reports.has(key)) {
       if (prepared.reports.get(key)!.validated.contentSignature !== signature)
@@ -148,7 +149,7 @@ export async function withPreparedProgressiveRemoteRetention<T>(
       return;
     }
     let validated: ReturnType<typeof validateProgressiveRemoteReport>;
-    try { validated = validateProgressiveRemoteReport(report, assignment); }
+    try { validated = authenticated?.report === report ? authenticated : validateProgressiveRemoteReport(report, assignment); }
     catch (error) {
       // Validation here is synchronous, after the body read succeeded. A bad
       // signed identity is a conflict, never an unknown transport failure.
@@ -161,54 +162,65 @@ export async function withPreparedProgressiveRemoteRetention<T>(
     freezeProgressiveReport(report);
     freezeProgressiveReport(validated.report);
     Object.freeze(validated);
-    const sourceSets = validated.report.result
-      ? progressiveReportedPointSourceSets(validated.report.result)
-      : undefined;
+    const sourceSets = freezePreparedProgressiveReportSources(validated.report);
+    const inventory = progressiveRemoteReportInventory(validated.report, validated.contentSignature);
+    for (const source of inventory.sources) Object.freeze(source);
+    Object.freeze(inventory.sources);
+    Object.freeze(inventory);
     prepared.reports.set(key, { report, validated,
       assignment: canonicalAnalysisJson(assignment), current,
-      inventory: progressiveRemoteReportInventory(validated.report, validated.contentSignature),
+      inventory,
       sources: sourceSets?.all ?? [],
       finalPointSignatures: new Set(sourceSets?.points.map(source => source.contentSignature) ?? []),
       noPhysicalEvidenceSignatures: terminalReportNoPhysicalEvidenceSignatures(validated.report, sourceSets),
       diagnostics: diagnosticSignatures(validated.report, sourceSets?.attempts),
     });
   };
-  for (const row of rows) {
-    const delivery: ProgressiveRemoteEvidenceDelivery = {
-      engineJobId: executionId,
-      solverId: String(row.solver_id),
-      promiseId: String(row.promise_id),
-      remoteResultId: String(row.remote_result_id),
-      remoteResultAttemptId: String(row.remote_result_attempt_id),
-      aoaDeg: Number(row.aoa_deg),
-      engineCaseSlug:
-        row.engine_case_slug == null ? null : String(row.engine_case_slug),
-      progressiveEvidence: {
-        sequence: Number(row.sequence),
-        reportContentSignature: String(row.content_signature),
-        pointContentSignature: String(row.point_content_signature),
-      },
-    };
-    const id = String(row.result_attempt_id);
-    try {
-      const source = await prepareProgressiveRemoteEvidence(db, delivery);
-      if (!source) throw new Error("Remote retention source changed during preparation");
-      if (row.archived_attempt) {
-        if (!reader) throw new Error("Original attempt reader is unavailable for retention preparation");
-        const receipt = await prepareProgressiveRemoteReceiptReplay(db, delivery, reader);
-        if (receipt?.resultAttemptId !== id) throw new Error("Remote retention attempt changed during preparation");
+  const prepareDeliveries = async () => {
+    for (const row of rows) {
+      const delivery: ProgressiveRemoteEvidenceDelivery = {
+        engineJobId: executionId,
+        solverId: String(row.solver_id),
+        promiseId: String(row.promise_id),
+        remoteResultId: String(row.remote_result_id),
+        remoteResultAttemptId: String(row.remote_result_attempt_id),
+        aoaDeg: Number(row.aoa_deg),
+        engineCaseSlug:
+          row.engine_case_slug == null ? null : String(row.engine_case_slug),
+        progressiveEvidence: {
+          sequence: Number(row.sequence),
+          reportContentSignature: String(row.content_signature),
+          pointContentSignature: String(row.point_content_signature),
+        },
+      };
+      const id = String(row.result_attempt_id);
+      try {
+        const source = await prepareProgressiveRemoteEvidence(db, delivery);
+        if (!source) throw new Error("Remote retention source changed during preparation");
+        if (row.archived_attempt) {
+          if (!reader) throw new Error("Original attempt reader is unavailable for retention preparation");
+          const receipt = await prepareProgressiveRemoteReceiptReplay(db, delivery, reader);
+          if (receipt?.resultAttemptId !== id) throw new Error("Remote retention attempt changed during preparation");
+        }
+        prepared.deliveries.set(id, delivery);
+        remember(source.report, source.envelope, String(row.content_signature),
+          connection => recheckPreparedEvidenceReport(connection, delivery.progressiveEvidence),
+          preparedProgressiveRemoteEvidenceValidation(delivery.progressiveEvidence));
+      } catch (error) {
+        // A damaged selected member refuses its own unit. Whole-job retention
+        // and operational database errors still propagate to the caller.
+        if (!selectedAttempts || !(error instanceof Error) || error.name !== "Error" || "code" in error ||
+            (error.cause instanceof Error && "code" in error.cause)) throw error;
+        prepared.preparationFailures.set(id, error);
       }
-      prepared.deliveries.set(id, delivery);
-      remember(source.report, source.envelope, String(row.content_signature),
-        connection => recheckPreparedEvidenceReport(connection, delivery.progressiveEvidence));
-    } catch (error) {
-      // A damaged selected member refuses its own unit. Whole-job retention
-      // and operational database errors still propagate to the caller.
-      if (!selectedAttempts || !(error instanceof Error) || error.name !== "Error" || "code" in error ||
-          (error.cause instanceof Error && "code" in error.cause)) throw error;
-      prepared.preparationFailures.set(id, error);
     }
-  }
+  };
+  // Full closed-retention preparation can have many independent receipts in one
+  // signed cumulative report. Selected/alternate-execution preparation keeps its
+  // existing path. Neither context survives the operation or caches authority.
+  if (!selectedAttempts && additionalExecutionIds === undefined)
+    await withSharedProgressiveRemoteEvidencePreparation(prepareDeliveries);
+  else await prepareDeliveries();
   const latest = sql`(SELECT sequence FROM progressive_remote_reports
     WHERE sim_job_id=${executionId}::uuid ORDER BY sequence DESC LIMIT 1)`;
   // A reuse pass needs the selected receipt anchors (prepared above) and the

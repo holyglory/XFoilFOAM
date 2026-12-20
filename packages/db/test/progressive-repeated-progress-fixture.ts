@@ -4,12 +4,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { Readable } from "node:stream";
 import { crc32c } from "@aerodb/core/result-history-storage";
-import { sql } from "drizzle-orm";
+import { getTableColumns, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { DB, Sql } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
-import type { ProgressiveRemoteReport } from "../src/progressive-remote-report";
+import { progressiveReportedPointSourceSets, progressiveReportedPointSources, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import { resolveEngineRuntimeBuild } from "../../../apps/sweeper/src/engine-provenance";
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
 import {
@@ -18,8 +18,13 @@ import {
 } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { pinsMatch, prepareProgressPage } from "../../../apps/sweeper/src/progressive-repeated-progress";
 import { canDeferRunningProgressiveRemoteSettlement, settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressive-remote-settlement";
-import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
+import { installProgressiveReportArchiveReader, withProgressiveReportReadSignal } from "../src/progressive-report-reader";
 import { readProgressiveReportArchiveText, reportTextIdentity, verifyProgressiveReportArchive } from "../src/progressive-report-archive";
+import { prepareProgressiveRemoteEvidence, resolveProgressiveRemoteEvidence, withSharedProgressiveRemoteEvidencePreparation } from "../src/progressive-remote-evidence";
+import { withPreparedProgressiveRemoteRetention } from "../src/progressive-remote-retention";
+import { progressiveRemotePointProjection } from "../src/progressive-remote-point-projection";
+import { recordProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
+import { resultAttempts } from "../src/schema";
 
 // Reuse the full registered dispatch journey and real report/archive custody
 // guards. Only the object-store transport is local; no synthetic owner tables.
@@ -36,7 +41,20 @@ export async function verifyRunningSettlementPreflight(
     const sender = { executionId, solverId: envelope.solverId, promiseId: envelope.promiseId };
     expect(await applyProgressiveRemoteProgress(connection, executionId)).toMatchObject({ kind: "applied", sequence: 1 });
     const older = structuredClone(running);
-    older.status.message = "archived running diagnostic ".repeat(45_000);
+    older.status.message = "archived running diagnostic";
+    older.status.completed_cases = Math.min(2, envelope.scope.units.length);
+    const base = older.result!.polars[0].attempts![0];
+    older.result!.polars[0].attempts = Array.from({ length: 8 }, (_, index) => ({
+      ...base, case_slug: index ? `closed-preparation-history-${index}` : base.case_slug,
+      aoa_deg: envelope.scope.units[index % Math.min(2, envelope.scope.units.length)].alpha,
+      force_history: {
+        t: Array.from({ length: 8192 }, (_, sample) => sample / 100),
+        cl: Array.from({ length: 8192 }, (_, sample) => 0.4 + (sample % 7) / 1000),
+        cd: Array.from({ length: 8192 }, (_, sample) => 0.03 + (sample % 5) / 10000),
+        cm: Array.from({ length: 8192 }, (_, sample) => (sample % 3) / 10000),
+        samples: 8192,
+      },
+    }));
     await storeProgressiveRemoteReport(connection, { ...sender, report: older });
     expect(await applyProgressiveRemoteProgress(connection, executionId)).toMatchObject({ kind: "applied", sequence: 2 });
     const [stored] = await connection.execute(sql`SELECT content_signature,
@@ -138,7 +156,7 @@ export async function verifyRunningSettlementPreflight(
         expect(await canDeferRunningProgressiveRemoteSettlement(raced, executionId)).toBe(false);
         throw restoreRace;
       }), restoreRace);
-      const next = { ...running, sequence: 3 };
+      const next = { ...older, sequence: 3 };
       await storeProgressiveRemoteReport(connection, { ...sender, report: next });
       expect(await canDeferRunningProgressiveRemoteSettlement(connection, executionId)).toBe(false);
       read.mockClear();
@@ -152,8 +170,8 @@ export async function verifyRunningSettlementPreflight(
       // original physical-stop check, even for this positively live job.
       expect(await settleProgressiveRemoteJob(connection, executionId)).toMatchObject({ kind: "waiting", reason: "physical_stop" });
       expect(read).toHaveBeenCalled();
-      const terminal = { ...running, sequence: 4, stopProof,
-        status: { ...running.status, state: "failed" as const }, result: { ...running.result!, state: "failed" as const } };
+      const terminal = { ...older, sequence: 4, stopProof,
+        status: { ...older.status, state: "failed" as const }, result: { ...older.result!, state: "failed" as const } };
       // A real signed stop arriving between the two preflight reads must fall
       // through. On the next turn it is applied and all custody checks run.
       expect(await canDeferRunningProgressiveRemoteSettlement(observe(async () => {
@@ -169,11 +187,196 @@ export async function verifyRunningSettlementPreflight(
       expect(await canDeferRunningProgressiveRemoteSettlement(connection, executionId)).toBe(false);
       const [job] = await connection.execute(sql`SELECT "ingestedAt" FROM sim_jobs WHERE id=${executionId}::uuid`);
       expect(job.ingestedAt).toBeNull();
+      await verifySharedClosedReportPreparation(connection, envelope, older, String(stored.content_signature), read, text);
     } finally {
       installProgressiveReportArchiveReader(null);
     }
     throw rollback;
   }), rollback);
+}
+
+async function verifySharedClosedReportPreparation(
+  db: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  report: ProgressiveRemoteReport,
+  reportSignature: string,
+  read: ReturnType<typeof vi.fn<(pin: Parameters<typeof readProgressiveReportArchiveText>[1]) => Promise<string>>>,
+  originalText: string,
+) {
+  const executionId = envelope.scope.executionId;
+  const sources = progressiveReportedPointSources(report.result!);
+  expect(sources).toHaveLength(8);
+  const delivery = (index: number) => ({
+    engineJobId: executionId, solverId: envelope.solverId, promiseId: envelope.promiseId,
+    remoteResultId: randomUUID(), remoteResultAttemptId: randomUUID(),
+    aoaDeg: sources[index % sources.length].point.aoa_deg,
+    engineCaseSlug: sources[index % sources.length].point.case_slug ?? null,
+    progressiveEvidence: { sequence: report.sequence, reportContentSignature: reportSignature,
+      pointContentSignature: sources[index % sources.length].contentSignature },
+  });
+  const compare = async (shared: boolean) => {
+    read.mockClear();
+    const bodies = new Set<object>();
+    const start = performance.now();
+    const cpu = process.cpuUsage();
+    const run = async () => {
+      for (let index = 0; index < 16; index++) {
+        const checked = await prepareProgressiveRemoteEvidence(db, delivery(index));
+        expect(checked?.contentSignature).toBe(sources[index % sources.length].contentSignature);
+        expect(checked?.point.force_history?.t).toHaveLength(8192);
+        bodies.add(checked!.report);
+      }
+    };
+    if (shared) await withSharedProgressiveRemoteEvidencePreparation(run);
+    else await run();
+    const used = process.cpuUsage(cpu);
+    return { fullReads: read.mock.calls.length, retainedBodies: bodies.size,
+      elapsedMs: Math.round(performance.now() - start), cpuMs: Math.round((used.user + used.system) / 1000) };
+  };
+  const baseline = await compare(false);
+  const shared = await compare(true);
+  expect(baseline.fullReads).toBe(16);
+  expect(baseline.retainedBodies).toBe(16);
+  expect(shared.fullReads).toBe(1);
+  expect(shared.retainedBodies).toBe(1);
+  // Only aggregate counts/times leave this fixture; never the report payload.
+  console.log(JSON.stringify({ component: "closed-report-preparation-comparison", points: 8, references: 16,
+    reportBytes: Buffer.byteLength(originalText), baseline, shared }));
+
+  await withSharedProgressiveRemoteEvidencePreparation(async () => {
+    const first = await prepareProgressiveRemoteEvidence(db, delivery(0));
+    expect(() => { first!.point.force_history!.cl[0] = 99; }).toThrow();
+    expect(() => { first!.envelope.scope.units[0].token = randomUUID(); }).toThrow();
+    const derived = progressiveReportedPointSourceSets(first!.report.result!);
+    expect(() => { derived.all[0].contentSignature = "0".repeat(64); }).toThrow();
+    expect(() => { derived.attempts.splice(0, 1); }).toThrow();
+    const wrong = delivery(1);
+    wrong.progressiveEvidence.pointContentSignature = sources[0].contentSignature;
+    await expect(prepareProgressiveRemoteEvidence(db, wrong)).rejects.toThrow("exact reported point");
+    expect((await prepareProgressiveRemoteEvidence(db, delivery(1)))?.point).toBe(first!.report.result!.polars[0].attempts![1]);
+  });
+
+  await withSharedProgressiveRemoteEvidencePreparation(async () => {
+    await prepareProgressiveRemoteEvidence(db, delivery(0));
+    const changed = delivery(1);
+    const dialect = new PgDialect();
+    const raced = new Proxy(db, { get(target, key) {
+      if (key === "execute") return async (query: Parameters<DB["execute"]>[0]) => {
+        const rows = await target.execute(query);
+        if (dialect.sqlToQuery(query as ReturnType<typeof sql>).sql.includes("SELECT 1 FROM sync_sweep_promises promise"))
+          changed.progressiveEvidence.sequence += 1;
+        return rows;
+      };
+      return Reflect.get(target, key);
+    } });
+    await expect(prepareProgressiveRemoteEvidence(raced, changed)).rejects.toThrow("input identity changed");
+  });
+
+  const restore = new Error("restore shared preparation source fence");
+  await expectFixtureRollback(db.transaction(async transaction => {
+    const connection = transaction as unknown as DB;
+    await withSharedProgressiveRemoteEvidencePreparation(async () => {
+      await prepareProgressiveRemoteEvidence(connection, delivery(0));
+      await connection.execute(sql`UPDATE progressive_remote_reports SET report=report
+        WHERE sim_job_id=${executionId}::uuid AND sequence=${report.sequence}`);
+      await expect(prepareProgressiveRemoteEvidence(connection, delivery(1))).rejects.toThrow("source changed");
+    });
+    throw restore;
+  }), restore);
+
+  const restoreOwner = new Error("restore shared preparation owner fence");
+  await expectFixtureRollback(db.transaction(async transaction => {
+    const connection = transaction as unknown as DB;
+    await withSharedProgressiveRemoteEvidencePreparation(async () => {
+      await prepareProgressiveRemoteEvidence(connection, delivery(0));
+      let changed = false;
+      const dialect = new PgDialect();
+      const raced = new Proxy(connection, { get(target, key) {
+        if (key === "execute") return async (query: Parameters<DB["execute"]>[0]) => {
+          const rows = await target.execute(query);
+          if (!changed && dialect.sqlToQuery(query as ReturnType<typeof sql>).sql.includes("SELECT promise.request_payload")) {
+            changed = true;
+            await target.execute(sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${envelope.solverId}::uuid`);
+          }
+          return rows;
+        };
+        return Reflect.get(target, key);
+      } });
+      await expect(prepareProgressiveRemoteEvidence(raced, delivery(1))).rejects.toThrow("current dispatch ownership changed");
+      expect(changed).toBe(true);
+    });
+    throw restoreOwner;
+  }), restoreOwner);
+
+  read.mockResolvedValueOnce(originalText + " ");
+  await expect(withSharedProgressiveRemoteEvidencePreparation(() => prepareProgressiveRemoteEvidence(db, delivery(0)))).rejects.toThrow();
+  const cancelled = new Error("cancel shared closed-report preparation");
+  const stop = new AbortController();
+  let started!: () => void;
+  let finish!: (body: string) => void;
+  const begun = new Promise<void>(resolve => { started = resolve; });
+  read.mockImplementationOnce(() => { started(); return new Promise<string>(resolve => { finish = resolve; }); });
+  const aborted = withProgressiveReportReadSignal(stop.signal,
+    () => withSharedProgressiveRemoteEvidencePreparation(() => prepareProgressiveRemoteEvidence(db, delivery(0))));
+  const rejected = expect(aborted).rejects.toBe(cancelled);
+  await begun;
+  stop.abort(cancelled);
+  await rejected;
+  finish(originalText);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  read.mockClear();
+  await withSharedProgressiveRemoteEvidencePreparation(async () => {
+    await prepareProgressiveRemoteEvidence(db, delivery(0));
+    await prepareProgressiveRemoteEvidence(db, delivery(1));
+  });
+  expect(read).toHaveBeenCalledTimes(1);
+
+  // Record independent original identities through the real closed-storage
+  // admission path. No canonical pointer, unit release or scientific charge is
+  // inferred from sharing the source report.
+  await db.execute(sql`UPDATE sync_sweep_promises SET status='expired',"expiresAt"=clock_timestamp()-interval '1 minute'
+    WHERE id=${envelope.promiseId}::uuid`);
+  await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${executionId}::uuid`);
+  await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp() WHERE sim_job_id=${executionId}::uuid`);
+  await db.execute(sql`UPDATE progressive_cfd_units SET state='gap',lease_token=NULL,lease_owner=NULL,lease_until=NULL
+    WHERE id IN (SELECT unit_id FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}::uuid)`);
+  const [job] = await db.execute(sql`SELECT airfoil_id,simulation_preset_revision_id,bc_ids FROM sim_jobs WHERE id=${executionId}::uuid`);
+  const columns = getTableColumns(resultAttempts);
+  const identities = [];
+  const cells = new Set<number>();
+  for (let index = 0; index < sources.length; index++) {
+    if (cells.has(sources[index].point.aoa_deg)) continue;
+    cells.add(sources[index].point.aoa_deg);
+    const input = delivery(index);
+    const checked = await resolveProgressiveRemoteEvidence(db, input);
+    const projection = progressiveRemotePointProjection(checked!);
+    const [cell] = await db.execute(sql`SELECT id FROM results WHERE airfoil_id=${job.airfoil_id}::uuid
+      AND simulation_preset_revision_id=${job.simulation_preset_revision_id}::uuid AND aoa_deg=${projection.aoaDeg}`);
+    const values = Object.fromEntries(Object.entries(projection).filter(([key]) => Object.hasOwn(columns, key)));
+    const [raw] = await db.insert(resultAttempts).values({ ...values,
+      resultId: String(cell.id), airfoilId: String(job.airfoil_id), bcId: (job.bc_ids as string[])[0],
+      simulationPresetRevisionId: String(job.simulation_preset_revision_id), simJobId: executionId,
+      aoaDeg: projection.aoaDeg, status: projection.status, source: projection.source, regime: projection.regime, validForPolar: false,
+    }).returning();
+    const receipt = await recordProgressiveRemoteEvidenceReceipt(db, { ...input, resultAttemptId: raw.id, storageOnly: true });
+    expect(receipt).toMatchObject({ resultAttemptId: raw.id, remoteResultId: input.remoteResultId,
+      remoteResultAttemptId: input.remoteResultAttemptId, storageOnly: true });
+    identities.push({ result_attempt_id: raw.id, remote_result_id: input.remoteResultId, remote_result_attempt_id: input.remoteResultAttemptId });
+  }
+  expect(identities).toHaveLength(2);
+  const before = await db.execute(sql`SELECT to_jsonb(attempt) AS attempt,to_jsonb(unit) AS unit
+    FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+    WHERE attempt.sim_job_id=${executionId}::uuid ORDER BY attempt.token`);
+  read.mockClear();
+  await withPreparedProgressiveRemoteRetention(db, executionId, undefined, async () => {
+    expect(await db.execute(sql`SELECT result_attempt_id,remote_result_id,remote_result_attempt_id
+      FROM progressive_remote_evidence_receipts WHERE sim_job_id=${executionId}::uuid ORDER BY result_attempt_id`))
+      .toEqual(identities.sort((left, right) => left.result_attempt_id.localeCompare(right.result_attempt_id)));
+  });
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(await db.execute(sql`SELECT to_jsonb(attempt) AS attempt,to_jsonb(unit) AS unit
+    FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+    WHERE attempt.sim_job_id=${executionId}::uuid ORDER BY attempt.token`)).toEqual(before);
 }
 
 async function expectFixtureRollback(transaction: Promise<unknown>, sentinel: Error) {
