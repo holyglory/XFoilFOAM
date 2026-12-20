@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, mkdir, readFile, rm, writeFile, utimes } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -96,7 +96,7 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
   const schema="hub_time_preview_"+randomUUID().replaceAll("-","");
   const connection=createClient({max:1,connection:{search_path:schema+",public"}});
   const writer=createClient({max:1,connection:{search_path:schema+",public"}});
-  const db=connection.db,job=HUB_TIME_PREVIEW_JOB;
+  const db=connection.db,job="c29af5ef-e8db-4db0-9105-11cc23ab4c0e";
   const epoch=randomUUID(),generation=randomUUID(),campaign=randomUUID(),work=randomUUID(),recipe="b".repeat(64);
   const tables=["sync_api_settings","sim_jobs","progressive_remote_dispatches","progressive_cfd_execution_stops",
     "progressive_cfd_attempts","progressive_cfd_units","progressive_work","progressive_generations",
@@ -161,6 +161,7 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
           VALUES(${a.archiveId}::uuid,${id}::uuid,${member.path})`);
       }
     }
+    expect(HUB_TIME_PREVIEW_JOB).toBe(job);
     const program=await readFile(join(repo,"scripts/deploy/preview-hub-progressive-time-duplicates.py"),"utf8");
     const retention=await readFile(join(repo,"src/airfoilfoam/retention.py"),"utf8");
     const command=hubTimePreviewCommand("app-worker-1",program,retention);
@@ -175,6 +176,25 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
       "import pathlib,hashlib,json,sys; p=pathlib.Path(sys.argv[1]); print(json.dumps([(str(f.relative_to(p)),hashlib.sha256(f.read_bytes()).hexdigest(),f.stat().st_mtime_ns) for f in sorted(p.rglob('*')) if f.is_file()]))",
       join(volume,"data/jobs",job)],{timeout:10_000})).stdout);
     const original=await inventory();
+    const cli=join(repo,"apps/sweeper/src/hub-progressive-time-preview-cli.ts");
+    const {scopeSha256,...body}=await readHubTimePreviewScope(db);
+    expect(scopeSha256).toBe(analysisContentHash(body));
+    for (const other of ["5754e2ff-fcfd-4e93-95df-f3346d90ddcb", randomUUID()]) {
+      await expect(promisify(execFile)(process.execPath,["--import","tsx",cli,
+        "--job",other,"--worker-container","preview-test-worker"],{cwd:join(repo,"apps/sweeper"),timeout:20_000}))
+        .rejects.toMatchObject({code:1,stdout:"",stderr:expect.stringContaining(`Expected --job ${job}`)});
+      await expect(readHubTimePreviewScope(db,other)).rejects.toThrow("outside-reviewed-pilot");
+      expect(() => hubTimePreviewCommand("app-worker-1",program.replace(job,other),retention))
+        .toThrow("preview-bundle-drift");
+      // Recompute the digest so the worker must reject the job itself.
+      const changedScope={...body,jobId:other};
+      const refused=spawnSync(python,nativeCommand().slice(1),{env,encoding:"utf8",timeout:20_000,
+        input:JSON.stringify({...changedScope,scopeSha256:analysisContentHash(changedScope)})+"\n"});
+      expect(refused.status).toBe(1);
+      expect(JSON.parse(refused.stdout)).toMatchObject({kind:"refused",reason:"scope",errorClass:"PreviewRefused"});
+      expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("0");
+    }
+    expect(await inventory()).toEqual(original);
     const first=await preview();
     const native=first.native as {files:Array<{path:string;allocatedBytes:string}>;inventorySha256:string;allocatedBytes:string};
     expect(first.activationAuthorized).toBe(false);
@@ -255,12 +275,38 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
     await db.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${a.unitId}::uuid`);
     await expect(preview()).resolves.toMatchObject({scopeSha256:first.scopeSha256});
     expect(await inventory()).toEqual(original);
-    await expect(readHubTimePreviewScope(db,randomUUID())).rejects.toThrow("outside-reviewed-pilot");
     const classification=randomUUID();
     await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,state)
       VALUES(${classification}::uuid,${a.resultId}::uuid,${a.resultAttemptId}::uuid,'accepted')`);
     await expect(readHubTimePreviewScope(db)).rejects.toThrow("failed-attempt-owner-or-history");
     await db.execute(sql`DELETE FROM result_classifications WHERE id=${classification}::uuid`);
+    // Two attempts with remaining completion authority must still hold. The
+    // new pilot has three settled attempts and an explicitly rejected result.
+    await db.execute(sql`UPDATE progressive_cfd_units SET active_budget_seconds=1200,
+      error='precise evidence remains unresolved' WHERE work_id=${work}::uuid`);
+    await expect(preview()).rejects.toThrow("authority-completion_authority");
+    for (const item of generated.archives) {
+      const earlier=randomUUID();
+      await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,engine_state)
+        VALUES(${earlier}::uuid,${earlier},'failed','failed')`);
+      await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature)
+        VALUES(${earlier}::uuid,${earlier},${epoch}::uuid,${JSON.stringify(stopped(earlier))}::jsonb,${analysisContentHash(stopped(earlier))})`);
+      await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,execution_recipe_id,sim_job_id,outcome,active_seconds,started_at,finished_at)
+        VALUES(${randomUUID()}::uuid,${item.unitId}::uuid,${recipe},${earlier}::uuid,'failed',100,now()-interval '3 hours',now()-interval '150 minutes')`);
+      await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,state)
+        VALUES(${randomUUID()}::uuid,${item.resultId}::uuid,${item.resultAttemptId}::uuid,'rejected')`);
+    }
+    await db.execute(sql`UPDATE progressive_cfd_units SET attempts=3,active_seconds=1000 WHERE work_id=${work}::uuid`);
+    const rejected=await preview();
+    expect(rejected).toMatchObject({jobId:job,activationAuthorized:false,native:{files:native.files}});
+    expect(rejected.scopeSha256).not.toBe(first.scopeSha256);
+    expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("8");
+    expect(await inventory()).toEqual(original);
+    await db.execute(sql`UPDATE progressive_cfd_units SET error='terminal execution has no measured case evidence'
+      WHERE id=${a.unitId}::uuid`);
+    await expect(preview()).rejects.toThrow("authority-bounded_authority");
+    await db.execute(sql`UPDATE progressive_cfd_units SET error='precise evidence remains unresolved'
+      WHERE id=${a.unitId}::uuid`);
     const local=join(volume,"data/jobs",job,"cases/c0p05_u166/transient_a0/0.00241547159105/T");
     const bytes=await readFile(local),changed=Buffer.from(bytes);changed[changed.length-1]^=1;
     await writeFile(local,changed);

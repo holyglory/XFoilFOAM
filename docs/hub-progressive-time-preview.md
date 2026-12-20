@@ -1,7 +1,7 @@
 # HUB progressive archived time-file preview
 
 This source tool previews one explicit job:
-`5754e2ff-fcfd-4e93-95df-f3346d90ddcb`. It has no apply, deletion, upload,
+`c29af5ef-e8db-4db0-9105-11cc23ab4c0e`. It has no apply, deletion, upload,
 database update, strip marker or automatic scheduler integration. It does not
 authorize a later removal. Ordinary stored results and their classifications
 remain intact, including failed queued-source attempts and gap units.
@@ -12,7 +12,7 @@ HUB worker container whose mounted job volume is being inspected:
 
 ```sh
 corepack pnpm --filter @aerodb/sweeper exec tsx src/hub-progressive-time-preview-cli.ts \
-  --job 5754e2ff-fcfd-4e93-95df-f3346d90ddcb \
+  --job c29af5ef-e8db-4db0-9105-11cc23ab4c0e \
   --worker-container EXISTING_HUB_WORKER_CONTAINER
 ```
 
@@ -101,10 +101,18 @@ same canonical hash used by settlement.
 
 ## Operator review and later activation
 
-The audited job has roughly 4,501 MB in time files; the measured candidate total
-may be lower. Its approximately 3,285 MB of processor files are uncovered and
-must remain. Archive member counts and the 8.36 GB directory total do not prove
-that the whole directory can be reclaimed.
+Only the current pilot ID is accepted by the CLI, database preflight and native
+reader. Its eight current GCS archives do not establish the eligible file count
+or byte total. The preview must measure both from verified local fields. A
+three-attempt history still requires the bounded recovery check.
+
+The earlier pilot `5754e2ff-fcfd-4e93-95df-f3346d90ddcb` remains
+held. All eight units retained completion authority, so verification stopped
+before GCS readback. Its earlier directory estimates of 4,501 MB of time files,
+3,285 MB of uncovered processor files and 8.36 GB overall apply only to that
+job. No eligible bytes were established. The first request for the current
+pilot also stopped locally because the earlier operator allowed only the held
+job. Neither disposition authorizes removal.
 
 Review the returned per-file inventory and exact byte total. Exercise original
 attempt/report readers and a fresh independent restore against the retained
@@ -114,9 +122,11 @@ admission fencing, fresh revalidation, interruption behavior and post-removal
 original-reader proof must be established before deleting any file. This
 read-only preview supplies no release token for that future operation.
 
-The nearest governed regression is `closed-progressive-retention`, selecting
-`types` and `retention`. Its existing migrated-PostgreSQL/native journey covers
-both reader revisions with the local GCS transport fixture. It also checks
+For focused verification, select `types` and the `closed-job-database` case of
+`closed-job-custody` in `progressive-report-archive`. The same journey runs in
+`closed-progressive-retention` under `retention`. It covers both reader revisions
+with migrated PostgreSQL and the local GCS transport fixture. It checks refusal
+of the previous and arbitrary job IDs, completion and bounded recovery authority,
 reader and mapper drift, a changed generation between metadata and download,
 and corruption or missing members. Live bucket
 performance, actual field-file allocation and operator reader observations

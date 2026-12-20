@@ -96,8 +96,21 @@ def prepare():
     print(json.dumps({"archives": archives}))
 
 
+class _PreviewClient(_FakeClient):
+    # The parent can stop the child as soon as it receives a refusal. Record
+    # initialization and each successful download before any response is sent.
+    @property
+    def download_count(self):
+        return self._download_count
+
+    @download_count.setter
+    def download_count(self, value):
+        self._download_count = value
+        (root / "last-download-count").write_text(str(value))
+
+
 def preview():
-    client = _FakeClient()
+    client = _PreviewClient()
     for obj in json.loads((root / "objects.json").read_text()):
         client.objects[obj["bucket"],obj["key"]] = _StoredObject(base64.b64decode(obj["data"]),
             obj["metadata"], obj["contentType"], obj["crc32c"], obj["generation"])
@@ -147,7 +160,6 @@ def preview():
         finally:
             if lock:
                 lock.close()
-        (root / "last-download-count").write_text(str(client.download_count))
         return code
 
 

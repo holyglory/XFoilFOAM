@@ -32,7 +32,7 @@ from airfoilfoam.evidence_store import (
     _manifest_expected_files_payload, _manifest_bundle_excludes_payload,
 )
 
-JOB = "5754e2ff-fcfd-4e93-95df-f3346d90ddcb"
+JOB = "c29af5ef-e8db-4db0-9105-11cc23ab4c0e"
 MAX_INPUT = 1024 * 1024
 MAX_MANIFEST = MAX_EVIDENCE_MANIFEST_BYTES
 DEADLINE_SECONDS = 900

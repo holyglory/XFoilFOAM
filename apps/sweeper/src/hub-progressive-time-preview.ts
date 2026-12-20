@@ -14,7 +14,7 @@ import {
 } from "@aerodb/db/progressive-attempt-budget";
 
 /** Deliberately one reviewed local pilot. This module has no apply operation. */
-export const HUB_TIME_PREVIEW_JOB = "5754e2ff-fcfd-4e93-95df-f3346d90ddcb";
+export const HUB_TIME_PREVIEW_JOB = "c29af5ef-e8db-4db0-9105-11cc23ab4c0e";
 export const HUB_TIME_PREVIEW_TIMEOUT_MS = 15 * 60_000;
 const MAX_MEMBERS = 20_000;
 const SHA = /^[a-f0-9]{64}$/;
@@ -34,7 +34,7 @@ export function hubTimePreviewCommand(worker: string, program: string, retention
   const end = retention.indexOf("\n\ndef _relative_retention_path(", start);
   const mapper = retention.slice(start, end);
   const signature = createHash("sha256").update(program).update("\0").update(mapper).digest("hex");
-  if (start < 0 || end <= start || signature !== "849945379dea8f9379cd6e9b8eb9f0b7d56758fee89a606fed1da9f79e0541d2")
+  if (start < 0 || end <= start || signature !== "b85491593a592eb7a8d966422966e4ec93937c38651b26e5621a1ffee94f0699")
     throw new HubTimePreviewRefused("native", "preview-bundle-drift");
   return ["docker", "exec", "-i", worker, "python3", "-B", "-c", program, mapper];
 }
