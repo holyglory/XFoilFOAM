@@ -1361,7 +1361,7 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
         const originalQuery = fencedQuery.replace(fencedSource!,"FROM sim_jobs j");
         const fencedRows = await db.execute(sql.raw(fencedQuery));
         expect(fencedRows).toEqual(await db.execute(sql.raw(originalQuery)));
-        const semanticIds = new Set(semanticCases.map(v => v.id));
+        const semanticIds = new Set<string>(semanticCases.map(v => v.id));
         expect(fencedRows.filter(v => semanticIds.has(String(v.id))).map(v => String(v.id)).sort())
           .toEqual(semanticCases.filter(v => v.eligible).map(v => v.id).sort());
         // Bad numeric proof on an otherwise eligible row must still fail closed.
