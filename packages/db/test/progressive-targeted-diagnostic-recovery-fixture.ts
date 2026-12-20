@@ -1559,7 +1559,11 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
     await shadow(connection,"progressive_remote_reports");
     const reports = await connection.execute(sql`SELECT sequence FROM progressive_remote_reports
       WHERE sim_job_id=${blocked.scope.executionId}::uuid ORDER BY sequence`);
-    for (const report of reports) await archiveReportFixture(connection,"remote",blocked.scope.executionId,Number(report.sequence));
+    const texts = new Map<number,string>();
+    for (const report of reports) {
+      const archived = await archiveReportFixture(connection,"remote",blocked.scope.executionId,Number(report.sequence));
+      texts.set(Number(report.sequence),archived.text);
+    }
     const beforeBlocked = await protectedState(connection,blocked);
     const beforeHealthy = await protectedState(connection,independent);
     const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
@@ -1645,7 +1649,9 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
         });
         installProgressiveReportArchiveReader({ read:slowRead },{ timeoutMs:25_000 });
         const slowResult = await processDiagnosticRetryReviews(automaticReviewOperation(serialReviewRoot(connection),trace),2);
-        expect(slowResult).toEqual({ inspected:blocked.scope.units.length,inserted:blocked.scope.units.length,deferred:0,stale:0 });
+        expect(slowResult).toEqual({
+          inspected:blocked.scope.units.length,inserted:blocked.scope.units.length,deferred:0,stale:0,
+        });
         expect(slowRead).toHaveBeenCalled();
         expect(await automaticReviews(connection,blocked)).toEqual([]);
         expect(await plans(connection,blocked)).toHaveLength(blocked.scope.units.length);
