@@ -289,11 +289,24 @@ fixed failure class and the existing allowlisted SQLSTATE/HTTP codes. It uses
 the app logger rather than a request child logger. The public 409/503 response
 and generic error body remain unchanged; this diagnostic grants no retry or
 cleanup authority.
-The existing eight-second metadata deadline starts before transaction
-acquisition. Pool admission consumes it; source preparation precedes it and can
-make total HTTP elapsed time longer. A pool admission that has already consumed
-the deadline is labelled `pool-acquire/timeout`. SQL owner locks protect only
-the recheck/action transaction: source/report preparation and Google reads run
-outside it. HZ's separate per-job advisory retention lease spans the operation;
-the native detach transaction remains separate from cloud reads. No lock,
-timeout, retry or ownership guarantee is relaxed by these observations.
+The eight-second owner recheck budget starts before pool acquisition and
+includes ordinary retry delays. A pool wait that consumes it is labelled
+`pool-acquire/timeout`. Each lock wait is capped at two seconds. Only the
+original PostgreSQL lock timeout or deadlock error returned after rollback
+can retry a pre-action check. Every attempt starts a new transaction, locks
+the current epoch and campaign, checks the complete owner and repins the
+signed report. A failed check evicts the shared proof. The in-flight request
+can still recheck its frozen proof without another archive or Google read.
+
+After three consecutive rolled-back `55P03` errors on the campaign lock
+alone, a receipt or verification request with time left may pause once for
+4.5–5 seconds outside the pool and try the affected point one last time.
+Only that scheduled pause adds time, giving the group at most 13 seconds
+including pool waits. Timer overruns consume the remaining budget. All
+groups in a collection share the single pause. The request keeps its
+admission slot and cancellation signal. No HTTP call, challenge, cloud
+operation or write is replayed. PUT and restore receive no extra attempt.
+
+Source preparation and Google reads precede the owner transaction and can
+make total HTTP elapsed time longer. HZ's separate per-job advisory retention
+lease spans the operation. Native detach remains separate from cloud reads.

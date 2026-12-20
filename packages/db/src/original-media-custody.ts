@@ -6,6 +6,7 @@ import type {
 import { originalMediaSource, originalMediaPointBinding as proofBinding } from "@aerodb/core/original-media-custody";
 export { originalMediaPointBinding as proofBinding } from "@aerodb/core/original-media-custody";
 import { sql } from "drizzle-orm";
+import postgres from "postgres";
 import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
@@ -22,6 +23,17 @@ export interface OriginalMediaOwner {
   authTokenHash: string | null;
 }
 export class OriginalMediaCustodyConflict extends Error {}
+
+// Keep the driver's exact error object through postgres-js rollback. Only the
+// campaign SELECT can mark a timeout for the read-only extended wait.
+const campaignLockTimeouts = new WeakSet<postgres.PostgresError>();
+export function originalMediaOwnerLockFailure(error: unknown) {
+  if (!(error instanceof postgres.PostgresError)) return;
+  if (error.code === "40P01") return "deadlock";
+  if (error.code === "55P03")
+    return campaignLockTimeouts.has(error) ? "campaign-timeout" : "lock-timeout";
+}
+
 function requireCustody(value: unknown): asserts value {
   if (!value)
     throw new OriginalMediaCustodyConflict(
@@ -158,10 +170,16 @@ export async function assertOriginalMediaOwner(
       campaignId: String(scopes[0]!.campaign_id),
     };
     await beforeLock?.();
-    const campaigns = await db.execute(sql`
-      SELECT id FROM sim_campaigns WHERE id=${lockedScope.campaignId}::uuid FOR SHARE
-    `);
-    requireCustody(campaigns.length === 1);
+    try {
+      const campaigns = await db.execute(sql`
+        SELECT id FROM sim_campaigns WHERE id=${lockedScope.campaignId}::uuid FOR SHARE
+      `);
+      requireCustody(campaigns.length === 1);
+    } catch (error) {
+      if (error instanceof postgres.PostgresError && error.code === "55P03")
+        campaignLockTimeouts.add(error);
+      throw error;
+    }
   }
   await beforeLock?.();
   const rows = await db.execute(sql`
@@ -263,6 +281,8 @@ export async function recheckOriginalMediaCustody(
     await beforeLock?.();
     requireCustody(await recheckReportProof(db, prepared.proof));
   } catch (error) {
+    // Evict cross-request reuse. The in-flight caller still holds its frozen
+    // proof and must repeat this entire check after any proven rollback.
     prepared.discard();
     throw error;
   }

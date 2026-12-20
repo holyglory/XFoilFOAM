@@ -12,6 +12,7 @@ import {
 import { analysisContentHash, type DB } from "@aerodb/db";
 import {
   assertOriginalMediaOwner,
+  originalMediaOwnerLockFailure,
   OriginalMediaCustodyConflict,
   prepareOriginalMediaCustody,
   proofBinding,
@@ -225,16 +226,20 @@ export async function registerOriginalMediaCustodyRoutes(
           error: "Original media custody or exact cloud verification failed",
         });
     };
+    // One allowance per HTTP request, shared by every point in a collection.
+    // A read cannot supply a write or restore callback.
+    type MetadataRead = { kind: "read"; campaignWaitUsed?: true };
     const locked = async <T>(
       owner: OriginalMediaOwner,
       source: OriginalMediaSource,
       prepared: Awaited<ReturnType<typeof prepareOriginalMediaCustody>>,
-      action: (db: DB) => Promise<T>,
+      action: ((db: DB) => Promise<T>) | MetadataRead,
       retrySignal?: AbortSignal,
       observe?: (stage: "pool-acquire" | "owner-recheck") => void,
     ) => {
       const { sql } = await import("drizzle-orm");
-      const deadline = performance.now() + 8_000;
+      let deadline = performance.now() + 8_000;
+      let onlyCampaignTimeouts = true;
       for (let attempt = 1; ; attempt++) {
         retrySignal?.throwIfAborted();
         assertSyncClientActive();
@@ -278,18 +283,16 @@ export async function registerOriginalMediaCustodyRoutes(
                 beforeLock,
               );
             } catch (error) {
-              if (
-                !(error instanceof OriginalMediaCustodyConflict) &&
-                ["55P03", "40P01"].includes(putFailureCode(error).sqlState ?? "")
-              )
-                ownerLockError = error;
+              const failure = originalMediaOwnerLockFailure(error);
+              if (failure) ownerLockError = error;
+              if (failure !== "campaign-timeout") onlyCampaignTimeouts = false;
               throw error;
             }
             retrySignal?.throwIfAborted();
             assertSyncClientActive();
             if (ownerDeadline !== undefined && performance.now() >= ownerDeadline)
               throw ownerDeadlineError();
-            return action(db);
+            if (typeof action === "function") return action(db);
           });
         } catch (error) {
           // postgres-js finishes ROLLBACK before rejecting. Identity excludes
@@ -298,13 +301,26 @@ export async function registerOriginalMediaCustodyRoutes(
             !retrySignal ||
             !ownerLockError ||
             error !== ownerLockError ||
-            attempt >= 3
+            attempt >= 4
           )
             throw error;
           retrySignal.throwIfAborted();
           assertSyncClientActive();
-          const waitMs = randomInt(25, 101);
-          if (performance.now() + waitMs >= deadline) throw error;
+          let waitMs: number;
+          if (attempt === 3) {
+            // Three actual campaign lock timeouts exhausted the ordinary
+            // attempts. Only a metadata read may spend one extra off-pool
+            // delay. Charge pool wait, SQL and timer overrun to the original
+            // eight seconds. Never revive an expired budget or reset it.
+            if (typeof action === "function" || action.campaignWaitUsed ||
+                !onlyCampaignTimeouts || performance.now() >= deadline) throw error;
+            action.campaignWaitUsed = true;
+            waitMs = randomInt(4_500, 5_001);
+            deadline += waitMs;
+          } else {
+            waitMs = randomInt(25, 101);
+            if (performance.now() + waitMs >= deadline) throw error;
+          }
           // No transaction or owner locks survive into this cancellable wait.
           await delay(waitMs, undefined, { signal: retrySignal });
           if (performance.now() >= deadline) throw error;
@@ -373,7 +389,7 @@ export async function registerOriginalMediaCustodyRoutes(
             signal,
           );
           stage = "owner-recheck";
-          await locked(owner, receipt.source, prepared, async () => {}, signal, observed => { stage = observed; });
+          await locked(owner, receipt.source, prepared, { kind: "read" }, signal, observed => { stage = observed; });
           return object;
         });
         stage = "response";
@@ -439,13 +455,14 @@ export async function registerOriginalMediaCustodyRoutes(
             // Share only the exact signed point's validation. Every distinct
             // point reacquires its own current owner/report locks. No transaction
             // spans another point, cloud IO, or the response transfer.
+            const read: MetadataRead = { kind: "read" };
             for (const group of groups.values()) {
               signal.throwIfAborted();
               const source = group[0]!.source;
               let stage: VerifyStage = "source-prepare";
               try {
                 const prepared = await prepareOriginalMediaCustody(access.db, owner, source);
-                await locked(owner, source, prepared, async () => {}, signal, observed => { stage = observed; });
+                await locked(owner, source, prepared, read, signal, observed => { stage = observed; });
               } catch (error) {
                 signal.throwIfAborted();
                 logReadFailure("receipt", error, stage);
@@ -487,7 +504,7 @@ export async function registerOriginalMediaCustodyRoutes(
             receipt.source,
           );
           await withMediaRequest(req, reply, (signal) =>
-            locked(owner, receipt.source, prepared, async () => {}, signal),
+            locked(owner, receipt.source, prepared, { kind: "read" }, signal),
           );
           return reply.send(receipt);
         } catch (error) {
@@ -645,7 +662,7 @@ export async function registerOriginalMediaCustodyRoutes(
             source,
           );
           await withMediaRequest(req, reply, (signal) =>
-            locked(owner, source, prepared, async () => {}, signal, observed => { stage = observed; }),
+            locked(owner, source, prepared, { kind: "read" }, signal, observed => { stage = observed; }),
           );
           return reply.send(receipt);
         } catch (error) {

@@ -469,11 +469,30 @@ function deferred() {
   return { promise, resolve };
 }
 
+async function pointMediaSources(x: Awaited<ReturnType<typeof fixture>>, f: ArchiveFixture, angle: number) {
+  const report = f.reports[angle + 1]!;
+  const [attempt] = await x.db.execute(sql`SELECT id,result_id,engine_case_slug FROM result_attempts
+    WHERE sim_job_id=${f.executionId}::uuid AND aoa_deg=${angle}`);
+  const [point] = await x.db.execute(sql`SELECT point_content_signature FROM progressive_remote_report_sources
+    WHERE sim_job_id=${f.executionId}::uuid AND sequence=${report.sequence}`);
+  const sources = x.sources.map(source => originalMediaSource({...source,
+    sequence:report.sequence,reportSignature:report.contentSignature,pointSignature:String(point!.point_content_signature),
+    remoteResultId:String(attempt!.result_id),remoteAttemptId:String(attempt!.id),aoaDeg:angle,
+    caseSlug:String(attempt!.engine_case_slug),mediaId:randomUUID(),
+    path:`jobs/${f.executionId}/cases/${attempt!.engine_case_slug}/a0/images/${source.path.split("/").at(-1)}`,
+  }));
+  if (angle) await x.db.execute(sql`INSERT INTO progressive_remote_evidence_receipts
+    (sim_job_id,sequence,point_content_signature,result_attempt_id,remote_result_id,remote_result_attempt_id)
+    VALUES(${f.executionId}::uuid,${report.sequence},${sources[0]!.pointSignature},${attempt!.id}::uuid,
+      ${attempt!.result_id}::uuid,${attempt!.id}::uuid)`);
+  return sources;
+}
+
 /** Contention needs committed owners visible to independent PostgreSQL sessions.
  * Only the governed graph's disposable DB may retain this fixture; its container
  * cleanup owns these rows. Route transactions use the real root DB, not the
  * ordinary fixture's savepoints or a mocked database. */
-async function committedCustodyFixture() {
+async function committedCustodyFixture(twoPoints = false) {
   expect(process.env.ORIGINAL_MEDIA_CUSTODY_DISPOSABLE_DB).toBe("1");
   let seeded: ArchiveFixture | undefined;
   const db = new Proxy(client.db, {
@@ -503,11 +522,11 @@ async function committedCustodyFixture() {
     async (f) => {
       seeded = f;
     },
-    { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
+    { metadataOnlyDiagnostic: true, reportCount: twoPoints ? 3 : 2, historyRepeats: 1,
+      ...(twoPoints ? { angles: [0, 1], scientificAngles: { 2: 0, 3: 1 } } : {}) },
   );
-  return fixture({ ...seeded!, db: client.db }, false, (app) => {
-    installSyncAdmission(app);
-  });
+  const archiveFixture = { ...seeded!, db: client.db };
+  return { ...await fixture(archiveFixture, twoPoints, installSyncAdmission), archiveFixture };
 }
 
 it("retries only rolled-back owner lock timeouts with fresh transactions, bounded waits and no cloud replay", async () => {
@@ -762,6 +781,155 @@ it("retries only rolled-back owner lock timeouts with fresh transactions, bounde
   }
 }, 60_000);
 
+it("recovers a long campaign lock once per metadata request without replaying siblings or cloud proof", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  const priorEpochs = await client.sql`SELECT id FROM calculation_epochs WHERE current`;
+  const x = await committedCustodyFixture(true);
+  const blocker = createClient({ max: 1 }), observer = createClient({ max: 1 });
+  const transaction = x.db.transaction.bind(x.db);
+  let release = deferred(), holding: Promise<unknown> | undefined;
+  const holdCampaign = async () => {
+    release = deferred();
+    const ready = deferred();
+    holding = blocker.db.transaction(async tx => {
+      await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${x.campaign}::uuid FOR NO KEY UPDATE`);
+      ready.resolve();
+      await release.promise;
+    });
+    await Promise.race([ready.promise, holding.then(() => { throw Error("Missing campaign lock"); })]);
+  };
+  try {
+    const archive = await archivedCustodyReport(x.archiveFixture);
+    const other = await pointMediaSources(x, x.archiveFixture, 1);
+    const sources = [x.sources[0]!, other[0]!, x.sources[1]!, other[1]!];
+    const receipts: OriginalMediaCustodyReceipt[] = [];
+    for (const [index, source] of sources.entries()) {
+      const response = await x.put(source, x.originals.bytes[Math.floor(index / 2)]!);
+      expect(response.status).toBe(200);
+      receipts.push(await response.json() as OriginalMediaCustodyReceipt);
+    }
+    const snapshot = () => x.db.execute(sql`SELECT to_jsonb(m) AS item FROM registered_worker_original_media m
+      WHERE execution_id=${sources[0]!.executionId}::uuid ORDER BY remote_media_id`);
+    const before = await snapshot();
+    const warnings = vi.spyOn(x.app.log, "warn");
+    const rechecks = vi.spyOn(custody, "recheckOriginalMediaCustody");
+    const uploads = x.cloud.state.uploads;
+    for (const mode of ["collection", "verify", "rollback-failure", "cancel", "drift"] as const) {
+      // Start with exact warm proofs. Discard evicts the shared cache on a
+      // timeout. Only the original request's frozen proof survives for retry.
+      for (const source of sources.slice(0, 2)) {
+        const warm = await x.uploadReceipt(source);
+        expect(warm.status).toBe(200);
+        await warm.json();
+      }
+      rechecks.mockClear();
+      archive.read.mockClear();
+      warnings.mockClear();
+      const reads = x.cloud.state.reads, txids: string[] = [];
+      const initial = mode === "collection" ? 1 : 0;
+      const stop = new AbortController();
+      let failed = 0, priorLimitMs = 0, resumeMs = 0, pid = 0;
+      const start = performance.now();
+      const transactions = vi.spyOn(x.db, "transaction").mockImplementation(async run => {
+        const index = txids.length - initial;
+        if (index === 0 || (mode === "drift" && index === 4)) await holdCampaign();
+        if (index === 3) {
+          // Keep the campaign blocked beyond the old cutoff. Before any new
+          // transaction, the single-connection pool and epoch must be free.
+          resumeMs = performance.now() - start;
+          const [idle] = await observer.sql`SELECT state,xact_start FROM pg_stat_activity WHERE pid=${pid}`;
+          expect(idle).toMatchObject({ state: "idle", xact_start: null });
+          await observer.db.transaction(async tx => {
+            await tx.execute(sql`SELECT id FROM calculation_epochs WHERE id=${x.envelope.scope.epochId}::uuid FOR UPDATE NOWAIT`);
+          });
+          if (mode === "drift")
+            await observer.db.execute(sql`UPDATE progressive_remote_reports SET report=report
+              WHERE sim_job_id=${sources[0]!.executionId}::uuid AND sequence=${sources[0]!.sequence}`);
+          release.resolve();
+          await holding;
+        }
+        try {
+          return await transaction(async tx => {
+            const [session] = await tx.execute(sql`SELECT pg_backend_pid() AS pid,txid_current()::text AS txid`);
+            pid = Number(session!.pid);
+            txids.push(String(session!.txid));
+            return run(tx);
+          });
+        } catch (error) {
+          if (custody.originalMediaOwnerLockFailure(error) === "campaign-timeout") {
+            failed++;
+            if (mode === "rollback-failure") throw Object.assign(Error("connection failure"), { cause: error });
+            if (failed === 3) {
+              priorLimitMs = performance.now() - start;
+              if (mode === "cancel") setImmediate(() => stop.abort());
+            }
+          }
+          throw error;
+        }
+      });
+      try {
+        const challengeId = randomUUID();
+        const request = mode === "verify" ? x.uploadVerify(receipts[0]!, { challengeId }) :
+          fetch(`${x.base}/api/sync/v1/progressive-executions/${sources[0]!.executionId}/original-media/upload/receipts`, {
+            method: "POST", signal: stop.signal, headers: { ...x.headers, "content-type": "application/json" },
+            body: JSON.stringify({ sources: (mode === "cancel" || mode === "rollback-failure" ? sources.slice(0, 1) : sources)
+              .map(source => ({ source, sourceSha256: analysisContentHash(source) })) }),
+          });
+        if (mode === "cancel") {
+          await expect(request).rejects.toThrow();
+          await expect.poll(() => warnings.mock.lastCall?.[0], { timeout: 2_000 })
+            .toMatchObject({ event: "original_media_receipt_failed" });
+        } else {
+          const response = await request;
+          expect(response.status).toBe(200);
+          const body = await response.json();
+          if (mode === "verify") {
+            expect(body).toMatchObject({ challengeId, sourceSha256: receipts[0]!.sourceSha256,
+              object: { generation: receipts[0]!.object.generation } });
+          } else if (mode === "rollback-failure") {
+            expect(body.items).toEqual([{ status: 503, sourceSha256: receipts[0]!.sourceSha256 }]);
+          } else {
+            // Drift loses its own proof. The second group cannot spend a
+            // second long wait on this request, even under the same lock.
+            expect(body.items).toEqual(receipts.map((receipt, index) => mode === "drift"
+              ? { status: index % 2 ? 503 : 409, sourceSha256: receipt.sourceSha256 }
+              : { status: 200, sourceSha256: receipt.sourceSha256, receipt }));
+          }
+        }
+        expect(txids).toHaveLength({ collection: 5, verify: 4, "rollback-failure": 1, cancel: 3, drift: 7 }[mode]);
+        expect(new Set(txids).size).toBe(txids.length);
+        expect(rechecks).toHaveBeenCalledTimes(txids.length);
+        expect(failed).toBe(mode === "rollback-failure" ? 1 : mode === "drift" ? 6 : 3);
+        const calls = rechecks.mock.calls.slice(initial, initial + 4);
+        expect(calls.every(call => call[3] === calls[0]![3] && call[2].sequence === sources[initial]!.sequence)).toBe(true);
+        expect(archive.read).not.toHaveBeenCalled();
+        expect(x.cloud.state.reads - reads).toBe(mode === "verify" ? 1 : 0);
+        expect(x.cloud.state.uploads).toBe(uploads);
+        if (mode === "collection" || mode === "verify") {
+          expect(resumeMs - priorLimitMs).toBeGreaterThanOrEqual(4_450);
+          expect(resumeMs).toBeLessThan(13_000);
+          console.info("original-media campaign lock recovery", { mode, priorLimitMs: Math.round(priorLimitMs),
+            resumeMs: Math.round(resumeMs), elapsedMs: Math.round(performance.now() - start),
+            failed, reportReads: archive.read.mock.calls.length, objectReads: x.cloud.state.reads - reads });
+        }
+      } finally {
+        transactions.mockRestore();
+        release.resolve();
+        await holding;
+      }
+      expect(await snapshot()).toEqual(before);
+    }
+  } finally {
+    release.resolve();
+    await holding;
+    await x.app.close();
+    await Promise.all([blocker.sql.end(), observer.sql.end()]);
+    await client.sql`UPDATE calculation_epochs SET current=false WHERE current`;
+    for (const epoch of priorEpochs)
+      await client.sql`UPDATE calculation_epochs SET current=true WHERE id=${epoch.id}`;
+  }
+}, 90_000);
+
 it("does not retry cloud failures, non-lock errors, conflicts, writes or an uncertain commit", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(
@@ -788,6 +956,15 @@ it("does not retry cloud failures, non-lock errors, conflicts, writes or an unce
         expect(transactions).not.toHaveBeenCalled();
         cloud.mockRestore();
         const recheck = vi.spyOn(custody, "recheckOriginalMediaCustody");
+        // A lookalike SQLSTATE or HTTP error chain is not a driver rollback.
+        for (const error of [sqlError(), Object.assign(Error("busy"), { statusCode: 503, cause: sqlError() })]) {
+          transactions.mockClear();
+          recheck.mockRejectedValueOnce(error);
+          const response = await x.uploadReceipt(source);
+          expect(response.status).toBe(503);
+          await response.body?.cancel();
+          expect(transactions).toHaveBeenCalledTimes(1);
+        }
         for (const error of [
           Error("55P03 is only text"),
           ...["57014", "40001", "08006"].map((code) =>
@@ -1266,20 +1443,7 @@ it("groups interleaved eight-point receipt discovery without changing source ord
       await archivedCustodyReport(f);
       for (const angle of angles) {
         const report = f.reports[angle+1]!;
-        const [attempt] = await x.db.execute(sql`SELECT id,result_id,engine_case_slug FROM result_attempts
-          WHERE sim_job_id=${f.executionId}::uuid AND aoa_deg=${angle}`);
-        const [point] = await x.db.execute(sql`SELECT point_content_signature FROM progressive_remote_report_sources
-          WHERE sim_job_id=${f.executionId}::uuid AND sequence=${report.sequence}`);
-        const sources = x.sources.map(source => originalMediaSource({...source,
-          sequence:report.sequence,reportSignature:report.contentSignature,pointSignature:String(point!.point_content_signature),
-          remoteResultId:String(attempt!.result_id),remoteAttemptId:String(attempt!.id),aoaDeg:angle,
-          caseSlug:String(attempt!.engine_case_slug),mediaId:randomUUID(),
-          path:`jobs/${f.executionId}/cases/${attempt!.engine_case_slug}/a0/images/${source.path.split("/").at(-1)}`,
-        }));
-        if (angle) await x.db.execute(sql`INSERT INTO progressive_remote_evidence_receipts
-          (sim_job_id,sequence,point_content_signature,result_attempt_id,remote_result_id,remote_result_attempt_id)
-          VALUES(${f.executionId}::uuid,${report.sequence},${sources[0]!.pointSignature},${attempt!.id}::uuid,
-            ${attempt!.result_id}::uuid,${attempt!.id}::uuid)`);
+        const sources = await pointMediaSources(x, f, angle);
         await configureWorker({...x,report},sources);
         for (const [index,source] of sources.entries()) {
           await mkdir(dirname(join(root,source.path)),{recursive:true});
