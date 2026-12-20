@@ -67,6 +67,7 @@ const installed = "/opt/airfoilfoam-retention/bin/python";
 const live = sql`('pending','submitted','running','ingesting')`;
 const boundedTransferRetryReason = "bounded original media transfer";
 const boundedFrameTransferRetryReason = "bounded frame image transfer";
+type WorkerRetirementQueueLane = "new" | "preparation" | "retry";
 
 type Options = {
   action: "preview" | "apply" | "recover";
@@ -75,6 +76,7 @@ type Options = {
   timeoutMs: number;
   plan?: string;
   ordinaryPlan?: string;
+  queueLane?: WorkerRetirementQueueLane;
 };
 type Receipt = {
   version: 1;
@@ -124,6 +126,7 @@ type RecordState = {
         state: "authorized" | "removed";
         authority: string;
         authorizedAt: string;
+        queueLane?: WorkerRetirementQueueLane;
         removedAt?: string;
         originalMedia?: WorkerRetirementOriginalMedia["receipt"][];
         selectedMedia?: WorkerRetirementOriginalMedia["receipt"][];
@@ -1012,6 +1015,7 @@ async function retireClosedWorkerJobInternal(
         authority,
         state: "authorized" as const,
         authorizedAt: new Date().toISOString(),
+        ...(options.queueLane ? { queueLane: options.queueLane } : {}),
         ...(packet.originalMedia
           ? {
               originalMedia: packet.originalMedia.map((p) => p.receipt),
@@ -1150,18 +1154,49 @@ async function findNextWorkerRetirement(db: DB) {
       id: string;
       authorization: string | null;
       ordinary: string;
-    }>(sql`SELECT j.id,
-      j.strip_report#>>'{workerRetirement,plan}' AS authorization,
-      j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS ordinary
-      FROM sim_jobs j WHERE ${eligible}
-        AND COALESCE(j.strip_report#>>'{workerRetirement,state}','authorized')='authorized'
-        AND COALESCE((j.strip_report#>>'{workerRetirementRetry,after}')::timestamptz,'-infinity')<=now()
-      ORDER BY (j.strip_report ? 'workerRetirement') DESC,
-        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
-          THEN 1 ELSE 0 END,
-        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
-          THEN (j.strip_report#>>'{workerRetirementRetry,attemptedAt}')::timestamptz END ASC NULLS LAST,
-        (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint DESC NULLS LAST,j.id LIMIT 1`);
+      queueLane: WorkerRetirementQueueLane;
+    }>(sql`WITH queued AS MATERIALIZED (
+      SELECT j.id,j.strip_report->'workerRetirement' AS retirement,
+        j.strip_report->'workerRetirementRetry' AS retry,
+        j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS ordinary,
+        (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint AS bytes
+      -- Expose the existing partial-index predicate, then detoast each JSON
+      -- object once. OFFSET 0 retains that boundary without changing eligible.
+      FROM (SELECT id,status,engine_state,engine_job_id,"ingestedAt",stripped_at,
+        request_payload || '{}'::jsonb AS request_payload,
+        strip_report || '{}'::jsonb AS strip_report,ingest_lease_token,ingest_lease_expires_at
+        FROM sim_jobs WHERE strip_report ?| ARRAY['closedProcessorFileRead','closedWorkingFileRead','processorRegistered'] OFFSET 0) j
+      WHERE ${eligible}
+    ), classified AS MATERIALIZED (
+      SELECT *,CASE WHEN retry IS NULL THEN 0
+        WHEN retry->>'reason' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
+          AND coalesce((retry->>'progressFiles')::bigint,0)>0
+          AND coalesce((retry->>'progressBytes')::bigint,0)>0 THEN 1
+        ELSE 2 END AS lane,
+        (retry->>'attemptedAt')::timestamptz AS attempted,
+        (retirement->>'authorizedAt')::timestamptz AS authorized
+      FROM queued
+    ), previous AS (
+      -- Reuse the same eligible-row snapshot, including not-yet-due retries
+      -- and completed authorizations. Successful work must advance fairness
+      -- too; a process restart must not reset it. No second job-table scan.
+      SELECT CASE WHEN attempted>coalesce(authorized,'-infinity') THEN
+        CASE retry->>'queueLane' WHEN 'new' THEN 0 WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
+          ELSE CASE WHEN lane=1 THEN 1 ELSE 2 END END
+        ELSE CASE retirement->>'queueLane' WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2 ELSE 0 END
+        END AS lane
+      FROM classified WHERE greatest(attempted,authorized) IS NOT NULL
+      ORDER BY greatest(attempted,authorized) DESC,id LIMIT 1
+    ) SELECT id,retirement->>'plan' AS authorization,ordinary,
+      CASE lane WHEN 0 THEN 'new' WHEN 1 THEN 'preparation' ELSE 'retry' END AS "queueLane"
+      FROM classified
+      WHERE COALESCE(retirement->>'state','authorized')='authorized'
+        AND COALESCE((retry->>'after')::timestamptz,'-infinity')<=now()
+      -- Recovery remains first. Otherwise take the next nonempty queue in a
+      -- durable three-turn rotation, then rotate retries by age, not bytes.
+      ORDER BY (retirement IS NOT NULL) DESC,
+        mod(lane-coalesce((SELECT lane FROM previous),2)+5,3),
+        attempted ASC NULLS FIRST,bytes DESC NULLS LAST,id LIMIT 1`);
   });
 }
 
@@ -1210,6 +1245,7 @@ export async function retireNextWorkerJob(
           action: resume ? "recover" : "apply",
           plan: candidate.authorization ?? undefined,
           ordinaryPlan: candidate.ordinary,
+          queueLane: candidate.queueLane,
           volume,
           signal: deadline,
           timeoutMs: 30_000,
@@ -1249,6 +1285,7 @@ export async function retireNextWorkerJob(
           : sql`interval '30 minutes'`;
         await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
           jsonb_build_object('workerRetirementRetry',jsonb_build_object('reason',${reason}::text,
+            'queueLane',${candidate.queueLane}::text,
             'after',clock_timestamp()+${retryInterval},'attemptedAt',clock_timestamp(),
             'progressFiles',${boundedTransferProgress ? transferBudget!.successfulFiles : null}::int,
             'progressBytes',${boundedTransferProgress ? transferBudget!.successfulBytes : null}::bigint))
