@@ -10,6 +10,11 @@ import {
   progressiveExecutionPolicySql,
 } from "./progressive-execution-policy";
 import {
+  fastPassAllowsUnitSql,
+  fastPassFrontierSql,
+  fastPassReadySourceSql,
+} from "./progressive-fast-pass-admission";
+import {
   initialFastAnchors,
   PRECISE_SOLVER_SELECTION_POLICY,
   PROGRESSIVE_COMPUTE_POLICY,
@@ -352,6 +357,11 @@ export async function claimProgressiveCfdUnit(
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
+    const passFrontier = fastPassFrontierSql(String(epoch.id));
+    const admission = sql`${progressiveAdmissionFrontierSql(String(epoch.id))}, ${passFrontier}`;
+    const passGuard = fastPassAllowsUnitSql();
+    const managedFast = sql`(work.stage = 2 AND NOT generation.benchmark_only AND EXISTS (
+      SELECT FROM fast_pass_frontier pass WHERE pass.campaign_id = generation.campaign_id))`;
     const shortOnly = input.remoteSolverId
       ? await registeredWindowForNewClaim(connection, input.remoteSolverId)
       : null;
@@ -458,15 +468,15 @@ export async function claimProgressiveCfdUnit(
     )`;
     // V1 admits complete FAST groups. Maintenance instead restricts each
     // ordinary candidate and each fill, without overriding its sealed recipe.
-    const shortOnlyFilter = maintenance ? steadyMaintenanceCandidateSql() : shortOnly ? sql`(${progressiveCohortInitializedSql()}) AND (
+    const shortOnlyFilter = maintenance ? steadyMaintenanceCandidateSql() : shortOnly ? sql`(${managedFast} OR ${progressiveCohortInitializedSql()}) AND (
       ${registeredShortWorkOnlyCandidateSql({
         recipe: effectiveRecipe, budget: effectiveBudget, recoveryParent,
         policy: shortOnly.plan.policy, solverId: input.remoteSolverId,
         requireUniformBudget: input.solverBudgetVersion !== 2,
         maximumCases: Math.min(input.sameTarget ? SHORT_WORK_ONLY_MAX_CASES : input.maximumUnits ?? 1, SHORT_WORK_ONLY_MAX_CASES),
-        eligibleUnit: sql`(${attemptAvailable}) AND (${familyFilter}) AND (${recoveryOwner})
+        eligibleUnit: sql`(${passGuard}) AND (${attemptAvailable}) AND (${familyFilter}) AND (${recoveryOwner})
           AND (unit.retry_after IS NULL OR unit.retry_after<=clock_timestamp())
-          AND (unit.purpose<>'adaptive' OR ${progressiveInitialCoverageCompleteSql()})`,
+          AND (unit.purpose<>'adaptive' OR ${managedFast} OR ${progressiveInitialCoverageCompleteSql()})`,
         allowClaimed: input.sameTarget
           ? sql`unit.state='leased' AND unit.lease_owner=${input.owner} AND unit.lease_until>clock_timestamp()
               ${isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy) ? sql`AND EXISTS (
@@ -475,7 +485,7 @@ export async function claimProgressiveCfdUnit(
           : sql`false`,
       })})` : sql`true`;
     const campaignWindowFilter = maintenance
-      ? sql`${shortOnlyFilter} AND ((work.stage=2 AND ${progressiveCohortInitializedSql()})
+      ? sql`${shortOnlyFilter} AND ((work.stage=2 AND (${managedFast} OR ${progressiveCohortInitializedSql()}))
           OR (work.stage=3 AND ${preciseTargetReady}))`
       : shortOnlyFilter;
     if (input.requireSweeperEnabled) {
@@ -484,50 +494,45 @@ export async function claimProgressiveCfdUnit(
       );
       if (!state?.enabled) return null;
     }
+    const ordinarySource = sql`FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_generations generation ON generation.id = work.generation_id`;
+    // A managed campaign that is still in FAST must not search the precise
+    // backlog, even on a capability miss or a completely empty ready list.
+    const campaignCandidate = (mode: "ordinary" | "stage2" | "ready") => sql`
+      SELECT 1 ${mode === "ready" ? fastPassReadySourceSql() : ordinarySource}
+      WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
+        AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
+        AND work.state = 'pending' AND unit.state = 'pending'
+        AND ${mode === "ready" ? sql`NOT generation.benchmark_only` : sql`
+          ${mode === "stage2" ? sql`work.stage = 2` : sql`work.stage IN (2, 3)`}
+          AND work.stage = ${effectiveProgressiveStageSql()} AND (NOT generation.benchmark_only OR work.stage = 2)`}
+        AND ${passGuard}
+        AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
+        AND ${targetFilter} AND ${familyFilter} AND ${recoveryOwner}
+        AND ${previousExecutionStopped} AND ${campaignWindowFilter}
+        AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
+        AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
+    `;
     const [campaign] = await connection.execute(sql`
-      WITH ${progressiveAdmissionFrontierSql(String(epoch.id))}
+      WITH ${admission}
         ${shortOnly ? sql`, ${progressiveCohortReadinessSql(String(epoch.id))}` : sql``}
       SELECT campaign.id, campaign.current_plan_revision_id,
         EXISTS (SELECT 1 FROM progressive_admission_frontier frontier
           WHERE frontier.campaign_id = campaign.id) AS subsonic_first,
         coalesce((SELECT high_allowed FROM progressive_admission_frontier frontier
           WHERE frontier.campaign_id = campaign.id), true) AS high_allowed,
-        NOT EXISTS (
-          SELECT 1 FROM progressive_generations generation JOIN progressive_work work ON work.generation_id = generation.id
-          JOIN progressive_cfd_units unit ON unit.work_id = work.id
-          WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
-            AND ${targetFilter}
-            AND ${familyFilter}
-            AND ${recoveryOwner}
-            AND ${previousExecutionStopped}
-            AND ${campaignWindowFilter}
-            AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
-            AND work.stage = 2 AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
-            AND (generation.benchmark_only = false OR work.stage = 2)
-            AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
-            AND unit.state = 'pending' AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
-            AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
-        ) AS all_stage3
+        managed.campaign_id IS NOT NULL AS fast_pass,
+        CASE WHEN managed.campaign_id IS NOT NULL THEN managed.fast_complete
+          ELSE NOT EXISTS (${campaignCandidate("stage2")}) END AS all_stage3
       FROM sim_campaigns campaign
-      WHERE campaign.status IN ('active', 'attention') AND EXISTS (
-        SELECT 1 FROM progressive_generations generation JOIN progressive_work work ON work.generation_id = generation.id
-        JOIN progressive_cfd_units unit ON unit.work_id = work.id
-        WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
-          AND ${targetFilter}
-          AND ${familyFilter}
-          AND ${recoveryOwner}
-          AND ${previousExecutionStopped}
-          AND ${campaignWindowFilter}
-          AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
-          AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
-          AND (generation.benchmark_only = false OR work.stage = 2)
-          AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
-          AND unit.state = 'pending' AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
-          AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
-      )
+      LEFT JOIN fast_pass_frontier managed ON managed.campaign_id = campaign.id
+      WHERE campaign.status IN ('active', 'attention') AND CASE
+        WHEN managed.campaign_id IS NOT NULL AND NOT managed.fast_complete
+          THEN EXISTS (${campaignCandidate("ready")})
+        ELSE EXISTS (${campaignCandidate("ordinary")}) END
       -- Composition needs this same mutex. Acquire it before generation/work
       -- locks instead of upgrading a shared campaign lock afterwards.
-      ORDER BY campaign.priority DESC, campaign."createdAt", campaign.id LIMIT 1 FOR UPDATE ${input.campaignLockMode === "wait" ? sql`` : sql`SKIP LOCKED`}
+      ORDER BY campaign.priority DESC, campaign."createdAt", campaign.id LIMIT 1 FOR UPDATE OF campaign ${input.campaignLockMode === "wait" ? sql`` : sql`SKIP LOCKED`}
     `);
     if (!campaign) return null;
     // A registered claimant can queue fairly for the campaign without blocking
@@ -540,7 +545,8 @@ export async function claimProgressiveCfdUnit(
     // while filling the rest of a homogeneous same-target batch.
     // A maintenance assignment cannot spend a shared retry, measured repair
     // or completion turn, or create a steady vacancy diversion.
-    const firstLowClaim = !maintenance && !input.sameTarget && campaign.subsonic_first === true;
+    const fastOnly = campaign.fast_pass === true && !campaign.all_stage3;
+    const firstLowClaim = !fastOnly && !maintenance && !input.sameTarget && campaign.subsonic_first === true;
     const alternateLowStages = firstLowClaim && !campaign.all_stage3;
     const alternateLowPrecise = firstLowClaim && !input.preferredWorkId;
     const spareHint = alternateLowPrecise && !shortOnly && input.remoteSolverId != null
@@ -581,7 +587,7 @@ export async function claimProgressiveCfdUnit(
       ? sql`AND work.id = ${input.preferredWorkId}::uuid AND target.mach > 0 AND target.mach < 1`
       : sql``;
     const preciseOnly = campaign.all_stage3 && !maintenance;
-    const cohortReadiness = preciseOnly
+    const cohortReadiness = preciseOnly || (fastOnly && !shortOnly)
       ? sql``
       : sql`, ${progressiveCohortReadinessSql(
           String(epoch.id),
@@ -589,10 +595,10 @@ export async function claimProgressiveCfdUnit(
           true,
           input.preferredWorkId,
         )}`;
-    const cohortInitialized = preciseOnly
+    const cohortInitialized = preciseOnly || fastOnly
       ? sql`true`
       : progressiveCohortInitializedSql();
-    const initialCoverageComplete = preciseOnly
+    const initialCoverageComplete = preciseOnly || fastOnly
       ? sql`true`
       : progressiveInitialCoverageCompleteSql();
     let selected: SQL;
@@ -626,9 +632,7 @@ export async function claimProgressiveCfdUnit(
       AND unit.error = 'unstarted submission retry budget exhausted or history incomplete'
       AND unit.retry_after <= clock_timestamp()
       THEN unit.retry_after END ASC NULLS LAST,` : sql``;
-    const candidateFrom = sql`FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
-    JOIN progressive_generations generation ON generation.id = work.generation_id
-    JOIN polar_analysis_targets target ON target.id = work.target_id`;
+    const candidateFrom = sql`${ordinarySource} JOIN polar_analysis_targets target ON target.id = work.target_id`;
     const candidateGuard = sql`generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
       ${preferredWork}
       AND (work.stage = 3 OR ${cohortInitialized})
@@ -638,20 +642,49 @@ export async function claimProgressiveCfdUnit(
       AND ${previousExecutionStopped}
       AND ${shortOnlyFilter}
       AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
-      AND generation.status = 'active' AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
+      AND generation.status = 'active' AND work.state = 'pending' AND ${passGuard}
+      AND ${fastOnly ? sql`work.stage = 2 AND NOT generation.benchmark_only` :
+        sql`work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3)`}
       AND (generation.benchmark_only = false OR work.stage = 2)
       AND (work.stage <> 3 OR ${preciseTargetReady})
       AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
       AND unit.state = 'pending' AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
       AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
       AND (unit.purpose <> 'adaptive' OR ${initialCoverageComplete})`;
-    if (preciseOnly) {
+    if (fastOnly) {
+      // Only planner-selected IDs can become heads. Look up each head by
+      // primary key for the full guards and locks, continuing past a miss
+      // without falling back to an unrestricted scan or a different pass.
+      selected = sql`selected AS MATERIALIZED (
+        SELECT candidate.id
+        FROM (
+          SELECT unit.id ${fastPassReadySourceSql()}
+          JOIN polar_analysis_targets target ON target.id = work.target_id
+          WHERE generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
+            AND generation.plan_revision_id = ${campaign.current_plan_revision_id}::uuid
+            AND generation.status = 'active' AND work.state = 'pending'
+            AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
+            ${preferredWork}
+            ${input.sameTarget ? sql`AND generation.id = ${input.sameTarget.generationId}::uuid
+              AND work.target_id = ${input.sameTarget.targetId}` : sql``}
+          ORDER BY (unit.attempts = 0) DESC, generation.created_at, generation.id,
+            work.target_id, array_position(page.ready_ids, unit.id), unit.id
+          OFFSET 0
+        ) heads
+        JOIN LATERAL (
+          SELECT unit.id ${candidateFrom}
+          WHERE unit.id = heads.id AND ${candidateGuard}
+          LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
+        ) candidate ON true
+        LIMIT 1
+      )`;
+    } else if (preciseOnly) {
       const selectStage3Candidate = async (
         machPredicate: SQL,
         orderBy: SQL,
       ) => {
         const [candidate] = await connection.execute(sql`
-          WITH ${progressiveAdmissionFrontierSql(String(epoch.id))}
+          WITH ${admission}
           SELECT unit.id
           FROM progressive_cfd_units unit
           JOIN progressive_work work ON work.id = unit.work_id
@@ -662,7 +695,7 @@ export async function claimProgressiveCfdUnit(
             AND generation.status = 'active' AND work.stage = 3
             AND (generation.benchmark_only = false OR work.stage = 2)
             AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
-            AND ${preciseTargetReady}
+            AND ${preciseTargetReady} AND ${passGuard}
             AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
             AND (${machPredicate})
             ${preferredWork}
@@ -762,7 +795,7 @@ export async function claimProgressiveCfdUnit(
       }
     }
     const readSelectedUnit = (selection: SQL, heads?: SQL, includeAdmission = true) => connection.execute(sql`
-      WITH ${includeAdmission ? sql`${progressiveAdmissionFrontierSql(String(epoch.id))}${cohortReadiness}, ` : sql``}${heads ? sql`${heads}, ` : sql``}${selection}
+      WITH ${includeAdmission ? sql`${admission}${cohortReadiness}, ` : sql``}${heads ? sql`${heads}, ` : sql``}${selection}
       SELECT unit.id, unit.work_id, work.generation_id, work.target_id, scope.revision_id, unit.active_seconds,
         ${spareHint ? sql`unit.retry_after,
           (SELECT revision.snapshot FROM simulation_preset_revisions revision WHERE revision.id=scope.revision_id) AS source_snapshot,
@@ -943,7 +976,7 @@ export async function claimProgressiveCfdUnit(
                 // rejects the entire opportunity and releases its probe locks.
                 const remainder = await tx.execute(sql`
                   /* bounded precise completion exact alternative */
-                  WITH ${progressiveAdmissionFrontierSql(String(epoch.id))}${cohortReadiness}
+                  WITH ${admission}${cohortReadiness}
                   SELECT unit.id, unit.ordinal, unit.aoa_deg, unit.attempts, scope.angles, ${effectiveRecipe} AS recipe,
                     ${effectiveBudget} - unit.active_seconds AS remaining_active_seconds,
                     unit.active_budget_seconds - unit.active_seconds AS ordinary_fill_seconds,
@@ -1005,11 +1038,20 @@ export async function claimProgressiveCfdUnit(
     const enabledGuard = input.requireSweeperEnabled
       ? sql`AND EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)`
       : sql``;
+    // Revalidate after the campaign, generation, work and unit locks. A
+    // planner refresh or lease-triggered invalidation requires a new clean
+    // page. This applies to same-target fills just like the first claim.
+    const recheckPass = campaign.fast_pass === true ? sql`AND EXISTS (
+      SELECT FROM progressive_work work JOIN progressive_generations generation ON generation.id = work.generation_id
+      WHERE work.id = unit.work_id AND generation.campaign_id = ${campaign.id}::uuid
+        AND ${fastPassAllowsUnitSql(true)}
+    )` : sql``;
     const [leased] = await connection.execute(sql`
+      ${campaign.fast_pass === true ? sql`WITH ${passFrontier}` : sql``}
       UPDATE progressive_cfd_units AS unit SET state = 'leased', lease_token = ${token}, lease_owner = ${input.owner},
         lease_until = clock_timestamp() + ${input.leaseSeconds} * interval '1 second', attempts = attempts + 1,
         error = CASE WHEN retry_after IS NOT NULL THEN NULL ELSE error END, retry_after = NULL
-      WHERE unit.id = ${unit.id} AND ${diagnosticReviewsCleared} ${enabledGuard}
+      WHERE unit.id = ${unit.id} AND unit.state = 'pending' AND ${diagnosticReviewsCleared} ${enabledGuard} ${recheckPass}
       RETURNING unit.id
     `);
     if (!leased) return null;

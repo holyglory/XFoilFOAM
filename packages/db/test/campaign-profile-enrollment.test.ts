@@ -11,6 +11,7 @@ import {
   progressiveFastPassCompleteSql,
   progressiveTargetCohortSql,
 } from "../src/progressive-execution-policy";
+import { fastPassAllowsUnitSql, fastPassFrontierSql } from "../src/progressive-fast-pass-admission";
 import { authorizeProgressiveRemoteStart } from "../src/progressive-remote-start";
 import { readProgressiveRemoteContinuation } from "../src/progressive-remote-continuation";
 import { solverGeometryCompatibility } from "../src/solver-evidence-geometry";
@@ -1561,6 +1562,21 @@ beforeAll(async () => {
       "../migrations",
     ),
   });
+  // This suite creates its own disposable database. On the admission-only
+  // branch the policy migration is supplied independently at integration.
+  // Never replace a migrated table, its constraints or its invalidation hooks.
+  const [passSchema] = await db.execute(sql`SELECT to_regclass('campaign_fast_pass_policies') IS NULL
+    AND to_regclass('progressive_fast_pass_targets') IS NULL AS absent`);
+  if (passSchema.absent) {
+    await db.execute(sql`CREATE TABLE campaign_fast_pass_policies (
+      campaign_id uuid PRIMARY KEY REFERENCES sim_campaigns(id) ON DELETE CASCADE,
+      policy text NOT NULL, activated_at timestamptz NOT NULL DEFAULT clock_timestamp())`);
+    await db.execute(sql`CREATE TABLE progressive_fast_pass_targets (
+      work_id uuid PRIMARY KEY REFERENCES progressive_work(id) ON DELETE CASCADE, campaign_id uuid NOT NULL,
+      generation_id uuid NOT NULL, target_id text NOT NULL, high boolean NOT NULL, required int NOT NULL,
+      credited int NOT NULL DEFAULT 0, ready_ids uuid[] NOT NULL DEFAULT '{}',
+      dirty boolean NOT NULL DEFAULT true, checked_at timestamptz)`);
+  }
   const completeUnitIndexes = await db.execute(sql`
     SELECT indexname
     FROM pg_indexes
@@ -20109,6 +20125,191 @@ describe("subsonic through precise priority", () => {
     }
     return { campaignId, generationId: String(generation.id), epochId: String(generation.epoch_id), baselines };
   }
+
+  async function projectFastPages(connection: DB, fixture: Awaited<ReturnType<typeof scope>>) {
+    await connection.execute(sql`INSERT INTO campaign_fast_pass_policies(campaign_id, policy, activated_at)
+      VALUES (${fixture.campaignId}::uuid, 'steady-fast-passes-v1', clock_timestamp())`);
+    return connection.execute(sql`INSERT INTO progressive_fast_pass_targets AS page
+      (work_id,campaign_id,generation_id,target_id,high,required,ready_ids,dirty,checked_at)
+      SELECT work.id, ${fixture.campaignId}::uuid, work.generation_id, work.target_id, target.mach>=1,
+        cardinality(grid.angles), ARRAY(SELECT unit.id FROM progressive_cfd_units unit
+          WHERE unit.work_id=work.id AND unit.state='pending' ORDER BY unit.ordinal DESC LIMIT 2), false, clock_timestamp()
+      FROM progressive_work work JOIN progressive_generation_targets grid
+        ON grid.generation_id=work.generation_id AND grid.target_id=work.target_id
+      JOIN polar_analysis_targets target ON target.id=work.target_id
+      WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=2
+      ON CONFLICT (work_id) DO UPDATE SET dirty=false,checked_at=clock_timestamp(),ready_ids=excluded.ready_ids
+      RETURNING work_id, high, target_id, ready_ids[1] AS first, ready_ids[2] AS second`);
+  }
+
+  it("uses only clean FAST pass IDs for registered, preferred and paired claims, without scanning precise work", async () => {
+    const fixture = await scope(true, Array.from({ length: 129 }, (_, index) => (index - 64) / 8));
+    expect(await initializeProgressiveCfdWork(db)).toBe(6);
+    await completionRollback(async connection => {
+      // Give the real selectors a larger, ineligible precise queue. No solver
+      // output, stops or credit are manufactured for this query-plan check.
+      const backlog = await connection.execute(sql`INSERT INTO progressive_cfd_units
+        (work_id,aoa_deg,ordinal,purpose,recipe,reason,active_budget_seconds,policy_version)
+        SELECT work.id, angle.alpha, angle.ordinal-1, 'precise', grid.recipes->'precise',
+          'precise_requested_grid', ${PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds}, ${PROGRESSIVE_COMPUTE_POLICY.version}
+        FROM progressive_work work JOIN progressive_generation_targets grid
+          ON grid.generation_id=work.generation_id AND grid.target_id=work.target_id
+        CROSS JOIN LATERAL unnest(grid.angles) WITH ORDINALITY AS angle(alpha,ordinal)
+        WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=3 RETURNING id`);
+      expect(backlog).toHaveLength(3 * 129);
+      await connection.execute(sql`ANALYZE progressive_cfd_units`);
+      const pages = await projectFastPages(connection, fixture);
+      const low = pages.find(page => !page.high)!;
+      // Invalidate immediately on first lease, even on a standalone build
+      // before the integration migration has added the production trigger.
+      await connection.execute(sql`CREATE FUNCTION invalidate_test_fast_page() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}' WHERE work_id=NEW.work_id;
+        RETURN NEW; END $$`);
+      await connection.execute(sql`CREATE TRIGGER invalidate_test_fast_page AFTER UPDATE OF state ON progressive_cfd_units
+        FOR EACH ROW WHEN (NEW.state='leased') EXECUTE FUNCTION invalidate_test_fast_page()`);
+      const remoteSolverId = randomUUID();
+      await connection.execute(sql`INSERT INTO registered_remote_solvers
+        (id, instance_id, instance_name, cpu_capacity, cpu_budget, max_active_polar_promises)
+        VALUES (${remoteSolverId}::uuid, ${randomUUID()}, 'registered FAST passes', 96, 96, 96)`);
+      const options = { owner: "pass-claim", leaseSeconds: 120, localTimeStepVersion: 1, solverBudgetVersion: 2 };
+      const preferredWorkId = String(low.work_id);
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true WHERE work_id=${preferredWorkId}::uuid`);
+      expect(await claimProgressiveCfdUnit(connection, options)).toBeNull();
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,credited=1 WHERE work_id=${preferredWorkId}::uuid`);
+      // Two ready IDs would exceed the one remaining slot.
+      expect(await claimProgressiveCfdUnit(connection, { ...options, preferredWorkId })).toBeNull();
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET credited=0 WHERE work_id=${preferredWorkId}::uuid`);
+
+      const plans: string[] = [];
+      const capture = (current: DB): DB => ({
+        execute: async (statement: SQL) => {
+          const query = new PgDialect().sqlToQuery(statement).sql;
+          if (!plans.includes("selection") && (query.includes("AS all_stage3") || query.includes("selected AS MATERIALIZED"))) {
+            const [explain] = await current.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`);
+            const visit = (node: Record<string, unknown>) => {
+              if (Number(node["Actual Loops"]) > 0) {
+                if (node["Relation Name"] === "progressive_cfd_units")
+                  expect(node["Node Type"], String(node.Alias)).not.toBe("Seq Scan");
+                expect(Number(node["Temp Written Blocks"])).toBe(0);
+              }
+              for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) visit(child);
+            };
+            visit((explain["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+            plans.push(query.includes("AS all_stage3") ? "campaign" : "selection");
+          }
+          return current.execute(statement);
+        },
+        transaction: (run: (transaction: DB) => Promise<unknown>) =>
+          current.transaction(transaction => run(capture(transaction as unknown as DB))),
+      }) as unknown as DB;
+      const batch = await claimProgressiveCfdBatch(capture(connection), { ...options, remoteSolverId, maximumUnits: 8 });
+      expect(plans).toEqual(["campaign", "selection"]);
+      expect(batch.map(lease => lease.id)).toEqual([low.first]);
+      const first = batch[0]!;
+      const sameTarget = { generationId: first.generationId, targetId: first.targetId,
+        recipe: first.recipe, remainingActiveSeconds: first.remainingActiveSeconds };
+      expect(await claimProgressiveCfdUnit(connection, { ...options, sameTarget })).toBeNull();
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,checked_at=clock_timestamp(),
+        ready_ids=ARRAY[${low.second}::uuid] WHERE work_id=${preferredWorkId}::uuid`);
+      expect(await claimProgressiveCfdUnit(connection, { ...options, remoteSolverId, preferredWorkId, sameTarget }))
+        .toMatchObject({ id: low.second, stage: 2 });
+      expect(await connection.execute(sql`SELECT lease_token FROM progressive_cfd_units
+        WHERE id=${low.first}::uuid AND state='leased'`)).toEqual([{ lease_token: first.token }]);
+    });
+  });
+
+  it("requires complete low FAST then low precise before Mach one and closes high on expansion", async () => {
+    const fixture = await scope(true);
+    expect(await initializeProgressiveCfdWork(db)).toBe(3);
+    const assigned = (await claimCfd())!;
+    const pages = await projectFastPages(db, fixture);
+    const low = pages.find(page => !page.high)!;
+    const frontier = async () => (await db.execute(sql`WITH ${fastPassFrontierSql(fixture.epochId)}
+      SELECT quota, high, fast_complete FROM fast_pass_frontier WHERE campaign_id=${fixture.campaignId}::uuid`))[0];
+    const lowDue = { quota: 2, high: false, fast_complete: false };
+    expect(await frontier()).toEqual(lowDue);
+    // Adoption while a single-angle job is assigned must preserve its token,
+    // normal evidence ingestion and independent stop acknowledgement.
+    expect((await finish(assigned, true)).settlement).toMatchObject({ complete: 1 });
+    await advanceProgressiveCfdStages(db);
+    expect(await initializeProgressiveCfdWork(db)).toBe(1);
+    expect(await claimCfd()).toBeNull();
+    await db.execute(sql`UPDATE progressive_fast_pass_targets SET credited=1,dirty=false,checked_at=clock_timestamp()
+      WHERE work_id=${low.work_id}::uuid`);
+    expect(await frontier()).toEqual({ quota: null, high: false, fast_complete: true });
+    await db.execute(sql`UPDATE progressive_scope_requests SET requested_version=requested_version+1
+      WHERE campaign_id=${fixture.campaignId}::uuid`);
+    expect(await claimCfd()).toBeNull();
+    await db.execute(sql`UPDATE progressive_scope_requests SET processed_version=requested_version
+      WHERE campaign_id=${fixture.campaignId}::uuid`);
+    const precise = (await claimCfd())!;
+    expect(precise).toMatchObject({ stage: 3, targetId: assigned.targetId });
+    expect(await claimCfd()).toBeNull();
+    expect((await finish(precise, true)).settlement).toMatchObject({ complete: 1 });
+    await advanceProgressiveCfdStages(db);
+    expect(await frontier()).toEqual({ quota: 2, high: true, fast_complete: false });
+    expect(await claimProgressiveCfdUnit(db, { owner: "transient-fast", leaseSeconds: 120,
+      allowedSolverFamilies: ["rhoPimpleFoam"] })).toBeNull();
+    const high = (await claimCfd())!;
+    expect(high.stage).toBe(2);
+    expect(high.physical.derived.mach).toBe(1);
+    await newProfile();
+    await reconcileCampaignProfileEnrollment(db);
+    expect((await frontier()).high).toBe(false);
+    const expansion = await reconcileProgressiveGenerationRequest(db);
+    expect(expansion?.generationId).not.toBe(fixture.generationId);
+    expect(await frontier()).toEqual(lowDue);
+    expect(await claimCfd()).toBeNull();
+    expect(await db.execute(sql`SELECT lease_token FROM progressive_cfd_units WHERE id=${high.id}::uuid
+      AND state='leased'`)).toEqual([{ lease_token: high.token }]);
+  }, 120_000);
+
+  it("keeps all low grids on the earliest quota and checks the latest solver before a FAST lease", async () => {
+    const fixture = await scope(true, [-2, 0, 2], 0, 0.6);
+    expect(await initializeProgressiveCfdWork(db)).toBe(8);
+    await completionRollback(async connection => {
+      const pages = await projectFastPages(connection, fixture);
+      const [first, other] = pages.filter(page => !page.high);
+      const options = { owner: "third-pass", leaseSeconds: 120, localTimeStepVersion: 1,
+        preferredWorkId: String(first!.work_id) };
+      // Feed the admission reader the planner's counts, independently of
+      // settlement. The two high grids are both still entirely uncredited.
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET credited=2, ready_ids=ready_ids[1:1]
+        WHERE work_id=${first!.work_id}::uuid`);
+      expect(await claimProgressiveCfdUnit(connection, options)).toBeNull();
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET credited=required, ready_ids='{}', dirty=true
+        WHERE work_id=${other!.work_id}::uuid`);
+      expect(await claimProgressiveCfdUnit(connection, options)).toBeNull();
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,checked_at=clock_timestamp()
+        WHERE work_id=${other!.work_id}::uuid`);
+      expect(await connection.execute(sql`WITH ${fastPassFrontierSql(fixture.epochId)}
+        SELECT quota, high, fast_complete FROM fast_pass_frontier WHERE campaign_id=${fixture.campaignId}::uuid`))
+        .toEqual([{ quota: 3, high: false, fast_complete: false }]);
+      const allowed = await connection.execute(sql`WITH ${fastPassFrontierSql(fixture.epochId)}
+        SELECT candidate.label, (${fastPassAllowsUnitSql()}) IS TRUE AS allowed
+        FROM progressive_cfd_units original JOIN progressive_work work ON work.id=original.work_id
+        JOIN progressive_generations generation ON generation.id=work.generation_id
+        CROSS JOIN (VALUES ('simpleFoam',NULL), ('rhoSimpleFoam',NULL), ('pimpleFoam',NULL), ('rhoPimpleFoam',NULL),
+          ('rhoCentralFoam',NULL), ('rhoCentralFoam','physical_time_seconds'),
+          ('rhoCentralFoam','local_pseudo_time_iterations')) candidate(label,coordinate)
+        CROSS JOIN LATERAL (SELECT original.id, original.work_id, original.aoa_deg,
+          jsonb_strip_nulls(jsonb_build_object('selection',jsonb_build_object('solver',candidate.label),
+            'timeCoordinate',candidate.coordinate)) AS recipe) unit
+        WHERE original.id=${first!.first}::uuid ORDER BY candidate.label,candidate.coordinate NULLS FIRST`);
+      expect(allowed.filter(row => row.allowed).map(row => row.label)).toEqual(["rhoCentralFoam","rhoSimpleFoam","simpleFoam"]);
+      expect(allowed).toHaveLength(7);
+      await connection.execute(sql`CREATE TEMP TABLE progressive_cfd_recovery_plans ON COMMIT DROP AS
+        SELECT * FROM public.progressive_cfd_recovery_plans WITH NO DATA`);
+      await connection.execute(sql`SET LOCAL search_path=pg_temp,public`);
+      await connection.execute(sql`INSERT INTO progressive_cfd_recovery_plans(unit_id, ordinal, recipe)
+        SELECT id,1,recipe FROM progressive_cfd_units WHERE id=${first!.first}::uuid
+        UNION ALL SELECT id,2,jsonb_set(recipe,'{selection,solver}','"rhoPimpleFoam"'::jsonb)
+        FROM progressive_cfd_units WHERE id=${first!.first}::uuid`);
+      expect(await claimProgressiveCfdUnit(connection, options)).toBeNull();
+      await connection.execute(sql`DELETE FROM pg_temp.progressive_cfd_recovery_plans`);
+      expect(await claimProgressiveCfdUnit(connection, options)).toMatchObject({ stage: 2, id: first!.first });
+    });
+  });
 
   async function storedState(campaignId: string) {
     return db.execute(sql`SELECT generation.id, generation.epoch_id, generation.scope_key, generation.scope_signature,
