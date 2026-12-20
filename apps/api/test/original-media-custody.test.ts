@@ -2720,6 +2720,7 @@ it.each([
   { regime: "urans" as const, mixed: false, missingSelected: false },
   { regime: "rans" as const, mixed: true, missingSelected: false },
   { regime: "urans" as const, mixed: false, missingSelected: true },
+  { regime: "rans" as const, mixed: false, missingSelected: true },
 ])("preserves independent originals and selected generations for $regime retirement (mixed=$mixed, missing=$missingSelected)", async ({ regime, mixed, missingSelected }) => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(client, "remote", async f => {

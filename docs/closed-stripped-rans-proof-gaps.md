@@ -61,6 +61,7 @@ Use the existing registered worker environment and one exact job UUID:
 ```sh
 pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-preview UUID
 pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-prepare UUID
+pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-prepare-preview UUID
 pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-apply UUID PLAN
 pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-recover UUID PLAN
 ```
@@ -77,6 +78,20 @@ uploads acknowledged without granting retirement. Repeat preparation explicitly,
 then obtain a successful preview. Apply requires the
 exact preview plan and repeats archive restoration, scientific comparison,
 original-media challenges, and current owner/checkpoint checks.
+
+`--legacy-rans-prepare-preview UUID` combines one bounded preparation turn and
+the full native preview for that exact job. It shares one cancellable read
+session and the existing closed-worker retention lease, with a read-only local
+database connection. Missing custody uses the same create-only uploads and
+small-PNG limits as prepare; an incomplete turn returns a budget hold without
+a plan. On completion it returns the same planned receipt and digest as a
+standalone preview with unchanged inventory and custody generations. Fresh
+challenges and timestamps are verified but do not change the digest. The final
+owner, checkpoint, local state and reference checks still run. It writes no
+local metadata or retirement authorization and never detaches or removes the
+job. An existing retirement authorization refuses this combined action; use
+the separate explicit apply or recover command. Apply and recover keep their
+current full verification behavior.
 
 The supported scope is an ingested, locally cancelled, engine-completed
 registered execution with a cancelled/expired local promise: every attempt must

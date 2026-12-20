@@ -20,8 +20,8 @@ function databaseSqlState(error: unknown): string | undefined {
 }
 
 const [mode, job, plan, ...other] = process.argv.slice(2);
-const legacyAction = /^--legacy-rans-(preview|prepare|apply|recover)$/.exec(mode ?? "")?.[1] as
-  "preview" | "prepare" | "apply" | "recover" | undefined;
+const legacyAction = /^--legacy-rans-(preview|prepare|prepare-preview|apply|recover)$/.exec(mode ?? "")?.[1] as
+  "preview" | "prepare" | "prepare-preview" | "apply" | "recover" | undefined;
 const partialAction = /^--cancelled-partial-(preview|prepare|apply|recover)$/.exec(mode ?? "")?.[1] as
   "preview" | "prepare" | "apply" | "recover" | undefined;
 const empty = mode === "--unstarted-preview" || mode === "--unstarted-apply";
@@ -44,16 +44,18 @@ if (empty) {
 } else {
 if (!job || (!legacyAction && !partialAction && !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "")) ||
     other.length || (mode === "--preview" || legacyAction === "preview" || legacyAction === "prepare"
+      || legacyAction === "prepare-preview"
       || partialAction === "preview" || partialAction === "prepare" ? plan !== undefined : !/^[0-9a-f]{64}$/.test(plan ?? ""))) {
-  throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN | --legacy-rans-preview/--legacy-rans-prepare UUID | --legacy-rans-apply/--legacy-rans-recover UUID PLAN | --cancelled-partial-preview/--cancelled-partial-prepare UUID | --cancelled-partial-apply/--cancelled-partial-recover UUID PLAN");
+  throw Error("Usage: retire-worker-job --preview UUID | --apply/--recover UUID PLAN | --release UUID ORDINARY_PLAN | --legacy-rans-preview/--legacy-rans-prepare/--legacy-rans-prepare-preview UUID | --legacy-rans-apply/--legacy-rans-recover UUID PLAN | --cancelled-partial-preview/--cancelled-partial-prepare UUID | --cancelled-partial-apply/--cancelled-partial-recover UUID PLAN");
 }
 const ordinaryAction = mode === "--preview" ? "preview" : mode === "--recover" ? "recover" : "apply";
 const action = partialAction ?? legacyAction ?? ordinaryAction;
+const readOnly = action === "preview" || action === "prepare-preview";
 const client = createClient({ max: 2, connection: { application_name: partialAction ? "cancelled-partial-retirement" : "closed-worker-retirement",
-  ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } });
-const leaseClient = !partialAction && !legacyAction
+  ...(readOnly ? { default_transaction_read_only: "on" } : {}) } });
+const leaseClient = (!partialAction && !legacyAction) || legacyAction === "prepare-preview"
   ? createClient({ max: 1, connection: { application_name: "closed-worker-retention-lease",
-      ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } })
+      ...(readOnly ? { default_transaction_read_only: "on" } : {}) } })
   : null;
 // Only retain fixed categories. Never retain signed URLs, stack traces or request objects.
 const started = performance.now();
@@ -81,6 +83,7 @@ try {
   }) : legacyAction ? await retireLegacyClosedRansJob(client.db,job,{
     action:legacyAction,plan,volume:process.env.MEDIA_DIR ?? "/data/airfoilfoam",
     timeoutMs:60_000,signal:AbortSignal.timeout(30 * 60_000),
+    retentionSql:leaseClient?.sql,
   }) : await retireClosedWorkerJob(client.db, job, {
     action:ordinaryAction, ...(mode === "--release" ? { ordinaryPlan: plan } : { plan }),
     volume: process.env.MEDIA_DIR ?? "/data/airfoilfoam",
