@@ -15,7 +15,7 @@ import { effectiveProgressiveStageSql } from "@aerodb/db/progressive-execution-p
 import { releaseResultClaimsForJob } from "@aerodb/db/result-claim-lifecycle";
 import { indexProgressiveRemoteReport } from "@aerodb/db/progressive-remote-inventory";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
-import { settleProgressiveRemoteJob } from "./progressive-remote-settlement";
+import { canDeferRunningProgressiveRemoteSettlement, settleProgressiveRemoteJob } from "./progressive-remote-settlement";
 import { requestRetainedProgressiveClassification } from "./progressive-retained-classification";
 import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 import { configuredDeploymentRole } from "./config";
@@ -819,6 +819,11 @@ async function reconcileProgressiveRemoteCampaign(
       receipt.stopped += batch.stopped;
       receipt.errors.push(...batch.errors);
       if (batch.idle && batch.errors.length === 0) {
+        if (automatic && !job.historical_only && !signal?.aborted && await observeSweeperPhase("report_running_preflight", () =>
+          canDeferRunningProgressiveRemoteSettlement(db, executionId))) {
+          receipt.waiting += 1;
+          continue;
+        }
         // This boundary includes terminal ingestion, retention and settlement.
         // Historical-only reviews have a separate fixed bucket.
         const terminal = await observeSweeperPhase(
