@@ -46,6 +46,7 @@ import { readFileSync } from "node:fs";
 import {
   deriveFlowConditionState,
   evaluateGasState,
+  initialFastAnchors,
   materialPhysicsValues,
   parseCoordinates,
   PROGRESSIVE_COMPUTE_POLICY,
@@ -1102,6 +1103,10 @@ describe("durable progressive scope requests", () => {
     );
     await initializeProgressiveCfdWork(db);
     const cfd = (await claimCfd())!;
+    // The running claim already owns work before it binds a sim_job.
+    await expect(adoptProgressiveWallPolicy(db, id)).rejects.toThrow(
+      "physically stopped and settled",
+    );
     const jobId = randomUUID();
     await db.insert(simJobs).values({
       id: jobId,
@@ -1118,16 +1123,26 @@ describe("durable progressive scope requests", () => {
     await expect(adoptProgressiveWallPolicy(db, id)).rejects.toThrow(
       "physically stopped and settled",
     );
-    const foreign = randomUUID();
     const proof = executionStopProof(jobId);
-    await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
-      VALUES(${jobId},${foreign},${legacy.epochId},${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},clock_timestamp())`);
-    await expect(adoptProgressiveWallPolicy(db, id)).rejects.toThrow(
-      "physically stopped and settled",
-    );
-    await db.execute(
-      sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${jobId}`,
-    );
+    for (const mismatch of ["engine", "proof", "epoch", "ingestion"]) {
+      const rollback = new Error(mismatch);
+      await expect(db.transaction(async (tx) => {
+        const foreign = randomUUID();
+        const stop = mismatch === "proof" ? executionStopProof(foreign) : proof;
+        if (mismatch === "epoch")
+          await tx.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${foreign},false,'isolated old stop')`);
+        if (mismatch === "ingestion")
+          await tx.execute(sql`UPDATE sim_jobs SET ingest_lease_token=gen_random_uuid(),
+            ingest_lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=${jobId}`);
+        await tx.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+          VALUES(${jobId},${mismatch === "engine" ? foreign : jobId},${mismatch === "epoch" ? foreign : legacy.epochId},
+            ${JSON.stringify(stop)}::jsonb,${analysisContentHash(stop)},clock_timestamp())`);
+        await expect(adoptProgressiveWallPolicy(tx as unknown as DB, id)).rejects.toThrow(
+          "physically stopped and settled",
+        );
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
     await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
       VALUES(${jobId},${jobId},${legacy.epochId},${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},clock_timestamp())`);
     const retainedPrediction = await db.execute(
@@ -1184,11 +1199,17 @@ describe("durable progressive scope requests", () => {
       ).rejects.toBe(rollback);
     }
     const adopted = await adoptProgressiveWallPolicy(db, id);
-    expect(adopted.kind).toBe("adopted");
-    expect(await adoptProgressiveWallPolicy(db, id)).toMatchObject({
-      ...adopted,
-      kind: "replayed",
-    });
+    const receipts = await db.execute(sql`
+      SELECT generation_id,previous_generation_ids FROM progressive_recipe_adoptions
+      WHERE campaign_id=${id} AND epoch_id=${legacy.epochId} AND plan_revision_id=${plan.current_plan_revision_id}
+    `);
+    expect(receipts).toHaveLength(1);
+    const [receipt] = receipts;
+    expect(receipt.previous_generation_ids).toEqual([legacy.id]);
+    // The reuse count belongs to this invocation. Replay returns only the
+    // durable successor and predecessor identities, even after later reuse.
+    expect(adopted).toEqual({ kind: "adopted", campaignId: id, ...receipt, reused_cfd: 0 });
+    expect(await adoptProgressiveWallPolicy(db, id)).toEqual({ kind: "replayed", campaignId: id, ...receipt });
     expect(
       await db.execute(
         sql`SELECT recipes FROM progressive_generation_targets WHERE generation_id=${legacy.id}`,
@@ -1198,9 +1219,6 @@ describe("durable progressive scope requests", () => {
       sql`SELECT current_plan_revision_id FROM sim_campaigns WHERE id=${id}`,
     );
     expect(unchangedPlan).toEqual(plan);
-    const [receipt] = await db.execute(
-      sql`SELECT generation_id FROM progressive_recipe_adoptions WHERE campaign_id=${id}`,
-    );
     const [successor] = await db.execute(
       sql`SELECT stage,status FROM progressive_generations WHERE id=${receipt.generation_id}`,
     );
@@ -1237,15 +1255,61 @@ describe("durable progressive scope requests", () => {
     expect(count.count).toBe(1);
   });
 
-  it("adopts the explicit local-step policy without changing current work or legacy attempts", async () => {
-    const id = await campaign("active", [32.173, 900], [-2, 0, 2, 4]);
+  // An old campaign may already have unattempted local-pseudo-time units.
+  // Seed the historical v1 units once, before normal initialization, without
+  // changing any sealed target, current solver selection or existing unit.
+  async function seedHistoricalLocalStep(connection: DB, generationId: string) {
+    const rows = await connection.execute(sql`
+      SELECT work.id,scope.angles,scope.recipes->'fast' AS fast,prediction.payload
+      FROM progressive_work work JOIN progressive_generation_targets scope
+        ON scope.generation_id=work.generation_id AND scope.target_id=work.target_id
+      JOIN polar_analysis_targets target ON target.id=work.target_id
+      JOIN progressive_work prior ON prior.generation_id=work.generation_id
+        AND prior.target_id=work.target_id AND prior.stage=1 AND prior.state='complete'
+      JOIN progressive_prediction_links link ON link.work_id=prior.id
+      JOIN neuralfoil_predictions prediction ON prediction.id=link.prediction_id
+      WHERE work.generation_id=${generationId} AND work.stage=2 AND work.state='pending'
+        AND target.mach>=${PROGRESSIVE_COMPUTE_POLICY.densityBasedMachThreshold}
+        AND NOT EXISTS(SELECT FROM progressive_cfd_units unit WHERE unit.work_id=work.id)
+    `);
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    const { alpha, coefficients } = row.payload as { alpha: number[]; coefficients: number[][] };
+    const anchors = initialFastAnchors(row.angles as number[], alpha.map((angle, i) => ({
+      alpha: angle, cl: coefficients[i][0], cd: coefficients[i][1],
+    })));
+    const fast = row.fast as Record<string, unknown>;
+    const recipe = {
+      engine: fast.engine, transition: fast.transition, validation: fast.validation,
+      recipe_id: "openfoam-fast-density-local-v1",
+      timeCoordinate: "local_pseudo_time_iterations",
+      mesh: { ...(fast.mesh as object), targetYPlus: 40 },
+      solver: { ...(fast.solver as object), momentumScheme: "upwind", nIterations: 5000 },
+      selection: { solver: "rhoCentralFoam", reason: "supersonic_density_based", pressureKind: "absolute" },
+      turbulentPrandtl: PROGRESSIVE_COMPUTE_POLICY.turbulentPrandtl,
+    };
+    await connection.execute(sql`INSERT INTO progressive_cfd_units
+      (work_id,aoa_deg,ordinal,purpose,recipe,reason,active_budget_seconds,policy_version)
+      SELECT ${row.id}::uuid,angle::double precision,ordinal::integer-1,'initial',${canonicalAnalysisJson(recipe)}::jsonb,
+        ${anchors.reason},${PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds},${PROGRESSIVE_COMPUTE_POLICY.version}
+      FROM jsonb_array_elements_text(${JSON.stringify(anchors.angles)}::jsonb) WITH ORDINALITY AS grid(angle,ordinal)`);
+  }
+
+  async function historicalLocalStepCampaign(angles: number[]) {
+    const id = await campaign("active", [32.173, 900], angles);
     await db.execute(sql`DELETE FROM campaign_local_step_policies WHERE campaign_id=${id}`);
-    await reconcileProgressiveGenerationRequest(db);
+    const generation = (await reconcileProgressiveGenerationRequest(db))!;
     for (let index = 0; index < 2; index++) {
       const baseline = (await claim([1]))!;
       await storeNeuralFoilPrediction(db, baseline, predictionFixture(baseline));
     }
-    await initializeProgressiveCfdWork(db);
+    await seedHistoricalLocalStep(db, generation.generationId);
+    await initializeProgressiveCfdWork(db, id);
+    return id;
+  }
+
+  it("adopts the explicit local-step policy without changing current work or legacy attempts", async () => {
+    const id = await historicalLocalStepCampaign([-2, 0, 2, 4]);
     const low = await claimProgressiveCfdUnit(db, { owner: "unchanged-low-mach", leaseSeconds: 120, allowedSolverFamilies: ["simpleFoam", "rhoSimpleFoam"] });
     expect(low).toBeTruthy();
     const lowExecution = await materializeProgressiveCfdExecution(db, low!);
@@ -1292,7 +1356,10 @@ describe("durable progressive scope requests", () => {
       WHERE generation.campaign_id=${id} ORDER BY prediction.id`)).toEqual(beforePredictions);
     expect(await claimProgressiveCfdUnit(db, { owner: "old-engine", leaseSeconds: 120, allowedSolverFamilies: ["rhoCentralFoam"] })).toBeNull();
     const high = (await claimProgressiveCfdUnit(db, { owner: "new-engine", leaseSeconds: 120, allowedSolverFamilies: ["rhoCentralFoam"], localTimeStepVersion: 1 }))!;
-    expect(high).toMatchObject({ localStepPolicyId: adopted.policyId, recipe: { solver: { localTimeStepSmoothing: 0.2 } } });
+    expect(high).toMatchObject({ localStepPolicyId: adopted.policyId, recipe: {
+      recipe_id: "openfoam-fast-density-local-v2", timeCoordinate: "local_pseudo_time_iterations",
+      selection: { solver: "rhoCentralFoam" }, solver: { localTimeStepSmoothing: 0.2, nIterations: 5000 },
+    } });
     const resolved = await materializeProgressiveCfdExecution(db, high);
     expect(resolved.snapshot.solver.localTimeStepSmoothing).toBe(0.2);
     await expect(adoptProgressiveLocalTimeStepPolicy(db, id, 0.5)).rejects.toThrow("physically stopped and settled");
@@ -1302,14 +1369,7 @@ describe("durable progressive scope requests", () => {
   }, 30_000);
 
   it("adopts the explicit local-step policy after an exact stopped job leaves only an expired ingest row", async () => {
-    const id = await campaign("active", [32.173, 900], [-2, 0]);
-    await db.execute(sql`DELETE FROM campaign_local_step_policies WHERE campaign_id=${id}`);
-    await reconcileProgressiveGenerationRequest(db);
-    for (let index = 0; index < 2; index++) {
-      const baseline = (await claim([1]))!;
-      await storeNeuralFoilPrediction(db, baseline, predictionFixture(baseline));
-    }
-    await initializeProgressiveCfdWork(db);
+    const id = await historicalLocalStepCampaign([-2, 0]);
     await db.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`);
     const lease = (await claimProgressiveCfdUnit(db, {
       owner: "settled-old-job",
@@ -1317,6 +1377,10 @@ describe("durable progressive scope requests", () => {
       allowedSolverFamilies: ["rhoCentralFoam"],
       localTimeStepVersion: 1,
     }))!;
+    expect(lease).toMatchObject({ localStepPolicyId: null, recipe: {
+      recipe_id: "openfoam-fast-density-local-v1", timeCoordinate: "local_pseudo_time_iterations",
+    } });
+    expect(lease.recipe.solver).not.toHaveProperty("localTimeStepSmoothing");
     const execution = await materializeProgressiveCfdExecution(db, lease);
     const [pool] = await db
       .select()
@@ -1339,6 +1403,7 @@ describe("durable progressive scope requests", () => {
     }
     const jobId = composed.jobId;
     await db.execute(sql`UPDATE sim_jobs SET engine_job_id=${jobId},status='ingesting',engine_state='completed',ingest_lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=${jobId}`);
+    await expect(adoptProgressiveLocalTimeStepPolicy(db, id)).rejects.toThrow("physically stopped and settled");
     const proof = executionStopProof(jobId);
     await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
       VALUES(${jobId},${jobId},${lease.epochId},${JSON.stringify(proof)}::jsonb,${analysisContentHash(proof)},clock_timestamp())`);
@@ -1365,11 +1430,29 @@ describe("durable progressive scope requests", () => {
     expect(baseline.generationId).toBe(expanded.generationId);
     expect(baseline.physical.airfoilId).toBe(added);
     await storeNeuralFoilPrediction(db, baseline, predictionFixture(baseline));
+    const options = { owner: "new-profile", leaseSeconds: 120, localTimeStepVersion: 1 };
+    const rollback = new Error("isolated historical enrollment");
+    await expect(db.transaction(async (tx) => {
+      const connection = tx as unknown as DB;
+      await seedHistoricalLocalStep(connection, expanded.generationId);
+      const historical = await claimProgressiveCfdUnit(connection, options);
+      expect(historical).toMatchObject({
+        generationId: expanded.generationId, localStepPolicyId: policy.id,
+        recipe: { selection: { solver: "rhoCentralFoam" }, solver: { localTimeStepSmoothing: 0.2 } },
+      });
+      throw rollback;
+    })).rejects.toBe(rollback);
+    // The same enrollment today selects physical time. A default local
+    // smoothing policy must never attach to that pressure-based execution.
     await initializeProgressiveCfdWork(db);
-    const lease = (await claimProgressiveCfdUnit(db, { owner: "new-profile", leaseSeconds: 120, localTimeStepVersion: 1 }))!;
+    const lease = (await claimProgressiveCfdUnit(db, options))!;
     expect(lease.generationId).toBe(expanded.generationId);
-    expect(lease.recipe).toMatchObject({ solver: { localTimeStepSmoothing: 0.2 } });
-    expect(lease.localStepPolicyId).toBe(policy.id);
+    expect(lease.recipe).toMatchObject({ selection: { solver: "rhoPimpleFoam" } });
+    expect(lease.recipe.solver).not.toHaveProperty("localTimeStepSmoothing");
+    expect(lease.localStepPolicyId).toBeNull();
+    const execution = await materializeProgressiveCfdExecution(db, lease);
+    expect(execution.snapshot.solver.flowSolverFamily).toBe("rhoPimpleFoam");
+    expect(execution.snapshot.solver.localTimeStepSmoothing).toBeUndefined();
     expect(await db.execute(sql`SELECT * FROM progressive_generation_targets WHERE generation_id=${initial.generationId} ORDER BY target_id`)).toEqual(original);
   }, 30_000);
 
