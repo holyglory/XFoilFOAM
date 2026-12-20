@@ -18,6 +18,7 @@ import * as reportProtocol from "../src/progressive-remote-report";
 import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import { recoverTargetedDiagnosticRetries } from "../src/progressive-targeted-diagnostic-recovery";
+import { readTargetedDiagnosticState } from "../src/progressive-targeted-diagnostic-state";
 import { composeProgressiveCfdJob } from "../../../apps/sweeper/src/progressive-cfd-jobs";
 import { applyProgressiveRemoteProgress } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressive-remote-settlement";
@@ -523,6 +524,45 @@ async function verifyGuards(db: DB, parent: Awaited<ReturnType<typeof diagnostic
   const executionId = envelope.scope.executionId;
   const unitId = envelope.scope.units[0].unitId;
   const immutable = await protectedState(db,envelope);
+  await rollback(db,"Keep non-first historical job conflict ownership exact",async scoped => {
+    const [sourceAttempt] = await scoped.execute(sql`SELECT * FROM progressive_cfd_attempts
+      WHERE sim_job_id=${executionId}::uuid ORDER BY token LIMIT 1`);
+    expect(sourceAttempt).toBeTruthy();
+    const compact = executionId.replaceAll("-","");
+    const successor = (BigInt(`0x${compact}`)+1n).toString(16).padStart(32,"0");
+    const historicalJobId = `${successor.slice(0,8)}-${successor.slice(8,12)}-${successor.slice(12,16)}-${successor.slice(16,20)}-${successor.slice(20)}`;
+    const historicalAttemptToken = randomUUID();
+    await scoped.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS SELECT * FROM public.sim_jobs`);
+    await scoped.execute(sql`CREATE TEMP TABLE progressive_cfd_attempts ON COMMIT DROP AS
+      SELECT * FROM public.progressive_cfd_attempts`);
+    await scoped.execute(sql`INSERT INTO sim_jobs
+      SELECT (jsonb_populate_record(NULL::pg_temp.sim_jobs,to_jsonb(job)||jsonb_build_object(
+        'id',${historicalJobId}::uuid))).*
+      FROM public.sim_jobs job WHERE job.id=${executionId}::uuid`);
+    await scoped.execute(sql`INSERT INTO progressive_cfd_attempts
+      SELECT (jsonb_populate_record(NULL::pg_temp.progressive_cfd_attempts,to_jsonb(attempt)||jsonb_build_object(
+        'token',${historicalAttemptToken}::uuid,'sim_job_id',${historicalJobId}::uuid))).*
+      FROM public.progressive_cfd_attempts attempt WHERE attempt.token=${sourceAttempt.token}::uuid`);
+    await scoped.execute(sql`INSERT INTO sync_import_conflicts
+      (data_type,natural_key,status,incoming_payload,artifact_manifest)
+      VALUES
+      ('polars',${`targeted-diagnostic-historical-${historicalJobId}`},'pending',
+        ${JSON.stringify({ engineJobId: historicalJobId })}::jsonb,NULL),
+      ('polars',${`targeted-diagnostic-archived-${executionId}`},'archived',
+        ${JSON.stringify({ engineJobId: executionId })}::jsonb,NULL),
+      ('sweeps',${`targeted-diagnostic-wrong-type-${executionId}`},'pending',
+        ${JSON.stringify({ engineJobId: executionId })}::jsonb,NULL),
+      ('polars',${`targeted-diagnostic-null-${executionId}`},'pending',
+        ${JSON.stringify({ engineJobId: null,executionId: null })}::jsonb,
+        ${JSON.stringify({ promiseId: null })}::jsonb)`);
+    const state = await readTargetedDiagnosticState(scoped,executionId,false);
+    const parentJob = state.jobs.find(job => job.id===executionId);
+    const historicalJob = state.jobs.find(job => job.id===historicalJobId);
+    expect(state.jobs.findIndex(job => job.id===historicalJobId)).toBeGreaterThan(0);
+    expect(parentJob?.conflict).toBe(false);
+    expect(historicalJob?.conflict).toBe(true);
+    expect(state.jobs.filter(job => job.conflict)).toEqual([historicalJob]);
+  });
   // The real table must reject scope changes. Use a savepoint so that expected
   // PostgreSQL rejection cannot abort the surrounding acceptance journey.
   await expect(db.transaction(async transaction => {
