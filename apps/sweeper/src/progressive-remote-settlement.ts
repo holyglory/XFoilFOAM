@@ -742,6 +742,69 @@ export async function selectPendingProgressiveRemoteReport(
     ORDER BY report.sequence LIMIT 1`);
 }
 
+/** A rejection-only hint for an automatic, already-idle report drain. Never
+ * authorizes publication or settlement, and never survives this turn. Unknown
+ * ownership must reach the original preparation and locked checks instead. */
+export async function canDeferRunningProgressiveRemoteSettlement(db: DB, executionId: string) {
+  const [dispatch] = await db.execute(sql`SELECT envelope, solver_id, promise_id, content_signature
+    FROM progressive_remote_dispatches WHERE sim_job_id = ${executionId}::uuid`);
+  if (!dispatch) return false;
+  let envelope: ProgressiveRemoteExecutionEnvelope;
+  try {
+    envelope = verifyProgressiveRemoteExecution(dispatch.envelope, {
+      executionId, solverId: String(dispatch.solver_id), promiseId: String(dispatch.promise_id),
+      contentSignature: String(dispatch.content_signature),
+    });
+  } catch {
+    return false;
+  }
+  // Keep continuations and every uncertain/expired owner on the full path.
+  if (envelope.scope.continuation || envelope.scope.units.length > 512) return false;
+  const [current] = await db.execute(sql`SELECT job.id
+    FROM sim_jobs job
+    JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id = job.id
+    JOIN registered_remote_solvers solver ON solver.id = dispatch.solver_id AND solver.revoked_at IS NULL
+    JOIN sync_sweep_promises promise ON promise.id = dispatch.promise_id
+      AND promise.registered_solver_id = solver.id AND promise.status = 'active'
+      AND promise."expiresAt" > clock_timestamp()
+      AND NOT coalesce(promise.response_payload ? 'remoteCancellation', false)
+      AND NOT coalesce(promise.response_payload ? 'authoritativeLeaseLoss', false)
+    JOIN progressive_generations generation ON generation.id = ${envelope.scope.generationId}::uuid
+    JOIN calculation_epochs epoch ON epoch.id = generation.epoch_id AND epoch.current
+    JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id AND campaign.id = job.campaign_id
+    WHERE job.id = ${executionId}::uuid AND job.engine_job_id = job.id::text
+      AND job.status = 'running' AND job.engine_state = 'running' AND job."ingestedAt" IS NULL
+      AND job.ingest_lease_token IS NULL AND job.ingest_lease_expires_at IS NULL
+      AND dispatch.solver_id = ${envelope.solverId}::uuid AND dispatch.promise_id = ${envelope.promiseId}::uuid
+      AND dispatch.content_signature = ${envelope.contentSignature}
+      AND dispatch.envelope = ${JSON.stringify(envelope)}::jsonb
+      AND job.request_payload->'engineRequest' = ${JSON.stringify(envelope.request)}::jsonb
+      AND job.request_payload->'progressive' = ${JSON.stringify(envelope.scope)}::jsonb
+      AND epoch.id = ${envelope.scope.epochId}::uuid AND generation.status = 'active'
+      AND generation.plan_revision_id = campaign.current_plan_revision_id
+      AND campaign.status IN ('active', 'attention')
+      AND NOT EXISTS (SELECT FROM sync_remote_promise_cancellations cancellation WHERE cancellation.promise_id = promise.id)
+      AND NOT EXISTS (SELECT FROM progressive_remote_report_obligations pending WHERE pending.sim_job_id = job.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_execution_stops stopped WHERE stopped.sim_job_id = job.id)
+      AND NOT EXISTS (SELECT FROM progressive_remote_reports stopped WHERE stopped.sim_job_id = job.id
+        AND stopped.report#>>'{stopProof,execution_stopped}' = 'true')
+      AND (SELECT count(*) FROM progressive_cfd_attempts attempt WHERE attempt.sim_job_id = job.id) = ${envelope.scope.units.length}
+      AND (SELECT count(*) FROM jsonb_to_recordset(${JSON.stringify(envelope.scope.units)}::jsonb)
+          AS signed("unitId" uuid, token uuid, alpha double precision)
+        JOIN progressive_cfd_attempts attempt ON attempt.token = signed.token AND attempt.sim_job_id = job.id
+        JOIN progressive_cfd_units unit ON unit.id = signed."unitId" AND unit.id = attempt.unit_id
+        JOIN progressive_work work ON work.id = unit.work_id
+        WHERE attempt.outcome = 'running' AND attempt.finished_at IS NULL
+          AND attempt.execution_recipe_id = ${envelope.scope.recipeId}
+          AND unit.aoa_deg = signed.alpha AND unit.state = 'leased' AND unit.lease_token = attempt.token
+          AND unit.lease_owner = attempt.owner AND unit.lease_until > clock_timestamp()
+          AND work.generation_id = generation.id AND work.target_id = ${envelope.scope.targetId}
+          AND work.stage = ${envelope.scope.stage} AND work.stage = ${effectiveProgressiveStageSql()}
+          AND work.state = 'pending') = ${envelope.scope.units.length}
+  `);
+  return current?.id === executionId;
+}
+
 export async function settleProgressiveRemoteJob(db: DB, executionId: string) {
   const settle = () => withUnlockedPromotionHistory(db, prepared => settleWithCurrentOwnership(db, executionId, prepared));
   const reader = progressiveRetentionReader();

@@ -465,7 +465,7 @@ describe("slow sweeper phase diagnostics", () => {
 
   const completionCases = ([
     "remote_claim", "report_apply_batch", "report_apply_exact",
-    "report_terminal_settlement", "report_historical_settlement", "retained_classification_job",
+    "report_running_preflight", "report_terminal_settlement", "report_historical_settlement", "retained_classification_job",
     "worker_report_catalog", "worker_report_owner", "worker_report_restore",
     "worker_report_verify", "worker_report_sql", "worker_report_prepared",
     "worker_report_pending", "worker_report_freeze", "worker_report_clone",

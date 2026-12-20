@@ -347,6 +347,21 @@ it("applies a fresh same-campaign report while terminal settlement is still held
   } }>(resolve => { releaseSettlement = resolve; });
   const settlementBegun = new Promise<void>(resolve => { settlementStarted = resolve; });
   const owner = new AbortController();
+  const rounds = Array.from({ length: 2 }, () => {
+    let finish!: () => void;
+    const complete = new Promise<void>(resolve => { finish = resolve; });
+    return { complete, finish };
+  });
+  let settlingExecutionId: string;
+  const originalLog = console.log;
+  const log = vi.spyOn(console, "log").mockImplementation((...values) => {
+    originalLog(...values);
+    try {
+      const event = typeof values[0] === "string" ? JSON.parse(values[0]) : null;
+      if (event?.component === "progressive-live-report-lane" && event.settlingExecutionId === settlingExecutionId)
+        rounds[Number(event.round) - 1]?.finish();
+    } catch { /* Other service log lines are not round-completion events. */ }
+  });
   await classificationClient.db.transaction(async transaction => {
     const db = transaction as unknown as DB;
     const namespace = randomUUID();
@@ -426,6 +441,7 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     };
 
     const terminal = await makeExecution("ingesting", "completed");
+    settlingExecutionId = terminal.executionId;
     settlementHooks.settle.mockImplementation(async (_db, executionId) => {
       if (String(executionId) !== terminal.executionId)
         return { kind: "waiting", reason: "unscoped test callback" };
@@ -454,15 +470,13 @@ it("applies a fresh same-campaign report while terminal settlement is still held
       });
 
     await vi.advanceTimersByTimeAsync(15_000);
-    let appliedCount = 0;
-    for (let attempt = 0; attempt < 500 && appliedCount < 6; attempt += 1) {
-      const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
-        FROM progressive_remote_progress_receipts
-        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
-      appliedCount = Number(receipt?.count ?? 0);
-      if (appliedCount < 6) await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    expect(appliedCount).toBe(6);
+    // The final receipt can be visible while the round still awaits polledAt.
+    // Wait for the real completion event, not an arbitrary number of JS turns.
+    await rounds[0].complete;
+    const countApplied = async () => Number((await db.execute(sql`SELECT count(*)::integer AS count
+      FROM progressive_remote_progress_receipts
+      WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`))[0]?.count ?? 0);
+    expect(await countApplied()).toBe(6);
     const receipts = await db.execute(sql`SELECT sim_job_id::text AS sim_job_id, sequence::integer AS sequence
       FROM progressive_remote_progress_receipts
       WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})
@@ -471,19 +485,11 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     expect(new Set(receipts.map(receipt => String(receipt.sim_job_id))).size).toBe(6);
     expect(receipts.every(receipt => Number(receipt.sequence) === 1)).toBe(true);
     expect(settlementHooks.settle).toHaveBeenCalledTimes(settlementCallsBeforeLane);
-    for (let attempt = 0; attempt < 500 && vi.getTimerCount() === 0; attempt += 1)
-      await new Promise<void>(resolve => setImmediate(resolve));
     expect(vi.getTimerCount()).toBe(1);
 
     await vi.advanceTimersByTimeAsync(2_000);
-    for (let attempt = 0; attempt < 500 && appliedCount < 7; attempt += 1) {
-      const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
-        FROM progressive_remote_progress_receipts
-        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
-      appliedCount = Number(receipt?.count ?? 0);
-      if (appliedCount < 7) await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    expect(appliedCount).toBe(7);
+    await rounds[1].complete;
+    expect(await countApplied()).toBe(7);
 
     releaseSettlement({ kind: "settled", counts: { complete: 0, retry: 0, gaps: 0, cancelled: 0, waiting: 0 } });
     const receipt = await reconciliation;
@@ -491,8 +497,11 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     expect(receipt.errors).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
     throw rollback;
-  }).catch(error => { if (error !== rollback) throw error; });
-  owner.abort();
+  }).catch(error => { if (error !== rollback) throw error; }).finally(() => {
+    owner.abort();
+    releaseSettlement({ kind: "settled", counts: { complete: 0, retry: 0, gaps: 0, cancelled: 0, waiting: 0 } });
+    log.mockRestore();
+  });
 });
 
 it("classifies a healthy settled precise job through the native verifier after a broken candidate, retaining both raw attempts", async () => {
