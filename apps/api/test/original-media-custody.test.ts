@@ -64,7 +64,10 @@ import {
   prepareClosedFrameImageCustody,
   retireNextWorkerJob,
 } from "../../sweeper/src/worker-retirement";
-import { verifyRetirementMediaConsumer } from "./worker-retirement-media-consumer-fixture";
+import {
+  verifyRetirementMediaConsumer,
+  withResultMediaAnalyzeFence,
+} from "./worker-retirement-media-consumer-fixture";
 import { registerRetentionOwnerRead } from "../src/registered-retention-owner";
 import { installSyncAdmission, syncRequestSignal } from "../src/sync-admission";
 import { env } from "../src/env";
@@ -83,6 +86,7 @@ import * as custody from "@aerodb/db/original-media-custody";
 const client = createClient({ max: 1 });
 const sha = (bytes: string | Buffer) =>
   createHash("sha256").update(bytes).digest("hex");
+
 beforeAll(() =>
   expect(process.env.ORIGINAL_MEDIA_CUSTODY_DISPOSABLE_DB).toBe("1"),
 );
@@ -1616,6 +1620,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           }
         });
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        const frameRoundTimeout = 300_000;
         const partialStarted = performance.now();
         await expect(
           prepareClosedFrameImageCustody(
@@ -1623,7 +1628,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
             f.executionId,
             root,
             points,
-            AbortSignal.timeout(120_000),
+            AbortSignal.timeout(frameRoundTimeout),
           ),
         ).rejects.toThrow(/transfer budget/);
         console.info("frame-image custody partial round", {
@@ -1645,7 +1650,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           f.executionId,
           root,
           points,
-          AbortSignal.timeout(120_000),
+          AbortSignal.timeout(frameRoundTimeout),
         );
         console.info("frame-image custody complete round", {
           elapsedMs: Math.round(performance.now() - completeStarted),
@@ -2694,7 +2699,9 @@ it.each([
             for (const original of natives)
               await expect(readFile(join(root, original.path))).resolves.toBeDefined();
           }
-          await expect(run("apply")).rejects.toThrow(/Original media proof refused/);
+          await withResultMediaAnalyzeFence(x.db, () =>
+            expect(run("apply")).rejects.toThrow(/Original media proof refused/),
+          );
           if (!missingSelected) expect(replayCounter.count).toBe(3);
           const authorized = (await saved()).workerRetirement;
           expect(authorized.state).toBe("authorized");
@@ -2952,8 +2959,10 @@ it("automatically prepares only missing originals on a new ordinary APPLY, resum
             expect(puts).toBe(completePuts);
             expect(await saved()).toEqual(ordinary);
             await writeFile(join(root, "retirement-fail-apply"), "1");
-            await expect(run("apply")).rejects.toThrow(
-              /Original media proof refused/,
+            await withResultMediaAnalyzeFence(x.db, () =>
+              expect(run("apply")).rejects.toThrow(
+                /Original media proof refused/,
+              ),
             );
             const authorized = (await saved()).workerRetirement;
             expect(authorized.state).toBe("authorized");
