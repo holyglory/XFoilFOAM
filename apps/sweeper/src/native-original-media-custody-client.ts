@@ -11,6 +11,7 @@ import {
 } from "@aerodb/core/original-media-custody";
 import { analysisContentHash, registeredWorkerArchiveOwner, simJobs, type DB } from "@aerodb/db";
 import { eq } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
@@ -30,6 +31,17 @@ export type NativeOriginalBinding = {
   representativeMediaId: string;
   file: NativeMediaFile;
   source: OriginalMediaSource;
+  legacy?: LegacyNativeOriginalAuthority;
+};
+
+/** A legacy stripped job has no closedProgressiveFiles aggregate. Its native
+ * source identity is instead bound to the complete authenticated strip,
+ * scientific point set and retained filesystem inventory. */
+export type LegacyNativeOriginalAuthority = {
+  inventorySha256: string;
+  scientificSha256: string;
+  originalStripSha256: string;
+  strippedAt: string;
 };
 
 export function nativeOriginalSource(
@@ -57,16 +69,60 @@ export function nativeOriginalSource(
   return originalMediaSource({ ...native, mediaId });
 }
 
+export function legacyNativeOriginalSource(
+  point: OriginalMediaSource,
+  file: NativeMediaFile,
+  authority: LegacyNativeOriginalAuthority,
+): OriginalMediaSource {
+  const prefix = "jobs/" + point.executionId + "/";
+  const angle = /^(.*\/a[0-9]+)\/(?:images\/|evidence\/scaled_media\/)/.exec(point.path)?.[1];
+  if (!angle || !file.path.startsWith("cases/") ||
+      !/^[a-f0-9]{64}$/.test(file.sha256) ||
+      Object.keys(authority).sort().join(",") !==
+        "inventorySha256,originalStripSha256,scientificSha256,strippedAt" ||
+      Object.entries(authority).some(([key, value]) =>
+        key.endsWith("Sha256")
+          ? typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)
+          : typeof value !== "string" || !value) ||
+      prefix + file.path !== angle + "/images/" + point.path.split("/").at(-1))
+    throw Error("Legacy native original is outside its exact signed point image");
+  const identity = { ...point, path: prefix + file.path, sha256: file.sha256, byteSize: file.byteSize };
+  const digest = analysisContentHash({
+    kind: "legacy-closed-rans-native-original-v1", authority, source: (() => {
+      const { mediaId: _rendition, ...native } = identity;
+      return native;
+    })(),
+  });
+  const mediaId = digest.slice(0, 8) + "-" + digest.slice(8, 12) + "-8" + digest.slice(13, 16) +
+    "-a" + digest.slice(17, 20) + "-" + digest.slice(20, 32);
+  return originalMediaSource({ ...identity, mediaId });
+}
+
 export async function assertNativeOriginalBinding(db: DB, binding: NativeOriginalBinding) {
   const source = originalMediaSource(binding.source);
-  const [job] = await db.select({ strip: simJobs.stripReport }).from(simJobs)
-    .where(eq(simJobs.id, source.executionId)).limit(1);
-  const saved = (job?.strip as { closedProgressiveFiles?: NativeMediaAggregate } | undefined)?.closedProgressiveFiles;
-  if (!saved || Object.entries(binding.aggregate).some(([key, value]) =>
-    saved[key as keyof NativeMediaAggregate] !== value))
-    throw Error("Native original replay aggregate changed");
   const point = await workerOriginalMediaSource(db, source.executionId, binding.representativeMediaId);
-  const expected = nativeOriginalSource(point, binding.file, binding.aggregate);
+  const expected = binding.legacy
+    ? legacyNativeOriginalSource(point, binding.file, binding.legacy)
+    : nativeOriginalSource(point, binding.file, binding.aggregate);
+  if (binding.legacy) {
+    const [job] = await db.execute(sql`SELECT stripped_at::text AS "strippedAt",strip_report
+      FROM sim_jobs WHERE id=${source.executionId}::uuid`);
+    const report = job?.strip_report;
+    if (!report || typeof report !== "object" || Array.isArray(report))
+      throw Error("Legacy native original strip authority is missing");
+    const current = { ...(report as Record<string, unknown>) };
+    delete current.legacyClosedRansRetirement;
+    if (job?.strippedAt !== binding.legacy.strippedAt ||
+        analysisContentHash({strippedAt: job?.strippedAt, report: current}) !== binding.legacy.originalStripSha256)
+      throw Error("Legacy native original strip authority changed");
+  } else {
+    const [job] = await db.select({ strip: simJobs.stripReport }).from(simJobs)
+      .where(eq(simJobs.id, source.executionId)).limit(1);
+    const saved = (job?.strip as { closedProgressiveFiles?: NativeMediaAggregate } | undefined)?.closedProgressiveFiles;
+    if (!saved || Object.entries(binding.aggregate).some(([key, value]) =>
+      saved[key as keyof NativeMediaAggregate] !== value))
+      throw Error("Native original replay aggregate changed");
+  }
   if (analysisContentHash(expected) !== analysisContentHash(source) || source.mediaId === point.mediaId)
     throw Error("Native original differs from its aggregate and scientific identity");
   return source;

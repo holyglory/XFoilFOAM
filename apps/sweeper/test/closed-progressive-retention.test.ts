@@ -376,14 +376,20 @@ it("selects registered media by exact attempt or job-path identity, deduplicates
     const ownedAttempt = randomUUID(), foreignAttempt = randomUUID();
     await db.execute(sql`INSERT INTO result_attempts(id,sim_job_id,engine_job_id)
       VALUES(${ownedAttempt},${job},${job}),(${foreignAttempt},${foreignJob},${foreignJob})`);
-    const ownedWithoutPath = randomUUID(), ownedWithPath = randomUUID(), foreignPath = randomUUID(), suffix = randomUUID();
+    // Keep the asserted rows below the deterministic overflow rows. The query
+    // intentionally caps by UUID, so random identities make this regression
+    // flaky even when the ownership predicate is correct.
+    const ownedWithoutPath = "00000000-0000-4000-8000-000000000001";
+    const ownedWithPath = "00000000-0000-4000-8000-000000000002";
+    const foreignPath = "00000000-0000-4000-8000-000000000003";
+    const suffix = "ffffffff-ffff-4fff-8fff-fffffffffff0";
     await db.execute(sql`INSERT INTO result_media(id,result_attempt_id,storage_key) VALUES
       (${ownedWithoutPath},${ownedAttempt},${`sync-imports/${job}/owned.png`}),
       (${ownedWithPath},${ownedAttempt},${`jobs/${job}/owned.png`}),
       (${foreignPath},${foreignAttempt},${`jobs/${job}/foreign.png`}),
       (${suffix},${foreignAttempt},${`jobs/${job}-suffix/wrong.png`})`);
     await db.execute(sql`INSERT INTO result_media(id,result_attempt_id,storage_key)
-      SELECT gen_random_uuid(),${foreignAttempt},'jobs/'||${job}||'/bulk-'||g::text
+      SELECT ('ffffffff-ffff-4fff-8fff-'||lpad(to_hex(g),12,'0'))::uuid,${foreignAttempt},'jobs/'||${job}||'/bulk-'||g::text
       FROM generate_series(1,260) AS g`);
     await db.execute(sql`INSERT INTO result_media(id,result_attempt_id,storage_key)
       SELECT gen_random_uuid(),${foreignAttempt},'jobs/'||${noiseJob}||'/noise-'||g::text
@@ -399,13 +405,26 @@ it("selects registered media by exact attempt or job-path identity, deduplicates
     await db.execute(sql`SET LOCAL enable_seqscan=off`);
 
     const selected = registeredMediaIds(job);
+    const legacyAll = await db.execute<{id:string}>(sql`SELECT m.id FROM result_media m
+      WHERE m.result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job})
+         OR m.storage_key LIKE ${`jobs/${job}/%`}
+      ORDER BY m.id`);
     const legacy = await db.execute<{id:string}>(sql`SELECT m.id FROM result_media m
       WHERE m.result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${job}::uuid OR engine_job_id=${job})
          OR m.storage_key LIKE ${`jobs/${job}/%`}
       ORDER BY m.id LIMIT 257`);
+    const all = await db.execute<{id:string}>(sql`SELECT m.id FROM ${selected} owned_ids
+      JOIN result_media m ON m.id=owned_ids.id ORDER BY m.id`);
     const capped = await db.execute<{id:string}>(sql`SELECT m.id FROM ${selected} owned_ids
       JOIN result_media m ON m.id=owned_ids.id ORDER BY m.id LIMIT 257`);
+    expect(all).toEqual(legacyAll);
     expect(capped).toEqual(legacy);
+    expect(all).toHaveLength(263);
+    expect(new Set(all.map(row => row.id)).size).toBe(all.length);
+    expect(all.map(row => row.id)).toContain(ownedWithoutPath);
+    expect(all.map(row => row.id)).toContain(ownedWithPath);
+    expect(all.map(row => row.id)).toContain(foreignPath);
+    expect(all.map(row => row.id)).not.toContain(suffix);
     expect(capped).toHaveLength(257);
     expect(new Set(capped.map(row => row.id)).size).toBe(capped.length);
     expect(capped.map(row => row.id)).toContain(ownedWithoutPath);
@@ -413,10 +432,6 @@ it("selects registered media by exact attempt or job-path identity, deduplicates
     expect(capped.map(row => row.id)).toContain(foreignPath);
     expect(capped.map(row => row.id)).not.toContain(suffix);
 
-    const all = await db.execute<{id:string}>(sql`SELECT m.id FROM ${selected} owned_ids
-      JOIN result_media m ON m.id=owned_ids.id ORDER BY m.id`);
-    expect(all).toHaveLength(263);
-    expect(new Set(all.map(row => row.id)).size).toBe(all.length);
     expect(all.slice(0,257)).toEqual(capped);
 
     const plan = await db.execute(sql`EXPLAIN (FORMAT JSON, COSTS OFF)
@@ -1663,8 +1678,9 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
   }
 },180000);
 
-it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleMirror:true}])(
-"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror)", async ({count,staleMirror}) => {
+it.each([{count:2,staleMirror:false,dual:false},{count:8,staleMirror:false,dual:false},{count:8,staleMirror:true,dual:false},
+  {count:8,staleMirror:false,dual:true}])(
+"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual)", async ({count,staleMirror,dual}) => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
   const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
   const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
@@ -1764,8 +1780,9 @@ it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleM
     await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
     await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
       VALUES(${promiseId},${base},${solver},'cancelled')`);
-    const generated = generate("legacy-create") as {remotes:ProgressiveEvidenceCustodyReceipt["remote"][];
-      originals:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>};
+    const generated = generate(dual ? "legacy-create-dual" : "legacy-create") as {remotes:ProgressiveEvidenceCustodyReceipt["remote"][];
+      originals:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>;
+      selected?:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>};
     const reportedResult = JSON.parse(await readFile(join(volume,"jobs",job,"result.json"),"utf8")) as JobResult;
     const points = await fixture(db,job,count,{remotes:generated.remotes,base,reportedResult});
     for (const [index,p] of points.entries()) archiveIndex.set(p.upload,index);
@@ -1819,10 +1836,21 @@ it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleM
       await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt || ${JSON.stringify({version:1,
         kind:"retained-progressive-attempt",executionId:job,sequence:1,pointContentSignature:p.signed.receipt.source.progressiveEvidence.pointContentSignature,
         remoteResultId:result,remoteResultAttemptId:p.attempt,storageOnly:false})}::jsonb WHERE result_attempt_id=${p.attempt}`);
-      for (const image of generated.originals.filter(f=>f.index===index))
+      const media = dual && generated.selected?.some(f=>f.index===index)
+        ? generated.selected.filter(f=>f.index===index) : generated.originals.filter(f=>f.index===index);
+      for (const image of media)
         await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,mime_type,
           sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${p.attempt},${`jobs/${job}/${image.path}`},
           'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${p.remote.manifestSha256},${scale})`);
+    }
+    if (dual) {
+      const {workerOriginalMediaSource,putWorkerOriginalMediaCustody} = await import("../src/original-media-custody-client");
+      const selectedRows = await db.execute<{id:string}>(sql`SELECT id FROM result_media
+        WHERE storage_key LIKE ${`jobs/${job}/%/evidence/scaled_media/default_v1_zoom2/v8/%`} ORDER BY id`);
+      for (const row of selectedRows) {
+        const source = await workerOriginalMediaSource(db,job,String(row.id));
+        await putWorkerOriginalMediaCustody(db,volume,job,source.mediaId);
+      }
     }
     // Each invocation is a separate operator call. A deliberate failure or
     // earlier transfer wave must not consume the next call's abort signal.
@@ -1830,6 +1858,18 @@ it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleM
     const opts = {volume,timeoutMs:10000,get signal() { return AbortSignal.timeout(180000); }};
     const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
     const original = await snapshot();
+    if (dual) {
+      const missing = generated.selected?.[0];
+      if (!missing) throw Error("Missing dual selected fixture");
+      const sourceId = (await db.execute<{id:string}>(sql`SELECT id FROM result_media
+        WHERE storage_key=${`jobs/${job}/${missing.path}`}`))[0]?.id;
+      const missingReceipt = sourceId ? receipts.get(sourceId) : undefined;
+      if (!sourceId || !missingReceipt) throw Error("Missing dual selected custody fixture");
+      receipts.delete(sourceId);
+      await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/409/);
+      expect(await snapshot()).toEqual(original);
+      receipts.set(sourceId,missingReceipt);
+    }
     for (const [bad,restore] of [
       ...(count===8 ? [
         [sql`UPDATE result_classifications SET state='needs_urans' WHERE result_attempt_id=${points[0]!.attempt}`,
@@ -1868,7 +1908,7 @@ it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleM
       if (turn<count-1) await expect(preparation).rejects.toThrow(/transfer budget/);
       else expect(await preparation).toMatchObject({status:"prepared",originals:count*8});
     }
-    expect(cloud.state.uploads).toBe(count*8);
+    expect(cloud.state.uploads).toBe(count*8 + (dual ? 16 : 0));
     expect(await snapshot()).toEqual(original);
     archiveFault="generation";
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
