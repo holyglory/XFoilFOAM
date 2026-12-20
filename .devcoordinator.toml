@@ -2830,6 +2830,12 @@ name="ingest"
 tier="development"
 requires=["ingest-seed"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/replace-guard.test.ts","test/ingest-lease.test.ts"]
+[[test.progressive.check]]
+name="withdrawn-rans-retry"
+tier="development"
+requires=["dependencies","fixture-ownership"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","admits exactly one reviewed withdrawn RANS retry through the normal claim|refuses stale or edited retry reviews|refuses non-withdrawn, superseded"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.enrollment]
 timeout_seconds=1200
