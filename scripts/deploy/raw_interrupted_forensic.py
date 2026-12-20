@@ -18,6 +18,8 @@ an interrupted-package registration, a result, a claim or a cleanup receipt.
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 import gzip
@@ -30,6 +32,7 @@ from pathlib import Path
 import posixpath
 import re
 import stat
+import struct
 import tarfile
 import tempfile
 import zlib
@@ -53,6 +56,10 @@ MAX_BYTES = 16 * 1024**3
 MAX_STREAM = MAX_BYTES + 2 * MAX_JSON + MAX_ENTRIES * 1024
 MAX_ENVELOPE = MAX_STREAM + (MAX_STREAM + 999) // 1000 + 65536
 GZIP_HEADER = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
+PARALLEL_GZIP_MIN_BYTES = 64 * 1024**2
+DEFLATE_BLOCK_BYTES = 1024**2
+DEFLATE_WORKERS = 4
+DEFLATE_IN_FLIGHT = 2 * DEFLATE_WORKERS
 SCOPE = "forensic_scope.json"
 INVENTORY = "forensic_inventory.json"
 REFUSED = "Raw forensic operation refused; original custody remains required"
@@ -381,6 +388,65 @@ def cloud_metadata(pins, inventory_sha256, proof):
             "envelope-format": FORMAT, "stream-sha256": proof["streamSha256"], "stream-byte-size": str(proof["streamBytes"])}
 
 
+def _deflate_block(block, history, final):
+    # Raw DEFLATE has no dictionary header. The ordinary decoder already has
+    # these exact preceding USTAR bytes in its sliding window. A sync flush
+    # ends a non-final block on a byte boundary without terminating the stream.
+    compressor = zlib.compressobj(9, wbits=-zlib.MAX_WBITS, zdict=history)
+    return compressor.compress(block) + compressor.flush(zlib.Z_FINISH if final else zlib.Z_SYNC_FLUSH)
+
+
+@contextmanager
+def _gzip_writer(stored, stream_bytes):
+    """Yield a write function for one v2 member of exactly the approved size."""
+    if stream_bytes < PARALLEL_GZIP_MIN_BYTES:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=stored, compresslevel=9, mtime=0) as compressed:
+            yield compressed.write
+        return
+
+    stored.write(GZIP_HEADER)
+    pending = deque()
+    buffer = bytearray()
+    remaining, crc, history = stream_bytes, 0, b""
+
+    def emit():
+        # Only the caller writes to the authenticated sink. A view keeps its
+        # 64 KiB transport slicing from copying the remainder on each frame.
+        stored.write(memoryview(pending.popleft().result()))
+
+    def write(data):
+        nonlocal remaining, crc, history
+        require(len(data) <= remaining, "TAR exceeds approved inventory bound")
+        crc = zlib.crc32(data, crc)
+        view = memoryview(data)
+        while view:
+            take = min(len(view), DEFLATE_BLOCK_BYTES - len(buffer))
+            buffer.extend(view[:take])
+            view = view[take:]
+            remaining -= take
+            if len(buffer) == DEFLATE_BLOCK_BYTES or remaining == 0:
+                # Bound queued, running AND completed blocks even if the first
+                # worker is slow or the controller stops reading.
+                pending.append(pool.submit(_deflate_block, bytes(buffer), history, remaining == 0))
+                history = bytes(buffer[-32768:])
+                buffer.clear()
+                if len(pending) == DEFLATE_IN_FLIGHT:
+                    emit()
+        return len(data)
+
+    pool = ThreadPoolExecutor(max_workers=DEFLATE_WORKERS, thread_name_prefix="raw-deflate")
+    try:
+        yield write
+        require(remaining == 0, "TAR shorter than approved inventory")
+        while pending:
+            emit()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        pending.clear()
+    # Gzip's ISIZE wraps at 4 GiB. Separate full-length pins remain mandatory.
+    stored.write(struct.pack("<II", crc, stream_bytes & 0xFFFFFFFF))
+
+
 def stream_capture(job_root, scope_bytes, inventory_bytes, output, *, pins, inventory_sha256, authority):
     """Read-only source encoder: deterministic gzip of the exact bounded TAR.
 
@@ -414,11 +480,11 @@ def stream_capture(job_root, scope_bytes, inventory_bytes, output, *, pins, inve
                 self.size += len(data)
                 require(self.size <= limit, "TAR exceeds approved inventory bound")
                 self.digest.update(data)
-                return compressed.write(data)
+                return compress(data)
             def flush(self):
                 pass  # No chunk-dependent Z_SYNC_FLUSH records in the envelope.
         stream = Stream()
-        with gzip.GzipFile(filename="", mode="wb", fileobj=stored, compresslevel=9, mtime=0) as compressed:
+        with _gzip_writer(stored, limit) as compress:
             with tarfile.open(fileobj=stream, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
                 for name, raw in ((SCOPE, scope_bytes), (INVENTORY, inventory_bytes)):
                     info = tarfile.TarInfo(name)
