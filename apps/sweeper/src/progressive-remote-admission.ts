@@ -38,6 +38,7 @@ import {
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "./build-request";
 import { retireSettledProgressivePromise } from "./progressive-remote-lease-retirement";
 import { RegisteredShortWorkOnlyWait } from "@aerodb/db/registered-short-work-only";
+import { readSteadyVacancyReservations, recordSteadyVacancyDiversion } from "@aerodb/db/progressive-steady-vacancy";
 
 const PROGRESSIVE_REPORT_BACKPRESSURE_LIMIT = 2_000;
 const NO_UNRESERVED_CPU_SLOTS = "The worker has no unreserved CPU slots";
@@ -245,9 +246,12 @@ async function prepareRemoteDispatch(
         Number(solver.cpu_budget) > 0
           ? Math.min(Number(solver.cpu_budget), Number(solver.cpu_capacity))
           : Number(solver.cpu_capacity);
-      const available =
-        capacity -
-        (await progressiveRemoteAdmissionReservedSlots(connection, solverId));
+      const observedFree = capacity === 96 && !solver.short_window_id
+        ? observedHeadroom(solver.metadata, new Date(String(solver.checked_at))) : null;
+      const reservationState = observedFree===1 || observedFree===2
+        ? await readSteadyVacancyReservations(connection, solverId)
+        : { reserved: await progressiveRemoteAdmissionReservedSlots(connection, solverId), pressure: undefined };
+      const available = capacity-reservationState.reserved;
       if (!Number.isSafeInteger(available) || available < 1)
         throw new RemoteProgressiveAdmissionWait(NO_UNRESERVED_CPU_SLOTS);
       if (solver.short_window_id) {
@@ -276,11 +280,11 @@ async function prepareRemoteDispatch(
       if (choice.kind === "prefer") attemptedWindow = choice.windowId;
       // This is a preference, never a capacity permit. Keep scoped windows and
       // missing/stale worker telemetry on their unchanged admission paths.
-      const observedFree = capacity === 96 && !solver.short_window_id
-        ? observedHeadroom(solver.metadata, new Date(String(solver.checked_at))) : null;
       const claimInput = {
         ...(observedFree === 1 || observedFree === 2
           ? { remoteSpareSlots: Math.min(available, observedFree) } : {}),
+        ...(reservationState.pressure && reservationState.pressure.free===observedFree
+          ? { remoteSteadyVacancyPressure: reservationState.pressure } : {}),
         ...(choice.kind === "prefer"
           ? { preferredWorkId: choice.plan.workId }
           : {}),
@@ -409,6 +413,9 @@ async function prepareRemoteDispatch(
         promiseId,
         solverId,
       }));
+      const diversion = leases.find(lease => lease.steadyVacancyDiversion)?.steadyVacancyDiversion;
+      if (diversion) await recordSteadyVacancyDiversion(connection, { diversion, jobId: composed.jobId,
+        campaignId: leases[0]!.campaignId,generationId: leases[0]!.generationId });
       if (choice.kind === "prefer")
         await recordShortWorkOffer(connection, choice.windowId, composed.jobId);
       return { kind: "prepared" as const, envelope: bound.envelope };
