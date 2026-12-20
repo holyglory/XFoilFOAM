@@ -2,6 +2,7 @@ import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attem
 import { assertAttemptSourcePins, loadAttemptSourcePins, prepareAttemptSources } from "@aerodb/db/attempt-receipt-source";
 import {
   resolveStoredProgressiveReport,
+  withLargeLocalProgressiveReportReadTimeout,
   withProgressiveReportReadTimeout,
   withWorkerReportDeliveryConnection,
   withWorkerReportDeliveryReads,
@@ -34,6 +35,8 @@ import { progressiveReportedDiagnosticFailureKind } from "@aerodb/db/progressive
 import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import {
   EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
+  LARGE_LOCAL_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
+  isLargeLocalWorkerJsonl,
   progressiveReportReadTimeoutRetryEligible,
   type ArchivedProgressiveReportReadTimeoutPin,
 } from "./progressive-worker-read-timeout";
@@ -134,7 +137,7 @@ function archiveTimeoutPinForPending(
   return { archiveBundleId, identity };
 }
 
-function evidenceReadTimeoutForPending(
+export function evidenceReadTimeoutForPending(
   pending: Record<string, unknown>,
   executionId: string,
   sequence: number,
@@ -146,13 +149,14 @@ function evidenceReadTimeoutForPending(
     String(pending.report_signature),
   );
   if (!timeoutPin) return undefined;
-  return progressiveReportReadTimeoutRetryEligible(
+  if (!progressiveReportReadTimeoutRetryEligible(
     pending.failure_attempt_count,
     pending.failure_last_error,
     timeoutPin,
-  )
-    ? EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
-    : undefined;
+  )) return undefined;
+  return isLargeLocalWorkerJsonl(timeoutPin.identity)
+    ? LARGE_LOCAL_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+    : EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS;
 }
 
 async function claimNextProgressiveWorkerDelivery(
@@ -400,7 +404,9 @@ async function deliverProgressiveWorkerEvidence(
     );
     const report = await (reportReadTimeoutMs === undefined
       ? readReport()
-      : withProgressiveReportReadTimeout(reportReadTimeoutMs, readReport));
+      : reportReadTimeoutMs === LARGE_LOCAL_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+        ? withLargeLocalProgressiveReportReadTimeout(readReport)
+        : withProgressiveReportReadTimeout(reportReadTimeoutMs, readReport));
     await assertProgressiveWorkerEvidenceJob(sourceDb, {
       simJobId: executionId,
       engineJobId: executionId,

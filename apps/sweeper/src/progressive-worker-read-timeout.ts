@@ -5,6 +5,26 @@ export const ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT =
   "Archived progressive full report read timed out";
 export const EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS = 30_000;
 export const EXTENDED_PROGRESSIVE_REPORT_READ_MIN_ATTEMPTS = 2;
+export const LARGE_LOCAL_PROGRESSIVE_REPORT_BYTES = 8 * 1024 ** 2;
+export const LARGE_LOCAL_PROGRESSIVE_REPORT_READ_TIMEOUT_MS = 90_000;
+
+export function isLargeLocalWorkerJsonl(identity: {
+  sourceKind: string;
+  archiveFormat: string;
+  objectKey: string;
+  executionId: string;
+  storedSha256: string;
+  reportByteSize: number;
+}) {
+  return identity.sourceKind === "worker" &&
+    identity.archiveFormat === "jsonl" &&
+    identity.objectKey.endsWith(
+      `/worker/${identity.executionId}/${identity.storedSha256}.jsonl.gz`,
+    ) &&
+    !identity.objectKey.includes("/remote/") &&
+    Number.isSafeInteger(identity.reportByteSize) &&
+    identity.reportByteSize >= LARGE_LOCAL_PROGRESSIVE_REPORT_BYTES;
+}
 
 type ArchivePinIdentity = Omit<ProgressiveReportArchiveReadIdentity, "signal">;
 

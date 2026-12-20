@@ -51,6 +51,14 @@ export function withProgressiveReportReadTimeout<T>(
   return progressiveReportReadTimeout.run(timeoutMs, action);
 }
 
+/** A narrowly selected large local worker JSONL read may use the dedicated
+ * repeated-timeout budget. Ordinary callers remain capped at 30 seconds. */
+export function withLargeLocalProgressiveReportReadTimeout<T>(
+  action: () => Promise<T>,
+): Promise<T> {
+  return progressiveReportReadTimeout.run(90_000, action);
+}
+
 export type ProgressiveReportSourceKind = "remote" | "worker";
 
 export interface ProgressiveReportReference {

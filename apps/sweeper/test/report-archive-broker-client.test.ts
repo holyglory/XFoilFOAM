@@ -443,6 +443,76 @@ it.each(["owner error", "exact bytes", "damaged EOF"] as const)(
   15_000,
 );
 
+it("queues a second local JSONL scan instead of falling back to the parent when the child lane is occupied", async () => {
+  const f = await fixture();
+  const volume = await mkdtemp(join(tmpdir(), "report-broker-local-queue-"));
+  directories.push(volume);
+  vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", volume);
+  await storeWorkerReportVolume(Readable.from([f.bytes]), f.identity);
+  const reader = makeWorkerDeliveryArchiveReader(f.db);
+  if (!reader.join) throw new Error("Expected supervised worker reader join");
+  const readerJoin = reader.join;
+  const firstAbort = new AbortController();
+  const secondAbort = new AbortController();
+  let releaseFirst!: () => void;
+  let enteredFirst!: () => void;
+  const firstQuery = new Promise<void>((resolve) => { enteredFirst = resolve; });
+  const release = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const baseExecute = f.execute.getMockImplementation();
+  expect(baseExecute).toBeDefined();
+  let held = true;
+  f.execute.mockImplementation(async (statement) => {
+    if (held) {
+      held = false;
+      enteredFirst();
+      await release;
+    }
+    return baseExecute!(statement);
+  });
+  const children = new Set<ChildProcess>();
+  const emit = ChildProcess.prototype.emit;
+  const observe = vi.spyOn(ChildProcess.prototype, "emit").mockImplementation(
+    function (this: ChildProcess, event: string | symbol, ...args: unknown[]) {
+      if (this.spawnargs?.some((arg) => arg.endsWith("/progressive-worker-report-read-process.ts")))
+        children.add(this);
+      return Reflect.apply(emit, this, [event, ...args]);
+    },
+  );
+  let first: Promise<string> | undefined;
+  let second: Promise<string> | undefined;
+  try {
+    first = reader.read(
+      { ...f.identity, signal: firstAbort.signal },
+      f.db,
+      { deadlineAtMs: Date.now() + 10_000 },
+    );
+    await firstQuery;
+    second = reader.read(
+      { ...f.identity, signal: secondAbort.signal },
+      f.db,
+      { deadlineAtMs: Date.now() + 10_000 },
+    );
+    let secondSettled = false;
+    void second.then(() => { secondSettled = true; }, () => { secondSettled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    expect(secondSettled).toBe(false);
+    expect(children.size).toBe(1);
+    releaseFirst();
+    await expect(first).resolves.toBe(f.texts[1]);
+    await expect(second).resolves.toBe(f.texts[1]);
+    await readerJoin(secondAbort.signal);
+    expect(children.size).toBe(2);
+  } finally {
+    releaseFirst();
+    firstAbort.abort();
+    secondAbort.abort();
+    await Promise.allSettled([first, second].filter((value): value is Promise<string> => value !== undefined));
+    await readerJoin(firstAbort.signal);
+    await readerJoin(secondAbort.signal);
+    observe.mockRestore();
+  }
+}, 20_000);
+
 it("rejects changed restore headers and mismatched exact member identities", async () => {
   const f = await fixture();
   vi.stubGlobal(
