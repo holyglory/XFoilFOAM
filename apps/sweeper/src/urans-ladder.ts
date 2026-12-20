@@ -1612,6 +1612,16 @@ async function dueRemotePromisePrecalcRecoveryParents(
   });
 }
 
+/** A rolling assignment refill must drain before switching to higher-priority
+ * recovery. Only probe here. The ordinary submit path reselects after drain. */
+export async function remotePromisePrecalcRecoveryDue(
+  db: DB,
+  uransRecoveryVersion: number | null | undefined,
+): Promise<boolean> {
+  return (await dueReplacementPromisePromotionPoints(db)).length > 0 ||
+    (await dueRemotePromisePrecalcRecoveryParents(db, uransRecoveryVersion)).length > 0;
+}
+
 /** Submit at most one targeted PRECALC child for active remote-promise work.
  * The configured remote CPU budget owns this child exactly like it owns the
  * mirrored RANS parent; a disabled local scheduler must not silently widen

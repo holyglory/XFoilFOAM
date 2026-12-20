@@ -51,6 +51,7 @@ import {
 import { prepareAutomaticMeshRecovery } from "./mesh-recovery";
 import { scheduleResultMediaStorageMaintenance } from "./media-object-store";
 import { reconcile, resetOrphans } from "./reconcile";
+import { measureRemoteReconciliationStep, startRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import {
   admitRemoteSolverTick,
   reconcileRemoteSolverTick,
@@ -747,7 +748,10 @@ export async function tick(
   await markTickStarted(db);
   await reconcileCampaignProfileEnrollment(db);
   const preReconcileFence = await checkAdmissionFence(db, "before_reconcile");
-  await reconcile(db, engine, reconcileOptions); // always reconcile, even when paused
+  const reconcileJobs = () => reconcile(db, engine, reconcileOptions);
+  if (configuredDeploymentRole() === "remote-solver")
+    await measureRemoteReconciliationStep("main_reconcile", reconcileJobs);
+  else await reconcileJobs(); // always reconcile, even when paused
   // Reconciliation can be the operation which records a blocked obligation or
   // critical incident. Re-check before any local or remote admission in this
   // same tick; waiting for the next poll would admit one job past the fence.
@@ -758,6 +762,7 @@ export async function tick(
   // and must not starve the independent per-case reclaim outbox during that
   // entire interval.
   const remoteAdmissionReady = await reconcileRemoteSolverTick(db, engine);
+  const finishPreparation = remoteAdmissionReady ? startRemoteReconciliationStep("admission_prepare") : null;
   scheduleRemoteSolverTransfer(db, engine);
   scheduleResultMediaStorageMaintenance(db);
   let admissionFenced = preReconcileFence.blocked || postReconcileFence.blocked;
@@ -836,12 +841,13 @@ export async function tick(
   const { uransRecoveryVersion, solverBudgetVersion, localTimeStepVersion } =
     await engineProgressiveCapabilities(engine);
   if (remoteAdmissionReady) {
-    await admitRemoteSolverTick(db, engine, {
+    finishPreparation?.(true);
+    await measureRemoteReconciliationStep("admission_refill", () => admitRemoteSolverTick(db, engine, {
       kind: "allow",
       meshRecoveryVersion,
       uransRecoveryVersion,
       ...(remoteCandidateEligible ? { diskCandidateFallback: true } : {}),
-    });
+    }));
   }
   if (!admissionEligible) {
     await markTickCompleted(db);

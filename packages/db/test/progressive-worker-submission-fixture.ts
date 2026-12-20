@@ -11,16 +11,17 @@ import type {
 } from "../../engine-client/src";
 import { analysisContentHash } from "../src/analysis-target";
 import type { DB } from "../src/client";
+import { syncApiSettings } from "../src/schema";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import { verifyProgressiveWorkerObservation } from "./progressive-worker-observation-fixture";
-import { solverQueuePressure } from "../../../apps/sweeper/src/submit-lifecycle";
+import { GLOBAL_ADMISSION_WAIT_MS, solverQueuePressure } from "../../../apps/sweeper/src/submit-lifecycle";
 import {
   loadDiskAdmissionExposure,
   queuedDiskJobScope,
 } from "../../../apps/sweeper/src/disk-admission";
 import { submitProgressiveRemoteJob } from "../../../apps/sweeper/src/progressive-remote-submission";
 import { PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS } from "../src/progressive-remote-start";
-import { admitRemoteSolverTick, reconcileRemoteSolverTick } from "../../../apps/sweeper/src/remote-solver";
+import { admitRemoteSolverTick, reconcileRemoteSolverTick, remoteReservedCpuSlots } from "../../../apps/sweeper/src/remote-solver";
 import { reconcileProgressiveRemoteWorker } from "../../../apps/sweeper/src/progressive-remote-reconciliation";
 import { engineStorageFixture } from "./engine-storage-fixture";
 
@@ -41,10 +42,18 @@ async function verifyReadinessDeadlines(
     )}) ORDER BY id
   `;
   const originalBudgets = await db.execute(caseBudgets);
-  for (const { readiness, elapsed } of [
+  const [binding] = await db.select().from(syncApiSettings).limit(1);
+  const rolling = [{ id: executionId, slots: remoteCpuBudget }];
+  const initialSlots = await remoteReservedCpuSlots(db, binding);
+  expect(await remoteReservedCpuSlots(db, binding, rolling)).toBe(initialSlots + remoteCpuBudget);
+  for (const { readiness, elapsed, permitTimeout } of [
     { readiness: 2, elapsed: grantMs + 1 },
     { readiness: 3, elapsed: grantMs },
     { readiness: 3, elapsed: grantMs - 1 },
+    // Both pre-engine permit expiries leave an authorized mirror without
+    // an intent. Only the second had a committed token to release.
+    { readiness: 2, elapsed: GLOBAL_ADMISSION_WAIT_MS + 1, permitTimeout: true },
+    { readiness: 3, elapsed: GLOBAL_ADMISSION_WAIT_MS + 1, permitTimeout: true },
   ]) {
     let now = 0;
     const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
@@ -52,7 +61,9 @@ async function verifyReadinessDeadlines(
     try {
       await expect(db.transaction(async (transaction) => {
         const connection = transaction as unknown as DB;
+        await connection.execute(sql`UPDATE sweeper_state SET enabled = true, cpu_slots = 96 WHERE id = 1`);
         let reads = 0;
+        let grouped = 0;
         let reached!: () => void;
         let release!: () => void;
         const blocked = new Promise<void>((resolve) => { reached = resolve; });
@@ -65,10 +76,11 @@ async function verifyReadinessDeadlines(
               );
             if (key === "execute") return async (query: SQL) => {
               const rows = await target.execute(query);
-              if (
-                dialect.sqlToQuery(query).sql.includes("SELECT job.request_payload FROM sim_jobs job") &&
-                ++reads === readiness
-              ) {
+              const statement = dialect.sqlToQuery(query).sql;
+              const capacity = statement.includes("AS shared") && statement.includes("WITH reserved_jobs AS MATERIALIZED");
+              if (capacity) grouped++;
+              const ready = statement.includes("SELECT job.request_payload FROM sim_jobs job");
+              if (permitTimeout ? capacity && grouped === readiness : ready && ++reads === readiness) {
                 reached();
                 await barrier;
               }
@@ -86,7 +98,7 @@ async function verifyReadinessDeadlines(
           ).toISOString();
           // Spend part of the grant in transit, outside the admission permit's
           // separate 20-second wait. The barrier still tests the exact grant edge.
-          now = Math.floor(grantMs / 2);
+          now = permitTimeout ? 0 : Math.floor(grantMs / 2);
           return Response.json(body);
         });
         const submitPolar = vi.fn(async () => ({
@@ -112,10 +124,27 @@ async function verifyReadinessDeadlines(
             pending.then(() => { throw new Error("Submission did not reach the readiness barrier"); }),
           ]);
           expect(submitPolar).not.toHaveBeenCalled();
+          expect(grouped).toBe(readiness);
+          // A durable intent that appeared during the current batch does
+          // not double-charge the still-outstanding weighted start.
+          expect(await remoteReservedCpuSlots(connection, binding, rolling)).toBe(initialSlots + remoteCpuBudget);
+          expect(await remoteReservedCpuSlots(connection, binding)).toBe(
+            initialSlots + (readiness === 3 ? remoteCpuBudget : 0),
+          );
           now = elapsed;
           release();
           const outcome = await pending;
           const expired = elapsed >= grantMs;
+          if (permitTimeout) {
+            expect(outcome.kind).toBe(readiness === 2 ? "observe" : "waiting");
+            expect(submitPolar).not.toHaveBeenCalled();
+            expect(await connection.execute(sql`SELECT 1 FROM progressive_worker_submission_intents
+              WHERE sim_job_id = ${executionId}::uuid`)).toHaveLength(0);
+            expect(await connection.execute(sql`SELECT 1 FROM sim_jobs WHERE id = ${executionId}::uuid
+              AND status = 'pending' AND engine_state IS NULL AND engine_job_id IS NULL`)).toHaveLength(1);
+            expect(await connection.execute(caseBudgets)).toEqual(originalBudgets);
+            throw rollback;
+          }
           expect(outcome.kind).toBe(
             expired ? (readiness === 2 ? "observe" : "stop_required") : "submitted",
           );
@@ -396,6 +425,7 @@ export async function verifyProgressiveWorkerSubmission(
         });
       process.env.ENGINE_CONTROL_PLANE_TOKEN =
         "isolated-progressive-control-plane-token";
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
       try {
         // The production tick calls this before it may request the exact start.
         // A capacity refusal for a sibling neither renews it nor holds admission.
@@ -419,7 +449,21 @@ export async function verifyProgressiveWorkerSubmission(
           }),
         ]);
         expect(admissions).toContain(true);
+        const starts = log.mock.calls.map(([line]) => String(line))
+          .filter(line => line.includes('"progressive-remote-start"'));
+        expect(starts).toHaveLength(1);
+        expect(JSON.parse(starts[0])).toMatchObject({
+          outcome: "submitted", phase: "persist", permitResult: "accepted", remainingMs: expect.any(Number),
+          phasesMs: {
+            ready_queue: expect.any(Number), authorization: expect.any(Number),
+            intent_queue: expect.any(Number), intent_operation: expect.any(Number), intent_commit: expect.any(Number),
+            submit_queue: expect.any(Number), submit_disk: expect.any(Number), submit_operation: expect.any(Number),
+          },
+        });
+        for (const sensitive of [executionId, envelope.contentSignature, envelope.promiseId, envelope.solverId])
+          expect(starts[0]).not.toContain(sensitive);
       } finally {
+        log.mockRestore();
         upstream.mockRestore();
         await db.execute(
           sql`DELETE FROM sync_sweep_promises WHERE id=${busyPromise}::uuid`,

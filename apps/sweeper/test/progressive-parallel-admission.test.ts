@@ -8,6 +8,7 @@ const hooks = vi.hoisted(() => ({
   submit: vi.fn(),
   observe: vi.fn(),
   precalcRecoveries: vi.fn(),
+  recoveryDue: vi.fn(),
   disk: vi.fn(),
 }));
 vi.mock("../src/disk-admission", async (original) => ({
@@ -22,6 +23,7 @@ vi.mock("../src/progressive-remote-observation", () => ({
 }));
 vi.mock("../src/urans-ladder", () => ({
   submitRemotePromisePrecalcRecoveries: hooks.precalcRecoveries,
+  remotePromisePrecalcRecoveryDue: hooks.recoveryDue,
 }));
 vi.mock("../src/engine-backoff", () => ({
   engineBackoffActive: () => false,
@@ -43,6 +45,7 @@ beforeEach(() => {
   vi.stubEnv("SWEEPER_ACTIVE_RECONCILE_CONCURRENCY", "4");
   vi.stubEnv("SWEEPER_REMOTE_MAX_ADMISSIONS_PER_TICK", "");
   hooks.precalcRecoveries.mockResolvedValue(false);
+  hooks.recoveryDue.mockResolvedValue(false);
   hooks.disk.mockResolvedValue({ allowed: true });
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -74,6 +77,7 @@ function fixture(
   const updates: Record<string, unknown>[] = [];
   const assignmentLimits: number[] = [];
   const reservedSnapshots: number[] = [];
+  const pendingSnapshots: string[][] = [];
   const dialect = new PgDialect();
   const db = {
     select: () => ({
@@ -91,6 +95,7 @@ function fixture(
       );
       if (query.sql.includes("SUM(GREATEST(job.admission_cpu_slots")) {
         const slots = reservedSlots();
+        pendingSnapshots.push(expectedIds.filter(id => query.params.includes(id)));
         reservedSnapshots.push(slots);
         return [{ slots }];
       }
@@ -113,6 +118,7 @@ function fixture(
     updates,
     assignmentLimits,
     reservedSnapshots,
+    pendingSnapshots,
     engine: {} as EngineClient,
   };
 }
@@ -218,6 +224,7 @@ it("starts independent authorization requests without waiting for the first slow
 });
 
 it("honors the existing configured single-request concurrency", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
   vi.stubEnv("SWEEPER_ACTIVE_RECONCILE_CONCURRENCY", "1");
   const scope = fixture();
   let active = 0;
@@ -239,6 +246,100 @@ it("honors the existing configured single-request concurrency", async () => {
   expect(hooks.submit.mock.calls.map((call) => call[2])).toEqual(
     scope.expectedIds,
   );
+});
+
+it("refills around a slow weighted authorization, holds its slot and joins it before returning", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  vi.stubEnv("SWEEPER_REMOTE_MAX_ADMISSIONS_PER_TICK", "5");
+  const scope = fixture(88, 96, 0, [4, 1, 1, 1, 1, 1]);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let active = 0;
+  let peak = 0;
+  hooks.submit.mockImplementation(async (_db, _engine, id) => {
+    peak = Math.max(peak, ++active);
+    if (id === scope.expectedIds[0]) await gate;
+    await Promise.resolve();
+    active--;
+    return { kind: "submitted" };
+  });
+  const decision = { kind: "allow" as const, meshRecoveryVersion: 1 };
+  let finished = false;
+  const running = admitRemoteSolverTick(scope.db, scope.engine, decision)
+    .finally(() => { finished = true; });
+  try {
+    await vi.waitFor(() => expect(hooks.submit).toHaveBeenCalledTimes(5));
+    expect(peak).toBe(4);
+    expect(scope.assignmentLimits).toEqual([4, 1]);
+    expect(scope.pendingSnapshots[1]).toEqual([scope.expectedIds[0]]);
+    expect(hooks.recoveryDue).toHaveBeenCalledOnce();
+    expect(finished).toBe(false);
+    expect(active).toBe(1);
+  } finally {
+    release();
+    await running;
+  }
+  expect(await running).toBe(true);
+  expect(scope.reservedSnapshots.at(-1)).toBe(96);
+  expect(hooks.submit.mock.calls.map(call => call[2])).toEqual(scope.expectedIds.slice(0, 5));
+});
+
+it("reclaims a refused admission within the same bound without reoffering it or waiting for the slowest start", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  vi.stubEnv("SWEEPER_REMOTE_MAX_ADMISSIONS_PER_TICK", "4");
+  const scope = fixture(0, 8, 6);
+  let release!: () => void;
+  let refuse!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const held = new Promise<void>(resolve => { refuse = resolve; });
+  hooks.submit.mockImplementationOnce(async () => {
+    await slow;
+    return { kind: "submitted" };
+  }).mockImplementationOnce(async () => {
+    await held;
+    return { kind: "waiting", reason: "permit not available" };
+  }).mockResolvedValue({ kind: "submitted" });
+  const running = admitRemoteSolverTick(scope.db, scope.engine, { kind: "allow", meshRecoveryVersion: 1 });
+  try {
+    await vi.waitFor(() => expect(scope.pendingSnapshots[1]).toEqual(scope.expectedIds.slice(0, 2)));
+    expect(hooks.submit).toHaveBeenCalledTimes(4);
+    refuse();
+    await vi.waitFor(() => expect(hooks.submit).toHaveBeenCalledTimes(5));
+  } finally {
+    refuse();
+    release();
+    await running;
+  }
+  expect(hooks.submit.mock.calls.map(call => call[2])).toEqual(scope.expectedIds.slice(0, 5));
+});
+
+it.each(["due", "failed"] as const)("drains before a %s recovery probe can hand off admission", async state => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  const scope = fixture(0, 8, 8);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  hooks.submit.mockImplementationOnce(async () => {
+    await gate;
+    return { kind: "submitted" };
+  }).mockResolvedValue({ kind: "submitted" });
+  hooks.precalcRecoveries.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  if (state === "due") hooks.recoveryDue.mockResolvedValue(true);
+  else hooks.recoveryDue.mockRejectedValue(new Error("recovery read failed"));
+  const decision = { kind: "allow" as const, meshRecoveryVersion: 1 };
+  let finished = false;
+  const running = admitRemoteSolverTick(scope.db, scope.engine, decision).finally(() => { finished = true; });
+  try {
+    await vi.waitFor(() => expect(hooks.recoveryDue).toHaveBeenCalledOnce());
+    expect(hooks.precalcRecoveries).toHaveBeenCalledOnce();
+    expect(hooks.submit).toHaveBeenCalledTimes(4);
+    expect(finished).toBe(false);
+  } finally {
+    release();
+    await running;
+  }
+  expect(await running).toBe(state === "due");
+  expect(hooks.precalcRecoveries).toHaveBeenCalledTimes(state === "due" ? 2 : 1);
+  expect(hooks.submit).toHaveBeenCalledTimes(4);
 });
 
 it("retains full-capacity and safety holds before issuing any request", async () => {

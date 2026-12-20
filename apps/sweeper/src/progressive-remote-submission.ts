@@ -12,6 +12,7 @@ import type { EngineClient, JobStatus } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { withGlobalAdmissionPermit } from "./submit-lifecycle";
+import { RemoteStartTiming } from "./remote-reconciliation-timing";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
 import {
   checkpointBindingUnchanged,
@@ -128,6 +129,23 @@ export async function submitProgressiveRemoteJob(
   executionId: string,
   fetcher: typeof fetch = fetch,
 ): Promise<ProgressiveWorkerSubmitOutcome> {
+  const timing = new RemoteStartTiming();
+  let outcome: ProgressiveWorkerSubmitOutcome | undefined;
+  try {
+    outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing);
+    return outcome;
+  } finally {
+    timing.finish(outcome?.kind ?? "error");
+  }
+}
+
+async function submitTimedRemoteJob(
+  db: DB,
+  engine: EngineClient,
+  executionId: string,
+  fetcher: typeof fetch,
+  timing: RemoteStartTiming,
+): Promise<ProgressiveWorkerSubmitOutcome> {
   const [owned] = await db.execute(sql`
     SELECT job.request_payload, promise.id AS promise_id, promise.source_base_url,
       settings.remote_solver_registered_id AS solver_id, settings.remote_solver_auth_token AS auth_token,
@@ -171,6 +189,7 @@ export async function submitProgressiveRemoteJob(
       reason:
         "The durable submission intent requires exact engine reconciliation",
     };
+  timing.enter("checkpoint");
   const checkpoint = await pollProgressiveCheckpointStage(db, envelope, {
     baseUrl,
     authToken: String(owned.auth_token),
@@ -184,7 +203,9 @@ export async function submitProgressiveRemoteJob(
     "remote",
     envelope.request,
     (connection) => localSubmissionReady(connection, envelope),
+    { phase: timing.permit("ready") },
   );
+  timing.permitResult = ready.kind;
   if (ready.kind === "operation_error") throw ready.error;
   if (ready.kind !== "accepted")
     return { kind: "waiting", reason: ready.error };
@@ -203,6 +224,7 @@ export async function submitProgressiveRemoteJob(
       reason: "The local worker or promise does not admit this exact execution",
     };
   }
+  timing.enter("authorization");
   const requestedAt = performance.now();
   const response = await fetchProgressiveRemote(
     fetcher,
@@ -266,6 +288,7 @@ export async function submitProgressiveRemoteJob(
       "The hub did not provide a valid current authorization clock",
     );
   const deadline = requestedAt + remaining;
+  timing.remainingMs = Math.max(0, Math.round(deadline - performance.now()));
   if (performance.now() >= deadline)
     return {
       kind: "stop_required",
@@ -274,6 +297,7 @@ export async function submitProgressiveRemoteJob(
   const authorization = decision as StartAuthorization;
   // Full byte verification has finished. Check the file before admission
   // locks; only the DB binding is checked inside the intent transaction.
+  timing.enter("file_recheck");
   try {
     if (!(await checkpointFileUnchanged(checkpoint.proof)))
       return { kind: "stop_required", reason: "Checkpoint input changed before submission intent" };
@@ -312,7 +336,9 @@ export async function submitProgressiveRemoteJob(
       WHERE id = ${executionId}::uuid AND status = 'pending' AND engine_state IS NULL`);
       return true;
     },
+    { phase: timing.permit("intent") },
   );
+  timing.permitResult = reservation.kind;
   if (checkpointChanged)
     return { kind: "stop_required", reason: "Checkpoint source changed before submission intent" };
   if (reservation.kind === "denied")
@@ -334,6 +360,7 @@ export async function submitProgressiveRemoteJob(
     },
     {
       engine,
+      phase: timing.permit("submit"),
       beforeSubmit: async (connection) => {
         if (
           performance.now() >= deadline ||
@@ -346,8 +373,10 @@ export async function submitProgressiveRemoteJob(
       },
     },
   );
+  timing.permitResult = submitted.kind;
   if (submitted.kind === "check_failed") {
     try {
+      timing.enter("release");
       if (await releaseUnstartedSubmissionIntent(db, envelope, token))
         return { kind: "waiting", reason: submitted.error };
     } catch {
@@ -400,6 +429,7 @@ export async function submitProgressiveRemoteJob(
       kind: "stop_required",
       reason: "The engine acknowledged a different physical case scope",
     };
+  timing.enter("persist");
   await persistEngineRuntimeForJob(db, executionId, status.engine);
   const [recorded] = await db.execute(sql`
     UPDATE sim_jobs SET status = 'submitted', engine_job_id = ${executionId}, engine_state = ${status.state},
