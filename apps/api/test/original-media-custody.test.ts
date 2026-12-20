@@ -1151,7 +1151,12 @@ it.each([8, 64])("looks up %i originals in bounded signed-point groups and repla
         ["generation", /409/]] as const) {
         fault = mode;
         probe.reset();
-        await expect(run(undefined, true)).rejects.toThrow(message);
+        const held = await run(undefined, true).catch(error => error);
+        expect(held).toBeInstanceOf(Error);
+        expect(held.message).toMatch(message);
+        if (mode === "partial503") expect(workerRetirementDiagnostic(held)).toMatchObject({
+          phase: "receipt", code: "receipt-item-held", httpStatus: 200, itemStatus: 503,
+        });
         await probe.idle();
         expect(probe.started.some(r => r.kind === "put" || r.kind === "receipt")).toBe(false);
         if (mode !== "generation") expect(probe.started.some(r => r.kind === "verify")).toBe(false);

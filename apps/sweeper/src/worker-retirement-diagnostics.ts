@@ -6,16 +6,16 @@ export type RetirementPhase = "retirement" | "local-ownership" | "checkpoint" | 
 export type RetirementFailureCode = "verification" | "source-changed" | "checkpoint-held" | "receipt-mismatch"
   | "challenge-mismatch" | "generation-mismatch" | "protocol" | "local-ownership" | "database" | "timeout"
   | "cancelled" | "transport" | "authentication" | "pre-admission-busy" | "admission-replay-limit"
-  | "admission-wait-limit" | "http-503" | "http-error" | "bounded-transfer" | "busy";
+  | "admission-wait-limit" | "http-503" | "http-error" | "receipt-item-held" | "bounded-transfer" | "busy";
 type Context = { phase: RetirementPhase; code?: RetirementFailureCode; httpStatus?: number;
-  admissionReplays?: number; admissionWaitMs?: number };
+  admissionReplays?: number; admissionWaitMs?: number; itemStatus?: 409 | 503 };
 const contexts = new WeakMap<object, Context>();
 const phases = new Set<RetirementPhase>(["retirement", "local-ownership", "checkpoint", "source", "receipt", "upload",
   "fresh-verification", "archive-replay", "native-preview", "native-release", "authorization", "frame-images"]);
 const codes = new Set<RetirementFailureCode>(["verification", "source-changed", "checkpoint-held", "receipt-mismatch",
   "challenge-mismatch", "generation-mismatch", "protocol", "local-ownership", "database", "timeout", "cancelled",
   "transport", "authentication", "pre-admission-busy", "admission-replay-limit", "admission-wait-limit",
-  "http-503", "http-error", "bounded-transfer", "busy"]);
+  "http-503", "http-error", "receipt-item-held", "bounded-transfer", "busy"]);
 const field = (value: object, key: string): unknown => {
   try { return Object.getOwnPropertyDescriptor(value, key)?.value; } catch { return undefined; }
 };
@@ -64,6 +64,7 @@ export function workerRetirementDiagnostic(error: unknown, fallback: RetirementP
       : phase === "local-ownership" ? "local-ownership" : inferred,
     ...(database ? { database } : {}),
     ...(bounded(context?.httpStatus, 599) && context!.httpStatus! >= 100 ? { httpStatus: context!.httpStatus! } : {}),
+    ...(context?.itemStatus === 409 || context?.itemStatus === 503 ? { itemStatus: context.itemStatus } : {}),
     ...(bounded(context?.admissionReplays, 8) ? { admissionReplays: context!.admissionReplays! } : {}),
     ...(bounded(context?.admissionWaitMs, 30000) ? { admissionWaitMs: context!.admissionWaitMs! } : {}),
   };
