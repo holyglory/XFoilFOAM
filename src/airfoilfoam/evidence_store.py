@@ -31,7 +31,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Iterator, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, Sequence
 
 import google_crc32c
 import zstandard
@@ -220,18 +220,23 @@ class CacheCleanupReport:
 
 
 class _DigestWriter:
-    def __init__(self, raw: BinaryIO):
+    def __init__(self, raw: BinaryIO, *, on_write: Callable[[int], None] | None = None):
         self.raw = raw
+        self.on_write = on_write
         self.digest = hashlib.sha256()
         self.size = 0
 
     def write(self, data: bytes) -> int:
         written = self.raw.write(data)
         if written is None:
+            if self.on_write is not None:
+                raise BlockingIOError("archive write returned no byte count")
             written = len(data)
         if written:
             self.digest.update(memoryview(data)[:written])
             self.size += written
+            if self.on_write is not None:
+                self.on_write(self.size)
         return written
 
     def flush(self) -> None:
@@ -320,6 +325,7 @@ def create_tar_zst(
     level: int = 10,
     exclude_names: Sequence[str] = (),
     zstd_threads: int | None = None,
+    on_stored_bytes: Callable[[int], None] | None = None,
 ) -> ArchiveRecord:
     """Create an atomic lossless ``tar.zst`` from children of ``source_dir``.
 
@@ -327,7 +333,9 @@ def create_tar_zst(
     ``exclude_names`` are omitted, which lets callers avoid archiving the
     destination itself or separately stored incompressible media.  The
     optional zstd worker count is deliberately bounded by the caller; omitting
-    it keeps the original foreground streaming path.
+    it keeps the original foreground streaming path. The optional observer
+    receives the cumulative compressed bytes written to this temporary file
+    only, never input queued to a compressor or an archive publication claim.
     """
 
     source_dir = Path(source_dir)
@@ -343,7 +351,7 @@ def create_tar_zst(
     temporary = _temporary_sibling(destination)
     try:
         with temporary.open("wb") as raw_output:
-            stored_writer = _DigestWriter(raw_output)
+            stored_writer = _DigestWriter(raw_output, on_write=on_stored_bytes)
             if zstd_threads is None:
                 compressor = zstandard.ZstdCompressor(level=level)
             else:
