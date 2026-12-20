@@ -110,7 +110,7 @@ async function progressiveReportReuseRows(
     ), hot_equivalents AS MATERIALIZED (
       -- Ordinary reuse may replace only an archived newest source whose exact
       -- non-null result payload is also held by an acknowledged hot original.
-      // Pinned preparation keeps the selected source unchanged.
+      -- Pinned preparation keeps the selected source unchanged.
       SELECT DISTINCT ON (source.point_content_signature,source.result_attempt_id)
         source.point_content_signature,source.result_attempt_id,
         hot_association.sim_job_id AS hot_sim_job_id,
