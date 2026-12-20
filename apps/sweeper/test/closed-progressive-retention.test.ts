@@ -1224,6 +1224,97 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
         // queued proof spends no archive download of its own.
         expect(archiveReads).toBe(before+4);
         expect(existsSync(join(volume,"jobs",id))).toBe(false);
+        expect(await report()).toMatchObject({workerRetirement:{state:"removed",queueLane:"new"}});
+
+        // Continue this real registration/native-retirement journey with the
+        // observed queue shape. These candidates deliberately lack scientific
+        // custody: selection must rotate, but the normal gate must retain them.
+        // A bounded transfer's next ready turn is represented only by its
+        // existing durable retry metadata, never by new files or weaker proof.
+        const fresh = Array.from({length:2039},() => randomUUID());
+        const recovery = randomUUID(), preparation = [randomUUID(),randomUUID()], failures =
+          Array.from({length:5},() => randomUUID()), deferred = randomUUID();
+        const candidates = [...fresh,recovery,...preparation,...failures,deferred];
+        const indexedReport = {closedProgressiveFiles:original.closedProgressiveFiles,
+          closedWorkingFileRead:registered.closedWorkingFileRead};
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,engine_job_id,request_payload,"ingestedAt",strip_report)
+          SELECT candidate::uuid,'cancelled','completed',candidate,${JSON.stringify(request)}::jsonb,
+            clock_timestamp(),${JSON.stringify(indexedReport)}::jsonb
+          FROM jsonb_array_elements_text(${JSON.stringify(candidates)}::jsonb) rows(candidate)`);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+          '{closedProgressiveFiles,bytes}',to_jsonb(40000000000::bigint-ordinality))
+          FROM jsonb_array_elements_text(${JSON.stringify(fresh)}::jsonb) WITH ORDINALITY rows(candidate,ordinality)
+          WHERE id=candidate::uuid`);
+        for (const [index,job] of failures.entries()) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object(
+            'workerRetirementRetry',jsonb_build_object('reason',${index===3 ? "bounded frame image transfer" : "timeout"}::text,
+              'queueLane','retry','progressFiles',0,'progressBytes',0,
+              'attemptedAt',clock_timestamp()-(${10-index}::int*interval '1 day'),
+              'after',clock_timestamp()-interval '1 second')) WHERE id=${job}`);
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveFiles,bytes}',
+            to_jsonb(${index===4 ? 41000000000 : (index+1)*1000000000}::bigint)) WHERE id=${job}`);
+        }
+        // Existing retry records need no new marker to earn a progress turn.
+        for (const [index,job] of preparation.entries())
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object(
+            'workerRetirementRetry',jsonb_build_object('reason',${index ? "bounded frame image transfer" : "bounded original media transfer"}::text,
+              'progressFiles',8,'progressBytes',1024,
+              'attemptedAt',clock_timestamp()-(${5-index}::int*interval '1 day'),
+              'after',clock_timestamp()-interval '1 second')) WHERE id=${job}`);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object('workerRetirement',
+          jsonb_build_object('state','authorized','plan',${sha("recovery-first")}::text,'queueLane','new',
+            'authorizedAt',clock_timestamp()-interval '2 days')) WHERE id=${recovery}`);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object('workerRetirementRetry',
+          jsonb_build_object('reason','bounded original media transfer','progressFiles',0,'progressBytes',0,
+            'queueLane','retry','attemptedAt',clock_timestamp()-interval '1 day',
+            'after',clock_timestamp()+interval '1 hour')) WHERE id=${deferred}`);
+
+        const selected: string[] = [], dialect = new PgDialect();
+        const observeQueue = new Proxy(db,{get(target,key) {
+          if (key!=="transaction") return Reflect.get(target,key);
+          return (fn: Parameters<DB["transaction"]>[0]) => target.transaction(tx => fn(new Proxy(tx,{get(connection,prop) {
+            if (prop!=="execute") return Reflect.get(connection,prop);
+            return async (query: Parameters<DB["execute"]>[0]) => {
+              const statement = typeof query==="string" ? query : dialect.sqlToQuery(query.getSQL()).sql;
+              const rows = await connection.execute(query);
+              if (statement.startsWith("WITH queued AS MATERIALIZED")) {
+                expect(statement.match(/FROM sim_jobs j/g)).toHaveLength(1);
+                if (rows[0]) selected.push(String(rows[0].id));
+              }
+              return rows;
+            };
+          }})));
+        }});
+        const dispatch = async (expected: string) => {
+          const count = selected.length;
+          expect(await retireNextWorkerJob(observeQueue,AbortSignal.timeout(150_000),volume)).toBeNull();
+          expect(selected.slice(count)).toEqual([expected]);
+          const [row] = await db.execute(sql`SELECT strip_report->'workerRetirementRetry' AS retry FROM sim_jobs WHERE id=${expected}`);
+          expect(row!.retry).toMatchObject({queueLane:expect.stringMatching(/^(new|preparation|retry)$/)});
+          return row!.retry as {queueLane:string};
+        };
+        expect((await dispatch(recovery)).queueLane).toBe("new");
+        for (let turn=0;turn<5;turn++) {
+          const progress = preparation[turn%2]!;
+          expect((await dispatch(progress)).queueLane).toBe("preparation");
+          // A later bounded wave is due; preserve its actual last-selection
+          // timestamp so fairness is obtained from the database, not memory.
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{workerRetirementRetry}',
+            strip_report->'workerRetirementRetry' || jsonb_build_object('reason',${turn%2 ? "bounded frame image transfer" : "bounded original media transfer"}::text,
+              'progressFiles',8,'progressBytes',1024,'after',clock_timestamp()-interval '1 second')) WHERE id=${progress}`);
+          expect((await dispatch(failures[turn]!)).queueLane).toBe("retry");
+          // Even if a failure becomes due immediately, its new timestamp must
+          // move it behind older failures, including the 41-GB timeout.
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{workerRetirementRetry,after}',
+            to_jsonb((clock_timestamp()-interval '1 second')::text)) WHERE id=${failures[turn]!}`);
+          expect((await dispatch(fresh[turn]!)).queueLane).toBe("new");
+        }
+        expect(selected).not.toContain(deferred);
+        expect(archiveReads).toBe(before+4);
+        expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(science);
+        expect((await db.execute(sql`SELECT count(*)::int AS count FROM sim_jobs
+          WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(candidates)}::jsonb))
+            AND strip_report#>>'{workerRetirement,state}'='removed'`))[0]!.count).toBe(0);
       } else {
         // An empty legacy media proof does not grant historical retirement.
         expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
