@@ -2718,6 +2718,9 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
 
         p.servers["hz"]["deploymentRevision"] = current_revision
         p.servers["hub"]["deploymentRevision"] = current_revision
+        # The current Hub runs engine_runtime against the installed checkout.
+        # The captured HZ source and both historical engines stay pinned.
+        p.servers["hub"]["engineRevision"] = current_revision
         monkeypatch.setattr(d, "HUB_PRIVATE", tmp_path / "registered-hub")
         monkeypatch.setattr(d, "cloud_binding", sdk)
         from urllib.parse import unquote, urlsplit
@@ -2846,6 +2849,12 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         preview = json.loads(preview_bytes)
         assert preview["anchors"]["readers"]["historical"]["revision"] == historical_revision
         assert preview["anchors"]["readers"]["current"]["revision"] == current_revision
+        readers = preview["anchors"]["readers"]
+        for role in ("hz", "hub"):
+            assert readers["historical"][role + "EngineRevision"] == engine_revision
+            assert readers["current"][role + "NodeRevision"] == current_revision
+        assert readers["current"]["hzEngineRevision"] == engine_revision
+        assert readers["current"]["hubEngineRevision"] == current_revision
         assert preview["anchors"]["owners"]["captured"] != preview["anchors"]["owners"]["current"]
         register_args = ["acknowledge", *args, *legacy_args, "--ack-review-sha256", _sha(preview_bytes),
             "--acknowledgement-sha256", preview["acknowledgementSha256"]]
