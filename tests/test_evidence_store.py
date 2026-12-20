@@ -3615,12 +3615,18 @@ def test_raw_large_capture_replays_v2_in_both_directions(tmp_path, monkeypatch, 
     exec(compile(old, "<pre-parallel v2>", "exec"), vars(legacy))
     measure = r'''
 from contextlib import contextmanager
-import json, os, sys, time
+import importlib.util, json, os, sys, time
 from pathlib import Path
 job, destination, path = map(Path, sys.argv[1:])
+# A fresh interpreter does not inherit tests/conftest.py's candidate path.
+# Both codecs load backup-held-hz-evidence.py, which imports evidence_store.
+found_before_pin = importlib.util.find_spec("airfoilfoam") is not None
+src = path.resolve().parents[2] / "src"
+sys.path.insert(0, str(src))
 args = json.load(sys.stdin)
 raw = {"__file__": str(path), "__name__": "local_snapshot_codec"}
 exec(compile(args["writer"], str(path), "exec"), raw)
+assert Path(raw["base"].native.__file__).resolve() == src / "airfoilfoam" / "evidence_store.py"
 @contextmanager
 def fixture(selected):
     assert selected == json.loads(args["scope"])
@@ -3635,15 +3641,27 @@ with destination.open("xb") as out:
     os.fsync(out.fileno())
 elapsed, cpu = time.monotonic() - wall, time.process_time() - cpu
 rss = next(int(line.split()[1]) for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("VmHWM:"))
-print(json.dumps([proof, dict(wall_s=elapsed, cpu_s=cpu, peak_kib=rss, stored_bytes=proof["envelopeBytes"],
+print(json.dumps([proof, dict(found_before_pin=found_before_pin, wall_s=elapsed, cpu_s=cpu, peak_kib=rss, stored_bytes=proof["envelopeBytes"],
                               stream_bytes=proof["streamBytes"], mb_s=proof["streamBytes"] / 1e6 / elapsed)]))
 '''
     streams = []
     for name, writer, reader in (("serial", old, p.module), ("parallel", (root / script).read_bytes(), legacy)):
         archive = tmp_path / (name + p.module.SUFFIX)
-        run = subprocess.run([sys.executable, "-B", "-c", measure, p.source, archive, root / script],
-            input=json.dumps(dict(writer=writer.decode(), scope=p.raw.decode(), inventory=inventory.decode(), pins=p.pins)),
-            text=True, capture_output=True, check=True, timeout=120)
+        try:
+            run = subprocess.run([sys.executable, "-B", "-c", measure, p.source, archive, root / script],
+                input=json.dumps(dict(writer=writer.decode(), scope=p.raw.decode(), inventory=inventory.decode(), pins=p.pins)),
+                text=True, capture_output=True, check=True, timeout=120)
+        except subprocess.CalledProcessError as error:
+            # Only known exception types and frame locations may escape stderr.
+            # Never include paths, source lines, arguments or exception text.
+            tail = (error.stderr or "")[-4096:]
+            kinds = re.findall(r"^(?:[\w.]+\.)?(AssertionError|ForensicCopyRefused|ModuleNotFoundError|ImportError|"
+                               r"FileNotFoundError|OSError|PermissionError|RuntimeError|SyntaxError|TypeError|ValueError|"
+                               r"AttributeError|KeyError|MemoryError|zlib\.error)(?::|$)", tail, re.MULTILINE)
+            frames = re.findall(r'File "(?:[^"\n]*/)?(<string>|raw_interrupted_forensic\.py|'
+                                r'backup-held-hz-evidence\.py|evidence_store\.py)", line ([0-9]{1,6})\b', tail)
+            pytest.fail(f"{name} capture exited {error.returncode}, stderr kinds={kinds[-2:]} frames={frames[-5:]}",
+                        pytrace=False)
         proof, metrics = json.loads(run.stdout)
         with capsys.disabled():
             print("Raw v2 capture", name, json.dumps(metrics, sort_keys=True), flush=True)
