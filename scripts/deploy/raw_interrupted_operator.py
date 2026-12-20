@@ -52,7 +52,15 @@ REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency
     "runtime-mismatch", "not-eligible", "busy", "deadline", "child-start", "child-exited", "transport-closed",
     "protocol", "access-refused", "io-failed", "operation-failed", "working-directory-mismatch", "helper-mismatch",
     "source-mismatch", "loader-mismatch", "fingerprint-mismatch", "deployment-role-mismatch", "database-unavailable",
-    "database-mismatch", "schema-mismatch", "deployment-mismatch", "container-mismatch"))
+    "database-mismatch", "schema-mismatch", "deployment-mismatch", "container-mismatch",
+    "owner-check-failed", "owner-input", "owner-row", "owner-assignment", "owner-promise", "owner-job-identity",
+    "owner-job-state", "owner-job-finish", "owner-job-lease", "owner-job-counts", "owner-authorization",
+    "owner-envelope", "owner-scope", "owner-registration", "owner-hub-identity", "owner-campaign", "owner-terminal",
+    "owner-stop", "owner-request", "owner-selection", "owner-report-history", "owner-report-ack", "owner-report-obligation",
+    "owner-science-query", "owner-stored-attempts", "owner-stored-results", "owner-stored-artifacts",
+    "owner-running-attempt", "owner-active-child", "owner-claims-query", "owner-delivery-claim", "owner-archive-claim",
+    "owner-reclaim-claim", "owner-report-conflict", "owner-upload-claim", "owner-points", "owner-point-coverage",
+    "owner-point-signatures", "owner-unpaired", "owner-pair", "owner-cloud-binding", "owner-lock-row", "owner-changed"))
 
 
 class OperatorFailure(ValueError):
@@ -862,7 +870,7 @@ async function take(n){let out=[],size=0;while(size<n){
  const part=process.stdin.read(Math.min(65536,n-size,Math.max(1,process.stdin.readableLength)));
  if(part===null){if(process.stdin.readableEnded)throw Error();await once(process.stdin,'readable');continue;}
  out.push(part);size+=part.length;}return Buffer.concat(out,size);}
-let timer=setTimeout(()=>process.exit(1),1800000), client, frames;
+let timer=setTimeout(()=>process.exit(1),1800000), client, frames, owner;
 let phase='owner-runtime',reason='packet-invalid';
 try {
  const n=(await take(4)).readUInt32BE();need(n>0&&n<=2097152);const bytes=await take(n);
@@ -872,7 +880,7 @@ try {
  reason='helper-mismatch';
  for(const name of ['frames','owner'])need(sha(Buffer.from(boot.sources[name],'base64'))===boot.hashes[name]);
  const protocol=await import('data:text/javascript;base64,'+boot.sources.frames);
- const owner=await import('data:text/javascript;base64,'+boot.sources.owner);
+ owner=await import('data:text/javascript;base64,'+boot.sources.owner);
  frames=new protocol.PrivateFrames(process.stdin,process.stdout,boot.deadlineAt);
  reason='source-mismatch';
  const actual={};
@@ -926,9 +934,11 @@ try {
     need((await release).op==='release');return true;},deps);await frames.send({released:true});}
  }
 } catch(error) {
- if(['MODULE_NOT_FOUND','ERR_MODULE_NOT_FOUND'].includes(error?.code))reason='dependency-missing';
+ if(owner&&error instanceof owner.OwnerRefusal)reason=error.reason;
+ else if(['MODULE_NOT_FOUND','ERR_MODULE_NOT_FOUND'].includes(error?.code))reason='dependency-missing';
  else if(['55P03','40001'].includes(error?.code??error?.cause?.code))reason='busy';
  else if(['57014','25P03'].includes(error?.code??error?.cause?.code))reason='deadline';
+ else if(reason==='not-eligible')reason='owner-check-failed';
  const safe={error:'raw-preservation-error-v1',phase,reason};
  try {if(frames&&!frames.failed)await frames.send(safe,1024);else process.stdout.write(JSON.stringify(safe)+'\n');}catch{}
  process.exitCode=1;

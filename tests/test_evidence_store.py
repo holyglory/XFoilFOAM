@@ -2031,7 +2031,7 @@ def source_engine(boot):
     if fault == "runtime":
         shim += b'\ndef owner_host(role, boot):\n    raise RuntimeError("synthetic-private-exception-token")\n'
     elif fault == "owner-code":
-        shim += b'\ndef owner_host(role, boot):\n    raise OperatorFailure("owner-runtime", "schema-mismatch")\n'
+        shim += b'\ndef owner_host(role, boot):\n    raise OperatorFailure("owner-runtime", "owner-job-finish")\n'
     sources["driver"] += shim
     engine = {name: _sha(Path(importlib.util.find_spec("airfoilfoam." + name).origin).read_bytes()) for name in driver.ENGINE}
     package = {"sources": {key: base64.b64encode(body).decode() for key, body in sources.items()},
@@ -2096,7 +2096,7 @@ def test_raw_bootstrap_uses_isolated_real_engine_imports_and_reports_missing_sdk
 
 
 @pytest.mark.parametrize("fault,expected", [("runtime", "runtime-unavailable"), ("integrity", "integrity"),
-                                            ("owner-code", "schema-mismatch")])
+                                            ("owner-code", "owner-job-finish")])
 def test_raw_bootstrap_reports_only_whitelisted_failure_codes(tmp_path, monkeypatch, fault, expected):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     boot, package = _raw_boot_package(p.driver, fault=fault)
@@ -2195,7 +2195,7 @@ def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_priva
 
 
 @pytest.mark.parametrize("fault,reason", [("containers", "container-mismatch"), ("deployment", "deployment-mismatch"),
-    ("launch", "child-start"), ("readiness", "protocol"), ("node", "schema-mismatch")])
+    ("launch", "child-start"), ("readiness", "protocol"), ("node", "owner-job-finish")])
 def test_raw_actual_owner_wrapper_keeps_specific_safe_bootstrap_failures(tmp_path, monkeypatch, fault, reason):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     driver = p.driver
@@ -2214,7 +2214,7 @@ def test_raw_actual_owner_wrapper_keeps_specific_safe_bootstrap_failures(tmp_pat
     monkeypatch.setattr(driver.host, "write_bytes", lambda *a: None)
     def read(*a):
         if fault == "node":
-            return driver.check_error({"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "schema-mismatch"})
+            return driver.check_error({"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "owner-job-finish"})
         return {"unexpected": True}
     monkeypatch.setattr(driver, "frame_read", read)
     with pytest.raises(driver.OperatorFailure) as refused:
@@ -2238,8 +2238,8 @@ def _raw_release_fixture(tmp_path, monkeypatch):
     app.symlink_to(release, target_is_directory=True)
     monkeypatch.setattr(p.driver.host, "DEPLOY_MARKER", app / marker.name)
     servers = deepcopy(p.servers)
-    for server in servers.values():
-        server["deploymentRevision"] = revision
+    for role in ("hz", "hub"):
+        servers[role]["deploymentRevision"] = revision
     return SimpleNamespace(**{**vars(p), "servers": servers}, install=install, app=app, release=release,
                            marker=marker, marker_body=body, release_name=name)
 
@@ -2350,6 +2350,16 @@ def test_raw_actual_owner_channel_pins_release_before_and_after_private_response
 
 def test_raw_driver_cli_diagnostics_never_include_caller_paths_or_exception_details(tmp_path, monkeypatch, capsys):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
+    owner_source = (Path(__file__).parents[1] / p.driver.FILES["owner"]).read_text()
+    enum = re.search(r"OWNER_FAILURE_REASONS = Object.freeze\((\[[\s\S]*?\])\);", owner_source)
+    assert enum is not None
+    reasons = re.findall(r'"([a-z-]+)"', enum.group(1))
+    assert reasons and set(reasons) <= p.driver.REASONS
+    for reason in reasons:
+        safe = {"error": p.driver.ERROR_KIND, "phase": "owner-check", "reason": reason}
+        with pytest.raises(p.driver.OperatorFailure) as refused:
+            p.driver.check_error(safe)
+        assert refused.value.frame() == safe and len(json.dumps(safe).encode()) <= 192
     assert p.driver.main(["--synthetic-private-caller-path"]) == 1
     result = capsys.readouterr()
     assert result.out == ""

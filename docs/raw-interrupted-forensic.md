@@ -290,6 +290,14 @@ fixed reason code; no expected or observed identity value is returned.
 The host owner wrapper also distinguishes deployment-marker and container
 identity mismatches from child startup and private-protocol failures. A safe
 Node failure code survives that wrapper and the Python bootstrap unchanged.
+Eligibility uses the fixed `owner-*` reasons exported by the pinned owner
+module: row/assignment/promise, job identity/state/finish/lease/counts,
+authorization/envelope/scope/registration/current campaign, terminal/stop proof,
+selected scope, report history/acknowledgement/obligations, stored scientific
+evidence, live claims/children, paired point receipts and final owner changes.
+The code identifies the failed gate, without returning any actual or expected
+field, identity, report or SQL value. Unclassified check failures remain
+`owner-check-failed`; database contention/deadline codes keep their meanings.
 
 The host deployment pointer is the sole namespace-specific symlink exception:
 `/opt/airfoils-pro/app` must point directly to

@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { inspectOwner, lockedOwner, cloudBinding, compareOwners } from "../../scripts/deploy/raw-interrupted-owner.mjs";
+import { inspectOwner, lockedOwner, cloudBinding, compareOwners, OwnerRefusal, OWNER_FAILURE_REASONS } from "../../scripts/deploy/raw-interrupted-owner.mjs";
 const root = resolve(import.meta.dirname, "../..");
 const require = createRequire(root + "/packages/db/package.json");
 const postgres = require("postgres"), { drizzle } = require("drizzle-orm/postgres-js"), { sql } = require("drizzle-orm");
@@ -46,6 +46,8 @@ const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} })
 const clients = [], schemas = [];
 const deps = { sql, ...execution, ...reports, registeredWorkerArchiveOwner };
 const peers = [];
+assert.equal(new OwnerRefusal("synthetic-private-exception-token").reason, "owner-check-failed");
+assert.equal(new OwnerRefusal("owner-job-finish").message, "Raw interrupted owner refused");
 try {
   for (const role of ["hz", "hub"]) {
     const schema = "raw_owner_" + randomUUID().replaceAll("-", ""); schemas.push(schema);
@@ -143,22 +145,29 @@ try {
       } finally { await observer.end(); }
     }, deps);
     assert.equal(handshake, 1);
-    const refuse = () => assert.rejects(inspectOwner(db, request, deps));
-    for (const [bad, repair] of [
-      [sql`UPDATE sim_jobs SET status='running'`, sql`UPDATE sim_jobs SET status='cancelled'`],
-      [sql`UPDATE sim_jobs SET ingest_lease_token='active'`, sql`UPDATE sim_jobs SET ingest_lease_token=NULL`],
-      [sql`INSERT INTO progressive_cfd_attempts VALUES (${b.engineJobId}::uuid,'running')`, sql`DELETE FROM progressive_cfd_attempts`],
-      [sql`UPDATE sync_sweep_promises SET status='active'`, sql`UPDATE sync_sweep_promises SET status='cancelled'`],
+    const [times] = await db.execute(sql`SELECT "finishedAt"::text AS finished,"ingestedAt"::text AS ingested FROM sim_jobs`);
+    const refuse = reason => assert.rejects(inspectOwner(db, request, deps), error => error instanceof OwnerRefusal
+      && OWNER_FAILURE_REASONS.includes(error.reason) && (!reason || error.reason === reason));
+    for (const [bad, repair, reason] of [
+      [sql`UPDATE sim_jobs SET status='running'`, sql`UPDATE sim_jobs SET status='cancelled'`, "owner-job-state"],
+      [sql`UPDATE sim_jobs SET "finishedAt"=NULL`, sql`UPDATE sim_jobs SET "finishedAt"=${times.finished}::timestamptz`, "owner-job-finish"],
+      [sql`UPDATE sim_jobs SET "ingestedAt"=NULL`, sql`UPDATE sim_jobs SET "ingestedAt"=${times.ingested}::timestamptz`, "owner-job-finish"],
+      [sql`UPDATE sim_jobs SET ingest_lease_token='active'`, sql`UPDATE sim_jobs SET ingest_lease_token=NULL`, "owner-job-lease"],
+      [sql`UPDATE sim_jobs SET ingest_lease_expires_at='2026-01-01'`, sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL`, "owner-job-lease"],
+      [sql`UPDATE sim_jobs SET total_cases=1000`, sql`UPDATE sim_jobs SET total_cases=${units.length}`, "owner-job-counts"],
+      [sql`INSERT INTO progressive_cfd_attempts VALUES (${b.engineJobId}::uuid,'running')`, sql`DELETE FROM progressive_cfd_attempts`, "owner-running-attempt"],
+      [sql`UPDATE sync_sweep_promises SET status='active'`, sql`UPDATE sync_sweep_promises SET status='cancelled'`, "owner-promise"],
       [[sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${"0".repeat(64)}`,
         sql`UPDATE progressive_remote_dispatches SET content_signature=${"0".repeat(64)}`],
        [sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${b.assignmentSignature}`,
-        sql`UPDATE progressive_remote_dispatches SET content_signature=${b.assignmentSignature}`]],
-      [sql`INSERT INTO results VALUES (${b.engineJobId}::uuid,${b.engineJobId},${units[b.completedCases].alpha})`, sql`DELETE FROM results`],
-      [sql`UPDATE sync_api_settings SET instance_id=${other}`, sql`UPDATE sync_api_settings SET instance_id=${role === "hz" ? b.sourceInstanceId : hub}`],
-      [sql`UPDATE sync_sweep_promises SET registered_solver_id=${other}::uuid`, sql`UPDATE sync_sweep_promises SET registered_solver_id=${b.registeredSolverId}::uuid`],
+        sql`UPDATE progressive_remote_dispatches SET content_signature=${b.assignmentSignature}`], "owner-assignment"],
+      [sql`INSERT INTO results VALUES (${b.engineJobId}::uuid,${b.engineJobId},${units[b.completedCases].alpha})`, sql`DELETE FROM results`, "owner-stored-results"],
+      [sql`UPDATE sync_api_settings SET instance_id=${other}`, sql`UPDATE sync_api_settings SET instance_id=${role === "hz" ? b.sourceInstanceId : hub}`,
+        role === "hz" ? "owner-registration" : "owner-hub-identity"],
+      [sql`UPDATE sync_sweep_promises SET registered_solver_id=${other}::uuid`, sql`UPDATE sync_sweep_promises SET registered_solver_id=${b.registeredSolverId}::uuid`, "owner-row"],
     ]) {
       for (const statement of Array.isArray(bad) ? bad : [bad]) await db.execute(statement);
-      await refuse();
+      await refuse(reason);
       for (const statement of Array.isArray(repair) ? repair : [repair]) await db.execute(statement);
     }
     await assert.rejects(inspectOwner(db, { ...request, terminalReport: { ...terminal, stopProof: { ...stopProof, producer_stopped: false } } }, deps));
