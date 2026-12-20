@@ -354,7 +354,7 @@ export async function claimProgressiveCfdUnit(
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
     const [epoch] = await connection.execute(
-      sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
+      sql`SELECT id, current_setting('jit') AS admission_jit FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
     // The combined policy already supplies both frontiers.
@@ -522,6 +522,11 @@ export async function claimProgressiveCfdUnit(
         CROSS JOIN LATERAL (${probe} LIMIT 1) eligible
         WHERE pass.campaign_id = campaign.id`;
     };
+    // The targeted whole-group checks can trigger seconds of compilation for
+    // a one-row campaign lookup. The sweeper already enters with JIT off.
+    const suspendJit = epoch.admission_jit === "on" && shortOnly !== null &&
+      isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy);
+    if (suspendJit) await connection.execute(sql`SET LOCAL jit = off`);
     const [campaign] = await connection.execute(sql`
       WITH ${admission}
         ${shortOnly ? sql`, ${progressiveCohortReadinessSql(String(epoch.id))}` : sql``}
@@ -543,6 +548,9 @@ export async function claimProgressiveCfdUnit(
       -- locks instead of upgrading a shared campaign lock afterwards.
       ORDER BY campaign.priority DESC, campaign."createdAt", campaign.id LIMIT 1 FOR UPDATE OF campaign ${input.campaignLockMode === "wait" ? sql`` : sql`SKIP LOCKED`}
     `);
+    // Restore before a miss or the next query. An error rolls back this
+    // transaction or savepoint, including SET LOCAL, with its original SQLSTATE.
+    if (suspendJit) await connection.execute(sql`SET LOCAL jit = on`);
     if (!campaign) return null;
     // A registered claimant can queue fairly for the campaign without blocking
     // other campaigns' admission or maintenance. Never wait for the advisory

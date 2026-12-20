@@ -80,24 +80,39 @@ export function reportClaimPlan(sample: ClaimSample | "fast-campaign" | "fast-se
     Plan: Record<string, number>; JIT?: { Timing?: { Total: number } };
   }>;
   if (!plan) throw new Error("Missing campaign admission plan");
+  if (sample === "targeted" || sample === "targeted-rho") expect(plan.JIT).toBeUndefined();
   console.info("CFD admission fixture", {
     sample, planningMs: plan["Planning Time"], executionMs: plan["Execution Time"],
     jitMs: plan.JIT?.Timing?.Total ?? 0, tempWrittenBlocks: plan.Plan["Temp Written Blocks"],
   });
 }
 
+const claimSettings = async (db: DB) => (await db.execute(sql`SELECT current_setting('jit') AS jit,
+  current_setting('statement_timeout') AS deadline, current_setting('lock_timeout') AS lock_wait`))[0];
+
 // Sample only the first campaign SELECT in one successful group. Roll back
 // its FOR UPDATE locks before the real claim. Never log the plan or bindings.
-function sampleCampaign(db: DB, sample: ClaimSample): DB {
+function sampleCampaign(db: DB, sample: ClaimSample, failLookup = false): DB {
   let measured = false;
   const capture = (connection: DB): DB => ({
     transaction: (run: (tx: DB) => Promise<unknown>) =>
       connection.transaction(tx => run(capture(tx as unknown as DB))),
     execute: async (statement: SQL) => {
-      if (!measured && new PgDialect().sqlToQuery(statement).sql.includes("AS all_stage3")) {
+      const query = new PgDialect().sqlToQuery(statement).sql;
+      const campaign = query.includes("AS all_stage3");
+      if (campaign || query.includes("AS remaining_active_seconds")) {
+        expect((await claimSettings(connection)).jit).toBe(campaign && sample !== "legacy" ? "off" : "on");
+      }
+      if (!measured && campaign) {
         measured = true;
-        const [row] = await rollback(connection, tx =>
-          tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`));
+        if (failLookup) return connection.execute(sql`SELECT 1/0`);
+        const [row] = await rollback(connection, async tx => {
+          // Cross the compilation thresholds even on a small test fixture.
+          // Only the rolled-back EXPLAIN sees these costs. Keep the real deadline.
+          if (sample !== "legacy") await tx.execute(sql`SET LOCAL jit_above_cost = 0;
+            SET LOCAL jit_inline_above_cost = 0; SET LOCAL jit_optimize_above_cost = 0`);
+          return tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`);
+        });
         reportClaimPlan(sample, row!);
       }
       return connection.execute(statement);
@@ -783,7 +798,10 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     });
     await rollback(tx, async connection => {
       const before = await retained(connection, scope.campaignId, solverId);
+      await connection.execute(sql`SET LOCAL jit = on`);
+      const settings = await claimSettings(connection);
       expect(await claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), maximumUnits: 1 })).toEqual([]);
+      expect(await claimSettings(connection)).toEqual(settings);
       expect(await claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), allowPhysicalTime: false })).toEqual([]);
       await expect(claimProgressiveCfdBatch(connection, { ...claimOptions(solverId), preferredWorkId: group.workId }))
         .rejects.toThrow(/work preference/i);
@@ -810,7 +828,10 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     // Final binding must pin the plan claim, even when a new current plan has
     // byte-identical recipe/parent values and only its immutable identity differs.
     await rollback(tx, async connection => {
+      await connection.execute(sql`SET LOCAL jit = off`);
+      const settings = await claimSettings(connection);
       const leases = await claimProgressiveCfdBatch(connection, claimOptions(solverId));
+      expect(await claimSettings(connection)).toEqual(settings);
       expect(leases).toHaveLength(2);
       const composed = await composeProgressiveCfdJob(connection, leases, composition(solverId));
       const promiseId = await promiseFor(connection, solverId, composed.jobId, leases);
@@ -836,10 +857,18 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     await assertWaiting(tx, scope, solverId, "mixed current parent identities refuse the entire group");
   });
   await rollback(db, async tx => {
+    await tx.execute(sql`SET LOCAL jit = on`);
     const group = await targetedGroup(tx, scope, sourceWorkId, solverId, [450, 450], { sampleLegacy: true });
     const window = await activate(tx);
     const sample = (window.plan as { policy: string }).policy === TARGETED_RHO ? "targeted-rho" : "targeted";
+    const settings = await claimSettings(tx);
+    // A real failed statement aborts the nested savepoint. Preserve the error
+    // and prove the same caller can still claim the whole group afterwards.
+    await expect(claimProgressiveCfdBatch(sampleCampaign(tx, sample, true), claimOptions(solverId)))
+      .rejects.toMatchObject({ code: "22012" });
+    expect(await claimSettings(tx)).toEqual(settings);
     const leases = await claimProgressiveCfdBatch(sampleCampaign(tx, sample), claimOptions(solverId));
+    expect(await claimSettings(tx)).toEqual(settings);
     expect(leases).toHaveLength(2);
     const composed = await composeProgressiveCfdJob(tx, leases, composition(solverId));
     const promiseId = await promiseFor(tx, solverId, composed.jobId, leases);
