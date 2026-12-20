@@ -28,6 +28,7 @@ import {
 } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import * as archiveDelivery from "../../../apps/sweeper/src/progressive-worker-archive-delivery";
+import { ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT } from "../../../apps/sweeper/src/progressive-worker-read-timeout";
 import {
   claimProgressiveWorkerArchive,
   nextProgressiveArchiveWakeAt,
@@ -496,6 +497,29 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         expect(read).toHaveBeenCalledTimes(restores + 1);
         await makeDue();
       }
+      await connection.execute(sql`UPDATE progressive_worker_archive_deliveries
+        SET retry_after=clock_timestamp()-interval '1 second', attempt_count=2,
+          last_error=${ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT}
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`);
+      const extendedClaim = await claimProgressiveWorkerArchive(connection);
+      expect(extendedClaim).toMatchObject({
+        attemptCount: 2,
+        lastError: ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT,
+      });
+      expect(archiveDelivery.progressiveArchiveClaimReadTimeout(extendedClaim!)).toBe(30_000);
+      await settleProgressiveWorkerArchiveClaim(
+        connection,
+        extendedClaim!,
+        new Error(ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT),
+      );
+      const [extendedRetry] = await connection.execute(sql`SELECT
+        extract(epoch FROM retry_after-clock_timestamp())::double precision AS seconds,
+        attempt_count FROM progressive_worker_archive_deliveries
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`);
+      expect(extendedRetry.attempt_count).toBe(3);
+      expect(extendedRetry.seconds).toBeGreaterThan(295);
+      expect(extendedRetry.seconds).toBeLessThan(305);
+      await makeDue();
       rejectReceipt = false;
       // Interrupt after the real DELETE has succeeded. Custody and settlement
       // must both roll back, leaving the same verified upload retryable.

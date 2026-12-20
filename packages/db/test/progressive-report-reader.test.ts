@@ -10,6 +10,7 @@ import {
   readProgressiveReport,
   resolveStoredProgressiveReport,
   withRequiredPreparedRemoteReportReads,
+  withProgressiveReportReadTimeout,
   verifiedProgressiveReportMember,
   withWorkerReportPageReads,
   withWorkerReportDeliveryConnection,
@@ -663,6 +664,55 @@ it("shares the original worker deadline, aborts timed-out work and never caches 
     await expect(run(() => restore())).resolves.toBeDefined();
     expect(read).toHaveBeenCalledTimes(2);
   } finally { late.resolve(body); owner.mockRestore(); vi.useRealTimers(); }
+});
+
+it("extends only the default worker deadline for one scoped read and preserves custom lower limits", async () => {
+  vi.useFakeTimers();
+  const fixture = workerDeliveryFixture(15_000);
+  const opened = deferred();
+  let deadlineAtMs: number | undefined;
+  fixture.read.mockImplementation(async (identity, _db, delivery) => {
+    deadlineAtMs = delivery?.deadlineAtMs;
+    opened.resolve();
+    return new Promise<string>((_, reject) => {
+      identity.signal.addEventListener("abort", () => reject(identity.signal.reason), { once: true });
+    });
+  });
+  try {
+    const startedAt = Date.now();
+    const first = fixture.run(() => withProgressiveReportReadTimeout(30_000, () => fixture.restore()))
+      .then(value => ({ value }), error => ({ error }));
+    await opened.promise;
+    expect(deadlineAtMs).toBe(startedAt + 30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const firstResult = await first;
+    expect(firstResult).toHaveProperty("error");
+    if (!("error" in firstResult)) throw new Error("First scoped read unexpectedly succeeded");
+    expect(firstResult.error).toMatchObject({ message: "Archived progressive full report read timed out" });
+
+    installProgressiveReportArchiveReader(fixture.reader, { timeoutMs: 20 });
+    const secondOpened = deferred();
+    fixture.read.mockImplementationOnce(async (identity, _db, delivery) => {
+      deadlineAtMs = delivery?.deadlineAtMs;
+      secondOpened.resolve();
+      return new Promise<string>((_, reject) => {
+        identity.signal.addEventListener("abort", () => reject(identity.signal.reason), { once: true });
+      });
+    });
+    const secondStart = Date.now();
+    const second = fixture.run(() => withProgressiveReportReadTimeout(30_000, () => fixture.restore()))
+      .then(value => ({ value }), error => ({ error }));
+    await secondOpened.promise;
+    expect(deadlineAtMs).toBe(secondStart + 20);
+    await vi.advanceTimersByTimeAsync(20);
+    const secondResult = await second;
+    expect(secondResult).toHaveProperty("error");
+    if (!("error" in secondResult)) throw new Error("Second scoped read unexpectedly succeeded");
+    expect(secondResult.error).toMatchObject({ message: "Archived progressive full report read timed out" });
+  } finally {
+    fixture.owner.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 it("bounds worker in-flight admission and falls back to independent verified reads at capacity", async () => {

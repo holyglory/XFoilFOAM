@@ -73,7 +73,7 @@ export function progressiveDiagnosticStopPendingSql(
     ) END IS TRUE)`;
 }
 
-function pendingDeliveryBindingsSql() {
+function pendingDeliveryBindingsSql(includeFailureMetadata = false) {
   // Classify cheap point-level blockers before reading the attempt or expanding report aliases.
   // NULL excludes this binding, false admits the ordinary retry path, and true requires the exact diagnostic proof.
   const needsDiagnostic = sql`CASE
@@ -83,9 +83,13 @@ function pendingDeliveryBindingsSql() {
       '%aborted%','%timeout%','%timed out%','%source is not retained yet%']) THEN false
     WHEN ${closedScopeFailureSql("failure")} AND disposition.material_domain IS DISTINCT FROM false THEN true
     END`;
+  const failureMetadata = includeFailureMetadata
+    ? sql`, failure.attempt_count AS failure_attempt_count, failure.last_error AS failure_last_error`
+    : sql``;
   return sql`pending_bindings AS MATERIALIZED (
     SELECT p.sim_job_id,p.point_content_signature,b.result_attempt_id,
       failure.sim_job_id IS NOT NULL AS is_retry, ${needsDiagnostic} AS needs_diagnostic
+      ${failureMetadata}
     FROM progressive_worker_delivery_points p
     CROSS JOIN LATERAL unnest(p.attempt_ids) b(result_attempt_id)
     LEFT JOIN progressive_worker_delivery_diagnostics disposition ON disposition.result_attempt_id=b.result_attempt_id
@@ -110,9 +114,12 @@ export function progressiveDeliverySelectionSql(
   preferActive: boolean,
   claimToken?: string,
   hasArchivePointer = false,
+  hasReportArchivePointer = false,
 ) {
-  const pointSources = sql`${pendingDeliveryBindingsSql()}, eligible_bindings AS MATERIALIZED (
+  const includeFailureMetadata = hasReportArchivePointer;
+  const pointSources = sql`${pendingDeliveryBindingsSql(includeFailureMetadata)}, eligible_bindings AS MATERIALIZED (
     SELECT b.sim_job_id,b.point_content_signature,b.result_attempt_id,b.is_retry,attempt.aoa_deg
+      ${includeFailureMetadata ? sql`, b.failure_attempt_count, b.failure_last_error` : sql``}
     FROM pending_bindings b JOIN LATERAL (
       SELECT a.* FROM result_attempts a WHERE a.id=b.result_attempt_id OFFSET 0
     ) attempt ON attempt.sim_job_id=b.sim_job_id AND attempt.engine_job_id=b.sim_job_id::text
@@ -165,9 +172,56 @@ export function progressiveDeliverySelectionSql(
         fallback AS (${candidate(false, true)})
       SELECT * FROM active UNION ALL SELECT * FROM fallback`
     : sql`WITH ${pointSources} ${candidate(false)}`;
+  const archiveFields = hasReportArchivePointer ? sql`
+      archive_bundle.id::text AS archive_bundle_id,
+      archive_bundle.source_kind AS archive_source_kind,
+      archive_bundle.bucket AS archive_bucket,
+      archive_bundle.object_key AS archive_object_key,
+      archive_bundle.generation AS archive_generation,
+      archive_bundle.mime_type AS archive_mime_type,
+      archive_bundle.compression AS archive_compression,
+      archive_bundle.archive_format AS archive_format,
+      archive_bundle.stored_sha256 AS archive_stored_sha256,
+      archive_bundle.stored_byte_size AS archive_stored_byte_size,
+      archive_bundle.crc32c AS archive_crc32c,
+      archive_bundle.member_count AS archive_member_count,
+      archive_bundle.first_sequence AS archive_first_sequence,
+      archive_bundle.last_sequence AS archive_last_sequence,
+      archive_bundle.worker_result_sha256 AS archive_worker_result_sha256,
+      archive_bundle.legacy_instance_id::text AS archive_legacy_instance_id,
+      archive_bundle.legacy_solver_id::text AS archive_legacy_solver_id,
+      archive_bundle.legacy_scope_sha256 AS archive_legacy_scope_sha256,
+      archive_bundle.legacy_page_member_count AS archive_legacy_page_member_count,
+      archive_bundle.legacy_read_mode AS archive_legacy_read_mode,
+      archive_bundle.legacy_local_storage_key AS archive_legacy_local_storage_key,
+      archive_member.report_sha256 AS archive_report_sha256,
+      archive_member.report_byte_size AS archive_report_byte_size,` : sql`
+      NULL::text AS archive_bundle_id, NULL::text AS archive_source_kind,
+      NULL::text AS archive_bucket, NULL::text AS archive_object_key,
+      NULL::text AS archive_generation, NULL::text AS archive_mime_type,
+      NULL::text AS archive_compression, NULL::text AS archive_format,
+      NULL::text AS archive_stored_sha256, NULL::bigint AS archive_stored_byte_size,
+      NULL::text AS archive_crc32c, NULL::integer AS archive_member_count,
+      NULL::bigint AS archive_first_sequence, NULL::bigint AS archive_last_sequence,
+      NULL::text AS archive_worker_result_sha256,
+      NULL::text AS archive_legacy_instance_id, NULL::text AS archive_legacy_solver_id,
+      NULL::text AS archive_legacy_scope_sha256, NULL::integer AS archive_legacy_page_member_count,
+      NULL::text AS archive_legacy_read_mode, NULL::text AS archive_legacy_local_storage_key,
+      NULL::text AS archive_report_sha256, NULL::bigint AS archive_report_byte_size,`;
+  const archiveJoins = hasReportArchivePointer ? sql`
+    LEFT JOIN public.progressive_report_archive_members archive_member
+      ON archive_member.source_kind='worker' AND archive_member.member_kind='report'
+      AND archive_member.sim_job_id=report.sim_job_id AND archive_member.sequence=report.sequence
+      AND archive_member.content_signature=report.content_signature
+    LEFT JOIN public.progressive_report_archive_bundles archive_bundle
+      ON archive_bundle.id=(to_jsonb(report.*)->>'archive_bundle_id')::uuid
+      AND archive_bundle.id=archive_member.bundle_id
+  ` : sql``;
   const selectedCandidate = sql`SELECT selected.sim_job_id, signed_source.sequence, selected.result_attempt_id, selected.point_content_signature,
       report.content_signature AS report_signature, resolve_progressive_report(to_jsonb(report.*)) AS report, attempt.result_id, attempt.aoa_deg,
       attempt.engine_case_slug, attempt.evidence_payload,
+      ${includeFailureMetadata ? sql`selected.failure_attempt_count, selected.failure_last_error,` : sql``}
+      ${archiveFields}
       ${hasArchivePointer ? sql`attempt.evidence_archive_id,attempt.evidence_storage_event_id` : sql`NULL::uuid AS evidence_archive_id,NULL::uuid AS evidence_storage_event_id`},
       selected.request_payload, selected.upstream_base_url,
       selected.remote_solver_auth_token, selected.remote_solver_registered_id, selected.instance_id, selected.instance_name,
@@ -177,7 +231,8 @@ export function progressiveDeliverySelectionSql(
       (signed_source.sim_job_id,signed_source.sequence,signed_source.result_attempt_id,signed_source.point_content_signature)=
       (selected.sim_job_id,selected.sequence,selected.result_attempt_id,selected.point_content_signature)
     JOIN progressive_worker_reports report ON report.sim_job_id = selected.sim_job_id AND report.sequence = selected.sequence
-    JOIN result_attempts attempt ON attempt.id = selected.result_attempt_id`;
+    JOIN result_attempts attempt ON attempt.id = selected.result_attempt_id
+    ${archiveJoins}`;
   if (!claimToken) return selectedCandidate;
   return sql`
     WITH candidate AS MATERIALIZED (${selectedCandidate}), claimed AS (

@@ -5,6 +5,11 @@ import { runProgressiveArchiveService } from "../src/progressive-archive-service
 import {
   archiveAdmissionRetry, checkArchiveAdmission, nextProgressiveArchiveWakeAt,
 } from "../src/progressive-worker-archive-delivery";
+import { analysisContentHash } from "@aerodb/db";
+import {
+  ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT,
+  progressiveReportReadTimeoutRetryEligible,
+} from "../src/progressive-worker-read-timeout";
 import { deliverNextProgressiveWorkerArchive } from "../src/remote-solver";
 
 vi.mock("../src/remote-solver", () => ({
@@ -56,6 +61,38 @@ it("shares two short waits across an archive claim and stops on lost ownership",
   });
   await expect(retry(send)).rejects.toMatchObject({ name: "AbortError" });
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("extends only repeated exact archived report timeout pins", () => {
+  const identity = {
+    sourceKind: "worker" as const,
+    memberKind: "report" as const,
+    executionId: "01234567-89ab-cdef-0123-456789abcdef",
+    sequence: 3,
+    signature: "a".repeat(64),
+    reportSha256: "b".repeat(64),
+    reportByteSize: 20,
+    bucket: "reports",
+    objectKey: "worker/archive",
+    generation: "7",
+    mimeType: "application/gzip",
+    compression: "gzip",
+    archiveFormat: "jsonl",
+    storedSha256: "c".repeat(64),
+    storedByteSize: 10,
+    crc32c: "AAAAAA==",
+    memberCount: 1,
+    firstSequence: 3,
+    lastSequence: 3,
+  };
+  const bundle = "fedcba98-7654-3210-fedc-ba9876543210";
+  const error = `${ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT} [bundle=${bundle}; archive=${analysisContentHash(identity)}; format=jsonl; storedBytes=10; memberBytes=20]`;
+  expect(progressiveReportReadTimeoutRetryEligible(1, error, { archiveBundleId: bundle, identity })).toBe(false);
+  expect(progressiveReportReadTimeoutRetryEligible(2, error, { archiveBundleId: bundle, identity })).toBe(true);
+  expect(progressiveReportReadTimeoutRetryEligible(2, `${error} changed`, { archiveBundleId: bundle, identity })).toBe(false);
+  expect(progressiveReportReadTimeoutRetryEligible(2, error, { archiveBundleId: bundle, identity: { ...identity, generation: "8" } })).toBe(false);
+  expect(progressiveReportReadTimeoutRetryEligible(2, ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT)).toBe(true);
+  expect(progressiveReportReadTimeoutRetryEligible(2, ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT, { archiveBundleId: bundle, identity })).toBe(false);
 });
 
 it.each([

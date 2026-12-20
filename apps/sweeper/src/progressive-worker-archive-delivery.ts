@@ -3,6 +3,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
 import type { DB } from "@aerodb/db";
 import { sql } from "drizzle-orm";
+import {
+  ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT,
+  EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
+  progressiveReportReadTimeoutRetryEligible,
+} from "./progressive-worker-read-timeout";
 
 type ArchiveStep = "issue" | "verify" | "manifest" | "custody";
 
@@ -51,6 +56,7 @@ function archiveCandidates(waiting: boolean) {
   return sql`WITH pending_receipts AS MATERIALIZED (
     SELECT retained.sim_job_id, retained.point_content_signature, retained.result_attempt_id,
       retained.delivered_at, delivery.claim_expires_at, delivery.retry_after,
+      delivery.attempt_count, delivery.last_error,
       CASE WHEN delivery.attempt_count > 0 OR delivery.claim_token IS NOT NULL THEN 0 ELSE 1 END AS transfer_priority,
       coalesce(delivery.retry_after, retained.delivered_at) AS due_at
     FROM progressive_worker_hub_receipts retained
@@ -160,7 +166,18 @@ export type ProgressiveArchiveClaim = {
   pointContentSignature: string;
   resultAttemptId: string;
   token: string;
+  attemptCount: number;
+  lastError: string | null;
 };
+
+export function progressiveArchiveClaimReadTimeout(claim: ProgressiveArchiveClaim) {
+  return progressiveReportReadTimeoutRetryEligible(
+    claim.attemptCount,
+    claim.lastError,
+  )
+    ? EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+    : undefined;
+}
 
 export async function claimProgressiveWorkerArchive(
   db: DB,
@@ -178,14 +195,17 @@ export async function claimProgressiveWorkerArchive(
         claim_expires_at = EXCLUDED.claim_expires_at, updated_at = clock_timestamp()
       WHERE (progressive_worker_archive_deliveries.claim_expires_at IS NULL OR progressive_worker_archive_deliveries.claim_expires_at <= clock_timestamp())
         AND (progressive_worker_archive_deliveries.retry_after IS NULL OR progressive_worker_archive_deliveries.retry_after <= clock_timestamp())
-      RETURNING sim_job_id
+      RETURNING attempt_count,last_error
     `);
     if (acquired.length !== 1) return null;
+    const row = acquired[0]!;
     return {
       executionId: String(source.sim_job_id),
       pointContentSignature: String(source.point_content_signature),
       resultAttemptId: String(source.result_attempt_id),
       token,
+      attemptCount: Number(row.attempt_count ?? 0),
+      lastError: row.last_error == null ? null : String(row.last_error),
     };
   });
 }
@@ -222,8 +242,13 @@ export async function settleProgressiveWorkerArchiveClaim(
       );
     return;
   }
+  const timeoutRetry = error instanceof Error &&
+    error.message === ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT &&
+    progressiveReportReadTimeoutRetryEligible(claim.attemptCount, claim.lastError);
   const retrySeconds = error instanceof ArchiveStepBusy
     ? sql`${(error.retryAfterMs + Math.floor(Math.random() * 500)) / 1000}::double precision`
+    : timeoutRetry
+      ? sql`300::double precision`
     : sql`least(60, power(2, least(attempt_count + 1, 6)))::double precision`;
   await db.execute(sql`
     UPDATE progressive_worker_archive_deliveries delivery SET claim_token = NULL, claim_expires_at = NULL,

@@ -2,6 +2,7 @@ import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attem
 import { assertAttemptSourcePins, loadAttemptSourcePins, prepareAttemptSources } from "@aerodb/db/attempt-receipt-source";
 import {
   resolveStoredProgressiveReport,
+  withProgressiveReportReadTimeout,
   withWorkerReportDeliveryConnection,
   withWorkerReportDeliveryReads,
   workerReportDeliveryReadDatabase,
@@ -31,6 +32,11 @@ import {
 import { fetchProgressiveRemote } from "./progressive-remote-http";
 import { progressiveReportedDiagnosticFailureKind } from "@aerodb/db/progressive-remote-retention";
 import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
+import {
+  EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
+  progressiveReportReadTimeoutRetryEligible,
+  type ArchivedProgressiveReportReadTimeoutPin,
+} from "./progressive-worker-read-timeout";
 
 const REMOTE_EVIDENCE_DELIVERY_TIMEOUT_MS = Number(
   process.env.REMOTE_EVIDENCE_DELIVERY_TIMEOUT_MS ?? 120_000,
@@ -44,6 +50,110 @@ const STALE_REMOTE_OWNER_ERRORS = new Set([
 
 const DELIVERY_CLAIM_TIMEOUT_MS = 30_000;
 const STOPPED_ARCHIVE_TIMEOUT_COOLDOWN_SECONDS = 120;
+
+function archiveTimeoutPinForPending(
+  pending: Record<string, unknown>,
+  executionId: string,
+  sequence: number,
+  signature: string,
+): ArchivedProgressiveReportReadTimeoutPin | undefined {
+  const text = (key: string) => {
+    const value = pending[key];
+    return typeof value === "string" && value ? value : undefined;
+  };
+  const integer = (key: string) => {
+    const value = Number(pending[key]);
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  };
+  const archiveBundleId = text("archive_bundle_id");
+  const sourceKind = text("archive_source_kind");
+  const bucket = text("archive_bucket");
+  const objectKey = text("archive_object_key");
+  const generation = text("archive_generation");
+  const mimeType = text("archive_mime_type");
+  const compression = text("archive_compression");
+  const archiveFormat = text("archive_format");
+  const storedSha256 = text("archive_stored_sha256");
+  const crc32c = text("archive_crc32c");
+  const reportSha256 = text("archive_report_sha256");
+  const storedByteSize = integer("archive_stored_byte_size");
+  const reportByteSize = integer("archive_report_byte_size");
+  const memberCount = integer("archive_member_count");
+  const firstSequence = integer("archive_first_sequence");
+  const lastSequence = integer("archive_last_sequence");
+  if (!archiveBundleId || sourceKind !== "worker" || !bucket || !objectKey ||
+      !generation || !mimeType || !compression || !archiveFormat || !storedSha256 ||
+      !crc32c || !reportSha256 || storedByteSize === undefined || reportByteSize === undefined ||
+      memberCount === undefined || firstSequence === undefined || lastSequence === undefined)
+    return undefined;
+  const identity = {
+    sourceKind: "worker" as const,
+    memberKind: "report" as const,
+    executionId,
+    sequence,
+    signature,
+    reportSha256,
+    reportByteSize,
+    bucket,
+    objectKey,
+    generation,
+    mimeType,
+    compression,
+    archiveFormat,
+    storedSha256,
+    storedByteSize,
+    crc32c,
+    memberCount,
+    firstSequence,
+    lastSequence,
+  };
+  if (archiveFormat === "worker-result-ref-v1") {
+    const workerResultSha256 = text("archive_worker_result_sha256");
+    if (!workerResultSha256) return undefined;
+    Object.assign(identity, { workerResultSha256 });
+  } else if (archiveFormat === "legacy-jsonl") {
+    const legacyInstanceId = text("archive_legacy_instance_id");
+    const legacySolverId = text("archive_legacy_solver_id");
+    const legacyScopeSha256 = text("archive_legacy_scope_sha256");
+    const legacyPageMemberCount = integer("archive_legacy_page_member_count");
+    const legacyReadMode = text("archive_legacy_read_mode");
+    if (!legacyInstanceId || !legacySolverId || !legacyScopeSha256 ||
+        legacyPageMemberCount === undefined || !legacyReadMode)
+      return undefined;
+    Object.assign(identity, {
+      legacyInstanceId,
+      legacySolverId,
+      legacyScopeSha256,
+      legacyPageMemberCount,
+      legacyReadMode,
+      ...(text("archive_legacy_local_storage_key")
+        ? { legacyLocalStorageKey: text("archive_legacy_local_storage_key") }
+        : {}),
+    });
+  }
+  return { archiveBundleId, identity };
+}
+
+function evidenceReadTimeoutForPending(
+  pending: Record<string, unknown>,
+  executionId: string,
+  sequence: number,
+) {
+  const timeoutPin = archiveTimeoutPinForPending(
+    pending,
+    executionId,
+    sequence,
+    String(pending.report_signature),
+  );
+  if (!timeoutPin) return undefined;
+  return progressiveReportReadTimeoutRetryEligible(
+    pending.failure_attempt_count,
+    pending.failure_last_error,
+    timeoutPin,
+  )
+    ? EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+    : undefined;
+}
 
 async function claimNextProgressiveWorkerDelivery(
   db: DB,
@@ -61,7 +171,9 @@ async function claimNextProgressiveWorkerDelivery(
     const [possible] = await connection.execute(progressiveDeliveryProbeSql());
     const columns = possible && await workerEvidenceStorageColumns(connection);
     const rows = columns
-      ? await connection.execute(progressiveDeliverySelectionSql(preferActive, claimToken, columns.attempts))
+      ? await connection.execute(progressiveDeliverySelectionSql(
+        preferActive, claimToken, columns.attempts, columns.reports,
+      ))
       : [];
     // Successful nested calls must restore their caller's setting. A failure
     // rolls back this transaction/savepoint, including its local GUC and claim.
@@ -265,6 +377,11 @@ async function deliverProgressiveWorkerEvidence(
   if (!pending) return false;
   const executionId = String(pending.sim_job_id);
   const sequence = Number(pending.sequence);
+  const reportReadTimeoutMs = evidenceReadTimeoutForPending(
+    pending as Record<string, unknown>,
+    executionId,
+    sequence,
+  );
 
   let responseStatus: number | null = null;
   let importConflictIds: string[] = [];
@@ -275,7 +392,15 @@ async function deliverProgressiveWorkerEvidence(
   try {
     selection.signal?.throwIfAborted();
     const sourceDb = workerReportDeliveryReadDatabase(db);
-    const report = await resolveStoredProgressiveReport(sourceDb, "worker", { report: pending.report, content_signature: pending.report_signature }, executionId);
+    const readReport = () => resolveStoredProgressiveReport(
+      sourceDb,
+      "worker",
+      { report: pending.report, content_signature: pending.report_signature },
+      executionId,
+    );
+    const report = await (reportReadTimeoutMs === undefined
+      ? readReport()
+      : withProgressiveReportReadTimeout(reportReadTimeoutMs, readReport));
     await assertProgressiveWorkerEvidenceJob(sourceDb, {
       simJobId: executionId,
       engineJobId: executionId,

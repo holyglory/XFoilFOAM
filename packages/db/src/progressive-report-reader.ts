@@ -23,6 +23,7 @@ export const DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS = 15_000;
 // An outer bounded review may have less time than an individual archive read.
 // This scope only limits I/O lifetime; it cannot establish source eligibility.
 const reportReadSignal = new AsyncLocalStorage<AbortSignal>();
+const progressiveReportReadTimeout = new AsyncLocalStorage<number>();
 async function abortableReportRead<T>(signal: AbortSignal | undefined, action: () => Promise<T>): Promise<T> {
   signal?.throwIfAborted();
   if (!signal) return action();
@@ -37,6 +38,17 @@ async function abortableReportRead<T>(signal: AbortSignal | undefined, action: (
 }
 export function withProgressiveReportReadSignal<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T> {
   return reportReadSignal.run(signal,() => abortableReportRead(signal,action));
+}
+
+/** A delivery may opt into the installed reader's bounded maximum for one
+ * operation. Custom lower installation limits remain authoritative. */
+export function withProgressiveReportReadTimeout<T>(
+  timeoutMs: number,
+  action: () => Promise<T>,
+): Promise<T> {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000)
+    throw new Error("Progressive report reads require a 1..30000ms deadline");
+  return progressiveReportReadTimeout.run(timeoutMs, action);
 }
 
 export type ProgressiveReportSourceKind = "remote" | "worker";
@@ -139,6 +151,14 @@ export interface ProgressiveReportArchiveReader {
   ): Promise<void>;
 }
 
+export function currentProgressiveReportReadTimeoutMs() {
+  const installedTimeout = installed?.timeoutMs ?? DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS;
+  const scopedTimeout = progressiveReportReadTimeout.getStore();
+  return scopedTimeout !== undefined && installedTimeout === DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+    ? scopedTimeout
+    : installedTimeout;
+}
+
 /** The callback is provisional until the entire pinned root has passed its EOF checks. */
 export async function visitInstalledRemoteJsonl(
   root: ProgressiveReportArchiveReadIdentity,
@@ -147,7 +167,7 @@ export async function visitInstalledRemoteJsonl(
 ): Promise<boolean> {
   const adapter = installed?.reader;
   if (!adapter?.visitRemoteJsonl || root.archiveFormat !== "jsonl") return false;
-  const timeout = AbortSignal.timeout(installed!.timeoutMs);
+  const timeout = AbortSignal.timeout(currentProgressiveReportReadTimeoutMs());
   const outer = reportReadSignal.getStore();
   const signal = outer ? AbortSignal.any([timeout,outer]) : timeout;
   await abortableReportRead(outer,() => adapter.visitRemoteJsonl!(root, owner, visit, signal));
@@ -540,7 +560,7 @@ export function readProgressiveReport(
   if (reference.sourceKind === "worker" && delivery?.connections.has(db) && !delivery.closed) {
     const controller = new AbortController();
     const source: WorkerSourceRead = {
-      controller, deadlineAtMs: Date.now() + (installed?.timeoutMs ?? DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS),
+      controller, deadlineAtMs: Date.now() + currentProgressiveReportReadTimeoutMs(),
       timeout: () => new Error("Worker report source read timed out"),
     };
     delivery.controllers.add(controller);
@@ -888,6 +908,7 @@ async function materializeProgressiveReport(
     const signal = outerSignal ? AbortSignal.any([controller.signal,outerSignal]) : controller.signal;
     const identity = Object.freeze({ ...storedIdentity, signal });
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutMs = currentProgressiveReportReadTimeoutMs();
     try {
       const { body, decoded } = await Promise.race([
         readWithWorkerDecode(identity, () => active.reader.read(identity, db)),
@@ -895,7 +916,7 @@ async function materializeProgressiveReport(
           timer = setTimeout(() => {
             reject(archiveReadTimeout(identity, String(stored.archive_bundle_id)));
             controller.abort();
-          }, active.timeoutMs);
+          }, timeoutMs);
         }),
       ]);
       signal.throwIfAborted();
