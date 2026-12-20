@@ -15,6 +15,7 @@ import {
   putWorkerOriginalMediaCustody,
   verifyWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
+import type { LegacyNativeOriginalAuthority } from "./native-original-media-custody-client";
 
 export type WorkerRetirementMediaRow = {
   id: string;
@@ -141,6 +142,7 @@ export async function prepareWorkerRetirementOriginalMedia(
     prior?: OriginalMediaCustodyReceipt[];
     transfer?: { mediaRoot: string };
     allowSmallPngWaves?: boolean;
+    legacyNativeAuthority?: LegacyNativeOriginalAuthority;
     signal: AbortSignal;
   },
 ): Promise<WorkerRetirementOriginalMedia[]> {
@@ -210,7 +212,12 @@ export async function prepareWorkerRetirementOriginalMedia(
     put: () => putWorkerOriginalMediaCustody(db, transfer!.mediaRoot, job, source.mediaId),
     verify: (receipt: OriginalMediaCustodyReceipt, requestSignal: AbortSignal) =>
       verifyWorkerOriginalMediaCustody(db, receipt, requestSignal),
-  })), { prior, transfer: Boolean(transfer), allowSmallPngWaves, signal });
+  })), {
+    prior, transfer: Boolean(transfer), allowSmallPngWaves, signal,
+    // The non-dual branch carries the same explicit legacy prepare authority.
+    // Ordinary registered originals retain their existing eight-file boundary.
+    allowSelectedSmallPngWaves: Boolean(input.legacyNativeAuthority && allowSmallPngWaves === true),
+  });
 }
 
 export type WorkerRetirementMediaSource = {
