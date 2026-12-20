@@ -8,6 +8,7 @@ import {
   assertCancelledPartialAuthority,
   assertCancelledPartialLocalAuthority,
   lockClosedWorkingFileReverification,
+  withInitialRetentionFenceRetry,
   registeredMediaIds,
   type ClosedProgressiveBackend,
   type ClosedProgressiveManifest,
@@ -282,20 +283,23 @@ async function fenced<T>(
   job: string,
   expectedStripReport: Record<string, unknown>,
   timeoutMs: number,
+  signal: AbortSignal,
   mutate: (tx: DB) => Promise<T>,
 ) {
-  return db.transaction(async (raw) => {
-    const tx = raw as unknown as DB;
-    await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),
-      set_config('lock_timeout','500ms',true),set_config('jit','off',true)`);
-    await lockClosedWorkingFileReverification(tx);
-    const [current] = await tx.execute<{ strip_report: Record<string, unknown> }>(
-      sql`SELECT strip_report FROM sim_jobs WHERE id=${job}::uuid FOR UPDATE NOWAIT`,
-    );
-    if (!current || !isDeepStrictEqual(current.strip_report ?? {}, expectedStripReport))
-      throw Error("Cancelled partial retirement authority changed");
-    return mutate(tx);
-  });
+  return withInitialRetentionFenceRetry(
+    db,
+    signal,
+    timeoutMs,
+    (tx) => lockClosedWorkingFileReverification(tx),
+    async (tx) => {
+      const [current] = await tx.execute<{ strip_report: Record<string, unknown> }>(
+        sql`SELECT strip_report FROM sim_jobs WHERE id=${job}::uuid FOR UPDATE NOWAIT`,
+      );
+      if (!current || !isDeepStrictEqual(current.strip_report ?? {}, expectedStripReport))
+        throw Error("Cancelled partial retirement authority changed");
+      return mutate(tx);
+    },
+  );
 }
 
 /** Manual only. This lane is disjoint from normal retention and zero-output
@@ -349,11 +353,11 @@ export async function retireCancelledPartialJob(
       db, job, signal, saved.adoption.terminalSha256,
     );
     const result = await native(options, job, "recover", undefined, receiptRows, saved, saved.nativeOwner,
-      detach => fenced(db, job, initial!.strip_report, timeoutMs, async tx => {
+      detach => fenced(db, job, initial!.strip_report, timeoutMs, signal, async tx => {
         await assertCancelledPartialLocalAuthority(tx, job, finalRecoveryAuthority);
         await detach(async () => { await tx.execute(sql`SELECT 1`); });
       }));
-    const removed = await fenced(db, job, initial!.strip_report, timeoutMs, async (tx) => {
+    const removed = await fenced(db, job, initial!.strip_report, timeoutMs, signal, async (tx) => {
       await assertCancelledPartialLocalAuthority(tx, job, finalRecoveryAuthority);
       const value: Authorization = { ...saved, ...result, state: "removed", removedAt: new Date().toISOString() };
       const updated = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||
@@ -410,7 +414,7 @@ export async function retireCancelledPartialJob(
   let authorizedReport = initial!.strip_report;
   if (!saved) {
     const intent = { ...authority, state: "authorized" as const };
-    await fenced(db, job, initial!.strip_report, timeoutMs, async (tx) => {
+    await fenced(db, job, initial!.strip_report, timeoutMs, signal, async (tx) => {
       await assertCancelledPartialLocalAuthority(tx, job, inspectedAuthority);
       const intentRows = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||
         jsonb_build_object('cancelledPartialRetirement',${JSON.stringify(intent)}::jsonb)) WHERE id=${job}::uuid
@@ -424,11 +428,11 @@ export async function retireCancelledPartialJob(
     db, job, signal, authority.adoption.terminalSha256,
   );
   const result = await native(options, job, "apply", inspected, originals, authority, authority.nativeOwner,
-    detach => fenced(db, job, authorizedReport, timeoutMs, async tx => {
+    detach => fenced(db, job, authorizedReport, timeoutMs, signal, async tx => {
       await assertCancelledPartialLocalAuthority(tx, job, finalAuthority);
       await detach(async () => { await tx.execute(sql`SELECT 1`); });
     }));
-  const removed = await fenced(db, job, authorizedReport, timeoutMs, async (tx) => {
+  const removed = await fenced(db, job, authorizedReport, timeoutMs, signal, async (tx) => {
     await assertCancelledPartialLocalAuthority(tx, job, finalAuthority);
     const value: Authorization = { ...authority, ...result, state: "removed", removedAt: new Date().toISOString() };
     const updated = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||

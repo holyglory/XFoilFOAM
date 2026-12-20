@@ -22,6 +22,7 @@ import {
   type ClosedProgressiveReadback,
   type ClosedWorkingFileReverification,
   lockClosedWorkingFileReverification,
+  withInitialRetentionFenceRetry,
   registeredMediaIds,
   assertWorkingPathsUnreferenced,
   isClosedProgressiveNativeOwner,
@@ -748,19 +749,24 @@ async function fenced<T>(
   job: string,
   prior: RecordState,
   timeout: number,
+  signal: AbortSignal,
   mutate: (tx: DB) => Promise<T>,
 ) {
-  return db.transaction(async (raw) => {
-    const tx = raw as unknown as DB;
-    await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeout)},true),
-      set_config('lock_timeout','500ms',true),set_config('jit','off',true)`);
-    if (!prior.saved.automaticVerification || prior.media.length)
-      await lockClosedWorkingFileReverification(tx);
-    const fresh = await readState(tx, job, true);
-    if (!isDeepStrictEqual(fresh, prior))
-      throw Error("Worker custody or ownership changed");
-    return mutate(tx);
-  });
+  return withInitialRetentionFenceRetry(
+    db,
+    signal,
+    timeout,
+    async (tx) => {
+      if (!prior.saved.automaticVerification || prior.media.length)
+        await lockClosedWorkingFileReverification(tx);
+    },
+    async (tx) => {
+      const fresh = await readState(tx, job, true);
+      if (!isDeepStrictEqual(fresh, prior))
+        throw Error("Worker custody or ownership changed");
+      return mutate(tx);
+    },
+  );
 }
 
 async function persist(
@@ -1039,7 +1045,7 @@ async function retireClosedWorkerJobInternal(
             }
           : {}),
       };
-      await fenced(db, job, prior, timeoutMs, (tx) => persist(tx, job, intent));
+      await fenced(db, job, prior, timeoutMs, signal, (tx) => persist(tx, job, intent));
       authorization = intent;
     }
   }
@@ -1049,7 +1055,7 @@ async function retireClosedWorkerJobInternal(
   const expected = { ...prior, retirement: pinned };
   const result = await native(options, {
     ...packet, plan: pinned.plan, files: pinned.files, allocatedBytes: pinned.allocatedBytes,
-  }, detach => fenced(db, job, expected, timeoutMs, async tx => {
+  }, detach => fenced(db, job, expected, timeoutMs, signal, async tx => {
     if ((!saved.automaticVerification || prior.media.length) && workingPaths)
       await assertWorkingPathsUnreferenced(tx, job, workingPaths);
     await detach(async () => { await tx.execute(sql`SELECT 1`); });
@@ -1058,7 +1064,7 @@ async function retireClosedWorkerJobInternal(
     throw Error("Retirement result does not match the authorized tree");
   // A lost reply leaves the durable authorization for recovery. Only a
   // verified native removal can turn it into a completed receipt.
-  return fenced(db, job, expected, timeoutMs, async tx => {
+  return fenced(db, job, expected, timeoutMs, signal, async tx => {
     await persist(tx, job, {
       ...pinned, ...result, state: "removed", removedAt: new Date().toISOString(),
     });
