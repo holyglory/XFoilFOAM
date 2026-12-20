@@ -8518,6 +8518,9 @@ export const progressiveCfdEvidenceReuses = pgTable(
     sourceResultIdx: index("progressive_cfd_evidence_reuses_source_result_idx").on(
       table.sourceResultAttemptId,
     ),
+    sourceGenerationIdx: index("progressive_cfd_evidence_reuses_source_generation_idx").on(
+      table.sourceGenerationId,
+    ),
     signatureCheck: check(
       "progressive_cfd_evidence_reuses_signature_check",
       sql`${table.sourceEvidenceSignature} ~ '^[a-f0-9]{64}$'`,

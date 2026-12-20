@@ -28,6 +28,11 @@ CREATE TABLE public.progressive_fast_pass_targets (
 CREATE UNIQUE INDEX progressive_fast_pass_targets_scope_idx
   ON public.progressive_fast_pass_targets(generation_id,target_id);
 --> statement-breakpoint
+-- A source generation can reopen. Find only its explicit successors without
+-- walking every target, unit and attempt in the generation.
+CREATE INDEX progressive_cfd_evidence_reuses_source_generation_idx
+  ON public.progressive_cfd_evidence_reuses(source_generation_id);
+--> statement-breakpoint
 CREATE INDEX progressive_fast_pass_targets_dirty_idx
   ON public.progressive_fast_pass_targets(campaign_id,high,generation_id,work_id) WHERE dirty;
 --> statement-breakpoint
@@ -75,7 +80,24 @@ BEGIN
   -- Cheap empty path on workers and installations without adopted campaigns.
   IF NOT EXISTS (SELECT FROM public.campaign_fast_pass_policies) THEN RETURN NULL; END IF;
   CASE TG_TABLE_NAME
-    WHEN 'progressive_work' THEN work_ids := ARRAY[OLD.id,NEW.id];
+    WHEN 'progressive_generations' THEN
+      IF NOT EXISTS (SELECT FROM public.campaign_fast_pass_policies
+        WHERE campaign_id IN (OLD.campaign_id,NEW.campaign_id)) THEN RETURN NULL; END IF;
+      work_ids := ARRAY(SELECT DISTINCT u.work_id FROM public.progressive_cfd_evidence_reuses r
+        JOIN public.progressive_cfd_units u ON u.id=r.successor_unit_id
+        WHERE r.source_generation_id=NEW.id);
+      -- Only the reuse branch depends on whether the source is closed.
+      IF (OLD.campaign_id,OLD.epoch_id,OLD.plan_revision_id,OLD.benchmark_only) IS DISTINCT FROM
+         (NEW.campaign_id,NEW.epoch_id,NEW.plan_revision_id,NEW.benchmark_only) THEN
+        work_ids := work_ids || ARRAY(SELECT t.work_id FROM public.progressive_fast_pass_targets t
+          WHERE t.generation_id=NEW.id);
+      END IF;
+    WHEN 'progressive_work' THEN
+      work_ids := ARRAY[OLD.id,NEW.id];
+      IF (OLD.stage,OLD.generation_id,OLD.target_id) IS DISTINCT FROM (NEW.stage,NEW.generation_id,NEW.target_id) THEN
+        tokens := ARRAY(SELECT a.token FROM public.progressive_cfd_units u
+          JOIN public.progressive_cfd_attempts a ON a.unit_id=u.id WHERE u.work_id=NEW.id);
+      END IF;
     WHEN 'progressive_cfd_units' THEN
       work_ids := ARRAY[OLD.work_id,NEW.work_id];
       IF TG_OP='UPDATE' THEN
@@ -83,11 +105,17 @@ BEGIN
       END IF;
     WHEN 'progressive_cfd_attempts' THEN
       unit_ids := ARRAY[OLD.unit_id,NEW.unit_id];
-      tokens := ARRAY[OLD.token,NEW.token];
+      -- A live attempt also vetoes reuse of a different attempt on this unit.
+      tokens := ARRAY[OLD.token,NEW.token] || ARRAY(SELECT a.token FROM public.progressive_cfd_attempts a
+        WHERE a.unit_id=ANY(unit_ids));
       -- Any running sibling prevents verified reuse of that execution.
       jobs := ARRAY[OLD.sim_job_id,NEW.sim_job_id];
     WHEN 'progressive_cfd_evidence', 'progressive_cfd_recovery_claims', 'progressive_cfd_local_step_claims' THEN
       tokens := ARRAY[OLD.attempt_token,NEW.attempt_token];
+    WHEN 'campaign_local_step_policies' THEN
+      tokens := ARRAY(SELECT c.attempt_token FROM public.progressive_cfd_local_step_claims c WHERE c.policy_id=NEW.id);
+    WHEN 'simulation_preset_revisions' THEN
+      raw_ids := ARRAY(SELECT a.id FROM public.result_attempts a WHERE a.simulation_preset_revision_id=NEW.id);
     WHEN 'progressive_cfd_evidence_reuses' THEN
       unit_ids := ARRAY[OLD.successor_unit_id,NEW.successor_unit_id];
     WHEN 'progressive_cfd_recovery_plans', 'progressive_cfd_budget_extensions',
@@ -103,13 +131,25 @@ BEGIN
       jobs := ARRAY[OLD.sim_job_id,NEW.sim_job_id];
     WHEN 'sync_sweep_promises' THEN
       jobs := ARRAY(SELECT d.sim_job_id FROM public.progressive_remote_dispatches d WHERE d.promise_id=NEW.id);
+    WHEN 'progressive_remote_report_sources' THEN
+      raw_ids := ARRAY(SELECT r.result_attempt_id FROM public.progressive_remote_evidence_receipts r
+        WHERE r.sim_job_id=coalesce(NEW.sim_job_id,OLD.sim_job_id)
+          AND r.point_content_signature=coalesce(NEW.point_content_signature,OLD.point_content_signature)
+          AND r.sequence=coalesce(NEW.sequence,OLD.sequence) AND NOT r.storage_only);
+    WHEN 'progressive_remote_report_obligations' THEN
+      -- Any sequence can hold the job. Restrict fanout to actual delivered
+      -- points, including a different sequence from the latest heartbeat.
+      raw_ids := ARRAY(SELECT r.result_attempt_id FROM public.progressive_remote_evidence_receipts r
+        WHERE r.sim_job_id=ANY(ARRAY[OLD.sim_job_id,NEW.sim_job_id]) AND NOT r.storage_only);
     WHEN 'results' THEN result_ids := ARRAY[OLD.id,NEW.id];
     WHEN 'result_review_verdicts' THEN result_ids := ARRAY[OLD.result_id,NEW.result_id];
     WHEN 'result_attempts' THEN raw_ids := ARRAY[OLD.id,NEW.id];
     WHEN 'result_classifications' THEN
       raw_ids := ARRAY[OLD.result_attempt_id,NEW.result_attempt_id];
-      result_ids := ARRAY[CASE WHEN OLD.result_attempt_id IS NULL THEN OLD.result_id END,
-                          CASE WHEN NEW.result_attempt_id IS NULL THEN NEW.result_id END];
+      result_ids := ARRAY[OLD.result_id,NEW.result_id];
+    WHEN 'solver_evidence_artifact_members' THEN
+      raw_ids := ARRAY(SELECT a.result_attempt_id FROM public.solver_evidence_archives a
+        WHERE a.id=coalesce(NEW.archive_id,OLD.archive_id) AND a.state='current');
     WHEN 'solver_evidence_archives', 'progressive_remote_evidence_receipts',
          'attempt_evidence_storage_events', 'attempt_evidence_history_projections' THEN
       raw_ids := ARRAY[OLD.result_attempt_id,NEW.result_attempt_id];
@@ -145,6 +185,12 @@ BEGIN
       JOIN public.campaign_fast_pass_policies p ON p.campaign_id=t.campaign_id
       WHERE t.work_id=ANY(work_ids) ORDER BY t.work_id FOR NO KEY UPDATE OF t
     LOOP
+      -- A report cannot change credit during a live execution. Check after
+      -- locking so a concurrent terminal transition and refresh cannot pass us.
+      IF TG_TABLE_NAME='progressive_remote_report_obligations' AND NOT target.dirty THEN
+        IF NOT EXISTS (SELECT FROM public.sim_jobs j WHERE j.id IN (OLD.sim_job_id,NEW.sim_job_id)
+          AND j.status IN ('done','cancelled','failed') AND j."ingestedAt" IS NOT NULL) THEN CONTINUE; END IF;
+      END IF;
       IF NOT target.dirty THEN
         UPDATE public.progressive_fast_pass_targets SET dirty=true,ready_ids='{}',credited=0
           WHERE work_id=target.work_id;
@@ -156,6 +202,12 @@ END $$;
 --> statement-breakpoint
 -- Scope and recipes are immutable. Omit heartbeat-only lease renewals and
 -- elapsed time while running. Neither makes a leased angle eligible.
+CREATE TRIGGER fast_pass_generation AFTER UPDATE OF campaign_id,epoch_id,plan_revision_id,benchmark_only,status
+  ON public.progressive_generations FOR EACH ROW WHEN (
+    (OLD.campaign_id,OLD.epoch_id,OLD.plan_revision_id,OLD.benchmark_only,OLD.status='active') IS DISTINCT FROM
+    (NEW.campaign_id,NEW.epoch_id,NEW.plan_revision_id,NEW.benchmark_only,NEW.status='active'))
+  EXECUTE FUNCTION public.invalidate_fast_pass_targets();
+--> statement-breakpoint
 CREATE TRIGGER fast_pass_work AFTER UPDATE OF state,stage,generation_id,target_id ON public.progressive_work
   FOR EACH ROW WHEN ((OLD.stage=2 OR NEW.stage=2) AND
     (OLD.state,OLD.stage,OLD.generation_id,OLD.target_id) IS DISTINCT FROM
@@ -189,19 +241,24 @@ CREATE TRIGGER fast_pass_attempt_change AFTER UPDATE ON public.progressive_cfd_a
 CREATE TRIGGER fast_pass_job AFTER UPDATE ON public.sim_jobs
   FOR EACH ROW WHEN ((OLD.status IN ('done','cancelled','failed') OR NEW.status IN ('done','cancelled','failed')) AND
     (OLD.status,OLD.engine_state,OLD.engine_job_id,OLD."ingestedAt",OLD.ingest_lease_token,
-      coalesce(OLD.ingest_lease_expires_at>statement_timestamp(),false),
+      OLD.ingest_lease_expires_at>statement_timestamp(),OLD.solver_implementation_id,OLD.method_key,OLD.wave,
       OLD.campaign_id,OLD.airfoil_id,OLD.simulation_preset_revision_id) IS DISTINCT FROM
     (NEW.status,NEW.engine_state,NEW.engine_job_id,NEW."ingestedAt",NEW.ingest_lease_token,
-      coalesce(NEW.ingest_lease_expires_at>statement_timestamp(),false),
+      NEW.ingest_lease_expires_at>statement_timestamp(),NEW.solver_implementation_id,NEW.method_key,NEW.wave,
       NEW.campaign_id,NEW.airfoil_id,NEW.simulation_preset_revision_id))
   EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
-CREATE TRIGGER fast_pass_job_request AFTER UPDATE OF request_payload ON public.sim_jobs
+CREATE TRIGGER fast_pass_job_request AFTER UPDATE OF request_payload,bc_ids ON public.sim_jobs
   FOR EACH ROW WHEN (NEW.status IN ('done','cancelled','failed'))
   EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
-CREATE TRIGGER fast_pass_promise AFTER UPDATE OF status ON public.sync_sweep_promises
-  FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)
+CREATE TRIGGER fast_pass_revision AFTER UPDATE OF snapshot,solver_implementation_id ON public.simulation_preset_revisions
+  FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
+--> statement-breakpoint
+CREATE TRIGGER fast_pass_promise AFTER UPDATE OF status,registered_solver_id,airfoil_id,simulation_preset_revision_id
+  ON public.sync_sweep_promises FOR EACH ROW WHEN (
+    (OLD.status,OLD.registered_solver_id,OLD.airfoil_id,OLD.simulation_preset_revision_id) IS DISTINCT FROM
+    (NEW.status,NEW.registered_solver_id,NEW.airfoil_id,NEW.simulation_preset_revision_id))
   EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
 CREATE TRIGGER fast_pass_stops AFTER INSERT OR DELETE ON public.progressive_cfd_execution_stops
@@ -211,6 +268,14 @@ CREATE TRIGGER fast_pass_dispatches AFTER INSERT OR DELETE ON public.progressive
   FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
 CREATE TRIGGER fast_pass_receipts AFTER INSERT OR DELETE ON public.progressive_remote_evidence_receipts
+  FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
+--> statement-breakpoint
+-- 0247 maintains one missing-side key per report on inventory and applied
+-- receipt changes. A point source can also disappear independently of either.
+CREATE TRIGGER fast_pass_report_obligation AFTER INSERT OR DELETE OR UPDATE OF sim_job_id
+  ON public.progressive_remote_report_obligations FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
+--> statement-breakpoint
+CREATE TRIGGER fast_pass_report_source AFTER INSERT OR DELETE ON public.progressive_remote_report_sources
   FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
 CREATE TRIGGER fast_pass_evidence AFTER INSERT OR DELETE ON public.progressive_cfd_evidence
@@ -236,8 +301,16 @@ CREATE TRIGGER fast_pass_storage AFTER UPDATE OF completed,app_readback_at ON pu
 CREATE TRIGGER fast_pass_archives AFTER INSERT OR DELETE OR UPDATE OF state,result_attempt_id,blob_id
   ON public.solver_evidence_archives FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
+-- 0067 forbids an UPDATE of the link or linked artifact. Replacing the
+-- manifest requires a DELETE and INSERT. Other bundled members are irrelevant.
+CREATE TRIGGER fast_pass_manifest_add AFTER INSERT ON public.solver_evidence_artifact_members
+  FOR EACH ROW WHEN (NEW.member_path='evidence_manifest.json') EXECUTE FUNCTION public.invalidate_fast_pass_targets();
+--> statement-breakpoint
+CREATE TRIGGER fast_pass_manifest_remove AFTER DELETE ON public.solver_evidence_artifact_members
+  FOR EACH ROW WHEN (OLD.member_path='evidence_manifest.json') EXECUTE FUNCTION public.invalidate_fast_pass_targets();
+--> statement-breakpoint
 CREATE TRIGGER fast_pass_results AFTER UPDATE OF current_result_attempt_id,sim_job_id,engine_job_id,
-    airfoil_id,simulation_preset_revision_id,aoa_deg,method_key,status,source,regime,cl,cd,cm,stalled,unsteady,
+    airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,method_key,status,source,regime,cl,cd,cm,stalled,unsteady,
     converged,first_order_fallback,error ON public.results
   FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
@@ -262,7 +335,10 @@ CREATE TRIGGER fast_pass_plans AFTER INSERT OR DELETE ON public.progressive_cfd_
 CREATE TRIGGER fast_pass_claims AFTER INSERT OR DELETE ON public.progressive_cfd_recovery_claims
   FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
-CREATE TRIGGER fast_pass_local_step AFTER INSERT OR DELETE ON public.progressive_cfd_local_step_claims
+CREATE TRIGGER fast_pass_local_step AFTER INSERT OR DELETE OR UPDATE OF policy_id,attempt_token
+  ON public.progressive_cfd_local_step_claims FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
+--> statement-breakpoint
+CREATE TRIGGER fast_pass_local_step_policy AFTER UPDATE OF campaign_id,plan_revision_id,smoothing ON public.campaign_local_step_policies
   FOR EACH ROW EXECUTE FUNCTION public.invalidate_fast_pass_targets();
 --> statement-breakpoint
 CREATE TRIGGER fast_pass_retry AFTER INSERT OR DELETE ON public.progressive_ambiguous_rans_retry_authorizations
