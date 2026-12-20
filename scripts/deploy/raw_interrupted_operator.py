@@ -63,7 +63,8 @@ REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency
     "owner-science-query", "owner-stored-attempts", "owner-stored-results", "owner-stored-artifacts",
     "owner-running-attempt", "owner-active-child", "owner-claims-query", "owner-delivery-claim", "owner-archive-claim",
     "owner-reclaim-claim", "owner-report-conflict", "owner-upload-claim", "owner-points", "owner-point-coverage",
-    "owner-point-signatures", "owner-unpaired", "owner-pair", "owner-cloud-binding", "owner-lock-row", "owner-changed"))
+    "owner-point-signatures", "owner-unpaired", "owner-pair", "owner-cloud-binding", "owner-lock-row", "owner-changed",
+    "reader-integrity", "reader-import-refused", "reader-dependency-mismatch", "reader-compile-failed"))
 
 
 class OperatorFailure(ValueError):
@@ -922,6 +923,14 @@ try {
  if(boot.custody){compiler=appRequire('typescript');entries.typescript=sha(readFileSync(appRequire.resolve('typescript')));}
  reason='fingerprint-mismatch';
  const runtime=sha(Buffer.from(protocol.canonical({sources:actual,entries,binary:sha(readFileSync(process.execPath)),versions:process.versions},2097152)));
+ const historyRuntime=()=>sha(Buffer.from(protocol.canonical({current:runtime,sources:historical.sources,externals:historical.externals},2097152)));
+ const historicalProof=async(tx,input)=>{
+  let fingerprint=historyRuntime();
+  let value=await historyOwner.inspectOwner(tx,{...input,nodeRuntimeSha256:fingerprint},historical.deps);
+  const warmed=historyRuntime();
+  if(warmed!==fingerprint){fingerprint=warmed;value=await historyOwner.inspectOwner(tx,{...input,nodeRuntimeSha256:fingerprint},historical.deps);}
+  need(historyRuntime()===fingerprint);historical.runtime=fingerprint;return value;
+ };
  reason='deployment-role-mismatch';
  need((process.env.AIRFOILFOAM_DEPLOYMENT_ROLE??'hub')===(boot.role==='hz'?'remote-solver':'hub'));
  reason='database-unavailable';
@@ -939,7 +948,7 @@ try {
   if(request.op==='reader-load'){
    need(catalogue&&historyOwner&&!historical);
    historical=catalogue.historicalDependencies(request.sources,boot.custody.historyNodeHashes,compiler,dbRequire,deps);
-   historical.runtime=sha(Buffer.from(protocol.canonical({current:runtime,sources:historical.sources,externals:historical.externals},2097152)));
+   historical.runtime=historyRuntime();
    await frames.send({loaded:true,runtimeSha256:historical.runtime});continue;
   }
   if(request.op==='owner-bridge'){
@@ -967,8 +976,8 @@ try {
    const base={role:'hub',scope:JSON.parse(Buffer.from(doc.scope,'base64').toString('utf8')),scopeSha256:doc.pins.scopeSha256,
     hubInstanceId:doc.hubInstanceId,terminalReport:terminal};
    const verification={...deps,verifyCurrentOwner:async(tx,anchors)=>{
-    for(const [reader,readerDeps,fingerprint,label] of [[owner,deps,runtime,'current'],[historyOwner,historical.deps,historical.runtime,'historical']]){
-     const current=await reader.inspectOwner(tx,{...base,nodeRuntimeSha256:fingerprint},readerDeps);
+    for(const label of ['current','historical']){
+     const current=label==='current'?await owner.inspectOwner(tx,{...base,nodeRuntimeSha256:runtime},deps):await historicalProof(tx,base);
      need(sha(Buffer.from(catalogue.canonical(catalogue.semanticOwner(current))))===anchors.pins.hubSemanticSha256
       &&current.ownerSha256===anchors.owners[label].hub.ownerSha256&&current.nodeRuntimeSha256===anchors.owners[label].hub.nodeRuntimeSha256);
     }
@@ -984,7 +993,7 @@ try {
    need(historical&&historyOwner);
    await frames.send(await db.transaction(async tx=>({
     current:await owner.inspectOwner(tx,input,deps),
-    historical:await historyOwner.inspectOwner(tx,{...input,nodeRuntimeSha256:historical.runtime},historical.deps)
+    historical:await historicalProof(tx,input)
    }),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
   }
   else if(request.op==='inspect')await frames.send(await db.transaction(tx=>owner.inspectOwner(tx,input,deps),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
@@ -993,7 +1002,8 @@ try {
     need((await release).op==='release');return true;},deps);await frames.send({released:true});}
  }
 } catch(error) {
- if(owner&&error instanceof owner.OwnerRefusal)reason=error.reason;
+ if(catalogue&&error instanceof catalogue.HistoricalReaderRefusal){phase='historical-reader';reason=error.reason;}
+ else if(owner&&error instanceof owner.OwnerRefusal)reason=error.reason;
  else if(historyOwner&&error instanceof historyOwner.OwnerRefusal)reason=error.reason;
  else if(['MODULE_NOT_FOUND','ERR_MODULE_NOT_FOUND'].includes(error?.code))reason='dependency-missing';
  else if(['55P03','40001'].includes(error?.code??error?.cause?.code))reason='busy';

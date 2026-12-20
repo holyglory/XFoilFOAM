@@ -24,13 +24,21 @@ const integer = (value, min, max) => Number.isSafeInteger(value) && value >= min
 const ordered = value => Array.isArray(value) ? Array.from(value, ordered)
   : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value;
 export const canonical = value => JSON.stringify(ordered(value)) + "\n";
+export class HistoricalReaderRefusal extends Error {
+  constructor(reason) {
+    super("Historical raw custody reader refused");
+    this.reason = reason;
+  }
+}
 
 /** Execute only the pinned historical dependency graph in memory. SQL remains
  * the installed adapter; no env-loading DB barrel, network client or arbitrary
  * module filename is exposed. Source bodies must match the captured manifest. */
 export function historicalDependencies(encoded, expected, compiler, nativeRequire, current) {
+  let gate = "reader-integrity";
+  const need = value => { if (!value) throw new HistoricalReaderRefusal(gate); };
   need(exact(encoded, Object.keys(expected)));
-  const sources = {}, cache = new Map(), externals = {};
+  const sources = {}, cache = new Map(), namespaces = new Map(), externals = {};
   for (const [path, body] of Object.entries(encoded)) {
     need(typeof body === "string" && Buffer.from(body, "base64").toString("base64") === body);
     const raw = Buffer.from(body, "base64");
@@ -38,40 +46,84 @@ export function historicalDependencies(encoded, expected, compiler, nativeRequir
     sources[path] = raw.toString("utf8");
   }
   const roots = ["packages/db/src/", "packages/core/src/", "packages/engine-client/src/"];
+  const workspacePath = name => {
+    const packageName = ["@aerodb/core", "@aerodb/engine-client"].find(value => name === value || name.startsWith(value + "/"));
+    if (!packageName) return null;
+    const directory = "packages/" + packageName.split("/")[1];
+    const manifest = JSON.parse(sources[directory + "/package.json"]);
+    const subpath = name === packageName ? "." : "./" + name.slice(packageName.length + 1);
+    need(manifest.name === packageName && /^\.(?:\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)?$/.test(subpath));
+    const selected = manifest.exports[subpath] ?? (subpath !== "." && typeof manifest.exports["./*"] === "string"
+      ? manifest.exports["./*"].replace("*", subpath.slice(2)) : null);
+    need(typeof selected === "string" && /^\.\/src\/[A-Za-z0-9_/-]+\.ts$/.test(selected));
+    return directory + selected.slice(1);
+  };
   const load = path => {
+    gate = "reader-import-refused";
     need(roots.some(root => path.startsWith(root)) && !path.split("/").includes("..")
       && path.endsWith(".ts") && Object.hasOwn(sources, path)
       && !["packages/db/src/index.ts", "packages/db/src/client.ts"].includes(path));
     if (cache.has(path)) return cache.get(path).exports;
     const module = { exports: {} }; cache.set(path, module);
     const require = name => {
-      if (name === "drizzle-orm") return { sql: current.sql };
       if (name.startsWith(".")) {
         const base = posix.normalize(posix.join(posix.dirname(path), name));
         const selected = [base, base + ".ts", base + "/index.ts"].find(candidate => Object.hasOwn(sources, candidate));
-        need(selected); return load(selected);
+        need(selected); return namespace(selected);
       }
-      const workspace = { "@aerodb/core": "packages/core/src/index.ts", "@aerodb/engine-client": "packages/engine-client/src/index.ts" }[name];
-      if (workspace) return load(workspace);
-      if (["crypto", "path", "url", "util", "buffer", "assert", "os"].some(builtin => name === builtin || name === "node:" + builtin))
+      const workspace = workspacePath(name);
+      if (workspace) return namespace(workspace);
+      if (["crypto", "path", "url", "util", "buffer", "assert", "os", "perf_hooks", "timers/promises", "zlib", "stream", "events"]
+        .some(builtin => name === builtin || name === "node:" + builtin))
         return nativeRequire(name);
       need(!["postgres", "dotenv", "@aerodb/db"].includes(name)
         && /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_.-]+(?:\/[a-zA-Z0-9_./-]+)?$/.test(name) && !name.split("/").includes(".."));
       const packageName = name.startsWith("@") ? name.split("/").slice(0, 2).join("/") : name.split("/")[0];
-      const manifest = nativeRequire(packageName + "/package.json");
+      gate = "reader-dependency-mismatch";
+      // Package exports can intentionally hide package.json (drizzle-orm does).
+      // Resolve the installed entry, then authenticate its enclosing manifest
+      // by name/version against the pinned historical lockfile.
+      const entry = nativeRequire.resolve(name);
+      let directory = posix.dirname(entry), manifest;
+      for (let depth = 0; depth < 8 && !manifest; depth++) {
+        try {
+          const candidate = JSON.parse(readFileSync(directory + "/package.json", "utf8"));
+          if (candidate.name === packageName) manifest = candidate;
+        } catch (error) { if (error.code !== "ENOENT") throw error; }
+        directory = posix.dirname(directory);
+      }
+      need(manifest && typeof manifest.version === "string");
       const token = packageName + "@" + manifest.version;
       need(sources["pnpm-lock.yaml"].includes("\n  " + token + ":\n")
         || sources["pnpm-lock.yaml"].includes("\n  '" + token + "':\n"));
       const loaded = nativeRequire(name);
-      externals[name] = { version: manifest.version, entrySha256: hash(readFileSync(nativeRequire.resolve(name))) };
+      externals[name] = { version: manifest.version, entrySha256: hash(readFileSync(entry)) };
       return loaded;
     };
+    gate = "reader-compile-failed";
     const compiled = compiler.transpileModule(sources[path], {
       compilerOptions: { target: compiler.ScriptTarget.ES2022, module: compiler.ModuleKind.CommonJS },
       fileName: path,
     });
     compileFunction(compiled.outputText, ["require", "exports", "module"], { filename: "<pinned-history>/" + path })(require, module.exports, module);
     return module.exports;
+  };
+  // Preserve actual historical exports and function bodies. Unused imports
+  // are lazy so a pure validator does not initialize an unrelated DB client
+  // or dotenv module. Accessing a forbidden export still fails; no stub is
+  // supplied. Every source byte was authenticated above before any execution.
+  const namespace = path => {
+    if (namespaces.has(path)) return namespaces.get(path);
+    const value = new Proxy(Object.create(null), {
+      get: (_, key) => key === "__esModule" ? true : load(path)[key],
+      ownKeys: () => Reflect.ownKeys(load(path)),
+      getOwnPropertyDescriptor: (_, key) => {
+        const descriptor = Object.getOwnPropertyDescriptor(load(path), key);
+        return descriptor ? { configurable: true, enumerable: descriptor.enumerable, get: () => load(path)[key] } : undefined;
+      },
+      has: (_, key) => key in load(path),
+    });
+    namespaces.set(path, value); return value;
   };
   const execution = load("packages/db/src/progressive-remote-execution.ts");
   const reports = load("packages/db/src/progressive-remote-report.ts");
@@ -81,7 +133,7 @@ export function historicalDependencies(encoded, expected, compiler, nativeRequir
     isFinalProgressiveRemoteReport: reports.isFinalProgressiveRemoteReport,
     progressiveReportedPointSources: reports.progressiveReportedPointSources,
     registeredWorkerArchiveOwner: archive.registeredWorkerArchiveOwner },
-    sources: Object.fromEntries([...cache.keys()].sort().map(path => [path, expected[path]])), externals };
+    sources: expected, externals };
 }
 
 export function semanticOwner(value) {
