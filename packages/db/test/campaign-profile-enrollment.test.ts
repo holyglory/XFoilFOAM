@@ -1492,12 +1492,14 @@ async function campaign(
   angles = [-2, 0, 2],
   physical: { mediumId?: string; chordM?: number } = {},
   airfoilIds = [originalId],
+  schedulingProfileId?: string,
 ) {
   const launch = await materializeCampaignLaunch(db, {
     name: `${PREFIX}-${sequence++}`,
     priority: 5,
     idempotencyKey: randomUUID(),
     airfoilIds,
+    schedulingProfileId,
     plan: {
       mediumId: physical.mediumId ?? mediumId,
       ambients: [[288.15, 101325]],
@@ -19433,13 +19435,13 @@ describe("subsonic through precise priority", () => {
 
   async function scope(
     policyBeforeBaselines = false, angles = [0], additionalProfileCount = 0,
-    additionalLowMach?: number,
+    additionalLowMach?: number, schedulingProfileId?: string,
   ) {
     const profileIds = [originalId];
     for (let profileIndex = 0; profileIndex < additionalProfileCount; profileIndex += 1)
       profileIds.push(await newProfile());
     const machNumbers = additionalLowMach === undefined ? [0.5, 1, 2] : [0.5, additionalLowMach, 1, 2];
-    const campaignId = await campaign("active", machNumbers.map(mach => 340.3 * mach), angles, {}, profileIds);
+    const campaignId = await campaign("active", machNumbers.map(mach => 340.3 * mach), angles, {}, profileIds, schedulingProfileId);
     await reconcileProgressiveGenerationRequest(db);
     const [generation] = await db.execute(sql`SELECT id, epoch_id FROM progressive_generations
       WHERE campaign_id = ${campaignId} ORDER BY created_at, id LIMIT 1`);
@@ -20274,8 +20276,14 @@ describe("subsonic through precise priority", () => {
     return connection ? read(connection) : completionQuery(read);
   }
 
-  async function steadySpareScope(options: { steadyProcesses?: number; ordinaryProcesses?: number; badCoordinate?: boolean } = {}) {
-    const prior = await scope(true, [-2, 0, 2], 1, 0.1);
+  async function steadySpareScope(options: { processes?: number; badCoordinate?: boolean } = {}) {
+    let schedulingProfileId: string | undefined;
+    if (options.processes !== undefined) {
+      const [profile] = await db.execute(sql`INSERT INTO scheduling_profiles(slug,name,solver_processes)
+        VALUES(${`${PREFIX}-steady-spare-${randomUUID()}`},'explicit steady spare fixture',${options.processes}) RETURNING id`);
+      schedulingProfileId = String(profile.id);
+    }
+    const prior = await scope(true, [-2, 0, 2], 1, 0.1, schedulingProfileId);
     const rows = await storedState(prior.campaignId);
     const low = rows.filter(row => (row.physical as AnalysisPhysical).derived.mach! < 1);
     const ordinary = String(low[0]!.target_id);
@@ -20287,22 +20295,8 @@ describe("subsonic through precise priority", () => {
       // sealing; never edit a sealed recipe or weaken an immutability trigger.
       if (row.target_id === ordinary) delete recipes.precise.selectionPolicy;
       else if (options.badCoordinate && low.includes(row)) recipes.precise.timeCoordinate = "physical_time_seconds";
-      const processes = row.target_id === ordinary ? options.ordinaryProcesses : options.steadyProcesses;
-      let revisionId = String(row.revision_id);
-      if (processes !== undefined) {
-        const snapshot = structuredClone(row.snapshot as SimulationSetupSnapshot);
-        snapshot.scheduling.solverProcesses = processes;
-        revisionId = randomUUID();
-        await db.execute(sql`INSERT INTO simulation_preset_revisions(id,preset_id,revision_number,signature_hash,snapshot,reynolds,mach,
-          reference_length_m,solver_implementation_id,physics_hash,method_compatibility_hash_version,method_compatibility_hash)
-          SELECT ${revisionId}::uuid,preset_id,(SELECT max(revision_number)+1 FROM simulation_preset_revisions WHERE preset_id=source.preset_id),
-            ${simulationSetupSignature(snapshot)},${JSON.stringify(snapshot)}::jsonb,source.reynolds,source.mach,
-            source.reference_length_m,source.solver_implementation_id,${physicsHashForSnapshot(snapshot)},
-            source.method_compatibility_hash_version,${methodCompatibilityHashForSnapshot(snapshot)}
-          FROM simulation_preset_revisions source WHERE id=${row.revision_id}::uuid`);
-      }
       targets.push({ airfoilId: (row.physical as AnalysisPhysical).airfoilId, targetId: String(row.target_id),
-        revisionId, physical: row.physical as AnalysisPhysical, angles: row.angles as number[], recipes });
+        revisionId: String(row.revision_id), physical: row.physical as AnalysisPhysical, angles: row.angles as number[], recipes });
     }
     const generation = await sealProgressiveGeneration(db, { campaignId: prior.campaignId,
       planRevisionId: String(campaign.current_plan_revision_id), scopeKey: `steady-spare:${randomUUID()}`, targets });
@@ -20331,8 +20325,10 @@ describe("subsonic through precise priority", () => {
         JOIN simulation_preset_revisions revision ON revision.id=scope.revision_id
         WHERE scope.generation_id=${fixture.generationId}::uuid AND scope.target_id=${fixture.ordinary}`);
       const snapshot = source.snapshot as SimulationSetupSnapshot;
-      const pools = await connection.execute(sql`SELECT routing_key FROM solver_execution_pools
-        WHERE enabled AND solver_implementation_id=${snapshot.engine!.implementationId}::uuid ORDER BY id`);
+      const pools = await connection.execute(sql`SELECT id,routing_key FROM solver_execution_pools
+        WHERE solver_implementation_id=${snapshot.engine!.implementationId}::uuid ORDER BY id LIMIT 1`);
+      expect(pools).toHaveLength(1);
+      await connection.execute(sql`UPDATE solver_execution_pools SET enabled=true WHERE id=${pools[0]!.id}::uuid`);
       const metadata = { progressiveExecutionObservedAt: new Date().toISOString(), progressiveExecution: {
         version: 1, solverBudgetVersion: 2, localTimeStepVersion: 1, meshRecoveryVersion: 3,
         uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, checkpointArchiveVersion: 1,
@@ -20460,11 +20456,15 @@ describe("subsonic through precise priority", () => {
     });
   }, 120_000);
 
-  it.each(["oversized steady", "explicit physical", "physical coordinate"] as const)(
+  it.each(["four-rank allocations", "explicit physical", "physical coordinate", "no due steady"] as const)(
     "steady spare retains ordinary fallback for %s", async variant => {
-      const fixture = await steadySpareScope(variant === "oversized steady" ? { steadyProcesses: 4 }
-        : variant === "explicit physical" ? { ordinaryProcesses: 2 } : { badCoordinate: true });
+      const fixture = await steadySpareScope(variant === "four-rank allocations" ? { processes: 4 }
+        : variant === "explicit physical" ? { processes: 2 } : variant === "physical coordinate" ? { badCoordinate: true } : {});
       await steadySpareWorker(fixture, 2, async (connection, solverId) => {
+        if (variant === "no due steady") await connection.execute(sql`UPDATE progressive_cfd_units unit
+          SET retry_after=clock_timestamp()+interval '1 hour' FROM progressive_work work
+          WHERE unit.work_id=work.id AND work.generation_id=${fixture.generationId}::uuid AND work.stage=3
+            AND work.target_id<>${fixture.ordinary}`);
         const prepared = await prepareProgressiveRemoteDispatch(connection, solverId);
         expect(prepared.kind).toBe("prepared");
         if (prepared.kind === "prepared") {
