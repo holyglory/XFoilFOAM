@@ -12,6 +12,10 @@ const KIND = "settle-rejected-media-callback-v1";
 const PROFILE = "default:v1:zoom2";
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SHA = /^[a-f0-9]{64}$/i;
+// Ingestion identifies the sorted field extents with stableHash's 24 hex
+// characters. Keep previously accepted full signatures, including imports.
+// The complete scale row is pinned in the reviewed proof in either case.
+const SCALE_CONTENT_ID = /^[a-f0-9]{24}$/;
 type Row = Record<string, any>;
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 
@@ -247,7 +251,8 @@ async function inspectCandidate(db: DB, target: RejectedMediaCallbackTarget, loc
       Number.isFinite(scale.vmin) && Number.isFinite(scale.vmax) && scale.vmin <= scale.vmax &&
       scale.vmin === media.scale_vmin && scale.vmax === media.scale_vmax && scale.scale_policy === media.scale_policy &&
       ["sequential_zero", "diverging_zero"].includes(scale.scale_policy) &&
-      typeof scale.evidence_signature === "string" && SHA.test(scale.evidence_signature),
+      typeof scale.evidence_signature === "string" &&
+      (SCALE_CONTENT_ID.test(scale.evidence_signature) || SHA.test(scale.evidence_signature)),
     `${media.field}: historical color-scale identity, bounds, policy or evidence signature changed`);
     // Historical scale.active may be false. This proves preserved rendering
     // only; satisfiedResultMediaRepairs still requires today's active scale.
