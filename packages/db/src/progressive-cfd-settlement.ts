@@ -30,6 +30,7 @@ import {
   progressiveCfdOrdinaryAttemptCountSql,
   progressiveCfdMaterialDomainRecoveryAvailableSql,
   progressiveCfdMaterialPlanConsumptionAllowsAttemptSql,
+  progressiveCfdOrdinaryRetryHistoryAvailableSql,
   progressiveCfdRepeatedMaterialFailureSql,
   progressiveCfdPreciseVerificationAvailableSql,
 } from "./progressive-attempt-budget";
@@ -918,6 +919,7 @@ export async function settleProgressiveCfdExecution(
           AND (newer.started_at, newer.token) > (attempt.started_at, attempt.token)) AS latest_attempt,
         ${progressiveCfdOrdinaryAttemptCountSql()} AS ordinary_attempts,
         ${progressiveCfdNeverStartedAttemptCountSql()} AS never_started_attempts,
+        ${progressiveCfdOrdinaryRetryHistoryAvailableSql()} AS ordinary_retry_history_available,
         (SELECT count(*)::int FROM progressive_cfd_attempts history WHERE history.unit_id = unit.id) AS recorded_attempts,
         work.stage, epoch.current AND generation.status = 'active' AND generation.plan_revision_id = campaign.current_plan_revision_id
           AND campaign.status IN ('active', 'attention', 'paused') AS current_scope,
@@ -1091,6 +1093,11 @@ export async function settleProgressiveCfdExecution(
         Number(unit.active_seconds) >= effectiveBudget;
       const ordinaryAttempts =
         Number(unit.ordinary_attempts) - (neverStarted ? 1 : 0);
+      // Match the ordinary admission guard. Independently authenticated
+      // material, budget-extension and precise-verification branches below
+      // remain separate grants and are not narrowed by this check.
+      const ordinaryRetryHistoryAvailable =
+        unit.ordinary_retry_history_available === true;
       const budgetExtensionRetry =
         !complete &&
         budgetExtensionPending &&
@@ -1106,7 +1113,7 @@ export async function settleProgressiveCfdExecution(
         (!neverStarted ||
           (Number(unit.never_started_attempts) < 1 &&
             Number(unit.recorded_attempts) === Number(unit.attempts))) &&
-        (ordinaryAttempts < 2 ||
+        ((ordinaryRetryHistoryAvailable && ordinaryAttempts < 2) ||
           (ordinaryAttempts === 2 &&
             Number(unit.attempts) < 4 &&
             unit.numerical_recovery === true &&
