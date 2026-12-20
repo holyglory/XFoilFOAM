@@ -163,12 +163,15 @@ export async function adoptProgressiveWallPolicy(db: DB, campaignId: string) {
       SELECT EXISTS(SELECT 1 FROM progressive_cfd_attempts attempt
         JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
         JOIN progressive_work work ON work.id=unit.work_id
-        JOIN sim_jobs job ON job.id=attempt.sim_job_id
+        LEFT JOIN sim_jobs job ON job.id=attempt.sim_job_id
         LEFT JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=job.id
         WHERE work.generation_id IN (${ids}) AND (attempt.outcome='running'
           OR job.status IN ('pending','submitted','running','ingesting')
-          OR (attempt.outcome = 'running' AND job.engine_job_id IS NOT NULL
+          OR job.ingest_lease_expires_at>clock_timestamp()
+          -- Finishing an attempt does not establish that its engine stopped.
+          OR (job.engine_job_id IS NOT NULL
             AND (stopped.engine_job_id IS DISTINCT FROM job.engine_job_id
+              OR stopped.proof->>'job_id' IS DISTINCT FROM job.engine_job_id
               OR stopped.epoch_id IS DISTINCT FROM ${epoch.id}::uuid))))
         OR EXISTS(SELECT 1 FROM progressive_work WHERE generation_id IN (${ids}) AND state='leased') AS present
     `);
