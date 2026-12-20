@@ -871,7 +871,13 @@ function eligible(
       AND j.request_payload#>>'{remoteProgressiveExecution,scope,epochId}'=${authority.epochId}
       AND j.request_payload#>>'{remoteProgressiveExecution,scope,generationId}'=${authority.generationId}
       AND encode(sha256(convert_to((j.request_payload->'remoteProgressiveExecution')::text,'UTF8')),'hex')=${hubStop.localEnvelopeSha256}
-      AND j.request_payload->'progressive'=${JSON.stringify(authority.scope)}::jsonb
+      -- The worker saves the signed assignment. Only the hub normally has
+      -- a top-level progressive scope. A duplicate on HZ must still agree.
+      AND j.request_payload#>'{remoteProgressiveExecution,scope}'=${JSON.stringify(authority.scope)}::jsonb
+      AND (NOT (j.request_payload ? 'progressive')
+        OR j.request_payload->'progressive'=j.request_payload#>'{remoteProgressiveExecution,scope}')
+      AND (NOT (j.request_payload ? 'solverId')
+        OR j.request_payload->'solverId'=j.request_payload#>'{remoteProgressiveExecution,solverId}')
       AND j.request_payload->'engineRequest'=${JSON.stringify(authority.request)}::jsonb
       AND EXISTS(SELECT FROM progressive_worker_reports stop
         WHERE stop.sim_job_id::text=j.id::text AND stop.stopped_engine_job_id=j.engine_job_id

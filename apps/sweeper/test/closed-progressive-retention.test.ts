@@ -1961,7 +1961,13 @@ it("operates the manual cancelled partial retirement path through signed PG cust
     const epoch = envelope.scope.epochId, generation = envelope.scope.generationId;
     await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',total_cases=5,completed_cases=3,
       "finishedAt"=now(),"ingestedAt"=now(),campaign_id=NULL,strip_report='{}'::jsonb,
-      request_payload=request_payload || ${JSON.stringify({ progressive: envelope.scope, engineRequest: envelope.request })}::jsonb WHERE id=${job}`);
+      request_payload=request_payload || ${JSON.stringify({ solverId: envelope.solverId, engineRequest: envelope.request })}::jsonb WHERE id=${job}`);
+    // Match progressive-remote-jobs.ts on HZ, and the independent dispatch
+    // record on the hub. Neither host has a copy of the other host's row.
+    const [workerShape] = await db.execute(sql`SELECT request_payload ? 'progressive' AS hub_scope,
+      request_payload#>'{remoteProgressiveExecution,scope}'=${JSON.stringify(envelope.scope)}::jsonb AS signed_scope
+      FROM sim_jobs WHERE id=${job}`);
+    expect(workerShape).toEqual({ hub_scope: false, signed_scope: true });
     await hubDb.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
       VALUES(${promiseId},${base},${solver},'cancelled')`);
     await hubDb.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${epoch},true,'cancelled-partial-test')`);
@@ -1976,7 +1982,6 @@ it("operates the manual cancelled partial retirement path through signed PG cust
     await hubDb.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,engine_state,request_payload,total_cases,completed_cases,
       "finishedAt","ingestedAt",campaign_id,strip_report)
       VALUES(${job},${job},'cancelled','cancelled',${JSON.stringify({
-        remoteSolver:true, remoteProgressiveExecution:envelope, syncPromiseId:promiseId, upstreamBaseUrl:base,
         progressive:envelope.scope, engineRequest:envelope.request,
       })}::jsonb,5,3,now(),now(),${campaign},'{}'::jsonb)`);
     await hubDb.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
@@ -2095,6 +2100,20 @@ it("operates the manual cancelled partial retirement path through signed PG cust
     await refuse(
       async () => { await db.execute(sql`UPDATE sim_jobs SET status='failed' WHERE id=${job}`); },
       async () => { await db.execute(sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${job}`); }, /active ownership/,
+    );
+    for (const duplicate of [null, { ...envelope.scope, epochId: randomUUID() }]) {
+      await refuse(
+        async () => { await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload ||
+          ${JSON.stringify({ progressive: duplicate })}::jsonb WHERE id=${job}`); },
+        async () => { await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload-'progressive'
+          WHERE id=${job}`); }, /active ownership/,
+      );
+    }
+    await refuse(
+      async () => { await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload ||
+        ${JSON.stringify({ solverId: randomUUID() })}::jsonb WHERE id=${job}`); },
+      async () => { await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload ||
+        ${JSON.stringify({ solverId: envelope.solverId })}::jsonb WHERE id=${job}`); }, /active ownership/,
     );
     const [archiveGap] = await db.execute(sql`SELECT point_content_signature,brokered_upload_id,receipt FROM progressive_worker_archive_receipts
       WHERE sim_job_id=${job} ORDER BY point_content_signature LIMIT 1`);
