@@ -20712,11 +20712,17 @@ describe("subsonic through precise priority", () => {
     let pressure = pressureSources.get(fixture);
     if ((!pressure || pressure[0]!.slots!==94-steadySlots) && budget===96 && free<=2) {
       pressure=[];
-      for (const [slots,transient] of [[94-steadySlots,true],[steadySlots,false],[1,false]] as const) {
-        const source = await steadySpareScope({ processes: slots,angles: [0,1] });
-        const work = source.works.find(row => transient ? row.target_id===source.ordinary : row.family==='rhoSimpleFoam')!;
-        pressure.push({ fixture: source,workId: String(work.id),slots });
-        await db.update(simCampaigns).set({ status: 'paused' }).where(eq(simCampaigns.id,source.campaignId));
+      const [parent]=await db.execute(sql`SELECT status FROM sim_campaigns WHERE id=${fixture.campaignId}::uuid`);
+      await db.update(simCampaigns).set({ status:'paused' }).where(eq(simCampaigns.id,fixture.campaignId));
+      try {
+        for (const [slots,transient] of [[94-steadySlots,true],[steadySlots,false],[1,false]] as const) {
+          const source = await steadySpareScope({ processes: slots,angles: [0,1] });
+          const work = source.works.find(row => transient ? row.target_id===source.ordinary : row.family==='rhoSimpleFoam')!;
+          pressure.push({ fixture: source,workId: String(work.id),slots });
+          await db.update(simCampaigns).set({ status: 'paused' }).where(eq(simCampaigns.id,source.campaignId));
+        }
+      } finally {
+        await db.execute(sql`UPDATE sim_campaigns SET status=${parent!.status} WHERE id=${fixture.campaignId}::uuid`);
       }
       pressureSources.set(fixture,pressure);
     }
@@ -20744,6 +20750,8 @@ describe("subsonic through precise priority", () => {
         max_active_polar_promises,auth_token_hash,credential_version,last_heartbeat_at,metadata)
         VALUES(${solverId}::uuid,${solverId},'steady spare journey',96,${budget},96,${"d".repeat(64)},1,clock_timestamp(),${JSON.stringify(metadata)}::jsonb)`);
       let available=96;
+      const [parent]=await connection.execute(sql`SELECT status FROM sim_campaigns WHERE id=${fixture.campaignId}::uuid`);
+      await connection.execute(sql`UPDATE sim_campaigns SET status='paused' WHERE id=${fixture.campaignId}::uuid`);
       for (const source of pressure?.slice(0,free===1 ? 3 : 2) ?? []) {
         await connection.execute(sql`UPDATE sim_campaigns SET status='active' WHERE id=${source.fixture.campaignId}::uuid`);
         const leases = await claimProgressiveCfdBatch(connection, { owner:'vacancy live reservation fixture',leaseSeconds: 120,
@@ -20756,6 +20764,7 @@ describe("subsonic through precise priority", () => {
         await connection.execute(sql`UPDATE sim_campaigns SET status='paused' WHERE id=${source.fixture.campaignId}::uuid`);
         available-=source.slots;
       }
+      await connection.execute(sql`UPDATE sim_campaigns SET status=${parent!.status} WHERE id=${fixture.campaignId}::uuid`);
       await run(connection, solverId);
     });
   }
