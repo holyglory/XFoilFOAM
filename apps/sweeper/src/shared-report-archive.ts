@@ -1,6 +1,7 @@
 import { currentProgressiveReportReadTimeoutMs } from "@aerodb/db/progressive-report-reader";
 import { Readable, addAbortSignal } from "node:stream";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { gzipSync, gunzipSync, createGunzip } from "node:zlib";
 import { createHash } from "node:crypto";
 import {
@@ -9,6 +10,7 @@ import {
   reportJsonObject,
   reportTextIdentity,
   splitProgressiveReportText,
+  type ProgressiveReportArchiveEntry,
   type ProgressiveReportArchiveReadIdentity,
   type ReportJson,
 } from "@aerodb/db/progressive-report-archive";
@@ -61,6 +63,12 @@ export interface SharedReportManifest extends SharedReportOwner {
 export interface SharedReportInput extends SharedReportMember {
   resultSize?: number;
   loadResult?: () => Promise<string>;
+}
+export interface SharedReportMemberExpectation {
+  sequence: number;
+  signature: string;
+  reportSha256: string;
+  reportByteSize: number;
 }
 
 interface RestoredResult {
@@ -138,12 +146,6 @@ function verifyManifest(s: ReportObjectReader, value: SharedReportManifest) {
   }
 }
 
-// Keep one decoded scientific generation per storage client. Every reuse still
-// requires a successful fresh pinned media GET with the same compressed bytes.
-const lastResult = new WeakMap<
-  ReportObjectReader,
-  { pin: string; value: RestoredResult }
->();
 async function resultText(
   s: ReportObjectReader,
   hash: string,
@@ -154,19 +156,6 @@ async function resultText(
   const packed = await s.read(r.pin, limit + 65536, signal);
   if (packed.length !== r.pin.size || sha256(packed) !== r.pin.sha256)
     throw new Error("Shared result compressed proof changed");
-  const identity = JSON.stringify([
-    s.bucket,
-    r.pin.key,
-    r.pin.generation,
-    r.pin.sha256,
-    r.pin.size,
-    r.pin.crc32c,
-    hash,
-    r.rawSize,
-  ]);
-  const previous = lastResult.get(s);
-  if (previous?.pin === identity) return previous.value;
-  lastResult.delete(s);
   const text = gunzip(packed, r.rawSize);
   if (Buffer.byteLength(text) !== r.rawSize || sha256(text) !== hash)
     throw new Error("Shared scientific result failed raw-byte verification");
@@ -179,7 +168,6 @@ async function resultText(
     executionId: parsed.job_id,
     canonical: canonicalReportJson(parsed),
   };
-  lastResult.set(s, { pin: identity, value });
   return value;
 }
 
@@ -294,7 +282,7 @@ export function readSharedReport(
   return withSharedReadDeadline(signal, async bounded => (await readPinnedSharedReport(store, id, bounded)).text);
 }
 
-async function selectSharedMember(
+async function selectSharedManifest(
   store: ReportObjectReader,
   id: ProgressiveReportArchiveReadIdentity,
   signal: AbortSignal,
@@ -349,6 +337,15 @@ async function selectSharedMember(
       manifest.members.at(-1)!.sequence !== id.lastSequence)
   )
     throw new Error("Shared report page range changed");
+  return { manifest, cache };
+}
+
+async function selectSharedMember(
+  store: ReportObjectReader,
+  id: ProgressiveReportArchiveReadIdentity,
+  signal: AbortSignal,
+) {
+  const { manifest, cache } = await selectSharedManifest(store, id, signal);
   const m = manifest.members.find((x) => x.sequence === id.sequence);
   if (
     !m ||
@@ -387,6 +384,74 @@ export function readOwnedSharedReport(
   store: ReportObjectReader, id: ProgressiveReportArchiveReadIdentity, owner: SharedReportOwner, signal?: AbortSignal,
 ) {
   return withSharedReadDeadline(signal, bounded => readPinnedSharedReport(store, id, bounded, owner));
+}
+
+const MAX_SHARED_RESULT_CACHE_ENTRIES = 128;
+const MAX_SHARED_RESULT_CACHE_BYTES = 64 * 1024 ** 2;
+const SHARED_REPORT_VISITOR_YIELD_EVERY = 16;
+
+/** Read one complete pinned shared root. The expected catalog is supplied by
+ * PostgreSQL so every manifest member is compared before any report is used. */
+export async function visitSharedReport(
+  store: ReportObjectReader,
+  id: ProgressiveReportArchiveReadIdentity,
+  owner: SharedReportOwner,
+  expected: readonly SharedReportMemberExpectation[],
+  visit: (entry: ProgressiveReportArchiveEntry) => void,
+  signal: AbortSignal,
+) {
+  return pageReads.run({}, async () => {
+    const { manifest } = await selectSharedManifest(store, id, signal);
+    if (manifest.solverId !== owner.solverId || manifest.promiseId !== owner.promiseId ||
+        manifest.assignmentSignature !== owner.assignmentSignature)
+      throw new Error("Shared report belongs to another registered dispatch");
+    if (expected.length !== manifest.members.length)
+      throw new Error("Shared report manifest member count changed");
+    const catalog = new Map<number, SharedReportMemberExpectation>();
+    for (const member of expected) {
+      if (!Number.isSafeInteger(member.sequence) || member.sequence < 1 ||
+          !hashPattern.test(member.signature) || !hashPattern.test(member.reportSha256) ||
+          !goodSize(member.reportByteSize, limit) || catalog.has(member.sequence))
+        throw new Error("Shared report expected member catalog is invalid");
+      catalog.set(member.sequence, member);
+    }
+    const results = new Map<string, RestoredResult>();
+    let resultBytes = 0;
+    for (const [index, member] of manifest.members.entries()) {
+      signal.throwIfAborted();
+      const expectedMember = catalog.get(member.sequence);
+      if (!expectedMember || expectedMember.signature !== member.signature ||
+          expectedMember.reportSha256 !== member.reportSha256 ||
+          expectedMember.reportByteSize !== member.reportByteSize)
+        throw new Error("Shared report manifest differs from its SQL member catalog");
+      let restored: RestoredResult | undefined;
+      if (member.resultHash) {
+        restored = results.get(member.resultHash);
+        if (!restored) {
+          const result = manifest.results[member.resultHash]!;
+          restored = await resultText(store, member.resultHash, result, signal);
+          if (results.size < MAX_SHARED_RESULT_CACHE_ENTRIES &&
+              resultBytes + result.rawSize <= MAX_SHARED_RESULT_CACHE_BYTES) {
+            results.set(member.resultHash, restored);
+            resultBytes += result.rawSize;
+          }
+        }
+      }
+      signal.throwIfAborted();
+      const reportText = restore(manifest, member, restored);
+      signal.throwIfAborted();
+      visit({
+        sourceKind: "remote",
+        kind: "report",
+        executionId: manifest.executionId,
+        sequence: member.sequence,
+        contentSignature: member.signature,
+        reportText,
+      });
+      if ((index + 1) % SHARED_REPORT_VISITOR_YIELD_EVERY === 0)
+        await yieldImmediate(undefined, { signal });
+    }
+  });
 }
 
 /** A previously issued polar/raw receipt already proves the exact point.

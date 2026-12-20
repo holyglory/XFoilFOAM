@@ -21,6 +21,7 @@ import {
 } from "@aerodb/db/progressive-report-archive";
 import {
   readProgressiveReport,
+  visitInstalledRemoteSharedResult,
   visitInstalledRemoteJsonl,
 } from "@aerodb/db/progressive-report-reader";
 import {
@@ -358,7 +359,16 @@ async function readRoot(
     observe(projected, checked.report, m.signature, true, envelope);
     wanted.delete(m.sequence);
   };
-  if (await visitInstalledRemoteJsonl(rootPin, owner, inspect)) {
+  const expected = members.map((row) => ({
+    sequence: Number(row.sequence),
+    signature: String(row.content_signature),
+    reportSha256: String(row.report_sha256),
+    reportByteSize: Number(row.report_byte_size),
+  }));
+  if (await visitInstalledRemoteSharedResult(rootPin, owner, expected, inspect)) {
+    if (wanted.size)
+      throw new Error("Promotion archive omitted registered report members");
+  } else if (await visitInstalledRemoteJsonl(rootPin, owner, inspect)) {
     if (wanted.size)
       throw new Error("Promotion archive omitted registered report members");
   } else

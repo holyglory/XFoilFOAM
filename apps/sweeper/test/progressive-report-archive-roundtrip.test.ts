@@ -90,6 +90,114 @@ it("restores exact PG results across shared pages including unknown, wide and nu
   expect(reportJsonObject(parseReportJson(raws[0])).unknown).toBeDefined();
 });
 
+it("visits a shared promotion root with bounded alternating result reads and exact catalog checks", async () => {
+  const { memoryReportObjects } = await import("./shared-report-object-fixture");
+  const { readSharedReport, visitSharedReport, withSharedReportPageReads, writeSharedReportPage, SHARED_REPORT_FORMAT } =
+    await import("../src/shared-report-archive");
+  const { canonicalReportJson, splitProgressiveReportText, reportTextIdentity } = await import("@aerodb/db/progressive-report-archive");
+  const { retainedReportInventory } = await import("@aerodb/db/retained-solver-reports");
+  const { files, store } = memoryReportObjects();
+  const owner = { executionId:randomUUID(), promiseId:randomUUID(), solverId:randomUUID(), assignmentSignature:"5".repeat(64) };
+  const full = (sequence:number, result:string) =>
+    `{"sequence":${sequence},"result":${result},"status":{"state":"running"},"stopProof":null,"promiseId":"${owner.promiseId}","solverId":"${owner.solverId}","executionId":"${owner.executionId}","assignmentSignature":"${owner.assignmentSignature}"}`;
+  const source = (text:string,sequence:number) => {
+    const cut = splitProgressiveReportText(text);
+    const signature = reportTextIdentity(canonicalReportJson(cut.report)).sha256;
+    const inventory = retainedReportInventory(cut.report,signature);
+    const body = reportTextIdentity(text);
+    return {
+      sequence,signature,reportSha256:body.sha256,reportByteSize:body.byteSize,
+      prefix:cut.prefix,suffix:cut.suffix,
+      resultHash:cut.result ? reportTextIdentity(cut.result).sha256 : null,
+      resultSize:cut.result ? Buffer.byteLength(cut.result) : undefined,
+      loadResult:async () => cut.result!,sourceCount:inventory.sourceCount,
+      inventorySignature:inventory.signature,
+      sourceListSha256:reportTextIdentity(canonicalReportJson(inventory.sources)).sha256,
+    };
+  };
+  const resultA = '{"job_id":"' + owner.executionId + '","polars":[]}';
+  const resultB = '{"job_id":"' + owner.executionId + '","polars":[],"marker":1}';
+  const raws = [full(1,resultA),full(2,resultB),full(3,resultA),full(4,"null")];
+  const members = raws.map((text,index) => source(text,index+1));
+  const copy = await writeSharedReportPage(store,owner,members);
+  const root = {
+    sourceKind:"remote" as const,memberKind:"report" as const,executionId:owner.executionId,
+    sequence:members[0].sequence,signature:members[0].signature,
+    reportSha256:members[0].reportSha256,reportByteSize:members[0].reportByteSize,
+    bucket:store.bucket,objectKey:copy.pin.key,generation:copy.pin.generation,
+    storedSha256:copy.pin.sha256,storedByteSize:copy.pin.size,crc32c:copy.pin.crc32c,
+    mimeType:"application/gzip",compression:"gzip",archiveFormat:SHARED_REPORT_FORMAT,
+    memberCount:members.length,firstSequence:1,lastSequence:members.length,
+  };
+  const expected = members.map(({sequence,signature,reportSha256,reportByteSize}) =>
+    ({sequence,signature,reportSha256,reportByteSize}));
+  let reads = 0;
+  const counted = {...store,read:async (pin:Parameters<typeof store.read>[0], limit:number, signal?:AbortSignal) => {
+    reads++;
+    return store.read(pin,limit,signal);
+  }};
+  const visited:string[] = [];
+  const visitorStarted = performance.now();
+  await visitSharedReport(counted,root,owner,expected,entry => visited.push(entry.reportText),AbortSignal.timeout(5000));
+  const visitorMs = performance.now() - visitorStarted;
+  expect(visited).toEqual(raws);
+  expect(reads).toBe(3); // one manifest plus the two alternating scientific results
+
+  let ordinaryReads = 0;
+  const ordinary = {...store,read:async (pin:Parameters<typeof store.read>[0], limit:number, signal?:AbortSignal) => {
+    ordinaryReads++;
+    return store.read(pin,limit,signal);
+  }};
+  const ordinaryStarted = performance.now();
+  await withSharedReportPageReads(async () => {
+    for (const member of members) await readSharedReport(ordinary,{...root,sequence:member.sequence,
+      signature:member.signature,reportSha256:member.reportSha256,reportByteSize:member.reportByteSize});
+  });
+  const ordinaryMs = performance.now() - ordinaryStarted;
+  expect(ordinaryReads).toBeGreaterThan(reads);
+  console.info("Shared promotion root read comparison", JSON.stringify({
+    visitorMs:Math.round(visitorMs),ordinaryMs:Math.round(ordinaryMs),visitorObjectReads:reads,ordinaryObjectReads:ordinaryReads,
+  }));
+  await expect(visitSharedReport(counted,root,{...owner,promiseId:randomUUID()},expected,() => {},AbortSignal.timeout(5000)))
+    .rejects.toThrow("another registered dispatch");
+  await expect(visitSharedReport(counted,root,owner,expected.map((member,index) => index===1
+    ? {...member,signature:"6".repeat(64)} : member),() => {},AbortSignal.timeout(5000)))
+    .rejects.toThrow("SQL member catalog");
+  const cancelled = new AbortController();
+  const afterCancel:string[] = [];
+  await expect(visitSharedReport(counted,root,owner,expected,entry => {
+    afterCancel.push(entry.reportText);
+    cancelled.abort();
+  },cancelled.signal)).rejects.toThrow();
+  expect(afterCancel).toHaveLength(1);
+});
+
+it("bounds a shared visitor adapter that ignores the abort signal", async () => {
+  const { installProgressiveReportArchiveReader, visitInstalledRemoteSharedResult } =
+    await import("@aerodb/db/progressive-report-reader");
+  const owner = { executionId:randomUUID(), promiseId:randomUUID(), solverId:randomUUID(), assignmentSignature:"7".repeat(64) };
+  const root = {
+    sourceKind:"remote" as const,memberKind:"report" as const,archiveFormat:"shared-result-v1",
+    executionId:owner.executionId,sequence:1,signature:"8".repeat(64),reportSha256:"9".repeat(64),reportByteSize:1,
+    bucket:"ignored-abort",objectKey:"manifest",generation:"1",storedSha256:"a".repeat(64),storedByteSize:1,
+    crc32c:"AAAAAA==",mimeType:"application/gzip",compression:"gzip",memberCount:1,firstSequence:1,lastSequence:1,
+  };
+  let called = false;
+  installProgressiveReportArchiveReader({
+    read:async () => "",
+    visitRemoteSharedResult:async (_root,_owner,_expected,_visit,signal) => {
+      signal.addEventListener("abort",() => { called = true; },{ once:true });
+      await new Promise<void>(() => {});
+    },
+  },{ timeoutMs:10 });
+  try {
+    await expect(visitInstalledRemoteSharedResult(root,owner,[],() => {})).rejects.toThrow();
+    expect(called).toBe(true);
+  } finally {
+    installProgressiveReportArchiveReader(null);
+  }
+});
+
 const temporaryDirectories: string[] = [];
 
 it("checks each cancelled report's signature and point inventory even when the PG result repeats", async () => {
