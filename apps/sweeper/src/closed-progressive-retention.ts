@@ -3645,12 +3645,14 @@ export async function lockClosedWorkingFileReverification(tx: DB) {
  * remote generation, then atomically register only a separate read receipt.
  * This operation grants no unlink, retirement, continuation or CFD acceptance. */
 export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgressiveBackend,
-  job: string, expected: {plan:string;epochId:string;campaignId:string}, signal: AbortSignal,
+  job: string, expected: {plan:string;epochId:string;campaignId?:string}, signal: AbortSignal,
   preview = false, timeoutMs = 4500,
 ) {
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver" || !uuid.test(job) ||
-      !uuid.test(expected.epochId) || !uuid.test(expected.campaignId) || !isSha256(expected.plan) ||
+      !uuid.test(expected.epochId) ||
+      (expected.campaignId !== undefined && !uuid.test(expected.campaignId)) ||
+      !isSha256(expected.plan) ||
       !engine.restoreArchive || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000)
     throw Error("Invalid completed working-file re-verification scope");
   signal = AbortSignal.any([signal,AbortSignal.timeout(20 * 60_000)]);
@@ -3731,7 +3733,12 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
       !same(native.nativeOwner,replay.plan.nativeOwner) || !same(native.workingPaths,replay.plan.workingPaths) ||
       native.workingFilesSha256 !== replay.plan.workingFilesSha256)
     throw Error("Native completed working-file owner or inventory changed during restore");
-  const afterHub = await affirmClosedWorkingFileEpoch(db,job,expected,signal);
+  const afterHub = await affirmClosedWorkingFileEpoch(
+    db,
+    job,
+    {epochId: expected.epochId, campaignId: beforeHub.campaignId},
+    signal,
+  );
   const hubIdentity = ({checkedAt: _at,...identity}: typeof beforeHub) => identity;
   if (!same(hubIdentity(beforeHub),hubIdentity(afterHub)))
     throw Error("Registered current epoch changed during working-file restore");
