@@ -1103,6 +1103,45 @@ def covered_strip_job(tmp_path, monkeypatch):
     yield TestClient(api_main.create_app()), job_id, root, case, media, snapshot
 
 
+@pytest.fixture
+def strip_archive_scratch(monkeypatch):
+    """Select real verification scratch for the six governed full-strip cases."""
+    from contextlib import contextmanager
+    import importlib.util
+    import os
+    import stat
+    import tempfile
+    from types import SimpleNamespace
+
+    from airfoilfoam import retention
+
+    if "DEVCOORDINATOR_RUN_ID" not in os.environ:
+        return  # Keep the ordinary tempfile location outside Coordinator.
+    assert os.environ["DEVCOORDINATOR_RUN_ID"] and os.environ.get("DEVCOORDINATOR_DIAGNOSTICS_DIR")
+    driver = Path(__file__).resolve().parents[1] / "scripts/dev/run-test-scratch.py"
+    spec = importlib.util.spec_from_file_location("strip_test_scratch", driver)
+    assert spec and spec.loader
+    scratch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scratch)
+    parent = scratch.scratch_parent(os.environ, tmpfs_fallback=True)
+
+    @contextmanager
+    def verification_directory(*, prefix):
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=parent) as name:
+            path = Path(name)
+            owned = path.lstat()
+            assert stat.S_ISDIR(owned.st_mode) and owned.st_uid == os.geteuid()
+            assert stat.S_IMODE(owned.st_mode) == 0o700
+            assert scratch.has_archive_reserve(path) and not scratch.has_default_acl(path)
+            yield name
+        assert not path.exists()
+
+    # Scope only retention's manifest workspace. The extractor still measures
+    # actual free space and authenticates the real archive on both requests.
+    monkeypatch.setattr(retention, "tempfile", SimpleNamespace(TemporaryDirectory=verification_directory))
+
+
+@pytest.mark.usefixtures("strip_archive_scratch")
 @pytest.mark.parametrize("route", ["strip", "strip-covered-v1"])
 @pytest.mark.parametrize("uncovered_path", ["7/U", "processor0/141/U", "transient_a13/0.1/U"])
 def test_covered_strip_api_refuses_before_mutation_then_retries_same_job(covered_strip_job, route, uncovered_path):
