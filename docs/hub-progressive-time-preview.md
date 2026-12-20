@@ -1,0 +1,102 @@
+# HUB progressive archived time-file preview
+
+This source tool previews one explicit job:
+`5754e2ff-fcfd-4e93-95df-f3346d90ddcb`. It has no apply, deletion, upload,
+database update, strip marker or automatic scheduler integration. It does not
+authorize a later removal. Ordinary stored results and their classifications
+remain intact, including failed queued-source attempts and gap units.
+
+The operator must use the reviewed source checkout and the existing HUB
+database environment. Invoke from that checkout, supplying the exact existing
+HUB worker container whose mounted job volume is being inspected:
+
+```sh
+corepack pnpm --filter @aerodb/sweeper exec tsx src/hub-progressive-time-preview-cli.ts \
+  --job 5754e2ff-fcfd-4e93-95df-f3346d90ddcb \
+  --worker-container EXISTING_HUB_WORKER_CONTAINER
+```
+
+The CLI uses the ordinary configured database connection and Docker execs a
+reviewed Python source program into that worker. It neither installs source
+nor rebuilds/restarts the engine. Existing worker settings and Application
+Default Credentials select its configured evidence bucket; no credential is
+accepted on the command line or included in results. Keep the output private:
+it contains native relative paths and archive/result identities.
+
+## Proof and bounds
+
+The database connection defaults to read-only. Each short repeatable-read
+preflight has a five-second statement deadline, 500 ms lock deadline and JIT
+disabled. The one job is located by primary key, then its eight attempts and
+exact current archive owners are read through job/unit/attempt indexes. Each
+archive member uses a parameterized artifact primary-key lookup. The actual
+blob verification timestamp is `"verifiedAt"`.
+
+Required ownership includes the complete recorded execution/request membership,
+failed finished attempts, exact evidence/result-attempt links, terminal complete
+history, unleased gap units, recorded namespace stop proof and local HUB role.
+Pending work alone is permitted. A spent numerical recovery plan is permitted
+using the ordinary admission consumption proof, including its material/no-start
+exceptions. Unspent recovery, remaining ordinary/completion authority, any
+checkpoint extension, pending review, publication/reviewed retry history,
+media/render/repair consumers and exact continuation references cause refusal.
+The initial pilot conservatively holds historical extension/publication/reviewed
+retry records rather than guessing that they are spent.
+
+The native program opens the existing `.execute.lock` read-only and takes the
+same nonblocking flock as engine execution. A missing, busy or unsafe lock
+refuses the preview. It creates no job-side lock, marker, receipt or history.
+It requires terminal native request/status/result ownership and exact local
+manifest/pointer bytes. The engine lock stays held through fresh GCS readback,
+file measurements and acknowledgement of a second matching database snapshot.
+No database transaction or table/row lock spans the cloud work.
+
+For all eight archives, existing authenticated tooling freshly downloads the
+exact bucket/key/generation, checks compressed bytes/CRC and full tar digest,
+and verifies every included manifest member through EOF. The complete member
+set must match the database's path/size/hash inventory. The source engine bundle
+is separately bound to its blob and result attempt; the manifest is an archive
+member. Neither is confused with the other.
+
+Only positive numeric `time_directories/<time>/<field>` members mapped to their
+exact recorded `cases/<case>/transient_aN/<time>/<field>` source are considered.
+Each regular, singly linked local file must match original size/hash and contain
+a native OpenFOAM field header. Processor paths, frames, bookkeeping, nested
+uniform metadata, zero-time initialization and all unarchived files stay outside
+the inventory. Symlinks and identity changes refuse verification. Allocated
+bytes are measured as `st_blocks * 512`, separately from logical bytes. All
+selected files and metadata are checked again before the native lock is released.
+
+There is one sequential archive verification lane, a 15-minute whole-preview
+deadline, at most eight archives and 20,000 members per archive. Temporary
+verification downloads use private scratch and are cleaned up normally; job,
+database and GCS objects are read-only. Nothing is decompressed into the job or
+shared hydration cache. An abort, lost parent, refusal or error releases the
+native lock. Output contains bounded error classes/codes, never raw provider
+stderr or credential diagnostics.
+
+The returned scope and inventory SHA-256 values bind exact database owners,
+archive generations, mapped file bytes, inodes, timestamps and measured blocks.
+They omit observation clocks and scratch paths so an unchanged second preview
+has the same digests. Both success and refusal remain non-authorizing.
+
+## Operator review and later activation
+
+The audited job has roughly 4,501 MB in time files; the measured candidate total
+may be lower. Its approximately 3,285 MB of processor files are uncovered and
+must remain. Archive member counts and the 8.36 GB directory total do not prove
+that the whole directory can be reclaimed.
+
+Review the returned per-file inventory and exact byte total. Exercise original
+attempt/report readers and a fresh independent restore against the retained
+GCS generations. A future apply path requires a separate reviewed change and
+explicit authorization: exact file-reader/reference isolation, continuation and
+admission fencing, fresh revalidation, interruption behavior and post-removal
+original-reader proof must be established before deleting any file. This
+read-only preview supplies no release token for that future operation.
+
+The nearest governed regression is `closed-progressive-retention`, selecting
+`types` and `retention`. Its existing migrated-PostgreSQL/native journey covers
+the new preview with a local authenticated GCS transport fixture. Live bucket
+performance, actual field-file allocation and operator reader observations
+remain production-owner verification.
