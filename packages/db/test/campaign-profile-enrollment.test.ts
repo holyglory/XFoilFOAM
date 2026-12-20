@@ -22568,13 +22568,35 @@ describe("subsonic through precise priority", () => {
       const batch = await claimProgressiveCfdBatch(capture(connection), { ...fixture.options, maximumUnits: 1 });
       expect(batch[0]!.workId).not.toBe(fixture.near.id);
     });
-    // Dedicated capture below also checks that the traversal remains directly
-    // usable by the pending target index rather than an aggregate over units.
-    const plans = await completionQuery(connection => connection.execute(sql`EXPLAIN (FORMAT JSON) SELECT id,target_id FROM progressive_work
-      WHERE generation_id=${fixture.generationId}::uuid AND stage=3 AND state='pending'
-        AND target_id > ${firstWindow[firstWindow.length - 1]!.target_id}
-      ORDER BY target_id,id LIMIT ${PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT}`));
-    expect(JSON.stringify(plans)).toMatch(/progressive_work_pending_target_idx|Index Scan|Index Only Scan/);
+    const traversal = sql`SELECT work.id, work.target_id FROM progressive_work work
+      WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=3 AND work.state='pending'
+        AND work.target_id > ${firstWindow[firstWindow.length - 1]!.target_id}
+      ORDER BY work.target_id, work.id LIMIT ${PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT}`;
+    expect(await completionQuery(connection => connection.execute(traversal))).toEqual(
+      pendingScopes.slice(firstWindow.length, firstWindow.length + PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT),
+    );
+    // A sequential scan can legitimately win for 198 scopes. Measure the same
+    // range at campaign size with the migrated indexes and normal planner costs.
+    // Only pending scheduling keys are staged, and only inside this rollback.
+    await completionRollback(async connection => {
+      await connection.execute(sql`CREATE TEMP TABLE progressive_work
+        (LIKE public.progressive_work INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES) ON COMMIT DROP`);
+      await connection.execute(sql`SET LOCAL search_path=pg_temp,public`);
+      await connection.execute(sql`INSERT INTO pg_temp.progressive_work(generation_id,target_id,stage)
+        SELECT ${fixture.generationId}::uuid, encode(sha256(convert_to(n::text,'UTF8')),'hex'), 3
+        FROM generate_series(1,32380) n`);
+      await connection.execute(sql`ANALYZE pg_temp.progressive_work`);
+      const plans = await connection.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${traversal}`);
+      expect(JSON.stringify(plans)).toMatch(/progressive_work_pending_target_idx|Index Scan|Index Only Scan/);
+      const plan = (plans[0]!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
+      expect(plan).toMatchObject({
+        "Node Type": "Limit", "Actual Rows": PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT, "Temp Written Blocks": 0,
+        Plans: [{
+          "Node Type": expect.stringMatching(/^Index (Only )?Scan$/), "Relation Name": "progressive_work",
+          "Index Cond": expect.stringContaining("target_id >"), "Actual Rows": PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT,
+        }],
+      });
+    });
     const first = await boundedClaim(1);
     expect(first[0]!.workId).not.toBe(fixture.near.id);
     expect((await completionCursor(fixture.campaignId))[0]!.precise_completion_cursor).toMatchObject({
