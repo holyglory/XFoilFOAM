@@ -79,6 +79,30 @@ def obsolete_attempt_database(request):
         assert sql("SELECT current_database()||'|'||shobj_description(oid,'pg_database') "
                    "FROM pg_database WHERE datname=current_database() AND pg_get_userbyid(datdba)=current_user") == \
             os.environ['PGDATABASE'] + '|' + prepared, 'native fixture preparation receipt differs'
+        # The adoption guard intentionally inspects every backend in this
+        # coordinator-owned disposable database. Disable autovacuum on its
+        # ordinary public tables before fixture writes so an ordinary-table
+        # worker cannot look like an unrelated old application transaction.
+        # System catalogs remain under PostgreSQL's anti-wraparound policy; the
+        # freshly cloned database keeps that XID age far below the fence. The
+        # old-transaction regression still opens an explicit repeatable-read
+        # session and exercises the real guard.
+        sql("""DO $$
+          DECLARE relation_ record;
+          BEGIN
+            FOR relation_ IN
+              SELECT n.nspname, c.relname
+              FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+              WHERE n.nspname='public' AND c.relkind='r'
+            LOOP
+              EXECUTE format('ALTER TABLE %I.%I SET (autovacuum_enabled=false, toast.autovacuum_enabled=false)',
+                             relation_.nspname, relation_.relname);
+            END LOOP;
+          END $$;""")
+        assert sql("""SELECT count(*)::text FROM pg_class c
+          JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='public' AND c.relkind='r'
+            AND NOT ('autovacuum_enabled=false'=ANY(coalesce(c.reloptions,ARRAY[]::text[])))""") == "0"
     else:
         for action in ("migrate", "seed"):
             run = subprocess.run(["corepack", "pnpm", "--filter", "@aerodb/db", action], cwd=root,
@@ -13406,6 +13430,41 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
         keep = _write(volume / "jobs/unrelated/keep", b"unrelated current solver files")
         active, pids, observers = {}, {}, []
         events = []
+
+        # If adoption ever refuses readiness, retain a bounded, fresh
+        # pg_stat_activity inventory before re-raising the original failure.
+        # This is diagnostic only: it does not change the readiness predicate,
+        # transaction state, or any of the old-snapshot assertions.
+        adopted = op["_adopt_fence"]
+
+        @contextlib.contextmanager
+        def adoption_diagnostic(query, role, plan, ids):
+            try:
+                with adopted(query, role, plan, ids):
+                    yield
+            except BaseException:
+                try:
+                    query("SELECT pg_stat_clear_snapshot()")
+                    blockers = query("""SELECT a.pid::text||'|'||coalesce(a.backend_type,'')||'|'||
+                          coalesce(a.state,'')||'|'||coalesce(a.xact_start::text,'')||'|'||
+                          coalesce(a.backend_xid::text,'')||'|'||coalesce(a.backend_xmin::text,'')||'|'||
+                          coalesce(age(a.backend_xmin)::text,'')||'|'||age(f.publication_xid)::text
+                        FROM pg_stat_activity a CROSS JOIN retired_fast_v2_scratch_fence f
+                        WHERE a.datname=current_database() AND a.pid<>pg_backend_pid()
+                          AND (a.backend_type LIKE 'autovacuum%'
+                            OR a.backend_xid IS NOT NULL
+                            OR (a.backend_xmin IS NOT NULL AND age(a.backend_xmin)>=age(f.publication_xid)))
+                        ORDER BY a.pid LIMIT 32""")
+                    print("fast-v2-adoption-diagnostic " + json.dumps({
+                        "role": role, "blockers": blockers,
+                    }, sort_keys=True), flush=True)
+                except BaseException as diagnostic_error:
+                    print("fast-v2-adoption-diagnostic " + json.dumps({
+                        "role": role, "diagnosticError": type(diagnostic_error).__name__,
+                    }, sort_keys=True), flush=True)
+                raise
+
+        monkeypatch.setitem(op, "_adopt_fence", adoption_diagnostic)
 
         @contextlib.contextmanager
         def database(is_hub):
