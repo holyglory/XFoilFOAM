@@ -148,6 +148,7 @@ import {
 import { acquireProgressiveAdmissionLock } from "../src/progressive-admission-lock";
 import { requeueProgressiveCompletionRetries } from "../src/progressive-completion-retry";
 import { recoverProgressiveFastNoStartGaps } from "../src/progressive-fast-no-start-gap-recovery";
+import { settleProgressiveFastExhaustedClaims } from "../src/progressive-fast-exhausted-claims";
 import { recoverTargetedDiagnosticRetries } from "../src/progressive-targeted-diagnostic-recovery";
 import { processDiagnosticRetryReviews } from "../src/progressive-diagnostic-retry-reviews";
 import { TargetedDiagnosticRecoveryRefused } from "../src/progressive-targeted-diagnostic-state";
@@ -12168,6 +12169,7 @@ describe("bounded progressive numerical recovery", () => {
     materialAngles: number[],
     hardAngles: number[] = [],
     activeSeconds = 7,
+    originalSweep = false,
   ) {
     const executionId = envelope.scope.executionId;
     const result = progressiveRemoteEvidenceResult(envelope);
@@ -12178,7 +12180,8 @@ describe("bounded progressive numerical recovery", () => {
     polar.reynolds = Number((revision.snapshot as SimulationSetupSnapshot).derived.reynolds);
     const base = polar.attempts![0];
     polar.points = [];
-    polar.attempts = envelope.scope.units.map(unit => ({
+    const attempted = originalSweep ? envelope.scope.units.filter(unit => unit.alpha===0) : envelope.scope.units;
+    polar.attempts = attempted.map(unit => ({
       ...base, aoa_deg: unit.alpha, case_slug: `mixed-material-${unit.alpha}`,
       fidelity: "rans" as const, cl: null, cd: null, cm: null,
       converged: false, unsteady: false, evidence_artifacts: [],
@@ -12187,14 +12190,16 @@ describe("bounded progressive numerical recovery", () => {
         : hardAngles.includes(unit.alpha) ? "hard_solver" as const : "infrastructure" as const,
       solver_active_seconds: activeSeconds,
     }));
+    if (originalSweep) polar.rans_precalc_promotion = { trigger_aoa_deg:0,failure_disposition:"hard_solver",
+      attempted_aoas:[0],intentionally_omitted_aoas:envelope.scope.units.filter(unit => unit.alpha!==0).map(unit => unit.alpha) };
     const earlier: ProgressiveRemoteReport = {
       version: 1, solverId: envelope.solverId, promiseId: envelope.promiseId,
       executionId, assignmentSignature: envelope.contentSignature, sequence: 1,
       status: { job_id: executionId, state: "running", engine: result.engine,
-        completed_cases: envelope.scope.units.length, total_cases: envelope.scope.units.length,
+        completed_cases: attempted.length, total_cases: envelope.scope.units.length,
         solver_budget_progress: { version: 1, job_id: executionId, observed_at: new Date().toISOString(),
           cases: envelope.scope.units.map(unit => ({ chord: polar.chord, speed: polar.speed,
-            aoa_deg: unit.alpha, solver_active_seconds: activeSeconds, limit_seconds: unit.activeBudgetSeconds,
+            aoa_deg: unit.alpha, solver_active_seconds: attempted.some(row => row.unitId===unit.unitId) ? activeSeconds : 0, limit_seconds: unit.activeBudgetSeconds,
             solver_running: false })) } },
       result, stopProof: null,
     };
@@ -12210,7 +12215,7 @@ describe("bounded progressive numerical recovery", () => {
         .toMatchObject({ kind: "applied", sequence: report.sequence });
     }
     const receipts = await issueProgressiveRemoteDiagnosticReceipts(db, executionId);
-    expect(receipts).toHaveLength(envelope.scope.units.length);
+    expect(receipts).toHaveLength(attempted.length);
     for (const source of progressiveReportedPointSources(earlier.result!)) {
       const receipt = receipts.find(receipt => receipt.pointContentSignature === source.contentSignature)!;
       expect(receipt).toMatchObject({ version: materialAngles.includes(source.point.aoa_deg) ? 1 : 2,
@@ -12221,7 +12226,7 @@ describe("bounded progressive numerical recovery", () => {
     expect(await settleProgressiveRemoteJob(db, executionId)).toMatchObject({ kind: "settled" });
     expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${executionId}::uuid`)).toEqual([]);
     expect(await db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}::uuid`))
-      .toEqual(envelope.scope.units.map(() => ({ active_seconds: activeSeconds })));
+      .toEqual(envelope.scope.units.map(unit => ({ active_seconds: attempted.some(row => row.unitId===unit.unitId) ? activeSeconds : 0 })));
     return { earlier, final, receipts };
   }
 
@@ -12988,6 +12993,229 @@ describe("bounded progressive numerical recovery", () => {
         .where(eq(sweeperState.id, 1));
     }
   }
+
+  async function withExhaustedClaims(
+    kind: "needs_urans" | "hard_solver" | "original_sweep" | "remote_targeted" | "remote_sweep",
+    verify: (fixture: Awaited<ReturnType<typeof cfdEvidenceFixture>>, jobs: string[]) => Promise<void>,
+  ) {
+    const angles = kind==="original_sweep" || kind==="remote_sweep" ? [0,2] : [9];
+    await withFreshDiagnosticExecution(32.971 + (sequence+1)/10000,angles,async (envelope,fixture) => {
+      await db.update(simJobs).set({ engineJobId:fixture.engineJobId,status:"running" }).where(eq(simJobs.id,fixture.composed.jobId));
+      if (kind==="remote_targeted" || kind==="remote_sweep") {
+        await signedMaterialDiagnostics(envelope,[],kind==="remote_sweep" ? [0] : [9],45,kind==="remote_sweep");
+        if (kind==="remote_targeted") {
+          expect(await requeueProgressiveCompletionRetries(db,{ campaignId:fixture.campaignId,
+            unitIds:fixture.leases.map(row => row.id),expectedCount:fixture.leases.length })).toEqual({ requeued:fixture.leases.length });
+          const preview = await recoverTargetedDiagnosticRetries(db,{ simJobId:fixture.composed.jobId,mode:"dry-run" });
+          expect(preview.eligible).toBe(fixture.leases.length);
+          await recoverTargetedDiagnosticRetries(db,{ simJobId:fixture.composed.jobId,mode:"apply",expectedSignature:preview.scopeSignature });
+        }
+      } else {
+      const ids: string[] = [];
+      for (const alpha of kind==="original_sweep" ? [0] : angles) {
+        const id = await fixture.save(45,"rans",alpha,{ failure_disposition:kind==="needs_urans" ? "none" : "hard_solver" });
+        if (kind==="needs_urans") {
+          await db.update(resultAttempts).set({ status:"done",validForPolar:true,converged:true }).where(eq(resultAttempts.id,id));
+          await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,
+            simulation_preset_revision_id,aoa_deg,classifier_version,state,reasons)
+            SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'exhausted-claims-test','needs_urans','{}'
+            FROM result_attempts WHERE id=${id}::uuid`);
+        }
+        ids.push(id);
+      }
+      await fixture.record(ids);
+      await acknowledgeProgressiveCfdExecutionStop(db,{ simJobId:fixture.composed.jobId,
+        proof:{ ...executionStopProof(fixture.engineJobId),ownership_basis:"recorded_execution_namespace" } });
+      await db.update(simJobs).set({ status:"done",engineState:"completed",ingestedAt:new Date(),
+        completedCases:ids.length,totalCases:angles.length }).where(eq(simJobs.id,fixture.composed.jobId));
+      expect(await recordProgressiveCfdRecoveryPlans(db,fixture.composed.jobId,kind==="original_sweep" ? [{
+        revisionId:fixture.execution.revision.id,triggerAoaDeg:0,triggerResultAttemptId:ids[0],
+        attemptedAoas:[0],intentionallyOmittedAoas:[2],
+      }] : [])).toBe(angles.length);
+      expect(await settleProgressiveCfdExecution(db,fixture.composed.jobId)).toMatchObject({ retry:angles.length });
+      }
+      await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${envelope.promiseId}::uuid`);
+      await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${envelope.promiseId}::uuid`);
+      await releaseResultClaimsForJob(db,fixture.composed.jobId,["pending","queued","running","stale","failed"]);
+      const jobs: string[] = [fixture.composed.jobId];
+      for (let turn=0;turn<2;turn++) {
+        const leases = await claimProgressiveCfdBatch(db,{ owner:"exhausted-claims-fixture",leaseSeconds:120,
+          solverBudgetVersion:2,maximumUnits:angles.length,remoteSolverId:envelope.solverId,
+          preferredWorkId:fixture.leases[0].workId,localTimeStepVersion:1 });
+        const held = leases.length===angles.length ? [] : await db.execute(sql`SELECT id,state,attempts,active_seconds,error,
+          lease_token,retry_after FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid ORDER BY id`);
+        expect(leases.map(row => row.id).sort(),JSON.stringify({turn,held})).toEqual(fixture.leases.map(row => row.id).sort());
+        expect(leases.every(row => row.recoveryPlanId)).toBe(true);
+        const child = await composeRecovery(leases);
+        jobs.push(child.jobId);
+        const [job] = await db.select().from(simJobs).where(eq(simJobs.id,child.jobId));
+        const promiseId = randomUUID();
+        await db.execute(sql`INSERT INTO sync_sweep_promises(id,registered_solver_id,airfoil_id,
+          simulation_preset_revision_id,aoa_count,"expiresAt") VALUES(${promiseId}::uuid,${envelope.solverId}::uuid,
+          ${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,${angles.length},clock_timestamp()+interval '1 hour')`);
+        for (const alpha of angles) await db.execute(sql`INSERT INTO sync_sweep_promise_points
+          (promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg) VALUES(${promiseId}::uuid,
+          ${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,${alpha})`);
+        await db.update(sweeperState).set({ enabled:true }).where(eq(sweeperState.id,1));
+        const { envelope:assignment } = await bindProgressiveRemoteDispatch(db,{ simJobId:child.jobId,solverId:envelope.solverId,promiseId });
+        const proof = { ...executionStopProof(child.jobId),fence:"cancel_marker" as const,
+          ownership_basis:"never_started_cancellation_fence" as const };
+        const report: ProgressiveRemoteReport = { version:1,executionId:child.jobId,solverId:envelope.solverId,
+          promiseId,assignmentSignature:assignment.contentSignature,sequence:1,
+          status:{ job_id:child.jobId,state:"cancelled",completed_cases:0,total_cases:angles.length },result:null,stopProof:proof };
+        await storeProgressiveRemoteReport(db,{ solverId:envelope.solverId,promiseId,executionId:child.jobId,report });
+        expect(await applyProgressiveRemoteProgress(db,child.jobId)).toMatchObject({ kind:"applied",stopped:true,
+          settled:turn===0 ? { retry:angles.length } : { gaps:angles.length,retry:0 } });
+        await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${promiseId}::uuid`);
+        await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
+        expect(await settleProgressiveCfdExecution(db,child.jobId)).toMatchObject({ retry:0,gaps:0 });
+        await releaseResultClaimsForJob(db,child.jobId,["pending","queued","running","stale","failed"]);
+      }
+      await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${envelope.promiseId}::uuid`);
+      await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${envelope.promiseId}::uuid`);
+      // Reconstruct only the historic stranded-pending marker. The real claim,
+      // plan, launch, measured charge, evidence and cancellation rows stay intact.
+      await db.execute(sql`UPDATE progressive_cfd_units SET state='pending',
+        error='unstarted submission retry budget exhausted or history incomplete'
+        WHERE work_id=${fixture.leases[0].workId}::uuid`);
+      await verify(fixture,jobs);
+    });
+  }
+
+  it.each(["needs_urans","hard_solver","original_sweep","remote_targeted","remote_sweep"] as const)(
+    "caps repeated never-started submissions with a separately pinned exhausted-claims gap (%s)", async kind => {
+      await withExhaustedClaims(kind,async (fixture,jobs) => {
+        const chosen = { campaignId:fixture.campaignId,generationId:fixture.leases[0].generationId,
+          expectedCount:fixture.leases.length,unitIds:fixture.leases.map(row => row.id) };
+        const retained = () => db.execute(sql`SELECT to_jsonb(attempt) AS attempt,to_jsonb(plan) AS plan,
+          to_jsonb(claim) AS claim,to_jsonb(receipt) AS receipt,to_jsonb(raw) AS raw
+          FROM progressive_cfd_attempts attempt LEFT JOIN progressive_cfd_recovery_claims claim ON claim.attempt_token=attempt.token
+          LEFT JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id
+          LEFT JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=attempt.token
+          LEFT JOIN result_attempts raw ON raw.id=receipt.result_attempt_id
+          WHERE attempt.sim_job_id IN (${sql.join(jobs.map(id => sql`${id}::uuid`),sql`,`)}) ORDER BY attempt.token,raw.id`);
+        const before = await retained();
+        const stages = await db.execute(sql`SELECT to_jsonb(work) AS work,to_jsonb(generation) AS generation
+          FROM progressive_work work JOIN progressive_generations generation ON generation.id=work.generation_id
+          WHERE work.id=${fixture.leases[0].workId}::uuid`);
+        const preview = await settleProgressiveFastExhaustedClaims(db,chosen);
+        expect(preview).toMatchObject({ mode:"dry-run",eligible:chosen.expectedCount,transitioned:0,heldGroups:[],
+          scopeSignature:expect.stringMatching(/^[a-f0-9]{64}$/) });
+        expect(await retained()).toEqual(before);
+        if (kind==="original_sweep") {
+          const rollback = new Error("rollback isolated exhausted-claims atomicity fixture");
+          await expect(db.transaction(async raw => {
+            const tx = raw as unknown as DB;
+            await tx.execute(sql`CREATE TEMP TABLE progressive_cfd_units ON COMMIT DROP AS
+              SELECT * FROM public.progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid`);
+            await tx.execute(sql`SET LOCAL search_path=pg_temp,public`);
+            await tx.execute(sql.raw(`CREATE FUNCTION pg_temp.refuse_exhausted_claims_update() RETURNS trigger LANGUAGE plpgsql AS $$
+              BEGIN IF NEW.id::text=TG_ARGV[0] THEN RAISE EXCEPTION 'isolated late transition refusal'; END IF; RETURN NEW; END $$`));
+            await tx.execute(sql.raw(`CREATE TRIGGER exhausted_claims_atomicity BEFORE UPDATE ON pg_temp.progressive_cfd_units
+              FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse_exhausted_claims_update('${fixture.leases[0].id}')`));
+            const pin = await settleProgressiveFastExhaustedClaims(tx,chosen);
+            await expect(settleProgressiveFastExhaustedClaims(tx,{ ...chosen,apply:true,expectedSignature:pin.scopeSignature! }))
+              .rejects.toThrow("isolated late transition refusal");
+            expect(await tx.execute(sql`SELECT state FROM progressive_cfd_units ORDER BY id`))
+              .toEqual(fixture.leases.map(() => ({ state:"pending" })));
+            throw rollback;
+          })).rejects.toBe(rollback);
+        }
+        await expect(recoverProgressiveFastNoStartGaps(db,chosen)).rejects.toThrow();
+        await expect(settleProgressiveFastExhaustedClaims(db,{ ...chosen,apply:true })).rejects.toThrow("reviewed dry-run");
+        await expect(settleProgressiveFastExhaustedClaims(db,{ ...chosen,apply:true,expectedSignature:"0".repeat(64) })).rejects.toThrow("reviewed source");
+        const applied = await settleProgressiveFastExhaustedClaims(db,{ ...chosen,apply:true,expectedSignature:preview.scopeSignature! });
+        expect(applied).toMatchObject({ mode:"apply",transitioned:chosen.expectedCount,heldGroups:[] });
+        expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid`))
+          .toEqual(fixture.leases.map(() => ({ state:"gap" })));
+        expect(await retained()).toEqual(before);
+        expect(await db.execute(sql`SELECT to_jsonb(work) AS work,to_jsonb(generation) AS generation
+          FROM progressive_work work JOIN progressive_generations generation ON generation.id=work.generation_id
+          WHERE work.id=${fixture.leases[0].workId}::uuid`)).toEqual(stages);
+        for (const job of jobs) await settleProgressiveRemoteJob(db,job);
+        expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid`))
+          .toEqual(fixture.leases.map(() => ({ state:"gap" })));
+        expect(await retained()).toEqual(before);
+        await expect(settleProgressiveFastExhaustedClaims(db,{ ...chosen,apply:true,expectedSignature:preview.scopeSignature! })).rejects.toThrow();
+      });
+    },240_000);
+
+  it("caps repeated never-started submissions: holds incomplete exhausted-claim groups and rejects drift atomically", async () => {
+    await withExhaustedClaims("needs_urans",async fixture => {
+      const lease = fixture.leases[0];
+      const chosen = { campaignId:fixture.campaignId,generationId:lease.generationId,expectedCount:1,unitIds:[lease.id] };
+      const preview = await settleProgressiveFastExhaustedClaims(db,chosen);
+      const rollback = new Error("rollback isolated exhausted-claim guard");
+      await expect(db.transaction(async raw => {
+        const tx = raw as unknown as DB;
+        const [extra] = await tx.execute(sql`INSERT INTO progressive_cfd_units(work_id,aoa_deg,ordinal,purpose,recipe,
+          reason,policy_version,active_budget_seconds) SELECT work_id,10,99,purpose,recipe,reason,policy_version,active_budget_seconds
+          FROM progressive_cfd_units WHERE id=${lease.id}::uuid RETURNING id`);
+        expect(await settleProgressiveFastExhaustedClaims(tx,chosen)).toMatchObject({ eligible:0,scopeSignature:null,
+          heldGroups:[{ workId:lease.workId,blockingUnitIds:[extra.id],reviewedUnitIds:[lease.id] }] });
+        await expect(settleProgressiveFastExhaustedClaims(tx,{ ...chosen,apply:true,expectedSignature:preview.scopeSignature! })).rejects.toThrow("incomplete work groups");
+        expect((await tx.execute(sql`SELECT state FROM progressive_cfd_units WHERE id=${lease.id}::uuid`))[0].state).toBe("pending");
+        throw rollback;
+      })).rejects.toBe(rollback);
+      for (const fault of ["unit-budget","unit-credit","claim","plan-type","stop","epoch","generation",
+        "target","launch","ingestion","pending-report","report-receipt","report-output","checkpoint","accepted","shared-output"] as const) {
+        await expect(db.transaction(async raw => {
+          const tx = raw as unknown as DB;
+          // Temporary shadows let the refusal exercise deliberate corruptions of
+          // immutable records without disabling a real trigger or changing them.
+          const table = ({ "unit-budget":"progressive_cfd_units","unit-credit":"progressive_cfd_units",
+            claim:"progressive_cfd_recovery_claims","plan-type":"progressive_cfd_recovery_plans",stop:"progressive_cfd_execution_stops",
+            epoch:"calculation_epochs",generation:"progressive_generations",target:"sim_jobs",launch:"sim_jobs",ingestion:"sim_jobs",
+            "pending-report":"progressive_remote_report_obligations","report-receipt":"progressive_remote_progress_receipts",
+            "report-output":"progressive_remote_reports",checkpoint:"progressive_cfd_budget_extensions",
+            accepted:"result_classifications","shared-output":"result_attempts" } as const)[fault];
+          const unitScope = sql`WHERE unit_id=${lease.id}::uuid`;
+          const jobScope = sql`WHERE sim_job_id IN (SELECT sim_job_id FROM progressive_cfd_attempts WHERE unit_id=${lease.id}::uuid)`;
+          const filter = table==="progressive_cfd_units" ? sql`WHERE work_id=${lease.workId}::uuid`
+            : table==="sim_jobs" ? sql`WHERE id IN (SELECT sim_job_id FROM progressive_cfd_attempts WHERE unit_id=${lease.id}::uuid)`
+            : table==="calculation_epochs" ? sql`WHERE current` : table==="progressive_generations" ? sql`WHERE id=${lease.generationId}::uuid`
+            : table==="result_classifications" ? sql`WHERE result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${fixture.composed.jobId}::uuid)`
+            : ["progressive_cfd_recovery_plans","progressive_cfd_budget_extensions"].includes(table) ? unitScope
+            : table==="progressive_cfd_recovery_claims" ? sql`WHERE attempt_token IN (SELECT token FROM progressive_cfd_attempts WHERE unit_id=${lease.id}::uuid)`
+            : jobScope;
+          await tx.execute(sql`CREATE TEMP TABLE ${sql.identifier(table)} ON COMMIT DROP AS SELECT * FROM public.${sql.identifier(table)} ${filter}`);
+          await tx.execute(sql`SET LOCAL search_path=pg_temp,public`);
+          if (fault==="unit-budget") await tx.execute(sql`UPDATE progressive_cfd_units SET active_budget_seconds=active_budget_seconds+1 WHERE id=${lease.id}::uuid`);
+          if (fault==="unit-credit") await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_seconds-1 WHERE id=${lease.id}::uuid`);
+          if (fault==="claim") await tx.execute(sql`DELETE FROM progressive_cfd_recovery_claims WHERE attempt_token=(SELECT token FROM progressive_cfd_attempts
+            WHERE unit_id=${lease.id}::uuid AND outcome='cancelled' ORDER BY token LIMIT 1)`);
+          if (fault==="plan-type") await tx.execute(sql`UPDATE progressive_cfd_recovery_plans SET reason='material_domain' WHERE unit_id=${lease.id}::uuid`);
+          if (fault==="stop") await tx.execute(sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${"0".repeat(64)} WHERE sim_job_id=${fixture.composed.jobId}::uuid`);
+          if (fault==="epoch") await tx.execute(sql`UPDATE calculation_epochs SET current=false`);
+          if (fault==="generation") await tx.execute(sql`UPDATE progressive_generations SET plan_revision_id=${randomUUID()}::uuid WHERE id=${lease.generationId}::uuid`);
+          if (fault==="target") await tx.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,targetId}',to_jsonb(${"0".repeat(64)}::text))
+            WHERE id=${fixture.composed.jobId}::uuid`);
+          if (fault==="launch") await tx.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,resources,cpu_budget}','2') WHERE id=${fixture.composed.jobId}::uuid`);
+          if (fault==="ingestion") await tx.execute(sql`UPDATE sim_jobs SET ingest_lease_token=${randomUUID()}::uuid,ingest_lease_expires_at=clock_timestamp()+interval '1 hour'
+            WHERE id=${fixture.composed.jobId}::uuid`);
+          if (fault==="pending-report") await tx.execute(sql`INSERT INTO progressive_remote_report_obligations(sim_job_id) VALUES(${fixture.composed.jobId}::uuid)`);
+          if (fault==="report-receipt") await tx.execute(sql`DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id IN
+            (SELECT sim_job_id FROM progressive_cfd_attempts WHERE unit_id=${lease.id}::uuid AND outcome='cancelled')`);
+          if (fault==="report-output") await tx.execute(sql`UPDATE progressive_remote_reports SET report=jsonb_set(report,'{status,completed_cases}','1') WHERE sim_job_id IN
+            (SELECT sim_job_id FROM progressive_cfd_attempts WHERE unit_id=${lease.id}::uuid AND outcome='cancelled')`);
+          if (fault==="checkpoint") await tx.execute(sql`INSERT INTO progressive_cfd_budget_extensions(unit_id) VALUES(${lease.id}::uuid)`);
+          if (fault==="accepted") await tx.execute(sql`UPDATE result_classifications SET state='accepted'`);
+          if (fault==="shared-output") await tx.execute(sql`INSERT INTO result_attempts
+            SELECT (jsonb_populate_record(NULL::public.result_attempts,to_jsonb(raw)||jsonb_build_object('id',${randomUUID()}::uuid,
+              'sim_job_id',child.sim_job_id,'engine_job_id',child.sim_job_id::text,'status','failed','source','queued','valid_for_polar',false))).*
+            FROM result_attempts raw CROSS JOIN (SELECT sim_job_id FROM progressive_cfd_attempts WHERE unit_id=${lease.id}::uuid
+              AND outcome='cancelled' ORDER BY token LIMIT 1) child WHERE raw.sim_job_id=${fixture.composed.jobId}::uuid LIMIT 1`);
+          const snapshot = () => tx.execute(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(attempt) AS attempt FROM progressive_cfd_units unit
+            JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id WHERE unit.id=${lease.id}::uuid ORDER BY attempt.token`);
+          const before = await snapshot();
+          await expect(settleProgressiveFastExhaustedClaims(tx,chosen),fault).rejects.toThrow();
+          await expect(settleProgressiveFastExhaustedClaims(tx,{ ...chosen,apply:true,expectedSignature:preview.scopeSignature! }),fault).rejects.toThrow();
+          expect(await snapshot(),fault).toEqual(before);
+          throw rollback;
+        })).rejects.toBe(rollback);
+      }
+    });
+  },240_000);
 
   it("reclaims the same immutable recovery plan after a never-started cancellation", async () => {
     const fixture = await cfdEvidenceFixture(33.719, 2, [], [0]);

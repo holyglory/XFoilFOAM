@@ -1,0 +1,68 @@
+# Closing FAST gaps after exhausted recovery submissions
+
+This separate operator closes reviewed stage-2 initial FAST units whose one
+immutable numerical recovery plan has exactly two authenticated never-started
+cancellations. It changes only `pending` to `gap` and clears `retry_after`.
+It does not accept a point, publish a result, grant a retry, create an attempt,
+change settings or budgets, consume a claim, or advance work or campaign stages.
+All evidence, original errors, measured charges, plans and claims remain intact.
+The existing v1 no-start operator and normal settlement/admission are unchanged.
+
+The scope is one current campaign and generation, with 1–128 explicit unique
+reviewed unit UUIDs. It requires exactly three historical attempts: the failed
+original attempt in its terminal `done/completed`, ingested job, followed by two
+cancelled, ingested jobs stopped under `never_started_cancellation_fence`.
+The original producer must have a signed `recorded_execution_namespace` stop.
+Every positive parent charge must have authenticated measured evidence or runtime
+and already be included in the unit total. Neither cancellation may have work,
+runtime activity, raw results, diagnostic receipts, physical evidence or artifacts,
+including those belonging to another member of its job.
+
+Only one ordinal-1 `needs_urans/targeted`, `hard_solver/targeted` or
+`hard_solver/original_sweep` plan is eligible. Its exclusive original raw
+diagnostic or retained remote diagnostic authority, recipe and exact two claims
+are reverified. Raw receipts use the established original-attempt digest check;
+remote diagnostics use the existing complete retained-source comparators. A
+whole-sweep hard failure remains bound to its original requested angles and
+inclusive 0–5 degree trigger; targeted evidence cannot authorize a sibling angle.
+
+Every original job member and every work-group member is inspected. An
+unreviewed member must already be `complete` or `gap`, with no outstanding owner
+or unsettled execution. A pending, blocked, cancelled or leased member outside
+the roster holds the group. A mixed preview reports held groups and separately
+proved eligible IDs, but supplies no apply hash: review a new exact complete
+subset and preview it again. The operator never expands an allowlist itself.
+The work membership is bounded to 512 per group and 2,048 across the operation;
+the existing diagnostic reader's job, history and report ceilings also apply.
+
+```sh
+pnpm --filter @aerodb/db settle:progressive-fast-exhausted-claims \
+  CAMPAIGN_UUID GENERATION_UUID COUNT --dry-run UNIT_UUID...
+```
+
+Review the exact IDs, effect and non-null `scopeSignature`. Apply is a separate
+invocation with that exact proof hash and the same reviewed selection:
+
+```sh
+pnpm --filter @aerodb/db settle:progressive-fast-exhausted-claims \
+  CAMPAIGN_UUID GENERATION_UUID COUNT --apply REVIEWED_SHA256 UNIT_UUID...
+```
+
+The proof hash binds the selection, current epoch/plan/generation/targets, whole
+membership, budgets, histories, signed launches and recipes, native stops,
+runtime, diagnostic authority, claims and report/ingestion state. External report
+and archive authentication finishes before the final transaction. That transaction
+takes the existing admission and scoped row/publisher locks, rechecks the entire
+snapshot, and updates all reviewed units atomically. Drift, unknown ownership,
+active promises/ingestion, pending reports or archive tails, conflicts,
+checkpoints, independent grants, reviews and competing recoveries refuse apply.
+The existing 3-second lock and 20-second statement bounds are retained. Even a
+benign change to a pinned tuple requires a new separately reviewed preview.
+
+After apply, the ordinary stage service decides whether the FAST target and all
+other required work have settled. Other pending units and normal campaign,
+subsonic, fitting and precise-admission gates remain barriers. Fully ingested
+remote executions take the existing replay path, which does not re-enter plan
+creation. The operator makes no tombstone that could suppress future genuinely
+new material evidence or independently authorized work. Repeating an old apply
+fails; inspect current state rather than treating replay as a new authorization.
