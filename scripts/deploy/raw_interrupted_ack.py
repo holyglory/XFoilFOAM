@@ -46,7 +46,14 @@ def historical_package(d, repository, revision, versions, expected=None):
     tree = ast.parse(sources["driver"])
     literal = lambda name: ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)))
-    d.require(literal("FILES") == HISTORICAL_FILES and tuple(literal("ENGINE")) == tuple(d.ENGINE))
+    # Pre-catalogue v2 captures pinned seven files. New captures also pin the
+    # two acknowledgement helpers, even though neither is a historical codec.
+    # Reconstruct the entire original package before comparing its digest.
+    layout = literal("FILES")
+    additions = {"ack": "scripts/deploy/raw_interrupted_ack.py", "ack_node": "scripts/deploy/raw-interrupted-ack.mjs"}
+    d.require(layout in (HISTORICAL_FILES, HISTORICAL_FILES | additions) and tuple(literal("ENGINE")) == tuple(d.ENGINE))
+    if layout != HISTORICAL_FILES:
+        sources.update({key: git("show", revision + ":" + path) for key, path in additions.items()})
     d.require(literal("FORMAT") == d.FORMAT and literal("SUFFIX") == d.SUFFIX)
     runtimes, node_sources = {}, {}
     for role in ("hz", "hub"):
@@ -291,12 +298,11 @@ def inspect_pair(d, peers, request, captured):
 
 
 @contextmanager
-def native_review(d, package, servers, context, current, expected=None, deadline=None):
+def native_review(d, package, servers, context, opening, expected=None, deadline=None):
     review = context["review"]
     deadline = deadline or d.host.Deadline()
     with d.endpoint("source", package, servers, deadline) as source:
-        opened = source.ask({"op": "open", "scope": review["scope"], "pins": review["pins"],
-            "engineRequest": current[0]["engineRequest"], "stopProof": current[0]["stopProof"]})
+        opened = source.ask(opening)
         # A Node-only deployment may change deployment/reader fingerprints.
         # Native namespace, records, source bytes and installed engine remain exact.
         d.require(opened["native"] == context["capture"]["source"]["native"])
@@ -356,7 +362,8 @@ def acknowledgement_flow(d, current_package, servers, history, node_sources, con
                 loaded = peer.ask({"op": "reader-load", "sources": node_sources[role]})
                 d.require(loaded["loaded"] is True and re.fullmatch(r"[a-f0-9]{64}", loaded["runtimeSha256"]))
         before = inspect_pair(d, peers, req, context["capture"]["ownerBefore"])
-        with native_review(d, package, servers, context, before["current"], deadline=deadline) as source:
+        opening = d.source_request(req, context["review"]["pins"], before["current"], terminal)
+        with native_review(d, package, servers, context, opening, deadline=deadline) as source:
             initial_source = source
         # All HZ native/deployment locks above are RELEASED during bulk GCS IO.
         with d.endpoint("cloud", package, servers, deadline) as cloud:
@@ -385,7 +392,7 @@ def acknowledgement_flow(d, current_package, servers, history, node_sources, con
                 d.require(reviewed["kind"] == "raw-ack-review-v1" and reviewed["anchors"] == doc
                     and reviewed["acknowledgementSha256"] == pin)
             retry = False
-            with native_review(d, package, servers, context, after["current"], initial_source, deadline):
+            with native_review(d, package, servers, context, opening, initial_source, deadline):
                 if reviewed is None:
                     return {"kind": "raw-ack-review-v1", "anchors": doc, "acknowledgementSha256": pin,
                         "authorizesCleanup": False, "authorizesPublication": False, "authorizesReplay": False}

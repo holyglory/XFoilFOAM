@@ -60,6 +60,13 @@ const terminal = { version: 1, solverId: b.registeredSolverId, promiseId: b.prom
   result: { job_id: b.engineJobId, state: "cancelled", engine: runtime, polars: b.completedCases ? [{ chord: 12, speed: 34, reynolds: 12 * 34 / 1.5e-5,
     points: units.slice(0, b.completedCases).map(unit => ({ aoa_deg: unit.alpha, case_slug: "c12_u34",
       converged: false, unsteady: true, solver_active_seconds: 900, engine: runtime })) }] : [] }, stopProof };
+if (input.watchdog) {
+  assert.equal(units.length, 1);
+  assert.equal(b.completedCases, 0);
+  Object.assign(stopProof, { fence: "terminal_result", observed_at: "2026-01-01T10:01:00Z" });
+  Object.assign(terminal.status, input.watchdog, { engine: runtime });
+  Object.assign(terminal.result, { state: "failed", message: input.watchdog.message });
+}
 // Exercise the real historical/current signed readers with a >9 MiB private
 // transport frame, including the bulk field in the original content signature.
 if (input.persistent && b.completedCases) terminal.status.message = "raw-fixture-private-" + "x".repeat(7418073);
@@ -118,7 +125,8 @@ try {
     const payload = role === "hz" ? { remoteSolver: true, syncPromiseId: b.promiseId,
       upstreamBaseUrl: hubBase, remoteProgressiveExecution: envelope }
       : { engineRequest, remoteStartAuthorization: authorization };
-    await db.execute(sql`INSERT INTO sim_jobs VALUES (${b.engineJobId}::uuid,${b.engineJobId},'cancelled','cancelled',
+    const jobStatus = input.watchdog && role === "hub" ? "failed" : "cancelled";
+    await db.execute(sql`INSERT INTO sim_jobs VALUES (${b.engineJobId}::uuid,${b.engineJobId},${jobStatus},${terminal.status.state},
       now(),now(),now(),now(),NULL,NULL,${b.completedCases},${units.length},${role === "hub" ? campaign : null}::uuid,NULL,${JSON.stringify(payload)}::jsonb)`);
     await db.execute(sql`INSERT INTO sync_api_settings VALUES (1,${role === "hz" ? b.sourceInstanceId : hub},
       ${b.registeredSolverId}::uuid,${role === "hz"},${hubBase},'synthetic-private-worker-token')`);
@@ -194,7 +202,7 @@ try {
     const refuse = reason => assert.rejects(inspectOwner(db, request, deps), error => error instanceof OwnerRefusal
       && OWNER_FAILURE_REASONS.includes(error.reason) && (!reason || error.reason === reason));
     for (const [bad, repair, reason] of [
-      [sql`UPDATE sim_jobs SET status='running'`, sql`UPDATE sim_jobs SET status='cancelled'`, "owner-job-state"],
+      [sql`UPDATE sim_jobs SET status='running'`, sql`UPDATE sim_jobs SET status=${jobStatus}`, "owner-job-state"],
       [sql`UPDATE sim_jobs SET "finishedAt"=NULL`, sql`UPDATE sim_jobs SET "finishedAt"=${times.finished}::timestamptz`, "owner-job-finish"],
       [sql`UPDATE sim_jobs SET "ingestedAt"=NULL`, sql`UPDATE sim_jobs SET "ingestedAt"=${times.ingested}::timestamptz`, "owner-job-finish"],
       [sql`UPDATE sim_jobs SET ingest_lease_token='active'`, sql`UPDATE sim_jobs SET ingest_lease_token=NULL`, "owner-job-lease"],
@@ -220,7 +228,12 @@ try {
       for (const statement of Array.isArray(repair) ? repair : [repair]) await db.execute(statement);
     }
     await assert.rejects(inspectOwner(db, { ...request, terminalReport: { ...terminal, stopProof: { ...stopProof, producer_stopped: false } } }, deps));
-    await assert.rejects(inspectOwner(db, { ...request, scope: { ...scope, binding: { ...b, units: [...b.units].reverse() } } }, deps));
+    const wrongUnits = b.units.length === 1 ? [{ ...b.units[0], token: other }] : [...b.units].reverse();
+    await assert.rejects(inspectOwner(db, { ...request, scope: { ...scope, binding: { ...b, units: wrongUnits } } }, deps));
+    if (input.watchdog) {
+      for (const key of ["status", "result"]) await assert.rejects(inspectOwner(db, { ...request,
+        terminalReport: { ...terminal, [key]: { ...terminal[key], message: "other failure" } } }, deps));
+    }
     for (const field of ["epochId", "generationId", "promiseId", "registeredSolverId", "engineJobId"])
       await assert.rejects(inspectOwner(db, { ...request, scope: { ...scope, binding: { ...b, [field]: other } } }, deps));
     if (role === "hz") {
@@ -249,9 +262,9 @@ try {
     }
     const after = await inspectOwner(db, request, deps); assert.deepEqual(after, proof);
     // A changed identity between dry review and final row locking must refuse.
-    await db.execute(sql`UPDATE sim_jobs SET engine_state='failed'`);
+    await db.execute(sql`UPDATE sim_jobs SET engine_state=${input.watchdog ? "cancelled" : "failed"}`);
     await assert.rejects(lockedOwner(db, request, proof, () => assert.fail("changed owner entered handoff"), deps));
-    await db.execute(sql`UPDATE sim_jobs SET engine_state='cancelled'`);
+    await db.execute(sql`UPDATE sim_jobs SET engine_state=${terminal.status.state}`);
     if (role === "hub") {
       await cloudBinding(db, request, deps);
       await db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=now()`);
