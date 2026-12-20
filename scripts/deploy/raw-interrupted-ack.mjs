@@ -1,0 +1,156 @@
+// Private in-memory Hub adapter. No IO starts on import; no raw histories are
+// accepted by this catalogue. SQL and signed readers are installed, pinned deps.
+import { createHash } from "node:crypto";
+
+export const PURPOSE = "raw-interrupted-hub-custody-ack-v1";
+export const PIN_FIELDS = ("scopeSha256 bindingSha256 inventorySha256 reviewSha256 captureSha256 cloudSha256 " +
+  "manualRestoreSha256 terminalSha256 resultSha256 statusSha256 stopSha256 authorizationSha256 envelopeSha256 " +
+  "reportsSha256 pointsSha256 semanticOwnerSha256 hzSemanticSha256 hubSemanticSha256 historicalPackageSha256 historicalServersSha256").split(" ");
+const SHA = /^[a-f0-9]{64}$/, REV = /^[a-f0-9]{40}$/;
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const PREFIX = "solver-evidence-forensic-held-hz/v1/raw-interrupted/v2/";
+// Two independently pinned encodings of the bounded 512-unit scope plus hashes.
+// No file inventories, engine requests or result/history payloads are stored.
+const LIMIT = 262144;
+const need = value => { if (!value) throw Error("Raw interrupted acknowledgement refused"); };
+const exact = (value, fields) => value && typeof value === "object" && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value))
+  && Object.keys(value).sort().join(" ") === [...fields].sort().join(" ");
+const hash = body => createHash("sha256").update(body).digest("hex");
+const integer = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
+const ordered = value => Array.isArray(value) ? Array.from(value, ordered)
+  : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value;
+export const canonical = value => JSON.stringify(ordered(value)) + "\n";
+
+export function semanticOwner(value) {
+  need(exact(value, ("role scopeSha256 workerInstanceId hubInstanceId nodeRuntimeSha256 authorizationSha256 " +
+    "localCampaignId campaignOwner assignmentOwner engineRequest stopProof envelopeSha256 reportsSha256 points ownerSha256").split(" ")));
+  const { ownerSha256, nodeRuntimeSha256, ...semantic } = value;
+  need(SHA.test(ownerSha256) && SHA.test(nodeRuntimeSha256));
+  return semantic;
+}
+
+export function ownerBridge(captured, historical, current) {
+  need([captured, historical, current].every(pair => Array.isArray(pair) && pair.length === 2
+    && pair[0].role === "hz" && pair[1].role === "hub"));
+  const originals = captured.map(semanticOwner);
+  for (const pair of [historical, current])
+    need(pair.every((value, index) => canonical(semanticOwner(value)) === canonical(originals[index])));
+  return hash(canonical(originals));
+}
+
+export function validateDocument(doc, expectedSha) {
+  need(exact(doc, ("schemaVersion purpose hubInstanceId scope binding pins objects verification readers owners operator " +
+    "authorizesCleanup authorizesPublication authorizesReplay").split(" ")));
+  need(doc.schemaVersion === 1 && doc.purpose === PURPOSE && doc.authorizesCleanup === false
+    && doc.authorizesPublication === false && doc.authorizesReplay === false);
+  need(typeof doc.hubInstanceId === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(doc.hubInstanceId));
+  need(exact(doc.pins, PIN_FIELDS) && Object.values(doc.pins).every(pin => typeof pin === "string" && SHA.test(pin)));
+  need(typeof doc.scope === "string" && Buffer.from(doc.scope, "base64").toString("base64") === doc.scope);
+  const scopeBytes = Buffer.from(doc.scope, "base64");
+  need(scopeBytes.length <= LIMIT && hash(scopeBytes) === doc.pins.scopeSha256);
+  const scope = JSON.parse(scopeBytes.toString("utf8")), b = scope.binding, s = scope.selection;
+  need(typeof doc.binding === "string" && Buffer.from(doc.binding, "base64").toString("base64") === doc.binding);
+  const bindingBytes = Buffer.from(doc.binding, "base64");
+  need(hash(bindingBytes) === doc.pins.bindingSha256 && canonical(JSON.parse(bindingBytes.toString("utf8"))) === canonical(b));
+  need(exact(scope, ["schemaVersion", "purpose", "binding", "selection"])
+    && scope.schemaVersion === 1 && scope.purpose === "raw-interrupted-forensic-copy-v1");
+  need(exact(b, ("sourceInstanceId registeredSolverId engineJobId engineSourceSha256 assignmentSignature epochId " +
+    "generationId promiseId units completedCases stop").split(" ")));
+  need(["registeredSolverId", "engineJobId", "epochId", "generationId", "promiseId"].every(key => UUID.test(b[key]))
+    && typeof b.sourceInstanceId === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(b.sourceInstanceId)
+    && doc.hubInstanceId !== b.sourceInstanceId && SHA.test(b.engineSourceSha256) && SHA.test(b.assignmentSignature));
+  need(Array.isArray(b.units) && b.units.length > 0 && b.units.length <= 512
+    && b.units.every(unit => exact(unit, ["unitId", "token", "alpha"]) && UUID.test(unit.unitId) && UUID.test(unit.token)
+      && typeof unit.alpha === "number" && Number.isFinite(unit.alpha) && Math.abs(unit.alpha) <= 180)
+    && new Set(b.units.map(unit => unit.unitId)).size === b.units.length
+    && new Set(b.units.map(unit => unit.token)).size === b.units.length
+    && integer(b.completedCases, 0, b.units.length - 1));
+  need(exact(b.stop, ["simJobId", "assignmentSignature", "sequence", "contentSignature", "stoppedEngineJobId"])
+    && b.stop.simJobId === b.engineJobId && b.stop.stoppedEngineJobId === b.engineJobId
+    && b.stop.assignmentSignature === b.assignmentSignature && integer(b.stop.sequence, 1, 100000)
+    && SHA.test(b.stop.contentSignature));
+  need(exact(s, ["kind", "roots", "unitId"]) && Array.isArray(s.roots) && s.roots.length > 0 && s.roots.length <= 64
+    && s.roots.every(path => typeof path === "string" && path.length <= 240 && /^[A-Za-z0-9_./-]+$/.test(path)
+      && path.split("/").every(part => part && part !== "." && part !== ".."))
+    && new Set(s.roots).size === s.roots.length
+    && s.roots.every(path => s.roots.every(other => path === other || !other.startsWith(path + "/"))));
+  need(s.kind === "whole-unreported-job"
+    ? b.completedCases === 0 && s.unitId === null && canonical(s.roots) === canonical(["cases", "meshes"])
+    : s.kind === "next-unreported-angle" && s.unitId === b.units[b.completedCases].unitId
+      && new RegExp("^cases/[A-Za-z0-9_.-]+/transient_a" + b.completedCases + "$", "u").test(s.roots[0])
+      && s.roots.slice(1).every(path => /^meshes\/[A-Za-z0-9_.-]+(?:\/recipe-[a-f0-9]{64}\/constant\/polyMesh)?$/.test(path)));
+  need(exact(doc.verification, ["envelopeFormat", "envelopeSha256", "envelopeBytes", "streamSha256", "streamBytes", "restoredFiles", "verifiedLinks", "dualReaderSha256"]));
+  const v = doc.verification;
+  need(v.envelopeFormat === "raw-interrupted-ustar-gzip-v2" && SHA.test(v.envelopeSha256) && SHA.test(v.streamSha256)
+    && SHA.test(v.dualReaderSha256) && integer(v.streamBytes, 10240, 16 * 1024 ** 3 + 32 * 1024 ** 2 + 100000 * 1024)
+    && integer(v.envelopeBytes, 18, v.streamBytes + Math.ceil(v.streamBytes / 1000) + 65536)
+    && integer(v.restoredFiles, 1, 100000) && integer(v.verifiedLinks, 0, 100000));
+  need(exact(doc.objects, ["archive", "proof", "capture"]));
+  for (const [kind, object] of Object.entries(doc.objects)) {
+    need(exact(object, ["bucket", "key", "generation", "sha256", "byteSize", "crc32c"])
+      && /^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/.test(object.bucket) && object.bucket === doc.objects.archive.bucket
+      && SHA.test(object.sha256) && typeof object.generation === "string" && /^[1-9][0-9]{0,19}$/.test(object.generation)
+      && BigInt(object.generation) <= 18446744073709551615n && /^[A-Za-z0-9+/]{6}==$/.test(object.crc32c)
+      && Buffer.from(object.crc32c, "base64").toString("base64") === object.crc32c
+      && integer(object.byteSize, 1, kind === "archive" ? v.envelopeBytes : 16777216)
+      && object.key === PREFIX + doc.pins.scopeSha256 + "/" + object.sha256
+        + (kind === "archive" ? ".tar.gz" : kind === "proof" ? ".json" : ".capture.json"));
+  }
+  need(doc.objects.archive.sha256 === v.envelopeSha256 && doc.objects.archive.byteSize === v.envelopeBytes
+    && doc.objects.capture.sha256 === doc.pins.captureSha256);
+  need(exact(doc.readers, ["historical", "current"]));
+  for (const reader of Object.values(doc.readers))
+    need(exact(reader, ["revision", "packageSha256", "ownerSha256", "rawSha256", "baseSha256"])
+      && REV.test(reader.revision) && ["packageSha256", "ownerSha256", "rawSha256", "baseSha256"].every(key => SHA.test(reader[key])));
+  need(doc.readers.historical.packageSha256 === doc.pins.historicalPackageSha256);
+  need(exact(doc.owners, ["captured", "historical", "current"]));
+  for (const pair of Object.values(doc.owners))
+    need(exact(pair, ["hz", "hub"]) && Object.values(pair).every(value => exact(value, ["ownerSha256", "nodeRuntimeSha256"])
+      && SHA.test(value.ownerSha256) && SHA.test(value.nodeRuntimeSha256)));
+  need(exact(doc.operator, ["operationId", "actor", "reason"]) && UUID.test(doc.operator.operationId)
+    && ["actor", "reason"].every(key => typeof doc.operator[key] === "string" && /^[\x20-\x7e]+$/.test(doc.operator[key])
+      && doc.operator[key].trim() && doc.operator[key].length <= 500));
+  const body = canonical(doc);
+  need(Buffer.byteLength(body) <= LIMIT && SHA.test(expectedSha) && hash(body) === expectedSha);
+  return { scope, body, binding: b };
+}
+
+export async function readAcknowledgement(db, id, expectedSha, deps) {
+  need(UUID.test(id) && SHA.test(expectedSha));
+  const [row] = await db.execute(deps.sql`SELECT id::text,anchors,acknowledgement_sha256
+    FROM raw_interrupted_custody_acknowledgements WHERE id=${id}::uuid`);
+  need(row && row.acknowledgement_sha256 === expectedSha && hash(row.anchors) === expectedSha);
+  const doc = JSON.parse(row.anchors);
+  need(validateDocument(doc, expectedSha).body === row.anchors);
+  return { id: row.id, acknowledgementSha256: expectedSha, anchors: doc };
+}
+
+export async function insertAcknowledgement(db, doc, expectedSha, deps) {
+  const { binding: b, body } = validateDocument(doc, expectedSha);
+  return db.transaction(async tx => {
+    await tx.execute(deps.sql`SET LOCAL statement_timeout='5s'`);
+    await tx.execute(deps.sql`SET LOCAL lock_timeout='50ms'`);
+    const [existing] = await tx.execute(deps.sql`SELECT id::text,anchors,acknowledgement_sha256
+      FROM raw_interrupted_custody_acknowledgements WHERE sim_job_id=${b.engineJobId}::uuid AND scope_sha256=${doc.pins.scopeSha256}`);
+    if (existing) {
+      need(existing.anchors === body && existing.acknowledgement_sha256 === expectedSha);
+      return readAcknowledgement(tx, existing.id, expectedSha, deps);
+    }
+    const locked = await tx.execute(deps.sql`SELECT id FROM sim_jobs WHERE id=${b.engineJobId}::uuid FOR UPDATE NOWAIT`);
+    need(locked.length === 1);
+    // Both live verifiers are supplied only by the pinned private bootstrap.
+    // No JSON authenticated flag or caller implementation is accepted.
+    await deps.verifyCurrentOwner(tx, doc);
+    await tx.execute(deps.sql`INSERT INTO raw_interrupted_custody_acknowledgements
+      (sim_job_id,dispatch_epoch_id,dispatch_generation_id,promise_id,registered_solver_id,source_instance_id,
+       engine_job_id,scope_sha256,acknowledgement_sha256,anchors)
+      VALUES (${b.engineJobId}::uuid,${b.epochId}::uuid,${b.generationId}::uuid,${b.promiseId}::uuid,
+        ${b.registeredSolverId}::uuid,${b.sourceInstanceId},${b.engineJobId},${doc.pins.scopeSha256},${expectedSha},${body})
+      ON CONFLICT (sim_job_id,scope_sha256) DO NOTHING`);
+    const [stored] = await tx.execute(deps.sql`SELECT id::text FROM raw_interrupted_custody_acknowledgements
+      WHERE sim_job_id=${b.engineJobId}::uuid AND scope_sha256=${doc.pins.scopeSha256}`);
+    need(stored);
+    return readAcknowledgement(tx, stored.id, expectedSha, deps);
+  }, { isolationLevel: "repeatable read" });
+}

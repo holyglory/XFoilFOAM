@@ -1839,7 +1839,7 @@ def _raw_fake_cloud_envelope(p, path, proof):
         return p.module.canonical({**receipt, "proofObject": ref})
 
 
-def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False):
+def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False, acknowledgement=False):
     p = _raw_forensic(tmp_path, monkeypatch, partial=partial, real_links=database)
     spec = importlib.util.spec_from_file_location("raw_driver", Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_operator.py")
     driver = importlib.util.module_from_spec(spec)
@@ -1861,7 +1861,7 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False)
         # PostgreSQL, never a developer/production database or a second run.
         assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
         result = subprocess.run([shutil.which("node"), "--import", "tsx", "tests/fixtures/raw-interrupted-owner.mjs"],
-            cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64}),
+            cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64, "acknowledgement": acknowledgement}),
             text=True, capture_output=True, timeout=120)
         assert result.returncode == 0, result.stderr
         verified = json.loads(result.stdout)
@@ -2442,7 +2442,7 @@ def test_raw_remote_child_failure_and_stderr_never_escape_cli(tmp_path, monkeypa
 
 @pytest.mark.parametrize("partial", [False, True])
 def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tmp_path, monkeypatch, partial):
-    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True)
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True, acknowledgement=True)
     before = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
               for path in p.source.rglob("*")}
     review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
