@@ -394,7 +394,9 @@ Future registered restore requires the trusted Git objects plus current server
 and reader pins, the immutable row ID and its separately retained hash. It
 reconstructs scope/inventory only after authenticating the entire strictly
 bounded decompressed stream using the registered pins, then repeats both full
-restores. Controller receipts, prior restore files and HZ case data may be absent.
+restores. Recovered metadata is parsed from a regular no-follow file descriptor
+after rehashing the complete TAR, with its identity checked afterwards.
+Controller receipts, prior restore files and HZ case data may be absent.
 No latest-generation lookup or existing local copy supplies a missing proof.
 Absolute/internal mesh links remain original metadata and are never materialized
 or followed. For mixed completed/unfinished jobs, only the approved next angle

@@ -148,15 +148,20 @@ def bootstrap_inventory(d, archive, scope_bytes, pins, inventory_sha, verificati
             os.fchmod(output.fileno(), 0o400)
             d.raw._inflate_verified(fd, output, stream_sha256=verification["streamSha256"], stream_bytes=verification["streamBytes"])
         d.require(d.raw.base._identity(before) == d.raw.base._identity(os.fstat(fd)))
-    with tar_path.open("rb") as source, tarfile.open(fileobj=source, mode="r:") as tar:
-        result = []
-        for expected, pin in ((d.raw.SCOPE, pins["scopeSha256"]), (d.raw.INVENTORY, inventory_sha)):
-            member = tar.next()
-            d.require(member is not None and member.name == expected and member.type == tarfile.REGTYPE
-                and not member.pax_headers and 0 < member.size <= d.raw.MAX_JSON)
-            body = tar.extractfile(member).read(member.size + 1)
-            d.require(len(body) == member.size and sha(body) == pin)
-            result.append(body)
+    with d.raw.directory(work, private=True) as unpacked, d.raw.base._regular(unpacked, tar_path.name, verification["streamBytes"]) as (tar_fd, tar_before):
+        d.require(d.raw.base._file_digests(tar_fd, verification["streamBytes"])[:2]
+            == (verification["streamBytes"], verification["streamSha256"]))
+        os.lseek(tar_fd, 0, os.SEEK_SET)
+        with os.fdopen(os.dup(tar_fd), "rb") as source, tarfile.open(fileobj=source, mode="r:") as tar:
+            result = []
+            for expected, pin in ((d.raw.SCOPE, pins["scopeSha256"]), (d.raw.INVENTORY, inventory_sha)):
+                member = tar.next()
+                d.require(member is not None and member.name == expected and member.type == tarfile.REGTYPE
+                    and not member.pax_headers and 0 < member.size <= d.raw.MAX_JSON)
+                body = tar.extractfile(member).read(member.size + 1)
+                d.require(len(body) == member.size and sha(body) == pin)
+                result.append(body)
+        d.require(d.raw.base._identity(tar_before) == d.raw.base._identity(os.fstat(tar_fd)))
     d.require(result[0] == scope_bytes)
     scope = d.raw.scope_input(scope_bytes, pins)
     d.raw.inventory_input(result[1], inventory_sha, scope, pins["scopeSha256"])
