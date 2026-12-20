@@ -18,7 +18,7 @@ import {
 } from "@aerodb/db/progressive-report-archive";
 import { LegacyOriginSigner } from "@aerodb/db/legacy-report-signature";
 import {
-  progressiveReportedPointSources,
+  freezePreparedProgressiveReportSources,
   validateProgressiveRemoteReport,
   type ProgressiveRemoteReport,
   type ProgressiveRemoteExecutionEnvelope,
@@ -233,6 +233,7 @@ async function authenticatedPage(
   db: DB,
   catalog: Catalog,
   budget: ReadBudget,
+  signer: LegacyOriginSigner,
   signal: AbortSignal,
 ): Promise<Map<string, Original>> {
   signal.throwIfAborted();
@@ -262,7 +263,6 @@ async function authenticatedPage(
   )
     throw new Error("Historical page differs from its registered local copy");
   const originals = new Map<string, Original>(),
-    signer = new LegacyOriginSigner(),
     catalogRows = new Map<string, Row>();
   // Preserve the old find() first-match behavior while making member lookup
   // bounded by the catalog size instead of rescanning it for every member.
@@ -359,10 +359,9 @@ async function authenticatedPage(
   return originals;
 }
 
-function validateOriginal(
+function validateTarget(
   original: Original,
   envelope: ProgressiveRemoteExecutionEnvelope,
-  result?: ProgressiveRemoteReport["result"],
 ): ProgressiveRemoteReport | null {
   if (!original.resultText?.startsWith("{") || original.stable === undefined)
     return null;
@@ -370,8 +369,7 @@ function validateOriginal(
   // has its own token-preserving signature, original-body and header proof.
   const value = {
     ...(reportValidationValue(original.header) as Record<string, unknown>),
-    result:
-      result ?? reportValidationValue(parseReportJson(original.resultText)),
+    result: reportValidationValue(parseReportJson(original.resultText)),
   };
   const validated = validateProgressiveRemoteReport(value, envelope);
   if (validated.contentSignature !== original.signature) return null;
@@ -503,7 +501,10 @@ async function prepareHistoricalWorkerStagingPage(
     decoderPasses: 0,
     phaseMs: { catalogMs: performance.now() - catalogStarted },
   };
-  const originals = await authenticatedPage(db, catalog, budget, signal);
+  // Keep the signer's single exact prefix/result match across the two reads.
+  // It still checks each member's own envelope, identity and signature.
+  const signer = new LegacyOriginSigner();
+  const originals = await authenticatedPage(db, catalog, budget, signer, signal);
   const page = catalog.request.members
     .filter((m) => m.kind === "report" && m.executionId === job)
     .map((m) => m.sequence);
@@ -547,14 +548,16 @@ async function prepareHistoricalWorkerStagingPage(
     signal.throwIfAborted();
     let report: ProgressiveRemoteReport | null;
     try {
-      report = validateOriginal(group.original, env);
+      report = validateTarget(group.original, env);
     } catch {
       continue;
     }
     if (!report?.result) continue;
-    const points = progressiveReportedPointSources(report.result)
-      .map((p) => p.contentSignature)
-      .sort();
+    // The validator returned a private copy. Freeze it before deriving point
+    // signatures so the reuse check can use the same immutable point set.
+    const pointSets = freezePreparedProgressiveReportSources(report);
+    if (!pointSets) continue;
+    const points = pointSets.all.map((p) => p.contentSignature).sort();
     if (!points.length || points.length > 512) continue;
     const sourcesStarted = performance.now();
     const sources = await sourceRows(
@@ -580,6 +583,7 @@ async function prepareHistoricalWorkerStagingPage(
           db,
           sourceCatalog,
           budget,
+          signer,
           signal,
         );
         catalogs.push({ job, sequence: srcSeq, catalog: sourceCatalog });
@@ -625,19 +629,18 @@ async function prepareHistoricalWorkerStagingPage(
         source.resultText !== group.original.resultText
       )
         continue;
-      let original: ProgressiveRemoteReport | null;
-      try {
-        original = validateOriginal(source, env, report.result);
-      } catch {
-        continue;
-      }
-      if (!original) continue;
+      // Only after exact result-text equality may the source use this decoded
+      // result. Its own envelope and signature are validated by preparation.
       const reuseStarted = performance.now();
       const reuse = await prepareHistoricalProgressiveReportAttempts(
         db,
         report,
         env,
-        original,
+        {
+          ...(reportValidationValue(source.header) as Record<string, unknown>),
+          result: report.result,
+        },
+        source.signature,
         signal,
       );
       budget.phaseMs.reuseMs =

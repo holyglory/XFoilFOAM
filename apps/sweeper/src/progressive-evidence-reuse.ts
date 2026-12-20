@@ -1,10 +1,12 @@
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import {
   analysisContentHash,
+  freezePreparedProgressiveReportSources,
   progressiveReportedPointSources,
   progressiveRemotePointProjection,
   resolveProgressiveReportedPoint,
   validateProgressiveRemoteReport,
+  verifyProgressiveRemoteExecution,
   type DB,
   type ProgressiveRemoteExecutionEnvelope,
   type ProgressiveRemoteReport,
@@ -181,8 +183,7 @@ async function progressiveReportReuseRows(
 }
 
 interface HistoricalReuseContext {
-  sourceSequence: number;
-  original: ProgressiveRemoteReport;
+  original: Readonly<ReturnType<typeof validateProgressiveRemoteReport>>;
   signal: AbortSignal;
   rows?: {
     point: string;
@@ -213,31 +214,37 @@ export async function prepareHistoricalProgressiveReportAttempts(
   db: DB,
   report: ProgressiveRemoteReport,
   envelope: ProgressiveRemoteExecutionEnvelope,
-  original: ProgressiveRemoteReport,
+  source: unknown,
+  sourceSignature: string,
   signal: AbortSignal,
 ) {
+  // Validate this source independently against the assignment. Keep the
+  // validator's own signature and private immutable copy together across I/O.
+  let original: ReturnType<typeof validateProgressiveRemoteReport>;
+  try {
+    original = validateProgressiveRemoteReport(source, envelope);
+  } catch {
+    return null;
+  }
+  if (original.contentSignature !== sourceSignature || !original.report.result)
+    return null;
+  freezePreparedProgressiveReportSources(original.report);
   const context: HistoricalReuseContext = {
-    sourceSequence: original.sequence,
-    original,
+    original: Object.freeze(original),
     signal,
   };
-  const ids = await existingProgressiveReportAttempts(
-    db,
-    report,
-    envelope,
-    context,
-  );
-  if (!ids || !context.rows || !context.evidence) return null;
+  const reuse = await matchReportAttempts(db, report, envelope, context);
+  if (!reuse?.complete || !context.rows || !context.evidence) return null;
   // Transfer only locked identities out of cold preparation. Retaining full
   // report/history objects here multiplies memory across equivalent members.
   return {
-    ids,
+    ids: [...reuse.bySignature.values()],
     scope: {
       executionId: report.executionId,
       sequence: report.sequence,
       result: null,
     },
-    sourceSequence: original.sequence,
+    sourceSequence: original.report.sequence,
     rows: context.rows,
     pins: [...context.evidence.values()].map((s) => s.pin),
   };
@@ -303,18 +310,21 @@ export async function existingProgressiveReportAttempts(
   db: DB,
   report: ProgressiveRemoteReport,
   envelope: ProgressiveRemoteExecutionEnvelope,
-  preparation?: HistoricalReuseContext,
 ): Promise<string[] | null> {
-  const reuse = await reusableProgressiveReportAttempts(
-    db,
-    report,
-    envelope,
-    preparation,
-  );
+  const reuse = await reusableProgressiveReportAttempts(db, report, envelope);
   return reuse?.complete ? [...reuse.bySignature.values()] : null;
 }
 
 export async function reusableProgressiveReportAttempts(
+  db: DB,
+  report: ProgressiveRemoteReport,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+) {
+  return matchReportAttempts(db, report, envelope);
+}
+
+// Only the preparation above can provide a validated historical original.
+async function matchReportAttempts(
   db: DB,
   report: ProgressiveRemoteReport,
   envelope: ProgressiveRemoteExecutionEnvelope,
@@ -331,19 +341,19 @@ export async function reusableProgressiveReportAttempts(
   const rows = await progressiveReportReuseRows(
     db,
     report,
-    preparation?.sourceSequence,
+    preparation?.original.report.sequence,
     false,
     sources.map((s) => s.contentSignature),
   );
   if (rows.length > 2048) return null;
   if (preparation) {
-    const originalSignature = analysisContentHash(preparation.original);
+    const { report: original, contentSignature } = preparation.original;
     if (
       !rows.length ||
       rows.some(
         (r) =>
-          Number(r.source_sequence) !== preparation.sourceSequence ||
-          r.content_signature !== originalSignature,
+          Number(r.source_sequence) !== original.sequence ||
+          r.content_signature !== contentSignature,
       )
     )
       return null;
@@ -363,6 +373,14 @@ export async function reusableProgressiveReportAttempts(
       { signal: preparation.signal },
     );
     preparation.signal.throwIfAborted();
+    // The report is frozen, but the assignment is an independent input.
+    // Recheck its owner and complete signed contents after attempt I/O.
+    verifyProgressiveRemoteExecution(envelope, {
+      solverId: original.solverId,
+      promiseId: original.promiseId,
+      executionId: original.executionId,
+      contentSignature: original.assignmentSignature,
+    });
   }
   const bySignature = new Map<string, string>();
   const originals = new Map<
@@ -378,16 +396,15 @@ export async function reusableProgressiveReportAttempts(
       return null;
     const candidate = candidates[0];
     const signature = String(candidate.content_signature);
-    let previous = originals.get(signature);
+    let previous = preparation?.original ?? originals.get(signature);
     if (!previous) {
       previous = validateProgressiveRemoteReport(
-        preparation?.original ??
-          (await resolveStoredProgressiveReport(
-            db,
-            "worker",
-            candidate,
-            report.executionId,
-          )),
+        await resolveStoredProgressiveReport(
+          db,
+          "worker",
+          candidate,
+          report.executionId,
+        ),
         envelope,
       );
       if (previous.contentSignature !== signature) return null;
@@ -415,14 +432,15 @@ export async function reusableProgressiveReportAttempts(
       report: previous.report,
       envelope,
     });
-    if (
-      (Object.keys(projection) as Array<keyof typeof projection>).some(
-        (key) =>
-          analysisContentHash(projection[key] ?? null) !==
-          analysisContentHash(oldProjection[key] ?? null),
-      )
-    )
-      return null;
+    // Only the private frozen preparation can retain a projection digest.
+    // Ordinary callers still compare their current value after the read.
+    const projectedEvidence = analysisContentHash(projection.evidencePayload);
+    for (const key of Object.keys(projection) as Array<keyof typeof projection>) {
+      const digest = key === "evidencePayload"
+        ? projectedEvidence
+        : analysisContentHash(projection[key] ?? null);
+      if (digest !== analysisContentHash(oldProjection[key] ?? null)) return null;
+    }
     const attempt = candidate;
     const expectedWarnings = projection.qualityWarnings ?? [];
     const storedWarnings = attempt.quality_warnings ?? [];
@@ -439,31 +457,32 @@ export async function reusableProgressiveReportAttempts(
     )
       return null;
     if (!attempt.result_id) return null;
-    const hydrated = preparation
-      ? {
-          evidencePayload: preparation.evidence!.get(
-            String(attempt.result_attempt_id),
-          )?.payload,
-        }
-      : await readSweeperAttemptEvidence(db, {
-          id: String(attempt.result_attempt_id),
-          resultId: String(attempt.result_id),
-          simJobId: String(attempt.sim_job_id),
-          evidenceArchiveId:
-            attempt.evidence_archive_id == null
-              ? null
-              : String(attempt.evidence_archive_id),
-          evidenceStorageEventId:
-            attempt.evidence_storage_event_id == null
-              ? null
-              : String(attempt.evidence_storage_event_id),
-          evidencePayload: attempt.evidence_payload,
-        });
-    if (
-      analysisContentHash(hydrated.evidencePayload) !==
-      analysisContentHash(projection.evidencePayload)
-    )
-      return null;
+    // prepareAttemptSources hashes the actual decoded payload (including
+    // inline evidence) and rechecks the exact attempt owner after reading it.
+    if (preparation) {
+      const stored = preparation.evidence?.get(String(attempt.result_attempt_id));
+      if (!stored || stored.pin.applicationSha256 !== projectedEvidence) return null;
+    } else {
+      const hydrated = await readSweeperAttemptEvidence(db, {
+        id: String(attempt.result_attempt_id),
+        resultId: String(attempt.result_id),
+        simJobId: String(attempt.sim_job_id),
+        evidenceArchiveId:
+          attempt.evidence_archive_id == null
+            ? null
+            : String(attempt.evidence_archive_id),
+        evidenceStorageEventId:
+          attempt.evidence_storage_event_id == null
+            ? null
+            : String(attempt.evidence_storage_event_id),
+        evidencePayload: attempt.evidence_payload,
+      });
+      if (
+        analysisContentHash(hydrated.evidencePayload) !==
+        analysisContentHash(projection.evidencePayload)
+      )
+        return null;
+    }
     for (const field of fields) {
       const key = field.replace(
         /[A-Z]/g,
