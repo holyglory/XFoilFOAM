@@ -108,9 +108,11 @@ async function closeFastPassWork(db: DB, epochId: string) {
       AND EXISTS (
         SELECT FROM progressive_generations g JOIN progressive_work w ON w.generation_id=g.id
         JOIN progressive_fast_pass_targets p ON p.work_id=w.id AND p.high=f.high
+        JOIN progressive_generation_cohorts cursor ON cursor.generation_id=g.id
+          AND cursor.cohort=CASE WHEN f.high THEN 'high' ELSE 'low' END
         WHERE g.campaign_id=c.id AND g.epoch_id=${epochId}::uuid AND g.plan_revision_id=c.current_plan_revision_id
           AND g.status='active' AND NOT g.benchmark_only AND g.retained_benchmark_campaign_id IS NULL
-          AND w.stage=2 AND w.state='pending'
+          AND w.stage=2 AND w.state IN ('pending','complete') AND cursor.stage=2 AND cursor.status='active'
       )
     ORDER BY c.priority DESC,c."createdAt",c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
   `);
@@ -119,7 +121,10 @@ async function closeFastPassWork(db: DB, epochId: string) {
   // cache. A missing low-speed page must hold low. An open high-speed page
   // never holds low. Recheck new scope and the low precise barrier under lock.
   const cohort = campaign.high ? "high" : "low";
-  const closed = await db.execute(sql`
+  // A state change invalidates its credit page. After the planner verifies
+  // the completed work again, recount the cursor even if no pending rows
+  // remain. Only a pending work row earns a decision or a closure receipt.
+  const selected = await db.execute(sql`
     WITH ${fastPassFrontierSql(epochId)}, fast_scope AS MATERIALIZED (
       SELECT g.id AS generation_id,t.target_id,w.id AS work_id,w.state,cardinality(t.angles) AS required,
         p.credited,p.required AS recorded,p.dirty,p.checked_at,p.ready_ids,
@@ -137,11 +142,12 @@ async function closeFastPassWork(db: DB, epochId: string) {
         AND g.status<>'cancelled' AND NOT g.benchmark_only AND g.retained_benchmark_campaign_id IS NULL
         AND ${progressiveTargetCohortSql(sql`physical.physical`)}=${cohort}
     ), selected AS MATERIALIZED (
-      SELECT w.id,w.generation_id,s.required FROM fast_scope s
+      SELECT w.id,w.generation_id,w.state,s.required FROM fast_scope s
       JOIN progressive_work w ON w.id=s.work_id
       JOIN progressive_generations g ON g.id=s.generation_id
       JOIN progressive_fast_pass_targets p ON p.work_id=w.id
-      WHERE w.state='pending' AND g.status='active' AND ${progressiveExecutionPolicySql("g")}
+      WHERE w.state IN ('pending','complete') AND s.cohort_stage=2 AND s.cohort_status='active'
+        AND g.status='active' AND ${progressiveExecutionPolicySql("g")}
         AND EXISTS (SELECT FROM fast_pass_frontier f WHERE f.campaign_id=${campaign.id}::uuid
           AND f.fast_complete AND f.high=${campaign.high})
         AND p.dirty=false AND p.credited=p.required AND p.required=s.required AND p.high=${campaign.high}
@@ -165,7 +171,7 @@ async function closeFastPassWork(db: DB, epochId: string) {
         )
         AND NOT EXISTS (SELECT FROM progressive_scope_requests r WHERE r.campaign_id=${campaign.id}::uuid
           AND (r.requested_version<>r.processed_version OR r.error IS NOT NULL))
-      ORDER BY g.created_at,g.id,w.target_id
+      ORDER BY (w.state='pending') DESC,g.created_at,g.id,w.target_id
       LIMIT 512 FOR UPDATE OF g,w,p SKIP LOCKED
     ), decisions AS (
       INSERT INTO progressive_cfd_stage_decisions(work_id,ordinal,kind,reason,summary)
@@ -173,13 +179,16 @@ async function closeFastPassWork(db: DB, epochId: string) {
           WHERE d.work_id=s.id),-1),coalesce((SELECT max(u.ordinal) FROM progressive_cfd_units u WHERE u.work_id=s.id),-1)),
         'close_fast','verified_steady_fast_grid',
         jsonb_build_object('policy',${FAST_PASS_POLICY}::text,'cohort',${cohort}::text,'required',s.required,'credited',s.required)
-      FROM selected s RETURNING work_id
-    ) UPDATE progressive_work w SET state='complete',error=NULL,completed_at=clock_timestamp()
-      FROM decisions d WHERE w.id=d.work_id RETURNING w.generation_id
+      FROM selected s WHERE s.state='pending' RETURNING work_id
+    ), closed AS (
+      UPDATE progressive_work w SET state='complete',error=NULL,completed_at=clock_timestamp()
+      FROM decisions d WHERE w.id=d.work_id RETURNING w.id
+    )
+    SELECT s.generation_id,c.id IS NOT NULL AS closed FROM selected s LEFT JOIN closed c ON c.id=s.id
   `);
-  for (const id of new Set(closed.map(row => String(row.generation_id))))
+  for (const id of new Set(selected.map(row => String(row.generation_id))))
     await advanceGeneration(db, id);
-  return closed.length;
+  return selected.filter(row => row.closed).length;
 }
 
 export async function advanceProgressiveCfdStages(db: DB) {
