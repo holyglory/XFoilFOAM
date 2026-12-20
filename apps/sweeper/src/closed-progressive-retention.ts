@@ -18,6 +18,7 @@ import {
   type ProgressiveCancelledPartialAuthority,
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
+import type { Sql } from "@aerodb/db/client";
 import { sql, type SQL } from "drizzle-orm";
 import {
   knownTerminalRankForeignOwner,
@@ -38,6 +39,77 @@ import { progressiveReportedPointSources } from "@aerodb/db/progressive-remote-r
 import { setTimeout as delay } from "node:timers/promises";
 
 const CLOSED_PROGRESSIVE_ARCHIVE_ADMISSION_PASSES = 3;
+const CLOSED_WORKER_RETENTION_LEASE_PREFIX =
+  "airfoils-pro:closed-worker-retention:v1:";
+
+export class ClosedWorkerRetentionBusy extends Error {
+  constructor() {
+    super("Closed worker retention is already running for this job");
+  }
+}
+
+/**
+ * Coordinate one complete closed-worker operation across processes without
+ * holding a transaction or database row/table lock over archive or native I/O.
+ * The reserved session is deliberately supplied by a separate pool: callers
+ * using a one-slot work pool must never reserve that pool's only connection.
+ */
+export async function withClosedWorkerRetentionLease<T>(
+  rawSql: Sql | undefined,
+  job: string,
+  signal: AbortSignal,
+  operation: () => Promise<T>,
+): Promise<T> {
+  if (!rawSql) return operation();
+  signal.throwIfAborted();
+  const session = await rawSql.reserve();
+  const leaseKey = CLOSED_WORKER_RETENTION_LEASE_PREFIX + job;
+  let acquired = false;
+  let backendId: number | null = null;
+  let failure: unknown;
+  try {
+    signal.throwIfAborted();
+    const [lease] = await session`
+      SELECT pg_try_advisory_lock(hashtextextended(${leaseKey},0)) AS acquired,
+        pg_backend_pid() AS pid`;
+    if (lease?.acquired !== true) throw new ClosedWorkerRetentionBusy();
+    acquired = true;
+    backendId = Number(lease.pid);
+    if (!Number.isSafeInteger(backendId) || backendId <= 0)
+      throw Error("Closed worker retention lease omitted its session identity");
+    signal.throwIfAborted();
+    return await operation();
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    let releaseError: unknown;
+    if (acquired) {
+      try {
+        const [released] = await session`
+          SELECT pg_backend_pid() AS pid,
+            pg_advisory_unlock(hashtextextended(${leaseKey},0)) AS released`;
+        if (
+          Number(released?.pid) !== backendId ||
+          released?.released !== true
+        )
+          releaseError = Error(
+            "Closed worker retention lease was lost before release",
+          );
+      } catch (error) {
+        releaseError = error;
+      }
+    }
+    try {
+      session.release();
+    } finally {
+      // Preserve the operation's real custody/authority failure. A successful
+      // operation must prove that its cross-process lease was released.
+      if (releaseError !== undefined && failure === undefined)
+        throw Error("Closed worker retention lease could not be released");
+    }
+  }
+}
 
 type ClosedProgressiveArchiveAdmissionWait = (
   retryAfterMs: number,
@@ -3585,38 +3657,40 @@ async function confirmAutomaticFiles(db: DB, engine: ClosedProgressiveBackend, i
 /** Register a previously completed ordinary plan using the same full after-read as the stock sweeper. */
 export async function registerClosedWorkingFileRead(
   db: DB, engine: ClosedProgressiveBackend, job: string, expectedPlan: string,
-  signal: AbortSignal, preview = false, timeoutMs = 4500,
+  signal: AbortSignal, preview = false, timeoutMs = 4500, retentionSql?: Sql,
 ) {
   if (!/^[a-f0-9]{64}$/.test(expectedPlan)) throw Error("Invalid completed working-file plan");
-  const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS saved
+  return withClosedWorkerRetentionLease(retentionSql,job,signal,async () => {
+    const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS saved
     FROM sim_jobs WHERE id=${job}::uuid AND stripped_at IS NULL
       AND strip_report#>>'{closedProgressiveFiles,outcome}'='duplicate-files'
       AND strip_report#>>'{closedProgressiveFiles,complete}'='true'
       AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${expectedPlan}`);
-  if (!row) throw Error("No matching completed ordinary working-file receipt");
-  const saved = row.saved as AppliedFileReceipt;
-  if (saved.planSha256 !== expectedPlan || !validOrdinaryFilePins(saved))
-    throw Error("Incomplete ordinary working-file evidence identity");
-  const native = saved.automaticVerification;
-  const verified = await closedProgressiveJob(db, engine, job, {
-    now: new Date(), ageMs: 0, timeoutMs, signal, inspect: true, verifyCompleted: true, registerCompletedRead: true,
-    automatic: Boolean(native), keepMedia: Boolean(saved.mediaSha256),
-    expectedPlan, expectedScientificSha256: saved.scientificSha256, expectedMediaSha256: saved.mediaSha256,
-    expectedRestoreSha256: native?.restoreSha256, expectedNativeOwner: native?.owner,
-  });
-  if (!("workingRead" in verified) || !verified.workingRead || !verified.plan.replayed ||
-      verified.mediaSha256 !== saved.mediaSha256 || verified.workingRead.sources.length === 0)
-    throw Error("Native peer did not verify the completed working-file inventory");
-  if (preview) return verified.workingRead;
-  const body = JSON.stringify(verified.workingRead);
-  // Compare-and-swap only the new read metadata. The original file receipt remains intact.
-  const changed = await db.execute(sql`UPDATE sim_jobs SET strip_report =
+    if (!row) throw Error("No matching completed ordinary working-file receipt");
+    const saved = row.saved as AppliedFileReceipt;
+    if (saved.planSha256 !== expectedPlan || !validOrdinaryFilePins(saved))
+      throw Error("Incomplete ordinary working-file evidence identity");
+    const native = saved.automaticVerification;
+    const verified = await closedProgressiveJob(db, engine, job, {
+      now: new Date(), ageMs: 0, timeoutMs, signal, inspect: true, verifyCompleted: true, registerCompletedRead: true,
+      automatic: Boolean(native), keepMedia: Boolean(saved.mediaSha256),
+      expectedPlan, expectedScientificSha256: saved.scientificSha256, expectedMediaSha256: saved.mediaSha256,
+      expectedRestoreSha256: native?.restoreSha256, expectedNativeOwner: native?.owner,
+    });
+    if (!("workingRead" in verified) || !verified.workingRead || !verified.plan.replayed ||
+        verified.mediaSha256 !== saved.mediaSha256 || verified.workingRead.sources.length === 0)
+      throw Error("Native peer did not verify the completed working-file inventory");
+    if (preview) return verified.workingRead;
+    const body = JSON.stringify(verified.workingRead);
+    // Compare-and-swap only the new read metadata. The original file receipt remains intact.
+    const changed = await db.execute(sql`UPDATE sim_jobs SET strip_report =
       strip_report || jsonb_build_object('closedWorkingFileRead',${body}::jsonb)
     WHERE id=${job}::uuid AND stripped_at IS NULL AND strip_report->'closedProgressiveFiles'=${JSON.stringify(saved)}::jsonb
       AND (NOT strip_report ? 'closedWorkingFileRead' OR strip_report->'closedWorkingFileRead'=${body}::jsonb)
     RETURNING id`);
-  if (changed.length !== 1) throw Error("Completed working-file authority changed during verification");
-  return verified.workingRead;
+    if (changed.length !== 1) throw Error("Completed working-file authority changed during verification");
+    return verified.workingRead;
+  });
 }
 
 export type ClosedWorkingFileReverification = {
@@ -3916,6 +3990,7 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
 function holdReason(error: unknown) {
   const message = error instanceof Error ? error.message : "";
   if (error instanceof WorkerFrameImageTransferBudget) return "bounded frame image transfer";
+  if (error instanceof ClosedWorkerRetentionBusy) return "worker-busy";
   if (message.startsWith("registered-frame-protection-gap:")) return "registered-frame-protection-gap";
   if (message.startsWith("registered-artifact-protection-gap:")) return "registered-artifact-protection-gap";
   if (error instanceof EngineError) return `engine-${error.status ?? "unavailable"}`;
@@ -3956,6 +4031,7 @@ export async function stripClosedProgressiveJobs(
     points: FrameImagePointBinding[],
     signal: AbortSignal,
   ) => Promise<FrameImageCustodyReceipt[]>,
+  retentionSql?: Sql,
 ) {
   if (limit <= 0 || stop?.aborted) return 0;
   const deadline = AbortSignal.timeout(20 * 60_000);
@@ -3981,21 +4057,26 @@ export async function stripClosedProgressiveJobs(
     attempted++;
     const receipt = row.receipt as AppliedFileReceipt | null;
     try {
-      if (receipt?.automaticVerification?.state === "awaiting-readback") {
-        if (automatic && await confirmAutomaticFiles(db,engine,id,receipt,now,ageMs,timeoutMs,signal)) completed++;
-        continue;
-      }
-      const result = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic,
-        ...(prepareFrameCustody ? {prepareFrameCustody} : {})});
-      if (!result.settled) {
-        if (automatic) await deferAutomaticFiles(db,id,"owner-changed");
-        continue;
-      }
-      if (automatic) {
-        const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${id}::uuid`);
-        if (row?.receipt && await confirmAutomaticFiles(db,engine,id,row.receipt as AppliedFileReceipt,now,ageMs,timeoutMs,signal))
-          completed++;
-      } else completed++;
+      const run = async () => {
+        if (receipt?.automaticVerification?.state === "awaiting-readback") {
+          if (automatic && await confirmAutomaticFiles(db,engine,id,receipt,now,ageMs,timeoutMs,signal)) completed++;
+          return;
+        }
+        const result = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic,
+          ...(prepareFrameCustody ? {prepareFrameCustody} : {})});
+        if (!result.settled) {
+          if (automatic) await deferAutomaticFiles(db,id,"owner-changed");
+          return;
+        }
+        if (automatic) {
+          const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${id}::uuid`);
+          if (row?.receipt && await confirmAutomaticFiles(db,engine,id,row.receipt as AppliedFileReceipt,now,ageMs,timeoutMs,signal))
+            completed++;
+        } else completed++;
+      };
+      await (automatic && retentionSql
+        ? withClosedWorkerRetentionLease(retentionSql,id,signal,run)
+        : run());
     } catch (error) {
       const reason = holdReason(error);
       if (automatic)

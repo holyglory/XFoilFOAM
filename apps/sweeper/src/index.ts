@@ -38,6 +38,9 @@ const { db, sql, engine } = makeContext();
 const critical = makeIsolatedDatabase(2);
 const hubProgress = configuredDeploymentRole() === "hub" ? null : makeIsolatedDatabase(4);
 const retention = makeIsolatedDatabase(1);
+const closedWorkerRetentionLease = configuredDeploymentRole() === "remote-solver"
+  ? makeIsolatedDatabase(2)
+  : null;
 const evidence = makeDefaultHistoricalStagingDatabase(8);
 const reports = makeIsolatedDatabase(reportLaneCount);
 const archive = makeIsolatedDatabase(2);
@@ -68,6 +71,7 @@ try {
     critical.sql.end(),
     hubProgress?.sql.end(),
     retention.sql.end(),
+    closedWorkerRetentionLease?.sql.end(),
     evidence.sql.end(),
     reports.sql.end(),
     archive.sql.end(),
@@ -125,7 +129,13 @@ try {
     },
     {
       name: "retention",
-      run: (signal) => runRetentionService(retention.db, engine, signal),
+      run: (signal) =>
+        runRetentionService(
+          retention.db,
+          engine,
+          signal,
+          closedWorkerRetentionLease?.sql,
+        ),
     },
     {
       name: "progressive-capabilities",
@@ -178,6 +188,7 @@ try {
     critical.sql.end(),
     hubProgress?.sql.end(),
     retention.sql.end(),
+    closedWorkerRetentionLease?.sql.end(),
     evidence.sql.end(),
     reports.sql.end(),
     archive.sql.end(),

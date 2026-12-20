@@ -3,6 +3,7 @@ import { createClient } from "@aerodb/db";
 import { retireClosedWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
 import { retireLegacyClosedRansJob } from "./legacy-closed-rans-retirement";
 import { retireCancelledPartialJob } from "./cancelled-partial-retirement";
+import { ClosedWorkerRetentionBusy } from "./closed-progressive-retention";
 import { FileRetentionHold } from "./retention-files";
 import { channel } from "node:diagnostics_channel";
 import { ArchiveAdmissionBusy } from "./registered-retention-owner";
@@ -50,6 +51,10 @@ const ordinaryAction = mode === "--preview" ? "preview" : mode === "--recover" ?
 const action = partialAction ?? legacyAction ?? ordinaryAction;
 const client = createClient({ max: 2, connection: { application_name: partialAction ? "cancelled-partial-retirement" : "closed-worker-retirement",
   ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } });
+const leaseClient = !partialAction && !legacyAction
+  ? createClient({ max: 1, connection: { application_name: "closed-worker-retention-lease",
+      ...(action === "preview" ? { default_transaction_read_only: "on" } : {}) } })
+  : null;
 // Only retain fixed categories. Never retain signed URLs, stack traces or request objects.
 const started = performance.now();
 let route = "local", requests = 0, responses = 0, lastStatus: number | undefined, busy = 0;
@@ -80,23 +85,26 @@ try {
     action:ordinaryAction, ...(mode === "--release" ? { ordinaryPlan: plan } : { plan }),
     volume: process.env.MEDIA_DIR ?? "/data/airfoilfoam",
     timeoutMs: 60_000, signal: AbortSignal.timeout(30 * 60_000),
+    retentionSql: leaseClient?.sql,
   });
   console.log(JSON.stringify(receipt));
 } catch (error) {
   // Do not log request errors or SQL with payloads, bindings, signed links or credentials.
-  const reason = error instanceof ArchiveAdmissionBusy ? "Archive admission busy" :
+  const reason = error instanceof ClosedWorkerRetentionBusy ? "Closed worker retention busy" :
+    error instanceof ArchiveAdmissionBusy ? "Archive admission busy" :
     error instanceof FileRetentionHold ? error.message :
     error instanceof Error && /^[a-zA-Z0-9 ,.-]{1,140}$/.test(error.message) ? error.message : "custody check failed";
   const database = databaseSqlState(error);
   console.error(JSON.stringify({ job, status: "held", reason,
     elapsedMs: Math.round(performance.now() - started), route, requests, responses, busy, lastStatus,
-    failure: error instanceof ArchiveAdmissionBusy ? "busy" : error instanceof FileRetentionHold ? "native" :
+    failure: error instanceof ClosedWorkerRetentionBusy || error instanceof ArchiveAdmissionBusy ? "busy" : error instanceof FileRetentionHold ? "native" :
       error instanceof Error && ["TimeoutError","AbortError","TypeError"].includes(error.name) ? error.name : "verification",
     ...(database ? { database } : {}) }));
   process.exitCode = 1;
 } finally {
   requestChannel.unsubscribe(onRequest);
   headerChannel.unsubscribe(onResponse);
+  await leaseClient?.sql.end();
   await client.sql.end();
 }
 }

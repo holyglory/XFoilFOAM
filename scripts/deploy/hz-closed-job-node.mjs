@@ -438,6 +438,18 @@ async function run(next) {
       application_name: "closed-progressive-operator",
     },
   });
+  // Keep the cross-process job lease on a separate pool. The operational
+  // client intentionally remains one-slot and must retain its only connection
+  // for the short custody transactions while native I/O is in flight.
+  const leaseClient = createClient({
+    max: 1,
+    connection: {
+      default_transaction_read_only: inspect ? "on" : "off",
+      statement_timeout: "30s",
+      lock_timeout: "500ms",
+      application_name: "closed-progressive-retention-lease",
+    },
+  });
   try {
     const [mode] = await client.sql.unsafe("SHOW transaction_read_only");
     if ((mode.transaction_read_only === "on") !== inspect)
@@ -489,33 +501,39 @@ async function run(next) {
     }
     const backend = createNativeBackend(scope, token, next);
     let admissionRetries = 0;
-    const result = await withReadbackTransport(
-      engineRequire("undici"),
-      () =>
-        exports.closedProgressiveJob(client.db, backend, scope.id, {
-          now: new Date(),
-          ageMs: retentionConfigFromEnv().stripMinAgeMs,
-          timeoutMs: DEFAULT_RETENTION_QUERY_TIMEOUT_MS,
-          inspect,
-          expectedPlan: scope.plan ?? undefined,
-          verifyCompleted: scope.mode === "verify",
-          expectedScientificSha256: scope.expectedScience ?? undefined,
-          keepMedia: scope.keepMedia === true,
-          ...(postCloseRanks ? {} : {
-            historicalRaw: scope.historicalRaw === true,
-            preserveSolver: scope.preserveSolver,
-            ...(startupOnly ? {startupOnly:true, standaloneSibling:true}:{}),
-            expectedRegisteredStopSha256: scope.expectedTerminalStop,
-            linkedContinuation: scope.linkedContinuation,
+    const operationSignal = AbortSignal.timeout(20 * 60_000);
+    const result = await exports.withClosedWorkerRetentionLease(
+      leaseClient.sql,
+      scope.id,
+      operationSignal,
+      () => withReadbackTransport(
+        engineRequire("undici"),
+        () =>
+          exports.closedProgressiveJob(client.db, backend, scope.id, {
+            now: new Date(),
+            ageMs: retentionConfigFromEnv().stripMinAgeMs,
+            timeoutMs: DEFAULT_RETENTION_QUERY_TIMEOUT_MS,
+            inspect,
+            expectedPlan: scope.plan ?? undefined,
+            verifyCompleted: scope.mode === "verify",
+            expectedScientificSha256: scope.expectedScience ?? undefined,
+            keepMedia: scope.keepMedia === true,
+            ...(postCloseRanks ? {} : {
+              historicalRaw: scope.historicalRaw === true,
+              preserveSolver: scope.preserveSolver,
+              ...(startupOnly ? {startupOnly:true, standaloneSibling:true}:{}),
+              expectedRegisteredStopSha256: scope.expectedTerminalStop,
+              linkedContinuation: scope.linkedContinuation,
+            }),
+            ...(terminalRanks ? {terminalRanks:true, standaloneSibling:true}:{}),
+            ...(postCloseRanks ? {postCloseRanks:true, ordinaryPlan:scope.ordinaryPlan}:{}),
+            expectedMediaSha256: scope.expectedMedia ?? undefined,
+            signal: operationSignal,
           }),
-          ...(terminalRanks ? {terminalRanks:true, standaloneSibling:true}:{}),
-          ...(postCloseRanks ? {postCloseRanks:true, ordinaryPlan:scope.ordinaryPlan}:{}),
-          expectedMediaSha256: scope.expectedMedia ?? undefined,
-          signal: AbortSignal.timeout(20 * 60_000),
-        }),
-      () => {
-        admissionRetries++;
-      },
+        () => {
+          admissionRetries++;
+        },
+      ),
     );
     if (!inspect && !result.settled)
       throw Error("Final locked ownership or eligibility check refused");
@@ -534,6 +552,7 @@ async function run(next) {
       ...(postCloseRanks ? {postCloseRanks:true, ordinaryPlanSha256:result.ordinaryPlanSha256}:{}),
     };
   } finally {
+    await leaseClient.sql.end({ timeout: 2 });
     await client.sql.end({ timeout: 2 });
   }
 }

@@ -13,6 +13,7 @@ import {
   solverEvidenceArtifacts,
   solverDirectLifecycleSql,
 } from "@aerodb/db";
+import type { Sql } from "@aerodb/db/client";
 import { EngineError, type EngineClient } from "@aerodb/engine-client";
 import { eq, inArray, sql } from "drizzle-orm";
 import { readdir, stat, unlink } from "node:fs/promises";
@@ -63,6 +64,8 @@ export interface RetentionTickOptions extends Partial<RetentionConfig> {
   reclaimOptionalCaseState?: boolean;
   /** Exact media must be durably bound before its producing directory moves. */
   requireDurableMediaBinding?: boolean;
+  /** Separate pool used only for the cross-process closed-worker lease. */
+  closedWorkerRetentionSql?: Sql;
 }
 
 interface StripCandidate {
@@ -233,7 +236,8 @@ export async function stripTerminalJobs(
               points,
               signal,
             )
-          : undefined)
+          : undefined,
+        options.closedWorkerRetentionSql)
     : 0;
   const remainingStripMax = config.stripMaxPerTick - progressiveStripped;
   if (remainingStripMax <= 0) return progressiveStripped;

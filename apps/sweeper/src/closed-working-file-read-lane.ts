@@ -1,4 +1,5 @@
 import type { DB } from "@aerodb/db";
+import type { Sql } from "@aerodb/db/client";
 import { sql } from "drizzle-orm";
 import { registerClosedWorkingFileRead } from "./closed-progressive-retention";
 import { FileRetentionHold, RetentionFiles } from "./retention-files";
@@ -16,14 +17,14 @@ export type ClosedWorkingFileReadReceipt = {
 
 /** Registers metadata only; the registrar always uses a read-only completed replay. */
 export async function registerClosedWorkingFileCandidate(
-  db: DB, candidate: Candidate, signal: AbortSignal, volume: string,
+  db: DB, candidate: Candidate, signal: AbortSignal, volume: string, retentionSql?: Sql,
 ): Promise<ClosedWorkingFileReadReceipt | null> {
   if (signal.aborted) return null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(20 * 60_000)]);
   try {
     const peer = new RetentionFiles(volume, deadline);
     if (!peer.available()) throw new FileRetentionHold("Working-file reader unavailable");
-    const read = await registerClosedWorkingFileRead(db, peer, candidate.job, candidate.plan, deadline, false, 30_000);
+    const read = await registerClosedWorkingFileRead(db, peer, candidate.job, candidate.plan, deadline, false, 30_000, retentionSql);
     await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report-'closedWorkingFileReadRetry'
       WHERE id=${candidate.job}::uuid AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${candidate.plan}
         AND strip_report#>>'{closedWorkingFileRead,plan}'=${read.plan}`);

@@ -34,11 +34,13 @@ import {
   CLOSED_WORKING_FILE_REVERIFICATION_OWNERS,
   type ClosedProgressiveBackend,
   type ClosedProgressiveReclaimResponse,
+  ClosedWorkerRetentionBusy,
   closedProgressiveJob,
   registerClosedWorkingFileRead,
   registeredMediaIds,
   reverifyClosedWorkingFileRead,
   stripClosedProgressiveJobs,
+  withClosedWorkerRetentionLease,
   withClosedProgressiveArchiveAdmissionRetry,
 } from "../src/closed-progressive-retention";
 import { ArchiveAdmissionBusy } from "../src/registered-retention-owner";
@@ -78,6 +80,76 @@ afterEach(() => {
   vi.unstubAllEnvs();
   assignmentSignatures.clear();
   resetRetentionMemory();
+});
+
+it("coordinates closed-worker operations across independent one-slot connections", async () => {
+  const first = createClient({max:1,connection:{application_name:"closed-retention-lease-first"}});
+  const second = createClient({max:1,connection:{application_name:"closed-retention-lease-second"}});
+  const sameJob = randomUUID();
+  let releaseFirst!: () => void;
+  const firstReady = new Promise<void>(resolve => { releaseFirst = resolve; });
+  let firstEntered!: () => void;
+  const entered = new Promise<void>(resolve => { firstEntered = resolve; });
+  try {
+    const firstOperation = withClosedWorkerRetentionLease(
+      first.sql,
+      sameJob,
+      AbortSignal.timeout(10_000),
+      async () => {
+        firstEntered();
+        await firstReady;
+        return "first";
+      },
+    );
+    await entered;
+    let secondRan = false;
+    await expect(withClosedWorkerRetentionLease(
+      second.sql,
+      sameJob,
+      AbortSignal.timeout(10_000),
+      async () => {
+        secondRan = true;
+        return "second";
+      },
+    )).rejects.toBeInstanceOf(ClosedWorkerRetentionBusy);
+    expect(secondRan).toBe(false);
+    releaseFirst();
+    await expect(firstOperation).resolves.toBe("first");
+
+    let active = 0;
+    let maximum = 0;
+    const overlap = async () => {
+      active++;
+      maximum = Math.max(maximum, active);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      active--;
+    };
+    await Promise.all([
+      withClosedWorkerRetentionLease(first.sql, randomUUID(), AbortSignal.timeout(10_000), overlap),
+      withClosedWorkerRetentionLease(second.sql, randomUUID(), AbortSignal.timeout(10_000), overlap),
+    ]);
+    expect(maximum).toBe(2);
+
+    const aborted = new AbortController();
+    await expect(withClosedWorkerRetentionLease(
+      first.sql,
+      sameJob,
+      aborted.signal,
+      async () => {
+        aborted.abort();
+        throw Error("caller aborted");
+      },
+    )).rejects.toThrow("caller aborted");
+    await expect(withClosedWorkerRetentionLease(
+      second.sql,
+      sameJob,
+      AbortSignal.timeout(10_000),
+      async () => "after-failure",
+    )).resolves.toBe("after-failure");
+  } finally {
+    releaseFirst?.();
+    await Promise.all([first.sql.end(), second.sql.end()]);
+  }
 });
 function checkpointOwnerResponse(input: unknown, checkpoint?: { assignmentSignature: string; historicalRaw: boolean }) {
   const id = new URL(String(input)).pathname.match(/^\/api\/sync\/v1\/progressive-executions\/([a-f0-9-]+)\/historical-raw-archives\/retention-owner$/)?.[1];
