@@ -67,6 +67,7 @@ type History = {
   proof_signature: string | null;
   request_payload: unknown;
   has_evidence: boolean;
+  measured_evidence_seconds: number | null;
   has_result_attempt: boolean;
   has_artifact: boolean;
   has_runtime_work: boolean;
@@ -165,6 +166,8 @@ async function readHistory(connection: DB, candidate: Candidate): Promise<Histor
       stopped.proof_signature, job.request_payload,
       EXISTS (SELECT 1 FROM progressive_cfd_evidence evidence
         WHERE evidence.attempt_token = history.token) AS has_evidence,
+      (SELECT max(evidence.solver_active_seconds) FROM progressive_cfd_evidence evidence
+        WHERE evidence.attempt_token = history.token) AS measured_evidence_seconds,
       EXISTS (SELECT 1 FROM result_attempts raw
         WHERE raw.sim_job_id = history.sim_job_id) AS has_result_attempt,
       EXISTS (SELECT 1 FROM solver_evidence_artifacts artifact
@@ -235,6 +238,10 @@ function validateHistory(candidate: Candidate, history: History[]): boolean {
         analysisContentHash(proof) !== item.proof_signature
       )
         return false;
+      const evidenceSeconds = item.measured_evidence_seconds;
+      if (evidenceSeconds !== null && (!Number.isFinite(Number(evidenceSeconds)) ||
+          Number(evidenceSeconds) < 0 || Number(evidenceSeconds) > Number(item.active_seconds))) return false;
+      if (Number(item.active_seconds) > 0 && !item.runtime && evidenceSeconds === null) return false;
       const runtime = item.runtime;
       if (runtime && (runtime.engineJobId !== item.engine_job_id || runtime.exactTime !== true ||
           runtime.beforeStop !== true || !Number.isFinite(runtime.activeSeconds) || runtime.activeSeconds < 0 ||

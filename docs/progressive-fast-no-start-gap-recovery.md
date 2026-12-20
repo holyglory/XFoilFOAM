@@ -45,6 +45,8 @@ A genuine parent may retain measured runtime: its authenticated observation
 must precede its exact terminal stop, match its original allocation and have
 already been credited to the attempt. The cumulative attempt charges must
 match the unit total within the existing runtime-accounting roundoff bound.
+Every stored evidence-time receipt must also fit within its attempt's charge;
+positive charges require a retained runtime observation or measured evidence.
 No runtime, warning, evidence or charge is removed or rewritten by recovery.
 
 Apply changes only the unit state to `gap` and clears scheduling lease fields;

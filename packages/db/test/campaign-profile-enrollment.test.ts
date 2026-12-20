@@ -3608,11 +3608,12 @@ describe("progressive durable stage transitions", () => {
     })).rejects.toThrow("unique, exact, bounded reviewed unit list");
   }, 120_000);
 
-  it.each(["target", "runtime-owner", "runtime-signature", "runtime-credit", "unit-credit",
+  it.each(["target", "runtime-owner", "runtime-signature", "runtime-credit", "evidence-credit", "unit-credit",
     "runtime-allocation", "runtime-after-stop", "no-start-work", "no-start-runtime", "no-start-running",
     "no-start-evidence", "no-start-artifact",
     "three-no-starts"] as const)("caps repeated never-started submissions: refuses %s without mutation", async fault => {
-    const { fixture, lease, evidence, firstNoStart, allocation } = await noStartGapFixture(45, fault === "target");
+    const { fixture, lease, evidence, firstNoStart, allocation } = await noStartGapFixture(
+      fault === "evidence-credit" ? null : 45, fault === "target");
     if (fault === "three-no-starts") {
       await addNeverStartedAttemptHistory(fixture, lease);
       await db.execute(sql`UPDATE progressive_cfd_units SET attempts=4 WHERE id=${lease.id}::uuid`);
@@ -3624,11 +3625,12 @@ describe("progressive durable stage transitions", () => {
         await tx.execute(sql`UPDATE progressive_cfd_runtime_progress SET engine_job_id=${randomUUID()} WHERE attempt_token=${lease.token}::uuid`);
       else if (fault === "runtime-signature")
         await tx.execute(sql`UPDATE progressive_cfd_runtime_progress SET observation_signature=${"0".repeat(64)} WHERE attempt_token=${lease.token}::uuid`);
-      else if (fault === "runtime-credit") {
+      else if (fault === "runtime-credit" || fault === "evidence-credit") {
         // Keep the unit/attempt sum internally consistent, but below the
-        // authentic 45-second runtime. This cannot forgive uncharged work.
-        await tx.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=44 WHERE token=${lease.token}::uuid`);
-        await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=44 WHERE id=${lease.id}::uuid`);
+        // authentic runtime or evidence time. Neither can forgive uncharged work.
+        const charged = fault === "runtime-credit" ? 44 : 59;
+        await tx.execute(sql`UPDATE progressive_cfd_attempts SET active_seconds=${charged} WHERE token=${lease.token}::uuid`);
+        await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=${charged} WHERE id=${lease.id}::uuid`);
       } else if (fault === "unit-credit")
         await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=59 WHERE id=${lease.id}::uuid`);
       else if (fault === "runtime-allocation") {
