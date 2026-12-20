@@ -2,13 +2,7 @@
 set -eu
 case "$1" in
   historical)
-    # Match the engine check's interpreter fallback; import this checkout's sources.
-    python="$PWD/.venv/bin/python"
-    if [ ! -x "$python" ]; then
-      common=$(git rev-parse --path-format=absolute --git-common-dir)
-      python="${common%/*}/.venv/bin/python"
-    fi
-    test -x "$python"
+    . ./scripts/dev/retention-python.sh
     PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 exec "$python" scripts/dev/isolated-retirement.py ;;
   workspace) exec corepack pnpm install --offline --frozen-lockfile --ignore-scripts ;;
   schema|seed)
@@ -18,13 +12,7 @@ case "$1" in
   types)
     exec corepack pnpm --filter @aerodb/sweeper --filter @aerodb/api --filter @aerodb/engine-client typecheck ;;
   node|engine|custody|retirement)
-    # Worktrees can use the repository's installed interpreter; always import this checkout's sources.
-    python="$PWD/.venv/bin/python"
-    if [ ! -x "$python" ]; then
-      common=$(git rev-parse --path-format=absolute --git-common-dir)
-      python="${common%/*}/.venv/bin/python"
-    fi
-    test -x "$python"
+    . ./scripts/dev/retention-python.sh
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
     if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared retirement shard required}"; fi
     if [ "$1" = engine ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared engine shard required}"; fi
