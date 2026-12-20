@@ -13,6 +13,7 @@ import { OPENCFD_2606_ENGINE } from "@aerodb/engine-client";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { createHash, randomUUID } from "node:crypto";
+import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { fstatSync, type ReadStream } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -355,72 +356,92 @@ it("restores exact PostgreSQL text and delta members after closure through both 
   ).resolves.toEqual(f.reports[1]);
 });
 
-it("isolates exact local worker JSONL delivery while preserving EOF rejection", async () => {
-  const f = await fixture();
-  const volume = await mkdtemp(join(tmpdir(), "report-broker-local-volume-"));
-  directories.push(volume);
-  vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", volume);
-  const reader = makeWorkerDeliveryArchiveReader(f.db);
-  const awaitReader = async (signal: AbortSignal) => {
-    if (!reader.join) throw new Error("Expected supervised worker reader join");
-    await reader.join(signal);
-  };
-  const deadlineAtMs = Date.now() + 10_000;
-
-  const raw = new Error("raw owner diagnostic must stay inside the child");
-  f.execute.mockImplementationOnce(async () => {
-    throw raw;
-  });
-  const firstSignal = new AbortController();
-  await expect(
-    reader.read(
-      { ...f.identity, signal: firstSignal.signal },
-      f.db,
-      { deadlineAtMs },
-    ),
-  ).rejects.toMatchObject({
-    message: "Worker report restoration process failed",
-  });
-  await awaitReader(firstSignal.signal);
-
-  await storeWorkerReportVolume(Readable.from([f.bytes]), f.archive);
-  const signal = new AbortController();
-  await expect(
-    reader.read(
-      { ...f.identity, signal: signal.signal },
-      f.db,
-      { deadlineAtMs: Date.now() + 10_000 },
-    ),
-  ).resolves.toBe(f.texts[1]);
-  await awaitReader(signal.signal);
-
-  const damaged = Buffer.from(f.bytes);
-  damaged[damaged.length - 1] ^= 1;
-  const damagedSha256 = createHash("sha256").update(damaged).digest("hex");
-  const damagedArchive = {
-    ...f.archive,
-    storedSha256: damagedSha256,
-    storedByteSize: damaged.length,
-    crc32c: checksum(damaged),
-    objectKey: f.archive.objectKey.replace(f.sha256, damagedSha256),
-  };
-  await storeWorkerReportVolume(Readable.from([damaged]), damagedArchive);
-  const damagedSignal = new AbortController();
-  await expect(
-    reader.read(
-      {
-        ...f.identity,
-        ...damagedArchive,
-        signal: damagedSignal.signal,
+it.each(["owner error", "exact bytes", "damaged EOF"] as const)(
+  "isolates exact local worker JSONL delivery while preserving EOF rejection (%s)",
+  async (stage) => {
+    const f = await fixture();
+    const volume = await mkdtemp(join(tmpdir(), "report-broker-local-volume-"));
+    directories.push(volume);
+    vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", volume);
+    const reader = makeWorkerDeliveryArchiveReader(f.db);
+    const awaitReader = async (signal: AbortSignal) => {
+      if (!reader.join) throw new Error("Expected supervised worker reader join");
+      await reader.join(signal);
+    };
+    const stop = new AbortController();
+    let reading: Promise<string> | undefined;
+    let child: ChildProcess | undefined;
+    let closed = false;
+    const emit = ChildProcess.prototype.emit;
+    const observe = vi.spyOn(ChildProcess.prototype, "emit").mockImplementation(
+      function (this: ChildProcess, event: string | symbol, ...args: unknown[]) {
+        if (this.spawnargs?.some(arg => arg.endsWith("/progressive-worker-report-read-process.ts"))) {
+          child = this;
+          if (event === "close") closed = true;
+        }
+        return Reflect.apply(emit, this, [event, ...args]);
       },
-      f.db,
-      { deadlineAtMs: Date.now() + 10_000 },
-    ),
-  ).rejects.toMatchObject({
-    message: "Worker report restoration process failed",
-  });
-  await awaitReader(damagedSignal.signal);
-});
+    );
+    try {
+      let identity = f.identity;
+      if (stage === "owner error") {
+        f.execute.mockImplementationOnce(async () => {
+          throw new Error("raw owner diagnostic must stay inside the child");
+        });
+      } else {
+        const bytes = Buffer.from(f.bytes);
+        if (stage === "damaged EOF") {
+          bytes[bytes.length - 1] ^= 1;
+          const sha256 = createHash("sha256").update(bytes).digest("hex");
+          identity = {
+            ...identity,
+            storedSha256: sha256,
+            storedByteSize: bytes.length,
+            crc32c: checksum(bytes),
+            objectKey: f.archive.objectKey.replace(f.sha256, sha256),
+          };
+        }
+        await storeWorkerReportVolume(Readable.from([bytes]), identity);
+      }
+
+      // Each real child keeps its original ten-second deadline. Give that
+      // single operation and its mandatory join a finite harness budget;
+      // three child startups must not share Vitest's default five seconds.
+      const started = performance.now();
+      reading = reader.read(
+        { ...identity, signal: stop.signal },
+        f.db,
+        { deadlineAtMs: Date.now() + 10_000 },
+      );
+      if (stage === "exact bytes")
+        await expect(reading).resolves.toBe(f.texts[1]);
+      else
+        await expect(reading).rejects.toMatchObject({
+          message: "Worker report restoration process failed",
+        });
+      await awaitReader(stop.signal);
+      expect(f.execute).toHaveBeenCalledOnce();
+      expect(child?.pid).toBeGreaterThan(0);
+      expect(child?.pid).not.toBe(process.pid);
+      expect(closed, "The child must be reaped before its read settles").toBe(true);
+      expect(child?.connected).toBe(false);
+      console.info("Isolated worker JSONL stage", {
+        stage,
+        elapsedMs: performance.now() - started,
+      });
+    } finally {
+      stop.abort();
+      try {
+        if (reading) await Promise.allSettled([reading]);
+        await awaitReader(stop.signal);
+      } finally {
+        observe.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    }
+  },
+  15_000,
+);
 
 it("rejects changed restore headers and mismatched exact member identities", async () => {
   const f = await fixture();
