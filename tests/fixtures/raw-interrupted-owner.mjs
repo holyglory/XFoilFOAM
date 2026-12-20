@@ -19,7 +19,7 @@ const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = ran
 const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
 const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
   expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
-  airfoil: { name: "synthetic-forensic-source" }, chord_lengths: [12], speeds: [34],
+  airfoil: { name: "existing-naca0012-test-fixture", coordinates: readFileSync(root + "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat", "utf8") }, chord_lengths: [12], speeds: [34],
   aoa: { angles: units.map(unit => unit.alpha) }, solver: { warm_start: true },
   resources: { case_concurrency: 1, case_solver_allocations: units.map(unit =>
     ({ chord: 12, speed: 34, aoa_deg: unit.alpha, limit_seconds: unit.activeBudgetSeconds })) } };

@@ -1799,7 +1799,8 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False)
     monkeypatch.setattr(driver, "raw", p.module)
     engine_hashes = {"synthetic-native-source": "0" * 64}
     p.scope["binding"]["engineSourceSha256"] = p.module.sha(p.module.canonical(engine_hashes))
-    request = {"execution_id": p.scope["binding"]["engineJobId"], "airfoil": {"name": "synthetic-forensic-source"},
+    coordinates = (Path(__file__).parent / "fixtures/naca0012/n0012points_superbig_clust_fix.dat").read_text()
+    request = {"execution_id": p.scope["binding"]["engineJobId"], "airfoil": {"name": "existing-naca0012-test-fixture", "coordinates": coordinates},
                "chord_lengths": [12], "speeds": [34], "aoa": {"angles": [u["alpha"] for u in p.scope["binding"]["units"]]}}
     stop = {"job_id": p.scope["binding"]["engineJobId"], "ownership_basis": "recorded_execution_namespace",
             "execution_stopped": True, "producer_stopped": True, "namespace_verified": True,
@@ -2026,7 +2027,7 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
         assert target == after[name][1]
 
 
-@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "owner race", "producer race", "identity race"])
+@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "owner race", "producer race", "identity race", "record inode race"])
 def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tmp_path, monkeypatch, fault):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
@@ -2054,6 +2055,11 @@ def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tm
             result = capture(*args)
             if fault == "producer race":
                 p.process_ids.append(1234)
+            elif fault == "record inode race":
+                path = p.source / "runtime.json"
+                original = path.read_bytes()
+                path.unlink()
+                path.write_bytes(original)
             else:
                 (p.source / ".publication.lock").unlink()
                 (p.source / ".publication.lock").touch()

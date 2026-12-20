@@ -104,11 +104,14 @@ def source_guard(raw, scope_bytes, pins, engine_request, stop_proof, *, expected
             handles.append((parent_fd, name, fd, raw.base._identity(st)))
             identities[name] = {"device": st.st_dev, "inode": st.st_ino}
 
+        record_stamps = {}
         def read(name, limit=2 * 1024**2, optional=False, parent_fd=root_fd):
+            key = ("submission/" if parent_fd == submission_fd else "job/") + name
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
             except FileNotFoundError:
                 if optional:
+                    raw.require(record_stamps.setdefault(key, None) is None, "native record vanished")
                     return None
                 raise
             with os.fdopen(fd, "rb") as file:
@@ -119,6 +122,8 @@ def source_guard(raw, scope_bytes, pins, engine_request, stop_proof, *, expected
                 body = file.read(st.st_size + 1)
                 raw.require(len(body) == st.st_size and raw.base._identity(st) == raw.base._identity(os.fstat(fd))
                             == raw.base._identity(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)), "native record changed")
+                stamp = raw.base._identity(st)
+                raw.require(record_stamps.setdefault(key, stamp) == stamp, "native record inode changed")
                 return body
 
         frozen = {name: read(name, 512 * 1024**2 if name == "result.json" else 2 * 1024**2, optional=name in {"result.json", "cancelled"})
@@ -164,7 +169,8 @@ def source_guard(raw, scope_bytes, pins, engine_request, stop_proof, *, expected
                     or (stop_proof.get("fence") == "terminal_result" and type(result) is dict
                         and result.get("job_id") == b["engineJobId"] and result.get("state") in {"failed", "completed", "cancelled"}),
                     "native durable terminal fence is missing")
-        records_sha = raw.sha(raw.canonical({key: raw.sha(value) if value is not None else None for key, value in (frozen | receipts).items()}))
+        records_sha = raw.sha(raw.canonical({"digests": {key: raw.sha(value) if value is not None else None for key, value in (frozen | receipts).items()},
+            "identities": {key: [str(part) for part in stamp] if stamp is not None else None for key, stamp in record_stamps.items()}}))
         identity = {"namespace": owner, "volume": identities, "recordsSha256": records_sha,
                     "scopeSha256": pins["scopeSha256"]}
         raw.require(expected is None or identity == expected, "reviewed native source identity differs")
