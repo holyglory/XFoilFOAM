@@ -10040,3 +10040,24 @@ export const solverEvidenceInterruptedPackages = pgTable(
 
 export type SolverEvidenceInterruptedPackage =
   typeof solverEvidenceInterruptedPackages.$inferSelect;
+
+/** Private raw-only custody anchors; no solver result, replay or cleanup ownership. */
+export const rawInterruptedCustodyAcknowledgements = pgTable(
+  "raw_interrupted_custody_acknowledgements",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    simJobId: uuid("sim_job_id").notNull().references(() => simJobs.id, { onDelete: "restrict" }),
+    dispatchEpochId: uuid("dispatch_epoch_id").notNull().references(() => calculationEpochs.id, { onDelete: "restrict" }),
+    dispatchGenerationId: uuid("dispatch_generation_id").notNull().references(() => progressiveGenerations.id, { onDelete: "restrict" }),
+    promiseId: uuid("promise_id").notNull().references(() => syncSweepPromises.id, { onDelete: "restrict" }),
+    registeredSolverId: uuid("registered_solver_id").notNull().references(() => registeredRemoteSolvers.id, { onDelete: "restrict" }),
+    sourceInstanceId: text("source_instance_id").notNull(),
+    engineJobId: text("engine_job_id").notNull(),
+    scopeSha256: text("scope_sha256").notNull(),
+    acknowledgementSha256: text("acknowledgement_sha256").notNull().unique(),
+    anchors: text("anchors").notNull(),
+    verifiedAt: timestamp("verified_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  },
+  table => ({ identity: unique("raw_interrupted_custody_job_scope_uq").on(table.simJobId, table.scopeSha256) }),
+);
