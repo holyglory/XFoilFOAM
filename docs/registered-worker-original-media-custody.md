@@ -270,3 +270,9 @@ challenge/source/generation and same absolute signal remain authoritative. A
 generic or post-admission 503, lost transport, authentication failure, changed
 source or malformed proof stays held. PUT is always single-shot. A late 503
 cannot be reclassified as pre-admission from its timing or status alone.
+The Hub app logger emits `original_media_verify_failed` with only a fixed stage
+(`receipt`, `source-prepare`, `cloud-readback`, `owner-recheck`, `response`), a
+fixed failure class and the existing allowlisted SQLSTATE/HTTP codes. It uses
+the app logger rather than a request child logger. The public 409/503 response
+and generic error body remain unchanged; this diagnostic grants no retry or
+cleanup authority.

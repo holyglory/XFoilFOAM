@@ -195,12 +195,27 @@ export async function registerOriginalMediaCustodyRoutes(
       "application/octet-stream",
       (_req, body, done) => done(null, body),
     );
-    const fail = (reply: FastifyReply, error: unknown) =>
-      reply
+    type VerifyStage = "receipt" | "source-prepare" | "cloud-readback" | "owner-recheck" | "response";
+    const verificationStages = new WeakMap<object, VerifyStage>();
+    const fail = (reply: FastifyReply, error: unknown, verification = false) => {
+      if (verification) {
+        const codes = putFailureCode(error);
+        // App logger only: no request child identity, Error, message, path,
+        // URL, cloud object or authenticated source is supplied to the logger.
+        app.log.warn({ event: "original_media_verify_failed",
+          stage: error && typeof error === "object" ? verificationStages.get(error) ?? "receipt" : "receipt",
+          failure: error instanceof OriginalMediaCustodyConflict ? "source-conflict" : codes.sqlState ? "database"
+            : error instanceof Error && error.name === "TimeoutError" ? "timeout"
+            : error instanceof Error && error.name === "AbortError" ? "cancelled"
+            : codes.httpStatus ? "cloud-http" : "verification",
+          ...codes });
+      }
+      return reply
         .code(error instanceof OriginalMediaCustodyConflict ? 409 : 503)
         .send({
           error: "Original media custody or exact cloud verification failed",
         });
+    };
     const locked = async <T>(
       owner: OriginalMediaOwner,
       source: OriginalMediaSource,
@@ -321,32 +336,42 @@ export async function registerOriginalMediaCustodyRoutes(
       receipt: OriginalMediaCustodyReceipt,
       request: z.infer<typeof verifySchema>,
     ) => {
-      if (
-        request.sourceSha256 !== receipt.sourceSha256 ||
-        request.generation !== receipt.object.generation
-      )
-        throw new OriginalMediaCustodyConflict(
-          "Verification differs from the original acknowledgement",
+      let stage: VerifyStage = "receipt";
+      try {
+        if (
+          request.sourceSha256 !== receipt.sourceSha256 ||
+          request.generation !== receipt.object.generation
+        )
+          throw new OriginalMediaCustodyConflict(
+            "Verification differs from the original acknowledgement",
+          );
+        stage = "source-prepare";
+        const prepared = await prepareOriginalMediaCustody(
+          access.db,
+          owner,
+          receipt.source,
         );
-      const prepared = await prepareOriginalMediaCustody(
-        access.db,
-        owner,
-        receipt.source,
-      );
-      const object = await withMediaRequest(req, reply, async (signal) => {
-        const object = await store().verifyObject(
-          storedObject(receipt.object),
-          undefined,
-          signal,
-        );
-        await locked(owner, receipt.source, prepared, async () => {}, signal);
-        return object;
-      });
-      return {
-        ...receipt,
-        object: wireObject(object),
-        challengeId: request.challengeId,
-      };
+        stage = "cloud-readback";
+        const object = await withMediaRequest(req, reply, async (signal) => {
+          const object = await store().verifyObject(
+            storedObject(receipt.object),
+            undefined,
+            signal,
+          );
+          stage = "owner-recheck";
+          await locked(owner, receipt.source, prepared, async () => {}, signal);
+          return object;
+        });
+        stage = "response";
+        return {
+          ...receipt,
+          object: wireObject(object),
+          challengeId: request.challengeId,
+        };
+      } catch (error) {
+        if (error && typeof error === "object") verificationStages.set(error, stage);
+        throw error;
+      }
     };
     // Read an existing acknowledgement without creating an object or calling it
     // fresh proof. Retirement must subsequently challenge its exact generation.
@@ -632,7 +657,7 @@ export async function registerOriginalMediaCustodyRoutes(
             await verifyReceipt(req, reply, owner, receipt, request.data),
           );
         } catch (error) {
-          return fail(reply, error);
+          return fail(reply, error, true);
         }
       },
     );
@@ -657,7 +682,7 @@ export async function registerOriginalMediaCustodyRoutes(
             await verifyReceipt(req, reply, owner, receipt, request.data),
           );
         } catch (error) {
-          return fail(reply, error);
+          return fail(reply, error, true);
         }
       },
     );

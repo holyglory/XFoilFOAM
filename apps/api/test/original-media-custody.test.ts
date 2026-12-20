@@ -3346,6 +3346,12 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
             error: "Original media custody or exact cloud verification failed",
           });
           logged("store", codes);
+          storeRead.mockRejectedValueOnce(error);
+          const failedVerify = await x.verify(receipt);
+          expect(failedVerify.status).toBe(503);
+          expect(await failedVerify.json()).toEqual({ error: "Original media custody or exact cloud verification failed" });
+          expect(warnings.mock.lastCall).toEqual([{ event: "original_media_verify_failed", stage: "cloud-readback",
+            failure: "sqlState" in codes ? "database" : "verification", ...codes }]);
         }
         storeRead.mockRestore();
         for (const mode of ["failTail", "corrupt"] as const) {
@@ -3353,6 +3359,7 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
           const invalid = await x.verify(receipt);
           expect(invalid.status).toBe(503);
           await invalid.body?.cancel();
+          expect(warnings.mock.lastCall).toEqual([{ event: "original_media_verify_failed", stage: "cloud-readback", failure: "verification" }]);
           x.cloud.state[mode] = false;
         }
         const stored = x.cloud.objects.get(receipt.object.objectKey)!;
@@ -3371,6 +3378,7 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
         const revokedDuringRead = await x.verify(receipt);
         expect(revokedDuringRead.status).toBe(409);
         await revokedDuringRead.body?.cancel();
+        expect(warnings.mock.lastCall).toEqual([{ event: "original_media_verify_failed", stage: "owner-recheck", failure: "source-conflict" }]);
         x.cloud.state.afterRead = undefined;
         await x.db.execute(
           sql`UPDATE registered_remote_solvers SET revoked_at=NULL WHERE id=${source.solverId}::uuid`,
