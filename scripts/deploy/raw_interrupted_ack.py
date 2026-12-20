@@ -219,7 +219,8 @@ def verify_objects(d, request, package, server, work, destination=None):
         if request["op"] == "ack-verify":
             d.require(capture == request["context"]["capture"] and proof == {key: value for key, value in receipt.items() if key != "proofObject"})
         inventory = bootstrap_inventory(d, work / "archive", scope_bytes, pins, inventory_sha, verification, work)
-        parameters = {key: verification[key] for key in ("envelopeSha256", "envelopeBytes", "streamSha256", "streamBytes")}
+        parameters = {"envelope_sha256": verification["envelopeSha256"], "envelope_bytes": verification["envelopeBytes"],
+            "stream_sha256": verification["streamSha256"], "stream_bytes": verification["streamBytes"]}
         @contextmanager
         def authority(value):
             d.require(d.raw.canonical(value) == scope_bytes)

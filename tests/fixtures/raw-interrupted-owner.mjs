@@ -269,6 +269,13 @@ try {
   assert.throws(() => compareOwners(foreignCampaign, peers[1].proof));
   assert.throws(() => compareOwners({ ...peers[0].proof, campaignOwner: peers[1].proof.campaignOwner }, peers[1].proof));
   if (input.acknowledgement || input.persistent) {
+    const originals = peers.map(peer => peer.proof);
+    assert.match(custody.ownerBridge(originals, originals, originals), /^[a-f0-9]{64}$/);
+    for (const role of [0, 1]) {
+      const divergent = structuredClone(originals);
+      divergent[role].assignmentOwner.generationId = randomUUID();
+      assert.throws(() => custody.ownerBridge(originals, divergent, originals));
+    }
     const peer = peers[1];
     const migration = readFileSync(root + "/packages/db/migrations/0267_raw_interrupted_custody_acknowledgements.sql", "utf8")
       .replaceAll("public.", `"${peer.schema}".`)

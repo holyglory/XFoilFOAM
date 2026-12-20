@@ -2598,6 +2598,18 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         manual_name = "restore-" + "a" * 32 + ".json"
         manual_sha = legacy.write_private(p.operation / manual_name, p.module.canonical(manual))
         assert len(p.client.objects) == 3
+        provenance_pins = {"reviewSha256": review_sha, "captureSha256": capture_sha, "cloudSha256": cloud_sha,
+            "manualRestoreFile": manual_name, "manualRestoreSha256": manual_sha}
+        with pytest.raises(ValueError):
+            d.ack.context_from_operation(d, p.operation, {**provenance_pins, "manualRestoreSha256": "0" * 64}, history)
+        wrong_reader = deepcopy(history)
+        wrong_reader["revision"] = current_revision
+        with pytest.raises(ValueError):
+            d.ack.context_from_operation(d, p.operation, provenance_pins, wrong_reader)
+        corrupt_reader = deepcopy(history)
+        corrupt_reader["sources"]["raw"] = base64.b64encode(b"untrusted historical bytes").decode()
+        with pytest.raises(ValueError):
+            d.ack.history_codec(d, corrupt_reader)
 
         p.servers["hz"]["deploymentRevision"] = current_revision
         p.servers["hub"]["deploymentRevision"] = current_revision
