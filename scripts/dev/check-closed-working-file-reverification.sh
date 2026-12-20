@@ -7,10 +7,11 @@ usage() {
 [ "$#" -le 1 ] || usage
 working='reverifies historical working-file|runs the default sweeper past eight held jobs'
 legacy='keeps closed stripped RANS evidence'
+exact_list='keeps exact-list legacy RANS review identities ordered, sequential and fail-closed'
 case "${1-all}" in
-  all) [ "$#" -eq 0 ] || usage; pattern="$working|$legacy"; minimum=19 ;;
+  all) [ "$#" -eq 0 ] || usage; pattern="$working|$legacy|$exact_list"; minimum=20 ;;
   working) pattern="$working"; minimum=10 ;;
-  rans) pattern="$legacy(?!.*dual v8 true)"; minimum=5 ;;
+  rans) pattern="$legacy(?!.*dual v8 true)|$exact_list"; minimum=6 ;;
   dual) pattern="$legacy.*dual v8 true"; minimum=4 ;;
   native-logs) ;;
   *) usage ;;
