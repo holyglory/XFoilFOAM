@@ -13,8 +13,9 @@ function exact(value: unknown, keys: string[]): value is Record<string, unknown>
 
 /** A fresh hub read, never a worker-cache or operator-supplied epoch assertion. */
 export async function affirmClosedWorkingFileEpoch(db: DB, job: string,
-  expected: {epochId:string;campaignId:string}, signal: AbortSignal) {
-  if (![job,expected.epochId,expected.campaignId].every(value => uuid.test(value)))
+  expected: {epochId:string;campaignId?:string}, signal: AbortSignal) {
+  if (!uuid.test(job) || !uuid.test(expected.epochId) ||
+      (expected.campaignId !== undefined && !uuid.test(expected.campaignId)))
     throw Error("Invalid requested current epoch scope");
   const owner = await registeredWorkerArchiveOwner(db, job);
   if (owner.envelope.scope.epochId !== expected.epochId)
@@ -57,7 +58,8 @@ export async function affirmClosedWorkingFileEpoch(db: DB, job: string,
   const checked = Date.parse(proof.checkedAt);
   if (parsed.executionId !== job || parsed.solverId !== owner.envelope.solverId ||
       parsed.promiseId !== owner.envelope.promiseId || parsed.assignmentSignature !== owner.envelope.contentSignature ||
-      proof.epochId !== expected.epochId || proof.campaignId !== expected.campaignId ||
+      proof.epochId !== expected.epochId ||
+      (expected.campaignId !== undefined && proof.campaignId !== expected.campaignId) ||
       proof.generationId !== owner.envelope.scope.generationId || proof.workerInstance !== owner.workerInstance ||
       checked < started - 30_000 || checked > Date.now() + 30_000 || Date.now() - checked > 30_000)
     throw Error("Registered current epoch or signed worker ownership changed");

@@ -59,7 +59,7 @@ import {
   readWorkerReportArchiveText,
   WorkerReportFetchDisabled,
 } from "../src/report-archive-broker-client";
-import { readWorkerReportVolume } from "../src/worker-report-volume";
+import { readWorkerReportVolume, storeWorkerReportVolume } from "../src/worker-report-volume";
 import { makeReportStorageDatabase } from "../src/config";
 import {
   releaseUpstreamReadableVolume,
@@ -112,7 +112,7 @@ function cloudFixture() {
     crc.update(bytes);
     const identity: ProgressiveReportArchiveIdentity = {
       bucket: "disposable-report-archive",
-      objectKey: `${source}/${executionId}/${local.sha256}.jsonl.gz`,
+      objectKey: `progressive-reports/v1/${source}/${executionId}/${local.sha256}.jsonl.gz`,
       generation: "9007199254740993123",
       mimeType: "application/gzip",
       compression: "gzip",
@@ -1466,6 +1466,87 @@ it.each([
           fixture.reports[0]!.text,
         );
         expect(await archiveSnapshot(fixture)).toEqual(after);
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+it(
+  "continues past an unowned held volume file and releases a later catalogued file",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "worker-report-volume-fairness-"));
+    vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", root);
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    try {
+      await withArchiveFixture(client, "worker", async (fixture) => {
+        const baseUrl = "https://trusted-hub.example/api/sync/v1";
+        await fixture.db.execute(
+          sql`UPDATE sync_sweep_promises SET source_base_url=${baseUrl}
+          WHERE id=${fixture.promiseId}::uuid`,
+        );
+        await fixture.db.execute(
+          sql`UPDATE sim_jobs SET request_payload=request_payload||jsonb_build_object('upstreamBaseUrl',${baseUrl}::text)
+          WHERE id=${fixture.executionId}::uuid`,
+        );
+        await fixture.db.execute(sql`INSERT INTO sync_api_settings
+          (id,remote_solver_registered_id,remote_solver_auth_token,upstream_base_url)
+          SELECT 1,registered_solver_id,'synthetic-fairness-token',${baseUrl}
+          FROM sync_sweep_promises WHERE id=${fixture.promiseId}::uuid
+          ON CONFLICT (id) DO UPDATE SET remote_solver_registered_id=EXCLUDED.remote_solver_registered_id,
+            remote_solver_auth_token=EXCLUDED.remote_solver_auth_token,upstream_base_url=EXCLUDED.upstream_base_url`);
+
+        const cloud = cloudFixture();
+        expect(
+          await archiveProgressiveReportBatch(
+            fixture.db,
+            "worker",
+            fixture.executionId,
+            cloud.putFile,
+          ),
+        ).toBe(fixture.reports.length);
+        const archive = (await storedMembers(fixture))[0]!;
+        const bytes = cloud.objects.get(archive.objectKey)!;
+        await storeWorkerReportVolume(
+          Readable.from([bytes]),
+          { storedSha256: archive.storedSha256, storedByteSize: archive.storedByteSize },
+        );
+
+        const heldBytes = Buffer.from("held working copy");
+        const held = { storedSha256: archiveSha256(heldBytes), storedByteSize: heldBytes.length };
+        await storeWorkerReportVolume(Readable.from([heldBytes]), held);
+
+        const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+          expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(
+            "synthetic-fairness-token",
+          );
+          return new Response(bytes, {
+            headers: {
+              "content-type": archive.mimeType,
+              "content-length": String(bytes.length),
+              "x-content-sha256": archive.storedSha256,
+              "x-content-crc32c": archive.crc32c,
+              "x-gcs-generation": archive.generation,
+              "x-report-archive-bucket": archive.bucket,
+              "x-report-archive-object-key": archive.objectKey,
+            },
+          });
+        });
+        vi.stubGlobal("fetch", fetcher);
+
+        const released = await runWorkerVolumeCleanupPass(fixture.db);
+        expect(released).toHaveLength(1);
+        expect(String(released[0])).toBe(
+          JSON.stringify({
+            component: "worker-report-volume-cleanup",
+            releasedBytes: bytes.length,
+          }),
+        );
+        expect(await readWorkerReportVolume(archive)).toBeNull();
+        expect(await readWorkerReportVolume(held)).not.toBeNull();
+        expect(fetcher).toHaveBeenCalledTimes(1);
       });
     } finally {
       await rm(root, { recursive: true, force: true });

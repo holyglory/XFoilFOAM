@@ -1,6 +1,7 @@
 import type { DB } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 import {
+  CLOSED_WORKING_FILE_REVERIFICATION_OWNERS,
   reverifyClosedWorkingFileRead,
   type ClosedWorkingFileReverification,
 } from "./closed-progressive-retention";
@@ -9,12 +10,14 @@ import { FileRetentionHold, RetentionFiles } from "./retention-files";
 
 const sha = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const ownershipFence = sql`NOT (j.strip_report ?| ARRAY[
+  ${sql.raw(CLOSED_WORKING_FILE_REVERIFICATION_OWNERS.map(key => `'${key}'`).join(", "))}])`;
 
 export type ClosedWorkingFileReverificationCandidate = {
   job: string;
   plan: string;
   epochId: string;
-  campaignId: string;
+  campaignId: string | null;
 };
 
 export type ClosedWorkingFileReverificationReceipt = {
@@ -31,7 +34,7 @@ type CandidateRow = {
   job: string;
   plan: string;
   epochId: string;
-  campaignId: string;
+  campaignId: string | null;
 };
 
 /**
@@ -49,40 +52,26 @@ export async function findNextClosedWorkingFileReverification(
     );
     return tx.execute<CandidateRow>(sql`SELECT j.id::text AS job,
         j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS plan,
-        generation.epoch_id::text AS "epochId",generation.campaign_id::text AS "campaignId"
+        j.request_payload#>>'{remoteProgressiveExecution,scope,epochId}' AS "epochId",
+        j.campaign_id::text AS "campaignId"
       FROM sim_jobs j
       JOIN sync_sweep_promises promise ON promise.id::text=j.request_payload->>'syncPromiseId'
       JOIN sync_api_settings settings ON settings.id=1
         AND promise.registered_solver_id=settings.remote_solver_registered_id
         AND promise.source_base_url=settings.upstream_base_url
         AND j.request_payload->>'upstreamBaseUrl'=settings.upstream_base_url
-      JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=j.id
-        AND dispatch.promise_id=promise.id
-        AND dispatch.solver_id=settings.remote_solver_registered_id
-        AND dispatch.content_signature=j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
-        AND dispatch.envelope=j.request_payload->'remoteProgressiveExecution'
-      JOIN progressive_generations generation
-        ON generation.id=(j.request_payload#>>'{remoteProgressiveExecution,scope,generationId}')::uuid
-      JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
-      JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id AND campaign.id=j.campaign_id
       WHERE j.status='cancelled' AND j.engine_state='failed' AND j."ingestedAt" IS NOT NULL
         AND j.stripped_at IS NULL AND j.engine_job_id=j.id::text
         AND j.request_payload->>'remoteSolver'='true'
-        AND j.request_payload->'progressive'=dispatch.envelope->'scope'
-        AND j.request_payload->'engineRequest'=dispatch.envelope->'request'
+        AND j.request_payload->'engineRequest'=j.request_payload#>'{remoteProgressiveExecution,request}'
         AND promise.status IN ('cancelled','expired')
         AND NOT settings.remote_solver_transfer_paused
-        AND generation.epoch_id=(j.request_payload#>>'{remoteProgressiveExecution,scope,epochId}')::uuid
-        AND generation.status='active' AND NOT generation.benchmark_only
-        AND generation.retained_benchmark_campaign_id IS NULL
-        AND generation.plan_revision_id=campaign.current_plan_revision_id
-        AND campaign.status IN ('active','attention','paused')
         AND j.strip_report#>>'{closedProgressiveFiles,outcome}'='duplicate-files'
         AND j.strip_report#>>'{closedProgressiveFiles,complete}'='true'
         AND j.strip_report#>>'{closedProgressiveFiles,planSha256}' ~ '^[a-f0-9]{64}$'
         AND NOT (j.strip_report->'closedProgressiveFiles' ? 'automaticVerification')
         AND NOT (j.strip_report->'closedProgressiveFiles' ? 'mediaSha256')
-        AND NOT (j.strip_report ? 'closedWorkingFileReverification')
+        AND ${ownershipFence}
         AND coalesce((j.strip_report#>>'{closedWorkingFileReverificationRetry,after}')::timestamptz,
           '-infinity'::timestamptz)<=clock_timestamp()
       ORDER BY coalesce(j."finishedAt",j."ingestedAt",j."updatedAt",j."createdAt") NULLS FIRST,j.id
@@ -93,7 +82,7 @@ export async function findNextClosedWorkingFileReverification(
     !uuid.test(candidate.job) ||
     !sha.test(candidate.plan) ||
     !uuid.test(candidate.epochId) ||
-    !uuid.test(candidate.campaignId)
+    (candidate.campaignId !== null && !uuid.test(candidate.campaignId))
   )
     return null;
   return candidate;
@@ -123,7 +112,8 @@ async function recordRetry(
       'reason',${reason}::text,'after',clock_timestamp()+interval '30 minutes'))
     WHERE id=${candidate.job}::uuid
       AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${candidate.plan}
-      AND NOT (strip_report ? 'closedWorkingFileReverification')`);
+      AND NOT (strip_report ?| ARRAY[
+        ${sql.raw(CLOSED_WORKING_FILE_REVERIFICATION_OWNERS.map(key => `'${key}'`).join(", "))}])`);
 }
 
 /** Run one full legacy readback. A null result means this candidate was held. */
@@ -146,11 +136,12 @@ export async function reverifyClosedWorkingFileCandidate(
       {
         plan: candidate.plan,
         epochId: candidate.epochId,
-        campaignId: candidate.campaignId,
+        campaignId: candidate.campaignId ?? undefined,
       },
       deadline,
       false,
       30_000,
+      true,
     );
     if (
       !result.registered ||

@@ -29,6 +29,7 @@ import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
 import {
+  CLOSED_WORKING_FILE_REVERIFICATION_OWNERS,
   type ClosedProgressiveBackend,
   type ClosedProgressiveReclaimResponse,
   closedProgressiveJob,
@@ -57,6 +58,7 @@ import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
+import { findNextClosedWorkingFileReverification } from "../src/closed-working-file-reverification-lane";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -1390,6 +1392,22 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
     expect(existsSync(sourceFile)).toBe(false);
     const signal = AbortSignal.timeout(150_000);
     const expected = {plan:old.closedProgressiveFiles.planSha256,epochId:envelope.scope.epochId,campaignId:campaign};
+    if (mode === "read") {
+      const beforeSelectionReport = await report();
+      await expect(findNextClosedWorkingFileReverification(db)).resolves.toMatchObject({
+        job:id,plan:expected.plan,epochId:expected.epochId,campaignId:campaign,
+      });
+      const owners = Object.fromEntries(CLOSED_WORKING_FILE_REVERIFICATION_OWNERS.map(owner => [
+        owner, owner === "processorRegistered" ? true : {state:"authorized"},
+      ]));
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || ${JSON.stringify(owners)}::jsonb WHERE id=${id}`);
+      await expect(findNextClosedWorkingFileReverification(db)).resolves.toBeNull();
+      const beforeRejected = archiveReads;
+      await expect(reverifyClosedWorkingFileRead(db,new RetentionFiles(volume,signal),id,expected,signal,false,10000,true))
+        .rejects.toThrow(/No eligible historical completed working-file receipt/);
+      expect(archiveReads).toBe(beforeRejected);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=${JSON.stringify(beforeSelectionReport)}::jsonb WHERE id=${id}`);
+    }
     const verify = (preview = false) => reverifyClosedWorkingFileRead(db,new RetentionFiles(volume,signal),id,expected,signal,preview,10000);
     const retirementOptions = {signal,volume,timeoutMs:10000};
     const release = () => retireClosedWorkerJob(db,id,{...retirementOptions,action:"apply",ordinaryPlan:expected.plan});
@@ -1868,6 +1886,36 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     await rm(volume,{recursive:true,force:true});
   }
 },240000);
+
+it("reverifies historical working-file lane selects a legacy remote envelope without requiring worker-local progressive mirrors", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  const job = randomUUID(), epochId = randomUUID(), plan = sha("legacy-plan");
+  const statements: string[] = [];
+  const dialect = new PgDialect();
+  const db = {
+    transaction: async <T>(run: (tx: DB) => Promise<T>) => run({
+      execute: async (query: unknown) => {
+        const statement = dialect.sqlToQuery((query as { getSQL: () => ReturnType<typeof sql> }).getSQL()).sql;
+        statements.push(statement);
+        return statement.startsWith("SELECT j.id")
+          ? [{job, plan, epochId, campaignId: null}]
+          : [];
+      },
+    } as unknown as DB),
+  } as unknown as DB;
+  await expect(findNextClosedWorkingFileReverification(db)).resolves.toEqual({
+    job, plan, epochId, campaignId: null,
+  });
+  const selection = statements.find(statement => statement.startsWith("SELECT j.id"))!;
+  expect(selection).toContain("remoteProgressiveExecution");
+  expect(selection).toContain("engineRequest");
+  expect(selection).not.toContain("progressive_remote_dispatches");
+  expect(selection).not.toContain("progressive_generations");
+  expect(selection).not.toContain("sim_campaigns");
+  expect(selection).not.toContain("request_payload->'progressive'");
+  for (const owner of CLOSED_WORKING_FILE_REVERIFICATION_OWNERS)
+    expect(selection).toContain(owner);
+});
 
 it("operates the manual cancelled partial retirement path through signed PG custody, cloud media, and recovery", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
