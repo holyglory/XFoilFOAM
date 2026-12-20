@@ -1562,21 +1562,6 @@ beforeAll(async () => {
       "../migrations",
     ),
   });
-  // This suite creates its own disposable database. On the admission-only
-  // branch the policy migration is supplied independently at integration.
-  // Never replace a migrated table, its constraints or its invalidation hooks.
-  const [passSchema] = await db.execute(sql`SELECT to_regclass('campaign_fast_pass_policies') IS NULL
-    AND to_regclass('progressive_fast_pass_targets') IS NULL AS absent`);
-  if (passSchema.absent) {
-    await db.execute(sql`CREATE TABLE campaign_fast_pass_policies (
-      campaign_id uuid PRIMARY KEY REFERENCES sim_campaigns(id) ON DELETE CASCADE,
-      policy text NOT NULL, activated_at timestamptz NOT NULL DEFAULT clock_timestamp())`);
-    await db.execute(sql`CREATE TABLE progressive_fast_pass_targets (
-      work_id uuid PRIMARY KEY REFERENCES progressive_work(id) ON DELETE CASCADE, campaign_id uuid NOT NULL,
-      generation_id uuid NOT NULL, target_id text NOT NULL, high boolean NOT NULL, required int NOT NULL,
-      credited int NOT NULL DEFAULT 0, ready_ids uuid[] NOT NULL DEFAULT '{}',
-      dirty boolean NOT NULL DEFAULT true, checked_at timestamptz)`);
-  }
   const completeUnitIndexes = await db.execute(sql`
     SELECT indexname
     FROM pg_indexes
@@ -20160,22 +20145,17 @@ describe("subsonic through precise priority", () => {
       await connection.execute(sql`ANALYZE progressive_cfd_units`);
       const pages = await projectFastPages(connection, fixture);
       const low = pages.find(page => !page.high)!;
-      // Invalidate immediately on first lease, even on a standalone build
-      // before the integration migration has added the production trigger.
-      await connection.execute(sql`CREATE FUNCTION invalidate_test_fast_page() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}' WHERE work_id=NEW.work_id;
-        RETURN NEW; END $$`);
-      await connection.execute(sql`CREATE TRIGGER invalidate_test_fast_page AFTER UPDATE OF state ON progressive_cfd_units
-        FOR EACH ROW WHEN (NEW.state='leased') EXECUTE FUNCTION invalidate_test_fast_page()`);
       const remoteSolverId = randomUUID();
       await connection.execute(sql`INSERT INTO registered_remote_solvers
         (id, instance_id, instance_name, cpu_capacity, cpu_budget, max_active_polar_promises)
         VALUES (${remoteSolverId}::uuid, ${randomUUID()}, 'registered FAST passes', 96, 96, 96)`);
       const options = { owner: "pass-claim", leaseSeconds: 120, localTimeStepVersion: 1, solverBudgetVersion: 2 };
       const preferredWorkId = String(low.work_id);
-      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true WHERE work_id=${preferredWorkId}::uuid`);
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}'
+        WHERE work_id=${preferredWorkId}::uuid`);
       expect(await claimProgressiveCfdUnit(connection, options)).toBeNull();
-      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,credited=1 WHERE work_id=${preferredWorkId}::uuid`);
+      await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,credited=1,
+        ready_ids=ARRAY[${low.first}::uuid,${low.second}::uuid] WHERE work_id=${preferredWorkId}::uuid`);
       // Two ready IDs would exceed the one remaining slot.
       expect(await claimProgressiveCfdUnit(connection, { ...options, preferredWorkId })).toBeNull();
       await connection.execute(sql`UPDATE progressive_fast_pass_targets SET credited=0 WHERE work_id=${preferredWorkId}::uuid`);
@@ -20205,6 +20185,9 @@ describe("subsonic through precise priority", () => {
       const batch = await claimProgressiveCfdBatch(capture(connection), { ...options, remoteSolverId, maximumUnits: 8 });
       expect(plans).toEqual(["campaign", "selection"]);
       expect(batch.map(lease => lease.id)).toEqual([low.first]);
+      expect(await connection.execute(sql`SELECT dirty,cardinality(ready_ids) AS ready
+        FROM progressive_fast_pass_targets WHERE work_id=${preferredWorkId}::uuid`))
+        .toEqual([{ dirty: true, ready: 0 }]);
       const first = batch[0]!;
       const sameTarget = { generationId: first.generationId, targetId: first.targetId,
         recipe: first.recipe, remainingActiveSeconds: first.remainingActiveSeconds };
@@ -20231,12 +20214,18 @@ describe("subsonic through precise priority", () => {
     // Adoption while a single-angle job is assigned must preserve its token,
     // normal evidence ingestion and independent stop acknowledgement.
     expect((await finish(assigned, true)).settlement).toMatchObject({ complete: 1 });
-    await advanceProgressiveCfdStages(db);
-    expect(await initializeProgressiveCfdWork(db)).toBe(1);
+    expect(await initializeProgressiveCfdWork(db)).toBe(0);
     expect(await claimCfd()).toBeNull();
-    await db.execute(sql`UPDATE progressive_fast_pass_targets SET credited=1,dirty=false,checked_at=clock_timestamp()
-      WHERE work_id=${low.work_id}::uuid`);
+    const publishLow = sql`UPDATE progressive_fast_pass_targets SET credited=1,dirty=false,checked_at=clock_timestamp()
+      WHERE work_id=${low.work_id}::uuid`;
+    await db.execute(publishLow);
+    await advanceProgressiveCfdStages(db);
+    // Closing FAST invalidates the page too. Re-publish the same stopped
+    // single-angle coverage before initializing any precise units.
+    await db.execute(publishLow);
+    await advanceProgressiveGenerationCohorts(db, fixture.generationId);
     expect(await frontier()).toEqual({ quota: null, high: false, fast_complete: true });
+    expect(await initializeProgressiveCfdWork(db)).toBe(1);
     await db.execute(sql`UPDATE progressive_scope_requests SET requested_version=requested_version+1
       WHERE campaign_id=${fixture.campaignId}::uuid`);
     expect(await claimCfd()).toBeNull();
