@@ -195,7 +195,7 @@ async function readHistory(connection: DB, candidate: Candidate): Promise<Histor
   `)) as unknown as History[];
 }
 
-function validateHistory(candidate: Candidate, history: History[]): boolean {
+function validateHistory(candidate: Candidate, history: History[], parentTerminal: "failed" | "completed" = "failed"): boolean {
   if (history.length !== candidate.attempts || history.length < 2 || history.length > 3) return false;
   const credited = history.reduce((sum, item) => sum + Number(item.active_seconds), 0);
   // Use the existing cancelled-runtime charge accounting bound; no new solver
@@ -260,7 +260,8 @@ function validateHistory(candidate: Candidate, history: History[]): boolean {
           item.has_artifact) return false;
         noStarts += 1;
       } else if (proof.ownership_basis !== "recorded_execution_namespace" || item.outcome !== "failed" ||
-          item.job_status !== "failed" || item.engine_state !== "failed") return false;
+          item.job_status !== (parentTerminal === "completed" ? "done" : "failed") ||
+          item.engine_state !== parentTerminal) return false;
     } catch {
       return false;
     }
@@ -295,12 +296,13 @@ function validRecoveryPlans(
   );
 }
 
-async function hasProtectedState(connection: DB, candidate: Candidate): Promise<boolean> {
+async function hasProtectedState(connection: DB, candidate: Candidate, reviewedPlanId?: string): Promise<boolean> {
   const [flags] = (await connection.execute(sql`
     SELECT (
       EXISTS (SELECT 1 FROM progressive_cfd_recovery_claims claim
         JOIN progressive_cfd_attempts attempt ON attempt.token = claim.attempt_token
-        WHERE attempt.unit_id = ${candidate.id}::uuid)
+        WHERE attempt.unit_id = ${candidate.id}::uuid
+          ${reviewedPlanId ? sql`AND claim.recovery_plan_id <> ${reviewedPlanId}::uuid` : sql``})
       OR EXISTS (SELECT 1 FROM progressive_cfd_budget_extensions extension
         WHERE extension.unit_id = ${candidate.id}::uuid)
       OR EXISTS (SELECT 1 FROM progressive_publication_recoveries recovery
@@ -344,6 +346,11 @@ async function hasProtectedState(connection: DB, candidate: Candidate): Promise<
   `)) as unknown as ProtectionFlags[];
   return isTrue(flags?.protected);
 }
+
+/** Internal proof reuse. V1 uses the unchanged default failed-parent and
+ * all-claims-protected rules. The separate exhausted-claim operator must prove
+ * its exact plan and two claims before selecting either explicit exception. */
+export const fastNoStartGapProof = { asCandidate, readHistory, validateHistory, hasProtectedState };
 
 export type ProgressiveFastNoStartGapRecoveryInput = {
   campaignId: string;
