@@ -116,6 +116,9 @@ export function exactReceipt(
     );
   return r;
 }
+const ORIGINAL_MEDIA_ADMISSION_MAX_REPLAYS = 8;
+const ORIGINAL_MEDIA_ADMISSION_MAX_RETRY_AFTER_MS = 30_000;
+
 // Only retry read-only requests the hub explicitly rejected *before*
 // admission. Keep the same challenge, source, generation and absolute
 // deadline. Uploads and ambiguous cloud/transport failures stay single-shot.
@@ -123,13 +126,21 @@ async function readMedia(
   url: string,
   request: RequestInit & { method: "POST"; body: string; signal: AbortSignal },
 ): Promise<Response> {
-  for (let attempt = 0; ; attempt++) {
+  let replays = 0;
+  let retryAfterTotalMs = 0;
+  for (;;) {
     request.signal.throwIfAborted();
     const response = await fetch(url, request);
-    if (attempt === 3) return response;
     const wait = await registeredArchiveAdmissionDelay(response);
     if (wait === null) return response;
     await response.body?.cancel();
+    if (
+      replays >= ORIGINAL_MEDIA_ADMISSION_MAX_REPLAYS ||
+      retryAfterTotalMs + wait > ORIGINAL_MEDIA_ADMISSION_MAX_RETRY_AFTER_MS
+    )
+      return response;
+    replays++;
+    retryAfterTotalMs += wait;
     await delay(wait, undefined, { signal: request.signal });
   }
 }
