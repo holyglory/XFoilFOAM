@@ -20282,6 +20282,36 @@ describe("subsonic through precise priority", () => {
   });
 
   describe("steady FAST pass planner", () => {
+    // The legacy settlement fixture above has no archive. Keep that negative
+    // case intact and register the exact attempt only where FAST credit is due.
+    async function archiveFastPoint(evidenceId: string) {
+      const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, evidenceId));
+      const digest = analysisContentHash({ attempt: raw.id, kind: "planner-fast-point" });
+      const identity = {
+        bucket: "isolated-fast-planner", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
+        storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
+        crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
+        manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+      };
+      const owner = {
+        resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
+        engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
+        solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg,
+      };
+      const [bundle] = await db.insert(solverEvidenceArtifacts).values({
+        ...owner, kind: "engine_bundle", storageKey: identity.objectKey, mimeType: "application/zstd",
+        sha256: digest, byteSize: identity.storedByteSize,
+      }).returning();
+      const [manifest] = await db.insert(solverEvidenceArtifacts).values({
+        ...owner, kind: "manifest", storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json",
+        sha256: identity.manifestSha256, byteSize: identity.manifestByteSize,
+      }).returning();
+      return registerVerifiedBrokeredEvidenceArchive(db, {
+        resultId: owner.resultId, resultAttemptId: raw.id, sourceArtifactId: bundle.id, manifestArtifactId: manifest.id,
+        evidenceBase: "isolated-case", identity, memberSet: progressiveArchiveMembers,
+      });
+    }
+
     async function adoptPasses(fixture: Awaited<ReturnType<typeof scope>>) {
       const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
       await db.execute(sql`INSERT INTO campaign_fast_pass_policies(campaign_id, policy, activated_at)
@@ -20442,10 +20472,14 @@ describe("subsonic through precise priority", () => {
       const second = (await claimCfd())!;
       await refresh();
       expect(await ready()).toHaveLength(0);
-      expect((await finish(first, true)).settlement).toMatchObject({ complete: 1 });
+      const firstPoint = await finish(first, true);
+      expect(firstPoint.settlement).toMatchObject({ complete: 1 });
+      await archiveFastPoint(firstPoint.evidenceId);
       await refresh();
       expect(await ready()).toHaveLength(0);
-      expect((await finish(second, true)).settlement).toMatchObject({ complete: 1 });
+      const secondPoint = await finish(second, true);
+      expect(secondPoint.settlement).toMatchObject({ complete: 1 });
+      await archiveFastPoint(secondPoint.evidenceId);
       await refresh();
       expect(await ready()).toMatchObject([{ aoa_deg: 15, credited: 2, high: false }]);
       for (let n = 0; n < 3; n++) {
@@ -20473,7 +20507,9 @@ describe("subsonic through precise priority", () => {
       const low = (await claimCfd())!;
       expect(low.stage).toBe(2);
       expect(low.physical.derived.mach).toBeCloseTo(0.5);
-      expect((await finish(low, true)).settlement).toMatchObject({ complete: 1 });
+      const lowPoint = await finish(low, true);
+      expect(lowPoint.settlement).toMatchObject({ complete: 1 });
+      await archiveFastPoint(lowPoint.evidenceId);
       await refresh();
       await advanceProgressiveCfdStages(db);
       await refresh();

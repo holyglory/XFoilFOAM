@@ -46,10 +46,14 @@ const settledScope = sql`NOT EXISTS (SELECT FROM progressive_scope_requests requ
   WHERE request.campaign_id = generation.campaign_id
     AND (request.requested_version > request.processed_version OR request.error IS NOT NULL))`;
 
-// The frontier selects one speed cohort for BOTH stages. Existing low precise
-// cursors and an unprocessed expansion independently veto high-speed work.
-const allowedCohort = sql`(${progressiveCfdAdmissionSql()} AND
-  (NOT frontier.high OR (NOT ${progressiveLowPreciseOutstandingSql()} AND ${settledScope})))`;
+// This producer must be able to populate a missing or dirty page. The full
+// stage-2 claimant requires an already clean page in its admission frontier.
+// Check the sealed cohort and both expansion and low-precise barriers here.
+const allowedCohort = sql`(${settledScope} AND EXISTS (
+    SELECT FROM progressive_generation_cohort_targets member
+    WHERE member.generation_id = generation.id AND member.target_id = work.target_id
+      AND (member.cohort = 'high') = frontier.high
+  ) AND (NOT frontier.high OR NOT ${progressiveLowPreciseOutstandingSql()}))`;
 
 // Both the campaign probe and the locked work query use the same frontier.
 // An absent frontier for an adopted campaign is a hold, never legacy fallback.
@@ -70,7 +74,7 @@ export function fastPassInitializationSql(epochId: string) {
           AND NOT frontier.fast_complete
           AND physical.mach < ${PROGRESSIVE_COMPUTE_POLICY.densityBasedMachThreshold}
           AND NOT ((sealed.recipes->'fast') ? 'timeCoordinate'))
-        OR (work.stage = 3 AND frontier.fast_complete AND ${settledScope}
+        OR (work.stage = 3 AND frontier.fast_complete AND ${progressiveCfdAdmissionSql()}
           AND work.stage = ${effectiveProgressiveStageSql()})
       )
   ) ELSE work.stage = ${effectiveProgressiveStageSql()} END)`;
@@ -133,10 +137,9 @@ function pendingSlotSql() {
       WHERE extension.unit_id = unit.id AND extension.state IN ('pending','claimed'))
     AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review WHERE review.unit_id = unit.id)
     AND (unit.retry_after IS NULL OR unit.retry_after <= statement_timestamp())
-    AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review
-      WHERE review.state = 'pending' AND review.parent_job_id = (
-        SELECT parent_job_id FROM progressive_cfd_recovery_plans plan
-        WHERE plan.unit_id = unit.id ORDER BY ordinal DESC LIMIT 1))
+    -- Binding a new FAST attempt forbids a recovery claim, even when its
+    -- effective recipe would still be steady. Keep the plan intact and held.
+    AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = unit.id)
     AND ${retryProvenSql()}
     AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
     AND CASE WHEN unit.attempts = 0 THEN true ELSE unit.attempts < 4 AND (
@@ -185,6 +188,7 @@ async function targetsToCheck(db: DB, epochId: string) {
         AND (EXISTS (SELECT FROM progressive_cfd_units waiting
           WHERE waiting.work_id = work.id AND waiting.state = 'pending'
             AND NOT (waiting.id = ANY(pass.ready_ids))
+            AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = waiting.id)
             AND (waiting.retry_after IS NULL OR waiting.retry_after <= statement_timestamp())
             AND (waiting.attempts = 0 OR waiting.active_seconds = 0 OR waiting.retry_after > pass.checked_at
               OR pass.checked_at < statement_timestamp() - interval '30 seconds'))
