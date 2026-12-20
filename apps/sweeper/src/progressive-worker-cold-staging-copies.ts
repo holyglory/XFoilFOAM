@@ -61,6 +61,7 @@ interface ReadBudget {
   stored: number;
   headers: number;
   decoderPasses: number;
+  phaseMs: Record<string, number>;
 }
 interface Catalog {
   request: LegacyWorkerProductReadRequest;
@@ -245,11 +246,13 @@ async function authenticatedPage(
     (budget.stored += catalog.request.object.byteSize) > 2 * MAX_STORED
   )
     throw new Error("Historical preparation exceeds complete-page bounds");
+  const pageReadStarted = performance.now();
   const { proof, members } = await readLegacyWorkerProductPageMembers(
     db,
     catalog.request,
     signal,
   );
+  budget.phaseMs.pageReadMs = (budget.phaseMs.pageReadMs ?? 0) + performance.now() - pageReadStarted;
   budget.decoderPasses += proof.decoderPasses;
   coldPreparationPort()?.postMessage({ kind: "page-read" });
   if (
@@ -259,8 +262,16 @@ async function authenticatedPage(
   )
     throw new Error("Historical page differs from its registered local copy");
   const originals = new Map<string, Original>(),
-    signer = new LegacyOriginSigner();
+    signer = new LegacyOriginSigner(),
+    catalogRows = new Map<string, Row>();
+  // Preserve the old find() first-match behavior while making member lookup
+  // bounded by the catalog size instead of rescanning it for every member.
+  for (const row of catalog.rows) {
+    const key = `${row.job}:${row.kind}:${Number(row.seq)}`;
+    if (!catalogRows.has(key)) catalogRows.set(key, row);
+  }
   let prior: { text: string; sha: string; bytes: number } | undefined;
+  const memberAuthStarted = performance.now();
   for (const member of members) {
     signal.throwIfAborted();
     const prefix = '{"report": ';
@@ -303,11 +314,8 @@ async function authenticatedPage(
           resultText,
           bundle: String(
             (
-              catalog.rows.find(
-                (r) =>
-                  r.job === member.executionId &&
-                  r.kind === member.kind &&
-                  Number(r.seq) === member.sequence,
+              catalogRows.get(
+                `${member.executionId}:${member.kind}:${member.sequence}`,
               )!.bundle as Row
             ).id,
           ),
@@ -345,6 +353,8 @@ async function authenticatedPage(
         "Historical original has a different signed content identity",
       );
   }
+  budget.phaseMs.memberAuthMs =
+    (budget.phaseMs.memberAuthMs ?? 0) + performance.now() - memberAuthStarted;
   signal.throwIfAborted();
   return originals;
 }
@@ -482,6 +492,7 @@ async function prepareHistoricalWorkerStagingPage(
     true,
   );
   if (!owner) return null;
+  const catalogStarted = performance.now();
   const catalog = await coldPageCatalog(db, job, sequence);
   if (!catalog) return null;
   const budget: ReadBudget = {
@@ -490,12 +501,15 @@ async function prepareHistoricalWorkerStagingPage(
     stored: 0,
     headers: 0,
     decoderPasses: 0,
+    phaseMs: { catalogMs: performance.now() - catalogStarted },
   };
   const originals = await authenticatedPage(db, catalog, budget, signal);
   const page = catalog.request.members
     .filter((m) => m.kind === "report" && m.executionId === job)
     .map((m) => m.sequence);
+  const targetsStarted = performance.now();
   const targets = await targetRows(db, job, page);
+  budget.phaseMs.targetRowsMs = performance.now() - targetsStarted;
   if (!targets.some((r) => Number(r.seq) === sequence)) return null;
   const groups = new Map<
     string,
@@ -542,6 +556,7 @@ async function prepareHistoricalWorkerStagingPage(
       .map((p) => p.contentSignature)
       .sort();
     if (!points.length || points.length > 512) continue;
+    const sourcesStarted = performance.now();
     const sources = await sourceRows(
       db,
       job,
@@ -550,6 +565,8 @@ async function prepareHistoricalWorkerStagingPage(
       points,
       page,
     );
+    budget.phaseMs.sourceRowsMs =
+      (budget.phaseMs.sourceRowsMs ?? 0) + performance.now() - sourcesStarted;
     for (const row of sources) {
       signal.throwIfAborted();
       const srcSeq = Number(row.seq);
@@ -615,6 +632,7 @@ async function prepareHistoricalWorkerStagingPage(
         continue;
       }
       if (!original) continue;
+      const reuseStarted = performance.now();
       const reuse = await prepareHistoricalProgressiveReportAttempts(
         db,
         report,
@@ -622,6 +640,8 @@ async function prepareHistoricalWorkerStagingPage(
         original,
         signal,
       );
+      budget.phaseMs.reuseMs =
+        (budget.phaseMs.reuseMs ?? 0) + performance.now() - reuseStarted;
       if (!reuse) continue;
       prepared.push({
         original: {
