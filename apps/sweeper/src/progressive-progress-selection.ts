@@ -38,6 +38,15 @@ function executionScope(jobIds?: string[]) {
     : sql`true`;
 }
 
+function excludedExecutionScope(excludeJobIds?: readonly string[]) {
+  return excludeJobIds?.length
+    ? sql`AND job.id NOT IN (${sql.join(
+        excludeJobIds.map((id) => sql`${id}::uuid`),
+        sql`, `,
+      )})`
+    : sql``;
+}
+
 const terminalReportJob = sql`(job.status NOT IN ('pending', 'submitted', 'running')
   OR EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped
     WHERE stopped.sim_job_id = job.id
@@ -73,7 +82,7 @@ export function progressiveReportPressureSql(jobIds?: string[]) {
 export function progressiveReportJobsSql(
   jobIds?: string[],
   reportBudget = 8,
-  options: { automatic?: boolean } = {},
+  options: { automatic?: boolean; excludeJobIds?: readonly string[] } = {},
 ) {
   if (!Number.isSafeInteger(reportBudget) || reportBudget < 8 || reportBudget > PROGRESSIVE_REPORT_JOB_LIMIT)
     throw new Error("Report drain budget must preserve live headroom within its selection bound");
@@ -86,7 +95,8 @@ export function progressiveReportJobsSql(
       -- An unordered EXISTS can choose a history scan when one owner dominates.
       SELECT job.id, NULL::timestamptz, false
       FROM sim_jobs job
-      WHERE ${executionScope(jobIds)} AND job.status = 'pending' AND job.engine_job_id IS NULL
+      WHERE ${executionScope(jobIds)} ${excludedExecutionScope(options.excludeJobIds)}
+        AND job.status = 'pending' AND job.engine_job_id IS NULL
         AND NOT ${unappliedReports}
         AND (SELECT report.sequence FROM progressive_remote_reports report
           WHERE report.sim_job_id = job.id ORDER BY report.sequence LIMIT 1) IS NOT NULL
@@ -105,7 +115,7 @@ export function progressiveReportJobsSql(
         coalesce(job."polledAt", job."updatedAt") AS last_polled_at
       FROM report_state state
       JOIN sim_jobs job ON job.id = state.sim_job_id
-      WHERE ${executionScope(jobIds)}
+      WHERE ${executionScope(jobIds)} ${excludedExecutionScope(options.excludeJobIds)}
         AND EXISTS (SELECT 1 FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id = job.id)
     ), active_head AS MATERIALIZED (
       SELECT eligible.*

@@ -18,6 +18,7 @@ import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { settleProgressiveRemoteJob } from "./progressive-remote-settlement";
 import { requestRetainedProgressiveClassification } from "./progressive-retained-classification";
 import { observeSweeperPhase } from "./progressive-phase-diagnostics";
+import { configuredDeploymentRole } from "./config";
 import { issueProgressiveRemoteDiagnosticReceipts } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeReconcileConcurrency, runWithConcurrency } from "./reconcile";
 import {
@@ -36,6 +37,8 @@ const HIGH_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION = 48;
 const HIGH_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION = 32;
 const HIGH_PROGRESSIVE_CAMPAIGN_JOBS_PER_RECONCILIATION =
   HIGH_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION + HIGH_PROGRESSIVE_TERMINAL_JOBS_PER_RECONCILIATION;
+const LIVE_REPORT_LANE_DELAY_MS = 15_000;
+const LIVE_REPORT_LANE_REPORT_LIMIT = MAX_PROGRESSIVE_REPORTS_PER_EXECUTION;
 // Reports are authenticated and indexed in bounded pages, then committed one
 // at a time so a campaign lock never spans a whole report drain.
 const PROGRESSIVE_REPORT_PREPARATION_PAGE_SIZE = 8;
@@ -363,6 +366,7 @@ async function applyProgressiveRemoteProgressBatch(
   db: DB,
   executionId: string,
   reportLimit = MAX_PROGRESSIVE_REPORTS_PER_EXECUTION,
+  signal?: AbortSignal,
 ) {
   const batchReceipt = {
     applied: 0,
@@ -377,6 +381,7 @@ async function applyProgressiveRemoteProgressBatch(
   let changedRetries = 0;
   for (let reportPass = 0; reportPass < reportLimit;) {
     try {
+      signal?.throwIfAborted();
       if (!page || pageIndex >= page.reports.length) {
         page = canPrepare
           ? await prepareProgressPage(
@@ -470,6 +475,96 @@ async function applyProgressiveRemoteProgressBatch(
   return batchReceipt;
 }
 
+// A terminal retention read can occupy this worker for minutes. Keep one
+// process-local flight per execution and let one delayed report-only pass use
+// the same pool; it never enters terminal selection or settlement.
+const progressiveReportFlights = new Set<string>();
+
+async function runLiveReportLane(
+  db: DB,
+  settlingExecutionId: string,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const candidates = await db.execute(
+    progressiveReportJobsSql(
+      undefined,
+      MAX_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION,
+      {
+        automatic: true,
+        excludeJobIds: [...progressiveReportFlights, settlingExecutionId],
+      },
+    ),
+  );
+  const selected = candidates.find((candidate) =>
+    !progressiveReportFlights.has(String(candidate.sim_job_id)) &&
+    String(candidate.sim_job_id) !== settlingExecutionId,
+  );
+  if (!selected)
+    return { selectedJobId: null, applied: 0, indexed: 0, stopped: 0, errors: 0 };
+  const executionId = String(selected.sim_job_id);
+  if (progressiveReportFlights.has(executionId))
+    return { selectedJobId: null, applied: 0, indexed: 0, stopped: 0, errors: 0 };
+  progressiveReportFlights.add(executionId);
+  try {
+    const batch = await observeSweeperPhase("report_live_lane", () =>
+      applyProgressiveRemoteProgressBatch(
+        db,
+        executionId,
+        LIVE_REPORT_LANE_REPORT_LIMIT,
+        signal,
+      ),
+    );
+    signal.throwIfAborted();
+    await db.execute(sql`UPDATE sim_jobs SET "polledAt"=clock_timestamp()
+      WHERE id=${executionId}::uuid`);
+    return {
+      selectedJobId: executionId,
+      applied: batch.applied,
+      indexed: batch.indexed,
+      stopped: batch.stopped,
+      errors: batch.errors.length,
+    };
+  } finally {
+    progressiveReportFlights.delete(executionId);
+  }
+}
+
+async function settleProgressiveRemoteJobWithLiveReportLane(
+  db: DB,
+  executionId: string,
+  automatic: boolean,
+  signal?: AbortSignal,
+) {
+  if (!automatic || configuredDeploymentRole() !== "hub" || !signal)
+    return settleProgressiveRemoteJob(db, executionId);
+  let lane: Promise<unknown> | undefined;
+  // One timer and one pass only. The service signal and the finally join keep
+  // both the timer and the report flight bounded across shutdown and errors.
+  const timer = setTimeout(() => {
+    if (signal.aborted) return;
+    lane = runLiveReportLane(db, executionId, signal)
+      .then((result) => console.log(JSON.stringify({
+        component: "progressive-live-report-lane",
+        settlingExecutionId: executionId,
+        ...result,
+      })))
+      .catch((error: unknown) => {
+        console.error(
+          "[sweeper] progressive live report lane failed:",
+          error instanceof Error ? error.message : "unknown error",
+        );
+      });
+  }, LIVE_REPORT_LANE_DELAY_MS);
+  timer.unref?.();
+  try {
+    return await settleProgressiveRemoteJob(db, executionId);
+  } finally {
+    clearTimeout(timer);
+    await lane;
+  }
+}
+
 type ProgressiveProgressJob = {
   sim_job_id: string;
   campaign_id: string;
@@ -493,6 +588,8 @@ async function reconcileProgressiveRemoteCampaign(
   jobs: readonly ProgressiveProgressJob[],
   reportLimit: number,
   campaignJobLimit: number,
+  automatic: boolean,
+  signal?: AbortSignal,
 ): Promise<ProgressiveProgressReceipt> {
   const receipt: ProgressiveProgressReceipt = {
     applied: 0,
@@ -505,6 +602,8 @@ async function reconcileProgressiveRemoteCampaign(
 
   for (const job of jobs.slice(0, campaignJobLimit)) {
     const executionId = String(job.sim_job_id);
+    if (progressiveReportFlights.has(executionId)) continue;
+    progressiveReportFlights.add(executionId);
     try {
       // One span for the job's bounded drain, including preparation and exact
       // fallback. Reports and individual angles do not start their own spans.
@@ -520,7 +619,7 @@ async function reconcileProgressiveRemoteCampaign(
         // Historical-only reviews have a separate fixed bucket.
         const terminal = await observeSweeperPhase(
           job.historical_only ? "report_historical_settlement" : "report_terminal_settlement",
-          () => settleProgressiveRemoteJob(db, executionId),
+          () => settleProgressiveRemoteJobWithLiveReportLane(db, executionId, automatic, signal),
         );
         if (terminal.kind === "settled") {
           receipt.settled += 1;
@@ -549,6 +648,7 @@ async function reconcileProgressiveRemoteCampaign(
       } catch (error) {
         receipt.errors.push({ executionId, reason: error instanceof Error ? error.message : String(error) });
       }
+      progressiveReportFlights.delete(executionId);
     }
   }
   return receipt;
@@ -582,7 +682,7 @@ export async function selectProgressiveRemoteProgressJobs(
 
 export async function reconcileProgressiveRemoteProgress(
   db: DB,
-  options: { jobIds?: string[]; automatic?: boolean } = {},
+  options: { jobIds?: string[]; automatic?: boolean; signal?: AbortSignal } = {},
 ) {
   if (
     options.jobIds &&
@@ -652,6 +752,8 @@ export async function reconcileProgressiveRemoteProgress(
           campaignJobs,
           reportLimit,
           campaignJobLimit,
+          automatic,
+          options.signal,
         );
         receipt.applied += batch.applied;
         receipt.indexed += batch.indexed;

@@ -6,6 +6,7 @@ type Phase = WorkerReportReadPhase
   | "remote_admission" | "remote_claim" | "remote_compose" | "remote_bind"
   | "hub_progress_batch" | "report_reconciliation"
   | "report_apply_batch" | "report_apply_exact"
+  | "report_live_lane"
   | "report_terminal_settlement" | "report_historical_settlement"
   | "retained_classification_job";
 

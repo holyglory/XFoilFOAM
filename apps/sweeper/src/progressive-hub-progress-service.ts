@@ -77,7 +77,7 @@ export async function drainHubReports(
       drain: () => observeSweeperPhase("hub_progress_batch", async () => {
         const stops = await acknowledgeProgressiveRemoteStops(db);
         const progress = await observeSweeperPhase("report_reconciliation", () =>
-          reconcileProgressiveRemoteProgress(db, { automatic: true }));
+          reconcileProgressiveRemoteProgress(db, { automatic: true, signal }));
         startAdmission();
         if (
           stops.acknowledged ||
