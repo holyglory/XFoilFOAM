@@ -212,6 +212,161 @@ it("finishes an empty cleanup scan without creating a volume, querying the datab
   expect(await readFile(f.sourcePath)).toEqual(f.bytes);
 }, 30_000);
 
+it("continues after a transient error and a held file to reach a later valid file", async () => {
+  const files = [
+    { storedSha256: "0".repeat(64), storedByteSize: 1 },
+    { storedSha256: "1".repeat(64), storedByteSize: 2 },
+    { storedSha256: "2".repeat(64), storedByteSize: 3 },
+  ];
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const messages: unknown[] = [];
+  const info = vi.spyOn(console, "info").mockImplementation((...values) => {
+    messages.push(...values);
+  });
+  const release = vi.fn(async (_db, file) => {
+    calls.push(file.storedSha256);
+    if (file.storedSha256 === files[0]!.storedSha256)
+      throw new Error("temporary object unavailable");
+    if (file.storedSha256 === files[1]!.storedSha256) return true;
+    controller.abort(); // The final file is held; stop after the full batch.
+    return false;
+  });
+  try {
+    await runWorkerVolumeCleanup(
+      {} as Parameters<typeof runWorkerVolumeCleanup>[0],
+      controller.signal,
+      {
+        files: async function* () {
+          yield* files;
+        },
+        release,
+        maxFilesPerPass: files.length,
+        maxPassDurationMs: 5_000,
+        passDelayMs: 0,
+        releaseDelayMs: 0,
+      },
+    );
+  } finally {
+    info.mockRestore();
+  }
+  expect(calls).toEqual(files.map((file) => file.storedSha256));
+  expect(release).toHaveBeenCalledTimes(files.length);
+  expect(messages).toEqual([
+    expect.stringContaining('"releasedBytes":2'),
+    expect.stringContaining("temporary object unavailable"),
+  ]);
+});
+
+it("backs off once after a known fetch denial instead of probing every file", async () => {
+  const files = [
+    { storedSha256: "0".repeat(64), storedByteSize: 1 },
+    { storedSha256: "1".repeat(64), storedByteSize: 2 },
+    { storedSha256: "2".repeat(64), storedByteSize: 3 },
+  ];
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const messages: unknown[] = [];
+  const info = vi.spyOn(console, "info").mockImplementation((...values) => {
+    messages.push(...values);
+    controller.abort();
+  });
+  const release = vi.fn(async (_db, file) => {
+    calls.push(file.storedSha256);
+    throw new WorkerReportFetchDisabled();
+  });
+  try {
+    await runWorkerVolumeCleanup(
+      {} as Parameters<typeof runWorkerVolumeCleanup>[0],
+      controller.signal,
+      {
+        files: async function* () {
+          yield* files;
+        },
+        release,
+        maxFilesPerPass: files.length,
+        passDelayMs: 0,
+        fetchDeniedBackoffMs: 1,
+      },
+    );
+  } finally {
+    info.mockRestore();
+  }
+  expect(calls).toEqual([files[0]!.storedSha256]);
+  expect(messages).toEqual([
+    expect.stringContaining("hub disables evidence downloads"),
+  ]);
+});
+
+it("stops the volume scan at the bounded batch size", async () => {
+  const files = Array.from({ length: 100 }, (_, index) => ({
+    storedSha256: index.toString(16).padStart(64, "0"),
+    storedByteSize: index + 1,
+  }));
+  const controller = new AbortController();
+  let scanned = 0;
+  let released = 0;
+  const release = vi.fn(async (_db, _file) => {
+    released++;
+    if (released === 2) controller.abort();
+    return false;
+  });
+  await runWorkerVolumeCleanup(
+    {} as Parameters<typeof runWorkerVolumeCleanup>[0],
+    controller.signal,
+    {
+      files: async function* () {
+        for (const file of files) {
+          scanned++;
+          yield file;
+        }
+      },
+      release,
+      maxFilesPerPass: 2,
+      maxPassDurationMs: 5_000,
+      passDelayMs: 0,
+    },
+  );
+  expect(scanned).toBe(2);
+  expect(release).toHaveBeenCalledTimes(2);
+});
+
+it("does not rescan released files when the batch cursor disappears", async () => {
+  const files = Array.from({ length: 100 }, (_, index) => ({
+    storedSha256: index.toString(16).padStart(64, "0"),
+    storedByteSize: index + 1,
+  }));
+  const remaining = new Set(files.map((file) => file.storedSha256));
+  const controller = new AbortController();
+  let scanned = 0;
+  let released = 0;
+  await runWorkerVolumeCleanup(
+    {} as Parameters<typeof runWorkerVolumeCleanup>[0],
+    controller.signal,
+    {
+      files: async function* () {
+        for (const file of files) {
+          if (!remaining.has(file.storedSha256)) continue;
+          scanned++;
+          yield file;
+        }
+      },
+      release: async (_db, file) => {
+        remaining.delete(file.storedSha256);
+        released++;
+        if (released === 3) controller.abort();
+        return true;
+      },
+      maxFilesPerPass: 2,
+      maxPassDurationMs: 5_000,
+      passDelayMs: 0,
+      releaseDelayMs: 0,
+    },
+  );
+  expect(scanned).toBe(3);
+  expect(released).toBe(3);
+});
+
 async function fixture() {
   const root = await mkdtemp(
     join(tmpdir(), "worker-report-volume-regression-"),
