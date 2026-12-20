@@ -12,7 +12,9 @@ import {
   resolveSolverCaseAllocations,
   solverBudgetCaseKey,
 } from "../../engine-client/src/solver-budget";
-import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
+import { createHash } from "node:crypto";
+import { analysisContentHash, canonicalAnalysisEntries, canonicalAnalysisJson } from "./analysis-target";
+import { freezeProgressiveReport } from "./progressive-report-reader";
 import { hashSignedReportValue } from "./progressive-signed-read";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import {
@@ -616,4 +618,45 @@ export function validateProgressiveRemoteReport(
     canonicalAnalysisJson(value),
   ) as ProgressiveRemoteReport;
   return { report, contentSignature: analysisContentHash(report) };
+}
+
+// Only private canonical copies enter this map. A decoded input, a shallowly
+// frozen caller object or a matching digest cannot supply cached bytes.
+const frozenHistoricalResults = new WeakMap<JobResult, string>();
+
+/** One cold staging group. The first call creates the usual independent
+ * canonical copy. Only its deeply frozen result can supply the result bytes
+ * for another envelope. Both the domain checks and the signature cover the
+ * whole report on every call, including each source's own sequence/status. */
+export function validateHistoricalProgressiveReport(
+  value: unknown,
+  assignment: ProgressiveRemoteExecutionEnvelope,
+) {
+  assertReportFields(value, assignment);
+  const body = value as ProgressiveRemoteReport;
+  const result = body.result;
+  let text = result && frozenHistoricalResults.get(result);
+  let report: ProgressiveRemoteReport;
+  if (result && text !== undefined && text !== null) {
+    report = JSON.parse(canonicalAnalysisJson({ ...body, result: null }));
+    report.result = result;
+  } else {
+    report = JSON.parse(canonicalAnalysisJson(body));
+    if (!report.result) throw new Error("Missing historical report result");
+    text = canonicalAnalysisJson(report.result);
+  }
+  freezeProgressiveReport(report);
+  frozenHistoricalResults.set(report.result!, text);
+  // Same key order and value serialization as analysisContentHash, with
+  // the canonical result inserted at the top level only. No placeholder
+  // substitution in nested data and no second full report allocation.
+  const hash = createHash("sha256").update("{");
+  let first = true;
+  for (const [key, item] of canonicalAnalysisEntries(report)) {
+    if (!first) hash.update(",");
+    first = false;
+    hash.update(JSON.stringify(key)).update(":");
+    hash.update(key === "result" ? text : canonicalAnalysisJson(item));
+  }
+  return { report, contentSignature: hash.update("}").digest("hex") };
 }

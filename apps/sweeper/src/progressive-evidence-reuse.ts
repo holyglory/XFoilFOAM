@@ -1,16 +1,20 @@
+import { isDeepStrictEqual } from "node:util";
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
+import type { DB } from "@aerodb/db/client";
+import { analysisContentHash } from "@aerodb/db/analysis-target";
+import { freezePreparedProgressiveReportSources } from "@aerodb/db/progressive-remote-evidence";
+import { progressiveRemotePointProjection } from "@aerodb/db/progressive-remote-point-projection";
 import {
-  analysisContentHash,
-  freezePreparedProgressiveReportSources,
-  progressiveReportedPointSources,
-  progressiveRemotePointProjection,
-  resolveProgressiveReportedPoint,
-  validateProgressiveRemoteReport,
   verifyProgressiveRemoteExecution,
-  type DB,
   type ProgressiveRemoteExecutionEnvelope,
+} from "@aerodb/db/progressive-remote-execution";
+import {
+  progressiveReportedPointSources,
+  resolveProgressiveReportedPoint,
+  validateHistoricalProgressiveReport,
+  validateProgressiveRemoteReport,
   type ProgressiveRemoteReport,
-} from "@aerodb/db";
+} from "@aerodb/db/progressive-remote-report";
 import { sql } from "drizzle-orm";
 import {
   readSweeperAttemptEvidence,
@@ -222,7 +226,7 @@ export async function prepareHistoricalProgressiveReportAttempts(
   // validator's own signature and private immutable copy together across I/O.
   let original: ReturnType<typeof validateProgressiveRemoteReport>;
   try {
-    original = validateProgressiveRemoteReport(source, envelope);
+    original = validateHistoricalProgressiveReport(source, envelope);
   } catch {
     return null;
   }
@@ -432,6 +436,12 @@ async function matchReportAttempts(
       report: previous.report,
       envelope,
     });
+    // Both projections are still computed from their own independently
+    // verified reports. For one private, frozen result the large numeric
+    // vectors are identical references. Compare the wrappers and every field
+    // directly before reusing a digest, including all force-history metadata.
+    const shared = preparation && report.result === previous.report.result &&
+      source.point === original.point && source.polar === original.polar;
     // Only the private frozen preparation can retain a projection digest.
     // Ordinary callers still compare their current value after the read.
     const projectedEvidence = analysisContentHash(projection.evidencePayload);
@@ -439,7 +449,9 @@ async function matchReportAttempts(
       const digest = key === "evidencePayload"
         ? projectedEvidence
         : analysisContentHash(projection[key] ?? null);
-      if (digest !== analysisContentHash(oldProjection[key] ?? null)) return null;
+      const identical = shared && (key === "forceHistory" || key === "evidencePayload") &&
+        isDeepStrictEqual(projection[key], oldProjection[key]);
+      if (!identical && digest !== analysisContentHash(oldProjection[key] ?? null)) return null;
     }
     const attempt = candidate;
     const expectedWarnings = projection.qualityWarnings ?? [];

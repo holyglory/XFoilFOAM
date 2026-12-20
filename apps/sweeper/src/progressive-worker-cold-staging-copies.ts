@@ -17,12 +17,14 @@ import {
   type ReportJson,
 } from "@aerodb/db/progressive-report-archive";
 import { LegacyOriginSigner } from "@aerodb/db/legacy-report-signature";
+// This module is loaded afresh inside the bounded preparation process.
+// Avoid bootstrapping unrelated DB services through the package barrel.
+import { freezePreparedProgressiveReportSources } from "@aerodb/db/progressive-remote-evidence";
+import type { ProgressiveRemoteExecutionEnvelope } from "@aerodb/db/progressive-remote-execution";
 import {
-  freezePreparedProgressiveReportSources,
-  validateProgressiveRemoteReport,
+  validateHistoricalProgressiveReport,
   type ProgressiveRemoteReport,
-  type ProgressiveRemoteExecutionEnvelope,
-} from "@aerodb/db";
+} from "@aerodb/db/progressive-remote-report";
 import {
   readLegacyWorkerProductPageMembers,
   validateLegacyWorkerProductReadRequest,
@@ -226,6 +228,13 @@ interface Original {
   resultBytes?: number;
 }
 
+// Keep at most one domain view of an already authenticated result in this
+// preparation. No parsed tree, hash or sequence can stand in for exact text.
+interface TargetDecode {
+  job: string;
+  first?: { text: string; value: unknown };
+}
+
 /** Every sibling passes its independent row/member/body/signature checks before
  * any page can be prepared. Only the exact original headers can join a group;
  * compact archived headers omit scheduling and budget fields. */
@@ -235,6 +244,7 @@ async function authenticatedPage(
   budget: ReadBudget,
   signer: LegacyOriginSigner,
   signal: AbortSignal,
+  decode?: TargetDecode,
 ): Promise<Map<string, Original>> {
   signal.throwIfAborted();
   const logical = catalog.request.members.reduce(
@@ -301,7 +311,7 @@ async function authenticatedPage(
       catalog.request.solverId,
       member.sequence,
       member.contentSignature,
-      (envelope, resultText, _repeated, cut) => {
+      (envelope, resultText, repeated, cut) => {
         const header = { ...envelope, result: null };
         budget.headers +=
           Buffer.byteLength(cut.prefix) + Buffer.byteLength(cut.suffix);
@@ -344,6 +354,13 @@ async function authenticatedPage(
         }
         if (member.kind === "report") {
           original.stable = headerIdentity(header);
+          // On the first occurrence the signer has already parsed the entire
+          // lossless token. Repeated callbacks contain only a header. Keep the
+          // same validation view that the slow path would build by reparsing.
+          if (decode && !decode.first && member.executionId === decode.job &&
+              !repeated && original.stable !== undefined && resultText?.startsWith("{")) {
+            decode.first = { text: resultText, value: reportValidationValue(envelope.result!) };
+          }
           originals.set(`${member.executionId}:${member.sequence}`, original);
         }
       },
@@ -362,6 +379,7 @@ async function authenticatedPage(
 function validateTarget(
   original: Original,
   envelope: ProgressiveRemoteExecutionEnvelope,
+  decode: TargetDecode,
 ): ProgressiveRemoteReport | null {
   if (!original.resultText?.startsWith("{") || original.stable === undefined)
     return null;
@@ -369,9 +387,11 @@ function validateTarget(
   // has its own token-preserving signature, original-body and header proof.
   const value = {
     ...(reportValidationValue(original.header) as Record<string, unknown>),
-    result: reportValidationValue(parseReportJson(original.resultText)),
+    result: decode.first?.text === original.resultText
+      ? decode.first.value
+      : reportValidationValue(parseReportJson(original.resultText)),
   };
-  const validated = validateProgressiveRemoteReport(value, envelope);
+  const validated = validateHistoricalProgressiveReport(value, envelope);
   if (validated.contentSignature !== original.signature) return null;
   return validated.report;
 }
@@ -482,6 +502,7 @@ async function prepareHistoricalWorkerStagingPage(
 ): Promise<PreparedPage | null> {
   const started = Date.now(),
     signal = AbortSignal.timeout(Math.max(1, expires - started));
+  const ownerStarted = performance.now();
   const owner = await historicalWorkerStagingOwner(
     db,
     job,
@@ -499,12 +520,17 @@ async function prepareHistoricalWorkerStagingPage(
     stored: 0,
     headers: 0,
     decoderPasses: 0,
-    phaseMs: { catalogMs: performance.now() - catalogStarted },
+    phaseMs: {
+      entryMs: started - (expires - PREPARATION_MS),
+      ownerMs: catalogStarted - ownerStarted,
+      catalogMs: performance.now() - catalogStarted,
+    },
   };
   // Keep the signer's single exact prefix/result match across the two reads.
   // It still checks each member's own envelope, identity and signature.
   const signer = new LegacyOriginSigner();
-  const originals = await authenticatedPage(db, catalog, budget, signer, signal);
+  const decode: TargetDecode = { job };
+  const originals = await authenticatedPage(db, catalog, budget, signer, signal, decode);
   const page = catalog.request.members
     .filter((m) => m.kind === "report" && m.executionId === job)
     .map((m) => m.sequence);
@@ -546,16 +572,22 @@ async function prepareHistoricalWorkerStagingPage(
   const env = owner.envelope as ProgressiveRemoteExecutionEnvelope;
   for (const group of groups.values()) {
     signal.throwIfAborted();
+    const validateStarted = performance.now();
     let report: ProgressiveRemoteReport | null;
     try {
-      report = validateTarget(group.original, env);
+      report = validateTarget(group.original, env, decode);
     } catch {
       continue;
+    } finally {
+      if (decode.first?.text === group.original.resultText) delete decode.first;
+      budget.phaseMs.validateMs = (budget.phaseMs.validateMs ?? 0) + performance.now() - validateStarted;
     }
     if (!report?.result) continue;
     // The validator returned a private copy. Freeze it before deriving point
     // signatures so the reuse check can use the same immutable point set.
+    const pointsStarted = performance.now();
     const pointSets = freezePreparedProgressiveReportSources(report);
+    budget.phaseMs.pointsMs = (budget.phaseMs.pointsMs ?? 0) + performance.now() - pointsStarted;
     if (!pointSets) continue;
     const points = pointSets.all.map((p) => p.contentSignature).sort();
     if (!points.length || points.length > 512) continue;

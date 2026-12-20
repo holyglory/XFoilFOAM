@@ -52,6 +52,8 @@ import { progressiveEvidenceWakeSql } from "../../../apps/sweeper/src/progressiv
 import { progressiveStagingSelectionSql } from "../../../apps/sweeper/src/progressive-staging-selection";
 import {
   progressiveReportedPointSources,
+  validateHistoricalProgressiveReport,
+  validateProgressiveRemoteReport,
   type ProgressiveRemoteReport,
 } from "../src/progressive-remote-report";
 import { type ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
@@ -252,6 +254,7 @@ async function prepare(
   });
   return {
     ...base,
+    envelope,
     instanceId,
     solverId,
     sourceSequence,
@@ -2241,6 +2244,30 @@ it("checks each signed envelope and preserves a one-sample history change on rep
       });
     }
     const whole = await pageFor(f, sequences);
+    // Compare the cold validator with the ordinary one on the actual PG
+    // members. The third header contains a second, nested "result" key.
+    const checked = whole.page.members.map((member) => {
+      const body = JSON.parse(member.reportText) as ProgressiveRemoteReport;
+      const ordinary = validateProgressiveRemoteReport(body, f.envelope);
+      const cold = validateHistoricalProgressiveReport(body, f.envelope);
+      expect(cold).toEqual(ordinary);
+      expect(cold.contentSignature).toBe(member.contentSignature);
+      expect(cold.report.result).not.toBe(body.result);
+      return cold;
+    });
+    const frozen = checked[0].report.result!;
+    expect(Object.isFrozen(frozen.polars[0].attempts![0].force_history!.cl)).toBe(true);
+    for (const [index, original] of checked.entries()) {
+      const repeated = validateHistoricalProgressiveReport(
+        { ...original.report, result: frozen }, f.envelope,
+      );
+      expect(repeated.report.result).toBe(frozen);
+      expect(repeated.report.status).not.toBe(original.report.status);
+      expect(repeated.contentSignature === original.contentSignature).toBe(index !== 3);
+    }
+    expect(() => validateHistoricalProgressiveReport(
+      { ...checked[1].report, result: frozen, executionId: randomUUID() }, f.envelope,
+    )).toThrow("exact assigned execution");
     type Group = {
       resultText: string;
       resultSha256: string;

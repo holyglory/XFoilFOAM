@@ -11,13 +11,13 @@ import {
   ReportJsonNumber,
 } from "@aerodb/db/progressive-report-archive";
 import { readProgressiveReport } from "@aerodb/db/progressive-report-reader";
+import { analysisContentHash } from "@aerodb/db/analysis-target";
+import type { ProgressiveRemoteExecutionEnvelope } from "@aerodb/db/progressive-remote-execution";
 import {
-  analysisContentHash,
   progressiveReportedPointSources,
   validateProgressiveRemoteReport,
-  type ProgressiveRemoteExecutionEnvelope,
   type ProgressiveRemoteReport,
-} from "@aerodb/db";
+} from "@aerodb/db/progressive-remote-report";
 import { existingProgressiveReportAttempts } from "./progressive-evidence-reuse";
 
 // These are the only transport changes this proof accepts. AoA/case counts,
