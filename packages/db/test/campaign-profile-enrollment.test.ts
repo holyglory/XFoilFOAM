@@ -26689,8 +26689,19 @@ describe("exact ambiguous RANS maintenance", () => {
       { ...source.verification(), engines: source.verification().engines.map((engine, index) => index ? engine : { ...engine, applicationSourceSha256: "f".repeat(64) }) },
     ]) await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: preview.manifest,
       engineVerification: invalid })).rejects.toBeInstanceOf(AmbiguousRansRetryRefused);
-    await db.execute(sql`UPDATE progressive_cfd_units SET reason=reason||' changed after review' WHERE id=${source.lease.id}::uuid`);
+    // The recipe reason is immutable (0109). Exercise that fence separately
+    // from a legal change to the work row pinned by the reviewed manifest.
+    await expect(client.sql`UPDATE progressive_cfd_units SET reason=reason||' changed after review'
+      WHERE id=${source.lease.id}::uuid`).rejects.toMatchObject({
+      code: "P0001", message: "CFD unit scope and numerical recipe are immutable",
+    });
+    expect(await source.mutable()).toEqual(before);
+    await db.execute(sql`UPDATE progressive_work SET error=coalesce(error,'')||' changed after review'
+      WHERE id=${source.lease.workId}::uuid`);
     const changed = await source.mutable();
+    expect(changed[0].work.error).toBe((before[0].work.error ?? "") + " changed after review");
+    expect((await retryWithdrawnAmbiguousRans(db, selection)).manifest.stateSignature)
+      .not.toBe(preview.manifest.stateSignature);
     await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: preview.manifest,
       engineVerification: source.verification() })).rejects.toThrow("preview again");
     expect(await source.mutable()).toEqual(changed);
@@ -26702,11 +26713,16 @@ describe("exact ambiguous RANS maintenance", () => {
     const source = await withdrawnRetrySource();
     const { lease } = source, selection = source.retrySelection;
     const preview = await retryWithdrawnAmbiguousRans(db, selection);
-    const [classification] = await db.execute<MaintenanceRow>(sql`SELECT * FROM result_classifications WHERE result_attempt_id=${source.id}::uuid`);
+    const [{ classification }] = await db.execute<MaintenanceRow>(sql`SELECT to_jsonb(quality) AS classification
+      FROM result_classifications quality WHERE result_attempt_id=${source.id}::uuid`);
     const [manifestRow] = await db.execute<MaintenanceRow>(sql`SELECT to_jsonb(member) AS member FROM solver_evidence_artifact_members member
       WHERE archive_id=${source.archiveId}::uuid AND member_path='evidence_manifest.json'`);
     const manifestMember = manifestRow.member;
     const reviewId = randomUUID(), repairId = randomUUID(), laterToken = randomUUID(), newerRawId = randomUUID();
+    // This legacy campaign has no policy cursor. Its generation stage is the
+    // effective band, so changing a cohort row would leave a valid review intact.
+    expect(await db.execute(sql`SELECT cohort FROM progressive_generation_cohorts
+      WHERE generation_id=${lease.generationId}::uuid`)).toHaveLength(0);
     const guards: Array<{ name: string; change: SQL; restore: SQL }> = [
       { name: "already pending", change: sql`UPDATE progressive_cfd_units SET state='pending' WHERE id=${lease.id}::uuid`,
         restore: sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${lease.id}::uuid` },
@@ -26727,8 +26743,12 @@ describe("exact ambiguous RANS maintenance", () => {
         restore: sql`UPDATE sim_campaigns SET status='active' WHERE id=${lease.campaignId}::uuid` },
       { name: "inactive generation", change: sql`UPDATE progressive_generations SET status='attention' WHERE id=${lease.generationId}::uuid`,
         restore: sql`UPDATE progressive_generations SET status='active' WHERE id=${lease.generationId}::uuid` },
-      { name: "wrong band", change: sql`UPDATE progressive_generation_cohorts SET stage=1 WHERE generation_id=${lease.generationId}::uuid`,
-        restore: sql`UPDATE progressive_generation_cohorts SET stage=3 WHERE generation_id=${lease.generationId}::uuid` },
+      { name: "wrong band", change: sql`UPDATE progressive_generations SET stage=1 WHERE id=${lease.generationId}::uuid AND stage=3`,
+        restore: sql`UPDATE progressive_generations SET stage=3 WHERE id=${lease.generationId}::uuid AND stage=1` },
+      { name: "accepted evidence", change: sql`UPDATE result_classifications SET state='accepted',reasons='{}'
+          WHERE result_attempt_id=${source.id}::uuid`,
+        restore: sql`UPDATE result_classifications SET state='rejected',reasons=ARRAY[${reason}]
+          WHERE result_attempt_id=${source.id}::uuid` },
       { name: "provisional", change: sql`UPDATE result_classifications SET state='needs_urans' WHERE result_attempt_id=${source.id}::uuid`,
         restore: sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id=${source.id}::uuid` },
       { name: "superseded URANS", change: sql`UPDATE result_classifications SET state='superseded_by_urans' WHERE result_attempt_id=${source.id}::uuid`,
@@ -26762,14 +26782,17 @@ describe("exact ambiguous RANS maintenance", () => {
         restore: sql`DELETE FROM progressive_cfd_attempts WHERE token=${laterToken}::uuid` },
     ];
     for (const guard of guards) {
-      await db.execute(guard.change);
+      expect(await db.execute(sql`${guard.change} RETURNING 1`), guard.name).toHaveLength(1);
       try {
         const before = await source.mutable();
+        const ownership = await ransRetryOwnershipState(db, source);
+        await expect(retryWithdrawnAmbiguousRans(db, selection), guard.name).rejects.toBeInstanceOf(AmbiguousRansRetryRefused);
         await expect(retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: preview.manifest,
           engineVerification: source.verification() }), guard.name).rejects.toBeInstanceOf(AmbiguousRansRetryRefused);
         expect(await source.mutable(), guard.name).toEqual(before);
+        expect(await ransRetryOwnershipState(db, source), guard.name).toEqual(ownership);
       } finally {
-        await db.execute(guard.restore);
+        expect(await db.execute(sql`${guard.restore} RETURNING 1`), guard.name).toHaveLength(1);
       }
     }
     // A provisional/unclassified original plan is never an admission, even
