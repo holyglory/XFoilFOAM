@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import { analysisContentHash, canonicalAnalysisEntries, canonicalAnalysisJson } from "./analysis-target";
 import { freezeProgressiveReport } from "./progressive-report-reader";
 import { hashSignedReportValue } from "./progressive-signed-read";
-import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
+import { validateProgressiveExecutionStopProof } from "./progressive-execution-stop-proof";
 import {
   verifyProgressiveRemoteExecution,
   type ProgressiveRemoteExecutionEnvelope,
