@@ -46,3 +46,21 @@ def test_fresh_checkout_preflight_does_not_require_an_uncreated_virtualenv():
         assert not command or not command[0].startswith(".venv/"), name
         if command and "--no-sync" in command:
             assert "dependencies" in ancestors(checks(), name), name
+
+
+def test_native_reclaim_graphs_cover_the_same_isolated_postgres_journeys():
+    graphs = tomllib.loads((Path(__file__).parents[1] / ".devcoordinator.toml").read_text())["test"]
+    for graph, name in (("progressive", "progressive-archive-reclaim-native"),
+                        ("progressive-archive-reclaim", "native-reclaim")):
+        assert graphs[graph]["postgres"]["image"] == "postgres:16-alpine"
+        check = next(c for c in graphs[graph]["check"] if c["name"] == name)
+        if graph == "progressive":
+            assert {"dependencies", "workspace"} <= ancestors(checks(), name)
+        command = check["case_command"]
+        assert command[1:4] == ["scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--"]
+        assert command[-2:] == ["-m", "scripts.dev.native_reclaim"]
+        expected = {key: [key] for key in ("brokered", "store", "raw", "ack", "watchdog")}
+        if graph == "progressive-archive-reclaim":
+            expected["store"].append("deploy")
+        assert len(check["cases"]) == len(expected)
+        assert {case["id"]: case["args"] for case in check["cases"]} == expected
