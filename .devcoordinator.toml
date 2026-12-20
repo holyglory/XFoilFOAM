@@ -5610,7 +5610,7 @@ diagnostic_sources=[{format="junit",path="report.xml"}]
 name="diagnostic-copies"
 tier="development"
 timeout_seconds=1800
-command=["/bin/sh","scripts/dev/check-cancelled-v1.sh","cancelled_v1_multiple_catalogs or cancelled_v1_single_catalog or cancelled_v1_staged_infrastructure or cancelled_v1_split_scope or cancelled_v1_repeated_ or cancelled_v1_compacted_ or cancelled_v1_late_receipt or cancelled_v1_sparse_cumulative or cancelled_v1_released_warning or cancelled_v1_unstaged or cancelled_v1_middle or cancelled_v1_v2 or cancelled_v1_disjoint or cancelled_v1_overlap or cancelled_v1_cloud_wrapper or cancelled_compare_diagnostic_is_bounded_and_body_free or cancelled_diagnostic_marks_extra_copy"]
+command=["/bin/sh","scripts/dev/check-cancelled-v1.sh","diagnostic-copies"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.closed-progressive-retention]
