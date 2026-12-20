@@ -1078,7 +1078,7 @@ function assertNoColdRequeueReads(statements: readonly string[], terminal = fals
   expect(stranded, "only terminal recovery runs the original stranded-attempt query").toHaveLength(terminal ? 1 : 0);
   if (terminal) {
     expect(stranded[0], "retain the original exact physical-evidence exclusion").toContain(legacyTerminalPhysicalEvidenceGuard);
-    expect(stranded[0]).toContain("for update of attempt, unit, job skip locked");
+    expect(stranded[0]).toContain("for update of campaign, attempt, unit, job skip locked");
     expect(stranded[0]).toContain("update progressive_cfd_units unit set state = 'gap'");
   }
   expect(normalized.map(statement => terminal && statement === stranded[0]
