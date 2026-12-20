@@ -20653,7 +20653,7 @@ describe("subsonic through precise priority", () => {
     // Campaign method reuse deliberately ignores scheduling values. Give an
     // explicit-rank fixture its own physical setup before the first seal so
     // it cannot inherit another campaign's auto scheduling revision.
-    const chordM=options.processes===undefined ? undefined : 0.8+(sequence++)/100_000;
+    const chordM=options.processes===undefined ? undefined : 0.8+(sequence++)/1_000;
     const prior = await scope(true, options.angles ?? [-2, 0, 2], 1, 0.1, schedulingProfileId, options.baseProfileId,chordM);
     const rows = await storedState(prior.campaignId);
     if (options.processes!==undefined) for (const row of rows)
