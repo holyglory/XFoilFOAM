@@ -93,6 +93,10 @@ async function runProgressiveBaselineWork(
   let maintenancePage: Promise<void> | undefined;
   let nextMaintenance = Infinity;
   let maintenanceDue = true;
+  let remoteExpiryDue = false;
+  let nextRemoteExpiry = Infinity;
+  let remoteWorker = false;
+  let initialForegroundPass = true;
   let contentionDelay = 2_000;
   let afterMaterialCampaign: string | undefined;
   let diagnosticRetryAfter = 0;
@@ -102,6 +106,9 @@ async function runProgressiveBaselineWork(
   };
   const scheduleMaintenance = () => {
     if (nextMaintenance === Infinity) nextMaintenance = Date.now() + PROGRESSIVE_MAINTENANCE_INTERVAL_MS;
+  };
+  const scheduleRemoteExpiry = () => {
+    if (nextRemoteExpiry === Infinity) nextRemoteExpiry = Date.now() + PROGRESSIVE_MAINTENANCE_INTERVAL_MS;
   };
   // Use the service's existing maintenance timer for both roles. A full page
   // can continue while unrelated fitting or archive reads are still pending.
@@ -152,11 +159,18 @@ async function runProgressiveBaselineWork(
     }
     if (signal.aborted) return;
     const now = Date.now();
+    let wake = false;
     if (now >= nextMaintenance) {
       nextMaintenance = Infinity;
       maintenanceDue = true;
-      notify();
+      wake = true;
     }
+    if (remoteWorker && now >= nextRemoteExpiry) {
+      nextRemoteExpiry = Infinity;
+      remoteExpiryDue = true;
+      wake = true;
+    }
+    if (wake) notify();
     maintenanceTimer = setTimeout(() => { maintenancePage = maintain(); },
       Math.min(pageDelay, nextMaintenance - now));
     maintenanceTimer.unref();
@@ -189,6 +203,22 @@ async function runProgressiveBaselineWork(
           SELECT state.enabled, coalesce((SELECT remote_solver_enabled FROM sync_api_settings LIMIT 1), false) AS remote
           FROM sweeper_state state WHERE state.id = 1
         `)) as unknown as Array<{ enabled: boolean; remote: boolean }>;
+        remoteWorker = Boolean(settings?.remote);
+        const firstForegroundPass = initialForegroundPass;
+        initialForegroundPass = false;
+        // A periodic remote wake only requeues expired delivery pages. Keep
+        // the foreground campaign and recovery reads on their existing lane.
+        if (settings?.remote && remoteExpiryDue && !firstForegroundPass) {
+          remoteExpiryDue = false;
+          const count = await requeueExpiredProgressiveDeliveries(db);
+          if (count) report({ component: "progressive-expired-evidence-retry", requeued: count });
+          scheduleRemoteExpiry();
+          continue;
+        }
+        if (!settings?.remote) {
+          remoteExpiryDue = false;
+          nextRemoteExpiry = Infinity;
+        }
         const scope = await reconcileProgressiveGenerationRequest(db);
         if (scope) {
           pending = true;
@@ -240,11 +270,12 @@ async function runProgressiveBaselineWork(
           });
         }
         if (settings?.remote) {
-          if (runMaintenance) {
+          if (firstForegroundPass) {
+            remoteExpiryDue = false;
             const count = await requeueExpiredProgressiveDeliveries(db);
             if (count) report({ component: "progressive-expired-evidence-retry", requeued: count });
           }
-          scheduleMaintenance();
+          scheduleRemoteExpiry();
           continue;
         }
         if (!settings?.enabled || signal.aborted) continue;
@@ -343,7 +374,8 @@ async function runProgressiveBaselineWork(
         scheduleMaintenance();
       } catch (error) {
         report({ component: "progressive-baseline", error: String(error) });
-        scheduleMaintenance();
+        if (remoteWorker) scheduleRemoteExpiry();
+        else scheduleMaintenance();
       }
     }
   } finally {

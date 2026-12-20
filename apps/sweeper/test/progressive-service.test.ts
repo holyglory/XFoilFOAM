@@ -226,11 +226,12 @@ it("keeps remote expiry cadence after a notification wake without duplicating ti
         : []),
   } as unknown as DB;
   let notify!: () => void;
-  const unlisten = vi.fn(async () => {});
+  const unlisten = [vi.fn(async () => {}), vi.fn(async () => {})];
+  let subscription = 0;
   const channel = {
     listen: vi.fn(async (_name: string, callback: () => void) => {
       notify = callback;
-      return { unlisten };
+      return { unlisten: unlisten[subscription++] };
     }),
   } as unknown as Pick<Sql, "listen">;
   const owner = new AbortController();
@@ -249,7 +250,9 @@ it("keeps remote expiry cadence after a notification wake without duplicating ti
     owner.abort();
     await running;
   }
-  expect(unlisten).toHaveBeenCalledOnce();
+  expect(channel.listen).toHaveBeenCalledTimes(2);
+  expect(unlisten[0]).toHaveBeenCalledOnce();
+  expect(unlisten[1]).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
 
