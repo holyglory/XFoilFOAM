@@ -449,7 +449,9 @@ async function cleanCell(): Promise<void> {
 /** Seed the incident cell: an oscillating-steady RANS accepted through
  *  steady_history.mean_stable (cl=0.652) — status done, converged=false,
  *  stalled=true, fidelity 'rans'. */
-async function seedAcceptedRansCell(): Promise<string> {
+async function seedAcceptedRansCell(
+  payload: "current" | "before-projection" = "current",
+): Promise<string> {
   const [row] = await db
     .insert(results)
     .values({
@@ -490,10 +492,9 @@ async function seedAcceptedRansCell(): Promise<string> {
       converged: false,
       stalled: true,
       qualityWarnings: warnings,
-      evidencePayload: {
-        fidelity: "rans",
-        steady_history: steadyHistoryFixture(),
-      },
+      evidencePayload: payload === "before-projection"
+        ? { legacyPayloadWithoutProjectionKeys: true }
+        : { fidelity: "rans", steady_history: steadyHistoryFixture() },
       solvedAt: new Date(),
     })
     .returning({ id: resultAttempts.id });
@@ -3084,12 +3085,14 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
       .from(resultAttempts)
       .where(eq(resultAttempts.resultId, row.id));
     expect(attemptRows).toHaveLength(1);
+    // Both manifests are registered in the same transaction. The attempt
+    // survives a conflict, but neither member of the rejected batch does.
     expect(
       await db
         .select()
         .from(solverEvidenceArtifacts)
         .where(eq(solverEvidenceArtifacts.resultAttemptId, attemptRows[0].id)),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   }, 60000);
 
   it("replays a crash after exact staging without duplicating evidence and then publishes", async () => {
@@ -3136,6 +3139,21 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
     expect(staged.currentResultAttemptId).toBeNull();
     expect(staged.status).toBe("running");
     expect(staged.cl).toBeNull();
+    const stagedManifests = () =>
+      db
+        .select({
+          id: solverEvidenceArtifacts.id,
+          attempt: solverEvidenceArtifacts.resultAttemptId,
+          sha256: solverEvidenceArtifacts.sha256,
+        })
+        .from(solverEvidenceArtifacts)
+        .where(and(
+          eq(solverEvidenceArtifacts.resultId, staged.id),
+          eq(solverEvidenceArtifacts.kind, "manifest"),
+        ));
+    const original = await stagedManifests();
+    expect(original).toHaveLength(1);
+    expect(original[0].sha256).toBe(digest(`${PREFIX}-accepting-manifest`));
     await ingestResult(request);
     const [published] = await db
       .select()
@@ -3145,12 +3163,14 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
     expect(published.status).toBe("done");
     expect(published.cl).toBeCloseTo(0.71, 9);
     const selectedAttemptId = published.currentResultAttemptId;
+    expect(original[0].attempt).toBe(selectedAttemptId);
     await ingestResult(request);
     const [replayed] = await db
       .select()
       .from(results)
       .where(eq(results.id, staged.id));
     expect(replayed.currentResultAttemptId).toBe(selectedAttemptId);
+    expect(await stagedManifests()).toEqual(original);
     expect(
       await db
         .select()
@@ -3403,7 +3423,9 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
 
   it("restores selected evidence when a correction job fails before shipping any attempt", async () => {
     await cleanCell();
-    const keptId = await seedAcceptedRansCell();
+    // Seed the historical shape directly. Removing stored history from an
+    // existing attempt requires verified archive custody.
+    const keptId = await seedAcceptedRansCell("before-projection");
     await refreshPolarCacheForRevision(db, airfoilId, revisionId);
     const [before] = await db
       .select()
@@ -3417,10 +3439,6 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
     // migration preserved the correct mutable projection. Claiming the cell
     // changes scheduling fields only; a no-payload child failure must not
     // erase projection data that the exact attempt simply cannot restate.
-    await db
-      .update(resultAttempts)
-      .set({ evidencePayload: { legacyPayloadWithoutProjectionKeys: true } })
-      .where(eq(resultAttempts.id, before.currentResultAttemptId!));
     await db
       .update(results)
       .set({
@@ -3489,6 +3507,8 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
       .from(resultAttempts)
       .where(eq(resultAttempts.resultId, keptId));
     expect(attempts).toHaveLength(1);
+    expect(attempts[0].id).toBe(before.currentResultAttemptId);
+    expect(attempts[0].evidencePayload).toEqual({ legacyPayloadWithoutProjectionKeys: true });
   }, 120000);
 
   it("keeps late successful output from a different owner as history only", async () => {
@@ -3601,7 +3621,11 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
       .from(resultAttempts)
       .where(eq(resultAttempts.resultId, keptId));
     expect(attempts).toHaveLength(2);
-    expect(attempts.at(-1)?.qualityWarnings).toEqual(
+    const quarantined = attempts.filter((attempt) => attempt.simJobId === job.id);
+    expect(quarantined).toHaveLength(1);
+    expect(quarantined[0].engineJobId).toBe(engineJobId);
+    expect(quarantined[0].id).not.toBe(after.currentResultAttemptId);
+    expect(quarantined[0].qualityWarnings).toEqual(
       expect.arrayContaining([
         expect.stringContaining("FileNotFoundError"),
         expect.stringContaining("released-cell failure quarantined"),
