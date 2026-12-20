@@ -757,8 +757,7 @@ async function fenced<T>(
     signal,
     timeout,
     async (tx) => {
-      if (!prior.saved.automaticVerification || prior.media.length)
-        await lockClosedWorkingFileReverification(tx);
+      await lockClosedWorkingFileReverification(tx);
     },
     async (tx) => {
       const fresh = await readState(tx, job, true);
