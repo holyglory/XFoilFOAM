@@ -1199,11 +1199,17 @@ describe("durable progressive scope requests", () => {
       ).rejects.toBe(rollback);
     }
     const adopted = await adoptProgressiveWallPolicy(db, id);
-    expect(adopted.kind).toBe("adopted");
-    expect(await adoptProgressiveWallPolicy(db, id)).toMatchObject({
-      ...adopted,
-      kind: "replayed",
-    });
+    const receipts = await db.execute(sql`
+      SELECT generation_id,previous_generation_ids FROM progressive_recipe_adoptions
+      WHERE campaign_id=${id} AND epoch_id=${legacy.epochId} AND plan_revision_id=${plan.current_plan_revision_id}
+    `);
+    expect(receipts).toHaveLength(1);
+    const [receipt] = receipts;
+    expect(receipt.previous_generation_ids).toEqual([legacy.id]);
+    // The reuse count belongs to this invocation. Replay returns only the
+    // durable successor and predecessor identities, even after later reuse.
+    expect(adopted).toEqual({ kind: "adopted", campaignId: id, ...receipt, reused_cfd: 0 });
+    expect(await adoptProgressiveWallPolicy(db, id)).toEqual({ kind: "replayed", campaignId: id, ...receipt });
     expect(
       await db.execute(
         sql`SELECT recipes FROM progressive_generation_targets WHERE generation_id=${legacy.id}`,
@@ -1213,9 +1219,6 @@ describe("durable progressive scope requests", () => {
       sql`SELECT current_plan_revision_id FROM sim_campaigns WHERE id=${id}`,
     );
     expect(unchangedPlan).toEqual(plan);
-    const [receipt] = await db.execute(
-      sql`SELECT generation_id FROM progressive_recipe_adoptions WHERE campaign_id=${id}`,
-    );
     const [successor] = await db.execute(
       sql`SELECT stage,status FROM progressive_generations WHERE id=${receipt.generation_id}`,
     );
