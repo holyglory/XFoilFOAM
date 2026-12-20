@@ -1,3 +1,4 @@
+import hashlib
 import math
 from pathlib import Path
 import re
@@ -140,6 +141,91 @@ def test_finite_edge_trial_refuses_a_zero_thickness_wake(sharp_naca0012_selig_te
     airfoil = load_airfoil("naca0012", sharp_naca0012_selig_text, None, AirfoilFormat.auto)
     with pytest.raises(DeterministicMeshError, match="requires a real trailing-edge gap"):
         BlockMeshCGrid(topology=FINITE_EDGE_TOPOLOGY).build_dict(airfoil, MeshParams(), 1)
+
+
+# Full dictionary digests from the SHA-verified offline compact generator
+# at a5f0e7d9. n0012 is normal, sg6051 and ag24 have tilted finite edges.
+@pytest.mark.parametrize("name,target,expected", [
+    ("n0012", 1, "d71b942a157f96bb5ee5f3638b2ce185aba449b935ca72b9e3d9c99294e97f42"),
+    ("n0012", 40, "1085d038fcf7d59e55b2355628245362002a081a31a398875697ad374241e2b5"),
+    ("sg6051", 1, "6400c441e3f79c275b24a13d31166e407d8d4f5f3cfc2502bee72f68161c57ed"),
+    ("sg6051", 40, "7e47da3e870077e6b97b3cfe21f2e6c1da39e5930653e972da1224a6a0203535"),
+    ("ag24", 1, "87d7df61619462e9a5f3a760941753541c054f20cc07a4f48ea97c5daccc5427"),
+    ("ag24", 40, "e6061ac4e86ff05345083bdb9f423bd1b91410e2abcf3d9a1f9b26f4351d5d49"),
+])
+def test_fast_wake_compact_preserves_finite_edge_and_native_spacing(name, target, expected):
+    from airfoilfoam.cache import EngineCache
+    from airfoilfoam.models import CaseSpec, FluidProperties
+    from airfoilfoam.pipeline import resolve_mesh_params
+
+    foil = load_airfoil(name, (SELIG_SEED_DIR / f"{name}.dat").read_text(), None, AirfoilFormat.auto)
+    spec = CaseSpec(chord=0.05, speed=30, aoa_deg=-5)
+    native = get_mesher("blockmesh-cgrid-finite-edge")
+    wake = get_mesher("blockmesh-cgrid-fast-wake-v1")
+    assert wake.name not in list_meshers() and wake.cache_version != native.cache_version
+    mesh = MeshParams(n_surface=84, n_radial=52, n_wake=40, target_y_plus=target, mesher=native.name)
+    original = resolve_mesh_params(mesh, spec, FluidProperties(kinematic_viscosity=1.5e-5))
+    resolved = original.model_copy(update={"mesher": wake.name})
+    assert EngineCache.mesh_key(foil, spec.chord, resolved) != EngineCache.mesh_key(foil, spec.chord, original)
+    assert wake.patches(resolved) == native.patches(original)
+    base = native.build_dict(foil, original, spec.chord)
+    text = wake.build_dict(foil, resolved, spec.chord)
+    assert hashlib.sha256(text.encode()).hexdigest() == expected
+
+    def vertices(blocks):
+        body = re.search(r"vertices\s*\((.*?)\);", blocks, re.S)[1]
+        return np.array([list(map(float, s.split())) for s in re.findall(r"\(([^()]+)\)", body)])
+
+    a, b = vertices(base), vertices(text)
+    np.testing.assert_array_equal(a[:82], b[:82])
+    np.testing.assert_array_equal(a[86:168], b[86:168])
+    assert base.split("edges\n")[1].split("blocks\n")[0] == text.split("edges\n")[1].split("blocks\n")[0]
+    assert [s for s in base.splitlines() if re.search(r"// (UA|LA)\d+$", s)] == [
+        s for s in text.splitlines() if re.search(r"// (UA|LA)\d+$", s)
+    ]
+    assert base.split("    airfoil\n")[1].split("    inlet\n")[0] == text.split("    airfoil\n")[1].split("    inlet\n")[0]
+    assert text.count("hex (") == 40 + 3 * mesh.n_wake
+    columns = re.findall(r"hex \(([0-9 ]+)\) \(1 (\d+) 1\) simpleGrading .* // CW\d+", text)
+    assert len(columns) == mesh.n_wake
+    rows = [int(n) for _, n in columns]
+    assert rows[0] == math.ceil((a[0, 1] - a[61, 1]) / original.first_cell_height_chords)
+    ratio = float(re.search(r"\(40 " + str(rows[0]) + r" 1\) simpleGrading \(([^ ]+)", base)[1])
+    first = 1 / sum(ratio ** (i / 39) for i in range(40))
+    for source, right in zip((61, 0), map(int, columns[0][0].split()[1:3])):
+        assert b[right, 0] == pytest.approx(a[source, 0] + first * (a[83, 0] - a[source, 0]), abs=1e-14)
+        assert b[right, 1] == a[source, 1]
+    assert b[83, 1] > a[83, 1] and b[84, 1] < a[84, 1]
+    for i, (fine, coarse) in enumerate(zip(rows, rows[1:]), 1):
+        if fine != coarse:
+            assert fine > 12 and coarse == fine // 2
+            assert f"(wakeFine{i} wakeCoarse{i})" in text
+    assert rows[-1] <= 12
+
+
+@pytest.mark.parametrize("momentum", ["linearUpwind", "upwind"])
+def test_fast_wake_changes_no_case_or_force_dictionaries(tmp_path, naca0012_selig_text, momentum):
+    from airfoilfoam.case.builder import CaseBuilder
+    from airfoilfoam.models import CaseSpec, FluidProperties, RoughnessParams, SolverParams
+    from airfoilfoam.pipeline import resolve_mesh_params
+
+    foil = load_airfoil("n12", naca0012_selig_text, None, AirfoilFormat.auto)
+    spec = CaseSpec(chord=0.05, speed=90, aoa_deg=-5)
+    fluid = FluidProperties(kinematic_viscosity=1.5e-5)
+    rough = RoughnessParams(sand_grain_height=1e-6, roughness_constant=0.5)
+    solver = SolverParams(flow_solver_family="simpleFoam", n_iterations=1500, convergence_tolerance=1e-4,
+                          momentum_scheme=momentum, transient_fallback=False, rans_failure_policy="continue")
+
+    def dictionaries(name):
+        mesher = get_mesher(name)
+        params = MeshParams(mesher=name, n_surface=84, n_radial=52, n_wake=40, target_y_plus=40)
+        resolved = resolve_mesh_params(params, spec, fluid)
+        case = tmp_path / name
+        CaseBuilder(foil, mesher.patches(resolved), resolved, spec, fluid, rough, solver).write(case)
+        return {p.relative_to(case).as_posix(): p.read_bytes() for p in case.rglob("*") if p.is_file()}
+
+    generated = dictionaries("blockmesh-cgrid-fast-wake-v1")
+    assert {"system/fvSolution", "system/controlDict", "system/fvSchemes", "0/U", "0/nut", "0/p"} <= generated.keys()
+    assert generated == dictionaries("blockmesh-cgrid-finite-edge")
 
 
 def test_finite_edge_cell_counts_come_from_the_generated_mesh(tmp_path):
