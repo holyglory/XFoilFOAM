@@ -315,6 +315,44 @@ settings retain their original identities. Omitting `--policy` keeps the
 original whole-group policy and its digest unchanged; the separate one-shot
 short-work preference retains its existing behavior.
 
+### Filling vacancies with fresh steady work before solver maintenance
+
+The separate `subsonic-steady-maintenance-v2` policy limits **new assignments
+on one registered solver**. Use the same private hub operator from the
+repository root. Choose an absolute UTC deadline ending in `Z`, at most 24
+hours away. Start with a brief trial, for example 30 minutes. Review the
+returned worker identity, capability digest, capacity, policy, deadline and
+limits before enabling that exact plan.
+
+```sh
+node --import tsx packages/db/src/registered-short-work-only-cli.ts preview \
+  --solver "$solver_id" --until "$utc_deadline" --policy subsonic-steady-maintenance-v2
+node --import tsx packages/db/src/registered-short-work-only-cli.ts enable \
+  --solver "$solver_id" --until "$utc_deadline" --policy subsonic-steady-maintenance-v2 \
+  --expect-sha256 "$plan_sha256"
+node --import tsx packages/db/src/registered-short-work-only-cli.ts status --solver "$solver_id"
+node --import tsx packages/db/src/registered-short-work-only-cli.ts end --solver "$solver_id" --window "$window_id"
+```
+
+Within the usual campaign priority, eligible untouched initial FAST anchors
+come first. Regular precise angles need their own target's FAST units settled.
+Only fresh `simpleFoam` or `rhoSimpleFoam` work at `0 <= Mach < 1` qualifies.
+At most four angles share one marched execution. Each retains its original
+allocation, up to 900 active solver seconds for FAST or 43,200 for precise.
+The three FAST-only policies retain their separate 3,600-second group limit.
+Steady solves can take hours. The deadline ends the selection restriction and
+does not stop a job or bound the time to idle.
+
+No retry, recovery, continuation, extension or transient fallback can fill
+an empty slot during the window. The solver can therefore sit idle. Selection
+and final binding still require current registration, worker capabilities,
+campaign and lease authority, the original recipe and normal capacity checks.
+End other preferences first. A stale or changed worker waits. End the exact
+window and preview again if its binding changes. End or expiry restores
+ordinary admission. Already issued assignments continue under their original
+contracts. This operation never drains, upgrades or restarts the engine.
+The separate guarded maintenance procedure still applies.
+
 ### Bounded activation of the original working-file reader
 
 Deploy the Node control plane with its registered file adapter and verify the read registration for an exact completed HZ job. The current file gateway must still serve its local originals throughout preparation. A control-plane-only promotion leaves the running native gateway and numerical workers in place.

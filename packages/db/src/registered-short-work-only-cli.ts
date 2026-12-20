@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { createClient } from "./client";
+import { REGISTERED_STEADY_MAINTENANCE } from "./registered-steady-maintenance";
 import {
   enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
   previewRegisteredShortWorkOnly, registeredShortWorkOnlyStatus, isRegisteredShortWorkOnlyTargetedPolicy,
@@ -12,17 +13,18 @@ async function main() {
   } });
   const [action] = positionals;
   if (positionals.length !== 1 || !action || !["preview","enable","status","end"].includes(action) || !values.solver)
-    throw new Error("Usage: registered-short-work-only preview|enable|status|end --solver UUID (preview/enable: --until UTC; enable: --expect-sha256 SHA; end: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1)");
+    throw new Error("Usage: registered-short-work-only preview|enable|status|end --solver UUID (preview/enable: --until UTC; enable: --expect-sha256 SHA; end: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2)");
   if ((action === "preview" || action === "enable") && (!values.until || !values.until.endsWith("Z")))
     throw new Error("An explicit absolute UTC expiry ending in Z is required");
   if (values.policy !== undefined) {
-    if (!["preview", "enable"].includes(action) || !isRegisteredShortWorkOnlyTargetedPolicy(values.policy))
-      throw new Error("The targeted policy is available only for explicit preview/enable");
+    if (!["preview", "enable"].includes(action) || (values.policy !== REGISTERED_STEADY_MAINTENANCE
+      && !isRegisteredShortWorkOnlyTargetedPolicy(values.policy)))
+      throw new Error("An explicit supported policy is available only for preview/enable");
     if (values.window !== undefined || (action === "preview" && values["expect-sha256"] !== undefined))
-      throw new Error("Targeted preview/enable cannot mix options from another action");
+      throw new Error("Explicit preview/enable cannot mix options from another action");
     for (const option of ["policy", "solver", "until", "expect-sha256"]) {
       const count = process.argv.slice(2).filter(arg => arg === `--${option}` || arg.startsWith(`--${option}=`)).length;
-      if (count > 1) throw new Error("Targeted preview/enable requires unambiguous single options");
+      if (count > 1) throw new Error("Explicit preview/enable requires unambiguous single options");
     }
   }
   const client = createClient();

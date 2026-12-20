@@ -412,6 +412,7 @@ async function prepareRemoteDispatch(
         simJobId: composed.jobId,
         promiseId,
         solverId,
+        steadyMaintenanceWindowId: leases[0]!.steadyMaintenanceWindowId,
       }));
       const diversion = leases.find(lease => lease.steadyVacancyDiversion)?.steadyVacancyDiversion;
       if (diversion) await recordSteadyVacancyDiversion(connection, { diversion, jobId: composed.jobId,

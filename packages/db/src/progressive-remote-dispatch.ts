@@ -184,7 +184,7 @@ export async function clearHubWorkerPayloadFields(
 
 export async function bindProgressiveRemoteDispatch(
   db: DB,
-  input: { simJobId: string; promiseId: string; solverId: string },
+  input: { simJobId: string; promiseId: string; solverId: string; steadyMaintenanceWindowId?: string },
 ): Promise<{
   replayed: boolean;
   envelope: ProgressiveRemoteExecutionEnvelope;
@@ -391,7 +391,7 @@ export async function bindProgressiveRemoteDispatch(
       throw new Error(
         "The hub stopped remote campaign dispatch during exact binding",
       );
-    await assertRegisteredShortWorkOnlyDispatch(connection, envelope);
+    await assertRegisteredShortWorkOnlyDispatch(connection, envelope, input.steadyMaintenanceWindowId);
     await connection.execute(sql`
       INSERT INTO progressive_remote_dispatches (sim_job_id, promise_id, solver_id, cpu_slots, content_signature, envelope)
       VALUES (${input.simJobId}::uuid, ${input.promiseId}::uuid, ${input.solverId}::uuid, ${slots},

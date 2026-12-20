@@ -9,7 +9,8 @@ import { validateProgressiveExecutionScope } from "../../engine-client/src/progr
 import type { PolarRequest } from "../../engine-client/src/types";
 import { createClient, type DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
-import { claimProgressiveCfdBatch, progressiveCfdUnitRecipeSql, type ProgressiveCfdLease } from "../src/progressive-cfd";
+import { claimProgressiveCfdBatch, initializeProgressiveCfdWork, progressiveCfdUnitRecipeSql, type ProgressiveCfdLease } from "../src/progressive-cfd";
+import { REGISTERED_STEADY_MAINTENANCE as MAINTENANCE } from "../src/registered-steady-maintenance";
 import { progressiveCfdEffectiveBudgetSql } from "../src/progressive-cfd-budget-extension";
 import { recordProgressiveCfdEvidence } from "../src/progressive-cfd-evidence";
 import { claimProgressivePolarFit, failProgressivePolarFit } from "../src/progressive-polar-cache";
@@ -40,6 +41,7 @@ const TARGETED = "subsonic-fast-targeted-only-v1" as const;
 const V1 = "subsonic-fast-whole-group-v1" as const;
 export const registeredTargetedShortWorkScenarios = [
   "signed policy and transitions", "complete groups and limits", "claim and dispatch rechecks", "activation races",
+  "steady maintenance admissions",
 ] as const;
 type Scenario = typeof registeredTargetedShortWorkScenarios[number];
 type Scope = { campaignId: string; generationId: string; poolId: string };
@@ -920,6 +922,174 @@ async function activationRaces(db: DB, observer: DB, scope: Scope, solverId: str
   }
 }
 
+async function steadyMaintenanceAdmissions(db: DB, scope: Scope, solverId: string, sourceWorkId: string,
+  cli: (args: string[]) => Promise<unknown>) {
+  const [clock] = await db.execute(sql`SELECT clock_timestamp() AS at`);
+  const now = new Date(clock.at as Date | string).getTime();
+  const until = new Date(now + 30 * 60_000);
+  const args = ["--solver", solverId, "--policy", MAINTENANCE, "--until", until.toISOString()];
+  const preview = await previewRegisteredShortWorkOnly(db, solverId, until, MAINTENANCE);
+  expect(preview.plan).toMatchObject({ version: 2, policy: "subsonic-steady-maintenance-v2", solverId,
+    maxCases: 4, maxWindowSeconds: 86400, fastCaseMaxActiveSeconds: 900, preciseCaseMaxActiveSeconds: 43200,
+    workerCapabilitiesSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  expect(preview.plan).not.toHaveProperty("maxActiveSeconds");
+  expect(preview.planSha256).toBe(analysisContentHash(preview.plan));
+  expect(await cli(["preview", ...args])).toEqual(preview);
+  await expect(cli(["preview", ...args, "--policy", TARGETED])).rejects.toThrow();
+  await expect(previewRegisteredShortWorkOnly(db, solverId, new Date(now+25*3600_000), MAINTENANCE)).rejects.toThrow(/24 hours/);
+  for (const policy of [V1, TARGETED, TARGETED_RHO]) {
+    const fast = await previewRegisteredShortWorkOnly(db, solverId, until, policy);
+    expect(fast.plan).toMatchObject({ version: 1, policy, maxActiveSeconds: 3600, maxCases: 4 });
+    await expect(enableRegisteredShortWorkOnly(db, solverId, until, fast.planSha256, MAINTENANCE)).rejects.toThrow(/preview changed/);
+    await expect(enableRegisteredShortWorkOnly(db, solverId, until, preview.planSha256, policy)).rejects.toThrow(/preview changed/);
+  }
+  await rollback(db, async tx => {
+    await tx.execute(sql`UPDATE registered_remote_solvers SET cpu_budget=95 WHERE id=${solverId}::uuid`);
+    await expect(enableRegisteredShortWorkOnly(tx, solverId, until, preview.planSha256, MAINTENANCE)).rejects.toThrow(/preview changed/);
+  });
+  const window = await cli(["enable", ...args, "--expect-sha256", preview.planSha256]) as { id: string };
+  expect(await cli(["status", "--solver", solverId])).toMatchObject({ id: window.id, current: true, plan: preview.plan });
+  await expect(enableRegisteredShortWorkOnly(db, solverId, until, preview.planSha256)).rejects.toThrow(/policy mismatch/);
+  await expect(enableRegisteredShortWorkOnly(db, solverId, until, "0".repeat(64), TARGETED)).rejects.toThrow(/already has/);
+  await cli(["end", "--solver", solverId, "--window", window.id]);
+  expect(await enableRegisteredShortWorkOnly(db, solverId, until, preview.planSha256, MAINTENANCE))
+    .toMatchObject({ current: false, id: window.id });
+
+  const open = async (tx: DB) => {
+    await refreshSolverObservation(tx, solverId);
+    const expiry = new Date(until.getTime()+1000);
+    const reviewed = await previewRegisteredShortWorkOnly(tx, solverId, expiry, MAINTENANCE);
+    const current = await enableRegisteredShortWorkOnly(tx, solverId, expiry, reviewed.planSha256, MAINTENANCE);
+    expect(current).toMatchObject({ current: true, plan: reviewed.plan });
+    return String(current!.id);
+  };
+  const prepare = async (tx: DB) => {
+    const outcome = await prepareProgressiveRemoteDispatch(tx, solverId);
+    if (outcome.kind !== "prepared") throw new Error(outcome.reason);
+    const { envelope } = outcome;
+    expect(verifyProgressiveRemoteExecution(envelope, { solverId, promiseId: envelope.promiseId,
+      executionId: envelope.scope.executionId, contentSignature: envelope.contentSignature })).toEqual(envelope);
+    return envelope;
+  };
+  const deferOriginal = (tx: DB) => tx.execute(sql`UPDATE progressive_cfd_units u
+    SET retry_after=clock_timestamp()+interval '1 hour' FROM progressive_work w
+    WHERE w.id=u.work_id AND w.generation_id=${scope.generationId}::uuid`);
+  for (const mach of [null, -0.01, 1, 1.1]) await rollback(db, async tx => {
+    await deferOriginal(tx);
+    await isolatedGroup(tx, sourceWorkId, { mach });
+    await open(tx);
+    expect(await claimProgressiveCfdBatch(tx, claimOptions(solverId))).toEqual([]);
+    await assertWaiting(tx, scope, solverId, `excludes Mach ${mach}`);
+  });
+
+  await rollback(db, async tx => {
+    await adoptProgressiveSubsonicPriority(tx, scope.campaignId);
+    const group = await isolatedGroup(tx, sourceWorkId, { caseCount: 5 });
+    // This older target has settled FAST gaps. Its precise work overlaps
+    // untouched FAST in the other generation under the normal stage policy.
+    await tx.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE work_id=${group.workId}::uuid`);
+    const [work] = await tx.execute(sql`INSERT INTO progressive_work(generation_id,target_id,stage)
+      VALUES(${group.generationId}::uuid,${group.targetId},3) RETURNING id`);
+    await initializeProgressiveCfdWork(tx, scope.campaignId);
+    const precise = await units(tx, String(work.id));
+    expect(precise).toHaveLength(5);
+    const turns = () => tx.execute(sql`SELECT * FROM progressive_cfd_claim_turns WHERE campaign_id=${scope.campaignId}::uuid`);
+    const beforeTurns = await turns();
+    await rollback(tx, async first => {
+      await open(first);
+      const fast = await prepare(first);
+      expect(fast.scope.stage).toBe(2);
+      expect(fast.request.solver).toMatchObject({ flow_solver_family: "simpleFoam", force_transient: false, transient_fallback: false });
+      expect(fast.scope.units.every(unit => unit.activeBudgetSeconds === 900)).toBe(true);
+    });
+    await deferOriginal(tx);
+    const reference = await rollback(tx, async ordinary => {
+      const leases = await claimProgressiveCfdBatch(ordinary, { ...claimOptions(solverId), maximumUnits: 4 });
+      expect(leases).toHaveLength(4);
+      const { request } = await composeProgressiveCfdJob(ordinary, leases, composition(solverId));
+      return { ids: leases.map(lease => lease.id), request };
+    });
+    const windowId = await open(tx);
+    const before = await retained(tx, scope.campaignId, solverId);
+    await rollback(tx, async check => {
+      await check.execute(sql`UPDATE progressive_cfd_units SET state='blocked' WHERE work_id=${group.workId}::uuid AND ordinal=0`);
+      await assertWaiting(check, scope, solverId, "a precise unit can exist before its FAST prerequisite is settled");
+    });
+    await rollback(tx, async check => {
+      // Even inconsistent counters cannot hide another failed attempt.
+      await check.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,finished_at)
+        SELECT gen_random_uuid(),id,'earlier',clock_timestamp(),'failed',clock_timestamp()
+        FROM progressive_cfd_units WHERE work_id=${work.id}::uuid AND ordinal=1`);
+      await check.execute(sql`UPDATE progressive_cfd_units SET active_seconds=1 WHERE work_id=${work.id}::uuid AND ordinal=2`);
+      await check.execute(sql`UPDATE progressive_cfd_units SET attempts=1 WHERE work_id=${work.id}::uuid AND ordinal=3`);
+      const assigned = await prepare(check);
+      expect(assigned.scope.units.map(unit => unit.unitId).sort()).toEqual([precise[0], precise[4]]
+        .map(row => (row!.value as { id: string }).id).sort());
+    });
+    const stale = sql`UPDATE registered_remote_solvers SET metadata=metadata||jsonb_build_object('progressiveExecutionObservedAt',clock_timestamp()-interval '2 minutes')
+        WHERE id=${solverId}::uuid`;
+    for (const mutation of [
+      stale,
+      sql`UPDATE registered_remote_solvers SET credential_version=credential_version+1 WHERE id=${solverId}::uuid`,
+      sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,'{progressiveExecution,meshRecoveryVersion}','2') WHERE id=${solverId}::uuid`,
+      sql`UPDATE registered_short_work_only_windows SET plan=jsonb_set(plan,'{maxCases}','5') WHERE id=${windowId}::uuid`,
+      sql`UPDATE registered_short_work_only_windows SET opened_at=clock_timestamp()-interval '26 hours' WHERE id=${windowId}::uuid`,
+    ]) await rollback(tx, async check => {
+      await check.execute(mutation);
+      if (mutation === stale) expect(await activeRegisteredShortWorkOnly(check, solverId)).toMatchObject({ id: windowId });
+      await expect(claimProgressiveCfdBatch(check, claimOptions(solverId))).rejects.toThrow(/maintenance/i);
+      await assertWaiting(check, scope, solverId, "stale or changed authorization must fail closed");
+    });
+    expect(await retained(tx, scope.campaignId, solverId)).toEqual(before);
+    const assigned = await prepare(tx);
+    expect(assigned.scope).toMatchObject({ stage: 3, generationId: group.generationId, targetId: group.targetId });
+    expect(assigned.scope.units.map(unit => unit.unitId)).toEqual(reference.ids);
+    expect(assigned.scope.units.map(unit => unit.activeBudgetSeconds)).toEqual([43200,43200,43200,43200]);
+    expect({ ...assigned.request, execution_id: reference.request.execution_id }).toEqual(reference.request);
+    expect(assigned.request.solver).toMatchObject({ flow_solver_family: "rhoSimpleFoam", transient_fallback: false, force_transient: false });
+    expect((await units(tx, String(work.id)))[4]).toEqual(precise[4]);
+    expect(await turns()).toEqual(beforeTurns);
+    await assertRegisteredShortWorkOnlyDispatch(tx, assigned, windowId);
+    await expect(assertRegisteredShortWorkOnlyDispatch(tx, assigned, randomUUID())).rejects.toThrow(/maintenance/i);
+    await expect(assertRegisteredShortWorkOnlyDispatch(tx, assigned)).rejects.toThrow(/maintenance/i);
+    await rollback(tx, async check => {
+      await check.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${randomUUID()} WHERE id=${assigned.promiseId}::uuid`);
+      await expect(assertRegisteredShortWorkOnlyDispatch(check, assigned, windowId)).rejects.toThrow(/maintenance/i);
+    });
+    for (const change of [{ force_transient: true }, { transient_fallback: true }, { transient_fallback: undefined },
+      { flow_solver_family: "rhoPimpleFoam" as const }, { flow_solver_family: "simpleFoam" as const }]) {
+      await expect(assertRegisteredShortWorkOnlyDispatch(tx, { ...assigned, request: {
+        ...assigned.request, solver: { ...assigned.request.solver, ...change },
+      } }, windowId)).rejects.toThrow(/maintenance/i);
+    }
+    await rollback(tx, async check => {
+      await check.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '2 minutes'
+        WHERE id=${assigned.scope.units[3]!.unitId}::uuid`);
+      await expect(assertRegisteredShortWorkOnlyDispatch(check, assigned, windowId)).rejects.toThrow(/maintenance/i);
+    });
+    await rollback(tx, async check => {
+      await check.execute(sql`UPDATE progressive_cfd_units SET state='blocked' WHERE work_id=${group.workId}::uuid AND ordinal=0`);
+      await expect(assertRegisteredShortWorkOnlyDispatch(check, assigned, windowId)).rejects.toThrow(/maintenance/i);
+    });
+    await endRegisteredShortWorkOnly(tx, solverId, windowId);
+    await expect(assertRegisteredShortWorkOnlyDispatch(tx, assigned, windowId)).rejects.toThrow(/maintenance/i);
+    expect(await bindProgressiveRemoteDispatch(tx, { solverId, simJobId: assigned.scope.executionId, promiseId: assigned.promiseId }))
+      .toEqual({ replayed: true, envelope: assigned });
+  });
+  await rollback(db, async tx => {
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
+    await deferOriginal(tx);
+    const windowId = await open(tx);
+    await assertWaiting(tx, scope, solverId, "the only remaining offer is an owned transient recovery");
+    await tx.execute(sql`UPDATE registered_short_work_only_windows SET opened_at=clock_timestamp()-interval '2 minutes',
+      expires_at=clock_timestamp()-interval '1 minute' WHERE id=${windowId}::uuid`);
+    expect(await activeRegisteredShortWorkOnly(tx, solverId)).toBeNull();
+    const ordinary = await prepare(tx);
+    expect(ordinary.scope.units.map(unit => unit.unitId)).toEqual(group.leases.map(lease => lease.id));
+    expect(ordinary.request.solver?.force_transient).toBe(true);
+  });
+}
+
 /** Runs inside the existing isolated campaign/registered-admission E2E suite.
  * It uses that suite's campaign cleanup; no profiles, grants or solver evidence
  * outside its own campaign are changed. Execution belongs to the parent run. */
@@ -979,6 +1149,7 @@ export async function verifyRegisteredTargetedShortWorkOnly(db: DB, scope: Scope
         ${"e".repeat(64)},1,clock_timestamp(),jsonb_build_object('progressiveExecution',${JSON.stringify(capability)}::jsonb,
           'progressiveExecutionObservedAt',clock_timestamp()))`);
     switch (scenario) {
+      case "steady maintenance admissions": await steadyMaintenanceAdmissions(db, scope, solverId, sourceWorkId, cli); break;
       case "signed policy and transitions": await policyAndTransitions(db, scope, solverId, until, activateFresh, cli); break;
       case "complete groups and limits": {
         await groupLimits(db, scope, solverId, sourceWorkId, activateFresh);
