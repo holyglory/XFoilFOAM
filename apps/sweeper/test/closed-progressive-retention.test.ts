@@ -1936,6 +1936,15 @@ it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleM
         expect(await immutable()).toEqual(beforeRelease);
         await db.execute(sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${promiseId}`);
         await db.execute(sql`UPDATE sync_sweep_promise_points SET status='expired' WHERE promise_id=${promiseId}`);
+        // The shared predicate also serves terminal settlement. Both modes
+        // must parse with this text-attempt/enum-result fixture, and neither
+        // may grant active pre-archive authority to an expired ownership.
+        const {retainedCompletedWorkerResult} = await import("../src/progressive-terminal-result");
+        for (const allowProvisionalSteady of [false,true]) {
+          const [retained] = await db.execute(sql`SELECT count(*)::int AS n FROM results r
+            WHERE ${retainedCompletedWorkerResult(sql`r`,{allowProvisionalSteady})}`);
+          expect(retained!.n).toBe(0);
+        }
         const row = points[0]!.signed.receipt.source.remoteResultId, attempt = points[0]!.attempt;
         for (const [bad,restore] of [
           [sql`UPDATE results SET status='failed' WHERE id=${row}`,sql`UPDATE results SET status='stale' WHERE id=${row}`],

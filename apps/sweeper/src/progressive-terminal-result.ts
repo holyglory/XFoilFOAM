@@ -23,7 +23,7 @@ export function retainedCompletedWorkerResult(
     ? sql`classification.state='needs_urans' AND ${result}.status='stale'
       AND classification.airfoil_id=a.airfoil_id
       AND classification.simulation_preset_revision_id=a.simulation_preset_revision_id
-      AND classification.aoa_deg=a.aoa_deg AND classification.regime=a.regime
+      AND classification.aoa_deg=a.aoa_deg AND classification.regime::text=a.regime::text
       AND (classification.result_id IS NULL OR classification.result_id=${result}.id)
       AND classification.superseded_by_result_id IS NULL
       AND a.regime='rans' AND a.unsteady IS FALSE AND ${result}.unsteady IS FALSE
@@ -33,7 +33,7 @@ export function retainedCompletedWorkerResult(
           other.result_attempt_id IS NULL AND other.state='needs_urans'
           AND other.airfoil_id=classification.airfoil_id
           AND other.simulation_preset_revision_id=classification.simulation_preset_revision_id
-          AND other.aoa_deg=classification.aoa_deg AND other.regime=classification.regime
+          AND other.aoa_deg=classification.aoa_deg AND other.regime::text=classification.regime::text
           AND other.superseded_by_result_id IS NULL
           AND other.classifier_version=classification.classifier_version AND other.reasons=classification.reasons
         ) IS NOT TRUE)`
@@ -52,7 +52,7 @@ export function retainedCompletedWorkerResult(
     WHERE a.id=${result}.current_result_attempt_id AND a.result_id=${result}.id
       AND ${result}.status IN ('done','stale') AND a.status='done' AND a.valid_for_polar IS TRUE AND a.converged IS TRUE
       AND a.evidence_archive_id IS NULL AND a.cl IS NOT NULL AND a.cd IS NOT NULL AND a.cm IS NOT NULL
-      AND a.regime IS NOT DISTINCT FROM ${result}.regime AND a.evidence_payload->>'fidelity' IS NOT DISTINCT FROM ${result}.fidelity
+      AND a.regime::text IS NOT DISTINCT FROM ${result}.regime::text AND a.evidence_payload->>'fidelity' IS NOT DISTINCT FROM ${result}.fidelity
       AND a.source='solved'
       AND (a.cl,a.cd,a.cm) IS NOT DISTINCT FROM (${result}.cl,${result}.cd,${result}.cm)
       AND a.airfoil_id=${result}.airfoil_id AND a.bc_id=${result}.bc_id
