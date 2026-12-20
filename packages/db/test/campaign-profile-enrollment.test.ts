@@ -26050,6 +26050,14 @@ describe("exact ambiguous RANS maintenance", () => {
         expect(await ransRetryOwnershipState(db, source), key).toEqual(ownership);
       }
       const mediaId = source.media[0].id;
+      // The projection trigger forbids committing half of a selection. Check
+      // that exact refusal, then exercise the callback with both pointers gone.
+      await expect(client.sql`UPDATE results SET current_canonical_selection_id=NULL
+        WHERE id=${source.resultId}::uuid`).rejects.toMatchObject({
+        code: "P0001", message: "result current interpretation and selection pointers must be set or cleared together",
+      });
+      expect(await source.presentation()).toEqual(original);
+      expect(await ransRetryOwnershipState(db, source)).toEqual(ownership);
       const guards: Array<{ name: string; change: SQL; refusal?: string }> = [
         { name: "accepted evidence", change: sql`UPDATE result_classifications SET state='accepted',reasons='{}'
           WHERE result_attempt_id=${source.id}::uuid` },
@@ -26061,7 +26069,8 @@ describe("exact ambiguous RANS maintenance", () => {
           WHERE result_attempt_id=${source.id}::uuid` },
         { name: "selected raw attempt", change: sql`UPDATE results SET current_result_attempt_id=${source.id}::uuid
           WHERE id=${source.resultId}::uuid` },
-        { name: "incomplete selection pair", change: sql`UPDATE results SET current_canonical_selection_id=NULL
+        { name: "missing selection pair", change: sql`UPDATE results SET current_canonical_selection_id=NULL,
+          current_result_interpretation_id=NULL
           WHERE id=${source.resultId}::uuid` },
         { name: "changed scientific evidence", change: sql`UPDATE result_attempts
           SET evidence_payload=evidence_payload || '{"iterations":201}'::jsonb WHERE id=${source.id}::uuid` },
@@ -26128,7 +26137,15 @@ describe("exact ambiguous RANS maintenance", () => {
             .rejects.toThrow(guard.refusal);
           expect(await source.presentation(), guard.name).toEqual(before);
           expect(await ransRetryOwnershipState(db, source), guard.name).toEqual(science);
-        } finally { await db.execute(restores[table!]); }
+        } finally {
+          await db.execute(restores[table!]);
+          // Both the deliberate edit and its restoration invalidate the fit
+          // (0112/0113). Restore those fixture counters only after comparing
+          // the full persisted state on both sides of the refused operation.
+          if (table === "result_classifications" || table === "result_attempts")
+            await db.execute(restoreRows("progressive_polar_fit_work", [ownership.fit],
+              ["source_version", "updated_at"], "prediction_id"));
+        }
         expect(await source.presentation(), guard.name).toEqual(original);
         expect(await ransRetryOwnershipState(db, source), guard.name).toEqual(ownership);
       }
