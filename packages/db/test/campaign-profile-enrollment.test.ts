@@ -21870,7 +21870,30 @@ describe("subsonic through precise priority", () => {
     const fixture = await scope(true);
     await initializeProgressiveCfdWork(db);
     const fast = (await claimCfd())!;
-    expect((await finish(fast, true)).settlement).toMatchObject({ complete: 1 });
+    const policy = sql`INSERT INTO campaign_fast_pass_policies(campaign_id) VALUES (${fixture.campaignId}) RETURNING policy`;
+    const seed = (stage: number) => sql`INSERT INTO progressive_fast_pass_targets
+        (work_id,campaign_id,generation_id,target_id,high,required)
+      SELECT w.id,g.campaign_id,g.id,w.target_id,t.mach>=1,cardinality(s.angles)
+      FROM progressive_work w JOIN progressive_generations g ON g.id=w.generation_id
+      JOIN progressive_generation_targets s ON s.generation_id=g.id AND s.target_id=w.target_id
+      JOIN polar_analysis_targets t ON t.id=w.target_id
+      WHERE g.campaign_id=${fixture.campaignId} AND w.stage=${stage}`;
+    const campaignRows = sql`campaign_id=${fixture.campaignId}`;
+    const rollback = new Error("restore FAST projection fixture");
+    // Keep the existing unadopted journey intact. A heartbeat on a real
+    // assigned unit must not wake refresh or write its projection.
+    await expect(db.transaction(async tx => {
+      await tx.execute(policy);
+      await tx.execute(seed(2));
+      const [row] = await tx.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,
+        checked_at=clock_timestamp() WHERE work_id=${fast.workId} RETURNING ctid::text AS version`);
+      await heartbeatProgressiveCfdUnit(tx as unknown as DB, fast, { attemptActiveSeconds: 1, leaseSeconds: 120 });
+      expect(await tx.execute(sql`SELECT dirty,ctid::text AS version FROM progressive_fast_pass_targets
+        WHERE work_id=${fast.workId}`)).toEqual([{ dirty: false, version: row.version }]);
+      throw rollback;
+    })).rejects.toBe(rollback);
+    const finished = await finish(fast, true);
+    expect(finished.settlement).toMatchObject({ complete: 1 });
     await advanceProgressiveCfdStages(db);
     await db.execute(sql`UPDATE progressive_generations SET status='complete' WHERE id=${fixture.generationId}`);
     const successor = await materializeProgressiveCampaignScope(
@@ -21883,7 +21906,90 @@ describe("subsonic through precise priority", () => {
     await reusePreviousBaselines(db, successor!.id, [fixture.generationId], fixture.epochId);
     await initializeProgressiveCfdWork(db);
     expect(await reuseAcceptedProgressiveCfdEvidence(db, successor!.id, [fixture.generationId], fixture.epochId)).toBeGreaterThan(0);
+    expect(await db.execute(sql`SELECT work_id FROM progressive_fast_pass_targets WHERE ${campaignRows}`)).toEqual([]);
+    expect(await db.execute(policy)).toEqual([{ policy: "steady-fast-passes-v1" }]);
+    await expect(db.execute(seed(1))).rejects.toThrow(/stage 2 campaign scope/);
+    await db.execute(seed(2));
+    expect(await db.execute(sql`SELECT high,count(*)::int AS n FROM progressive_fast_pass_targets
+      WHERE ${campaignRows} AND required=1 AND dirty AND credited=0 AND ready_ids='{}' AND checked_at IS NULL
+      GROUP BY high ORDER BY high`)).toEqual([{ high: false, n: 2 }, { high: true, n: 4 }]);
+    await expect(db.execute(sql`UPDATE progressive_fast_pass_targets SET high=true
+      WHERE work_id=${fast.workId}`)).rejects.toThrow(/stage 2 campaign scope/);
+    await expect(db.execute(sql`UPDATE progressive_fast_pass_targets SET ready_ids=ARRAY[${fast.id}::uuid]
+      WHERE work_id=${fast.workId}`)).rejects.toThrow(/progressive_fast_pass_ready_check/);
+    // Both the original and the explicit successor depend on one accepted
+    // point. Keep high-speed targets as unrelated sentinels.
+    const publishLow = sql`UPDATE progressive_fast_pass_targets SET dirty=false,credited=1,checked_at=clock_timestamp()
+      WHERE ${campaignRows} AND NOT high`;
+    const invalidated = sql`SELECT work_id FROM progressive_fast_pass_targets WHERE ${campaignRows}
+      AND dirty AND credited=0 AND ready_ids='{}' ORDER BY work_id`;
+    const low = await db.execute(sql`SELECT work_id FROM progressive_fast_pass_targets
+      WHERE ${campaignRows} AND NOT high ORDER BY work_id`);
+    await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,checked_at=clock_timestamp()
+      WHERE ${campaignRows} AND high`);
+    await db.execute(publishLow);
+    await expect(db.transaction(async tx => {
+      const [pending] = await tx.execute(sql`UPDATE progressive_fast_pass_targets t SET ready_ids=ARRAY[u.id]
+        FROM progressive_cfd_units u WHERE t.generation_id=${successor!.id} AND t.high
+          AND u.work_id=t.work_id AND u.state='pending' RETURNING u.id,t.work_id`);
+      await tx.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
+        WHERE id=${pending.id}`);
+      expect(await tx.execute(invalidated)).toEqual([{ work_id: pending.work_id }]);
+      throw rollback;
+    })).rejects.toBe(rollback);
+    for (const change of [
+      sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${finished.composed.jobId}`,
+      sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${finished.composed.jobId}`,
+      sql`UPDATE result_attempts SET valid_for_polar=false WHERE id=${finished.evidenceId}`,
+      sql`UPDATE result_classifications SET state='needs_urans' WHERE result_attempt_id=${finished.evidenceId}`,
+      sql`INSERT INTO result_review_verdicts(result_id,verdict,reviewer)
+        SELECT result_id,'exclude','fast-pass-test' FROM result_attempts WHERE id=${finished.evidenceId}`,
+      sql`INSERT INTO progressive_cfd_recovery_plans
+        (unit_id,ordinal,parent_attempt_token,parent_job_id,diagnostic_attempt_id,diagnostic_signature,scope,reason,recipe)
+        SELECT u.id,1,a.token,a.sim_job_id,e.result_attempt_id,e.evidence_signature,'targeted','needs_urans',u.recipe
+        FROM progressive_cfd_units u JOIN progressive_cfd_attempts a ON a.unit_id=u.id
+        JOIN progressive_cfd_evidence e ON e.attempt_token=a.token WHERE e.result_attempt_id=${finished.evidenceId}`,
+      sql`DELETE FROM progressive_cfd_evidence WHERE result_attempt_id=${finished.evidenceId}`,
+    ]) {
+      await expect(db.transaction(async tx => {
+        await tx.execute(change);
+        expect(await tx.execute(invalidated)).toEqual(low);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
+
+    // Refresh holds both dirty rows. A concurrent reclassification must
+    // wait for publication, then invalidate the newly clean rows.
+    await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true,credited=0
+      WHERE ${campaignRows} AND NOT high`);
+    const writer = createClient({ url: targetUrl.toString(), max: 1 });
+    let writing: Promise<unknown> | undefined;
+    try {
+      const [actor] = await writer.db.execute(sql`SELECT pg_backend_pid() AS pid`);
+      await db.transaction(async tx => {
+        const [owner] = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+        expect(await tx.execute(sql`${invalidated} FOR NO KEY UPDATE SKIP LOCKED`)).toEqual(low);
+        writing = writer.db.execute(sql`UPDATE result_classifications SET state='needs_urans'
+          WHERE result_attempt_id=${finished.evidenceId}`).then(rows => rows);
+        await expect.poll(async () => {
+          const [row] = await db.execute(sql`SELECT ${owner.pid}::int=ANY(pg_blocking_pids(${actor.pid}::int)) AS blocked`);
+          return row.blocked;
+        }, { timeout: 5_000, interval: 20 }).toBe(true);
+        await tx.execute(publishLow);
+      });
+      await writing;
+      expect(await db.execute(invalidated)).toEqual(low);
+    } finally {
+      await writing?.catch(() => undefined);
+      await writer.sql.end();
+    }
+    const versions = sql`SELECT work_id,ctid::text FROM progressive_fast_pass_targets WHERE ${campaignRows} ORDER BY work_id`;
+    const before = await db.execute(versions);
+    await db.execute(sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id=${finished.evidenceId}`);
+    expect(await db.execute(versions)).toEqual(before);
+    await db.execute(publishLow);
     await db.execute(sql`DELETE FROM progressive_cfd_evidence_reuses WHERE source_generation_id=${fixture.generationId}`);
+    expect(await db.execute(invalidated)).toEqual(low.filter(row => row.work_id !== fast.workId));
   }, 120_000);
 
   it("settles all baselines, advances low fast gaps into precise before high fast, and releases high after accepted precise closure", async () => {
