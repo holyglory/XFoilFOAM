@@ -19802,9 +19802,9 @@ describe("subsonic through precise priority", () => {
 
   async function scope(
     policyBeforeBaselines = false, angles = [0], additionalProfileCount = 0,
-    additionalLowMach?: number, schedulingProfileId?: string,
+    additionalLowMach?: number, schedulingProfileId?: string, baseProfileId = originalId,
   ) {
-    const profileIds = [originalId];
+    const profileIds = [baseProfileId];
     for (let profileIndex = 0; profileIndex < additionalProfileCount; profileIndex += 1)
       profileIds.push(await newProfile());
     const machNumbers = additionalLowMach === undefined ? [0.5, 1, 2] : [0.5, additionalLowMach, 1, 2];
@@ -20643,14 +20643,14 @@ describe("subsonic through precise priority", () => {
     return connection ? read(connection) : completionQuery(read);
   }
 
-  async function steadySpareScope(options: { processes?: number; badCoordinate?: boolean; angles?: number[] } = {}) {
+  async function steadySpareScope(options: { processes?: number; badCoordinate?: boolean; angles?: number[]; baseProfileId?: string } = {}) {
     let schedulingProfileId: string | undefined;
     if (options.processes !== undefined) {
       const [profile] = await db.execute(sql`INSERT INTO scheduling_profiles(slug,name,solver_processes)
         VALUES(${`${PREFIX}-steady-spare-${randomUUID()}`},'explicit steady spare fixture',${options.processes}) RETURNING id`);
       schedulingProfileId = String(profile.id);
     }
-    const prior = await scope(true, options.angles ?? [-2, 0, 2], 1, 0.1, schedulingProfileId);
+    const prior = await scope(true, options.angles ?? [-2, 0, 2], 1, 0.1, schedulingProfileId, options.baseProfileId);
     const rows = await storedState(prior.campaignId);
     const low = rows.filter(row => (row.physical as AnalysisPhysical).derived.mach! < 1);
     const ordinary = String(low[0]!.target_id);
@@ -20716,7 +20716,7 @@ describe("subsonic through precise priority", () => {
       await db.update(simCampaigns).set({ status:'paused' }).where(eq(simCampaigns.id,fixture.campaignId));
       try {
         for (const [slots,transient] of [[94-steadySlots,true],[steadySlots,false],[1,false]] as const) {
-          const source = await steadySpareScope({ processes: slots,angles: [0,1] });
+          const source = await steadySpareScope({ processes: slots,angles: [0,1],baseProfileId: await newProfile() });
           const work = source.works.find(row => transient ? row.target_id===source.ordinary : row.family==='rhoSimpleFoam')!;
           pressure.push({ fixture: source,workId: String(work.id),slots });
           await db.update(simCampaigns).set({ status: 'paused' }).where(eq(simCampaigns.id,source.campaignId));
