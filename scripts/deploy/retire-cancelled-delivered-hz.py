@@ -1158,13 +1158,33 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
             AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
     raw_copies, raw_fields, raw_count = "", "", ""
     raw_guard, report_inventory = "", ""
-    repeated_version = "h.receipt->'version'='1'::jsonb"
+    infrastructure_receipt = "(h.receipt->'version'='2'::jsonb AND h.receipt->>'failureKind'='infrastructure')"
+    repeated_version = f"(h.receipt->'version'='1'::jsonb OR {infrastructure_receipt})"
     hard_receipt = "(h.receipt->'version'='2'::jsonb AND h.receipt->>'failureKind'='hard_solver')"
     hard_worker_guard, hard_fields = "", ""
     linked_count = "copies.n"
+    result_sequences = """(SELECT coalesce(jsonb_agg(expected.sequence
+            ORDER BY expected.sequence),'[]'::jsonb) FROM progressive_worker_reports expected
+            WHERE expected.sim_job_id=c.id AND (expected.result_payload_hash IS NOT NULL
+                OR expected.report->'result' IS DISTINCT FROM 'null'::jsonb))"""
+    infrastructure_inventory = (f" || CASE WHEN {infrastructure_receipt} THEN "
+                                f"jsonb_build_object('reportSequences',{result_sequences}) ELSE '{{}}'::jsonb END")
     reported_association = """(h.sequence=w.sequence OR h.sequence=(SELECT max(link.sequence)
             FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
               AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature))"""
+    # A fully staged infrastructure receipt may name a middle association.
+    # Keep a linked, staged, archived terminal anchor here; compare separately
+    # proves the entire disjoint job and signed result-bearing report inventory.
+    infrastructure_anchor = f"""{infrastructure_receipt} AND h.sequence>w.sequence
+        AND EXISTS (SELECT FROM progressive_worker_reports final
+            WHERE final.sim_job_id=c.id AND final.sequence>=h.sequence
+                AND final.sequence=(SELECT max(latest.sequence) FROM progressive_worker_reports latest
+                    WHERE latest.sim_job_id=c.id)
+                AND final.stopped_engine_job_id=c.id::text
+                AND final.report#>>'{{status,state}}'='failed' AND final.report#>>'{{result,state}}'='failed'
+                AND EXISTS (SELECT FROM jsonb_array_elements(copies.items) proof
+                    WHERE proof->'seq'=to_jsonb(final.sequence) AND proof->>'staged'=proof->>'report'))"""
+    reported_association = f"({reported_association} OR ({infrastructure_anchor}))"
     if allow_unstaged_diagnostics:
         raw_copies = (" UNION ALL SELECT * FROM (" + unstaged_diagnostic_copy_sql() + ") raw"
                       " UNION ALL SELECT * FROM (" + archived_unlinked_diagnostic_copy_sql() + ") archived")
@@ -1173,10 +1193,8 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
         repeated_version = f"({repeated_version} OR {hard_receipt})"
         hard_fields = f",'unstagedHardSolver',{hard_receipt}"
         linked_count = "(copies.n-copies.raw_n)"
-        report_inventory = """,'reportSequences',(SELECT coalesce(jsonb_agg(expected.sequence
-            ORDER BY expected.sequence),'[]'::jsonb) FROM progressive_worker_reports expected
-            WHERE expected.sim_job_id=c.id AND (expected.result_payload_hash IS NOT NULL
-                OR expected.report->'result' IS DISTINCT FROM 'null'::jsonb))"""
+        report_inventory = f",'reportSequences',{result_sequences}"
+        infrastructure_inventory = ""
         # The receipt may name a proved middle association. Independently keep
         # the latest report as a terminal, linked, staged and archived copy of
         # this exact diagnostic. Every other link still needs its whole proof.
@@ -1242,7 +1260,7 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
             'releasedCell',{released_cell_quarantine_json('a')},
             'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
             'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition',
-            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)){report_inventory}{hard_fields})
+            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)){report_inventory}{hard_fields}){infrastructure_inventory}
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence::text=h.receipt->>'sequence'
@@ -1276,8 +1294,8 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
           -- A v1 diagnostic receipt keeps its immutable report sequence in
           -- receipt.sequence (the joined w row). The local Hub receipt may be
           -- stored on a later repeated association. copies_complete proves
-          -- both exact association ends and every intervening copy; v2 keeps
-          -- the old same-sequence rule.
+          -- both exact association ends and every intervening copy. A staged
+          -- v2 infrastructure replay also needs independent whole-job proof.
           AND (h.sequence=w.sequence OR
                (({repeated_version}) AND ({copies_complete})))
           AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
@@ -1476,7 +1494,9 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
       check(original===null && member.sha256===x.member && member.byteSize===x.memberSize);
       original=report;
     }
-  },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
+  // Divide the existing wire-decompression budget across catalogs, including
+  // JSONL wrappers/deltas, rather than multiplying that budget per stream.
+  },{maxMembers:128,maxDecodedBytes:Math.floor(64*1024*1024/catalogs.size),maxReportBytes:16*1024*1024});
     } finally { sourceStream.destroy?.(); }
   }
   if(x.copies!==undefined) check(seenCopies.size===expectedCopies.size && copies.size===expectedCopies.size);
@@ -2550,7 +2570,17 @@ def worker_scope_diagnostic(query, job, signature, expected=None):
     return detail
 
 
-def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_diagnostics=False):
+def infrastructure_middle_copy(point):
+    receipt = point.get("diagnostic", {})
+    copies = diagnostic_copy_map(point.get("copies"))
+    sequence, reported = point.get("seq"), point.get("reportedSeq")
+    return (receipt.get("version") == 2 and receipt.get("failureKind") == "infrastructure"
+            and bool(copies) and type(sequence) is int and type(reported) is int
+            and reported > sequence and reported != max(copies))
+
+
+def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_diagnostics=False,
+                           staged_infrastructure=False):
     worker_copies = diagnostic_copy_map(local.get("copies"))
     hub_copies = diagnostic_copy_map(hub.get("copies"))
     signed_copies = diagnostic_copy_map(verified.get("copies"))
@@ -2563,24 +2593,27 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
     raw_sequences = {sequence for sequence, copy in worker_copies.items()
                      if copy.get("rawUnstaged") is True or copy.get("archivedUnlinked") is True}
     middle_copy = allow_unstaged_diagnostics and (local["diagnostic"]["version"] == 1 or hard) and (bool(raw_sequences) or hard)
+    staged_middle = staged_infrastructure and infrastructure_middle_copy(local) and not raw_sequences
     if (set(worker_copies) != set(hub_copies) or set(hub_copies) != set(signed_copies)
             or local["seq"] not in worker_copies or local.get("reportedSeq") not in worker_copies
             or type(local.get("reportedSeq")) is not int or local["reportedSeq"] < local["seq"]
-            or (reported_sequence != local["seq"] and reported_sequence != terminal_sequence and not middle_copy)
+            or (reported_sequence != local["seq"] and reported_sequence != terminal_sequence
+                and not (middle_copy or staged_middle))
             or local["metadataOnly"] is not True):
         return False
-    if middle_copy:
+    if middle_copy or staged_middle:
         inventory = local.get("reportSequences")
         terminal = worker_copies[terminal_sequence]
         body = signed_copies[terminal_sequence].get("reportBody")
         stop = body.get("stopProof") if type(body) is dict else None
         if (type(inventory) is not list or not inventory
                 or any(type(sequence) is not int or sequence <= 0 for sequence in inventory)
-                or max(inventory) != terminal_sequence or terminal.get("rawUnstaged") is not False
-                or terminal.get("archivedUnlinked") is not False
+                or max(inventory) != terminal_sequence
+                or terminal.get("rawUnstaged", False if staged_middle else None) is not False
+                or terminal.get("archivedUnlinked", False if staged_middle else None) is not False
                 or terminal.get("staged") != terminal["report"]
-                or worker_copies[reported_sequence].get("rawUnstaged") is not False
-                or worker_copies[reported_sequence].get("archivedUnlinked") is not False
+                or worker_copies[reported_sequence].get("rawUnstaged", False if staged_middle else None) is not False
+                or worker_copies[reported_sequence].get("archivedUnlinked", False if staged_middle else None) is not False
                 or type(body) is not dict or type(body.get("status")) is not dict
                 or body["status"].get("state") not in ("completed", "failed", "cancelled")
                 or type(stop) is not dict or stop.get("job_id") != job
@@ -2617,9 +2650,24 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
 
 def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
     require(hub[:3] == worker[:3], "installation identity")
-    if allow_unstaged_diagnostics and (any(point.get("unstagedHardSolver") is True for point in worker[3]) or any(
+    staged_infrastructure = any(infrastructure_middle_copy(point) for point in worker[3])
+    if staged_infrastructure:
+        # A middle association is not independent removal authority. This
+        # extension owns only an entirely metadata-only infrastructure failure
+        # whose Hub has no result attempts. Raw/unlinked modes stay separate.
+        require(worker[0] == "failed" and all(point.get("metadataOnly") is True
+                and point.get("diagnostic", {}).get("version") == 2
+                and point["diagnostic"].get("failureKind") == "infrastructure"
+                and all(copy.get("rawUnstaged", False) is False
+                        and copy.get("archivedUnlinked", False) is False for copy in point.get("copies", []))
+                for point in worker[3])
+                and all(point.get("diagnosticOnly") is True and point.get("attempt") is None
+                    and point.get("diagnostic", {}).get("version") == 2
+                    and point["diagnostic"].get("failureKind") == "infrastructure" for point in hub[3]),
+                "unproved staged infrastructure ownership")
+    if staged_infrastructure or (allow_unstaged_diagnostics and (any(point.get("unstagedHardSolver") is True for point in worker[3]) or any(
             copy.get("rawUnstaged") is True or copy.get("archivedUnlinked") is True
-            for point in worker[3] for copy in point.get("copies", []))):
+            for point in worker[3] for copy in point.get("copies", [])))):
         # Per-point discovery must not hide an extra raw report with different
         # case coordinates, an empty polar, or otherwise unavailable sources.
         inventories = [point.get("reportSequences") for point in worker[3]]
@@ -2630,6 +2678,22 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
                 and len(expected) == len(set(expected))
                 and all(same_json(expected, inventory) for inventory in inventories)
                 and set(expected) == covered, "unproved worker report copy")
+        if staged_infrastructure:
+            final = max(expected)
+            for point in hub[3]:
+                copies = diagnostic_copy_map(point.get("verified", {}).get("copies")) or {}
+                body = copies.get(final, {}).get("reportBody")
+                status = body.get("status") if type(body) is dict else None
+                result = body.get("result") if type(body) is dict else None
+                stop = body.get("stopProof") if type(body) is dict else None
+                require(type(status) is dict and type(result) is dict and type(stop) is dict
+                        and status.get("state") == result.get("state") == "failed"
+                        and status.get("completed_cases") == status.get("total_cases") == worker[1]
+                        and stop.get("job_id") == job and stop.get("version") == 1
+                        and stop.get("remaining") == [] and stop.get("error") is None
+                        and all(stop.get(field) is True for field in
+                            ("execution_stopped", "producer_stopped", "namespace_verified")),
+                        "unproved staged infrastructure terminal stop")
     points = {}
     diagnostic = {}
     for p in hub[3]:
@@ -2683,7 +2747,8 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
                         and local.get("attempt", {}).get("id") == local["remote"]
                         and same_diagnostic_report(job, local, verified["report"], query)
                         and same_diagnostic_copies(job, local, signed, verified, query,
-                                                   allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+                                                   allow_unstaged_diagnostics=allow_unstaged_diagnostics,
+                                                   staged_infrastructure=staged_infrastructure)
                         and projection_matches
                         and (verified["point"]["case_slug"], verified["point"]["aoa_deg"]) == key,
                         "v1 diagnostic source or attempt differs")

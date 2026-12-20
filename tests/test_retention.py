@@ -8005,6 +8005,7 @@ def _cancelled_diagnostic_peer(sql, **options):
                 point = p["point"]
                 unit = next(u for u in envelope["scope"]["units"] if u["alpha"] == point["aoa_deg"])
                 if not (hub and options.get("noHubAttempts")):
+                    method = "'" + point["method_key"].replace("'", "''") + "'"
                     result_owner = (str(uuid.uuid4()) if options.get("releasedCellWarning") and not hub else job)
                     warning_columns = ""
                     warning_values = ""
@@ -8021,7 +8022,7 @@ def _cancelled_diagnostic_peer(sql, **options):
                   INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,
                     engine_case_slug,method_key,status,source,regime,stalled,converged,error,evidence_payload{warning_columns})
                     VALUES('{attempt}','{result}','{airfoil}','{bc}',{point['aoa_deg']},'{job}','{job}',
-                      'condition','openfoam.rans','failed','queued','rans',true,false,
+                      'condition',{method},'failed','queued','rans',true,false,
                       'isolated material-domain rejection',{literal(p['payload'])}{warning_values});""")
                 diagnostic_receipt = f"""INSERT INTO progressive_remote_diagnostic_receipts(sim_job_id,sequence,point_content_signature,receipt)
                     VALUES('{job}',{p['sequence']},'{p['signature']}',{literal(p['receipt'])});""" if hub else ""
@@ -8175,6 +8176,20 @@ def cancelled_multiple_catalog_contract(obsolete_attempt_database, request):
     with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
             firstSequence=3, repeatCount=2, receiptAtFirst=True, cumulativeCopies=True,
             bundleCount=request.param) as peer:
+        yield _cancelled_checked_pattern(peer)
+
+
+@pytest.fixture(scope="module")
+def cancelled_staged_infrastructure_contract(obsolete_attempt_database):
+    # Exact observed shape: eight first sources and 36 staged cumulative
+    # associations; the local receipt names 9 while its immutable body names 8.
+    overrides = [{"method_key": "openfoam.urans"} for _ in range(8)]
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
+            version=2, failureKind="infrastructure", noHubAttempts=True, pointOverrides=overrides,
+            reportSequences=[4, 5, 8, 9, 10, 13, 16, 18], reportPointCounts=list(range(1, 9)),
+            receiptAtFirst=True, cumulativeCopies=True, compactHub=True) as peer:
+        obsolete_attempt_database(f"""UPDATE {peer['schemas'][1]}.progressive_worker_hub_receipts
+            SET sequence=9 WHERE receipt->>'sequence'='8'""")
         yield _cancelled_checked_pattern(peer)
 
 
@@ -9071,8 +9086,15 @@ def test_cancelled_v1_multiple_catalogs_keep_copy_authority_guards(cancelled_mul
         change = f"ALTER TABLE progressive_report_archive_bundles ALTER COLUMN verified_at DROP NOT NULL; UPDATE progressive_report_archive_bundles SET verified_at=NULL WHERE last_sequence={seq}"
     else:
         change = f"DELETE FROM progressive_worker_evidence_receipts WHERE sequence={seq}"
-    ready, held = _cancelled_diagnostic_snapshot(peer, hub, change)
-    assert ready == {} and set(held) == {peer["data"]["job"]}
+    job = peer["data"]["job"]
+    with _cancelled_diagnostic_transaction(peer, hub, change) as query:
+        ready, held = peer["module"]["snapshot"](query, peer["pairs"], hub)
+        if held:
+            assert ready == {} and set(held) == {job}
+        else:
+            assert not hub
+            with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+                peer["module"]["compare"](job, peer["hub"][job], ready[job], query)
 
 
 def test_cancelled_v1_single_catalog_still_holds_unstaged_infrastructure_copies(obsolete_attempt_database):
@@ -9093,9 +9115,85 @@ def test_cancelled_v1_single_catalog_still_holds_unstaged_infrastructure_copies(
             with pytest.raises(ValueError, match="source or attempt differs"):
                 peer["module"]["compare"](job, peer["hub"][job], different, query)
         first = peer["data"]["reports"][0]["sequence"]
-        ready, held = _cancelled_diagnostic_snapshot(peer, False,
-            f"DELETE FROM progressive_worker_evidence_receipts WHERE sequence>{first}")
-        assert ready == {} and held == {job: "worker-archives"}
+        with _cancelled_diagnostic_transaction(peer, False,
+                f"DELETE FROM progressive_worker_evidence_receipts WHERE sequence>{first}") as query:
+            ready, held = peer["module"]["snapshot"](query, peer["pairs"], False)
+            if held:
+                assert ready == {} and held == {job: "worker-archives"}
+            else:
+                with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+                    peer["module"]["compare"](job, peer["hub"][job], ready[job], query)
+
+
+@pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])
+def test_cancelled_v1_staged_infrastructure_middle_receipt_preview_apply_preserves_failure(
+        cancelled_staged_infrastructure_contract, tmp_path, compacted):
+    from types import SimpleNamespace
+
+    peer = cancelled_staged_infrastructure_contract
+    m, job = peer["module"], peer["data"]["job"]
+    worker, points = _cancelled_pattern_points(peer, compacted)
+    assert sum(len(point["copies"]) for point in worker[3]) == 36
+    middle = [point for point in worker[3] if point["reportedSeq"] != point["seq"]]
+    assert len(middle) == 1 and middle[0]["seq"] == 8 and middle[0]["reportedSeq"] == 9
+    assert middle[0]["diagnostic"]["sequence"] == 8
+    assert all(point["method"] == "openfoam.urans" and point["metadataOnly"] is True for point in worker[3])
+    with _cancelled_diagnostic_transaction(peer, False, peer["compact"] if compacted else "") as query:
+        assert m["compare_diagnostic"](job, peer["hub"][job], worker, query)["mismatchCount"] == 0
+    state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=m, data=peer["data"], points=points, count=8))
+    plan = m["retire"](*state.args, False, None, preservation=state.preservation)
+    assert state.root.exists()
+    assert m["retire"](*state.args, True, plan["plan"], preservation=state.preservation) == plan
+    m["confirm_retirement"](tmp_path, job, plan)
+    for hub, schema in zip((True, False), peer["schemas"]):
+        assert peer["sql"](f"SELECT completed_cases FROM {schema}.sim_jobs WHERE id='{job}'") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == ("0" if hub else "8")
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE status='failed' AND valid_for_polar=false AND converged=false AND evidence_payload->>'failure_disposition'='infrastructure'") == ("0" if hub else "8")
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE valid_for_polar=true OR status='done' OR cl IS NOT NULL OR cd IS NOT NULL OR cm IS NOT NULL") == "0"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.results WHERE status='done'") == "0"
+
+
+@pytest.mark.parametrize("fault", ["missing-stage", "missing-member", "unverified", "missing-link",
+    "wrong-point", "unacknowledged", "assignment", "body", "unique-history", "unique-coefficients",
+    "extra-result-report", "missing-stop", "changed-counter", "missing-signed-copy", "hub-overlap", "hub-class"])
+def test_cancelled_v1_staged_infrastructure_middle_receipt_refuses_incomplete_proof(
+        cancelled_staged_infrastructure_contract, fault):
+    import copy
+
+    peer = cancelled_staged_infrastructure_contract
+    m, job = peer["module"], peer["data"]["job"]
+    point = next(point for point in peer["data"]["points"] if point["sequence"] == 8)
+    changes = {
+        "missing-stage": "DELETE FROM progressive_worker_evidence_receipts WHERE sequence=9",
+        "missing-member": "DELETE FROM progressive_report_archive_members WHERE sequence=9",
+        "unverified": "ALTER TABLE progressive_report_archive_bundles ALTER COLUMN verified_at DROP NOT NULL; UPDATE progressive_report_archive_bundles SET verified_at=NULL",
+        "missing-link": f"DELETE FROM progressive_worker_evidence_attempts WHERE sequence=10 AND point_content_signature='{point['signature']}'",
+        "wrong-point": f"UPDATE progressive_worker_evidence_attempts SET point_content_signature=repeat('d',64) WHERE sequence=10 AND point_content_signature='{point['signature']}'",
+        "unacknowledged": "UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sequence=9",
+        "assignment": "UPDATE progressive_worker_reports SET report=jsonb_set(report,'{assignmentSignature}',to_jsonb(repeat('d',64))) WHERE sequence=9",
+        "body": "UPDATE progressive_worker_reports SET report=jsonb_set(report,'{result,mesh_recovery_version}','99') WHERE sequence=9",
+        "unique-history": "UPDATE result_attempts SET evidence_payload=evidence_payload||'{\"force_history\":[[0,1]]}'::jsonb",
+        "unique-coefficients": "UPDATE result_attempts SET cl=0.1",
+        "extra-result-report": """INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+            SELECT sim_job_id,6,repeat('d',64),jsonb_set(report,'{sequence}','6'),now()
+            FROM progressive_worker_reports WHERE sequence=4""",
+        "missing-stop": "UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof}','null') WHERE sequence=18",
+        "changed-counter": "UPDATE progressive_worker_reports SET report=jsonb_set(report,'{status,completed_cases}','7') WHERE sequence=18",
+    }
+    hub = copy.deepcopy(peer["hub"][job])
+    if fault == "missing-signed-copy":
+        hub[3][0]["verified"]["copies"] = [c for c in hub[3][0]["verified"]["copies"] if c["seq"] != 18]
+    elif fault == "hub-overlap":
+        hub[3][0]["attempt"] = {"id": "ambiguous owner"}
+    elif fault == "hub-class":
+        hub[3][0]["diagnostic"]["failureKind"] = "hard_solver"
+    with _cancelled_diagnostic_transaction(peer, False, changes.get(fault, "")) as query:
+        ready, held = m["snapshot"](query, peer["pairs"], False)
+        if held:
+            assert ready == {} and set(held) == {job}
+        else:
+            with pytest.raises(ValueError, match="diagnostic source or attempt differs|unproved (staged infrastructure|worker report copy)"):
+                m["compare"](job, hub, ready[job], query)
 
 
 @pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])
