@@ -47,12 +47,15 @@ import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressi
 import type { SealedPolarTarget } from "./progressive-campaigns";
 import { progressiveCheckpointOwnerSql } from "./progressive-checkpoint-authority";
 import {
-  activeRegisteredShortWorkOnly,
+  registeredWindowForNewClaim,
   registeredShortWorkOnlyCandidateSql,
   RegisteredShortWorkOnlyWait,
   isRegisteredShortWorkOnlyTargetedPolicy,
   SHORT_WORK_ONLY_MAX_CASES,
 } from "./registered-short-work-only";
+import {
+  STEADY_MAINTENANCE_MAX_CASES, steadyMaintenanceCandidateSql, steadyMaintenanceHeadSql,
+} from "./registered-steady-maintenance";
 
 interface WorkScope {
   id: string;
@@ -89,6 +92,8 @@ export interface ProgressiveCfdLease {
   localStepPolicyId?: string | null;
   /** Private scheduling receipt input; never part of a solver request. */
   steadyVacancyDiversion?: SteadyVacancyDiversion;
+  /** Private admission identity, never included in the numerical request. */
+  steadyMaintenanceWindowId?: string;
   budgetExtension?: {
     id: string;
     sourceResultAttemptId: string;
@@ -340,10 +345,11 @@ export async function claimProgressiveCfdUnit(
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
     const shortOnly = input.remoteSolverId
-      ? await activeRegisteredShortWorkOnly(connection, input.remoteSolverId)
+      ? await registeredWindowForNewClaim(connection, input.remoteSolverId)
       : null;
     if (shortOnly && input.preferredWorkId !== undefined)
       throw new RegisteredShortWorkOnlyWait("Short-work-only mode cannot use another work preference");
+    const maintenance = shortOnly?.plan.version === 2;
     const localStepPolicy = currentLocalStepPolicySql();
     const effectiveRecipe = progressiveCfdUnitRecipeSql(localStepPolicy);
     const effectiveBudget = progressiveCfdEffectiveBudgetSql(sql`unit`);
@@ -442,10 +448,9 @@ export async function claimProgressiveCfdUnit(
         AND NOT EXISTS (SELECT 1 FROM progressive_cfd_execution_stops stopped
           WHERE stopped.sim_job_id = previous_job.id AND stopped.engine_job_id = previous_job.engine_job_id)
     )`;
-    // Restrict discovery itself, including campaign choice and prefix heads.
-    // Reject a whole group with one deferred/exhausted/foreign/long member;
-    // never trim the angle list or fall through to ordinary long work.
-    const shortOnlyFilter = shortOnly ? sql`(${progressiveCohortInitializedSql()}) AND (
+    // V1 admits complete FAST groups. Maintenance instead restricts each
+    // ordinary candidate and each fill, without overriding its sealed recipe.
+    const shortOnlyFilter = maintenance ? steadyMaintenanceCandidateSql() : shortOnly ? sql`(${progressiveCohortInitializedSql()}) AND (
       ${registeredShortWorkOnlyCandidateSql({
         recipe: effectiveRecipe, budget: effectiveBudget, recoveryParent,
         policy: shortOnly.plan.policy, solverId: input.remoteSolverId,
@@ -461,6 +466,10 @@ export async function claimProgressiveCfdUnit(
                   AND claimed.unit_id=unit.id AND claimed.sim_job_id IS NULL)` : sql``}`
           : sql`false`,
       })})` : sql`true`;
+    const campaignWindowFilter = maintenance
+      ? sql`${shortOnlyFilter} AND ((work.stage=2 AND ${progressiveCohortInitializedSql()})
+          OR (work.stage=3 AND ${preciseTargetReady}))`
+      : shortOnlyFilter;
     if (input.requireSweeperEnabled) {
       const [state] = await connection.execute(
         sql`SELECT enabled FROM sweeper_state WHERE id = 1`,
@@ -483,7 +492,7 @@ export async function claimProgressiveCfdUnit(
             AND ${familyFilter}
             AND ${recoveryOwner}
             AND ${previousExecutionStopped}
-            AND ${shortOnlyFilter}
+            AND ${campaignWindowFilter}
             AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
             AND work.stage = 2 AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
             AND (generation.benchmark_only = false OR work.stage = 2)
@@ -500,7 +509,7 @@ export async function claimProgressiveCfdUnit(
           AND ${familyFilter}
           AND ${recoveryOwner}
           AND ${previousExecutionStopped}
-          AND ${shortOnlyFilter}
+          AND ${campaignWindowFilter}
           AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
           AND work.stage = ${effectiveProgressiveStageSql()} AND work.stage IN (2, 3) AND work.state = 'pending'
           AND (generation.benchmark_only = false OR work.stage = 2)
@@ -521,7 +530,9 @@ export async function claimProgressiveCfdUnit(
     // One durable turn per first claim, serialized by the campaign mutex. Do
     // not derive turns from heartbeat time, scan attempt history, or rotate
     // while filling the rest of a homogeneous same-target batch.
-    const firstLowClaim = !input.sameTarget && campaign.subsonic_first === true;
+    // A maintenance assignment cannot spend a shared retry, measured repair
+    // or completion turn, or create a steady vacancy diversion.
+    const firstLowClaim = !maintenance && !input.sameTarget && campaign.subsonic_first === true;
     const alternateLowStages = firstLowClaim && !campaign.all_stage3;
     const alternateLowPrecise = firstLowClaim && !input.preferredWorkId;
     const spareHint = alternateLowPrecise && !shortOnly && input.remoteSolverId != null
@@ -544,7 +555,7 @@ export async function claimProgressiveCfdUnit(
     const preciseClassOrder = alternateLowPrecise
       ? sql`CASE WHEN ${measuredSteady} THEN ${lastMeasured ? 1 : 0}::int ELSE ${lastMeasured ? 0 : 1}::int END,`
       : sql``;
-    let lowClaimPriority = sql``;
+    let lowClaimPriority = maintenance ? sql`work.stage,` : sql``;
     if (alternateLowStages) {
       const preferInitialRetry = Number(turn?.last_stage) !== 2;
       lowClaimPriority = sql`CASE
@@ -561,7 +572,8 @@ export async function claimProgressiveCfdUnit(
     const preferredWork = input.preferredWorkId
       ? sql`AND work.id = ${input.preferredWorkId}::uuid AND target.mach > 0 AND target.mach < 1`
       : sql``;
-    const cohortReadiness = campaign.all_stage3
+    const preciseOnly = campaign.all_stage3 && !maintenance;
+    const cohortReadiness = preciseOnly
       ? sql``
       : sql`, ${progressiveCohortReadinessSql(
           String(epoch.id),
@@ -569,10 +581,10 @@ export async function claimProgressiveCfdUnit(
           true,
           input.preferredWorkId,
         )}`;
-    const cohortInitialized = campaign.all_stage3
+    const cohortInitialized = preciseOnly
       ? sql`true`
       : progressiveCohortInitializedSql();
-    const initialCoverageComplete = campaign.all_stage3
+    const initialCoverageComplete = preciseOnly
       ? sql`true`
       : progressiveInitialCoverageCompleteSql();
     let selected: SQL;
@@ -625,7 +637,7 @@ export async function claimProgressiveCfdUnit(
       AND unit.state = 'pending' AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
       AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
       AND (unit.purpose <> 'adaptive' OR ${initialCoverageComplete})`;
-    if (campaign.all_stage3) {
+    if (preciseOnly) {
       const selectStage3Candidate = async (
         machPredicate: SQL,
         orderBy: SQL,
@@ -714,7 +726,7 @@ export async function claimProgressiveCfdUnit(
             AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
             AND generation.status = 'active' AND work.stage IN (2, 3) AND work.state = 'pending'
             AND unit.state = 'pending'
-            AND ${shortOnlyFilter}
+            AND ${maintenance ? sql`target.mach>=0 AND target.mach<1 AND ${steadyMaintenanceHeadSql()}` : shortOnlyFilter}
             AND (work.stage <> 3 OR (work.generation_id, work.target_id) IN (
               SELECT fast.generation_id, fast.target_id
               FROM progressive_work fast JOIN progressive_generations fg ON fg.id=fast.generation_id
@@ -1061,6 +1073,7 @@ export async function claimProgressiveCfdUnit(
       recoveryParentJobId: unit.recovery_parent_job_id,
       localStepPolicyId: unit.local_step_policy_id,
       ...(steadyVacancyDiversion ? { steadyVacancyDiversion } : {}),
+      ...(maintenance ? { steadyMaintenanceWindowId: shortOnly.id } : {}),
       budgetExtension: unit.budget_extension_id
         ? {
             id: unit.budget_extension_id,
@@ -1107,10 +1120,12 @@ export async function claimProgressiveCfdBatch(
       if (input.acquireAdmissionAfterCampaign) throw emptyRegisteredBatch;
       return [];
     }
-    const maximum =
+    const requested =
       input.maximumUnits ?? progressiveCfdBatchMaximum(first.stage);
-    if (!Number.isInteger(maximum) || maximum < 1 || maximum > 512)
+    if (!Number.isInteger(requested) || requested < 1 || requested > 512)
       throw new Error("Invalid bounded CFD batch size");
+    const maximum = first.steadyMaintenanceWindowId
+      ? Math.min(requested, STEADY_MAINTENANCE_MAX_CASES) : requested;
     const batch = [first];
     while (!first.budgetExtension && batch.length < maximum) {
       const next = await claimProgressiveCfdUnit(connection, {
@@ -1125,12 +1140,17 @@ export async function claimProgressiveCfdBatch(
         },
       });
       if (!next) break;
+      if (next.steadyMaintenanceWindowId !== first.steadyMaintenanceWindowId
+          || (first.steadyMaintenanceWindowId && next.workId !== first.workId))
+        throw emptyRegisteredBatch;
       batch.push(next);
       if (next.budgetExtension) break;
     }
     const shortOnly = input.remoteSolverId
-      ? await activeRegisteredShortWorkOnly(connection, input.remoteSolverId)
+      ? await registeredWindowForNewClaim(connection, input.remoteSolverId)
       : null;
+    if ((shortOnly?.plan.version === 2 ? shortOnly.id : undefined) !== first.steadyMaintenanceWindowId)
+      throw emptyRegisteredBatch;
     if (shortOnly && isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy)) {
       // SKIP LOCKED may have left an otherwise eligible sibling unclaimed.
       // Recheck every remaining member against this batch's exact unbound

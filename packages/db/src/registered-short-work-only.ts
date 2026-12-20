@@ -8,6 +8,10 @@ import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-ex
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressive-cfd-numerical-recovery";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
+import {
+  REGISTERED_STEADY_MAINTENANCE, STEADY_MAINTENANCE_WINDOW_SECONDS,
+  matchesSteadyMaintenanceDispatch, steadyMaintenanceBinding, type SteadyMaintenanceBinding,
+} from "./registered-steady-maintenance";
 
 export const REGISTERED_SHORT_WORK_ONLY_POLICY = "subsonic-fast-whole-group-v1";
 export const REGISTERED_SHORT_WORK_ONLY_TARGETED_POLICY = "subsonic-fast-targeted-only-v1";
@@ -57,12 +61,23 @@ function shortWorkOnlyPolicy(policy: string = REGISTERED_SHORT_WORK_ONLY_POLICY)
   return policy;
 }
 
+function windowPolicy(policy?: string) {
+  return policy === REGISTERED_STEADY_MAINTENANCE ? policy : shortWorkOnlyPolicy(policy);
+}
+
 /** Read-only policy preview, not a reservation or a claim that work is eligible. */
 export async function previewRegisteredShortWorkOnly(db: DB, solverId: string, until: Date, policy?: string) {
   hubOperator();
-  const selectedPolicy = shortWorkOnlyPolicy(policy);
+  const selectedPolicy = windowPolicy(policy);
   solverId = solverIdentity(solverId);
   if (!Number.isFinite(until.getTime())) throw new Error("An absolute expiry is required");
+  if (selectedPolicy === REGISTERED_STEADY_MAINTENANCE) {
+    const binding = await steadyMaintenanceBinding(db, solverId, until);
+    if (!binding) throw new Error("Steady maintenance requires a current authenticated worker, no competing preference and expiry within 24 hours");
+    if ((await registeredShortWorkOnlyStatus(db, solverId))?.current)
+      throw new Error("The solver already has an active short-work-only mode");
+    return { plan: binding.plan, planSha256: analysisContentHash(binding.plan) };
+  }
   const [solver] = await db.execute(sql`
     SELECT solver.instance_id, solver.instance_name, solver.credential_version, solver.build_version,
       solver.cpu_capacity, solver.cpu_budget, solver.max_active_polar_promises
@@ -109,7 +124,7 @@ export async function enableRegisteredShortWorkOnly(
   db: DB, solverId: string, until: Date, digest: string, policy?: string,
 ) {
   hubOperator();
-  const selectedPolicy = shortWorkOnlyPolicy(policy);
+  const selectedPolicy = windowPolicy(policy);
   solverId = solverIdentity(solverId);
   if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isFinite(until.getTime()))
     throw new Error("An exact preview digest and absolute expiry are required");
@@ -125,9 +140,14 @@ export async function enableRegisteredShortWorkOnly(
         ended_at IS NULL AND expires_at>clock_timestamp() AS current
       FROM registered_short_work_only_windows WHERE solver_id=${solverId}::uuid AND plan_sha256=${digest}
     `);
-    if (replay && (replay.plan as RegisteredShortWorkOnlyPlan)?.policy !== selectedPolicy)
+    if (replay && (replay.plan as { policy?: unknown })?.policy !== selectedPolicy)
       throw new Error("The short-work-only preview changed: policy mismatch");
-    if (replay && new Date(replay.expires_at as Date | string).getTime() === until.getTime()) return replay;
+    if (replay && new Date(replay.expires_at as Date | string).getTime() === until.getTime()) {
+      if (selectedPolicy === REGISTERED_STEADY_MAINTENANCE && replay.current
+          && (await registeredWindowForNewClaim(tx, solverId))?.id !== replay.id)
+        throw new Error("The steady maintenance preview changed");
+      return replay;
+    }
     // A replay never extends, reopens or replaces an ended/expired window.
     const prior = await registeredShortWorkOnlyStatus(tx, solverId);
     if (prior?.current) throw new Error("The solver already has an active short-work-only mode");
@@ -163,14 +183,25 @@ export async function endRegisteredShortWorkOnly(db: DB, solverId: string, windo
   });
 }
 
-/** Scheduling checks are independent of process role and cannot be disabled by
- * a caller omitting an option. No locks are held during candidate scans. */
+/** The legacy claim route must still return an empty offer when a worker's
+ * capabilities go stale. Presence of an active plan only fences that route. */
 export async function activeRegisteredShortWorkOnly(db: DB, solverId: string) {
   const [row] = await db.execute(sql`
-    SELECT id,plan,plan_sha256,expires_at FROM registered_short_work_only_windows
+    SELECT id,plan,plan_sha256,expires_at,
+      expires_at<=opened_at+${STEADY_MAINTENANCE_WINDOW_SECONDS}*interval '1 second'
+        AND expires_at=date_trunc('milliseconds',expires_at) AND opened_at<=clock_timestamp() AS maintenance_deadline
+    FROM registered_short_work_only_windows
     WHERE solver_id=${solverId}::uuid AND ended_at IS NULL AND expires_at>clock_timestamp()
   `);
   if (!row) return null;
+  if ((row.plan as { version?: unknown })?.version === 2) {
+    const plan = row.plan as SteadyMaintenanceBinding["plan"];
+    if (!row.maintenance_deadline || plan.policy !== REGISTERED_STEADY_MAINTENANCE || plan.solverId !== solverId
+        || plan.expiresAt !== new Date(row.expires_at as Date | string).toISOString()
+        || analysisContentHash(plan) !== row.plan_sha256)
+      throw new RegisteredShortWorkOnlyWait("Invalid steady maintenance window");
+    return { id: String(row.id), plan };
+  }
   const plan = row.plan as RegisteredShortWorkOnlyPlan;
   if (!plan || plan.version !== 1
       || (plan.policy !== REGISTERED_SHORT_WORK_ONLY_POLICY && !isRegisteredShortWorkOnlyTargetedPolicy(plan.policy))
@@ -180,6 +211,22 @@ export async function activeRegisteredShortWorkOnly(db: DB, solverId: string) {
       || analysisContentHash(plan) !== row.plan_sha256)
     throw new RegisteredShortWorkOnlyWait("The registered short-work-only policy binding is invalid");
   return { id: String(row.id), plan };
+}
+
+/** Rebuild all signed fields at discovery, fill and binding. A stale worker
+ * cannot claim progressive work or fall back to a legacy assignment. */
+export async function registeredWindowForNewClaim(db: DB, solverId: string): Promise<
+  | { id: string; plan: RegisteredShortWorkOnlyPlan }
+  | ({ id: string } & SteadyMaintenanceBinding)
+  | null
+> {
+  const active = await activeRegisteredShortWorkOnly(db, solverId);
+  if (!active) return null;
+  if (active.plan.version === 1) return { id: active.id, plan: active.plan };
+  const binding = await steadyMaintenanceBinding(db, solverId, new Date(active.plan.expiresAt));
+  if (!binding || analysisContentHash(binding.plan) !== analysisContentHash(active.plan))
+    throw new RegisteredShortWorkOnlyWait("Steady maintenance requires the unchanged policy and fresh registered worker binding");
+  return { id: active.id, ...binding };
 }
 
 /** Include an exhausted targeted sibling so it cannot disappear from a batch.
@@ -284,9 +331,18 @@ export function registeredShortWorkOnlyCandidateSql(input: {
 
 /** Called under the ordinary solver owner lock, immediately before a NEW
  * dispatch is inserted. Existing assignments bypass this restriction on replay. */
-export async function assertRegisteredShortWorkOnlyDispatch(db: DB, envelope: ProgressiveRemoteExecutionEnvelope) {
-  const active = await activeRegisteredShortWorkOnly(db, envelope.solverId);
+export async function assertRegisteredShortWorkOnlyDispatch(
+  db: DB, envelope: ProgressiveRemoteExecutionEnvelope, steadyMaintenanceWindowId?: string,
+) {
+  const active = await registeredWindowForNewClaim(db, envelope.solverId);
+  if (steadyMaintenanceWindowId !== undefined && (active?.id !== steadyMaintenanceWindowId || active.plan.version !== 2))
+    throw new RegisteredShortWorkOnlyWait("Steady maintenance changed before assignment");
   if (!active) return;
+  if ("capabilities" in active) {
+    if (steadyMaintenanceWindowId !== active.id || !await matchesSteadyMaintenanceDispatch(db, envelope, active, active.id))
+      throw new RegisteredShortWorkOnlyWait("Steady maintenance requires fresh ordinary subsonic steady cases and the exact registered execution");
+    return;
+  }
   const { scope, request } = envelope;
   const total = scope.units.reduce((sum, unit) => sum + unit.activeBudgetSeconds, 0);
   if (scope.stage !== 2 || scope.continuation || request.continue_from

@@ -6107,6 +6107,7 @@ describe("progressive CPU admission", () => {
     }) => Promise<void>,
     speeds = [32.173],
     stage: 2 | 3 = 2,
+    minimumCriticalMach?: number,
   ) {
     const campaignId = await campaign("active", speeds);
     await newProfile();
@@ -6118,11 +6119,12 @@ describe("progressive CPU admission", () => {
     const scope = { campaignId, generationId: generation!.id };
     for (let profile = 0; profile < 2 * speeds.length; profile += 1) {
       const baseline = (await claim([1]))!;
-      await storeNeuralFoilPrediction(
-        db,
-        baseline,
-        predictionFixture(baseline),
-      );
+      await storeNeuralFoilPrediction(db, baseline, {
+        ...predictionFixture(baseline),
+        ...(minimumCriticalMach === undefined ? {} : {
+          compressibility_diagnostics: { critical_mach: baseline.angles.map(() => minimumCriticalMach) },
+        }),
+      });
     }
     if (stage === 3) {
       for (let target = 0; target < 2 * speeds.length; target += 1) {
@@ -7113,7 +7115,10 @@ describe("progressive CPU admission", () => {
   it.each(registeredTargetedShortWorkScenarios)(
     "registered targeted short-work-only: %s",
     async scenario => {
-      await ready(scope => verifyRegisteredTargetedShortWorkOnly(db, scope, targetUrl.toString(), scenario), [166.1817]);
+      const run = (scope: Parameters<typeof verifyRegisteredTargetedShortWorkOnly>[1]) =>
+        verifyRegisteredTargetedShortWorkOnly(db, scope, targetUrl.toString(), scenario);
+      if (scenario === "steady maintenance admissions") await ready(run, [32.1817], 2, 0.85);
+      else await ready(run, [166.1817]);
     },
     120_000,
   );
