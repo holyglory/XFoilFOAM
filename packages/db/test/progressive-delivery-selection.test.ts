@@ -25,7 +25,10 @@ import {
   progressiveArchiveWakeSql,
 } from "../../../apps/sweeper/src/progressive-worker-archive-delivery";
 import type { DB } from "../src/client";
-import { reconcileCompletedProgressiveArchiveReclaims } from "../../../apps/sweeper/src/progressive-archive-reclaim";
+import {
+  reclaimProgressiveArchives,
+  reconcileCompletedProgressiveArchiveReclaims,
+} from "../../../apps/sweeper/src/progressive-archive-reclaim";
 import { activeReconcileConcurrency } from "../../../apps/sweeper/src/reconcile";
 
 const client = createClient({ max: 1 });
@@ -486,6 +489,51 @@ async function installArchiveSelectionFixtureIndexes(connection: Pick<DB, "execu
     .replaceAll("public.result_attempts", "pg_temp.result_attempts")
     .replaceAll("public.progressive_worker_hub_receipts", "pg_temp.progressive_worker_hub_receipts")));
 }
+
+it("keeps an idle progressive archive reclaim pass read-only under a writer fence", async () => {
+  const schema = "archive_reclaim_idle_" + randomUUID().replaceAll("-", "");
+  await client.sql.unsafe(`CREATE SCHEMA ${schema}`);
+  const scoped = createClient({
+    max: 2,
+    connection: { search_path: `${schema},public`, statement_timeout: "1s" },
+  });
+  const tables = [
+    "progressive_worker_archive_reclaims",
+    "progressive_worker_archive_receipts",
+    "progressive_worker_hub_receipts",
+    "sync_remote_hub_binding_receipts",
+    "result_attempts",
+    "sim_jobs",
+    "sync_api_settings",
+    "progressive_worker_reports",
+  ];
+  let release: (() => void) | undefined;
+  let blocker: Promise<unknown> | undefined;
+  try {
+    for (const table of tables)
+      await scoped.sql.unsafe(`CREATE TABLE ${schema}.${table} AS SELECT * FROM public.${table} WITH NO DATA`);
+    let ready!: () => void;
+    const locked = new Promise<void>((resolve) => { ready = resolve; });
+    blocker = scoped.sql.begin(async (transaction) => {
+      await transaction.unsafe("LOCK TABLE progressive_worker_archive_reclaims IN SHARE MODE");
+      ready();
+      await new Promise<void>((resolve) => { release = resolve; });
+    });
+    await locked;
+    expect(await reclaimProgressiveArchives(scoped.db, {
+      upstreamBaseUrl: null,
+      remoteSolverAuthToken: "",
+      remoteSolverRegisteredId: null,
+    }, 8)).toBe(0);
+    release!();
+    await blocker!;
+  } finally {
+    release?.();
+    await blocker?.catch(() => undefined);
+    await scoped.sql.end();
+    await client.sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+  }
+});
 
 it("recognizes exact completed canonical cleanup without deleting again or double-counting bytes", async () => {
   await client.db.transaction(async (transaction) => {

@@ -130,42 +130,63 @@ async function verifyArchiveBytes(body: ReadableStream<Uint8Array>, remote: Pick
     );
 }
 
+function progressiveArchiveReclaimSeedSql() {
+  return sql`
+    SELECT custody.sim_job_id,custody.point_content_signature
+    FROM progressive_worker_archive_receipts custody
+    JOIN progressive_worker_hub_receipts retained USING(sim_job_id,point_content_signature)
+    WHERE NOT EXISTS (SELECT 1 FROM progressive_worker_archive_reclaims reclaim
+      WHERE reclaim.sim_job_id=custody.sim_job_id AND reclaim.point_content_signature=custody.point_content_signature)
+      AND NOT EXISTS (SELECT 1 FROM sync_remote_hub_binding_receipts legacy
+        WHERE legacy.result_attempt_id=retained.result_attempt_id)
+    ORDER BY custody.received_at,custody.sim_job_id,custody.point_content_signature
+    LIMIT 100`;
+}
+
+function progressiveArchiveReclaimCandidateSql(lock: boolean) {
+  return sql`
+    SELECT reclaim.sim_job_id,reclaim.point_content_signature
+    FROM progressive_worker_archive_reclaims reclaim JOIN sim_jobs job ON job.id=reclaim.sim_job_id
+    WHERE reclaim.completed_at IS NULL AND reclaim.retry_after<=clock_timestamp()
+      AND EXISTS (SELECT 1 FROM sync_api_settings settings WHERE settings.id=1
+        AND NOT settings.remote_solver_transfer_paused AND settings.remote_solver_auth_token<>''
+        AND settings.upstream_base_url IS NOT NULL AND settings.remote_solver_registered_id IS NOT NULL)
+      AND (reclaim.claim_expires_at IS NULL OR reclaim.claim_expires_at<=clock_timestamp())
+      AND job.status IN ('done','failed','cancelled') AND job.engine_job_id=job.id::text
+      AND job.request_payload ? 'remoteProgressiveExecution'
+      AND NOT EXISTS (SELECT 1 FROM progressive_worker_hub_receipts retained
+        JOIN sync_remote_hub_binding_receipts legacy ON legacy.result_attempt_id=retained.result_attempt_id
+        WHERE retained.sim_job_id=reclaim.sim_job_id AND retained.point_content_signature=reclaim.point_content_signature)
+      AND (job.ingest_lease_expires_at IS NULL OR job.ingest_lease_expires_at<=clock_timestamp())
+      AND EXISTS (SELECT 1 FROM progressive_worker_reports report
+        WHERE report.sim_job_id=job.id AND report.stopped_engine_job_id=job.id::text)
+      AND NOT EXISTS (SELECT 1 FROM sim_jobs child WHERE child.status IN ('pending','submitted','running','ingesting')
+        AND (child.parent_job_id=job.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=job.id::text))
+    ORDER BY reclaim.retry_after,reclaim.sim_job_id,reclaim.point_content_signature
+    LIMIT 1 ${lock ? sql`FOR UPDATE OF reclaim SKIP LOCKED` : sql``}`;
+}
+
+async function progressiveArchiveReclaimWriteNeeded(db: DB): Promise<boolean> {
+  const [row] = await db.execute(sql`
+    WITH seed AS (${progressiveArchiveReclaimSeedSql()}),
+    candidate AS (${progressiveArchiveReclaimCandidateSql(false)})
+    SELECT EXISTS (SELECT 1 FROM seed) OR EXISTS (SELECT 1 FROM candidate) AS needed`);
+  return row?.needed === true;
+}
+
 async function claimArchive(db: DB): Promise<Claim | null> {
+  // Both writes below acquire a table writer lock even when their SELECT side
+  // is empty. Keep the idle maintenance pass read-only; the transaction below
+  // rechecks the exact predicates before seeding or claiming.
+  if (!(await progressiveArchiveReclaimWriteNeeded(db))) return null;
   return db.transaction(async (transaction) => {
     await transaction.execute(sql`
       INSERT INTO progressive_worker_archive_reclaims(sim_job_id,point_content_signature)
-      SELECT custody.sim_job_id,custody.point_content_signature
-      FROM progressive_worker_archive_receipts custody
-      JOIN progressive_worker_hub_receipts retained USING(sim_job_id,point_content_signature)
-      WHERE NOT EXISTS (SELECT 1 FROM progressive_worker_archive_reclaims reclaim
-        WHERE reclaim.sim_job_id=custody.sim_job_id AND reclaim.point_content_signature=custody.point_content_signature)
-        AND NOT EXISTS (SELECT 1 FROM sync_remote_hub_binding_receipts legacy
-          WHERE legacy.result_attempt_id=retained.result_attempt_id)
-      ORDER BY custody.received_at,custody.sim_job_id,custody.point_content_signature
-      LIMIT 100 ON CONFLICT DO NOTHING`);
+      ${progressiveArchiveReclaimSeedSql()} ON CONFLICT DO NOTHING`);
     const token = randomUUID();
     const [claimed] = await transaction.execute(sql`
-      WITH candidate AS (
-        SELECT reclaim.sim_job_id,reclaim.point_content_signature
-        FROM progressive_worker_archive_reclaims reclaim JOIN sim_jobs job ON job.id=reclaim.sim_job_id
-        WHERE reclaim.completed_at IS NULL AND reclaim.retry_after<=clock_timestamp()
-          AND EXISTS (SELECT 1 FROM sync_api_settings settings WHERE settings.id=1
-            AND NOT settings.remote_solver_transfer_paused AND settings.remote_solver_auth_token<>''
-            AND settings.upstream_base_url IS NOT NULL AND settings.remote_solver_registered_id IS NOT NULL)
-          AND (reclaim.claim_expires_at IS NULL OR reclaim.claim_expires_at<=clock_timestamp())
-          AND job.status IN ('done','failed','cancelled') AND job.engine_job_id=job.id::text
-          AND job.request_payload ? 'remoteProgressiveExecution'
-          AND NOT EXISTS (SELECT 1 FROM progressive_worker_hub_receipts retained
-            JOIN sync_remote_hub_binding_receipts legacy ON legacy.result_attempt_id=retained.result_attempt_id
-            WHERE retained.sim_job_id=reclaim.sim_job_id AND retained.point_content_signature=reclaim.point_content_signature)
-          AND (job.ingest_lease_expires_at IS NULL OR job.ingest_lease_expires_at<=clock_timestamp())
-          AND EXISTS (SELECT 1 FROM progressive_worker_reports report
-            WHERE report.sim_job_id=job.id AND report.stopped_engine_job_id=job.id::text)
-          AND NOT EXISTS (SELECT 1 FROM sim_jobs child WHERE child.status IN ('pending','submitted','running','ingesting')
-            AND (child.parent_job_id=job.id OR child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=job.id::text))
-        ORDER BY reclaim.retry_after,reclaim.sim_job_id,reclaim.point_content_signature
-        LIMIT 1 FOR UPDATE OF reclaim SKIP LOCKED
-      ) UPDATE progressive_worker_archive_reclaims reclaim
+      WITH candidate AS (${progressiveArchiveReclaimCandidateSql(true)})
+      UPDATE progressive_worker_archive_reclaims reclaim
         SET claim_token=${token}::uuid,claim_expires_at=clock_timestamp()+interval '30 minutes',
           attempt_count=attempt_count+1,last_error=NULL
         FROM candidate WHERE reclaim.sim_job_id=candidate.sim_job_id AND reclaim.point_content_signature=candidate.point_content_signature
@@ -421,30 +442,37 @@ async function reclaimClaim(
   }
 }
 
+function completedProgressiveArchiveReclaimsSql(lock: boolean) {
+  return sql`
+    SELECT reclaim.sim_job_id,reclaim.point_content_signature,canonical.reclaimed_at
+    FROM progressive_worker_archive_reclaims reclaim
+    JOIN progressive_worker_hub_receipts retained USING(sim_job_id,point_content_signature)
+    JOIN progressive_worker_archive_receipts custody USING(sim_job_id,point_content_signature)
+    JOIN result_attempts attempt ON attempt.id=retained.result_attempt_id
+      AND attempt.sim_job_id=reclaim.sim_job_id AND attempt.engine_job_id=reclaim.sim_job_id::text
+    JOIN sync_remote_hub_binding_receipts canonical ON canonical.result_attempt_id=attempt.id
+      AND canonical.result_id=attempt.result_id AND canonical.sim_job_id=reclaim.sim_job_id
+      AND canonical.brokered_upload_id=custody.brokered_upload_id
+    WHERE reclaim.completed_at IS NULL
+      AND (reclaim.claim_token IS NULL OR reclaim.claim_expires_at<=clock_timestamp())
+      AND canonical.reclaim_state='reclaimed' AND canonical.reclaimed_at IS NOT NULL
+      AND canonical.reclaimed_bytes>=0
+      AND canonical.promise_id::text=custody.receipt#>>'{receipt,source,promiseId}'
+      AND canonical.receipt->>'engineJobId'=reclaim.sim_job_id::text
+      AND canonical.receipt->'remote'=custody.receipt#>'{receipt,remote}'
+    ORDER BY canonical.reclaimed_at,reclaim.sim_job_id,reclaim.point_content_signature
+    LIMIT 128 ${lock ? sql`FOR UPDATE OF reclaim SKIP LOCKED` : sql``}`;
+}
+
 export async function reconcileCompletedProgressiveArchiveReclaims(
   db: DB,
 ): Promise<number> {
+  const [admission] = await db.execute(sql`
+    WITH completed AS (${completedProgressiveArchiveReclaimsSql(false)})
+    SELECT EXISTS (SELECT 1 FROM completed) AS needed`);
+  if (admission?.needed !== true) return 0;
   const rows = await db.execute(sql`
-    WITH completed AS (
-      SELECT reclaim.sim_job_id,reclaim.point_content_signature,canonical.reclaimed_at
-      FROM progressive_worker_archive_reclaims reclaim
-      JOIN progressive_worker_hub_receipts retained USING(sim_job_id,point_content_signature)
-      JOIN progressive_worker_archive_receipts custody USING(sim_job_id,point_content_signature)
-      JOIN result_attempts attempt ON attempt.id=retained.result_attempt_id
-        AND attempt.sim_job_id=reclaim.sim_job_id AND attempt.engine_job_id=reclaim.sim_job_id::text
-      JOIN sync_remote_hub_binding_receipts canonical ON canonical.result_attempt_id=attempt.id
-        AND canonical.result_id=attempt.result_id AND canonical.sim_job_id=reclaim.sim_job_id
-        AND canonical.brokered_upload_id=custody.brokered_upload_id
-      WHERE reclaim.completed_at IS NULL
-        AND (reclaim.claim_token IS NULL OR reclaim.claim_expires_at<=clock_timestamp())
-        AND canonical.reclaim_state='reclaimed' AND canonical.reclaimed_at IS NOT NULL
-        AND canonical.reclaimed_bytes>=0
-        AND canonical.promise_id::text=custody.receipt#>>'{receipt,source,promiseId}'
-        AND canonical.receipt->>'engineJobId'=reclaim.sim_job_id::text
-        AND canonical.receipt->'remote'=custody.receipt#>'{receipt,remote}'
-      ORDER BY canonical.reclaimed_at,reclaim.sim_job_id,reclaim.point_content_signature
-      LIMIT 128 FOR UPDATE OF reclaim SKIP LOCKED
-    )
+    WITH completed AS (${completedProgressiveArchiveReclaimsSql(true)})
     UPDATE progressive_worker_archive_reclaims reclaim SET completed_at=completed.reclaimed_at,
       reclaimed_bytes=0,claim_token=NULL,claim_expires_at=NULL,last_error=NULL
     FROM completed WHERE reclaim.sim_job_id=completed.sim_job_id
