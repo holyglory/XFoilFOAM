@@ -67,10 +67,15 @@ pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-re
 
 Preview performs no uploads or local writes. Preparation is optional when every
 original already has custody. It uses the existing create-only original-media
-upload gate, at most eight originals and the existing byte budget per invocation;
-a budget hold leaves completed uploads acknowledged without granting retirement.
-Repeat preparation explicitly, then obtain a successful preview. Apply requires
-the exact preview plan and repeats archive restoration, scientific comparison,
+upload gate. On the first explicit prepare-only turn, the existing small-PNG
+preflight may use up to eight serialized waves (64 files total and 16 MiB per
+invocation) when every transfer candidate, including native originals and
+selected v8 renditions, is a PNG no larger than 256 KiB. Mixed, large or
+non-PNG candidates retain the ordinary eight-file boundary, and preview, apply
+and recover retain their current behavior. A budget hold leaves completed
+uploads acknowledged without granting retirement. Repeat preparation explicitly,
+then obtain a successful preview. Apply requires the
+exact preview plan and repeats archive restoration, scientific comparison,
 original-media challenges, and current owner/checkpoint checks.
 
 The supported scope is an ingested, locally cancelled, engine-completed

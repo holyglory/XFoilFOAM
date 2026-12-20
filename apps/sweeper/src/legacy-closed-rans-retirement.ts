@@ -171,7 +171,7 @@ export async function retireLegacyClosedRansJob(db: DB, job: string, options: Op
     const prepared = await prepareWorkerRetirementDualMedia(db,job,{rows:prior.media,
       files:proof.inventory.mediaFiles,points:proof.points,signal,prior:authorization?.originalMedia,
       selectedPrior:authorization?.selectedMedia,aggregate:legacyMediaAggregate(mediaAuthority),
-      legacyNativeAuthority:mediaAuthority,allowSmallPngWaves:false,
+      legacyNativeAuthority:mediaAuthority,allowSmallPngWaves:action === "prepare" && !authorization,
       ...(action === "prepare" && !authorization ? {transfer:{mediaRoot:options.volume}} : {})});
     const originalMedia = prepared.originalMedia;
     await owner(db,job,prior,signal);

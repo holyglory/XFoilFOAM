@@ -1756,9 +1756,12 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
   }
 },180000);
 
-it.each([{count:2,staleMirror:false,dual:false},{count:8,staleMirror:false,dual:false},{count:8,staleMirror:true,dual:false},
-  {count:8,staleMirror:false,dual:true}])(
-"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual)", async ({count,staleMirror,dual}) => {
+it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
+  {count:8,staleMirror:false,dual:false,selectedMissing:false},
+  {count:8,staleMirror:true,dual:false,selectedMissing:false},
+  {count:8,staleMirror:false,dual:true,selectedMissing:false},
+  {count:8,staleMirror:false,dual:true,selectedMissing:true}])(
+"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual, selected missing $selectedMissing)", async ({count,staleMirror,dual,selectedMissing}) => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
   const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
   const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
@@ -1921,7 +1924,7 @@ it.each([{count:2,staleMirror:false,dual:false},{count:8,staleMirror:false,dual:
           sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${p.attempt},${`jobs/${job}/${image.path}`},
           'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${p.remote.manifestSha256},${scale})`);
     }
-    if (dual) {
+    if (dual && !selectedMissing) {
       const {workerOriginalMediaSource,putWorkerOriginalMediaCustody} = await import("../src/original-media-custody-client");
       const selectedRows = await db.execute<{id:string}>(sql`SELECT id FROM result_media
         WHERE storage_key LIKE ${`jobs/${job}/%/evidence/scaled_media/default_v1_zoom2/v8/%`} ORDER BY id`);
@@ -1942,11 +1945,11 @@ it.each([{count:2,staleMirror:false,dual:false},{count:8,staleMirror:false,dual:
       const sourceId = (await db.execute<{id:string}>(sql`SELECT id FROM result_media
         WHERE storage_key=${`jobs/${job}/${missing.path}`}`))[0]?.id;
       const missingReceipt = sourceId ? receipts.get(sourceId) : undefined;
-      if (!sourceId || !missingReceipt) throw Error("Missing dual selected custody fixture");
-      receipts.delete(sourceId);
+      if (!sourceId || (!selectedMissing && !missingReceipt)) throw Error("Missing dual selected custody fixture");
+      if (!selectedMissing) receipts.delete(sourceId);
       await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/409/);
       expect(await snapshot()).toEqual(original);
-      receipts.set(sourceId,missingReceipt);
+      if (!selectedMissing) receipts.set(sourceId,missingReceipt!);
     }
     for (const [bad,restore] of [
       ...(count===8 ? [
@@ -1981,10 +1984,15 @@ it.each([{count:2,staleMirror:false,dual:false},{count:8,staleMirror:false,dual:
     expect(await retireNextWorkerJob(db,opts.signal,volume)).toBeNull();
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/409/);
     expect(await snapshot()).toEqual(original);
-    for (let turn=0;turn<count;turn++) {
-      const preparation = retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"});
-      if (turn<count-1) await expect(preparation).rejects.toThrow(/transfer budget/);
-      else expect(await preparation).toMatchObject({status:"prepared",originals:count*8});
+    const preparation = retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"});
+    if (selectedMissing) {
+      await expect(preparation).rejects.toThrow(/transfer budget/);
+      expect(cloud.state.uploads).toBe(64);
+      expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"})).toMatchObject({
+        status:"prepared",originals:count*8,
+      });
+    } else {
+      expect(await preparation).toMatchObject({status:"prepared",originals:count*8});
     }
     expect(cloud.state.uploads).toBe(count*8 + (dual ? 16 : 0));
     expect(await snapshot()).toEqual(original);
