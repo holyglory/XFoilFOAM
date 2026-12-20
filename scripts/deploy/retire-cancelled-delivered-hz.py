@@ -2511,6 +2511,45 @@ def compare_diagnostic(job, hub, worker, query):
             "mismatchCount": len(mismatches), "mismatches": mismatches[:DIAGNOSTIC_MAX_ANGLES]}
 
 
+def hub_scope_diagnostic(query, job, signature, *, allow_unstaged_diagnostics=False):
+    # Counts and existing authority predicates only. Never return report bodies,
+    # payloads, errors, object paths, or credentials in operator diagnostics.
+    qualified = diagnostics_sql([[job, signature]], True,
+                                allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+    sql = f"""WITH chosen(id,signature) AS {selection([[job, signature]])}
+        SELECT jsonb_build_object('kind','hub-readback','counts',jsonb_build_object(
+          'completedCases',j.completed_cases,
+          'resultAttempts',(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=c.id OR a.engine_job_id=c.id::text),
+          'results',(SELECT count(*) FROM results r WHERE r.sim_job_id=c.id OR r.engine_job_id=c.id::text),
+          'diagnosticReceipts',(SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=c.id),
+          'evidenceReceipts',(SELECT count(*) FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=c.id),
+          'reports',(SELECT count(*) FROM progressive_remote_reports r WHERE r.sim_job_id=c.id),
+          'sourceCopies',(SELECT count(*) FROM progressive_remote_report_sources s WHERE s.sim_job_id=c.id),
+          'verifiedCopyMembers',(SELECT count(*) FROM progressive_remote_report_sources s
+            JOIN progressive_remote_reports r ON (r.sim_job_id,r.sequence)=(s.sim_job_id,s.sequence)
+            JOIN progressive_report_archive_bundles b ON b.id=r.archive_bundle_id AND b.sim_job_id=c.id
+              AND b.source_kind='remote' AND b.verified_at IS NOT NULL AND b.compression='gzip' AND b.archive_format='jsonl'
+            JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=c.id
+              AND m.sequence=r.sequence AND m.content_signature=r.content_signature
+              AND m.source_kind='remote' AND m.member_kind='report'
+            WHERE s.sim_job_id=c.id AND r.archived_at IS NOT NULL
+              AND r.report->>'executionId'=c.id::text AND r.report->>'assignmentSignature'=c.signature)),
+          'scope',jsonb_build_object('v1Overlap',({v1_overlap_sql()}) IS TRUE,
+                                    'disjoint',({disjoint_diagnostics_sql()}) IS TRUE))::text
+        FROM chosen c JOIN sim_jobs j ON j.id=c.id"""
+    try:
+        rows = query(sql)
+        if not rows:
+            return {"kind": "hub-readback", "missingJob": True}
+        detail = json.loads(rows[0])
+        # Reuse the authoritative query instead of maintaining an approximate
+        # second definition of an admissible diagnostic copy or receipt.
+        detail["counts"]["qualifiedDiagnostics"] = int(query("SELECT count(*) FROM (" + qualified + ") proof")[0])
+        return detail
+    except (ValueError, KeyError, TypeError, IndexError):
+        return {"kind": "hub-readback", "queryError": "bounded-read-failed"}
+
+
 def worker_scope_diagnostic(query, job, signature, expected=None):
     short = lambda expr: f"CASE WHEN {expr} IS NULL THEN NULL ELSE left({expr},12)||'...'||right({expr},12) END"
     sql = f"""WITH chosen(id,signature) AS {selection([[job, signature]])}
@@ -4419,6 +4458,9 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False,
     try:
         tx, = query("SELECT txid_current()::text")
         ready, held = snapshot(query, pairs, True, allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+        diagnostics = {job: hub_scope_diagnostic(query, job, signature,
+            allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+            for job, signature in pairs if held.get(job) == "hub-archives"}
         cloud = cloud_check(ready) if ready else {}
         terminal_cloud = {}
         for job, checked in cloud.items():
@@ -4437,7 +4479,7 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False,
                 del ready[job]
         selected = [p for p in pairs if p[0] in ready]
         if not selected:
-            return {"ok": {}, "held": held}
+            return {"ok": {}, "held": held, **({"diagnostics": diagnostics} if diagnostics else {})}
         require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost hub ownership")
         args = [selected, ready, cloud, terminal_cloud, plans, allow_interrupted, terminal_failed,
                 None, allow_unstaged_diagnostics]
@@ -4449,6 +4491,8 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False,
         require(set(out["ok"]).isdisjoint(out["held"]) and
                 set(out["ok"]) | set(out["held"]) == set(ready), "incomplete confirmation")
         out["held"].update(held)
+        if diagnostics:
+            out.setdefault("diagnostics", {}).update(diagnostics)
         out["objects"] = sum(cloud[j]["checked"] for j in out["ok"])
         if terminal_failed:
             out["terminalReportObjects"] = sum(terminal_cloud[j]["checked"] for j in out["ok"])

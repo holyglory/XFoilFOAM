@@ -9097,6 +9097,39 @@ def test_cancelled_v1_multiple_catalogs_keep_copy_authority_guards(cancelled_mul
                 peer["module"]["compare"](job, peer["hub"][job], ready[job], query)
 
 
+@pytest.mark.parametrize("fault", ["missing-member", "unverified", "completed-count"])
+def test_cancelled_v1_multiple_catalogs_hub_holds_report_bounded_counts(cancelled_multiple_catalog_contract, fault):
+    peer = cancelled_multiple_catalog_contract
+    m, job = peer["module"], peer["data"]["job"]
+    seq = peer["data"]["reports"][-1]["sequence"]
+    with _cancelled_diagnostic_transaction(peer, True) as query:
+        before = m["hub_scope_diagnostic"](query, job, peer["pairs"][0][1])
+    assert before["scope"] == {"v1Overlap": True, "disjoint": False}
+    assert before["counts"]["qualifiedDiagnostics"] == before["counts"]["completedCases"] == 8
+    assert before["counts"]["sourceCopies"] == before["counts"]["verifiedCopyMembers"]
+    if fault == "missing-member":
+        change = f"DELETE FROM progressive_report_archive_members WHERE sequence={seq}"
+    elif fault == "unverified":
+        change = f"ALTER TABLE progressive_report_archive_bundles ALTER COLUMN verified_at DROP NOT NULL; UPDATE progressive_report_archive_bundles SET verified_at=NULL WHERE last_sequence={seq}"
+    else:
+        change = "UPDATE sim_jobs SET completed_cases=9"
+    with _cancelled_diagnostic_transaction(peer, True, change) as query:
+        # No worker transport can run when the Hub's own inventory is held.
+        result = m["inspect_group"](query, peer["pairs"], None, "# no worker transport")
+    assert result["ok"] == {} and result["held"] == {job: "hub-archives"}
+    detail = result["diagnostics"][job]
+    assert detail["kind"] == "hub-readback"
+    if fault == "completed-count":
+        assert detail["counts"]["completedCases"] == 9 and detail["counts"]["qualifiedDiagnostics"] == 0
+        assert detail["scope"] == {"v1Overlap": False, "disjoint": False}
+    else:
+        assert detail["counts"]["sourceCopies"] > detail["counts"]["verifiedCopyMembers"]
+        assert detail["counts"]["qualifiedDiagnostics"] == 0
+    serialized = json.dumps(detail)
+    assert len(serialized) < 2048 and "isolated material-domain rejection" not in serialized
+    assert "reportBody" not in serialized and "evidencePayload" not in serialized and "objectKey" not in serialized
+
+
 def test_cancelled_v1_single_catalog_still_holds_unstaged_infrastructure_copies(obsolete_attempt_database):
     with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
             version=2, failureKind="infrastructure", noHubAttempts=True,
