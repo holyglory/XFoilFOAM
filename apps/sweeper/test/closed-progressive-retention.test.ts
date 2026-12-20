@@ -1819,7 +1819,9 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
       (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r) AS results,
       (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c) AS classifications`);
     const preservedScience = await scientificRows();
-    if (count === 2) {
+    {
+      // Exercise the same atomic rollback and recovery with both the original
+      // accepted records and the eight paired needs_urans classifications.
       let transactions = 0;
       const crashDb = new Proxy(db,{get(target,key) {
         if (key !== "transaction") return Reflect.get(target,key);
@@ -1837,9 +1839,16 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
         .rejects.toThrow("interrupted after native unlink");
       expect(existsSync(join(volume,"jobs",job))).toBe(false);
       expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized",originalStrip:{report:old}}});
+      if (count === 8) {
+        const reads = archiveReads;
+        await db.execute(sql`UPDATE result_classifications SET state='accepted'`);
+        await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan}))
+          .rejects.toThrow(/authority changed/);
+        expect(archiveReads).toBe(reads);
+        expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized"}});
+        await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);
+      }
       expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan})).toMatchObject({status:"removed",plan:preview.plan});
-    } else {
-      expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"apply",plan:preview.plan})).toMatchObject({status:"removed",plan:preview.plan});
     }
     const removed = await snapshot() as {at:string;report:Record<string,unknown>};
     expect(removed.at).toBe(original.at);
