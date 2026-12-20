@@ -47,10 +47,12 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
-beforeEach(() => settlementHooks.settle.mockResolvedValue({
-  kind: "waiting",
-  reason: "test fixture",
-}));
+beforeEach(() => {
+  settlementHooks.settle.mockResolvedValue({
+    kind: "waiting",
+    reason: "test fixture",
+  });
+});
 
 it("preserves report-only backpressure and raises drain pressure for overdue or numerous terminal jobs", () => {
   expect(
@@ -344,10 +346,6 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     complete: number; retry: number; gaps: number; cancelled: number; waiting: number;
   } }>(resolve => { releaseSettlement = resolve; });
   const settlementBegun = new Promise<void>(resolve => { settlementStarted = resolve; });
-  settlementHooks.settle.mockImplementation(async () => {
-    settlementStarted();
-    return settlementPending;
-  });
   const owner = new AbortController();
   await classificationClient.db.transaction(async transaction => {
     const db = transaction as unknown as DB;
@@ -427,7 +425,13 @@ it("applies a fresh same-campaign report while terminal settlement is still held
       return { executionId, solverId, promiseId, report };
     };
 
-    await makeExecution("ingesting", "completed");
+    const terminal = await makeExecution("ingesting", "completed");
+    settlementHooks.settle.mockImplementation(async (_db, executionId) => {
+      if (String(executionId) !== terminal.executionId)
+        return { kind: "waiting", reason: "unscoped test callback" };
+      settlementStarted();
+      return settlementPending;
+    });
     const runningJobs: Array<Awaited<ReturnType<typeof makeExecution>>> = [];
     for (let index = 0; index < 7; index += 1)
       runningJobs.push(await makeExecution("running", "running"));
@@ -438,6 +442,8 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     await settlementBegun;
     const settlementCallsBeforeLane = settlementHooks.settle.mock.calls.length;
     expect(settlementCallsBeforeLane).toBeGreaterThan(0);
+    expect(settlementHooks.settle.mock.calls.map(call => String(call[1])))
+      .toEqual([terminal.executionId]);
     expect(vi.getTimerCount()).toBe(1);
     for (const running of runningJobs)
       await storeProgressiveRemoteReport(db, {
@@ -465,6 +471,19 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     expect(new Set(receipts.map(receipt => String(receipt.sim_job_id))).size).toBe(6);
     expect(receipts.every(receipt => Number(receipt.sequence) === 1)).toBe(true);
     expect(settlementHooks.settle).toHaveBeenCalledTimes(settlementCallsBeforeLane);
+    for (let attempt = 0; attempt < 500 && vi.getTimerCount() === 0; attempt += 1)
+      await new Promise<void>(resolve => setImmediate(resolve));
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    for (let attempt = 0; attempt < 500 && appliedCount < 7; attempt += 1) {
+      const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
+        FROM progressive_remote_progress_receipts
+        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
+      appliedCount = Number(receipt?.count ?? 0);
+      if (appliedCount < 7) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect(appliedCount).toBe(7);
 
     releaseSettlement({ kind: "settled", counts: { complete: 0, retry: 0, gaps: 0, cancelled: 0, waiting: 0 } });
     const receipt = await reconciliation;
