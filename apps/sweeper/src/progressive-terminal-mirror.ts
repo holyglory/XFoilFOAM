@@ -300,7 +300,12 @@ function startScan(
 type Scan = ReturnType<typeof startScan>;
 const scans = new WeakMap<DB, Scan>();
 const namedScans = new WeakMap<DB, Map<string, Scan>>();
-const pending = new WeakSet<DB>();
+// Both loops poll every five seconds. A slower verification can otherwise
+// reacquire the single flight before a blocked replacement gets a turn.
+type MirrorLane = "background" | "intake";
+const pending = new WeakMap<DB, { lane?: MirrorLane; next?: MirrorLane }>();
+const handoffs = new WeakMap<DB, { lane: MirrorLane; until: number }>();
+const HANDOFF_MS = 10_000;
 function isUnstartedReport(
   value: unknown,
   signature: unknown,
@@ -792,12 +797,32 @@ async function reconcileTerminalMirror(
 export async function reconcileTerminalProgressiveMirror(
   ...args: Parameters<typeof reconcileTerminalMirror>
 ) {
-  const [db] = args;
-  if (pending.has(db)) return { outcome: "busy" } as const;
-  pending.add(db);
+  const [db, options] = args;
+  const lane: MirrorLane | undefined = options?.promiseId
+    ? options.bounded ? "intake" : undefined // Explicit maintenance never queues a turn.
+    : "background";
+  const owner = pending.get(db);
+  if (owner) {
+    if (lane && owner.lane && owner.lane !== lane) {
+      owner.next = lane;
+      if (lane === "intake") return { outcome: "busy", retryNextPass: true } as const;
+    }
+    return { outcome: "busy" } as const;
+  }
+  const turn = handoffs.get(db);
+  if (turn && lane && turn.lane !== lane && performance.now() < turn.until)
+    return lane === "intake"
+      ? { outcome: "busy", retryNextPass: true } as const
+      : { outcome: "busy" } as const;
+  handoffs.delete(db);
+  const current: { lane?: MirrorLane; next?: MirrorLane } = { lane };
+  pending.set(db, current);
   try {
     return await reconcileTerminalMirror(...args);
   } finally {
     pending.delete(db);
+    // Reserve only after actual contention. No waiters or deferred operations
+    // survive cancellation, and a missing peer cannot extend its own turn.
+    if (current.next) handoffs.set(db, { lane: current.next, until: performance.now() + HANDOFF_MS });
   }
 }
