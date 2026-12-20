@@ -20276,14 +20276,14 @@ describe("subsonic through precise priority", () => {
     return connection ? read(connection) : completionQuery(read);
   }
 
-  async function steadySpareScope(options: { processes?: number; badCoordinate?: boolean } = {}) {
+  async function steadySpareScope(options: { processes?: number; badCoordinate?: boolean; angles?: number[] } = {}) {
     let schedulingProfileId: string | undefined;
     if (options.processes !== undefined) {
       const [profile] = await db.execute(sql`INSERT INTO scheduling_profiles(slug,name,solver_processes)
         VALUES(${`${PREFIX}-steady-spare-${randomUUID()}`},'explicit steady spare fixture',${options.processes}) RETURNING id`);
       schedulingProfileId = String(profile.id);
     }
-    const prior = await scope(true, [-2, 0, 2], 1, 0.1, schedulingProfileId);
+    const prior = await scope(true, options.angles ?? [-2, 0, 2], 1, 0.1, schedulingProfileId);
     const rows = await storedState(prior.campaignId);
     const low = rows.filter(row => (row.physical as AnalysisPhysical).derived.mach! < 1);
     const ordinary = String(low[0]!.target_id);
@@ -20346,8 +20346,8 @@ describe("subsonic through precise priority", () => {
     });
   }
 
-  it("steady spare prefers fitting genuine steady launches, retains every other ordinary turn and rolls back admission", async () => {
-    const fixture = await steadySpareScope();
+  it.each([1, 3])("steady spare prefers fitting genuine steady launches, retains every other ordinary turn and rolls back admission (%s angles)", async angleCount => {
+    const fixture = await steadySpareScope({ angles: Array.from({ length: angleCount }, (_, index) => index) });
     const sealed = await storedState(fixture.campaignId);
     for (const free of [1, 2]) for (const family of ["simpleFoam", "rhoSimpleFoam"]) {
       const fitting = fixture.works.find(work => work.target_id !== fixture.ordinary && work.family === family)!;
@@ -20374,7 +20374,7 @@ describe("subsonic through precise priority", () => {
         expect(steady.request.solver).toMatchObject({ flow_solver_family: family, force_transient: false, warm_start: true });
         expect(steady.request.resources).toMatchObject({ case_concurrency: 1, case_solver_budget_seconds: 43200 });
         expect(steady.request.resources?.solver_processes).toBeUndefined();
-        expect(steady.scope.units).toHaveLength(3);
+        expect(steady.scope.units).toHaveLength(angleCount);
         expect((await claim(connection)).scope.targetId).toBe(fixture.ordinary);
         expect(await connection.execute(sql`SELECT unit.id FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
           JOIN polar_analysis_targets target ON target.id=work.target_id WHERE work.generation_id=${fixture.generationId}::uuid

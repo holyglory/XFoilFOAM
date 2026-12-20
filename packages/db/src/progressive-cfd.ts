@@ -833,6 +833,7 @@ export async function claimProgressiveCfdUnit(
         const family = (winner.recipe.selection as { solver?: unknown } | undefined)?.solver;
         const spareSlots = spareHint && winner.spare_scope === true && winner.attempts === 0 && winner.active_seconds === 0
           && winner.recovery_plan_id === null && winner.recovery_parent_job_id === null
+          && winner.publication_recovery !== true
           && winner.retry_after === null && winner.source_snapshot?.engine != null && winner.source_snapshot.scheduling != null
           && winner.source_snapshot.scheduling.solverProcesses == null
           && ["pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"].includes(String(family))
@@ -872,7 +873,7 @@ export async function claimProgressiveCfdUnit(
             JOIN polar_analysis_targets target ON target.id=work.target_id
             ${spareSlots !== null ? sql`JOIN progressive_generations generation ON generation.id=work.generation_id
               JOIN simulation_preset_revisions revision ON revision.id=scope.revision_id` : sql``}
-            WHERE cardinality(scope.angles) BETWEEN 2 AND ${COMPLETION_GRID_LIMIT}
+            WHERE cardinality(scope.angles) BETWEEN ${spareSlots !== null ? 1 : 2} AND ${COMPLETION_GRID_LIMIT}
               AND target.mach >= 0 AND target.mach < 1
           `);
           const spareCandidates = new Set(spareSlots === null ? [] : summaries.filter(row => row.spare_recipe != null
@@ -921,7 +922,8 @@ export async function claimProgressiveCfdUnit(
                     AND target.mach >= 0 AND target.mach < 1 AND unit.purpose='precise'
                     AND NOT ${pendingBudgetExtension} AND NOT ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit")}
                     AND NOT ${measuredSteady}
-                    ${spareCandidate ? sql`AND unit.attempts=0 AND unit.active_seconds=0 AND ${recoveryParent} IS NULL` : sql``}
+                    ${spareCandidate ? sql`AND unit.attempts=0 AND unit.active_seconds=0
+                      AND ${recoveryParent} IS NULL AND NOT ${publicationRecovery}` : sql``}
                     AND unit.retry_after IS NOT DISTINCT FROM
                       (SELECT retry_after FROM progressive_cfd_units WHERE id=${winner.id}::uuid)
                   ORDER BY unit.ordinal LIMIT ${COMPLETION_GRID_LIMIT + 1}
