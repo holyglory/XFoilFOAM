@@ -765,7 +765,7 @@ export async function acknowledgeProgressiveCfdExecutionStop(
     await connection.execute(sql`
       INSERT INTO progressive_cfd_execution_stops(sim_job_id, engine_job_id, epoch_id, proof, proof_signature, observed_at)
       VALUES (${input.simJobId}, ${input.proof.job_id}, ${epoch.id}, ${canonicalAnalysisJson(input.proof)}::jsonb,
-        ${analysisContentHash(input.proof)}, ${new Date(input.proof.observed_at).toISOString()}::timestamptz)
+        ${analysisContentHash(input.proof)}, ${input.proof.observed_at}::timestamptz)
     `);
     return { epochId: String(epoch.id), replayed: false };
   });

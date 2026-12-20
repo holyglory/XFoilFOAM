@@ -1429,6 +1429,20 @@ pending import conflicts refuse inspection. Existing stopped-storage ownership
 rules still govern admission; later owners and published selections are never
 updated by this operation.
 
+The stop writer stores the signed `stopProof.observed_at` text directly as a
+PostgreSQL `timestamptz`; it must not pass through JavaScript `Date`, which
+would discard sub-millisecond digits. Existing rows written by the old writer
+may use the narrowly versioned `legacy-js-date-ms-v1` projection: after the
+dispatch, stop proof and exact final signed report have authenticated, inspection
+and admission accept the stored value only when it equals
+`date_trunc('milliseconds', signed stopProof.observed_at)`. The signed proof
+must contain four to six fractional digits for this legacy branch. This is a
+deterministic historical projection, not a tolerance. In every case the
+acknowledgement must be greater than or equal to the original signed
+`observed_at` at PostgreSQL microsecond precision, and must be no later than the
+current clock; comparing it only with a projected row is invalid. Stop rows are
+immutable, so new writes preserve full precision without a schema migration.
+
 Save exactly the returned `manifest` as the apply manifest, including its
 `dryRun.inspectedAt` and `dryRun.manifestSignature`, and inspect the selection
 before applying:

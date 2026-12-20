@@ -289,7 +289,7 @@ export async function verifyProgressivePolarImport(
               producer_stopped: true,
               namespace_verified: true,
               remaining: [],
-              observed_at: new Date().toISOString(),
+              observed_at: "2026-11-23T02:14:16.894424Z",
               error: null,
               fence: "terminal_result",
             },
