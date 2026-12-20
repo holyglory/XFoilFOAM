@@ -66,6 +66,42 @@ pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-ap
 pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts --legacy-rans-recover UUID PLAN
 ```
 
+For a manually reviewed legacy cohort, use the exact-list commands as a
+two-step operator action. The scope file is canonical JSON with this shape:
+
+```json
+{"version":1,"kind":"legacy-rans-exact-list-scope","jobs":["UUID-1","UUID-2"]}
+```
+
+The ordered list must contain one through eight distinct UUIDs. Compute its
+SHA-256 over that canonical JSON and run preparation with the pinned hash:
+
+```sh
+pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts \
+  --legacy-rans-list-prepare SCOPE.json SCOPE_SHA256 > PREPARED.json
+```
+
+Preparation calls the existing `--legacy-rans-prepare-preview` operation once
+per UUID, in file order, with one job active at a time. Every item must return
+a fresh planned receipt. The output contains the full preview identity and a
+per-job timing summary. Review the output and its `reviewSha256`, then apply
+only that exact artifact:
+
+```sh
+pnpm --filter @aerodb/sweeper exec tsx src/retire-worker-job.ts \
+  --legacy-rans-list-apply PREPARED.json SCOPE_SHA256 REVIEW_SHA256
+```
+
+Apply verifies the ordered scope, each prepared plan and the reviewed hash
+before it starts. It then invokes the existing single-job apply operation one
+at a time. Each job independently repeats current ownership, challenge,
+archive, media and fence checks. A held, missing, changed, non-cancelled or
+uncertain job stops the list and leaves that job in place. Earlier successful
+jobs retain their independent receipts. There is no discovery, daemon, native
+multi-job packet, automatic retry or automatic recovery. Preparation never
+creates retirement authorization. The existing single-job commands retain
+their behavior.
+
 Preview performs no uploads or local writes. Preparation is optional when every
 original already has custody. It uses the existing create-only original-media
 upload gate. On the first explicit prepare-only turn, the existing small-PNG
