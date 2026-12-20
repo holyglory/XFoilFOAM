@@ -130,7 +130,7 @@ import { verifyProgressiveAcceptedArchiveReplay } from "./progressive-accepted-a
 import { verifyProgressiveRemoteReportInventory } from "./progressive-remote-inventory-fixture";
 import { verifyProgressiveRemoteStart } from "./progressive-remote-start-fixture";
 import { verifyRegisteredPreciseCompletion, verifyRegisteredShortWork } from "./registered-short-work-window-fixture";
-import { registeredTargetedShortWorkScenarios, verifyRegisteredTargetedShortWorkOnly } from "./registered-targeted-short-work-only-fixture";
+import { registeredTargetedShortWorkScenarios, reportClaimPlan, verifyRegisteredTargetedShortWorkOnly } from "./registered-targeted-short-work-only-fixture";
 import { verifyHistoricalWorkerCutover } from "./progressive-historical-cutover-fixture";
 import { periodicPoint } from "../test-support/periodic-urans-point";
 import { verifyProgressiveWorkerJobMirror } from "./progressive-worker-job-fixture";
@@ -20204,6 +20204,7 @@ describe("subsonic through precise priority", () => {
           const query = new PgDialect().sqlToQuery(statement).sql;
           if (!plans.includes("selection") && (query.includes("AS all_stage3") || query.includes("selected AS MATERIALIZED"))) {
             const [explain] = await current.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`);
+            reportClaimPlan(query.includes("AS all_stage3") ? "fast-campaign" : "fast-selection", explain!);
             const visit = (node: Record<string, unknown>) => {
               if (Number(node["Actual Loops"]) > 0) {
                 if (node["Relation Name"] === "progressive_cfd_units")
@@ -20266,6 +20267,7 @@ describe("subsonic through precise priority", () => {
         WHERE pass.campaign_id=${fixture.campaignId}::uuid LIMIT 1`;
       expect(await connection.execute(read)).toEqual([{ quota: 2, high: false, fast_complete: false, stage: 2 }]);
       const [explained] = await connection.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${read}`);
+      reportClaimPlan("fast-frontier", explained!);
       const inspect = (node: Record<string, unknown>) => {
         if (Number(node["Actual Loops"]) > 0) {
           expect(Number(node["Temp Written Blocks"])).toBe(0);
