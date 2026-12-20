@@ -153,6 +153,18 @@ export function ownerBridge(captured, historical, current) {
   return hash(canonical(originals));
 }
 
+/** Reconstruct the original whole-job digest using its recorded hash context.
+ * This is a comparison value, not a claim about today's executing runtime.
+ * Fresh historical/current runtime fingerprints remain separate proofs. */
+export async function verifyCapturedOwner(db, input, captured, reader, deps) {
+  const original = semanticOwner(captured);
+  need(input.role === captured.role && input.scopeSha256 === captured.scopeSha256);
+  const reconstructed = await reader.inspectOwner(db,
+    { ...input, nodeRuntimeSha256: captured.nodeRuntimeSha256 }, deps);
+  need(reconstructed.ownerSha256 === captured.ownerSha256
+    && canonical(semanticOwner(reconstructed)) === canonical(original));
+}
+
 export function validateDocument(doc, expectedSha) {
   need(exact(doc, ("schemaVersion purpose hubInstanceId scope binding pins objects verification readers owners operator " +
     "authorizesCleanup authorizesPublication authorizesReplay").split(" ")));

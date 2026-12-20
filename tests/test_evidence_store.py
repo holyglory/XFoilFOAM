@@ -2629,7 +2629,8 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
                     # The synthetic test child emits only exception class and
                     # fixed code locations, never exception/request/SQL text.
                     diagnostic = self.process.stderr.read(8192).decode()
-                    raise AssertionError((error.phase, error.reason, diagnostic)) from None
+                    error.add_note(diagnostic)
+                    raise
                 if message["op"] == "close":
                     d.host.finish(self.process, self.deadline); self.completed = True
                 return value

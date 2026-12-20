@@ -272,8 +272,10 @@ def owner_request(d, context, terminal, hub):
         "terminal": base64.b64encode(terminal).decode(), "terminalSha256": sha(terminal), "hubInstanceId": hub}
 
 
-def inspect_pair(d, peers, request):
-    pairs = [peer.ask({"op": "inspect-both", **request}) for peer in peers]
+def inspect_pair(d, peers, request, captured):
+    d.require(type(captured) is list and len(captured) == len(peers) == 2)
+    pairs = [peer.ask({"op": "inspect-both", **request, "capturedOwner": original})
+        for peer, original in zip(peers, captured)]
     groups = {name: [pair[name] for pair in pairs] for name in ("historical", "current")}
     pins = {"scopeSha256": request["scopeSha256"]}
     for pair in groups.values():
@@ -333,13 +335,13 @@ def acknowledgement_flow(d, current_package, servers, history, node_sources, con
             with d.phase("historical-reader", "integrity"):
                 loaded = peer.ask({"op": "reader-load", "sources": node_sources[role]})
                 d.require(loaded["loaded"] is True and re.fullmatch(r"[a-f0-9]{64}", loaded["runtimeSha256"]))
-        before = inspect_pair(d, peers, req)
+        before = inspect_pair(d, peers, req, context["capture"]["ownerBefore"])
         with native_review(d, package, servers, context, before["current"]) as source:
             initial_source = source
         # All HZ native/deployment locks above are RELEASED during bulk GCS IO.
         with d.endpoint("cloud", package, servers, d.host.Deadline()) as cloud:
             verified = cloud.ask({"op": "ack-verify", "scope": req["scope"], "scopeSha256": req["scopeSha256"], "context": context})
-        after = inspect_pair(d, peers, req)
+        after = inspect_pair(d, peers, req, verified["capture"]["ownerBefore"])
         d.require(after == before)
         bridge = peers[1].ask({"op": "owner-bridge", "groups": {"captured": verified["capture"]["ownerBefore"], **after},
             "terminal": req["terminal"], "terminalSha256": req["terminalSha256"]})

@@ -65,7 +65,7 @@ REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency
     "owner-reclaim-claim", "owner-report-conflict", "owner-upload-claim", "owner-points", "owner-point-coverage",
     "owner-point-signatures", "owner-unpaired", "owner-pair", "owner-cloud-binding", "owner-lock-row", "owner-changed",
     "reader-integrity", "reader-import-refused", "reader-dependency-mismatch", "reader-compile-failed",
-    "current-reader-failed", "historical-reader-failed", "owner-response-invalid"))
+    "current-reader-failed", "historical-reader-failed", "owner-response-invalid", "owner-original-identity"))
 
 
 class OperatorFailure(ValueError):
@@ -995,6 +995,7 @@ try {
    const paired=await db.transaction(async tx=>{
     reason='current-reader-failed';const current=await owner.inspectOwner(tx,input,deps);
     reason='historical-reader-failed';const previous=await historicalProof(tx,input);
+    reason='owner-original-identity';await catalogue.verifyCapturedOwner(tx,input,request.capturedOwner,historyOwner,historical.deps);
     return {current,historical:previous};
    },{accessMode:'read only',isolationLevel:'repeatable read'});
    reason='owner-response-invalid';await frames.send(paired,boot.maxFrame);

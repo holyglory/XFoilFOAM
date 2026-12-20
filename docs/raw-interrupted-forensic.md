@@ -374,6 +374,12 @@ unreported ownership must agree exactly. Captured, fresh historical and fresh
 current fingerprints remain separate anchors. Node deployments may differ;
 native engine identity, stopped namespace, submission records and source bytes
 must still equal the capture. Engine/source drift requires separate review.
+The historical reader also reconstructs the complete original job-owner digest
+with the captured hash context and requires exact equality. This comparison
+does not claim the old runtime is executing: both fresh runtime proofs are
+recorded independently. New or changed job metadata cannot hide behind a
+control-plane fingerprint change. Private frames retain their existing byte,
+depth and 65,536-node structural limits; oversized requests fail closed.
 
 An old manually completed v2 restore is provenance, not authority to insert a
 row. Both codec implementations freshly verify the capture seal, proof and

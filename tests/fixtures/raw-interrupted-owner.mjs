@@ -269,6 +269,21 @@ try {
   assert.throws(() => compareOwners(foreignCampaign, peers[1].proof));
   assert.throws(() => compareOwners({ ...peers[0].proof, campaignOwner: peers[1].proof.campaignOwner }, peers[1].proof));
   if (input.acknowledgement || input.persistent) {
+    for (const peer of peers) {
+      const freshInput = { ...peer.request, nodeRuntimeSha256: "f".repeat(64) };
+      const changedRuntime = await inspectOwner(peer.db, freshInput, deps);
+      assert.notEqual(changedRuntime.ownerSha256, peer.proof.ownerSha256);
+      await custody.verifyCapturedOwner(peer.db, freshInput, peer.proof, { inspectOwner }, deps);
+      const [original] = await peer.db.execute(sql`SELECT request_payload FROM sim_jobs`);
+      try {
+        // This extra immutable job fact is deliberately outside semanticOwner.
+        // Changing the runtime must not conceal its change on either side.
+        await peer.db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload || '{"testOwnerMetadata":"changed"}'::jsonb`);
+        await assert.rejects(custody.verifyCapturedOwner(peer.db, freshInput, peer.proof, { inspectOwner }, deps));
+      } finally {
+        await peer.db.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify(original.request_payload)}::jsonb`);
+      }
+    }
     const originals = peers.map(peer => peer.proof);
     assert.match(custody.ownerBridge(originals, originals, originals), /^[a-f0-9]{64}$/);
     for (const role of [0, 1]) {
