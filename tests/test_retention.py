@@ -12790,6 +12790,7 @@ def test_fast_v2_guard_projection_preserves_rules_old_new_documents_and_frozen_r
     job, attempt = p["jobs"][0], p["attempts"][0]
     unrelated_result, unrelated_attempt = str(uuid.uuid4()), str(uuid.uuid4())
     bulk = 6 * 1024 * 1024
+    bulk_expression = "(SELECT string_agg(md5(n::text),'') FROM generate_series(1,196608) n)"
 
     # 0266 must leave the existing frozen-row trigger as the authority for
     # report identity changes while the disposal guard is still empty.  LIKE
@@ -12835,7 +12836,7 @@ def test_fast_v2_guard_projection_preserves_rules_old_new_documents_and_frozen_r
       INSERT INTO {hub}.result_attempts
         (id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status,evidence_payload)
       SELECT '{unrelated_attempt}','{unrelated_result}',airfoil_id,bc_id,99,NULL,'unrelated-engine',
-        'failed',jsonb_build_object('bulk',repeat('x',{bulk}))
+        'failed',jsonb_build_object('bulk',{bulk_expression})
       FROM {hub}.results WHERE id='{unrelated_result}';""")
     assert int(sql(f"SELECT pg_column_size(evidence_payload) FROM {hub}.result_attempts "
                    f"WHERE id='{unrelated_attempt}'")) >= bulk
