@@ -244,6 +244,7 @@ async function runProgressiveBaselineWork(
             const count = await requeueExpiredProgressiveDeliveries(db);
             if (count) report({ component: "progressive-expired-evidence-retry", requeued: count });
           }
+          scheduleMaintenance();
           continue;
         }
         if (!settings?.enabled || signal.aborted) continue;

@@ -198,8 +198,59 @@ it("keeps retained evidence classification on the maintenance cadence", async ()
   expect(mocks.expiredDeliveries).toHaveBeenCalledWith(db);
   expect(reports.filter(receipt => "error" in receipt)).toEqual([]);
 
+  // Remote mode stays idle in the foreground lane but keeps the same
+  // maintenance cadence for expired delivery pages.
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(mocks.expiredDeliveries).toHaveBeenCalledTimes(2);
+
   owner.abort();
   await running;
+});
+
+it("keeps remote expiry cadence after a notification wake without duplicating timers", async () => {
+  vi.useFakeTimers();
+  mocks.spent.mockResolvedValue({ settled: 0, busy: false });
+  mocks.reconcileScope.mockResolvedValue(null);
+  mocks.initialize.mockResolvedValue(0);
+  mocks.reuse.mockResolvedValue(0);
+  mocks.unbound.mockResolvedValue({ retried: 0, gaps: 0 });
+  mocks.inactive.mockResolvedValue(0);
+  mocks.terminal.mockResolvedValue(0);
+  mocks.diagnosticReviews.mockResolvedValue({ inspected: 0, inserted: 0, deferred: 0, stale: 0 });
+  mocks.stages.mockResolvedValue({ admitted: 0, closed: 0, waiting: 0, campaignsCompleted: 0 });
+  const dialect = new PgDialect();
+  const db = {
+    execute: vi.fn(async (query: SQL) =>
+      dialect.sqlToQuery(query).sql.includes("FROM sweeper_state")
+        ? [{ enabled: false, remote: true }]
+        : []),
+  } as unknown as DB;
+  let notify!: () => void;
+  const unlisten = vi.fn(async () => {});
+  const channel = {
+    listen: vi.fn(async (_name: string, callback: () => void) => {
+      notify = callback;
+      return { unlisten };
+    }),
+  } as unknown as Pick<Sql, "listen">;
+  const owner = new AbortController();
+  const running = runProgressiveBaselineService(db, channel, {} as never, owner.signal);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.expiredDeliveries).toHaveBeenCalledOnce();
+    notify();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.expiredDeliveries).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(mocks.expiredDeliveries).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.expiredDeliveries).toHaveBeenCalledTimes(2);
+  } finally {
+    owner.abort();
+    await running;
+  }
+  expect(unlisten).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it.each([false, true])("continues committed spent pages through contention and a slow recovery (remote=%s)", async (remote) => {
