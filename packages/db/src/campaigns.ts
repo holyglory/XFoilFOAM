@@ -7,7 +7,10 @@
 // generated in TS via @aerodb/core expandAngleGrid (never SQL generate_series).
 
 import { createHash } from "node:crypto";
-import { progressiveCampaignActiveStageSql } from "./progressive-execution-policy";
+import {
+  progressiveCampaignActiveStageSql,
+  progressiveFastPassPolicySql,
+} from "./progressive-execution-policy";
 
 import {
   AUTO_PRECALC_CONTINUATION_BUDGET_S,
@@ -2190,7 +2193,32 @@ export interface CampaignProgressiveSnapshot {
 async function campaignProgressiveSnapshot(
   db: DbTx,
   campaignId: string,
+  conditions: ProgressiveConditionCoverageRow[],
 ): Promise<CampaignProgressiveSnapshot> {
+  // Use the very same read as the condition counters. In particular a dirty
+  // page cannot become clean between reading the denominator and the credits.
+  // The legacy snapshot below intentionally follows just its active generation.
+  if (conditions.some((row) => row.managed)) {
+    const [stage] = await asDb(db).execute(sql`
+      SELECT ${progressiveCampaignActiveStageSql(sql`${campaignId}::uuid`, sql`NULL::int`)} AS stage
+    `);
+    const sum = (field: keyof Omit<ProgressiveConditionCoverageRow, "condition_id" | "managed">) =>
+      conditions.reduce((total, row) => total + Number(row[field]), 0);
+    const requestedPoints = sum("requested");
+    return {
+      requestedPoints,
+      preliminaryPoints: sum("linked_points"),
+      cfdEvidencePoints: sum("evidence_units"),
+      activeJobs: await campaignActiveJobCount(asDb(db), campaignId),
+      stage: stage?.stage === 1 || stage?.stage === 2 || stage?.stage === 3 ? stage.stage : null,
+      openPoints: {
+        neuralfoil: sum("neuralfoil_open"),
+        fast: requestedPoints - sum("fast_complete"),
+        precise: requestedPoints - sum("precise_complete"),
+      },
+      gapPoints: sum("gap_points"),
+    };
+  }
   const [row] = (await asDb(db).execute(sql`
     WITH current_generation AS MATERIALIZED (
       SELECT generation.id, generation.epoch_id, generation.stage
@@ -8154,8 +8182,10 @@ export async function campaignSummary(
     campaignId,
   );
   const progress = await campaignProgressSnapshot(db, campaignId);
-  const progressivePromise = campaignProgressiveSnapshot(db, campaignId);
-  const totals = progress.totals;
+  const progressivePromise = campaignProgressiveSnapshot(db, campaignId, progress.progressiveConditionRows);
+  const totals = progress.progressiveConditionRows.some((row) => row.managed)
+    ? { ...progress.totals, remaining: progress.totals.requested - progress.totals.solved }
+    : progress.totals;
   const progressiveRemoteSolved = progress.progressiveConditionRows.reduce(
     (sum, condition) => sum + Number(condition.remote_precise_complete),
     0,
@@ -8247,9 +8277,6 @@ export async function campaignSummary(
       AND cc.generation = ${campaign.currentConditionGeneration}
     ORDER BY cc.ord ASC
   `) as unknown as Promise<Array<Record<string, unknown>>>;
-  const progressiveConditionRowsPromise = progress.progressiveOverlayUsed
-    ? Promise.resolve(progress.progressiveConditionRows)
-    : campaignProgressiveConditionRows(db, campaignId);
   const laneRowsPromise = db.execute(sql`
     SELECT lane.objective, lane.state, count(*)::int AS n
     FROM sim_campaign_lanes lane
@@ -8267,7 +8294,6 @@ export async function campaignSummary(
     scopeRows,
     lifecycleRows,
     conditionRows,
-    progressiveConditionRows,
     laneRows,
     progressive,
   ] = await Promise.all([
@@ -8277,7 +8303,6 @@ export async function campaignSummary(
     scopeRowsPromise,
     lifecycleRowsPromise,
     conditionRowsPromise,
-    progressiveConditionRowsPromise,
     laneRowsPromise,
     progressivePromise,
   ]);
@@ -8301,7 +8326,7 @@ export async function campaignSummary(
     });
   }
   const progressiveByCondition = new Map<string, ProgressiveCoverageCell>();
-  for (const row of progressiveConditionRows) {
+  for (const row of progress.progressiveConditionRows) {
     progressiveByCondition.set(String(row.condition_id), {
       requested: Number(row.requested),
       preliminary: Number(row.preliminary),
@@ -8460,6 +8485,7 @@ function progressiveCoverageTotals(
 interface ProgressiveCoverageRow {
   airfoil_id: string;
   condition_id: string;
+  managed: boolean;
   requested: number;
   preliminary: number;
   cfd_evidence: number;
@@ -8470,7 +8496,13 @@ interface ProgressiveCoverageRow {
 type ProgressiveConditionCoverageRow = Omit<
   ProgressiveCoverageRow,
   "airfoil_id"
-> & { remote_precise_complete: number };
+> & {
+  remote_precise_complete: number;
+  evidence_units: number;
+  linked_points: number;
+  neuralfoil_open: number;
+  gap_points: number;
+};
 
 function campaignProgressiveSelectedUnitCtes(
   campaignId: string,
@@ -8478,7 +8510,8 @@ function campaignProgressiveSelectedUnitCtes(
 ) {
   return sql`
     WITH current_generations AS MATERIALIZED (
-      SELECT generation.id, generation.epoch_id, generation.created_at,
+      SELECT generation.id, generation.epoch_id, generation.created_at, generation.stage,
+             ${progressiveFastPassPolicySql()} AS managed,
              campaign.current_condition_generation
       FROM progressive_generations generation
       JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
@@ -8488,9 +8521,11 @@ function campaignProgressiveSelectedUnitCtes(
         AND generation.plan_revision_id = campaign.current_plan_revision_id
         AND generation.status IN ('active', 'complete', 'attention')
     ), target_cells AS MATERIALIZED (
-      SELECT DISTINCT ON (condition.id, target.airfoil_id)
+      -- Every adopted generation owns a separate sealed grid. Preserve the
+      -- latest-cell convention for other campaigns and benchmark generations.
+      SELECT DISTINCT ON (condition.id, target.airfoil_id, CASE WHEN generation.managed THEN generation.id END)
         target.id AS target_id, target.airfoil_id, generation.id AS generation_id,
-        generation.epoch_id,
+        generation.epoch_id, generation.managed, generation.stage, target.mach,
         condition.id AS condition_id,
         cardinality(scope.angles)::int AS requested
       FROM current_generations generation
@@ -8503,7 +8538,8 @@ function campaignProgressiveSelectedUnitCtes(
        AND condition.simulation_preset_revision_id = scope.revision_id
        AND condition.status IN ('active', 'kept')
       WHERE ${targetFilter}
-      ORDER BY condition.id, target.airfoil_id, generation.created_at DESC, generation.id DESC
+      ORDER BY condition.id, target.airfoil_id, CASE WHEN generation.managed THEN generation.id END,
+        generation.created_at DESC, generation.id DESC
     ), selected_precise_units AS MATERIALIZED (
       SELECT target_cells.target_id, target_cells.generation_id, unit.id,
         bool_or(EXISTS (
@@ -8518,8 +8554,30 @@ function campaignProgressiveSelectedUnitCtes(
       JOIN progressive_cfd_units unit ON unit.work_id = work.id
       JOIN progressive_generation_targets scope
         ON scope.generation_id = work.generation_id AND scope.target_id = work.target_id
-      JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id
+      -- A successor may own a verified point through an exact adoption
+      -- instead of a new solve. Only follow the pinned source in that case.
+      LEFT JOIN progressive_cfd_evidence_reuses reuse
+        ON target_cells.managed AND reuse.successor_unit_id = unit.id
+      JOIN LATERAL (
+        SELECT direct.token, direct.sim_job_id
+        FROM progressive_cfd_attempts direct
+        WHERE reuse.successor_unit_id IS NULL AND direct.unit_id = unit.id
+          AND (NOT target_cells.managed OR (direct.outcome = 'complete' AND direct.finished_at IS NOT NULL))
+        UNION ALL
+        SELECT prior.token, prior.sim_job_id
+        FROM progressive_cfd_attempts prior
+        JOIN progressive_cfd_units source ON source.id = prior.unit_id AND source.aoa_deg = unit.aoa_deg
+        JOIN progressive_work original ON original.id = source.work_id AND original.stage = 3
+          AND original.target_id = work.target_id AND original.generation_id = reuse.source_generation_id
+        JOIN progressive_generations origin ON origin.id = original.generation_id
+          AND origin.campaign_id = ${campaignId} AND origin.epoch_id = target_cells.epoch_id
+          AND NOT origin.benchmark_only AND origin.retained_benchmark_campaign_id IS NULL
+        WHERE prior.token = reuse.source_attempt_token AND prior.execution_recipe_id = reuse.source_execution_recipe_id
+          AND prior.outcome <> 'running' AND prior.finished_at IS NOT NULL
+      ) attempt ON true
       JOIN progressive_cfd_evidence evidence ON evidence.attempt_token = attempt.token
+        AND (reuse.successor_unit_id IS NULL OR (evidence.result_attempt_id = reuse.source_result_attempt_id
+          AND evidence.evidence_signature = reuse.source_evidence_signature))
       JOIN result_attempts raw ON raw.id = evidence.result_attempt_id
       JOIN results result
         ON result.id = raw.result_id AND result.current_result_attempt_id = raw.id
@@ -8538,6 +8596,19 @@ function campaignProgressiveSelectedUnitCtes(
         AND classification.state = 'accepted'
         AND (raw.regime = 'rans' OR raw.evidence_payload->>'fidelity' = 'urans_full')
         AND COALESCE(review.verdict, 'waive') NOT IN ('exclude', 'defer')
+        AND (NOT target_cells.managed OR (
+          unit.purpose = 'precise' AND raw.aoa_deg = unit.aoa_deg
+          AND raw.airfoil_id = target_cells.airfoil_id AND raw.sim_job_id = attempt.sim_job_id
+          AND raw.source = 'solved' AND result.status = 'done'
+          AND result.sim_job_id = raw.sim_job_id AND result.airfoil_id = raw.airfoil_id
+          AND result.aoa_deg = raw.aoa_deg AND result.simulation_preset_revision_id = raw.simulation_preset_revision_id
+          AND (raw.regime = 'urans' OR (raw.regime = 'rans' AND raw.converged
+            AND raw.stalled IS NOT TRUE AND raw.unsteady IS NOT TRUE))
+          AND classification.superseded_by_result_id IS NULL
+          AND EXISTS (SELECT FROM progressive_cfd_execution_stops stopped
+            WHERE stopped.sim_job_id = attempt.sim_job_id AND stopped.engine_job_id = raw.engine_job_id
+              AND stopped.epoch_id = target_cells.epoch_id)
+        ))
       GROUP BY target_cells.target_id, target_cells.generation_id, unit.id
     )
   `;
@@ -8585,7 +8656,8 @@ function campaignProgressiveCoverageCtes(
       GROUP BY target_cells.target_id, target_cells.generation_id
     ), evidence_stats AS MATERIALIZED (
       SELECT target_cells.target_id, target_cells.generation_id,
-        count(DISTINCT evidence.result_attempt_id)::int AS cfd_evidence
+        count(DISTINCT evidence.result_attempt_id)::int AS cfd_evidence,
+        count(DISTINCT unit.id)::int AS evidence_units
       FROM progressive_cfd_evidence evidence
       JOIN progressive_cfd_attempts attempt
         ON attempt.token = evidence.attempt_token
@@ -8599,6 +8671,7 @@ function campaignProgressiveCoverageCtes(
     ), progressive_stats AS MATERIALIZED (
       SELECT target_scope.target_id, target_scope.generation_id,
         coalesce(evidence_stats.cfd_evidence, 0)::int AS cfd_evidence,
+        coalesce(evidence_stats.evidence_units, 0)::int AS evidence_units,
         coalesce(completed_unit_stats.fast_complete, 0)::int AS fast_complete,
         coalesce(completed_unit_stats.precise_complete, 0)::int AS precise_complete,
         coalesce(completed_unit_stats.remote_precise_complete, 0)::int AS remote_precise_complete
@@ -8611,10 +8684,16 @@ function campaignProgressiveCoverageCtes(
        AND completed_unit_stats.generation_id = target_scope.generation_id
     ), coverage AS MATERIALIZED (
       SELECT target_cells.airfoil_id, target_cells.condition_id,
-        target_cells.requested,
+        target_cells.requested, target_cells.managed,
         CASE WHEN prediction.id IS NULL THEN 0 ELSE target_cells.requested END AS preliminary,
+        CASE WHEN linked.id IS NULL THEN 0 ELSE target_cells.requested END AS linked_points,
+        CASE WHEN baseline.state IN ('complete', 'gap') THEN 0 ELSE target_cells.requested END AS neuralfoil_open,
+        CASE WHEN baseline.state = 'gap' OR fast.state = 'gap' OR precise.state = 'gap'
+          THEN target_cells.requested ELSE 0 END AS gap_points,
+        progressive_stats.evidence_units,
         coalesce(progressive_stats.cfd_evidence, 0)::int AS cfd_evidence,
-        coalesce(progressive_stats.fast_complete, 0)::int AS fast_complete,
+        CASE WHEN target_cells.managed THEN coalesce(page.credited, 0)
+          ELSE coalesce(progressive_stats.fast_complete, 0) END::int AS fast_complete,
         coalesce(progressive_stats.precise_complete, 0)::int AS precise_complete,
         coalesce(progressive_stats.remote_precise_complete, 0)::int AS remote_precise_complete
       FROM target_cells
@@ -8628,6 +8707,22 @@ function campaignProgressiveCoverageCtes(
       LEFT JOIN progressive_stats
         ON progressive_stats.target_id = target_cells.target_id
        AND progressive_stats.generation_id = target_cells.generation_id
+      LEFT JOIN progressive_work baseline ON target_cells.managed AND baseline.stage = 1
+        AND baseline.generation_id = target_cells.generation_id AND baseline.target_id = target_cells.target_id
+      LEFT JOIN progressive_prediction_links link ON link.work_id = baseline.id
+      LEFT JOIN neuralfoil_predictions linked ON linked.id = link.prediction_id AND linked.epoch_id = target_cells.epoch_id
+      LEFT JOIN progressive_work precise ON target_cells.managed AND precise.stage = 3
+        AND precise.generation_id = target_cells.generation_id AND precise.target_id = target_cells.target_id
+      LEFT JOIN progressive_work fast ON target_cells.managed AND fast.stage = 2
+        AND fast.generation_id = target_cells.generation_id AND fast.target_id = target_cells.target_id
+      -- Only the planner authenticates FAST originals. A completed unit by
+      -- itself is never credit, even when the polar was closed before adoption.
+      LEFT JOIN progressive_fast_pass_targets page ON page.work_id = fast.id
+        AND page.campaign_id = ${campaignId} AND page.generation_id = target_cells.generation_id
+        AND page.target_id = target_cells.target_id AND page.required = target_cells.requested
+        AND target_cells.mach >= 0 AND page.high = (target_cells.mach >= 1)
+        AND NOT page.dirty AND page.checked_at IS NOT NULL AND target_cells.stage >= 2
+        AND page.credited BETWEEN 0 AND progressive_stats.fast_complete
     )
   `;
 }
@@ -8639,9 +8734,12 @@ async function campaignProgressiveCoverageRows(
 ): Promise<ProgressiveCoverageRow[]> {
   return (await asDb(db).execute(sql`
     ${campaignProgressiveCoverageCtes(campaignId, targetFilter)}
-    SELECT airfoil_id, condition_id, requested, preliminary,
-      cfd_evidence, fast_complete, precise_complete
+    SELECT airfoil_id, condition_id, bool_or(managed) AS managed,
+      sum(requested)::int AS requested, sum(preliminary)::int AS preliminary,
+      sum(cfd_evidence)::int AS cfd_evidence, sum(fast_complete)::int AS fast_complete,
+      sum(precise_complete)::int AS precise_complete
     FROM coverage
+    GROUP BY airfoil_id, condition_id
   `)) as unknown as ProgressiveCoverageRow[];
 }
 
@@ -8651,7 +8749,11 @@ async function campaignProgressiveConditionRows(
 ): Promise<ProgressiveConditionCoverageRow[]> {
   return (await asDb(db).execute(sql`
     ${campaignProgressiveCoverageCtes(campaignId)}
-    SELECT condition_id,
+    SELECT condition_id, bool_or(managed) AS managed,
+      sum(linked_points)::int AS linked_points,
+      sum(evidence_units)::int AS evidence_units,
+      sum(neuralfoil_open)::int AS neuralfoil_open,
+      sum(gap_points)::int AS gap_points,
       sum(requested)::int AS requested,
       sum(preliminary)::int AS preliminary,
       sum(cfd_evidence)::int AS cfd_evidence,
@@ -8770,8 +8872,11 @@ export async function campaignAirfoilRows(
     )})`,
   );
   const progressiveByCell = new Map<string, ProgressiveCoverageCell>();
+  const managedCells = new Set<string>();
   for (const row of progressiveRows) {
-    progressiveByCell.set(`${row.airfoil_id}:${row.condition_id}`, {
+    const key = `${row.airfoil_id}:${row.condition_id}`;
+    if (row.managed) managedCells.add(key);
+    progressiveByCell.set(key, {
       requested: Number(row.requested),
       preliminary: Number(row.preliminary),
       cfdEvidence: Number(row.cfd_evidence),
@@ -8795,6 +8900,7 @@ export async function campaignAirfoilRows(
   const byAirfoil = new Map<string, CampaignAirfoilRow["perCondition"]>();
   for (const row of progressRows) {
     const key = `${row.airfoilId}:${row.conditionId}`;
+    if (managedCells.has(key)) continue;
     legacyCells.add(key);
     const bucket = byAirfoil.get(row.airfoilId) ?? [];
     const review = reviewByCell.get(key) ?? {

@@ -20332,6 +20332,90 @@ describe("subsonic through precise priority", () => {
       return { refresh, ready };
     }
 
+    it("counts only clean archived FAST angles across the summary, condition and airfoil during expansion", async () => {
+      const fixture = await scope(true, [-5, 0, 7, 15, 20]);
+      const { campaignId } = fixture;
+      expect(await initializeProgressiveCfdWork(db, campaignId)).toBe(6);
+      const lease = (await claimCfd())!;
+      const finished = await finish(lease, true);
+      expect(finished.settlement).toMatchObject({ complete: 1 });
+      const legacy = await campaignSummary(db, campaignId);
+      expect(legacy.conditions.find(row => row.revisionId === lease.revisionId)?.progressive?.fastComplete).toBe(1);
+      expect(legacy.progressive.openPoints.fast).toBe(15);
+
+      const { refresh } = await adoptPasses(fixture);
+      const check = async (credit: number, grids = 1) => {
+        const summary = await campaignSummary(db, campaignId);
+        const requested = grids * 15;
+        expect(summary.progressive).toMatchObject({
+          requestedPoints: requested, cfdEvidencePoints: 1,
+          openPoints: { fast: requested - credit, precise: requested },
+        });
+        const low = summary.conditions.find(row => row.revisionId === lease.revisionId)!;
+        expect(low.progressive).toMatchObject({
+          requested: grids * 5, fastComplete: credit, preciseComplete: 0, cfdEvidence: 1,
+        });
+        const page = await campaignAirfoilRows(db, campaignId);
+        const cell = page.items.find(row => row.airfoilId === originalId)!.perCondition.find(row => row.conditionId === low.id)!;
+        expect(cell.progressive).toEqual(low.progressive);
+        expect(cell).toMatchObject({ requested: grids * 5, solved: 0, remaining: grids * 5 });
+      };
+      await check(0); // Missing page, despite legacy completion.
+      await refresh();
+      await check(0); // Stopped and accepted, still missing the archive.
+      await archiveFastPoint(finished.evidenceId);
+      await refresh();
+      await check(1);
+      await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty = true, ready_ids = '{}'
+        WHERE work_id = ${lease.workId}::uuid AND credited = 1`);
+      await check(0); // Even a retained nonzero count on a dirty page is unusable.
+      await refresh();
+      const expansion = await materializeProgressiveCampaignScope(db, campaignId, undefined, "admin-stage-one");
+      expect(expansion!.id).not.toBe(fixture.generationId);
+      await check(1, 2); // The next generation has neither units nor pages.
+      await db.execute(sql`UPDATE progressive_generations SET status = 'cancelled' WHERE id = ${expansion!.id}::uuid`);
+      await check(1);
+      await db.execute(sql`UPDATE result_classifications SET state = 'needs_urans'
+        WHERE result_attempt_id = ${finished.evidenceId}::uuid`);
+      await check(0);
+      await refresh();
+      await check(0);
+    }, 120_000);
+
+    it("keeps precise gaps and unselected or reviewed points open while preserving credit independent of FAST", async () => {
+      const fixture = await scope(true);
+      const { campaignId } = fixture;
+      const low = await precise(fixture);
+      const finished = await finish(low, true);
+      expect(finished.settlement).toMatchObject({ complete: 1 });
+      await adoptPasses(fixture);
+      await db.execute(sql`UPDATE progressive_work SET state = 'gap'
+        WHERE generation_id = ${fixture.generationId}::uuid AND stage = 3 AND target_id <> ${low.targetId}`);
+      const check = async (selected: number) => {
+        const summary = await campaignSummary(db, campaignId);
+        expect(summary.progressive.openPoints).toMatchObject({ fast: 3, precise: 3 - selected });
+        expect(summary.totals).toMatchObject({ requested: 3, solved: selected, remaining: 3 - selected });
+        const condition = summary.conditions.find(row => row.revisionId === low.revisionId)!;
+        expect(condition.progressive).toMatchObject({ requested: 1, fastComplete: 0, preciseComplete: selected });
+        const page = await campaignAirfoilRows(db, campaignId);
+        const cell = page.items.find(row => row.airfoilId === originalId)!.perCondition.find(row => row.conditionId === condition.id)!;
+        expect(cell.progressive).toEqual(condition.progressive);
+        expect(cell).toMatchObject({ requested: 1, solved: selected, remaining: 1 - selected });
+        for (const list of [listCampaignsFast, listCampaigns]) {
+          const campaigns = await list(db, { statuses: ["active"], limit: 100 });
+          expect(campaigns.items.find(row => row.id === campaignId)?.totals)
+            .toMatchObject({ requested: 3, solved: selected, remaining: 3 - selected });
+        }
+      };
+      await check(0);
+      const [point] = await db.execute(sql`UPDATE results r SET current_result_attempt_id = a.id
+        FROM result_attempts a WHERE a.id = ${finished.evidenceId}::uuid AND r.id = a.result_id RETURNING r.id`);
+      await check(1);
+      await db.execute(sql`INSERT INTO result_review_verdicts (result_id, verdict, reviewer)
+        VALUES (${point.id}, 'exclude', 'fast-pass-admin-coverage')`);
+      await check(0);
+    }, 120_000);
+
     it("chooses interior thirds in degrees and exhausts sparse, uneven and failed grids", async () => {
       const { initialEvenFastAnchors, nextFastPassAngle } = await import("../src/progressive-fast-pass-planner");
       const grid = Array.from({ length: 26 }, (_, i) => i - 5);
