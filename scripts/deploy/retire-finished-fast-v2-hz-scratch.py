@@ -1716,6 +1716,150 @@ def _active_fence(query, role, plan, ids):
     return _fence_receipt(query, role, plan, ids) == ['true', 'true']
 
 
+def _owned_reference_holds(query, ids, reference_holds):
+    """Keep only reference holds with a row outside the retained ownership graph.
+
+    Migration 0264 deliberately reports counts, so it cannot tell an existing
+    retained-to-retained edge from a new consumer of a retained identity.  The
+    four relationships below are the only reviewed false-positive shapes for
+    this benchmark.  Every source and target is checked against the exact
+    proof scope; brokered uploads additionally have to preserve their result,
+    attempt, promise and solver ownership.  The database guard function and
+    its installed trigger coverage remain independent prerequisites.
+    """
+    known = {
+        'progressive_generations.plan_revision_id',
+        'results.current_result_attempt_id',
+        'solver_evidence_archives.blob_id',
+        'sync_brokered_evidence_uploads.canonical_artifact_id',
+    }
+    if not reference_holds:
+        return {}
+    if not set(reference_holds).issubset(known):
+        # A newly introduced consumer has no reviewed ownership rule.
+        return reference_holds
+    document = canonical(ids).replace("'", "''")
+    holds = canonical(reference_holds).replace("'", "''")
+    raw, = query(f"""WITH
+plans AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'plans') value
+), generations AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'generations') value
+), jobs AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'jobs') value
+), attempts AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'resultAttempts') value
+), retained_results AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'results') value
+), archives AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'evidenceArchives') value
+), blobs AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'evidenceBlobs') value
+), artifacts AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'evidenceArtifacts') value
+), promises AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'promises') value
+), edges(hold_key,source_id,target_id,safe,details) AS MATERIALIZED (
+  SELECT 'progressive_generations.plan_revision_id', source.id::text, target.id::text,
+    (retained_source.id IS NOT NULL
+      AND source.campaign_id IS NULL
+      AND source.retained_benchmark_campaign_id='{CAMPAIGN}'::uuid
+      AND source.benchmark_only AND source.stage=2
+      AND source.status IN ('attention','complete')),
+    jsonb_build_object('sourceInRetained',retained_source.id IS NOT NULL,
+      'targetInRetained',true,'campaignId',source.campaign_id,
+      'retainedBenchmarkCampaignId',source.retained_benchmark_campaign_id,
+      'stage',source.stage,'status',source.status)
+  FROM plans target
+  CROSS JOIN LATERAL (
+    SELECT g.* FROM progressive_generations g WHERE g.plan_revision_id=target.id
+  ) source
+  LEFT JOIN generations retained_source ON retained_source.id=source.id
+  UNION ALL
+  SELECT 'results.current_result_attempt_id', source.id::text, target.id::text,
+    (retained_source.id IS NOT NULL AND owner.result_id=source.id),
+    jsonb_build_object('sourceInRetained',retained_source.id IS NOT NULL,
+      'targetInRetained',true,'resultSimJobId',source.sim_job_id,
+      'attemptSimJobId',owner.sim_job_id,'currentAttemptId',target.id)
+  FROM attempts target
+  CROSS JOIN LATERAL (
+    SELECT r.* FROM results r WHERE r.current_result_attempt_id=target.id
+  ) source
+  LEFT JOIN retained_results retained_source ON retained_source.id=source.id
+  LEFT JOIN result_attempts owner ON owner.id=target.id
+  UNION ALL
+  SELECT 'solver_evidence_archives.blob_id', source.id::text, target.id::text,
+    (retained_source.id IS NOT NULL AND retained_result.id IS NOT NULL
+      AND retained_attempt.id IS NOT NULL AND retained_artifact.id IS NOT NULL
+      AND source.state='current' AND owner_attempt.result_id=source.result_id
+      AND owner_artifact.result_id=source.result_id
+      AND owner_artifact.result_attempt_id=source.result_attempt_id),
+    jsonb_build_object('sourceInRetained',retained_source.id IS NOT NULL,
+      'targetInRetained',true,'resultId',source.result_id,
+      'resultAttemptId',source.result_attempt_id,'state',source.state)
+  FROM blobs target
+  CROSS JOIN LATERAL (
+    SELECT a.* FROM solver_evidence_archives a WHERE a.blob_id=target.id
+  ) source
+  LEFT JOIN archives retained_source ON retained_source.id=source.id
+  LEFT JOIN retained_results retained_result ON retained_result.id=source.result_id
+  LEFT JOIN attempts retained_attempt ON retained_attempt.id=source.result_attempt_id
+  LEFT JOIN artifacts retained_artifact ON retained_artifact.id=source.source_artifact_id
+  LEFT JOIN result_attempts owner_attempt ON owner_attempt.id=source.result_attempt_id
+  LEFT JOIN solver_evidence_artifacts owner_artifact ON owner_artifact.id=source.source_artifact_id
+  UNION ALL
+  SELECT 'sync_brokered_evidence_uploads.canonical_artifact_id', source.id::text, target.id::text,
+    (source.state='bound' AND source.bound_at IS NOT NULL AND source.revoked_at IS NULL
+      AND retained_result.id IS NOT NULL AND retained_attempt.id IS NOT NULL
+      AND retained_job.id IS NOT NULL AND retained_promise.id IS NOT NULL
+      AND artifact_row.result_id=source.canonical_result_id
+      AND artifact_row.result_attempt_id=source.canonical_result_attempt_id
+      AND owner_attempt.result_id=source.canonical_result_id
+      AND promise_row.registered_solver_id=source.solver_id),
+    jsonb_build_object('sourceInRetained',false,'targetInRetained',true,
+      'state',source.state,'canonicalResultId',source.canonical_result_id,
+      'canonicalAttemptId',source.canonical_result_attempt_id,
+      'artifactResultId',artifact_row.result_id,
+      'artifactAttemptId',artifact_row.result_attempt_id,
+      'engineJobId',source.engine_job_id,'promiseId',source.promise_id,
+      'sameSolver',promise_row.registered_solver_id=source.solver_id)
+  FROM artifacts target
+  CROSS JOIN LATERAL (
+    SELECT u.* FROM sync_brokered_evidence_uploads u
+    WHERE u.canonical_artifact_id=target.id
+  ) source
+  LEFT JOIN solver_evidence_artifacts artifact_row ON artifact_row.id=target.id
+  LEFT JOIN retained_results retained_result ON retained_result.id=source.canonical_result_id
+  LEFT JOIN attempts retained_attempt ON retained_attempt.id=source.canonical_result_attempt_id
+  LEFT JOIN jobs retained_job ON retained_job.id::text=source.engine_job_id
+  LEFT JOIN promises retained_promise ON retained_promise.id=source.promise_id
+  LEFT JOIN sync_sweep_promises promise_row ON promise_row.id=source.promise_id
+  LEFT JOIN result_attempts owner_attempt ON owner_attempt.id=source.canonical_result_attempt_id
+), requested AS MATERIALIZED (
+  SELECT jsonb_object_keys('{holds}'::jsonb) AS hold_key
+), unresolved AS (
+  SELECT requested.hold_key,
+    CASE WHEN NOT EXISTS (
+      SELECT FROM edges e WHERE e.hold_key=requested.hold_key
+    ) THEN jsonb_build_array(jsonb_build_object('reason','reference-hold-not-classified'))
+    ELSE jsonb_build_array(jsonb_build_object(
+      'reason','ownership-or-reference-mismatch',
+      'edge',(SELECT jsonb_build_object('sourceId',e.source_id,'targetId',e.target_id,
+        'details',e.details) FROM edges e
+        WHERE e.hold_key=requested.hold_key AND e.safe IS NOT TRUE
+        ORDER BY e.source_id,e.target_id LIMIT 1))) END AS edges
+  FROM requested
+  WHERE NOT EXISTS (SELECT FROM edges e WHERE e.hold_key=requested.hold_key)
+     OR EXISTS (SELECT FROM edges e
+       WHERE e.hold_key=requested.hold_key AND e.safe IS NOT TRUE)
+)
+SELECT coalesce(jsonb_object_agg(hold_key,edges),'{{}}'::jsonb)::text FROM unresolved""")
+    unresolved = json.loads(raw)
+    require(type(unresolved) is dict and set(unresolved).issubset(set(reference_holds)),
+            "invalid retained reference classification")
+    return {key: reference_holds[key] for key in unresolved}
+
+
 def _guards_ready(query):
     exists, = query("SELECT (to_regprocedure('retired_fast_v2_scratch_guards_ready(text)') IS NOT NULL)::text")
     return exists == 'true' and query("SELECT retired_fast_v2_scratch_guards_ready()::text") == ['true']
@@ -1923,6 +2067,8 @@ def _hub_read(query, pairs):
         raw, = query(f"""SELECT retired_fast_v2_scratch_reference_holds('{ids}'::jsonb,proof->'retained')::text
           FROM retained_fast_v2_benchmarks WHERE original_campaign_id='{CAMPAIGN}'::uuid""")
         reference_holds = json.loads(raw)
+        if reference_holds and guards_ready:
+            reference_holds = _owned_reference_holds(query, json.loads(ids), reference_holds)
     if failed or reference_holds or any(row['hold_reason'] and row['id'] != HELD_JOB for row in scope):
         reason = 'hub-safety-hold:' + ','.join(failed or sorted(reference_holds) or ['changed-owner-or-extra-results'])
         for row in scope:

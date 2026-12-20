@@ -12381,6 +12381,7 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     attempts = [str(uuid.uuid4()) for _ in range(54)]
     results = [str(uuid.uuid4()) for _ in range(51)]
     artifacts = [str(uuid.uuid4()) for _ in range(54)]
+    uploads = [str(uuid.uuid4()) for _ in range(51)]
     archives = [str(uuid.uuid4()) for _ in range(51)]
     blobs = [str(uuid.uuid4()) for _ in range(51)]
     work_ids = [str(uuid.uuid4()) for _ in range(16)]
@@ -12400,7 +12401,8 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
                    {"registered_remote_solvers", "retired_fast_v2_scratch_fence", "retired_fast_v2_scratch_keys"})
     literals = ",".join("'" + name + "'" for name in names)
     tables = sql(f"SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename IN ({literals})").splitlines()
-    tables = sorted(set(tables) | {"progressive_worker_reports"})
+    tables = sorted(set(tables) | {"progressive_worker_reports", "sync_sweep_promise_points",
+                                   "sync_brokered_evidence_uploads"})
     # Even though the worker query never reads these hub tables, retain empty
     # copies to demonstrate the measured 1:0 proof and 61:0 dispatch split.
     assert {"retained_fast_v2_benchmarks", "progressive_remote_dispatches"} <= set(tables)
@@ -12500,6 +12502,17 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
             '{index + 10000:064x}',1,'AAAAAA==','{index + 10000:064x}',1,'2026-10-31');
           INSERT INTO {hub}.solver_evidence_archives(id,result_id,result_attempt_id,source_artifact_id,blob_id)
           VALUES('{archives[index]}','{result}','{attempt}','{artifacts[index]}','{blobs[index]}');""")
+            statements.append(f"""INSERT INTO {hub}.sync_brokered_evidence_uploads
+              (id,idempotency_key,promise_id,promise_point_id,solver_id,source_instance_id,
+               remote_result_id,remote_result_attempt_id,aoa_deg,engine_job_id,bucket,object_key,
+               stored_sha256,stored_byte_size,tar_sha256,tar_byte_size,manifest_sha256,manifest_byte_size,
+               zstd_level,bundled_file_count,state,generation,crc32c,verified_at,
+               canonical_result_id,canonical_result_attempt_id,canonical_artifact_id,bound_at)
+              VALUES('{uploads[index]}','{uuid.uuid4()}','{promises[index]}','{uuid.uuid4()}','{solver}',
+                'retention-fixture','{result}','{attempt}',{aoa},'{jobs[index]}','retention-fixture',
+                'fixture/{index}','{index + 10000:064x}',1,'{index + 10000:064x}',1,
+                '{index + 10000:064x}',1,3,1,'bound','{index + 1}','AAAAAA==','2026-10-31',
+                '{result}','{attempt}','{artifacts[index]}','2026-10-31');""")
     for index in range(12, 24):
         statements.append(f"""UPDATE {hub}.results SET current_result_attempt_id='{attempts[index]}'
           WHERE id='{results[index]}';""")
@@ -12534,6 +12547,16 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
           '{{}}'::jsonb,'{hub}')::text"""))
         proof['retained'].update({key: {'count': value['observed']} for key, value in baseline.items()
                                   if key != 'solver_evidence_archives.source_artifact_id'})
+        # These four rows are intentionally absent from the immutable proof's
+        # baseline.  The operator must prove their ownership row by row rather
+        # than accepting a count that happens to match this fixture.
+        for key in (
+            'progressive_generations.plan_revision_id',
+            'results.current_result_attempt_id',
+            'solver_evidence_archives.blob_id',
+            'sync_brokered_evidence_uploads.canonical_artifact_id',
+        ):
+            proof['retained'].pop(key, None)
         proof_hash = sql(f"SELECT encode(sha256(convert_to(({doc(proof)})::text,'UTF8')),'hex')")
         monkeypatch.setitem(op, "PROOF_HASH", proof_hash)
         sql(f"""INSERT INTO {hub}.retained_fast_v2_benchmarks
@@ -12625,7 +12648,7 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
         monkeypatch.setitem(op["SHARED"], "ssh", lambda *a: pytest.fail("unexpected SSH transport"))
         monkeypatch.setitem(op["SHARED"], "in_use", lambda *a: set())
         yield dict(op=op, sql=sql, hub=hub, hz=hz, pairs=pairs, scope=scope, jobs=jobs, promises=promises,
-                   results=results, attempts=attempts, artifacts=artifacts, archives=archives, blobs=blobs,
+                   results=results, attempts=attempts, artifacts=artifacts, uploads=uploads, archives=archives, blobs=blobs,
                    plan=plan, proof=proof, hash=proof_hash, volume=volume, keep=keep, active=active, events=events,
                    gcs_reads=gcs_reads, stage_checks=stage_checks,
                    pids=pids, observers=observers, solver=solver, transport=transport,
@@ -12635,6 +12658,57 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
                    held_result=held_result, held_attempt=held_attempt)
     finally:
         sql(f"SET client_min_messages=warning; DROP SCHEMA IF EXISTS {hub} CASCADE; DROP SCHEMA IF EXISTS {hz} CASCADE;")
+
+
+def test_fast_v2_reference_classifier_requires_exact_retained_ownership(fast_v2_two_host_peer):
+    import uuid
+
+    p = fast_v2_two_host_peer
+    op, sql, hub = p["op"], p["sql"], p["hub"]
+    expected = {
+        "progressive_generations.plan_revision_id",
+        "results.current_result_attempt_id",
+        "solver_evidence_archives.blob_id",
+        "sync_brokered_evidence_uploads.canonical_artifact_id",
+    }
+
+    holds = {key: {"observed": 1, "retained": 0} for key in expected}
+
+    def classify():
+        with op["database"](True) as query:
+            ids = op["_fence_scope"](query, "hub", [row["id"] for row in p["scope"]])
+            return holds, op["_owned_reference_holds"](query, ids, holds)
+
+    classified, unresolved = classify()
+    assert set(classified) == expected and unresolved == {}
+
+    external_generation = str(uuid.uuid4())
+    sql(f"""INSERT INTO {hub}.progressive_generations
+      (id,epoch_id,retained_benchmark_campaign_id,plan_revision_id,scope_key,scope_signature,
+       benchmark_only,stage,status)
+      SELECT '{external_generation}',epoch_id,'{op['CAMPAIGN']}','{p['plan']}','external-reader',
+        '{'b' * 64}',true,2,'complete'
+      FROM {hub}.progressive_generations
+      WHERE id='{op['GENERATIONS'][0]}'""")
+    try:
+        classified, unresolved = classify()
+        assert "progressive_generations.plan_revision_id" in unresolved
+        assert unresolved["progressive_generations.plan_revision_id"] == \
+            classified["progressive_generations.plan_revision_id"]
+    finally:
+        sql(f"DELETE FROM {hub}.progressive_generations WHERE id='{external_generation}'")
+
+    upload, result = p["uploads"][0], p["results"][1]
+    sql(f"UPDATE {hub}.sync_brokered_evidence_uploads SET canonical_result_id='{result}' "
+        f"WHERE id='{upload}'")
+    try:
+        classified, unresolved = classify()
+        assert "sync_brokered_evidence_uploads.canonical_artifact_id" in unresolved
+        assert unresolved["sync_brokered_evidence_uploads.canonical_artifact_id"] == \
+            classified["sync_brokered_evidence_uploads.canonical_artifact_id"]
+    finally:
+        sql(f"UPDATE {hub}.sync_brokered_evidence_uploads SET canonical_result_id='{p['results'][0]}' "
+            f"WHERE id='{upload}'")
 
 
 def _fast_v2_prepare_test_fence(p, schema):
@@ -12801,7 +12875,8 @@ def test_fast_v2_two_host_cli_preview_is_read_only_consistent_and_does_not_block
     def evidence():
         tables = ("retained_fast_v2_benchmarks", "sim_jobs", "result_attempts", "results",
                   "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs",
-                  "sync_sweep_promises", "progressive_worker_submission_intents",
+                  "sync_sweep_promises", "sync_brokered_evidence_uploads",
+                  "progressive_worker_submission_intents",
                   "sim_campaigns", "registered_remote_solvers")
         return {(schema, table): sql(f"""SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(r)
           ORDER BY to_jsonb(r)::text)::text,'UTF8')),'hex') FROM {schema}.{table} r""")
