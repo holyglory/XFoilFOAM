@@ -140,6 +140,7 @@ import {
   type ProgressiveRemoteExecutionEnvelope,
 } from "../src/progressive-remote-execution";
 import { advanceProgressiveCfdStages } from "../src/progressive-cfd-stages";
+import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
 import {
   recoverInactiveProgressiveRemoteGaps,
   recoverTerminalProgressiveNoEvidenceGaps,
@@ -21870,8 +21871,142 @@ describe("subsonic through precise priority", () => {
     const fixture = await scope(true);
     await initializeProgressiveCfdWork(db);
     const fast = (await claimCfd())!;
-    expect((await finish(fast, true)).settlement).toMatchObject({ complete: 1 });
+    const credit = (id: string) => sql`SELECT ${fastRansCreditSql()} AS credited
+      FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${id}::uuid`;
+    const check = async (connection: DB, id: string, credited: boolean) => {
+      expect(await connection.execute(credit(id))).toEqual([{ credited }]);
+    };
+    await check(db, fast.id, false);
+    const finished = await finish(fast, true);
+    expect(finished.settlement).toMatchObject({ complete: 1 });
+    await check(db, fast.id, false); // accepted, but no current archive
+    const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, finished.evidenceId));
+    const digest = analysisContentHash({ attempt: raw.id, kind: "fast-rans-credit" });
+    const identity = { bucket: "isolated-fast-rans", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
+      storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
+      crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
+      manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date() };
+    const owner = { resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
+      engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
+      solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg };
+    const [bundle] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "engine_bundle",
+      storageKey: identity.objectKey, mimeType: "application/zstd", sha256: digest, byteSize: 500 }).returning();
+    const [manifest] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "manifest",
+      storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json", sha256: identity.manifestSha256,
+      byteSize: identity.manifestByteSize }).returning();
+    const archive = await registerVerifiedBrokeredEvidenceArchive(db, { resultId: raw.resultId!, resultAttemptId: raw.id,
+      sourceArtifactId: bundle.id, manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
+      memberSet: progressiveArchiveMembers });
+    // The accepted attempt is independently classified. A display pointer is not its owner.
+    await check(db, fast.id, true);
+    const invalidate = sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=now()
+      WHERE id=${archive.archiveId}::uuid`;
+    const rejected = async (id: string, change: SQL) => completionRollback(async connection => {
+      const changed = await connection.execute(sql`${change} RETURNING 1`);
+      expect(changed).toHaveLength(1);
+      await check(connection, id, false);
+    });
+    await rejected(fast.id, invalidate);
+    await rejected(fast.id, sql`DELETE FROM solver_evidence_artifact_members WHERE archive_id=${archive.archiveId}::uuid
+      AND artifact_id=${manifest.id}::uuid`);
+    await rejected(fast.id, sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${raw.simJobId}::uuid`);
+    await rejected(fast.id, sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${raw.simJobId}::uuid`);
+    await rejected(fast.id, sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,units,0,token}',
+      to_jsonb(gen_random_uuid())) WHERE id=${raw.simJobId}::uuid`);
+    await rejected(fast.id, sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,aoa,angles}',
+      '[9]'::jsonb) WHERE id=${raw.simJobId}::uuid`);
+    await rejected(fast.id, sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{engineRequest,solver,force_transient}',
+      'true'::jsonb) WHERE id=${raw.simJobId}::uuid`);
+    await rejected(fast.id, sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL WHERE token=${fast.token}::uuid`);
+    for (const verdict of ["exclude", "defer"])
+      await rejected(fast.id, sql`INSERT INTO result_review_verdicts(result_id,verdict,reviewer)
+        VALUES (${raw.resultId}::uuid,${verdict},'isolated-coverage')`);
+    for (const state of ["needs_urans", "rejected", "superseded_by_urans"])
+      await rejected(fast.id, sql`UPDATE result_classifications SET state=${state} WHERE result_attempt_id=${raw.id}::uuid`);
+    await rejected(fast.id, sql`UPDATE result_classifications SET regime='urans' WHERE result_attempt_id=${raw.id}::uuid`);
+    await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE results SET current_result_attempt_id=${raw.id}::uuid WHERE id=${raw.resultId}::uuid`);
+      await check(connection, fast.id, true);
+      await connection.execute(sql`INSERT INTO result_classifications
+        (result_id,airfoil_id,simulation_preset_revision_id,aoa_deg,classifier_version,regime,state)
+        SELECT result_id, airfoil_id, simulation_preset_revision_id, aoa_deg, 'isolated-cohort-scheduling', regime, 'rejected'
+        FROM result_attempts WHERE id=${raw.id}::uuid`);
+      await check(connection, fast.id, false);
+    });
+    for (const change of [
+      sql`converged=false`, sql`stalled=true`, sql`unsteady=true`, sql`valid_for_polar=false`, sql`regime='urans'`,
+      sql`method_key='openfoam.urans'`, sql`source='queued'`, sql`error='failure'`,
+      sql`cd=-0.02`, sql`cl=0.3`, sql`evidence_payload=evidence_payload || '{"converged":false}'::jsonb`,
+      sql`evidence_payload=evidence_payload || '{"fidelity":"urans_precalc"}'::jsonb`,
+      sql`evidence_payload=evidence_payload || '{"evidence_artifacts":[
+        {"kind":"force_coefficients","path":"postProcessing/forceCoeffs1/0/coefficient.dat"},
+        {"kind":"force_coefficients","path":"postProcessing/forceCoeffs1/0/coefficient_1.dat"}]}'::jsonb`,
+    ]) await rejected(fast.id, sql`UPDATE result_attempts SET ${change} WHERE id=${raw.id}::uuid`);
+    for (const status of ["failed", "cancelled"]) await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE sim_jobs SET status=${status},engine_state=${status} WHERE id=${raw.simJobId}::uuid`);
+      await check(connection, fast.id, true);
+    });
+    await completionRollback(async connection => {
+      const { indexProgressiveRemoteReport, progressiveRemoteReportInventory } = await import("../src/progressive-remote-inventory");
+      const [job] = await connection.select().from(simJobs).where(eq(simJobs.id, finished.composed.jobId));
+      const solverId = randomUUID(), promiseId = randomUUID();
+      const payload = job.requestPayload as { engineRequest: typeof finished.composed.request; progressive: unknown };
+      const envelope = sealProgressiveRemoteExecution({ solverId, promiseId,
+        request: payload.engineRequest, scope: payload.progressive });
+      await connection.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget)
+        VALUES (${solverId}::uuid,${randomUUID()},'fast credit owner',1,1)`);
+      await connection.execute(sql`INSERT INTO sync_sweep_promises
+        (id,registered_solver_id,airfoil_id,simulation_preset_revision_id,aoa_count,"expiresAt")
+        VALUES (${promiseId}::uuid,${solverId}::uuid,${job.airfoilId}::uuid,${job.simulationPresetRevisionId}::uuid,
+          1,now()+interval '1 hour')`);
+      await connection.execute(sql`INSERT INTO progressive_remote_dispatches
+        (sim_job_id,solver_id,promise_id,cpu_slots,content_signature,envelope)
+        VALUES (${job.id}::uuid,${solverId}::uuid,${promiseId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+      const result = progressiveRemoteEvidenceResult(envelope);
+      const point = result.polars[0].attempts![0];
+      Object.assign(point, raw.evidencePayload);
+      delete point.case_slug;
+      const report: ProgressiveRemoteReport = { version: 1, solverId, promiseId, executionId: job.id, sequence: 1,
+        assignmentSignature: envelope.contentSignature, result, stopProof: null,
+        status: { job_id: job.id, state: "running", total_cases: 1, completed_cases: 1 } };
+      const inventory = progressiveRemoteReportInventory(report);
+      await connection.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
+        VALUES (${job.id}::uuid,1,${inventory.reportContentSignature},${JSON.stringify(report)}::jsonb)`);
+      await indexProgressiveRemoteReport(connection, { report, reportContentSignature: inventory.reportContentSignature });
+      const receipt = (storageOnly: boolean) => connection.execute(sql`INSERT INTO progressive_remote_evidence_receipts
+        (sim_job_id,sequence,point_content_signature,result_attempt_id,remote_result_id,remote_result_attempt_id,storage_only)
+        VALUES (${job.id}::uuid,1,${inventory.sources[0].point_content_signature},${raw.id}::uuid,
+          gen_random_uuid(),gen_random_uuid(),${storageOnly})`);
+      await receipt(false);
+      await check(connection, fast.id, false); // progress has not been applied
+      await connection.execute(sql`INSERT INTO progressive_remote_progress_receipts(sim_job_id,sequence,content_signature)
+        VALUES (${job.id}::uuid,1,${inventory.reportContentSignature})`);
+      await check(connection, fast.id, false); // active promise
+      await connection.execute(sql`UPDATE sync_sweep_promises SET status='fulfilled',"fulfilledAt"=now() WHERE id=${promiseId}::uuid`);
+      await check(connection, fast.id, true);
+      await connection.execute(sql`DELETE FROM progressive_remote_progress_receipts WHERE sim_job_id=${job.id}::uuid`);
+      await check(connection, fast.id, false); // the report must still be fully applied
+      await connection.execute(sql`INSERT INTO progressive_remote_progress_receipts(sim_job_id,sequence,content_signature)
+        VALUES (${job.id}::uuid,1,${inventory.reportContentSignature})`);
+      await connection.execute(sql`DELETE FROM progressive_remote_evidence_receipts WHERE result_attempt_id=${raw.id}::uuid`);
+      await check(connection, fast.id, false);
+      await receipt(true);
+      await check(connection, fast.id, false);
+    });
     await advanceProgressiveCfdStages(db);
+    await initializeProgressiveCfdWork(db);
+    const preciseLease = (await claimCfd())!;
+    expect(preciseLease).toMatchObject({ targetId: fast.targetId, stage: 3, alpha: fast.alpha });
+    expect((await finish(preciseLease, true)).settlement).toMatchObject({ complete: 1 });
+    // The high targets are still untouched. They do not veto the completed
+    // low angle, and its separate precise calculation cannot count a second time.
+    expect(await db.execute(sql`SELECT w.stage, target.mach<1 AS low, ${fastRansCreditSql("u", "w", "g")} AS credited
+      FROM progressive_cfd_units u JOIN progressive_work w ON w.id=u.work_id
+      JOIN progressive_generations g ON g.id=w.generation_id JOIN polar_analysis_targets target ON target.id=w.target_id
+      WHERE g.id=${fixture.generationId}::uuid ORDER BY target.mach,w.stage`))
+      .toEqual([{ stage: 2, low: true, credited: true }, { stage: 3, low: true, credited: false },
+        { stage: 2, low: false, credited: false }, { stage: 2, low: false, credited: false }]);
     await db.execute(sql`UPDATE progressive_generations SET status='complete' WHERE id=${fixture.generationId}`);
     const successor = await materializeProgressiveCampaignScope(
       db,
@@ -21883,6 +22018,30 @@ describe("subsonic through precise priority", () => {
     await reusePreviousBaselines(db, successor!.id, [fixture.generationId], fixture.epochId);
     await initializeProgressiveCfdWork(db);
     expect(await reuseAcceptedProgressiveCfdEvidence(db, successor!.id, [fixture.generationId], fixture.epochId)).toBeGreaterThan(0);
+    const [reuse] = await db.execute(sql`SELECT successor_unit_id FROM progressive_cfd_evidence_reuses
+      WHERE source_result_attempt_id=${raw.id}::uuid AND source_attempt_token=${fast.token}::uuid`);
+    const successorId = String(reuse.successor_unit_id);
+    await check(db, successorId, true);
+    const [explain] = await db.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+      SELECT unit.id FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id
+      WHERE work.generation_id=${successor!.id}::uuid AND ${fastRansCreditSql()}`);
+    const [plan] = explain["QUERY PLAN"] as Array<Record<string, any>>;
+    expect(plan.Plan["Actual Rows"]).toBe(1);
+    console.info("FAST RANS coverage fixture", { planningMs: plan["Planning Time"],
+      executionMs: plan["Execution Time"], hits: plan.Plan["Shared Hit Blocks"] });
+    await completionRollback(async connection => {
+      await connection.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE id=${fixture.generationId}::uuid`);
+      await check(connection, successorId, true);
+    });
+    await rejected(successorId, invalidate);
+    await rejected(successorId, sql`UPDATE progressive_cfd_evidence_reuses SET source_evidence_signature=repeat('0',64)
+      WHERE successor_unit_id=${successorId}::uuid`);
+    await rejected(successorId, sql`UPDATE progressive_cfd_evidence_reuses SET source_attempt_token=${preciseLease.token}::uuid
+      WHERE successor_unit_id=${successorId}::uuid`);
+    await rejected(successorId, sql`UPDATE progressive_cfd_evidence_reuses SET source_generation_id=${successor!.id}::uuid
+      WHERE successor_unit_id=${successorId}::uuid`);
+    await rejected(successorId, sql`DELETE FROM progressive_cfd_evidence_reuses WHERE successor_unit_id=${successorId}::uuid`);
     await db.execute(sql`DELETE FROM progressive_cfd_evidence_reuses WHERE source_generation_id=${fixture.generationId}`);
   }, 120_000);
 
