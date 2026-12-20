@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import Fastify, { type FastifyError } from "fastify";
 import multipart from "@fastify/multipart";
-import { eq, sql } from "drizzle-orm";
+import { eq, is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { expect, vi } from "vitest";
 import {
   analysisContentHash,
@@ -16,6 +17,7 @@ import {
 } from "@aerodb/db";
 import { registerSyncRoutes, type importPolarPush } from "../src/sync-routes";
 import { verifyProgressivePolarArchiveImport } from "./progressive-polar-archive-fixture";
+import { measureHistoryPush, withOffloadedReplay } from "./progressive-force-history-fixture";
 import { assembleSim } from "../src/services/sim";
 import { verifyAdoptedEvidenceAccess } from "./progressive-adopted-evidence-fixture";
 import { readProgressiveRemoteRetention } from "../../../packages/db/src/progressive-remote-retention";
@@ -78,6 +80,7 @@ export async function verifyProgressivePolarImport(
   db: DB,
   delivery: ProgressiveRemoteEvidenceDelivery,
   advisorySql: Sql,
+  historySamples?: number,
 ) {
   if (isolated.connection)
     throw new Error("Isolated API fixture is already active");
@@ -163,6 +166,25 @@ export async function verifyProgressivePolarImport(
     await db.execute(sql`UPDATE sync_sweep_promises SET source_instance_id = ${solver.instance_id},
       request_payload = coalesce(request_payload, '{}'::jsonb) || ${JSON.stringify({ solverId: delivery.solverId, executionContract: "progressive-cfd-v1" })}::jsonb
       WHERE id = ${delivery.promiseId}::uuid`);
+    if (historySamples) {
+      // The worker sends the reference only. The hub resolves the signed arrays.
+      const { aoaDeg, engineJobId, engineCaseSlug, remoteResultId, remoteResultAttemptId, progressiveEvidence } = delivery;
+      const point: typeof payload.results[number] = { aoaDeg, engineJobId, engineCaseSlug, remoteResultId, remoteResultAttemptId, progressiveEvidence,
+        status: "done", source: "solved", stalled: false, unsteady: false, converged: true, firstOrderFallback: false,
+        fieldExtents: [], evidenceArtifacts: [], media: [] };
+      const sparse = { ...payload, results: [point] };
+      await db.execute(sql`UPDATE sim_jobs SET engine_job_id = id::text WHERE id = ${delivery.engineJobId}::uuid`);
+      const first = await measureHistoryPush(db, historySamples, "new", () => push(sparse, new Map()));
+      expect(first.attempts).toBe(1);
+      const [retained] = first.progressiveEvidenceReceipts;
+      if (!existing) createdResultId = retained.resultId;
+      await verifyProgressivePolarArchiveImport({
+        db, app, token, payload: sparse, delivery, retained, historySamples,
+        setConnection: connection => { isolated.connection = connection; },
+      });
+      await db.execute(sql`DELETE FROM progressive_remote_evidence_receipts WHERE sim_job_id = ${delivery.engineJobId}::uuid`);
+      return;
+    }
     const unauthorized = await app.inject({
       method: "POST",
       url: "/api/sync/v1/polars",
@@ -543,6 +565,13 @@ export async function verifyProgressivePolarImport(
     expect(imported.progressiveEvidenceReceipts).toHaveLength(1);
     const receipt = imported.progressiveEvidenceReceipts[0];
     if (!existing) createdResultId = receipt.resultId;
+    if (!is(db, PgTransaction) && projection.forceHistory) {
+      await withOffloadedReplay(db, receipt.resultAttemptId, async () => {
+        const replay = await measureHistoryPush(db, projection.forceHistory!.t.length, "cold-claim", () => push(payload, new Map()));
+        expect(replay.progressiveEvidenceReceipts).toEqual(imported.progressiveEvidenceReceipts);
+        expect(replay.attempts).toBe(0);
+      }, String(job.campaign_id));
+    }
     await verifyProgressivePolarArchiveImport({
       db,
       app,

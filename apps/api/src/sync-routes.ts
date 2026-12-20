@@ -147,6 +147,7 @@ import { env } from "./env";
 import { makeEngineClient } from "./engine-client";
 import { mediaStore } from "./media-store";
 import { readStoredForceHistory } from "./solver-history-reader";
+import { prepareProgressiveHistoryReplay } from "./progressive-polar-history";
 import { readStoredResultHistories } from "./result-history-reader";
 import { apiAttemptEvidenceReader, readStoredAttemptEvidenceBatch } from "./attempt-evidence-reader";
 import { isPolarReceiptReplayRequest, readBoundPolarReplayReceipt, originalPolarReceiptResponse } from "./progressive-polar-receipt-replay";
@@ -4425,7 +4426,7 @@ export async function importPolarPush(
   payload: PolarPushPayload,
   files: Map<string, UploadedFileRef>,
   capacityReservation?: SyncUploadCapacityReservation | null,
-  options: { stoppedStorageOnly?: boolean; referenceOnlyReplay?: boolean } = {},
+  options: { stoppedStorageOnly?: boolean; referenceOnlyReplay?: boolean; registeredSolverId?: string } = {},
 ): Promise<{
   imported: number;
   attempts: number;
@@ -4786,6 +4787,7 @@ export async function importPolarPush(
     fidelity: string | null;
     brokeredUploadId: string | null;
     storageOnlyReplay: boolean;
+    recheckHistory?: Awaited<ReturnType<typeof prepareProgressiveHistoryReplay>>;
   }> = [];
   for (const transportedPoint of payload.results) {
     const progressivePoint = progressive.get(transportedPoint.aoaDeg);
@@ -4999,6 +5001,11 @@ export async function importPolarPush(
     }
     const preparedBrokeredArchive =
       await prepareBrokeredArchiveRegistration(preparedArtifacts);
+    const recheckHistory = progressivePoint?.receipt && progressivePoint.projection.forceHistory &&
+      options.registeredSolverId === progressivePoint.delivery.solverId
+      ? await prepareProgressiveHistoryReplay(db, progressivePoint.delivery,
+          progressivePoint.receipt, progressivePoint.projection.forceHistory)
+      : undefined;
     const resolution = await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as DB;
       if (progressivePoint)
@@ -5267,6 +5274,7 @@ export async function importPolarPush(
         return { kind: "conflict" as const, existing };
       }
       const attempt = attemptResolution.attempt;
+      await recheckHistory?.(tx, existing.id, attempt.id);
       const artifactAssociationFor = ({
         artifact,
         stored,
@@ -5665,7 +5673,7 @@ export async function importPolarPush(
         await requeueRestoredProgressiveMediaRepair(tx, existing.id, attempt.id,
           progressivePoint.delivery.progressiveEvidence.pointContentSignature);
       }
-      if (point.forceHistory) {
+      if (point.forceHistory && !recheckHistory) {
         const association = {
           resultId: existing.id,
           resultAttemptId: attempt.id,
@@ -5764,6 +5772,7 @@ export async function importPolarPush(
 
     committedPoints.push({
       aoaDeg: point.aoaDeg,
+      recheckHistory,
       resultId,
       attemptId: attempt.id,
       observedCurrentAttemptId: resolution.observedCurrentAttemptId,
@@ -5789,6 +5798,7 @@ export async function importPolarPush(
       if (!entry) continue;
       if (!publishableProgressive.has(committed.aoaDeg))
         retentionOnlyProgressive.add(committed.aoaDeg);
+      await committed.recheckHistory?.(tx, committed.resultId, committed.attemptId);
       progressiveEvidenceReceipts.push(
         await recordProgressiveRemoteEvidenceReceipt(tx, {
           ...entry.delivery,
@@ -6072,6 +6082,7 @@ export async function importPolarPush(
       }
       const pointSettlement = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as DB;
+        await committed.recheckHistory?.(tx, committed.resultId, committed.attemptId);
         const [classified] = (await tx.execute(sql`
           SELECT
             EXISTS (
@@ -8954,6 +8965,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
               files,
               capacityReservation,
               {
+                registeredSolverId: polarRoute === "/api/sync/v1/polars" ? authenticatedSolver?.id : undefined,
                 stoppedStorageOnly:
                   polarRoute === "/api/sync/v1/retained-progressive-evidence",
                 referenceOnlyReplay: Boolean(authenticatedSolver) && polarRoute === "/api/sync/v1/polars" &&

@@ -29,6 +29,7 @@ import {
 import { verifyProgressivePublicationPrecedence } from "./progressive-publication-settlement-fixture";
 import { verifyOriginalPointReceiptReturn } from "./retained-polar-point-fixture";
 import { verifyCancelledReportCopyReplay } from "./cancelled-report-copy-fixture";
+import { measureHistoryPush, verifyHistoryDrift, withOffloadedReplay } from "./progressive-force-history-fixture";
 
 export async function verifyProgressivePolarArchiveImport(input: {
   db: DB;
@@ -39,6 +40,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
   retained: { resultId: string; resultAttemptId: string };
   setConnection: (connection: DB) => void;
   storageOnly?: boolean;
+  historySamples?: number;
 }) {
   const originalMediaDir = env.mediaDir;
   const mediaDir = await mkdtemp(join(tmpdir(), "progressive-archive-http-"));
@@ -48,7 +50,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
     "verifyRemoteEvidenceManifest",
   );
   try {
-    for (const closed of input.storageOnly ? [true] : [false, true]) {
+    for (const closed of input.storageOnly ? [true] : input.historySamples ? [false] : [false, true]) {
       const rollback = new Error("Rollback isolated HTTP archive fixture");
       try {
         await input.db.transaction(async (transaction) => {
@@ -161,6 +163,24 @@ export async function verifyProgressivePolarArchiveImport(input: {
             expect(request.manifestMemberCount).toBe(2);
             return { ...request, state: "verified" as const };
           });
+          const samples = input.historySamples;
+          if (samples) {
+            const send = () => input.app.inject({
+              method: "POST", url: "/api/sync/v1/polars", headers: { "x-xfoilfoam-solver-token": input.token },
+              payload: { ...payload, results: [{ ...payload.results[0], progressiveArchiveOnly: true }] },
+            });
+            await withOffloadedReplay(connection, input.retained.resultAttemptId, async () => {
+              const reply = await measureHistoryPush(connection, samples, "cold-archive", async () => await send());
+              expect(reply.statusCode, reply.body).toBe(200);
+              expect(reply.json().progressiveArchiveReceipts).toHaveLength(1);
+              expect(reply.json()).toMatchObject({ attempts: 0, fulfilledAoas: [], bindingReceipts: [] });
+            });
+            const replay = await measureHistoryPush(connection, samples, "inline-archive", async () => await send());
+            expect(replay.statusCode, replay.body).toBe(200);
+            expect(replay.json().progressiveArchiveReceipts).toHaveLength(1);
+            expect(replay.json()).toMatchObject({ attempts: 0, fulfilledAoas: [], bindingReceipts: [] });
+            throw rollback;
+          }
           const [reported] = await connection.execute(
             sql`SELECT converged FROM result_attempts WHERE id = ${input.retained.resultAttemptId}::uuid`,
           );
@@ -273,6 +293,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
             ).toBe(true);
             await verifyOriginalPointReceiptReturn(connection, input.app, input.token, input.payload.sourceInstanceId!,
               input.delivery, input.setConnection, { brokeredUploadId: uploadId, remote: identity });
+            await verifyHistoryDrift(connection, input.retained.resultAttemptId, input.setConnection, post);
           }
           const accepted = await post();
           expect(accepted.statusCode, accepted.body).toBe(200);
