@@ -12,13 +12,17 @@ import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import { readRegisteredArchive, registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
 import {
   withProgressiveReportReadSignal,
+  withLargeLocalProgressiveReportReadTimeout,
   withProgressiveReportReadTimeout,
 } from "@aerodb/db/progressive-report-reader";
 import { and, eq, sql } from "drizzle-orm";
 import { configuredControlPlaneToken } from "./config";
 import { recordProgressiveWorkerArchiveCustody } from "./progressive-worker-archive-custody";
 import {
+  ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT,
   EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
+  LARGE_LOCAL_PROGRESSIVE_REPORT_BYTES,
+  LARGE_LOCAL_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
   progressiveReportReadTimeoutRetryEligible,
 } from "./progressive-worker-read-timeout";
 
@@ -37,23 +41,28 @@ type Claim = {
 
 export function progressiveArchiveReclaimReadTimeout(
   claim: Pick<Claim, "attemptCount" | "lastError">,
+  options: { largeLocalJsonl?: boolean } = {},
 ) {
-  return progressiveReportReadTimeoutRetryEligible(
+  if (!progressiveReportReadTimeoutRetryEligible(
     claim.attemptCount,
     claim.lastError,
-  )
-    ? EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
-    : undefined;
+  )) return undefined;
+  return options.largeLocalJsonl
+    ? LARGE_LOCAL_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+    : EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS;
 }
 
 export function withProgressiveArchiveReclaimReportRead<T>(
   claim: Pick<Claim, "attemptCount" | "lastError">,
   action: () => Promise<T>,
+  options: { largeLocalJsonl?: boolean } = {},
 ) {
-  const timeoutMs = progressiveArchiveReclaimReadTimeout(claim);
+  const timeoutMs = progressiveArchiveReclaimReadTimeout(claim, options);
   return timeoutMs === undefined
     ? action()
-    : withProgressiveReportReadTimeout(timeoutMs, action);
+    : timeoutMs === LARGE_LOCAL_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+      ? withLargeLocalProgressiveReportReadTimeout(action)
+      : withProgressiveReportReadTimeout(timeoutMs, action);
 }
 
 export async function runArchiveReclaimPass(
@@ -307,9 +316,39 @@ async function reclaimClaim(
       !receipt.source.engineCaseSlug
     )
       throw new Error("Progressive archive reclaim changed source ownership");
+    // A longer clock is reserved for an already repeated timeout whose
+    // current sealed member is a large local worker JSONL page. The fresh
+    // catalog query keeps the exception tied to the exact point and archive;
+    // ordinary, remote, and small pages retain the 30-second extension.
+    const largeLocalJsonl = claim.attemptCount >= 2 &&
+      claim.lastError === ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT &&
+      (await db.execute(sql`
+        SELECT bundle.id
+        FROM progressive_worker_hub_receipts retained
+        JOIN progressive_worker_evidence_attempts association
+          ON association.sim_job_id=retained.sim_job_id
+          AND association.result_attempt_id=retained.result_attempt_id
+          AND association.point_content_signature=retained.point_content_signature
+        JOIN progressive_worker_reports report
+          ON report.sim_job_id=association.sim_job_id AND report.sequence=association.sequence
+        JOIN public.progressive_report_archive_bundles bundle
+          ON bundle.id=report.archive_bundle_id AND bundle.source_kind='worker'
+        JOIN public.progressive_report_archive_members member
+          ON member.bundle_id=bundle.id AND member.source_kind='worker'
+          AND member.member_kind='report' AND member.sim_job_id=report.sim_job_id
+          AND member.sequence=report.sequence AND member.content_signature=report.content_signature
+        WHERE retained.sim_job_id=${claim.executionId}::uuid
+          AND retained.point_content_signature=${claim.signature}
+          AND report.acknowledged_at IS NOT NULL AND report.archived_at IS NOT NULL
+          AND bundle.verified_at IS NOT NULL AND bundle.archive_format='jsonl'
+          AND bundle.object_key LIKE ${`%/worker/${claim.executionId}/`} || bundle.stored_sha256 || '.jsonl.gz'
+          AND bundle.object_key NOT LIKE '%/remote/%'
+          AND member.report_byte_size >= ${LARGE_LOCAL_PROGRESSIVE_REPORT_BYTES}
+      `)).length === 1;
     await withProgressiveReportReadSignal(signal, () =>
       withProgressiveArchiveReclaimReportRead(claim, () =>
         recordProgressiveWorkerArchiveCustody(db, signed, receipt, { signal }),
+        { largeLocalJsonl },
       ),
     );
     const bundles = await db
