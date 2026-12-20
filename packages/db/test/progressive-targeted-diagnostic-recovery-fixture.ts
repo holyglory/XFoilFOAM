@@ -1559,7 +1559,11 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
     await shadow(connection,"progressive_remote_reports");
     const reports = await connection.execute(sql`SELECT sequence FROM progressive_remote_reports
       WHERE sim_job_id=${blocked.scope.executionId}::uuid ORDER BY sequence`);
-    for (const report of reports) await archiveReportFixture(connection,"remote",blocked.scope.executionId,Number(report.sequence));
+    const texts = new Map<number,string>();
+    for (const report of reports) {
+      const archived = await archiveReportFixture(connection,"remote",blocked.scope.executionId,Number(report.sequence));
+      texts.set(Number(report.sequence),archived.text);
+    }
     const beforeBlocked = await protectedState(connection,blocked);
     const beforeHealthy = await protectedState(connection,independent);
     const trace: AutomaticReviewTrace = { transactions: 0,statements: [] };
@@ -1620,7 +1624,39 @@ export async function verifyAutomaticDiagnosticReviewDeferral(
       }
       expect(read).toHaveBeenCalledTimes(reads);
       expect(await automaticReviews(connection,blocked)).toEqual(blockedReviews);
-      expect(await plans(connection,blocked)).toEqual([]);
+      if (failureMode === "slow") {
+        // Four prior identical timeout attempts opt this one parent into the
+        // bounded 40-second lane. The first cold read deliberately takes 16s:
+        // the ordinary 15s deadline would defer it again, while the slow lane
+        // must finish and preserve the exact final compare.
+        await connection.execute(sql`UPDATE progressive_diagnostic_retry_reviews
+          SET review_attempts=4,reason='The operation was aborted due to timeout',
+            next_review_at=clock_timestamp()-interval '1 second'
+          WHERE parent_job_id=${blocked.scope.executionId}::uuid`);
+        installProgressiveReportArchiveReader(null);
+        let coldReads = 0;
+        const slowRead = vi.fn(async (identity: { sequence: number; signal: AbortSignal }): Promise<string> => {
+          if (coldReads++ === 0) await new Promise<void>((resolve,reject) => {
+            const abort = () => { clearTimeout(timer); reject(identity.signal.reason); };
+            const timer = setTimeout(() => {
+              identity.signal.removeEventListener("abort",abort);
+              resolve();
+            },16_000);
+            identity.signal.addEventListener("abort",abort,{ once:true });
+            if (identity.signal.aborted) abort();
+          });
+          return texts.get(identity.sequence)!;
+        });
+        installProgressiveReportArchiveReader({ read:slowRead },{ timeoutMs:25_000 });
+        const slowResult = await processDiagnosticRetryReviews(automaticReviewOperation(serialReviewRoot(connection),trace),2);
+        expect(slowResult).toEqual({
+          inspected:blocked.scope.units.length,inserted:blocked.scope.units.length,deferred:0,stale:0,
+        });
+        expect(slowRead).toHaveBeenCalled();
+        expect(await automaticReviews(connection,blocked)).toEqual([]);
+        expect(await plans(connection,blocked)).toHaveLength(blocked.scope.units.length);
+      }
+      if (failureMode !== "slow") expect(await plans(connection,blocked)).toEqual([]);
       expect(await protectedState(connection,blocked)).toEqual(beforeBlocked);
       await assertNoDiagnosticPublication(connection,blocked);
       await assertNoDiagnosticPublication(connection,independent);

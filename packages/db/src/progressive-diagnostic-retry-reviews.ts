@@ -19,6 +19,9 @@ import {
 
 const MAX_REVIEWS = 16;
 const JOB_DEADLINE_MS = 15_000;
+const REPEATED_TIMEOUT_ATTEMPTS = 4;
+const SLOW_JOB_DEADLINE_MS = 40_000;
+const REVIEW_TIMEOUT_REASON = "The operation was aborted due to timeout";
 type Prepared = Awaited<ReturnType<typeof prepareDiagnosticRetryReviewPlans>>;
 interface CachedReview { identity: string; expires: number; apply: Prepared }
 // Only immutable prepared proofs survive admission contention. Every use still
@@ -57,7 +60,8 @@ export async function processDiagnosticRetryReviews(
   limit = Math.min(limit,MAX_REVIEWS);
   const result = { inspected:0,inserted:0,deferred:0,stale:0 };
   const due = await targetedDiagnosticTransaction(db,connection => connection.execute<DiagnosticRetryReviewIdentity>(sql`
-    SELECT review.* FROM progressive_diagnostic_retry_reviews review
+    SELECT review.*,count(*) OVER (PARTITION BY review.parent_job_id)::integer AS due_parent_count
+    FROM progressive_diagnostic_retry_reviews review
     WHERE review.state='pending' AND review.next_review_at<=clock_timestamp()
       AND (review.lease_until IS NULL OR review.lease_until<=clock_timestamp())
       AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews owned
@@ -76,13 +80,18 @@ export async function processDiagnosticRetryReviews(
   // One bounded parent at a time per client also supports transaction-backed
   // callers used by the PostgreSQL integration harness. Other processes may
   // review independent parents concurrently; the persisted lease is authority.
+  let slowParentUsed = false;
   for (const [jobId,rows] of groups) {
-    const outcome = await processParent(jobId,rows);
+    const slow = rows.length===rows[0].due_parent_count && rows.every(row =>
+      row.review_attempts>=REPEATED_TIMEOUT_ATTEMPTS && row.reason===REVIEW_TIMEOUT_REASON);
+    if (slow && slowParentUsed) continue;
+    const outcome = await processParent(jobId,rows,slow);
+    if (slow && outcome.inspected) slowParentUsed = true;
     for (const key of ["inspected","inserted","deferred","stale"] as const) result[key]+=outcome[key];
   }
   return result;
 
-  async function processParent(jobId: string, rows: DiagnosticRetryReviewIdentity[]) {
+  async function processParent(jobId: string, rows: DiagnosticRetryReviewIdentity[], slow: boolean) {
     const token = randomUUID();
     const leased = await targetedDiagnosticTransaction(db,async connection => {
       const [lock] = await connection.execute(sql`SELECT pg_try_advisory_xact_lock(
@@ -105,7 +114,7 @@ export async function processDiagnosticRetryReviews(
     const identity = analysisContentHash(leased.map(row => ({ unit_id:row.unit_id,review_id:row.review_id,
       parent_attempt_token:row.parent_attempt_token,parent_job_id:row.parent_job_id,last_attempt_token:row.last_attempt_token,
       point_content_signature:row.point_content_signature,unit_version:row.unit_version })).sort((a,b) => a.unit_id.localeCompare(b.unit_id)));
-    const signal = AbortSignal.timeout(JOB_DEADLINE_MS);
+    const signal = AbortSignal.timeout(slow ? SLOW_JOB_DEADLINE_MS : JOB_DEADLINE_MS);
     try {
       let prepared = cache!.get(jobId);
       if (!prepared || prepared.identity!==identity || prepared.expires<=Date.now()) {
