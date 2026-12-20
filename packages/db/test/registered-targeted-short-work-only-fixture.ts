@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { expect, vi } from "vitest";
 import { PROGRESSIVE_COMPUTE_POLICY, type ProgressiveSolverFamily } from "@aerodb/core";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
@@ -40,7 +41,8 @@ import {
 const TARGETED = "subsonic-fast-targeted-only-v1" as const;
 const V1 = "subsonic-fast-whole-group-v1" as const;
 export const registeredTargetedShortWorkScenarios = [
-  "signed policy and transitions", "complete groups and limits", "claim and dispatch rechecks", "activation races",
+  "signed policy and transitions", "complete groups and limits", "claim and dispatch rechecks",
+  "claim and dispatch rechecks (rho only)", "activation races",
   "steady maintenance admissions",
 ] as const;
 type Scenario = typeof registeredTargetedShortWorkScenarios[number];
@@ -70,6 +72,39 @@ const composition = (solverId: string) => ({
   cpuSlots: 96, remoteSolverId: solverId, solverBudgetVersion: 2, localTimeStepVersion: 1,
   meshRecoveryVersion: 1, uransRecoveryVersion: 14,
 });
+
+type ClaimSample = "legacy" | "targeted" | "targeted-rho";
+export function reportClaimPlan(sample: ClaimSample | "fast-campaign" | "fast-selection" | "fast-frontier", row: Record<string, unknown>) {
+  const [plan] = row["QUERY PLAN"] as Array<{
+    "Planning Time": number; "Execution Time": number;
+    Plan: Record<string, number>; JIT?: { Timing?: { Total: number } };
+  }>;
+  if (!plan) throw new Error("Missing campaign admission plan");
+  console.info("CFD admission fixture", {
+    sample, planningMs: plan["Planning Time"], executionMs: plan["Execution Time"],
+    jitMs: plan.JIT?.Timing?.Total ?? 0, tempWrittenBlocks: plan.Plan["Temp Written Blocks"],
+  });
+}
+
+// Sample only the first campaign SELECT in one successful group. Roll back
+// its FOR UPDATE locks before the real claim. Never log the plan or bindings.
+function sampleCampaign(db: DB, sample: ClaimSample): DB {
+  let measured = false;
+  const capture = (connection: DB): DB => ({
+    transaction: (run: (tx: DB) => Promise<unknown>) =>
+      connection.transaction(tx => run(capture(tx as unknown as DB))),
+    execute: async (statement: SQL) => {
+      if (!measured && new PgDialect().sqlToQuery(statement).sql.includes("AS all_stage3")) {
+        measured = true;
+        const [row] = await rollback(connection, tx =>
+          tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`));
+        reportClaimPlan(sample, row!);
+      }
+      return connection.execute(statement);
+    },
+  }) as unknown as DB;
+  return capture(db);
+}
 
 // Snapshot the whole affected scheduling/evidence boundary, not just row counts:
 // refusal must not consume a claim, replace a plan, or manufacture a result.
@@ -106,7 +141,7 @@ async function retained(db: DB, campaignId: string, solverId: string) {
  * ordinary evidence linker, recovery planner and settlement. All raw rows are
  * explicitly rejected fixture evidence; none is accepted or published. */
 async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverId: string,
-  remaining = [450, 450], variant: { ordinarySibling?: boolean; separateParents?: boolean } = {}) {
+  remaining = [450, 450], variant: { ordinarySibling?: boolean; separateParents?: boolean; sampleLegacy?: boolean } = {}) {
   // Preferred-work admission requires 0 < Mach < 1. Build real stopped
   // recovery history from the supported source; probe excluded Mach separately.
   expect(remaining.every(seconds => Number.isFinite(seconds) && seconds > 0
@@ -115,7 +150,8 @@ async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverI
   const isolated = await isolatedGroup(db, sourceWorkId, {
     caseCount: remaining.length, budgetSeconds,
   });
-  const leases = await claimProgressiveCfdBatch(db, { ...claimOptions(solverId), preferredWorkId: isolated.workId,
+  const leases = await claimProgressiveCfdBatch(variant.sampleLegacy ? sampleCampaign(db, "legacy") : db, {
+    ...claimOptions(solverId), preferredWorkId: isolated.workId,
     maximumUnits: remaining.length });
   expect(leases).toHaveLength(remaining.length);
   const stopParent = async (parentLeases: ProgressiveCfdLease[]) => {
@@ -800,9 +836,10 @@ async function dispatchRechecks(db: DB, scope: Scope, solverId: string, sourceWo
     await assertWaiting(tx, scope, solverId, "mixed current parent identities refuse the entire group");
   });
   await rollback(db, async tx => {
-    const group = await targetedGroup(tx, scope, sourceWorkId, solverId);
-    await activate(tx);
-    const leases = await claimProgressiveCfdBatch(tx, claimOptions(solverId));
+    const group = await targetedGroup(tx, scope, sourceWorkId, solverId, [450, 450], { sampleLegacy: true });
+    const window = await activate(tx);
+    const sample = (window.plan as { policy: string }).policy === TARGETED_RHO ? "targeted-rho" : "targeted";
+    const leases = await claimProgressiveCfdBatch(sampleCampaign(tx, sample), claimOptions(solverId));
     expect(leases).toHaveLength(2);
     const composed = await composeProgressiveCfdJob(tx, leases, composition(solverId));
     const promiseId = await promiseFor(tx, solverId, composed.jobId, leases);
@@ -1157,9 +1194,13 @@ export async function verifyRegisteredTargetedShortWorkOnly(db: DB, scope: Scope
         await rhoOnlySolverFamilies(db, scope, solverId, sourceWorkId, activateFresh);
         break;
       }
+      case "claim and dispatch rechecks (rho only)": {
+        await dispatchRechecks(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activateFresh(connection, policy));
+        break;
+      }
       case "claim and dispatch rechecks": {
         await dispatchRechecks(db, scope, solverId, sourceWorkId, activateFresh);
-        await dispatchRechecks(db, scope, solverId, sourceWorkId, (connection, policy = TARGETED_RHO) => activateFresh(connection, policy));
+        // The foreign owner and its peer both use the original targeted policy.
         await rollback(db, async tx => {
           const peer = randomUUID();
           await tx.execute(sql`INSERT INTO registered_remote_solvers

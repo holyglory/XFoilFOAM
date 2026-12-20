@@ -616,6 +616,7 @@ REGISTERED_TARGETED_SHORT_WORK_CASES = (
     "registered targeted short-work-only: signed policy and transitions",
     "registered targeted short-work-only: complete groups and limits",
     "registered targeted short-work-only: claim and dispatch rechecks",
+    "registered targeted short-work-only: claim and dispatch rechecks (rho only)",
     "registered targeted short-work-only: activation races",
 )
 

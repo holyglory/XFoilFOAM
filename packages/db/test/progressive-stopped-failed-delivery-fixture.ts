@@ -1890,11 +1890,15 @@ export async function verifyStoppedFailedProgressiveDelivery(
   await verifyLegacyClosedProgressiveStorage(db, envelope);
 }
 
-export async function verifyRetainedAttemptContourDelivery(db: DB, envelope: ProgressiveRemoteExecutionEnvelope) {
+export async function verifyRetainedAttemptContourDelivery(
+  db: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  variant: "retained-contours" | "retained-original-contours" | "retained-scaled-contours",
+) {
   try {
-    await verifyLegacyClosedProgressiveStorage(db, envelope, ["retained-contours", "retained-original-contours", "retained-scaled-contours"]);
+    await verifyLegacyClosedProgressiveStorage(db, envelope, [variant]);
   } catch (error) {
-    throw retainedContourFixtureError("closed-assignment contour delivery", error);
+    throw retainedContourFixtureError(`closed-assignment contour delivery (${variant})`, error);
   }
 }
 
