@@ -49,7 +49,9 @@ PHASES = frozenset(("local-input", "package", "receipt", "host-bootstrap", "engi
     "source-capture", "source-check", "source-finalize", "capture-verify", "cloud-binding", "cloud-copy", "cloud-restore"))
 REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency-missing", "runtime-unavailable",
     "runtime-mismatch", "not-eligible", "busy", "deadline", "child-start", "child-exited", "transport-closed",
-    "protocol", "access-refused", "io-failed", "operation-failed"))
+    "protocol", "access-refused", "io-failed", "operation-failed", "working-directory-mismatch", "helper-mismatch",
+    "source-mismatch", "loader-mismatch", "fingerprint-mismatch", "deployment-role-mismatch", "database-unavailable",
+    "database-mismatch", "schema-mismatch"))
 
 
 class OperatorFailure(ValueError):
@@ -824,16 +826,18 @@ async function take(n){let out=[],size=0;while(size<n){const part=process.stdin.
  if(part===null){if(process.stdin.readableEnded)throw Error();await once(process.stdin,'readable');continue;}
  out.push(part);size+=part.length;}return Buffer.concat(out,size);}
 let timer=setTimeout(()=>process.exit(1),1800000), client, frames;
-let phase='owner-runtime',reason='runtime-unavailable';
+let phase='owner-runtime',reason='packet-invalid';
 try {
  const n=(await take(4)).readUInt32BE();need(n>0&&n<=2097152);const bytes=await take(n);
  need(sha(bytes)===process.argv[1]);const boot=JSON.parse(bytes.toString('utf8'));
+ reason='working-directory-mismatch';
  need(process.cwd()==='/app/apps/sweeper'&&realpathSync(process.cwd())===process.cwd());
+ reason='helper-mismatch';
  for(const name of ['frames','owner'])need(sha(Buffer.from(boot.sources[name],'base64'))===boot.hashes[name]);
  const protocol=await import('data:text/javascript;base64,'+boot.sources.frames);
  const owner=await import('data:text/javascript;base64,'+boot.sources.owner);
  frames=new protocol.PrivateFrames(process.stdin,process.stdout,boot.deadlineAt);
- reason='runtime-mismatch';
+ reason='source-mismatch';
  const actual={};
  for(const [path,pin] of Object.entries(boot.nodeHashes)){
   need(/^(packages\/(db|core|engine-client)\/src\/[A-Za-z0-9_./-]+\.ts|(?:packages\/(db|core|engine-client)|apps\/sweeper)\/package\.json|apps\/sweeper\/tsconfig\.json|tsconfig\.base\.json|pnpm-lock\.yaml|package\.json)$/.test(path)&&!path.split('/').includes('..'));
@@ -852,18 +856,22 @@ try {
   progressiveReportedPointSources:dbRequire('./src/progressive-remote-report.ts').progressiveReportedPointSources,
   registeredWorkerArchiveOwner:dbRequire('./src/registered-worker-archive-owner.ts').registeredWorkerArchiveOwner};
  const entries={};for(const name of ['postgres','drizzle-orm/postgres-js'])entries[name]=sha(readFileSync(dbRequire.resolve(name)));
+ reason='loader-mismatch';
  const loader=realpathSync(appRequire.resolve('tsx'));need(loader.startsWith('/app/')&&lstatSync(loader).isFile());
  entries.tsx=sha(readFileSync(loader));entries.tsxManifest=sha(readFileSync(appRequire.resolve('tsx/package.json')));
  const loaderVersion=appRequire('tsx/package.json').version;
  need(typeof loaderVersion==='string'&&readFileSync('/app/pnpm-lock.yaml','utf8').includes('\n  tsx@'+loaderVersion+':\n'));
  entries.tsxVersion=loaderVersion;
+ reason='fingerprint-mismatch';
  const runtime=sha(Buffer.from(protocol.canonical({sources:actual,entries,binary:sha(readFileSync(process.execPath)),versions:process.versions},2097152)));
- reason='runtime-mismatch';
+ reason='deployment-role-mismatch';
  need((process.env.AIRFOILFOAM_DEPLOYMENT_ROLE??'hub')===(boot.role==='hz'?'remote-solver':'hub'));
+ reason='database-unavailable';
  client=dbRequire('postgres')(process.env.DATABASE_URL,{max:1,onnotice:()=>{},connection:{application_name:'raw_forensic_owner',statement_timeout:'5s',lock_timeout:'50ms',idle_in_transaction_session_timeout:'5s'}});
  const db=dbRequire('drizzle-orm/postgres-js').drizzle(client);
  const [database]=await db.execute(deps.sql`SELECT current_database() AS database,current_schema() AS schema`);
- need(database.database===boot.databaseName&&database.schema==='public');
+ reason='database-mismatch';need(database.database===boot.databaseName);
+ reason='schema-mismatch';need(database.schema==='public');
  await frames.send({ready:true});
  while(true){
   const request=await frames.next(boot.maxFrame);

@@ -2161,6 +2161,22 @@ def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_priva
     # actual program, installed tsx, verifiers and protocol against disposable
     # PostgreSQL; no Docker, remote endpoint or owner tables are needed to close.
     code = driver.NODE_BOOT.replace("'/app/", "'" + root.as_posix() + "/")
+    # Static, test-only checkpoints make a pre-readiness stall diagnosable
+    # without collecting child stderr, exception text or any input value.
+    checkpoints = (("const n=(await take(4))", "packet-size"),
+        ("need(sha(bytes)===process.argv[1])", "packet-read"),
+        ("const protocol=await import", "protocol-import"),
+        ("const owner=await import", "owner-import"),
+        ("frames=new protocol.PrivateFrames", "protocol-ready"),
+        ("const dbRequire=createRequire", "sources-ready"),
+        ("const deps={", "dependencies"),
+        ("const entries={}", "dependencies-ready"),
+        ("const runtime=sha", "fingerprint"),
+        ("client=dbRequire('postgres')", "database"),
+        ("await frames.send({ready:true})", "runtime-ready"))
+    for token, label in checkpoints:
+        assert code.count(token) == 1
+        code = code.replace(token, "process.stdout.write('" + json.dumps({"checkpoint": label}, separators=(",", ":")) + "\\n');" + token)
     command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
         "AIRFOILFOAM_DEPLOYMENT_ROLE=remote-solver", "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
         "TSX_TSCONFIG_PATH=" + str(root / "apps/sweeper/tsconfig.json"),
@@ -2168,14 +2184,28 @@ def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_priva
     with driver.host.child(command) as process:
         assert process.stderr is None
         driver.host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
+        checkpoint = "child-start"
+        def response():
+            nonlocal checkpoint
+            while True:
+                try:
+                    value = driver.frame_read(process.stdout, deadline)
+                except driver.OperatorFailure:
+                    raise
+                except Exception:
+                    pytest.fail("fixed bootstrap checkpoint: " + checkpoint, pytrace=False)
+                if type(value) is not dict or set(value) != {"checkpoint"}:
+                    return value
+                assert value["checkpoint"] in {label for _, label in checkpoints}
+                checkpoint = value["checkpoint"]
         if drift:
             with pytest.raises(driver.OperatorFailure) as refused:
-                driver.frame_read(process.stdout, deadline)
-            assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "runtime-mismatch"}
+                response()
+            assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "source-mismatch"}
             process.stdin.close()
             assert process.wait(timeout=deadline.remaining()) == 1
         else:
-            assert driver.frame_read(process.stdout, deadline) == {"ready": True}
+            assert response() == {"ready": True}
             driver.frame_send(process.stdin, {"op": "close"}, deadline)
             assert driver.frame_read(process.stdout, deadline) == {"closed": True}
             driver.host.finish(process, deadline)

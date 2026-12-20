@@ -283,6 +283,10 @@ capture verification, cloud binding/copy/restore, or receipt handling. Reasons
 are bounded enums for invalid input/packet, integrity, missing dependency,
 unavailable/mismatched runtime, ineligibility, contention, deadline, child
 start/exit, closed transport, protocol, access, I/O or generic operation failure.
+Owner startup distinguishes a wrong working directory, helper or installed
+source mismatch, loader mismatch, runtime fingerprint failure, deployment-role
+mismatch, unavailable database, wrong database and wrong schema. Each is a
+fixed reason code; no expected or observed identity value is returned.
 Unknown or extra diagnostic fields refuse as protocol errors. These are safe
 categories, not underlying exception messages or claims that a retry is safe.
 
