@@ -22868,6 +22868,28 @@ describe("subsonic through precise priority", () => {
     await advanceProgressiveGenerationCohorts(db, fixture.generationId);
   }
 
+  it("preserves an issued whole-work precise lease without opening a fresh CFD bypass", async () => {
+    const fixture = await scope();
+    for (const baseline of fixture.baselines) {
+      const fast = (await claim([2]))!;
+      expect(fast.generationId).toBe(baseline.generationId);
+      await failProgressiveWork(db, fast, "isolated legacy FAST gap", false);
+    }
+    const issued = (await claim([3]))!;
+    expect(issued).toMatchObject({ generationId: fixture.generationId, stage: 3 });
+    const [generation] = await db.execute(sql`SELECT plan_revision_id FROM progressive_generations WHERE id=${fixture.generationId}`);
+    const identity = { campaignId: fixture.campaignId, epochId: fixture.epochId, planRevisionId: String(generation.plan_revision_id) };
+    const preview = await previewFastPassPolicy(db, identity);
+    expect(await activateFastPassPolicy(db, identity, preview.reviewSha256)).toMatchObject({ activated: true });
+    expect(await claim([2, 3])).toBeNull();
+    await expect(failProgressiveWork(db, { ...issued, owner: "foreign" }, "wrong owner", false))
+      .rejects.toThrow("obsolete or expired");
+    await failProgressiveWork(db, issued, "isolated precise failure", false);
+    expect(await db.execute(sql`SELECT outcome FROM progressive_work_attempts WHERE token=${issued.token}::uuid`))
+      .toEqual([{ outcome: "failed" }]);
+    expect(await claim([2, 3])).toBeNull();
+  }, 120_000);
+
   it("holds dirty FAST obligations, then admits low precise independently of high FAST and rechecks enrollment", async () => {
     const fixture = await scope(true);
     await initializeProgressiveCfdWork(db);

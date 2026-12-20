@@ -11,7 +11,7 @@ function fastPassCampaignSql(campaignId: SQL) {
 }
 
 export function progressiveFastPassPolicySql(generation = "generation") {
-  return sql`(${sql.raw(generation)}.benchmark_only IS FALSE AND
+  return sql`(${sql.raw(generation)}.benchmark_only IS FALSE AND ${sql.raw(generation)}.retained_benchmark_campaign_id IS NULL AND
     ${fastPassCampaignSql(sql`${sql.raw(generation)}.campaign_id`)})`;
 }
 
@@ -48,7 +48,7 @@ function currentFastCohortSql(campaignId: SQL) {
       AND fp.generation_id = fp_scope.generation_id AND fp.target_id = fp_scope.target_id
       AND fp.campaign_id = fp_generation.campaign_id
     WHERE fp_generation.campaign_id = ${campaignId} AND fp_generation.status <> 'cancelled'
-      AND NOT fp_generation.benchmark_only
+      AND NOT fp_generation.benchmark_only AND fp_generation.retained_benchmark_campaign_id IS NULL
     GROUP BY fp_member.cohort) cohort_progress
     WHERE high IS DISTINCT FROM false OR NOT (fast_complete AND precise_complete)
     ORDER BY high NULLS FIRST LIMIT 1`;
@@ -129,11 +129,18 @@ export function effectiveProgressiveStageSql(
   workStage: SQL | null = sql`work.stage`,
 ) {
   const preciseTargetStarted = sql`EXISTS (
-    SELECT 1 FROM progressive_cfd_units precise_unit
-    JOIN progressive_work precise_work ON precise_work.id = precise_unit.work_id
+    SELECT 1 FROM progressive_work precise_work
     WHERE precise_work.generation_id = ${sql.raw(generation)}.id
       AND precise_work.target_id = ${targetId}
       AND precise_work.stage = 3
+      AND (EXISTS (SELECT FROM progressive_cfd_units precise_unit WHERE precise_unit.work_id = precise_work.id)
+        OR (precise_work.state = 'leased' AND EXISTS (
+          SELECT FROM progressive_work_attempts issued
+          JOIN campaign_fast_pass_policies fp_policy ON fp_policy.campaign_id = ${sql.raw(generation)}.campaign_id
+            AND issued.started_at < fp_policy.activated_at
+          WHERE issued.token = precise_work.lease_token AND issued.work_id = precise_work.id
+            AND issued.owner = precise_work.lease_owner AND issued.outcome = 'running'
+        )))
   )`;
   // An existing precise execution must still start, heartbeat, ingest and
   // settle if activation or later enrollment moves the cursor back to FAST.
@@ -222,6 +229,7 @@ export function progressiveCohortReadinessSql(
     LEFT JOIN campaign_progressive_execution_policies execution_policy ON execution_policy.campaign_id = campaign.id
     LEFT JOIN campaign_fast_pass_policies fp_policy ON fp_policy.campaign_id = campaign.id
       AND fp_policy.policy = ${STEADY_FAST_PASSES} AND NOT generation.benchmark_only
+      AND generation.retained_benchmark_campaign_id IS NULL
     CROSS JOIN LATERAL (
       SELECT cursor.cohort, cursor.stage FROM progressive_generation_cohorts cursor
       WHERE cursor.generation_id = generation.id
@@ -347,7 +355,7 @@ export function progressiveCfdAdmissionSql(
 }
 
 function issuedUnderFastPassesSql() {
-  return sql`(NOT generation.benchmark_only AND EXISTS (
+  return sql`(NOT generation.benchmark_only AND generation.retained_benchmark_campaign_id IS NULL AND EXISTS (
     SELECT FROM campaign_fast_pass_policies fp_policy WHERE fp_policy.campaign_id = generation.campaign_id
       AND fp_policy.policy = ${STEADY_FAST_PASSES} AND fp_policy.activated_at <= attempt.started_at
   ))`;
