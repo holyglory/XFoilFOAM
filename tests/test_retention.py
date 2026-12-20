@@ -12780,6 +12780,98 @@ def test_fast_v2_durable_fence_blocks_recovery_and_new_references_without_shared
     sql(f"INSERT INTO {hub}.new_scratch_reader VALUES(gen_random_uuid(),NULL)")
 
 
+def test_fast_v2_guard_projection_preserves_rules_old_new_documents_and_frozen_rows(
+    fast_v2_two_host_peer,
+):
+    import uuid
+
+    p = fast_v2_two_host_peer
+    op, sql, hub = p["op"], p["sql"], p["hub"]
+    job, attempt = p["jobs"][0], p["attempts"][0]
+    unrelated_result, unrelated_attempt = str(uuid.uuid4()), str(uuid.uuid4())
+    bulk = 6 * 1024 * 1024
+
+    # 0266 must leave the existing frozen-row trigger as the authority for
+    # report identity changes while the disposal guard is still empty.  LIKE
+    # copies do not carry triggers, so install the exact migrated trigger on
+    # this isolated schema before exercising it.
+    sql(f"""CREATE TRIGGER progressive_worker_report_immutable
+      BEFORE UPDATE ON {hub}.progressive_worker_reports FOR EACH ROW WHEN (NOT (
+        (OLD.sim_job_id,OLD.sequence,OLD.content_signature,OLD.created_at,OLD.acknowledged_at)
+          IS NOT DISTINCT FROM (NEW.sim_job_id,NEW.sequence,NEW.content_signature,NEW.created_at,NEW.acknowledged_at)
+        AND progressive_verified_status_transition(OLD.report,NEW.report,OLD.archive_bundle_id,NEW.archive_bundle_id,
+          OLD.archived_at,NEW.archived_at,OLD.result_payload_hash,NEW.result_payload_hash)))
+      EXECUTE FUNCTION protect_progressive_worker_report()""")
+    report_sequence = 900
+    sql(f"""INSERT INTO {hub}.progressive_worker_reports
+      (sim_job_id,sequence,content_signature,report)
+      VALUES('{job}',{report_sequence},repeat('a',64),
+        jsonb_build_object('version','1','executionId','{job}','sequence','{report_sequence}'))""")
+    with pytest.raises(ValueError, match="Progressive worker report"):
+        sql(f"""UPDATE {hub}.progressive_worker_reports
+          SET content_signature=repeat('b',64)
+          WHERE sim_job_id='{job}' AND sequence={report_sequence}""")
+
+    # The catalog and every installed trigger must retain the 0264 function
+    # identity and exact per-column argument JSON after 0266 replaces its body.
+    assert sql(f"SELECT retired_fast_v2_scratch_guards_ready('{hub}')::text") == "true"
+    assert sql(f"""SELECT count(*) FROM retired_fast_v2_scratch_rules('{hub}') rules
+      WHERE NOT EXISTS (
+        SELECT FROM pg_trigger trigger
+        WHERE trigger.tgrelid=rules.relation_
+          AND trigger.tgname='retired_fast_v2_scratch_guard'
+          AND trigger.tgenabled='O' AND trigger.tgtype=31
+          AND trigger.tgfoid='guard_retired_fast_v2_scratch()'::regprocedure
+          AND trigger.tgargs=convert_to(rules.rules_::text,'UTF8')||decode('00','hex'))""") == "0"
+
+    _fast_v2_prepare_test_fence(p, hub)
+    sql(f"UPDATE {hub}.retired_fast_v2_scratch_fence SET active_at=clock_timestamp()")
+
+    # SQL NULL in an unkeyed scalar field remains non-matching, and a large
+    # evidence_payload is accepted without converting the complete row.
+    sql(f"""INSERT INTO {hub}.results(id,airfoil_id,bc_id,aoa_deg)
+      SELECT '{unrelated_result}',airfoil_id,bc_id,99 FROM {hub}.results
+      WHERE id='{p['results'][0]}';
+      INSERT INTO {hub}.result_attempts
+        (id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status,evidence_payload)
+      SELECT '{unrelated_attempt}','{unrelated_result}',airfoil_id,bc_id,99,NULL,'unrelated-engine',
+        'failed',jsonb_build_object('bulk',repeat('x',{bulk}))
+      FROM {hub}.results WHERE id='{unrelated_result}';""")
+    assert int(sql(f"SELECT pg_column_size(evidence_payload) FROM {hub}.result_attempts "
+                   f"WHERE id='{unrelated_attempt}'")) >= bulk
+
+    # A no-op UPDATE exits before projection, while OLD and NEW references are
+    # both protected when either side carries a retired identity.
+    assert sql(f"UPDATE {hub}.result_attempts SET error=error WHERE id='{attempt}' RETURNING id") == attempt
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"UPDATE {hub}.result_attempts SET error='old-side' WHERE id='{attempt}'")
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"UPDATE {hub}.result_attempts SET engine_job_id='{job}' WHERE id='{unrelated_attempt}'")
+
+    # Nested strings in an explicitly declared document column still match a
+    # retained job path, without consulting unrelated JSON columns.
+    document_job = str(uuid.uuid4())
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"""INSERT INTO {hub}.sim_jobs
+          (id,airfoil_id,bc_ids,reference_chord_m,status,engine_state,request_payload)
+          SELECT '{document_job}',airfoil_id,bc_ids,reference_chord_m,'cancelled','cancelled',
+            jsonb_build_object('nested',jsonb_build_object('path','jobs/{job}/cases/c1'))
+          FROM {hub}.sim_jobs WHERE id='{job}'""")
+
+    # A newly installed FK consumer is covered by the same exact rule JSON and
+    # cannot point at a retired result after activation.
+    sql(f"""CREATE TABLE {hub}.new_scratch_reader(
+      id uuid PRIMARY KEY, saved_result uuid REFERENCES {hub}.results(id))""")
+    _fast_v2_install_guards(sql, hub)
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"INSERT INTO {hub}.new_scratch_reader VALUES(gen_random_uuid(),'{p['results'][0]}')")
+
+    # The unrelated row remains writable and its large payload is retained
+    # exactly; only its new engine identity is refused above.
+    assert int(sql(f"SELECT pg_column_size(evidence_payload) FROM {hub}.result_attempts "
+                   f"WHERE id='{unrelated_attempt}'")) >= bulk
+
+
 def test_fast_v2_retired_media_does_not_break_a_live_poller_batch(fast_v2_two_host_peer):
     import subprocess
     import uuid
