@@ -309,6 +309,10 @@ bytes enter the deployment fingerprint, rechecked after responses and capture.
 The shared regular-file reader still refuses symlink traversal, linked marker
 files and identity changes. No caller path or alternate deployment root is
 accepted. Existing reviews must be regenerated with this source identity.
+Shared host topology checks sort complete Docker mount records by their unique
+canonical destination. Inspection order may vary; every mount field, source,
+access mode and all other container identity fields must still match exactly.
+Malformed records and duplicate destinations refuse before comparison.
 Unknown or extra diagnostic fields refuse as protocol errors. These are safe
 categories, not underlying exception messages or claims that a retry is safe.
 

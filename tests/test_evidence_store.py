@@ -2326,7 +2326,16 @@ def test_raw_actual_owner_channel_pins_release_before_and_after_private_response
     def child(command):
         yield SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
     monkeypatch.setattr(driver.host, "child", child)
-    monkeypatch.setattr(driver.host, "containers", lambda *a: {"sweeper": {"id": "e" * 64}})
+    inspect_calls = []
+    def inspect(command, **kwargs):
+        assert command[:3] == ["docker", "inspect", "--format"]
+        assert command[-1] == p.servers["hz"]["project"] + "-sweeper-1"
+        row = _held_container_row(p.servers["hz"]["project"], "sweeper")
+        if inspect_calls:
+            row["mounts"].reverse()
+        inspect_calls.append(row)
+        return driver.host.canonical(row)
+    monkeypatch.setattr(driver.host, "command", inspect)
     monkeypatch.setattr(driver.host, "write_bytes", lambda *a: None)
     monkeypatch.setattr(driver.host, "finish", lambda *a: None)
     responses = iter(({"ready": True}, {"closed": True}))
@@ -2346,6 +2355,7 @@ def test_raw_actual_owner_channel_pins_release_before_and_after_private_response
         assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "deployment-mismatch"}
     else:
         operation()
+        assert len(inspect_calls) == 2 and inspect_calls[0]["mounts"] != inspect_calls[1]["mounts"]
 
 
 def test_raw_driver_cli_diagnostics_never_include_caller_paths_or_exception_details(tmp_path, monkeypatch, capsys):
@@ -5137,6 +5147,79 @@ def _held_operator_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _held_container_row(project, service):
+    return {"id": "e" * 64, "image": "sha256:" + "d" * 64, "running": True, "paused": False,
+        "restarting": False, "startedAt": "2026-01-01T00:00:00Z", "restarts": 0,
+        "project": project, "service": service, "mounts": [
+            {"Type": "volume", "Name": project + "_results", "Driver": "local", "Mode": "z",
+             "Source": "/var/lib/docker/volumes/" + project + "_results/_data", "Destination": "/data/airfoilfoam",
+             "RW": service != "node-api", "Propagation": ""},
+            {"Type": "bind", "Source": "/synthetic/pinned-release", "Destination": "/app", "Mode": "ro",
+             "RW": False, "Propagation": "rprivate", "preserveExtra": {"value": "unchanged"}},
+            {"Type": "tmpfs", "Source": "", "Destination": "/tmp/private-cache", "Mode": "", "RW": True, "Propagation": ""},
+        ]}
+
+
+def test_held_operator_container_snapshots_ignore_only_mount_order_and_keep_all_fields(monkeypatch):
+    host = _held_operator_module()
+    services = ("worker", "api", "sweeper", "node-api")
+    calls = []
+    def inspect(command, **kwargs):
+        assert command[:3] == ["docker", "inspect", "--format"]
+        assert kwargs["limit"] == 64 * 1024
+        service = command[-1].removeprefix("fixture-").removesuffix("-1")
+        row = _held_container_row("fixture", service)
+        offset = len(calls) % 3
+        row["mounts"] = row["mounts"][offset:] + row["mounts"][:offset]
+        calls.append(deepcopy(row))
+        return host.canonical(row)
+    monkeypatch.setattr(host, "command", inspect)
+    before = host.containers("fixture", services, host.Deadline())
+    after = host.containers("fixture", services, host.Deadline())
+    assert before == after
+    assert calls[0]["mounts"] != calls[4]["mounts"]
+    for service in services:
+        expected = _held_container_row("fixture", service)
+        expected["mounts"].sort(key=lambda row: row["Destination"])
+        assert before[service] == expected  # Includes every original/unknown field.
+
+
+@pytest.mark.parametrize("field,value", [("Source", "/different/source"), ("Name", "different-volume"),
+    ("Type", "volume"), ("Destination", "/different-destination"),
+    ("RW", True), ("Mode", "different-mode"), ("Propagation", "rshared"), ("Driver", "different-driver"),
+    ("preserveExtra", {"value": "changed"})])
+def test_held_operator_normalized_mounts_retain_every_identity_difference(monkeypatch, field, value):
+    host = _held_operator_module()
+    first = _held_container_row("fixture", "sweeper")
+    second = deepcopy(first)
+    second["mounts"][1][field] = value
+    snapshots = iter((first, second))
+    monkeypatch.setattr(host, "command", lambda *a, **k: host.canonical(next(snapshots)))
+    assert host.containers("fixture", ("sweeper",), host.Deadline()) != host.containers("fixture", ("sweeper",), host.Deadline())
+
+
+@pytest.mark.parametrize("fault", ["not-object", "missing", "not-string", "relative", "dot", "parent", "duplicate",
+                                  "double-slash", "trailing-slash", "control", "type", "source", "rw", "mode"])
+def test_held_operator_container_snapshot_refuses_malformed_or_duplicate_mounts(monkeypatch, fault):
+    host = _held_operator_module()
+    row = _held_container_row("fixture", "sweeper")
+    mount = row["mounts"][1]
+    if fault == "not-object":
+        row["mounts"][1] = None
+    elif fault == "missing":
+        del mount["Destination"]
+    elif fault == "duplicate":
+        row["mounts"].append(deepcopy(mount))
+    elif fault in {"type", "source", "rw", "mode"}:
+        mount[{"type": "Type", "source": "Source", "rw": "RW", "mode": "Mode"}[fault]] = None
+    else:
+        mount["Destination"] = {"not-string": 7, "relative": "app", "dot": "/./app", "parent": "/x/../app",
+            "double-slash": "//app", "trailing-slash": "/app/", "control": "/app\n"}[fault]
+    monkeypatch.setattr(host, "command", lambda *a, **k: json.dumps(row).encode())
+    with pytest.raises(host.HeldOperatorRefused):
+        host.containers("fixture", ("sweeper",), host.Deadline())
 
 
 @pytest.mark.parametrize("fault", ["after-link", "competing-link", "replaced-before-sync", "persistent-sync"])
