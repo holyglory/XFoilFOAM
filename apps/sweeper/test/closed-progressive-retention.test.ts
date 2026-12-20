@@ -76,9 +76,190 @@ import { databaseUrl } from "../../../packages/db/src/env";
 import { prepareClosedProgressiveFirstAttemptIndexes } from "@aerodb/db/online-partial-indexes";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
 import { findNextClosedWorkingFileReverification } from "../src/closed-working-file-reverification-lane";
+import { HUB_TIME_PREVIEW_JOB,HubTimePreviewRefused,readHubTimePreviewScope,previewHubProgressiveTimeDuplicates } from "../src/hub-progressive-time-preview";
 
 const client = createClient();
 afterAll(() => client.sql.end());
+
+it("previews exact HUB archived time duplicates read-only through migrated PG and native full restore", async () => {
+  const volume=await mkdtemp(join(tmpdir(),"hub-time-preview-"));
+  const repo=fileURLToPath(new URL("../../../",import.meta.url));
+  const python=process.env.AIRFOILFOAM_RETENTION_PYTHON || join(repo,".venv/bin/python");
+  const bridge=fileURLToPath(new URL("../test-support/hub-time-preview.py",import.meta.url));
+  const env={...process.env,PYTHONPATH:join(repo,"src"),PYTHONDONTWRITEBYTECODE:"1"};
+  const generated=JSON.parse((await promisify(execFile)(python,["-B",bridge,volume,"prepare"],{env,timeout:20_000,maxBuffer:2*1024*1024})).stdout);
+  const schema="hub_time_preview_"+randomUUID().replaceAll("-","");
+  const connection=createClient({max:1,connection:{search_path:schema+",public"}});
+  const writer=createClient({max:1,connection:{search_path:schema+",public"}});
+  const db=connection.db,job=HUB_TIME_PREVIEW_JOB;
+  const epoch=randomUUID(),generation=randomUUID(),campaign=randomUUID(),work=randomUUID(),recipe="b".repeat(64);
+  const tables=["sync_api_settings","sim_jobs","progressive_remote_dispatches","progressive_cfd_execution_stops",
+    "progressive_cfd_attempts","progressive_cfd_units","progressive_work","progressive_generations",
+    "progressive_cfd_evidence","result_attempts","result_classifications","progressive_cfd_budget_extensions",
+    "progressive_cfd_recovery_plans","progressive_cfd_recovery_claims","progressive_publication_recovery_claims",
+    "progressive_diagnostic_retry_reviews","progressive_publication_recoveries","progressive_ambiguous_rans_retry_authorizations",
+    "result_media","field_render_cache","result_media_repairs","result_review_verdicts","sim_urans_requests",
+    "sim_urans_verify_queue","sim_precalc_obligation_attempts","solver_evidence_archives","solver_evidence_blobs",
+    "solver_evidence_artifacts","solver_evidence_artifact_members"];
+  try {
+    await client.db.execute(sql`CREATE SCHEMA ${sql.identifier(schema)}`);
+    // Actual migrated column names/types, private rows, no canonical fixture
+    // registry writes. This catches timestamp/owner-schema discrepancies.
+    for (const table of tables) await db.execute(sql`CREATE TABLE ${sql.identifier(table)} AS
+      SELECT * FROM public.${sql.identifier(table)} WITH NO DATA`);
+    await db.execute(sql`INSERT INTO sync_api_settings(id,remote_solver_enabled) VALUES(1,false)`);
+    const progressive={executionContract:"progressive-cfd-v1",executionId:job,epochId:epoch,generationId:generation,
+      targetId:"reviewed-target",stage:3,recipeId:recipe,tokens:generated.archives.map((a: {token:string})=>a.token),
+      units:generated.archives.map((a: {unitId:string;token:string;alpha:number})=>({unitId:a.unitId,token:a.token,alpha:a.alpha}))};
+    await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,campaign_id,status,engine_state,request_payload,"ingestedAt")
+      VALUES(${job}::uuid,${job},${campaign}::uuid,'failed','failed',${JSON.stringify({progressive,engineRequest:{execution_id:job}})}::jsonb,now())`);
+    await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,status)
+      VALUES(${generation}::uuid,${epoch}::uuid,${campaign}::uuid,'active')`);
+    await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
+      VALUES(${work}::uuid,${generation}::uuid,'reviewed-target',3,'pending')`);
+    const stopped=(id:string)=>({version:1,job_id:id,execution_stopped:true,producer_stopped:true,namespace_verified:true,
+      remaining:[],error:null,fence:"terminal_result",ownership_basis:"recorded_execution_namespace",observed_at:"2026-12-19T00:00:00Z"});
+    await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature)
+      VALUES(${job}::uuid,${job},${epoch}::uuid,${JSON.stringify(stopped(job))}::jsonb,${analysisContentHash(stopped(job))})`);
+    for (const a of generated.archives) {
+      await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,state,attempts,active_seconds,active_budget_seconds)
+        VALUES(${a.unitId}::uuid,${work}::uuid,${a.alpha},'gap',2,900,900)`);
+      await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,engine_state)
+        VALUES(${a.previousJob}::uuid,${a.previousJob},'failed','failed')`);
+      await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature)
+        VALUES(${a.previousJob}::uuid,${a.previousJob},${epoch}::uuid,${JSON.stringify(stopped(a.previousJob))}::jsonb,${analysisContentHash(stopped(a.previousJob))})`);
+      await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,execution_recipe_id,sim_job_id,outcome,active_seconds,started_at,finished_at)
+        VALUES(${a.previousToken}::uuid,${a.unitId}::uuid,${recipe},${a.previousJob}::uuid,'failed',100,now()-interval '2 hours',now()-interval '1 hour'),
+          (${a.token}::uuid,${a.unitId}::uuid,${recipe},${job}::uuid,'failed',800,now()-interval '1 hour',now())`);
+      await db.execute(sql`INSERT INTO result_attempts(id,result_id,sim_job_id,engine_job_id,engine_case_slug,status,source,regime,aoa_deg)
+        VALUES(${a.resultAttemptId}::uuid,${a.resultId}::uuid,${job}::uuid,${job},'c0p05_u166','failed','queued','urans',${a.alpha})`);
+      await db.execute(sql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature)
+        VALUES(${a.token}::uuid,${a.resultAttemptId}::uuid,${"d".repeat(64)})`);
+      const recovery=randomUUID();
+      await db.execute(sql`INSERT INTO progressive_cfd_recovery_plans(id,unit_id,ordinal,parent_attempt_token,parent_job_id,reason)
+        VALUES(${recovery}::uuid,${a.unitId}::uuid,1,${a.previousToken}::uuid,${a.previousJob}::uuid,'needs_urans')`);
+      await db.execute(sql`INSERT INTO progressive_cfd_recovery_claims(attempt_token,recovery_plan_id) VALUES(${a.token}::uuid,${recovery}::uuid)`);
+      const r=a.remote;
+      await db.execute(sql`INSERT INTO solver_evidence_blobs(id,backend,bucket,object_key,generation,compression,mime_type,sha256,byte_size,crc32c,
+        uncompressed_tar_sha256,uncompressed_tar_byte_size,"verifiedAt") VALUES(${a.blobId}::uuid,'gcs',${r.bucket},${r.objectKey},${r.generation},
+          'zstd','application/zstd',${r.storedSha256},${r.storedSize},${r.crc32c},${r.tarSha256},${r.tarSize},now())`);
+      await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,result_id,result_attempt_id,kind,storage_key,sha256,byte_size)
+        VALUES(${a.sourceArtifactId}::uuid,${a.resultId}::uuid,${a.resultAttemptId}::uuid,'engine_bundle','jobs/source-engine-bundle',${r.storedSha256},${r.storedSize})`);
+      await db.execute(sql`INSERT INTO solver_evidence_archives(id,result_id,result_attempt_id,source_artifact_id,blob_id,state)
+        VALUES(${a.archiveId}::uuid,${a.resultId}::uuid,${a.resultAttemptId}::uuid,${a.sourceArtifactId}::uuid,${a.blobId}::uuid,'current')`);
+      for (const member of a.members) {
+        const id=randomUUID();
+        await db.execute(sql`INSERT INTO solver_evidence_artifacts(id,result_id,result_attempt_id,kind,storage_key,sha256,byte_size)
+          VALUES(${id}::uuid,${a.resultId}::uuid,${a.resultAttemptId}::uuid,${member.kind},
+            ${member.kind==="manifest"?a.manifestKey:"jobs/archive-member"},${member.sha256},${member.byteSize})`);
+        await db.execute(sql`INSERT INTO solver_evidence_artifact_members(archive_id,artifact_id,member_path)
+          VALUES(${a.archiveId}::uuid,${id}::uuid,${member.path})`);
+      }
+    }
+    const nativeCommand=(fault="")=>[python,"-B",bridge,volume,"preview",...(fault?[fault]:[])];
+    const preview=(fault="",signal=AbortSignal.timeout(30_000))=>previewHubProgressiveTimeDuplicates(db,{nativeCommand:nativeCommand(fault),signal});
+    const inventory=async()=>JSON.parse((await promisify(execFile)(python,["-B","-c",
+      "import pathlib,hashlib,json,sys; p=pathlib.Path(sys.argv[1]); print(json.dumps([(str(f.relative_to(p)),hashlib.sha256(f.read_bytes()).hexdigest(),f.stat().st_mtime_ns) for f in sorted(p.rglob('*')) if f.is_file()]))",
+      join(volume,"data/jobs",job)],{timeout:10_000})).stdout);
+    const original=await inventory();
+    const first=await preview();
+    const native=first.native as {files:Array<{path:string;allocatedBytes:string}>;inventorySha256:string;allocatedBytes:string};
+    expect(first.activationAuthorized).toBe(false);
+    expect(native.files).toHaveLength(16);
+    expect(native.files.every(f=>/\/0\.00241547159105\/(T|U)$/.test(f.path))).toBe(true);
+    expect(native.files.some(f=>/processor|frames|metadata|\/time$/.test(f.path))).toBe(false);
+    expect(Number(native.allocatedBytes)).toBeGreaterThan(0);
+    expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("8");
+    const second=await preview();
+    expect((second.native as typeof native).inventorySha256).toBe(native.inventorySha256);
+    expect(second.scopeSha256).toBe(first.scopeSha256);
+    expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("8");
+    expect(await inventory()).toEqual(original);
+    // Both failure paths execute the real generation-pinned all-members
+    // verifier; no upload/cleanup path is involved in the product preview.
+    await expect(preview("generation")).rejects.toThrow("native/verification-failed");
+    await expect(preview("tail")).rejects.toThrow("native/verification-failed");
+    const privateError=await preview("private").catch(error=>error);
+    expect(privateError).toBeInstanceOf(HubTimePreviewRefused);
+    expect(privateError.diagnostic.errorClass).toMatch(/^[A-Za-z][A-Za-z0-9_]{0,79}$/);
+    expect(JSON.stringify(privateError)).not.toContain("fixture-private-value");
+    expect(await inventory()).toEqual(original);
+    await expect(preview("lock")).rejects.toThrow("execution-lock-held");
+    const aborted=new AbortController();aborted.abort();
+    await expect(preview("",aborted.signal)).rejects.toThrow();
+    const activeAbort=new AbortController();
+    const interrupted=preview("wait",activeAbort.signal);
+    await vi.waitFor(()=>expect(existsSync(join(volume,"cloud-entered"))).toBe(true),{timeout:10_000,interval:25});
+    activeAbort.abort();
+    await expect(interrupted).rejects.toThrow();
+    await expect(preview()).resolves.toMatchObject({activationAuthorized:false});
+    const a=generated.archives[0];
+    await db.execute(sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${"0".repeat(64)} WHERE sim_job_id=${job}::uuid`);
+    await expect(readHubTimePreviewScope(db)).rejects.toThrow("recorded-stop-owner");
+    await db.execute(sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${analysisContentHash(stopped(job))} WHERE sim_job_id=${job}::uuid`);
+    const extra=randomUUID();
+    await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,sim_job_id,outcome,finished_at)
+      VALUES(${extra}::uuid,${randomUUID()}::uuid,${job}::uuid,'failed',now())`);
+    await expect(readHubTimePreviewScope(db)).rejects.toThrow("exact-eight-attempts");
+    await db.execute(sql`DELETE FROM progressive_cfd_attempts WHERE token=${extra}::uuid`);
+    const claimed=await db.execute(sql`DELETE FROM progressive_cfd_recovery_claims WHERE attempt_token=${a.token}::uuid RETURNING recovery_plan_id`);
+    await expect(readHubTimePreviewScope(db)).rejects.toThrow("authority-unspent_recovery");
+    await db.execute(sql`INSERT INTO progressive_cfd_recovery_claims(attempt_token,recovery_plan_id)
+      VALUES(${a.token}::uuid,${claimed[0]!.recovery_plan_id}::uuid)`);
+    const transactionForAbort=db.transaction.bind(db),duringQuery=new AbortController();
+    let queries=0;
+    const abortSpy=vi.spyOn(db,"transaction").mockImplementation(async (callback,config)=>
+      transactionForAbort(async tx=>callback(new Proxy(tx,{get(target,key,receiver){
+        if (key==="execute") return async (query:Parameters<DB["execute"]>[0])=>{
+          const rows=await target.execute(query);queries++;duringQuery.abort();return rows;
+        };
+        return Reflect.get(target,key,receiver);
+      }})),config));
+    try {await expect(readHubTimePreviewScope(db,job,duringQuery.signal)).rejects.toThrow();}
+    finally {abortSpy.mockRestore();}
+    expect(queries).toBe(1);
+    // A real independent writer can change the unit while the native child
+    // holds the execution lock. The post-read snapshot must refuse that race.
+    const transaction=db.transaction.bind(db);
+    let snapshots=0;
+    const spy=vi.spyOn(db,"transaction").mockImplementation(async (callback,config)=>{
+      if (++snapshots===2) await writer.db.execute(sql`UPDATE progressive_cfd_units SET state='pending' WHERE id=${a.unitId}::uuid`);
+      return transaction(callback,config);
+    });
+    try { await expect(preview()).rejects.toThrow("failed-attempt-owner-or-history"); }
+    finally {spy.mockRestore();}
+    await db.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${a.unitId}::uuid`);
+    await expect(preview()).resolves.toMatchObject({scopeSha256:first.scopeSha256});
+    expect(await inventory()).toEqual(original);
+    await expect(readHubTimePreviewScope(db,randomUUID())).rejects.toThrow("outside-reviewed-pilot");
+    const classification=randomUUID();
+    await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,state)
+      VALUES(${classification}::uuid,${a.resultId}::uuid,${a.resultAttemptId}::uuid,'accepted')`);
+    await expect(readHubTimePreviewScope(db)).rejects.toThrow("failed-attempt-owner-or-history");
+    await db.execute(sql`DELETE FROM result_classifications WHERE id=${classification}::uuid`);
+    const local=join(volume,"data/jobs",job,"cases/c0p05_u166/transient_a0/0.00241547159105/T");
+    const bytes=await readFile(local),changed=Buffer.from(bytes);changed[changed.length-1]^=1;
+    await writeFile(local,changed);
+    const badLocal=await inventory();
+    await expect(preview()).rejects.toThrow("time-file-hash");
+    expect(await inventory()).toEqual(badLocal);
+    await writeFile(local,bytes);
+    const r=JSON.parse((await promisify(execFile)(python,["-B",bridge,volume,"missing-member"],{env,timeout:20_000})).stdout);
+    await db.execute(sql`UPDATE solver_evidence_blobs SET object_key=${r.objectKey},generation=${r.generation},sha256=${r.storedSha256},
+      byte_size=${r.storedSize},crc32c=${r.crc32c},uncompressed_tar_sha256=${r.tarSha256},uncompressed_tar_byte_size=${r.tarSize}
+      WHERE id=${a.blobId}::uuid`);
+    await db.execute(sql`UPDATE solver_evidence_artifacts SET sha256=${r.storedSha256},byte_size=${r.storedSize} WHERE id=${a.sourceArtifactId}::uuid`);
+    await expect(readHubTimePreviewScope(db)).resolves.toBeTruthy();
+    const missingBefore=await inventory();
+    await expect(preview()).rejects.toThrow("native/verification-failed");
+    expect(await inventory()).toEqual(missingBefore);
+  } finally {
+    await connection.sql.end();await writer.sql.end();
+    await client.db.execute(sql`DROP SCHEMA IF EXISTS ${sql.identifier(schema)} CASCADE`);
+    await rm(volume,{recursive:true,force:true});
+  }
+},120_000);
+
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 const promiseId = randomUUID(),
   solver = randomUUID(),

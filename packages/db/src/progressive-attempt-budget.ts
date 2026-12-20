@@ -156,7 +156,9 @@ export function progressiveCfdCompletionRetryAvailableSql(
   )`;
 }
 
-function recoveryClaimConsumedSql(settlingAttemptAlias?: string) {
+/** Shared consumption proof; read-only retention also needs to distinguish
+ * spent numerical history from an independently unspent recovery grant. */
+export function recoveryClaimConsumedSql(settlingAttemptAlias?: string) {
   const settlingToken = settlingAttemptAlias
     ? sql`${sql.identifier(settlingAttemptAlias)}.token`
     : sql`NULL::uuid`;
