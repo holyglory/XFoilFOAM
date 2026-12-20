@@ -109,15 +109,78 @@ The same validated representation is used for inference and its method is stored
 in prediction provenance. This is not a geometry correction or an aerodynamic
 accuracy certificate; unsuitable profiles remain unavailable.
 
-Every existing and new campaign first produces complete NeuralFoil prediction
-curves, then improves coverage with bounded fast OpenFOAM calculations, and finally
-resolves the original angle targets with precise OpenFOAM. By default these are
-strict stages within a sealed campaign execution generation. An explicitly
-adopted execution priority may instead advance its persisted cohorts as described
-below; it never changes the sealed target or numerical recipe.
-Campaign priority applies before stage, least-covered target and information gain.
+### Steady FAST passes across the whole campaign
 
-### Optional subsonic through precise priority
+Decision `n4a7a559d2dc46cff` sets the order for new ordinary campaigns and
+existing campaigns that adopt `steady-fast-passes-v1`. A polar here means one
+airfoil at one exact physical condition. NeuralFoil runs first. A prediction
+that fails the geometry checks stays missing. The CFD stages still cover that
+polar. Keep the two speed groups separate throughout the campaign.
+
+1. For Mach below 1, obtain two accepted steady FAST angles per polar. Wait for
+   every polar to reach two before starting the third pass. Then add one angle
+   per polar per pass until every requested angle has a verified FAST result.
+2. Solve the subsonic precise grid with the original RANS and URANS settings.
+3. Only after all subsonic precise obligations succeed, repeat the FAST passes
+   for Mach 1 and above. Finish with precise work for that group.
+
+Each pass stops at the size of the individual requested grid. A single-angle
+polar needs one result. New grids start near 20% and 50% of their angle span,
+then fill the uncovered third near 80%. On the grid from −5° to 20° in 1°
+steps, the first choices are 0°, 7° and 15°. Later passes favor the largest
+distance to a covered angle, measured in degrees even on irregular grids.
+Retain previous angles and account for work already issued. A failed trial
+can leave room for a different unused angle in that pass. It still leaves a
+gap at its own angle for the final pass.
+
+Apply the minimum across all current generations of the same campaign plan
+and calculation epoch. A new profile can bring the campaign back to an
+earlier pass. Recheck scope and membership before issuing more work. Honor
+existing leases through reporting and settlement, including precise work
+issued before adoption. Keep the numerical identity and evidence of every
+previous calculation. Isolated benchmarks are outside this policy.
+
+Count an angle once after the exact steady FAST execution has stopped and
+its accepted result and archive have been verified. Reused evidence must
+pass the same checks through its recorded origin. Recheck affected counts
+when ownership, evidence or classification changes. A queued job, an
+inconclusive attempt, a transient fallback or a point sampled from a fitted
+curve cannot complete a FAST angle. If a target has no valid steady recipe
+or no remaining admissible steady solution, the full FAST pass stays open.
+In particular, an existing physical-time Mach 3 recipe cannot count as
+steady FAST by changing its label.
+
+Each new compatible observation queues a refit of the whole combined
+curve. A usable provisional history can influence the fit while its angle
+remains open. Conflicting evidence can increase uncertainty. Keep the curve
+preliminary until it has the required matched full-polar validation.
+
+For pass number `k`, sum `max(0, min(k, requested) - verified)` over the
+polars in that speed group. Use the accepted angle rate to estimate time
+remaining. Overlap between CFD evidence, fitted samples and solved angles
+makes adding those counts invalid. Report zero throughput as a stalled
+forecast. If a historical rate is useful, give its date range and mark the
+result as conditional. For later stages include the time waiting for all
+earlier stages.
+
+#### Adopt an existing campaign
+
+After deploying the migration and controller on the hub and workers, preview
+the current campaign, epoch and plan revision. Check the returned target and
+angle counts, generation identities and high-speed count before applying the
+reviewed digest. Use the hub database for both commands.
+
+```sh
+pnpm --filter @aerodb/db exec tsx src/adopt-progressive-fast-passes.ts CAMPAIGN_UUID EPOCH_UUID PLAN_REVISION_UUID --dry-run
+pnpm --filter @aerodb/db exec tsx src/adopt-progressive-fast-passes.ts CAMPAIGN_UUID EPOCH_UUID PLAN_REVISION_UUID --apply REVIEW_SHA256
+```
+
+If enrollment, the plan or epoch has changed, let the scope settle and
+preview again. Repeating an unchanged adoption preserves progress. Check
+the live claim stream on both hosts, verify that accepted historical FAST
+points still count, and compare the reported pass with the per-polar counts.
+
+### Earlier subsonic priority without steady FAST passes
 
 Decision `subsonic-through-precise-priority-20261002` (`ncf57defef73ae0e3`) permits
 an existing campaign to adopt `subsonic-through-precise-v1`. NeuralFoil settles
@@ -126,10 +189,10 @@ precise CFD while higher-speed fast work may remain pending. Low means a finite,
 nonnegative Mach value below 1; exactly Mach 1, missing, malformed and negative
 Mach values belong to the high cohort and cannot be treated as subsonic.
 
-Within the low cohort, a target whose own FAST scope is settled may begin its
-precise grid while other low-Mach targets continue FAST work. This overlap does
-not admit any high-Mach work: the low cohort remains the exclusive admission
-frontier until every low precise obligation is settled.
+For campaigns using this earlier policy alone, a low target whose own FAST
+scope is settled may begin its precise grid while other low-Mach targets
+continue FAST work. Higher speeds still wait until all low precise work
+has finished.
 
 New claims prioritize eligible initial FAST anchors that have never been
 attempted, before new precise work or budget extensions. This gives untouched
@@ -1053,8 +1116,9 @@ term accounts for extending coverage. These are model-based estimates under
 fixed current hyperparameters, not measured improvements in aerodynamic accuracy.
 Every new real observation refits the model before another adaptive decision.
 
-The stage controller waits until every initial fast anchor in the finite
-generation has settled and every bound engine execution has a physical-stop
+For campaigns still using adaptive FAST selection, the stage controller
+waits until every initial fast anchor in the finite generation has settled
+and every bound engine execution has a physical-stop
 receipt. Adaptive decisions retain the exact model and measured cost evidence;
 cost uses the upper median of cumulative durations, counted once per execution
 attempt rather than once per history update. Temporary fit work cannot silently
@@ -1657,8 +1721,9 @@ twelve-hour ceiling is finite; continuation requires measured quality progress.
 Exhaustion remains unresolved work, not successful campaign completion. Reuse
 compatible meshes and warm starts. Benchmark physical cores versus SMT/MPI by
 useful throughput rather than assuming nominal thread count means equal capacity.
-The fast-stage transient fallback uses four solver processes by default. An
-operator benchmark may set `SWEEPER_PROGRESSIVE_FAST_SOLVER_PROCESSES` to a
+Where the older adaptive policy permits a fast-stage transient fallback,
+it uses four solver processes by default. An operator benchmark may set
+`SWEEPER_PROGRESSIVE_FAST_SOLVER_PROCESSES` to a
 value from one through eight; the setting is capped at eight, applies only when
 the immutable setup does not specify a process count, and leaves
 precise-stage jobs unchanged. A separate benchmark may set
