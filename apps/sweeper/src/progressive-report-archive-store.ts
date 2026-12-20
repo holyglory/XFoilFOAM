@@ -13,7 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createGzip } from "node:zlib";
 import { createReadStream, createWriteStream } from "node:fs";
 import { unlink } from "node:fs/promises";
-import { Readable } from "node:stream";
+import { addAbortSignal, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -204,10 +204,9 @@ export class ProgressiveReportArchiveStore {
     }
     assertProgressiveReportArchiveIdentity(identity);
     const file = this.pinnedFile(identity);
-    return readProgressiveReportArchiveText(
-      file.createReadStream({ validation: "crc32c", decompress: false }),
-      identity,
-    );
+    const stream = file.createReadStream({ validation: "crc32c", decompress: false });
+    if (identity.signal) addAbortSignal(identity.signal,stream);
+    return readProgressiveReportArchiveText(stream,identity);
   }
 
   async visitRemoteJsonl(

@@ -36,7 +36,7 @@ The work membership is bounded to 512 per group and 2,048 across the operation;
 the existing diagnostic reader's job, history and report ceilings also apply.
 
 ```sh
-pnpm --filter @aerodb/db settle:progressive-fast-exhausted-claims \
+pnpm --filter @aerodb/sweeper settle:progressive-fast-exhausted-claims \
   CAMPAIGN_UUID GENERATION_UUID COUNT --dry-run UNIT_UUID...
 ```
 
@@ -44,7 +44,7 @@ Review the exact IDs, effect and non-null `scopeSignature`. Apply is a separate
 invocation with that exact proof hash and the same reviewed selection:
 
 ```sh
-pnpm --filter @aerodb/db settle:progressive-fast-exhausted-claims \
+pnpm --filter @aerodb/sweeper settle:progressive-fast-exhausted-claims \
   CAMPAIGN_UUID GENERATION_UUID COUNT --apply REVIEWED_SHA256 UNIT_UUID...
 ```
 
@@ -66,3 +66,22 @@ remote executions take the existing replay path, which does not re-enter plan
 creation. The operator makes no tombstone that could suppress future genuinely
 new material evidence or independently authorized work. Repeating an old apply
 fails; inspect current state rather than treating replay as a new authorization.
+
+Run this dedicated command in the existing HUB runtime with deployment role
+`hub`, the configured HUB database (`remote_solver_enabled=false`), evidence
+bucket and existing workload authentication. It starts no service and contacts no
+solver. The former DB-only entry point refuses before connecting: database
+packages do not own cloud readers. The sweeper installs the real generation-pinned
+report store and original-attempt store, with no alternate source or credential
+flag. Both JSONL and shared-result report formats keep their native verification.
+The operation has a five-minute deadline, existing per-report read limits and
+20-second SQL/3-second lock bounds. SIGINT/SIGTERM abort preparation; cancellation
+is checked around the guarded update, and pending work is joined before adapters
+and connections close. A lost response can leave the outcome unknown: inspect
+unit state and obtain a new reviewed preview rather than replaying automatically.
+
+Archived raw-attempt digests still require the existing completed shortening
+event, original application SHA and matching native history projection. Mixed
+remote histories additionally hydrate cold attempts through the real HUB attempt
+reader before the transaction. Missing/corrupt objects, wrong generations,
+ambiguous claims, stale signatures and incomplete groups continue to refuse.

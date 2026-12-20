@@ -12995,6 +12995,7 @@ describe("bounded progressive numerical recovery", () => {
     kind: "needs_urans" | "hard_solver" | "original_sweep" | "remote_targeted" | "remote_sweep",
     verify: (fixture: Awaited<ReturnType<typeof cfdEvidenceFixture>>, jobs: string[]) => Promise<void>,
   ) {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","hub");
     const angles = kind==="original_sweep" || kind==="remote_sweep" ? [0,2] : [9];
     await withFreshDiagnosticExecution(32.971 + (sequence+1)/10000,angles,async (envelope,fixture) => {
       await db.update(simJobs).set({ engineJobId:fixture.engineJobId,status:"running" }).where(eq(simJobs.id,fixture.composed.jobId));
@@ -13211,6 +13212,76 @@ describe("bounded progressive numerical recovery", () => {
           throw rollback;
         })).rejects.toBe(rollback);
       }
+    });
+  },240_000);
+
+  it("caps repeated never-started submissions through the HUB operator with archived remote-only signed original-sweep reports", async () => {
+    const { exhaustedClaimsArchiveObjects } = await import("../../../apps/sweeper/test/fast-exhausted-claims-archive-fixture");
+    const { settleFastExhaustedClaimsFromHub } = await import("../../../apps/sweeper/src/fast-exhausted-claims-operator");
+    const { parseFastExhaustedClaimsCli } = await import("../../../apps/sweeper/src/settle-progressive-fast-exhausted-claims-cli");
+    const { installProgressiveReportArchiveReader } = await import("../src/progressive-report-reader");
+    await withExhaustedClaims("remote_sweep",async (fixture,jobs) => {
+      const cloud=exhaustedClaimsArchiveObjects();
+      vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET",cloud.bucket);
+      await cloud.archive(db,jobs);
+      const args=[fixture.campaignId,fixture.leases[0].generationId,String(fixture.leases.length)];
+      const ids=fixture.leases.map(row => row.id);
+      const chosen=parseFastExhaustedClaimsCli([...args,"--dry-run",...ids]);
+      const options={storage:cloud.storage};
+      const units=() => db.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+        WHERE unit.work_id=${fixture.leases[0].workId}::uuid ORDER BY unit.id`);
+      const before=await units();
+      expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${fixture.composed.jobId}::uuid`)).toEqual([]);
+      installProgressiveReportArchiveReader(null);
+      await expect(settleProgressiveFastExhaustedClaims(db,chosen)).rejects.toThrow("reader is not installed");
+      const preview=await settleFastExhaustedClaimsFromHub(db,chosen,options);
+      expect(preview).toMatchObject({eligible:2,transitioned:0,scopeSignature:expect.stringMatching(/^[a-f0-9]{64}$/)});
+      expect(await units()).toEqual(before);
+      expect(cloud.reads.length).toBeGreaterThan(0);
+      const apply=parseFastExhaustedClaimsCli([...args,"--apply",preview.scopeSignature!,...ids]);
+      const [key,object]=[...cloud.objects.entries()].find(([key]) => key.includes(fixture.composed.jobId))!;
+      const original=Buffer.from(object.bytes);
+      object.bytes=Buffer.from(original);object.bytes[object.bytes.length-1]=object.bytes.at(-1)! ^ 1;
+      await expect(settleFastExhaustedClaimsFromHub(db,apply,options)).rejects.toThrow();
+      expect(await units()).toEqual(before);
+      object.bytes=original;
+      cloud.objects.delete(key);
+      await expect(settleFastExhaustedClaimsFromHub(db,apply,options)).rejects.toThrow();
+      expect(await units()).toEqual(before);
+      cloud.objects.set(key,object);
+      const generation=object.metadata.generation;
+      object.metadata.generation="9007199254740993124";
+      await expect(settleFastExhaustedClaimsFromHub(db,apply,options)).rejects.toThrow();
+      object.metadata.generation=generation;
+      expect(await units()).toEqual(before);
+      const abort=new AbortController();
+      cloud.stall(true);cloud.onRead(() => queueMicrotask(() => abort.abort(new Error("fixture interrupted"))));
+      await expect(settleFastExhaustedClaimsFromHub(db,apply,{...options,signal:abort.signal})).rejects.toThrow();
+      expect(cloud.streams.at(-1)?.destroyed).toBe(true);
+      cloud.stall(false);cloud.onRead();
+      expect(await units()).toEqual(before);
+      for (const role of ["remote-solver",""]) {
+        vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE",role);
+        await expect(settleFastExhaustedClaimsFromHub(db,apply,options)).rejects.toThrow("hub-only");
+      }
+      vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","hub");
+      const rollback=new Error("rollback isolated wrong HUB settings");
+      await expect(db.transaction(async raw => {
+        const tx=raw as unknown as DB;
+        await tx.execute(sql`CREATE TEMP TABLE sync_api_settings ON COMMIT DROP AS SELECT * FROM public.sync_api_settings WHERE id=1`);
+        await tx.execute(sql`SET LOCAL search_path=pg_temp,public`);
+        await tx.execute(sql`UPDATE sync_api_settings SET remote_solver_enabled=true WHERE id=1`);
+        await expect(settleFastExhaustedClaimsFromHub(tx,apply,options)).rejects.toThrow("configured hub database");
+        throw rollback;
+      })).rejects.toBe(rollback);
+      expect(await units()).toEqual(before);
+      const applied=await settleFastExhaustedClaimsFromHub(db,apply,options);
+      expect(applied).toMatchObject({mode:"apply",transitioned:2,scopeSignature:preview.scopeSignature});
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid`))
+        .toEqual([{state:"gap"},{state:"gap"}]);
+      expect(await db.execute(sql`SELECT count(*)::integer AS n FROM progressive_cfd_recovery_claims claim
+        JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id WHERE plan.parent_job_id=${fixture.composed.jobId}::uuid`)).toEqual([{n:4}]);
+      await expect(settleProgressiveFastExhaustedClaims(db,chosen)).rejects.toThrow();
     });
   },240_000);
 
