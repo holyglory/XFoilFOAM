@@ -37,6 +37,7 @@ import {
   type WorkerRetirementOriginalMedia,
 } from "./worker-retirement-original-media";
 import { prepareWorkerRetirementDualMedia } from "./worker-retirement-dual-media";
+import { inRetirementPhase, retirementFailure, workerRetirementDiagnostic } from "./worker-retirement-diagnostics";
 import {
   workerOriginalMediaSource,
   readWorkerOriginalMediaCustody,
@@ -231,13 +232,13 @@ export async function prepareClosedFrameImageCustody(
     FROM solver_evidence_artifacts WHERE engine_job_id=${job} AND kind='frame_image' ORDER BY id`);
   if (!rows.length) return [];
   const files = await readClosedFrameImageFiles(volume, job, rows, signal);
-  const prepared = await prepareWorkerRetirementFrameImages(db, job, {
+  const prepared = await inRetirementPhase("frame-images", () => prepareWorkerRetirementFrameImages(db, job, {
     rows,
     files,
     points,
     transfer: {mediaRoot: volume},
     signal,
-  });
+  }));
   return prepared.map((entry) => entry.receipt);
 }
 
@@ -362,16 +363,17 @@ export async function callNative(
 
 async function native(options: Options, packet: Packet, gate?: WorkerDetachFence): Promise<Receipt> {
   if (!isClosedProgressiveNativeOwner(packet.owner))
-    throw Error("Missing exact retirement filesystem owner");
+    throw retirementFailure("local-ownership", "local-ownership", "Missing exact retirement filesystem owner");
   if ((packet.action !== "preview") !== Boolean(gate))
-    throw Error("Missing worker retirement fence");
-  const result = (await callNative(options, packet, gate && { plan: packet.plan!, fence: gate })) as Receipt;
+    throw retirementFailure("local-ownership", "local-ownership", "Missing worker retirement fence");
+  const result = (await inRetirementPhase(packet.action === "preview" ? "native-preview" : "native-release",
+    () => callNative(options, packet, gate && { plan: packet.plan!, fence: gate }))) as Receipt;
   if (
     !authentic(result, packet.job) ||
     result.status !== (packet.action === "preview" ? "planned" : "removed") ||
     (packet.plan && packet.plan !== result.plan)
   )
-    throw Error("Invalid worker retirement receipt");
+    throw retirementFailure(packet.action === "preview" ? "native-preview" : "native-release", "protocol", "Invalid worker retirement receipt");
   return result;
 }
 
@@ -776,9 +778,9 @@ async function released(
   signal: AbortSignal,
   prepareMissingOriginals = false,
 ) {
-  const actual = await assertRegisteredCheckpointReleased(db, job, signal);
+  const actual = await inRetirementPhase("checkpoint", () => assertRegisteredCheckpointReleased(db, job, signal));
   if (!actual || actual !== snapshot.indexed.assignment)
-    throw Error("Checkpoint authority changed");
+    throw retirementFailure("checkpoint", "checkpoint-held", "Checkpoint authority changed");
   if (snapshot.media.length) {
     // The hub applies current/retained campaign and epoch authority to the
     // original source, independently of display assets or a worker cache.
@@ -800,15 +802,15 @@ async function released(
     }
   } else if (!snapshot.saved.automaticVerification) {
     const previous = snapshot.reverification!.hub;
-    const current = await affirmClosedWorkingFileEpoch(
+    const current = await inRetirementPhase("checkpoint", () => affirmClosedWorkingFileEpoch(
       db,
       job,
       previous,
       signal,
-    );
+    ));
     const identity = ({ checkedAt: _at, ...value }: typeof current) => value;
     if (!isDeepStrictEqual(identity(current), identity(previous)))
-      throw Error("Historical working-file epoch authority changed");
+      throw retirementFailure("checkpoint", "checkpoint-held", "Historical working-file epoch authority changed");
   }
 }
 
@@ -820,7 +822,7 @@ async function fenced<T>(
   signal: AbortSignal,
   mutate: (tx: DB) => Promise<T>,
 ) {
-  return withInitialRetentionFenceRetry(
+  return inRetirementPhase("authorization", () => withInitialRetentionFenceRetry(
     db,
     signal,
     timeout,
@@ -830,10 +832,10 @@ async function fenced<T>(
     async (tx) => {
       const fresh = await readState(tx, job, true);
       if (!isDeepStrictEqual(fresh, prior))
-        throw Error("Worker custody or ownership changed");
+        throw retirementFailure("authorization", "source-changed", "Worker custody or ownership changed");
       return mutate(tx);
     },
-  );
+  ));
 }
 
 async function persist(
@@ -870,12 +872,12 @@ async function retireClosedWorkerJobInternal(
   )
     throw Error("Invalid worker retirement scope");
   signal.throwIfAborted();
-  const prior = await db.transaction(async (raw) => {
+  const prior = await inRetirementPhase("local-ownership", () => db.transaction(async (raw) => {
     await raw.execute(
       sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('jit','off',true)`,
     );
     return readState(raw as unknown as DB, job);
-  });
+  }));
   const { saved, indexed, retirement } = prior;
   if (
     options.ordinaryPlan !== undefined &&
@@ -922,19 +924,19 @@ async function retireClosedWorkerJobInternal(
     if (!retirement || retirement.plan !== options.plan)
       throw Error("Missing durable retirement authorization");
     if (prior.media.length) {
-      const prepared = await prepareWorkerRetirementDualMedia(
+      const prepared = await inRetirementPhase("source", () => prepareWorkerRetirementDualMedia(
         db,
         job,
         { rows: prior.media, prior: retirement.originalMedia, selectedPrior: retirement.selectedMedia,
           aggregate: { planSha256: saved.planSha256, scientificSha256: saved.scientificSha256,
             mediaSha256: saved.mediaSha256! }, signal },
-      );
+      ));
       packet.originalMedia = prepared.originalMedia;
       packet.selectedMedia = prepared.selectedMedia;
     }
   } else {
     const peer = new RetentionFiles(options.volume, signal);
-    const replay = await closedProgressiveJob(
+    const replay = await inRetirementPhase("archive-replay", () => closedProgressiveJob(
       db,
       {
         restoreArchive: peer.restoreArchive.bind(peer),
@@ -981,7 +983,7 @@ async function retireClosedWorkerJobInternal(
         prepareFrameCustody: (id, points, frameSignal) =>
           prepareClosedFrameImageCustody(db, id, options.volume, points, frameSignal),
       },
-    );
+    ));
     if (
       !("workingRead" in replay) ||
       !isDeepStrictEqual(replay.workingRead, indexed) ||
@@ -1034,7 +1036,7 @@ async function retireClosedWorkerJobInternal(
     if (prior.media.length) {
       if (!replay.plan.mediaFiles)
         throw Error("Missing native original media inventory");
-      const prepared = await prepareWorkerRetirementDualMedia(
+      const prepared = await inRetirementPhase("source", () => prepareWorkerRetirementDualMedia(
         db,
         job,
         {
@@ -1050,7 +1052,7 @@ async function retireClosedWorkerJobInternal(
             : {}),
           signal,
         },
-      );
+      ));
       packet.originalMedia = prepared.originalMedia;
       packet.selectedMedia = prepared.selectedMedia;
       const restored = createHash("sha256")
@@ -1386,6 +1388,7 @@ export async function retireNextWorkerJob(
             component: "remote-workspace-retention",
             job,
             held: reason,
+            diagnostic: workerRetirementDiagnostic(error),
           }),
         );
       }

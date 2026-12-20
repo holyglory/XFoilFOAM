@@ -3,11 +3,13 @@ import { registeredWorkerArchiveOwner, type DB } from "@aerodb/db";
 import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import { sql } from "drizzle-orm";
+import { markRetirementFailure } from "./worker-retirement-diagnostics";
 import { CHECKPOINT_RETENTION_CAPABILITY, CHECKPOINT_RETENTION_HEADER } from "@aerodb/db/progressive-checkpoint-authority";
 
 export class ArchiveAdmissionBusy extends Error {
   constructor(readonly retryAfterMs: number) {
     super("Registered archive admission remains busy (HTTP 503)");
+    markRetirementFailure(this, { phase: "checkpoint", code: "pre-admission-busy", httpStatus: 503 });
   }
 }
 

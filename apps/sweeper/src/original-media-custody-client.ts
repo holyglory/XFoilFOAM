@@ -20,6 +20,7 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { ownReadable } from "./owned-readable";
 import { readArchiveBrokerResponse } from "./report-archive-broker-client";
+import { inRetirementPhase, markRetirementFailure, retirementFailure, type RetirementPhase } from "./worker-retirement-diagnostics";
 
 /** Load the actual original row, not a hub presentation variant or a rounded
  * physical lookup. This function never mutates or retires worker state. */
@@ -45,7 +46,7 @@ export async function workerOriginalMediaSource(
       AND retained.sequence=association.sequence AND retained.result_attempt_id=association.result_attempt_id
       AND retained.point_content_signature=association.point_content_signature
     WHERE media.id=${mediaId}::uuid AND job.id=${executionId}::uuid`);
-  if (rows.length !== 1) throw Error("No exact closed worker media source");
+  if (rows.length !== 1) throw retirementFailure("source", "source-changed", "No exact closed worker media source");
   const r = rows[0]!,
     receipt = r.receipt as Record<string, unknown>;
   if (
@@ -57,7 +58,7 @@ export async function workerOriginalMediaSource(
     receipt.remoteResultId !== r.result_id ||
     receipt.remoteResultAttemptId !== r.result_attempt_id
   )
-    throw Error("Original worker media differs from its retained hub receipt");
+    throw retirementFailure("source", "source-changed", "Original worker media differs from its retained hub receipt");
   return originalMediaSource({
     version: 1,
     solverId: owner.envelope.solverId,
@@ -86,6 +87,7 @@ export function exactReceipt(
   value: unknown,
   source: OriginalMediaSource,
   started?: number,
+  phase: RetirementPhase = "receipt",
 ): OriginalMediaCustodyReceipt {
   const r = value as OriginalMediaCustodyReceipt;
   if (
@@ -111,46 +113,71 @@ export function exactReceipt(
       Date.parse(r.object.verifiedAt) < started - 60_000) ||
     Date.parse(r.object.verifiedAt) > Date.now() + 60_000
   )
-    throw Error(
+    throw retirementFailure(phase, "receipt-mismatch",
       "Original media acknowledgement differs from its exact source or fresh readback",
     );
   return r;
 }
 const ORIGINAL_MEDIA_ADMISSION_MAX_REPLAYS = 8;
 const ORIGINAL_MEDIA_ADMISSION_MAX_RETRY_AFTER_MS = 30_000;
+type MediaResponseContext = { phase: RetirementPhase; code?: "admission-replay-limit" | "admission-wait-limit";
+  httpStatus: number; admissionReplays: number; admissionWaitMs: number };
+const mediaResponses = new WeakMap<Response, MediaResponseContext>();
 
 // Only retry read-only requests the hub explicitly rejected *before*
 // admission. Keep the same challenge, source, generation and absolute
 // deadline. Uploads and ambiguous cloud/transport failures stay single-shot.
-async function readMedia(
+export async function readOriginalMediaMetadata(
   url: string,
   request: RequestInit & { method: "POST"; body: string; signal: AbortSignal },
+  phase: "receipt" | "fresh-verification" = "receipt",
 ): Promise<Response> {
+  if (request.method !== "POST")
+    throw retirementFailure(phase, "protocol", "Original media metadata admission requires a read-only POST");
   let replays = 0;
   let retryAfterTotalMs = 0;
-  for (;;) {
-    request.signal.throwIfAborted();
-    const response = await fetch(url, request);
-    const wait = await registeredArchiveAdmissionDelay(response);
-    if (wait === null) return response;
-    await response.body?.cancel();
-    if (
-      replays >= ORIGINAL_MEDIA_ADMISSION_MAX_REPLAYS ||
-      retryAfterTotalMs + wait > ORIGINAL_MEDIA_ADMISSION_MAX_RETRY_AFTER_MS
-    )
-      return response;
-    replays++;
-    retryAfterTotalMs += wait;
-    await delay(wait, undefined, { signal: request.signal });
+  let lastStatus: number | undefined;
+  try {
+    for (;;) {
+      request.signal.throwIfAborted();
+      lastStatus = undefined;
+      const response = await fetch(url, request);
+      lastStatus = response.status;
+      const context: MediaResponseContext = { phase, httpStatus: response.status,
+        admissionReplays: replays, admissionWaitMs: retryAfterTotalMs };
+      mediaResponses.set(response, context);
+      const wait = await registeredArchiveAdmissionDelay(response);
+      if (wait === null) return response;
+      await response.body?.cancel();
+      if (replays >= ORIGINAL_MEDIA_ADMISSION_MAX_REPLAYS) {
+        context.code = "admission-replay-limit";
+        return response;
+      }
+      if (retryAfterTotalMs + wait > ORIGINAL_MEDIA_ADMISSION_MAX_RETRY_AFTER_MS) {
+        context.code = "admission-wait-limit";
+        return response;
+      }
+      replays++;
+      retryAfterTotalMs += wait;
+      await delay(wait, undefined, { signal: request.signal });
+    }
+  } catch (error) {
+    throw markRetirementFailure(error, { phase, ...(lastStatus ? { httpStatus: lastStatus } : {}),
+      admissionReplays: replays, admissionWaitMs: retryAfterTotalMs });
   }
 }
 
-async function responseReceipt(response: Response) {
+export async function originalMediaResponseReceipt(response: Response, phase: RetirementPhase = "receipt") {
+  const context: Partial<MediaResponseContext> & { phase: RetirementPhase; httpStatus: number } =
+    mediaResponses.get(response) ?? { phase, httpStatus: response.status };
   if (!response.ok) {
     await response.body?.cancel();
-    throw Error(`Original media custody request failed (${response.status})`);
+    throw markRetirementFailure(Error(`Original media custody request failed (${response.status})`), {
+      ...context, code: context.code ?? ([401, 403].includes(response.status) ? "authentication"
+        : response.status === 503 ? "http-503" : response.status === 409 ? "source-changed" : "http-error"),
+    });
   }
-  return readArchiveBrokerResponse(response);
+  return inRetirementPhase(context.phase, () => readArchiveBrokerResponse(response));
 }
 
 /** Load the immutable hub acknowledgement through the authenticated evidence
@@ -167,7 +194,7 @@ export async function readWorkerOriginalMediaCustody(
     );
   originalMediaSource(source);
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
-  const response = await readMedia(
+  const response = await readOriginalMediaMetadata(
     custodyUrl(owner.baseUrl, source) + "/upload/receipt",
     {
       method: "POST",
@@ -186,7 +213,7 @@ export async function readWorkerOriginalMediaCustody(
       body: JSON.stringify({ sourceSha256: analysisContentHash(source) }),
     },
   );
-  return exactReceipt(await responseReceipt(response), source);
+  return exactReceipt(await originalMediaResponseReceipt(response), source);
 }
 
 /** Bounded acknowledgement discovery, never fresh proof. An older hub's absent
@@ -207,7 +234,7 @@ export async function readWorkerOriginalMediaCustodies(
         s.sourceInstanceId !== first.sourceInstanceId))
     throw Error("Invalid bounded original media lookup");
   const owner = await registeredWorkerArchiveOwner(db, first.executionId);
-  const response = await readMedia(
+  const response = await readOriginalMediaMetadata(
     `${owner.baseUrl}/progressive-executions/${first.executionId}/original-media/upload/receipts`,
     {
       method: "POST", redirect: "error",
@@ -221,7 +248,7 @@ export async function readWorkerOriginalMediaCustodies(
     signal.throwIfAborted();
     return null;
   }
-  const result = await responseReceipt(response) as { version: number; items: Record<string, unknown>[] };
+  const result = await originalMediaResponseReceipt(response) as { version: number; items: Record<string, unknown>[] };
   if (!result || result.version !== 1 || !Array.isArray(result.items) || result.items.length !== sources.length)
     throw Error("Original media lookup differs from its exact inventory");
   return result.items.map((item, index) => {
@@ -231,7 +258,9 @@ export async function readWorkerOriginalMediaCustodies(
     if (item.status === 200) return exactReceipt(item.receipt, source);
     if ((item.status !== 409 && item.status !== 503) || Object.hasOwn(item, "receipt"))
       throw Error("Invalid original media lookup outcome");
-    return Error(`Original media custody request failed (${item.status})`);
+    return markRetirementFailure(Error(`Original media custody request failed (${item.status})`), {
+      phase: "receipt", code: item.status === 503 ? "http-503" : "source-changed", httpStatus: item.status,
+    });
   });
 }
 
@@ -286,9 +315,10 @@ export async function putWorkerOriginalMediaCustody(
       duplex: "half",
     } as RequestInit & { duplex: "half" });
     const receipt = exactReceipt(
-      await responseReceipt(response),
+      await originalMediaResponseReceipt(response, "upload"),
       source,
       started,
+      "upload",
     );
     body.throwIfFailed();
     const after = await file.stat();
@@ -308,7 +338,7 @@ export async function putWorkerOriginalMediaCustody(
         await workerOriginalMediaSource(db, executionId, mediaId),
       ) !== receipt.sourceSha256
     )
-      throw Error("Original worker media source changed during custody");
+      throw retirementFailure("upload", "source-changed", "Original worker media source changed during custody");
     return receipt;
   } finally {
     try {
@@ -334,11 +364,11 @@ export async function verifyWorkerOriginalMediaCustody(
     prior.source.mediaId,
   );
   if (analysisContentHash(source) !== prior.sourceSha256)
-    throw Error("Original media source differs from its acknowledgement");
+    throw retirementFailure("fresh-verification", "source-changed", "Original media source differs from its acknowledgement");
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
   const challengeId = randomUUID(),
     started = Date.now();
-  const response = await readMedia(
+  const response = await readOriginalMediaMetadata(
     custodyUrl(owner.baseUrl, source) + "/upload/verify",
     {
       method: "POST",
@@ -358,24 +388,31 @@ export async function verifyWorkerOriginalMediaCustody(
         challengeId,
       }),
     },
+    "fresh-verification",
   );
-  const raw = (await responseReceipt(
+  const raw = (await originalMediaResponseReceipt(
     response,
+    "fresh-verification",
   )) as OriginalMediaCustodyReceipt & { challengeId: string };
-  const fresh = exactReceipt(raw, source, started);
+  const fresh = exactReceipt(raw, source, started, "fresh-verification");
   const content = ({
     verifiedAt: _verifiedAt,
     ...rest
   }: OriginalMediaCustodyReceipt["object"]) => rest;
+  if (raw.challengeId !== challengeId)
+    throw retirementFailure("fresh-verification", "challenge-mismatch",
+      "Fresh original media proof changed its source, challenge or immutable generation");
+  if (fresh.object.generation !== prior.object.generation)
+    throw retirementFailure("fresh-verification", "generation-mismatch",
+      "Fresh original media proof changed its source, challenge or immutable generation");
   if (
-    raw.challengeId !== challengeId ||
     analysisContentHash(content(fresh.object)) !==
       analysisContentHash(content(prior.object)) ||
     analysisContentHash(
       await workerOriginalMediaSource(db, source.executionId, source.mediaId),
     ) !== prior.sourceSha256
   )
-    throw Error(
+    throw retirementFailure("fresh-verification", "source-changed",
       "Fresh original media proof changed its source, challenge or immutable generation",
     );
   return { ...fresh, challengeId };

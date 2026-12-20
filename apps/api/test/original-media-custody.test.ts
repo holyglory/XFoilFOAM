@@ -59,7 +59,8 @@ import {
 } from "../../sweeper/src/frame-image-custody-client";
 import { prepareWorkerRetirementDualMedia } from "../../sweeper/src/worker-retirement-dual-media";
 import { prepareWorkerRetirementOriginalMedia } from "../../sweeper/src/worker-retirement-original-media";
-import { nativeOriginalSource } from "../../sweeper/src/native-original-media-custody-client";
+import { nativeOriginalSource, putNativeOriginalMediaCustody, verifyNativeOriginalMediaCustody } from "../../sweeper/src/native-original-media-custody-client";
+import { workerRetirementDiagnostic, workerRetirementFailureFields, inRetirementPhase, retirementFailure } from "../../sweeper/src/worker-retirement-diagnostics";
 import {
   prepareClosedFrameImageCustody,
   retireNextWorkerJob,
@@ -1302,6 +1303,9 @@ it("prepares 64 missing native PNGs with 64 retained selected PNGs through regis
       }
       const rawFetch = globalThis.fetch;
       let activePuts = 0, maxPuts = 0, putCalls = 0;
+      let nativeBusy = 2, nativeFault: "" | "verify" | "put" | "auth" = "";
+      const nativeIds = new Set(natives.map(source => source.mediaId));
+      const nativeRequests: { body: string; busy: boolean }[] = [];
       workerHttp(async (input, init) => {
         const isPut = init?.method === "PUT" && originalMediaRequestKind(String(input)) === "put";
         if (isPut) {
@@ -1310,6 +1314,20 @@ it("prepares 64 missing native PNGs with 64 retained selected PNGs through regis
           maxPuts = Math.max(maxPuts, activePuts);
         }
         try {
+          const native = Array.from(nativeIds).some(id => String(input).includes("/original-media/" + id));
+          if (native && init?.method === "POST" && String(input).endsWith("/upload/verify")) {
+            nativeRequests.push({ body: String(init.body), busy: nativeBusy > 0 });
+            if (nativeBusy > 0) {
+              nativeBusy--;
+              const body = JSON.stringify({ code: "sync_capacity_busy", retryAfterMs: 1000 });
+              return new Response(body, { status: 503, headers: { "content-type": "application/json",
+                "content-length": String(Buffer.byteLength(body)), "retry-after": "1" } });
+            }
+            if (nativeFault === "verify" || nativeFault === "auth")
+              return new Response("private failure must never be logged", { status: nativeFault === "auth" ? 403 : 503 });
+          }
+          if (native && isPut && nativeFault === "put")
+            return new Response("private uncertain upload", { status: 503 });
           return await rawFetch(input, init);
         } finally {
           if (isPut) activePuts--;
@@ -1352,6 +1370,45 @@ it("prepares 64 missing native PNGs with 64 retained selected PNGs through regis
       expect(prepared.selectedMedia).toHaveLength(64);
       expect(new Set(prepared.originalMedia.map(proof => proof.receipt.source.mediaId)).size).toBe(64);
       expect(new Set(prepared.selectedMedia.map(proof => proof.receipt.source.mediaId)).size).toBe(64);
+      for (const rejected of nativeRequests.filter(request => request.busy))
+        expect(nativeRequests.filter(request => request.body === rejected.body)).toHaveLength(2);
+      const binding = { aggregate, representativeMediaId: selected[0]!.mediaId,
+        file: nativeFiles[0]!, source: natives[0]! };
+      const prior = prepared.originalMedia.find(proof => proof.receipt.source.mediaId === binding.source.mediaId)!.receipt;
+      for (const fault of ["verify", "auth"] as const) {
+        nativeFault = fault;
+        const before = nativeRequests.length;
+        const error = await verifyNativeOriginalMediaCustody(x.db, binding, prior, AbortSignal.timeout(30_000)).catch(error => error);
+        expect(error).toBeInstanceOf(Error);
+        expect(workerRetirementDiagnostic(error)).toMatchObject({ phase: "fresh-verification",
+          code: fault === "auth" ? "authentication" : "http-503", httpStatus: fault === "auth" ? 403 : 503,
+          admissionReplays: 0, admissionWaitMs: 0 });
+        const logged = workerRetirementFailureFields(error);
+        expect(logged).toMatchObject({ reason: "custody check failed", failure: "verification",
+          diagnostic: { phase: "fresh-verification", httpStatus: fault === "auth" ? 403 : 503 } });
+        expect(JSON.stringify(logged)).not.toContain("private");
+        expect(JSON.stringify(logged)).not.toContain(binding.source.path);
+        expect(nativeRequests).toHaveLength(before + 1);
+        expect(putCalls).toBe(64);
+      }
+      nativeFault = "put";
+      const cloudUploads = x.cloud.state.uploads;
+      const uploadError = await putNativeOriginalMediaCustody(x.db, root, binding).catch(error => error);
+      expect(uploadError).toBeInstanceOf(Error);
+      expect(workerRetirementDiagnostic(uploadError)).toMatchObject({ phase: "upload", code: "http-503", httpStatus: 503 });
+      expect(putCalls).toBe(65); // One failed PUT, never replayed.
+      expect(x.cloud.state.uploads).toBe(cloudUploads);
+      nativeFault = "";
+      const privateError = Object.assign(Error("private harmless looking secret"), {
+        cause: Object.assign(Error("private query"), { code: "55P03", sql: "never-log-sql" }),
+        headers: { authorization: "never-log-credential" }, path: root,
+      });
+      const databaseError = await inRetirementPhase("fresh-verification", () => Promise.reject(privateError)).catch(error => error);
+      expect(databaseError).toBe(privateError);
+      expect(workerRetirementFailureFields(databaseError)).toEqual({ reason: "custody check failed", failure: "verification",
+        database: "55P03", diagnostic: { version: 1, phase: "fresh-verification", code: "database", database: "55P03" } });
+      expect(workerRetirementDiagnostic(retirementFailure("source", "source-changed", "private"))).toEqual({
+        version: 1, phase: "source", code: "source-changed" });
     } finally {
       vi.unstubAllGlobals();
       await x.app.close();
@@ -2524,6 +2581,27 @@ it("uploads and freshly verifies through the real worker client using only its e
         );
         expect(fresh.object.generation).toBe(receipt.object.generation);
         expect(fresh.challengeId).toMatch(/^[a-f0-9-]{36}$/);
+        // The metadata deadline includes pool acquisition, not just row waits.
+        // Advance only this fixture's monotonic clock while a real nested
+        // transaction is acquired; no budget is enlarged and no cloud replay.
+        const warmReceipt = await x.uploadReceipt(source);
+        expect(warmReceipt.status).toBe(200);
+        await warmReceipt.json();
+        const receiptWarnings = vi.spyOn(x.app.log, "warn");
+        const transact = x.db.transaction.bind(x.db);
+        const waitingPool = vi.spyOn(x.db, "transaction").mockImplementation(async (run) => {
+          clockOffset += 8_001;
+          return transact(run);
+        });
+        const beforePoolReads = x.cloud.state.reads;
+        try {
+          const heldReceipt = await x.uploadReceipt(source);
+          expect(heldReceipt.status).toBe(503);
+          expect(await heldReceipt.json()).toEqual({ error: "Original media custody or exact cloud verification failed" });
+          expect(receiptWarnings.mock.lastCall).toEqual([{ event: "original_media_receipt_failed", stage: "pool-acquire", failure: "timeout" }]);
+          expect(waitingPool).toHaveBeenCalledTimes(1);
+          expect(x.cloud.state.reads).toBe(beforePoolReads);
+        } finally { waitingPool.mockRestore(); }
         const readsBeforePushOff = x.cloud.state.reads;
         x.state.push = false;
         const pushOffReceipt = await x.uploadReceipt(source);
@@ -3062,6 +3140,7 @@ it("automatically prepares only missing originals on a new ordinary APPLY, resum
 
 it("gives only proven bounded transfer progress a short automatic retry and completes the held tail without preview transfer", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  const heldLogs = vi.spyOn(console, "warn").mockImplementation(() => {});
   await withArchiveFixture(
     client,
     "remote",
@@ -3130,6 +3209,9 @@ it("gives only proven bounded transfer progress a short automatic retry and comp
             expect(await automatic()).toBeNull();
             expect(puts).toBe(8);
             expect(verifies).toBe(0);
+            expect(JSON.parse(heldLogs.mock.lastCall![0])).toMatchObject({
+              held: "bounded original media transfer", diagnostic: { version: 1, phase: "upload", code: "bounded-transfer" },
+            });
             expect(await saved()).toMatchObject({
               closedProgressiveFiles: ordinary.closedProgressiveFiles,
               workerRetirementRetry: {
@@ -3286,6 +3368,12 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
             error: "Original media custody or exact cloud verification failed",
           });
           logged("store", codes);
+          storeRead.mockRejectedValueOnce(error);
+          const failedVerify = await x.verify(receipt);
+          expect(failedVerify.status).toBe(503);
+          expect(await failedVerify.json()).toEqual({ error: "Original media custody or exact cloud verification failed" });
+          expect(warnings.mock.lastCall).toEqual([{ event: "original_media_verify_failed", stage: "cloud-readback",
+            failure: "sqlState" in codes ? "database" : "verification", ...codes }]);
         }
         storeRead.mockRestore();
         for (const mode of ["failTail", "corrupt"] as const) {
@@ -3293,6 +3381,7 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
           const invalid = await x.verify(receipt);
           expect(invalid.status).toBe(503);
           await invalid.body?.cancel();
+          expect(warnings.mock.lastCall).toEqual([{ event: "original_media_verify_failed", stage: "cloud-readback", failure: "verification" }]);
           x.cloud.state[mode] = false;
         }
         const stored = x.cloud.objects.get(receipt.object.objectKey)!;
@@ -3311,6 +3400,7 @@ it("refuses obsolete epochs, late stream corruption, missing recorded generation
         const revokedDuringRead = await x.verify(receipt);
         expect(revokedDuringRead.status).toBe(409);
         await revokedDuringRead.body?.cancel();
+        expect(warnings.mock.lastCall).toEqual([{ event: "original_media_verify_failed", stage: "owner-recheck", failure: "source-conflict" }]);
         x.cloud.state.afterRead = undefined;
         await x.db.execute(
           sql`UPDATE registered_remote_solvers SET revoked_at=NULL WHERE id=${source.solverId}::uuid`,

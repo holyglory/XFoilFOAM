@@ -16,9 +16,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { resolve, sep } from "node:path";
-import { workerOriginalMediaSource, readWorkerOriginalMediaCustody } from "./original-media-custody-client";
+import { workerOriginalMediaSource, readWorkerOriginalMediaCustody, readOriginalMediaMetadata,
+  originalMediaResponseReceipt } from "./original-media-custody-client";
 import { ownReadable } from "./owned-readable";
-import { readArchiveBrokerResponse } from "./report-archive-broker-client";
+import { inRetirementPhase, retirementFailure, type RetirementPhase } from "./worker-retirement-diagnostics";
 
 export type NativeMediaAggregate = {
   planSha256: string;
@@ -135,25 +136,24 @@ const pin = (receipt: OriginalMediaCustodyReceipt) => {
   const { verifiedAt: _at, ...object } = receipt.object;
   return analysisContentHash({ ...receipt, object });
 };
-async function response(response: Response) {
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw Error("Original media custody request failed (" + response.status + ")");
-  }
-  return await readArchiveBrokerResponse(response) as OriginalMediaCustodyReceipt & { challengeId?: string };
+async function response(response: Response, phase: RetirementPhase) {
+  return await originalMediaResponseReceipt(response, phase) as OriginalMediaCustodyReceipt & { challengeId?: string };
 }
 function fresh(
   value: OriginalMediaCustodyReceipt,
   acknowledged: OriginalMediaCustodyReceipt,
   source: OriginalMediaSource,
   started: number,
+  phase: RetirementPhase = "fresh-verification",
 ) {
+  if (value?.object?.generation !== acknowledged.object.generation)
+    throw retirementFailure(phase, "generation-mismatch", "Native original custody changed its source, generation or fresh readback");
   if (value.version !== 1 || analysisContentHash(originalMediaSource(value.source)) !== analysisContentHash(source) ||
       value.sourceSha256 !== analysisContentHash(source) || pin(value) !== pin(acknowledged) ||
       !Number.isFinite(Date.parse(value.object.verifiedAt)) ||
       Date.parse(value.object.verifiedAt) < started - 60_000 ||
       Date.parse(value.object.verifiedAt) > Date.now() + 60_000)
-    throw Error("Native original custody changed its source, generation or fresh readback");
+    throw retirementFailure(phase, "receipt-mismatch", "Native original custody changed its source, generation or fresh readback");
   return value;
 }
 
@@ -161,27 +161,27 @@ function fresh(
 async function openNativeOriginal(mediaRoot: string, source: OriginalMediaSource, signal?: AbortSignal) {
   const root = await realpath(mediaRoot), path = resolve(root, source.path);
   if (!path.startsWith(root + sep) || await realpath(path) !== path)
-    throw Error("Native original path leaves its exact local root");
+    throw retirementFailure("local-ownership", "local-ownership", "Native original path leaves its exact local root");
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const before = await file.stat();
     if (!before.isFile() || before.nlink !== 1 || before.size !== source.byteSize)
-      throw Error("Native original file identity changed");
+      throw retirementFailure("local-ownership", "source-changed", "Native original file identity changed");
     const digest = createHash("sha256");
     let size = 0;
     for await (const chunk of file.createReadStream({ start: 0, autoClose: false })) {
       signal?.throwIfAborted();
       size += chunk.length;
-      if (size > source.byteSize) throw Error("Native original grew during verification");
+      if (size > source.byteSize) throw retirementFailure("local-ownership", "source-changed", "Native original grew during verification");
       digest.update(chunk);
     }
     const current = await lstat(path);
     if (size !== source.byteSize || digest.digest("hex") !== source.sha256)
-      throw Error("Native original SHA-256 differs");
+      throw retirementFailure("local-ownership", "source-changed", "Native original SHA-256 differs");
     if (!current.isFile() || current.nlink !== 1 || before.dev !== current.dev || before.ino !== current.ino ||
         before.size !== current.size || before.mtimeMs !== current.mtimeMs || before.ctimeMs !== current.ctimeMs ||
         await realpath(path) !== path)
-      throw Error("Native original changed during verification");
+      throw retirementFailure("local-ownership", "source-changed", "Native original changed during verification");
     return { file, before, path };
   } catch (error) {
     await file.close();
@@ -203,7 +203,7 @@ export async function putNativeOriginalMediaCustody(
 ) {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Native original custody requires the registered worker");
-  const source = await assertNativeOriginalBinding(db, binding);
+  const source = await inRetirementPhase("source", () => assertNativeOriginalBinding(db, binding));
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
   const { file, before, path } = await openNativeOriginal(mediaRoot, source, signal);
   let body: ReturnType<typeof ownReadable> | undefined;
@@ -211,16 +211,17 @@ export async function putNativeOriginalMediaCustody(
     const size = source.byteSize;
     const started = Date.now();
     body = ownReadable(file.createReadStream({ start: 0, end: size - 1, autoClose: false }));
-    const raw = await response(await fetch(url(owner.baseUrl, source), {
+    const uploadBody = body.stream;
+    const raw = await response(await inRetirementPhase("upload", () => fetch(url(owner.baseUrl, source), {
       method: "PUT", redirect: "error", signal: AbortSignal.timeout(10 * 60_000),
       headers: { "x-xfoilfoam-solver-token": owner.authToken, "content-type": "application/octet-stream",
         "content-length": String(size), [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source) },
-      body: body.stream as unknown as RequestInit["body"], duplex: "half",
-    } as RequestInit & { duplex: "half" }));
+      body: uploadBody as unknown as RequestInit["body"], duplex: "half",
+    } as RequestInit & { duplex: "half" })), "upload");
     body.throwIfFailed();
     // Reuse the existing receipt reader's complete source/object validation.
     const acknowledged = await readWorkerOriginalMediaCustody(db, source, signal);
-    const receipt = fresh(raw, acknowledged, source, started);
+    const receipt = fresh(raw, acknowledged, source, started, "upload");
     const after = await file.stat(), current = await lstat(path);
     if (!current.isFile() || current.nlink !== 1 || before.dev !== current.dev || before.ino !== current.ino ||
         before.size !== after.size || before.size !== current.size ||
@@ -228,7 +229,7 @@ export async function putNativeOriginalMediaCustody(
         before.mtimeMs !== current.mtimeMs || before.ctimeMs !== current.ctimeMs ||
         await realpath(path) !== path ||
         analysisContentHash(await assertNativeOriginalBinding(db, binding)) !== receipt.sourceSha256)
-      throw Error("Native original source changed during custody");
+      throw retirementFailure("upload", "source-changed", "Native original source changed during custody");
     return receipt;
   } finally {
     try { await body?.close(); } finally { await file.close(); }
@@ -240,23 +241,24 @@ export async function verifyNativeOriginalMediaCustody(
 ) {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Native original custody requires the registered worker");
-  const source = await assertNativeOriginalBinding(db, binding);
+  const source = await inRetirementPhase("source", () => assertNativeOriginalBinding(db, binding));
   if (analysisContentHash(source) !== prior.sourceSha256)
-    throw Error("Native original differs from its acknowledgement");
+    throw retirementFailure("fresh-verification", "source-changed", "Native original differs from its acknowledgement");
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
   const challengeId = randomUUID(), started = Date.now();
-  const raw = await response(await fetch(url(owner.baseUrl, source) + "/upload/verify", {
+  const raw = await response(await readOriginalMediaMetadata(url(owner.baseUrl, source) + "/upload/verify", {
     method: "POST", redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60_000)]),
     headers: { "x-xfoilfoam-solver-token": owner.authToken, "content-type": "application/json",
       [ORIGINAL_MEDIA_SOURCE_HEADER]: originalMediaSourceHeader(source) },
     body: JSON.stringify({ sourceSha256: prior.sourceSha256, generation: prior.object.generation, challengeId }),
-  }));
+  }, "fresh-verification"), "fresh-verification");
   // The challenge is outside the immutable receipt pin.
   const { challengeId: observed, ...receipt } = raw;
   fresh(receipt, prior, source, started);
-  if (observed !== challengeId ||
-      analysisContentHash(await assertNativeOriginalBinding(db, binding)) !== prior.sourceSha256)
-    throw Error("Native original changed its source or fresh challenge");
+  if (observed !== challengeId)
+    throw retirementFailure("fresh-verification", "challenge-mismatch", "Native original changed its source or fresh challenge");
+  if (analysisContentHash(await assertNativeOriginalBinding(db, binding)) !== prior.sourceSha256)
+    throw retirementFailure("fresh-verification", "source-changed", "Native original changed its source or fresh challenge");
   return { ...receipt, challengeId };
 }

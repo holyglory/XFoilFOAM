@@ -252,3 +252,36 @@ cases, including accepted RANS preview/apply/recovery and rejection of untyped,
 non-converged, stalled, unsteady, stale or mismatched RANS evidence. The consumer
 fixture covers both RANS and URANS through the same PostgreSQL, HTTP and storage
 boundary. No live cleanup is performed.
+
+Retirement failure logs carry a compact `diagnostic` with a fixed phase and
+class, optionally a bounded HTTP status, SQLSTATE and metadata-admission replay
+count/wait. Phases distinguish source, receipt, upload, fresh verification,
+checkpoint, archive replay, local ownership, authorization and native execution.
+No error message, cause, query, path, source identity, URL or credential enters
+this diagnostic. Manual CLI failures use fixed reason text; automatic logs keep
+their existing retry bucket. The `workerRetirementRetry` document, intervals,
+successful transfer counters and all custody/removal gates remain unchanged.
+
+Both registered and native-original fresh verification use the same existing
+read-only POST admission helper. Only the exact `sync_capacity_busy` response
+with consistent bounded `Retry-After`, byte length and JSON metadata can replay
+before admission. The existing eight-replay/30-second wait cap, same serialized
+challenge/source/generation and same absolute signal remain authoritative. A
+generic or post-admission 503, lost transport, authentication failure, changed
+source or malformed proof stays held. PUT is always single-shot. A late 503
+cannot be reclassified as pre-admission from its timing or status alone.
+The Hub app logger emits `original_media_verify_failed` or
+`original_media_receipt_failed` with only a fixed stage
+(`receipt`, `source-prepare`, `cloud-readback`, `pool-acquire`, `owner-recheck`, `response`), a
+fixed failure class and the existing allowlisted SQLSTATE/HTTP codes. It uses
+the app logger rather than a request child logger. The public 409/503 response
+and generic error body remain unchanged; this diagnostic grants no retry or
+cleanup authority.
+The existing eight-second metadata deadline starts before transaction
+acquisition. Pool admission consumes it; source preparation precedes it and can
+make total HTTP elapsed time longer. A pool admission that has already consumed
+the deadline is labelled `pool-acquire/timeout`. SQL owner locks protect only
+the recheck/action transaction: source/report preparation and Google reads run
+outside it. HZ's separate per-job advisory retention lease spans the operation;
+the native detach transaction remains separate from cloud reads. No lock,
+timeout, retry or ownership guarantee is relaxed by these observations.
