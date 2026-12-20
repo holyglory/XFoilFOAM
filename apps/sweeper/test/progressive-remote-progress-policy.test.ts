@@ -23,9 +23,14 @@ import {
   PROGRESSIVE_TERMINAL_REPORT_AGE_PRESSURE_MS,
   progressiveReportBackpressureIsActive,
   reconcileProgressiveRemoteProgress,
+  claimLiveReportAssistJobs,releaseLiveReportAssistJobs,installLiveReportAssist,scheduleLiveReportLane,
 } from "../src/progressive-remote-progress";
+import { createSweeperPhaseDiagnostics } from "../src/progressive-phase-diagnostics";
+import { createLiveReportAssistProcess } from "../src/live-report-assist-process";
+import { liveReportAssistFixture } from "../test-support/live-report-assist-fixture";
 
-const phaseDiagnostics = vi.hoisted(() => ({ phase: vi.fn() }));
+const phaseDiagnostics = vi.hoisted(() => ({ phase: vi.fn(),
+  observe:undefined as typeof import("../src/progressive-phase-diagnostics").observeSweeperPhase | undefined }));
 const settlementHooks = vi.hoisted(() => ({ settle: vi.fn() }));
 vi.mock("../src/progressive-phase-diagnostics", async (original) => {
   const actual = await original<typeof import("../src/progressive-phase-diagnostics")>();
@@ -33,7 +38,7 @@ vi.mock("../src/progressive-phase-diagnostics", async (original) => {
     ...actual,
     observeSweeperPhase: <T>(phase: Parameters<typeof actual.observeSweeperPhase>[0], work: () => Promise<T>) => {
       phaseDiagnostics.phase(phase);
-      return actual.observeSweeperPhase(phase, work);
+      return (phaseDiagnostics.observe??actual.observeSweeperPhase)(phase, work);
     },
   };
 });
@@ -41,7 +46,7 @@ vi.mock("../src/progressive-remote-settlement", async (original) => ({
   ...(await original<typeof import("../src/progressive-remote-settlement")>()),
   settleProgressiveRemoteJob: settlementHooks.settle,
 }));
-afterEach(() => phaseDiagnostics.phase.mockClear());
+afterEach(() => {phaseDiagnostics.phase.mockClear();phaseDiagnostics.observe=undefined;});
 afterEach(() => settlementHooks.settle.mockReset());
 afterEach(() => {
   vi.useRealTimers();
@@ -235,6 +240,96 @@ it("returns an empty scope without opening a selection transaction", async () =>
 const classificationClient = createClient({ max: 1 });
 afterAll(() => classificationClient.sql.end());
 
+it("keeps the existing live assist applying mid-settlement uploads through real SQL while the hub event loop is CPU blocked",async()=>{
+  vi.useRealTimers();vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","hub");
+  phaseDiagnostics.observe=createSweeperPhaseDiagnostics();
+  const fixture=await liveReportAssistFixture();
+  vi.stubEnv("DATABASE_URL",fixture.url);vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET","");
+  const {db}=fixture.parent,root=new AbortController();
+  let releaseSettlement!:()=>void,beginCpu!:()=>void,cpuFinished!:()=>void,began!:()=>void,releaseOther!:()=>void;
+  const holding=new Promise<void>(resolve=>{releaseSettlement=resolve;});
+  const spin=new Promise<void>(resolve=>{beginCpu=resolve;});
+  const spun=new Promise<void>(resolve=>{cpuFinished=resolve;});
+  const started=new Promise<void>(resolve=>{began=resolve;});
+  const otherHold=new Promise<void>(resolve=>{releaseOther=resolve;});
+  let reconcile:Promise<unknown>|undefined,other:Promise<unknown>|undefined,remove:()=>void=()=>{};
+  const assist=createLiveReportAssistProcess({signal:root.signal,claim:()=>claimLiveReportAssistJobs(db),
+    release:releaseLiveReportAssistJobs,fallback:(id,signal)=>scheduleLiveReportLane(db,id,signal)});
+  let blockStart=0,blockEnd=0;
+  try{
+    const terminalCampaign=await fixture.campaign(),liveCampaign=await fixture.campaign();
+    const terminal=await fixture.make(terminalCampaign,"ingesting");
+    const live:Array<Awaited<ReturnType<typeof fixture.make>>>=[];
+    for(let i=0;i<7;i++)live.push(await fixture.make(liveCampaign));
+    const blocked=await fixture.make(terminalCampaign);
+    const disabled=await fixture.make(liveCampaign,"done");
+    const stopped=await fixture.make(liveCampaign);
+    const observed=new Date().toISOString();
+    const stopProof={version:1,job_id:stopped.id,execution_stopped:true,producer_stopped:true,
+      namespace_verified:true,remaining:[],observed_at:observed,error:null,fence:"terminal_result",ownership_basis:"recorded_execution_namespace"};
+    await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
+      VALUES(${stopped.id}::uuid,${stopped.id},${stopped.epochId}::uuid,${JSON.stringify(stopProof)}::jsonb,${analysisContentHash(stopProof)},${observed}::timestamptz)`);
+    const listener=await fixture.parent.sql.listen("live_assist_pool_probe",()=>{});
+    remove=installLiveReportAssist(db,assist);
+    settlementHooks.settle.mockImplementation(async(_db,id)=>{
+      if(String(id)!==terminal.id)return {kind:"waiting",reason:"out of scope"};
+      return db.transaction(async tx=>{
+        await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${terminalCampaign}::uuid FOR UPDATE`);
+        began();await spin;
+        if(root.signal.aborted)return {kind:"waiting",reason:"fixture shutdown"};
+        blockStart=Date.now();const until=performance.now()+18_000;
+        // Actual synchronous JSON CPU work, not an asynchronous timer/stub.
+        while(performance.now()<until)JSON.parse('{"history":[0,1,2,3,4,5,6,7]}');
+        blockEnd=Date.now();cpuFinished();await holding;
+        return {kind:"waiting",reason:"fixture terminal held"};
+      });
+    });
+    reconcile=reconcileProgressiveRemoteProgress(db,{automatic:true,signal:root.signal});
+    await started;
+    let otherStarted!:()=>void;const otherReady=new Promise<void>(resolve=>{otherStarted=resolve;});
+    other=db.transaction(async tx=>{await tx.execute(sql`SELECT id FROM sync_api_settings WHERE id=1 FOR SHARE`);otherStarted();await otherHold;});
+    await otherReady;
+    // Both parent transactions plus the separate LISTEN are in use. The third
+    // parent query connection must still complete the exact apply path.
+    const independent=await fixture.make(liveCampaign);
+    await storeProgressiveRemoteReport(db,{executionId:independent.id,solverId:independent.solverId,promiseId:independent.promiseId,report:independent.report});
+    expect(await reconcileProgressiveRemoteProgress(db,{jobIds:[independent.id]})).toMatchObject({applied:1,errors:[]});
+    for(const job of [...live,disabled,stopped])await storeProgressiveRemoteReport(db,{executionId:job.id,solverId:job.solverId,promiseId:job.promiseId,report:job.report});
+    // Admission after handoff is intentionally outside this assist's roster.
+    const later=await fixture.make(liveCampaign);
+    await storeProgressiveRemoteReport(db,{executionId:later.id,solverId:later.solverId,promiseId:later.promiseId,report:later.report});
+    beginCpu();await spun;
+    const during=await fixture.observer.db.execute(sql`SELECT sim_job_id,applied_at FROM progressive_remote_progress_receipts
+      WHERE sim_job_id IN (${sql.join(live.map(job=>sql`${job.id}::uuid`),sql`,`)})`);
+    expect(during.length).toBeGreaterThan(0);
+    expect(during.some(row=>new Date(String(row.applied_at)).getTime()>=blockStart && new Date(String(row.applied_at)).getTime()<blockEnd)).toBe(true);
+    await vi.waitFor(async()=>expect((await fixture.observer.db.execute(sql`SELECT count(*)::int AS n FROM progressive_remote_progress_receipts
+      WHERE sim_job_id IN (${sql.join(live.map(job=>sql`${job.id}::uuid`),sql`,`)})`))[0]).toEqual({n:7}),{timeout:30_000,interval:100});
+    expect(await fixture.observer.db.execute(sql`SELECT sim_job_id FROM progressive_remote_progress_receipts
+      WHERE sim_job_id IN (${disabled.id}::uuid,${stopped.id}::uuid,${later.id}::uuid)`)).toEqual([]);
+    expect(settlementHooks.settle.mock.calls.map(call=>String(call[1]))).not.toContain(live[0]!.id);
+    // Same-campaign locks remain authoritative. Abort/drain an actual assist
+    // query waiting for that lock before allowing the parent to commit it.
+    await storeProgressiveRemoteReport(db,{executionId:blocked.id,solverId:blocked.solverId,promiseId:blocked.promiseId,report:blocked.report});
+    await vi.waitFor(async()=>expect(Number((await fixture.observer.db.execute(sql`SELECT count(*)::int AS n FROM pg_stat_activity
+      WHERE datname=current_database() AND wait_event_type='Lock' AND position('FOR UPDATE OF campaign' in query)>0`))[0]!.n))
+      .toBeGreaterThan(0),{timeout:15_000,interval:100});
+    const drainStart=performance.now();root.abort();await assist.close();
+    expect(performance.now()-drainStart).toBeLessThan(7000);
+    expect(await fixture.observer.db.execute(sql`SELECT sim_job_id FROM progressive_remote_progress_receipts WHERE sim_job_id=${blocked.id}::uuid`)).toEqual([]);
+    releaseSettlement();releaseOther();await reconcile;await other;
+    // Last release has drained the child; the existing exact manual path can
+    // consume the newly admitted execution without sharing or duplicating it.
+    expect(await reconcileProgressiveRemoteProgress(db,{jobIds:[later.id]})).toMatchObject({applied:1,errors:[]});
+    await listener.unlisten();
+    console.info("isolated live assist proof",JSON.stringify({parentQueryLimit:3,assistQueryLimit:1,listenerLimit:1,
+      parentBlockedMs:blockEnd-blockStart,receiptsDuringBlock:during.length,liveJobs:7}));
+  }finally{
+    root.abort();beginCpu?.();releaseSettlement?.();releaseOther?.();
+    await reconcile?.catch(()=>{});await other?.catch(()=>{});remove();await assist.close();await fixture.close();
+  }
+},180_000);
+
 it("applies a bounded live report prefix through real storage", async () => {
   const rollback = new Error("rollback live report ingestion fixture");
   await classificationClient.db.transaction(async transaction => {
@@ -347,6 +442,21 @@ it("applies a fresh same-campaign report while terminal settlement is still held
   } }>(resolve => { releaseSettlement = resolve; });
   const settlementBegun = new Promise<void>(resolve => { settlementStarted = resolve; });
   const owner = new AbortController();
+  const rounds = Array.from({ length: 2 }, () => {
+    let finish!: () => void;
+    const complete = new Promise<void>(resolve => { finish = resolve; });
+    return { complete, finish };
+  });
+  let settlingExecutionId: string;
+  const originalLog = console.log;
+  const log = vi.spyOn(console, "log").mockImplementation((...values) => {
+    originalLog(...values);
+    try {
+      const event = typeof values[0] === "string" ? JSON.parse(values[0]) : null;
+      if (event?.component === "progressive-live-report-lane" && event.settlingExecutionId === settlingExecutionId)
+        rounds[Number(event.round) - 1]?.finish();
+    } catch { /* Other service log lines are not round-completion events. */ }
+  });
   await classificationClient.db.transaction(async transaction => {
     const db = transaction as unknown as DB;
     const namespace = randomUUID();
@@ -426,6 +536,7 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     };
 
     const terminal = await makeExecution("ingesting", "completed");
+    settlingExecutionId = terminal.executionId;
     settlementHooks.settle.mockImplementation(async (_db, executionId) => {
       if (String(executionId) !== terminal.executionId)
         return { kind: "waiting", reason: "unscoped test callback" };
@@ -454,15 +565,13 @@ it("applies a fresh same-campaign report while terminal settlement is still held
       });
 
     await vi.advanceTimersByTimeAsync(15_000);
-    let appliedCount = 0;
-    for (let attempt = 0; attempt < 500 && appliedCount < 6; attempt += 1) {
-      const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
-        FROM progressive_remote_progress_receipts
-        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
-      appliedCount = Number(receipt?.count ?? 0);
-      if (appliedCount < 6) await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    expect(appliedCount).toBe(6);
+    // The final receipt can be visible while the round still awaits polledAt.
+    // Wait for the real completion event, not an arbitrary number of JS turns.
+    await rounds[0].complete;
+    const countApplied = async () => Number((await db.execute(sql`SELECT count(*)::integer AS count
+      FROM progressive_remote_progress_receipts
+      WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`))[0]?.count ?? 0);
+    expect(await countApplied()).toBe(6);
     const receipts = await db.execute(sql`SELECT sim_job_id::text AS sim_job_id, sequence::integer AS sequence
       FROM progressive_remote_progress_receipts
       WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})
@@ -471,19 +580,11 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     expect(new Set(receipts.map(receipt => String(receipt.sim_job_id))).size).toBe(6);
     expect(receipts.every(receipt => Number(receipt.sequence) === 1)).toBe(true);
     expect(settlementHooks.settle).toHaveBeenCalledTimes(settlementCallsBeforeLane);
-    for (let attempt = 0; attempt < 500 && vi.getTimerCount() === 0; attempt += 1)
-      await new Promise<void>(resolve => setImmediate(resolve));
     expect(vi.getTimerCount()).toBe(1);
 
     await vi.advanceTimersByTimeAsync(2_000);
-    for (let attempt = 0; attempt < 500 && appliedCount < 7; attempt += 1) {
-      const [receipt] = await db.execute(sql`SELECT count(*)::integer AS count
-        FROM progressive_remote_progress_receipts
-        WHERE sim_job_id IN (${sql.join(runningJobs.map(job => sql`${job.executionId}::uuid`), sql`, `)})`);
-      appliedCount = Number(receipt?.count ?? 0);
-      if (appliedCount < 7) await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    expect(appliedCount).toBe(7);
+    await rounds[1].complete;
+    expect(await countApplied()).toBe(7);
 
     releaseSettlement({ kind: "settled", counts: { complete: 0, retry: 0, gaps: 0, cancelled: 0, waiting: 0 } });
     const receipt = await reconciliation;
@@ -491,8 +592,11 @@ it("applies a fresh same-campaign report while terminal settlement is still held
     expect(receipt.errors).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
     throw rollback;
-  }).catch(error => { if (error !== rollback) throw error; });
-  owner.abort();
+  }).catch(error => { if (error !== rollback) throw error; }).finally(() => {
+    owner.abort();
+    releaseSettlement({ kind: "settled", counts: { complete: 0, retry: 0, gaps: 0, cancelled: 0, waiting: 0 } });
+    log.mockRestore();
+  });
 });
 
 it("classifies a healthy settled precise job through the native verifier after a broken candidate, retaining both raw attempts", async () => {

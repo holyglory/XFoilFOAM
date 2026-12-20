@@ -7,6 +7,13 @@ import { runHubProgressProcess } from "../src/hub-progress-process";
 import { runProgressiveHubProgressService } from "../src/progressive-hub-progress-service";
 import { prepareProgressiveRemoteFleet } from "../src/progressive-remote-admission";
 import { createSweeperPhaseDiagnostics } from "../src/progressive-phase-diagnostics";
+import { createLiveReportAssistProcess } from "../src/live-report-assist-process";
+import { mkdtemp,readFile,rm } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fork } from "node:child_process";
+import { once } from "node:events";
 const phaseDiagnostics = vi.hoisted(() => ({
   observe: undefined as typeof import("../src/progressive-phase-diagnostics").observeSweeperPhase | undefined,
 }));
@@ -34,6 +41,83 @@ afterEach(() => {
   vi.resetAllMocks();
   vi.useRealTimers();
 });
+
+it("keeps one persistent owner-driven assist, releases its whole reservation after drain, and falls back only after reaping",async()=>{
+  vi.useRealTimers();
+  const directory=await mkdtemp(join(tmpdir(),"live-assist-owners-")),events=join(directory,"events.ndjson");
+  vi.stubEnv("LIVE_ASSIST_TEST_EVENTS",events);
+  const root=new AbortController(),owner=new AbortController();
+  const ids=["00000000-0000-4000-8000-000000000001"],reserved=new Set<string>();
+  const claim=vi.fn(async()=>{for(const id of ids)reserved.add(id);return ids;});
+  const release=vi.fn((ids:readonly string[])=>{for(const id of ids)reserved.delete(id);});
+  const fallbackRelease=vi.fn(async()=>{});
+  const fallback=vi.fn(()=>({release:fallbackRelease}));
+  const assist=createLiveReportAssistProcess({signal:root.signal,claim,release,fallback,
+    entry:new URL("../test-support/live-report-assist-peer.mjs",import.meta.url)});
+  const log=async()=>String(await readFile(events,"utf8")).trim().split("\n").map(line=>JSON.parse(line));
+  try{
+    const first=await assist.acquire(ids[0]!,owner.signal),second=await assist.acquire(ids[0]!,owner.signal);
+    expect(claim).toHaveBeenCalledOnce();expect(reserved.size).toBe(1);
+    await first.release();expect(release).not.toHaveBeenCalled();
+    await second.release();expect(release).toHaveBeenCalledOnce();expect(reserved.size).toBe(0);
+    const third=await assist.acquire(ids[0]!,owner.signal);await third.release();
+    expect(new Set((await log()).map(event=>event.pid)).size).toBe(1);
+    for(const event of await log())expect(Object.keys(event).sort()).toEqual(event.kind==="start"
+      ? ["executionId","jobIds","kind","owner","pid"] : ["kind","owner","pid"]);
+    fallback.mockImplementation(()=>{
+      expect(reserved.size).toBe(0);
+      const pid=JSON.parse(readFileSync(events,"utf8").split("\n")[0]!).pid;
+      expect(()=>process.kill(pid,0)).toThrow();
+      return {release:fallbackRelease};
+    });
+    const failed=await assist.acquire("00000000-0000-4000-8000-000000000002",owner.signal);
+    await vi.waitFor(()=>expect(fallback).toHaveBeenCalledOnce(),{timeout:10_000});
+    await failed.release();expect(fallbackRelease).toHaveBeenCalledOnce();
+  }finally{root.abort();await assist.close();await rm(directory,{recursive:true,force:true});vi.unstubAllEnvs();}
+},30_000);
+
+it("bounds isolated assist shutdown and keeps reservations until an unresponsive child has exited",async()=>{
+  vi.useRealTimers();const directory=await mkdtemp(join(tmpdir(),"live-assist-drain-")),events=join(directory,"events.ndjson");
+  vi.stubEnv("LIVE_ASSIST_TEST_EVENTS",events);
+  const root=new AbortController(),owner=new AbortController(),release=vi.fn(),fallback=vi.fn();
+  const assist=createLiveReportAssistProcess({signal:root.signal,claim:async()=>["00000000-0000-4000-8000-000000000001"],release,fallback,
+    entry:new URL("../test-support/live-report-assist-peer.mjs",import.meta.url)});
+  try{
+    await assist.acquire("00000000-0000-4000-8000-000000000003",owner.signal);
+    const pid=JSON.parse((await readFile(events,"utf8")).split("\n")[0]!).pid;
+    root.abort();await new Promise(resolve=>setTimeout(resolve,100));
+    expect(release).not.toHaveBeenCalled();expect(()=>process.kill(pid,0)).not.toThrow();
+    await assist.close();expect(()=>process.kill(pid,0)).toThrow();
+    expect(release).toHaveBeenCalledOnce();expect(fallback).not.toHaveBeenCalled();
+  }finally{root.abort();await assist.close();await rm(directory,{recursive:true,force:true});vi.unstubAllEnvs();}
+},15_000);
+
+it.each([false,true])("terminates the isolated assist after its owning parent is killed (child CPU blocked: %s)",async(blocked)=>{
+  vi.useRealTimers();vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","hub");
+  const directory=await mkdtemp(join(tmpdir(),"live-assist-parent-")),events=join(directory,"pid.json");
+  vi.stubEnv("LIVE_ASSIST_TEST_EVENTS",events);
+  vi.stubEnv("LIVE_ASSIST_TEST_BLOCKED",blocked?"1":"0");
+  const parent=fork(new URL("../test-support/live-report-assist-parent.mjs",import.meta.url),[],
+    {execArgv:["--import","tsx"],stdio:["ignore","ignore","ignore","ipc"]});
+  let childPid:number|undefined;
+  try{
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try {await Promise.race([once(parent,"message"),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Assist parent readiness deadline")),30_000);})]);}
+    finally {clearTimeout(timer);}
+    const state=JSON.parse(await readFile(events,"utf8"));childPid=Number(state.child);
+    expect(Number.isInteger(childPid) && childPid!>0).toBe(true);
+    const closed=once(parent,"close");parent.kill("SIGKILL");await closed;
+    await vi.waitFor(()=>{
+      let running=false;
+      try {running=readFileSync(`/proc/${childPid}/stat`,"utf8").split(") ")[1]!.charAt(0)!=="Z";}catch{}
+      expect(running).toBe(false);
+    },{timeout:10_000,interval:100});
+  }finally{
+    if(parent.exitCode===null && parent.signalCode===null)parent.kill("SIGKILL");
+    if(childPid){try{process.kill(childPid,"SIGKILL");}catch{}}
+    await rm(directory,{recursive:true,force:true});vi.unstubAllEnvs();
+  }
+},45_000);
 
 function fixture() {
   vi.useFakeTimers();
