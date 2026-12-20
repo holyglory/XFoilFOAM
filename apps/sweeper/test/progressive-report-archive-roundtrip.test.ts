@@ -163,6 +163,39 @@ it("visits a shared promotion root with bounded alternating result reads and exa
   await expect(visitSharedReport(counted,root,owner,expected.map((member,index) => index===1
     ? {...member,signature:"6".repeat(64)} : member),() => {},AbortSignal.timeout(5000)))
     .rejects.toThrow("SQL member catalog");
+  const cancelled = new AbortController();
+  const afterCancel:string[] = [];
+  await expect(visitSharedReport(counted,root,owner,expected,entry => {
+    afterCancel.push(entry.reportText);
+    cancelled.abort();
+  },cancelled.signal)).rejects.toThrow();
+  expect(afterCancel).toHaveLength(1);
+});
+
+it("bounds a shared visitor adapter that ignores the abort signal", async () => {
+  const { installProgressiveReportArchiveReader, visitInstalledRemoteSharedResult } =
+    await import("@aerodb/db/progressive-report-reader");
+  const owner = { executionId:randomUUID(), promiseId:randomUUID(), solverId:randomUUID(), assignmentSignature:"7".repeat(64) };
+  const root = {
+    sourceKind:"remote" as const,memberKind:"report" as const,archiveFormat:"shared-result-v1",
+    executionId:owner.executionId,sequence:1,signature:"8".repeat(64),reportSha256:"9".repeat(64),reportByteSize:1,
+    bucket:"ignored-abort",objectKey:"manifest",generation:"1",storedSha256:"a".repeat(64),storedByteSize:1,
+    crc32c:"AAAAAA==",mimeType:"application/gzip",compression:"gzip",memberCount:1,firstSequence:1,lastSequence:1,
+  };
+  let called = false;
+  installProgressiveReportArchiveReader({
+    read:async () => "",
+    visitRemoteSharedResult:async (_root,_owner,_expected,_visit,signal) => {
+      signal.addEventListener("abort",() => { called = true; },{ once:true });
+      await new Promise<void>(() => {});
+    },
+  },{ timeoutMs:10 });
+  try {
+    await expect(visitInstalledRemoteSharedResult(root,owner,[],() => {})).rejects.toThrow();
+    expect(called).toBe(true);
+  } finally {
+    installProgressiveReportArchiveReader(null);
+  }
 });
 
 const temporaryDirectories: string[] = [];

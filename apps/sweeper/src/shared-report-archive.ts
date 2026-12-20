@@ -1,6 +1,7 @@
 import { DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS } from "@aerodb/db/progressive-report-reader";
 import { Readable, addAbortSignal } from "node:stream";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { gzipSync, gunzipSync, createGunzip } from "node:zlib";
 import { createHash } from "node:crypto";
 import {
@@ -389,6 +390,7 @@ export function readOwnedSharedReport(
 
 const MAX_SHARED_RESULT_CACHE_ENTRIES = 128;
 const MAX_SHARED_RESULT_CACHE_BYTES = 64 * 1024 ** 2;
+const SHARED_REPORT_VISITOR_YIELD_EVERY = 16;
 
 /** Read one complete pinned shared root. The expected catalog is supplied by
  * PostgreSQL so every manifest member is compared before any report is used. */
@@ -417,7 +419,7 @@ export async function visitSharedReport(
     }
     const results = new Map<string, RestoredResult>();
     let resultBytes = 0;
-    for (const member of manifest.members) {
+    for (const [index, member] of manifest.members.entries()) {
       signal.throwIfAborted();
       const expectedMember = catalog.get(member.sequence);
       if (!expectedMember || expectedMember.signature !== member.signature ||
@@ -437,7 +439,9 @@ export async function visitSharedReport(
           }
         }
       }
+      signal.throwIfAborted();
       const reportText = restore(manifest, member, restored);
+      signal.throwIfAborted();
       visit({
         sourceKind: "remote",
         kind: "report",
@@ -446,6 +450,8 @@ export async function visitSharedReport(
         contentSignature: member.signature,
         reportText,
       });
+      if ((index + 1) % SHARED_REPORT_VISITOR_YIELD_EVERY === 0)
+        await yieldImmediate(undefined, { signal });
     }
   });
 }

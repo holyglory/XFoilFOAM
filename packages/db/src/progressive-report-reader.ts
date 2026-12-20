@@ -183,7 +183,7 @@ export async function visitInstalledRemoteSharedResult(
   const timeout = AbortSignal.timeout(installed!.timeoutMs);
   const outer = reportReadSignal.getStore();
   const signal = outer ? AbortSignal.any([timeout, outer]) : timeout;
-  await abortableReportRead(outer, () => adapter.visitRemoteSharedResult!(root, owner, expected, visit, signal));
+  await abortableReportRead(signal, () => adapter.visitRemoteSharedResult!(root, owner, expected, visit, signal));
   signal.throwIfAborted();
   return true;
 }
