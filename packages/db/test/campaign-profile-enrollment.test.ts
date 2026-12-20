@@ -20947,14 +20947,39 @@ describe("subsonic through precise priority", () => {
         ['pending issued work',c=>c.execute(sql`UPDATE sim_jobs SET status='pending',engine_state=NULL,engine_job_id=NULL WHERE id=(SELECT sim_job_id FROM progressive_remote_dispatches WHERE solver_id=${solverId}::uuid LIMIT 1)`)],
         ['due recovery',c=>c.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()-interval '1 second' WHERE id=${fixture.recoveryUnit.id}::uuid`)],
         ['claimed recovery',c=>c.execute(sql`INSERT INTO progressive_cfd_recovery_claims(attempt_token,recovery_plan_id) VALUES(${fixture.source.leases[0]!.token}::uuid,${fixture.plan.id}::uuid)`)],
+        ['no fitting steady',c=>c.execute(sql`UPDATE progressive_cfd_units SET retry_after=clock_timestamp()+interval '1 hour'
+          WHERE id<>${fixture.recoveryUnit.id}::uuid AND work_id IN (SELECT id FROM progressive_work
+            WHERE generation_id=${fixture.generationId}::uuid AND stage=3) AND state='pending'`)],
       ];
       for (const [label,change] of variants) {
         const sentinel=new Error(label);
         await expect(connection.transaction(async tx => {
           const c=tx as unknown as DB;
           await change(c);
+          let ordinaryKind='',ordinaryUnits:string[]=[],ordinaryRanks:number|undefined;
+          const baseline=new Error('rollback ordinary policy comparison');
+          await expect(c.transaction(async ordinaryTx=>{
+            const ordinaryConnection=ordinaryTx as unknown as DB;
+            // Stale telemetry turns off only the optional vacancy preference.
+            // Keep the exact DB capacity, ownership and ordinary ranking.
+            await ordinaryConnection.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,
+              '{health,sampledAt}',to_jsonb((clock_timestamp()-interval '2 minutes')::text)) WHERE id=${solverId}::uuid`);
+            const ordinary=await prepareProgressiveRemoteDispatch(ordinaryConnection,solverId);
+            ordinaryKind=ordinary.kind;
+            if (ordinary.kind==='prepared') {
+              ordinaryUnits=ordinary.envelope.scope.units.map(unit=>unit.unitId);
+              ordinaryRanks=ordinary.envelope.request.resources?.solver_processes;
+            }
+            throw baseline;
+          })).rejects.toBe(baseline);
+          const turn=await completionCursor(fixture.campaignId,c);
           const result=await prepareProgressiveRemoteDispatch(c,solverId);
-          if (result.kind==='prepared') expect(result.envelope.scope.targetId,label).toBe(fixture.recoveryWork.target_id);
+          expect(result.kind,label).toBe(ordinaryKind);
+          if (result.kind==='prepared') {
+            expect(result.envelope.scope.units.map(unit=>unit.unitId),label).toEqual(ordinaryUnits);
+            expect(result.envelope.request.resources?.solver_processes,label).toBe(ordinaryRanks);
+          }
+          if (label==='no fitting steady') expect(await completionCursor(fixture.campaignId,c)).toEqual(turn);
           expect(await c.execute(sql`SELECT * FROM progressive_steady_vacancy_diversions WHERE solver_id=${solverId}::uuid`),label).toEqual([]);
           throw sentinel;
         })).rejects.toBe(sentinel);
@@ -20985,7 +21010,14 @@ describe("subsonic through precise priority", () => {
         .toEqual([{ count:1 }]);
       expect(await db.execute(sql`SELECT sum(cpu_slots)::int AS slots FROM progressive_remote_dispatches WHERE solver_id=${solverId}::uuid`))
         .toEqual([{ slots:94+prepared.length }]);
-    } finally { await second.sql.end(); }
+    } finally {
+      await second.sql.end();
+      // The normal campaign fixture cleanup owns jobs/results. Remove only
+      // this fixture's remote binding FKs first, as the remote journeys do.
+      await db.execute(sql`DELETE FROM progressive_remote_dispatches WHERE solver_id=${solverId}::uuid`);
+      await db.execute(sql`DELETE FROM sync_sweep_promises WHERE registered_solver_id=${solverId}::uuid`);
+      await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+    }
   },120_000);
 
   it("steady spare leaves ordinary policy unchanged for larger vacancies, stale observations, local and non-96 workers", async () => {
@@ -21070,8 +21102,18 @@ describe("subsonic through precise priority", () => {
           SET retry_after=clock_timestamp()+interval '1 hour' FROM progressive_work work
           WHERE unit.work_id=work.id AND work.generation_id=${fixture.generationId}::uuid AND work.stage=3
             AND work.target_id<>${fixture.ordinary}`);
+        if (variant==='four-rank allocations') {
+          const turn=await completionCursor(fixture.campaignId,connection);
+          const units=await connection.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+            JOIN progressive_work work ON work.id=unit.work_id WHERE work.generation_id=${fixture.generationId}::uuid ORDER BY unit.id`);
+          await expect(prepareProgressiveRemoteDispatch(connection,solverId)).rejects.toThrow('exact available CPU reservation');
+          expect(await completionCursor(fixture.campaignId,connection)).toEqual(turn);
+          expect(await connection.execute(sql`SELECT to_jsonb(unit) AS unit FROM progressive_cfd_units unit
+            JOIN progressive_work work ON work.id=unit.work_id WHERE work.generation_id=${fixture.generationId}::uuid ORDER BY unit.id`)).toEqual(units);
+          return;
+        }
         const prepared = await prepareProgressiveRemoteDispatch(connection, solverId);
-        expect(prepared.kind).toBe(variant==='four-rank allocations' ? 'waiting' : 'prepared');
+        expect(prepared.kind).toBe('prepared');
         if (prepared.kind === "prepared") {
           expect(prepared.envelope.scope.targetId).toBe(fixture.ordinary);
           expect(prepared.envelope.request.resources?.solver_processes).toBe(2);
