@@ -6,7 +6,7 @@ import { isDeepStrictEqual as same } from "node:util";
 const need = ok => { if (!ok) throw Error("Raw working-file authority refused"); };
 const hash = value => createHash("sha256").update(value).digest("hex");
 const sha = /^[a-f0-9]{64}$/;
-const time = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/;
+const time = /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/;
 
 // The registered scalar reader contracts also include non-canonical URLs,
 // evidenceBase, caches and encoded paths. With no source-owned results, any
@@ -47,7 +47,7 @@ async function noAliases(tx, sql, id) {
       for (let i=0; value.includes("%"); i++) {
         need(i < 32);
         value = decodeURIComponent(value);
-        need(!value.includes(id));
+        need(!value.toLowerCase().includes(id));
       }
     }
   }
@@ -70,6 +70,7 @@ async function negatives(tx, sql, q, input, committed) {
   const b = input.scope.binding, id = b.engineJobId, hub = input.role === "hub";
   const request = input.terminalReport, state = request.status.state;
   const tokens = JSON.stringify(b.units.map(u=>u.token));
+  const assignment = JSON.stringify(b.units);
   const own = sql`SELECT token::uuid FROM jsonb_array_elements_text(${tokens}::jsonb) AS u(token)`;
   const continuation = ["engineRequest", "remoteProgressiveExecution,request"].map(key => {
     const source = sql.raw(`request_payload#>>'{${key},continue_from,engine_job_id}'`);
@@ -93,8 +94,11 @@ async function negatives(tx, sql, q, input, committed) {
       AND NOT EXISTS(SELECT FROM progressive_cfd_recovery_plans WHERE parent_job_id=j.id OR parent_attempt_token IN (${own}))
       AND NOT EXISTS(SELECT FROM progressive_cfd_attempts a WHERE
         (a.sim_job_id=j.id OR a.token IN (${own})) AND
-        (a.sim_job_id IS DISTINCT FROM j.id OR a.token NOT IN (${own}) OR a.finished_at IS NULL
-          OR a.outcome NOT IN ('failed','cancelled','expired')))
+        (a.sim_job_id IS DISTINCT FROM j.id OR a.finished_at IS NULL OR a.outcome IS NULL
+          OR a.outcome NOT IN ('failed','cancelled','expired')
+          OR NOT EXISTS(SELECT FROM progressive_cfd_units u WHERE u.id=a.unit_id
+            AND ${assignment}::jsonb @> jsonb_build_array(jsonb_build_object(
+              'token',a.token,'unitId',u.id,'alpha',u.aoa_deg)))))
       AND NOT EXISTS(SELECT FROM progressive_cfd_units WHERE lease_token IN (${own}))
       AND NOT EXISTS(SELECT FROM sync_sweep_promise_points WHERE promise_id=${b.promiseId}::uuid AND status='active')
       AND NOT EXISTS(SELECT FROM sync_remote_result_deliveries WHERE sim_job_id=j.id)
@@ -122,6 +126,18 @@ async function stopAndAssignment(tx, ctx, input, current, anchor) {
   const b = input.scope.binding, id = b.engineJobId, stop = current.stopProof;
   need(current.points.length === 0 && current.scopeSha256 === input.scopeSha256
     && current.assignmentOwner.executionId === id && !current.engineRequest.continue_from);
+  // The externally pinned signed body is the original. Neither side's stored
+  // header may contradict it, even if the row still has the expected hash.
+  const table = input.role === "hz" ? sql`progressive_worker_reports` : sql`progressive_remote_reports`;
+  const [last] = await tx.execute(sql`SELECT sequence FROM ${table}
+    WHERE sim_job_id=${id}::uuid AND sequence=${b.stop.sequence} AND content_signature=${b.stop.contentSignature}
+      AND report->>'executionId'=${id} AND report->>'assignmentSignature'=${b.assignmentSignature}
+      AND report->>'solverId'=${b.registeredSolverId} AND report->>'promiseId'=${b.promiseId}
+      AND report->'sequence'=to_jsonb(sequence) AND report->'stopProof'=${JSON.stringify(stop)}::jsonb
+      AND report#>>'{status,job_id}'=${id} AND report#>>'{status,state}'=${input.terminalReport.status.state}
+      AND report#>'{status,completed_cases}'='0'::jsonb
+      AND report#>'{status,total_cases}'=to_jsonb(${b.units.length}::int)`);
+  need(last);
   if (input.role === "hz") {
     const [match] = await tx.execute(sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid
       AND j.request_payload->'engineRequest'=j.request_payload#>'{remoteProgressiveExecution,request}'
@@ -245,12 +261,26 @@ export function session(ctx) {
     held();
     // READ COMMITTED deliberately refreshes after all row and alias fences.
     // A snapshot opened before the locks could hide a just-committed reader.
-    await db.transaction(async tx => {
-      await tx.execute(sql`SET LOCAL jit=off`);
-      await tx.execute(sql`SET LOCAL idle_in_transaction_session_timeout='5s'`);
+    await db.transaction(async transaction => {
+      await transaction.execute(sql`SET LOCAL jit=off`);
+      await transaction.execute(sql`SET LOCAL idle_in_transaction_session_timeout='5s'`);
+      // Like the historical checked_query, charge every statement, including
+      // all the pinned reader calls, to the same non-renewable commit lease.
+      const tx = {execute:async query => {
+        const ms = Math.floor(Math.min(expiresAt - Date.now(), cutoff - performance.now()));
+        need(ms > 0 && ms <= 5000);
+        await transaction.execute(sql.raw(`SET LOCAL statement_timeout='${ms}ms'`));
+        held();
+        const rows = await transaction.execute(query);
+        held();
+        return rows;
+      }};
+      const [gate] = await tx.execute(sql`SELECT txid_current()::text AS xid`);
       await fence(tx,ctx,q,id);
       held();
       need(same(await prove(tx,staged),staged.verified));
+      const [locked] = await tx.execute(sql`SELECT txid_current_if_assigned()::text AS xid`);
+      need(gate.xid && gate.xid === locked.xid);
       held();
       const confirmation = frames.next();
       confirmation.catch(()=>{});

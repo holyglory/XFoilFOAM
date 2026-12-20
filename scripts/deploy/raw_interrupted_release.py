@@ -80,6 +80,7 @@ def census(root_fd, expected, *, hash_files=True, remaining=False):
     device = os.fstat(root_fd).st_dev
 
     def visit(parent, name, path):
+        need(path in expected and path not in seen)
         row = expected[path]
         st = os.stat(name, dir_fd=parent, follow_symlinks=False)
         need(st.st_dev == device and st.st_uid == os.geteuid())
@@ -152,6 +153,7 @@ def working_set(d, scope, inventory, request, watchdog):
         need(not re.search(r"(\.tar(?:\.[^.]+)?$|quarantine|forensic|retention[-_]?hold|\.intent\.json$|\.complete\.json$)", path, re.I))
         if "evidence" in parts or parts[-1] == "evidence_manifest.json" or parts[-1].startswith(".engine_evidence."):
             need(watchdog and (path == case + "/a0/evidence" or path.startswith(case + "/a0/evidence/")))
+        need(not {"images", "scaled_media"}.intersection(parts))
         if row["kind"] == "symlink":
             need(parts[-1] in ("uniform", "polyMesh")
                  and expected[d.raw.link_target(row, scope)]["kind"] == "directory")
@@ -172,14 +174,23 @@ def controls(d, root, submission, first, journal):
          and (JOURNAL in names) == journal)
     for path in (root / ".execute.lock", root / ".publication.lock", submission / ".submission.lock"):
         need(path.lstat().st_size == 0)
+    for name in names - {".submission.lock", JOURNAL}:
+        entry = d.decode(d.host.read_regular(submission / name, 65536))
+        need(isinstance(entry.get("recorded_at"), str) and entry["recorded_at"].strip())
     if os.path.lexists(root / "cancelled"):
         need(d.host.read_regular(root / "cancelled", 9) == b"cancelled")
+    request = d.decode(d.host.read_regular(root / "request.json", 2 * 1024**2))
     status = d.decode(d.host.read_regular(root / "status.json", 2 * 1024**2))
-    need(status["state"] == first["terminalState"] and status["completed_cases"] == 0
-         and status["total_cases"] == len(first["engineRequest"]["aoa"]["angles"]))
+    need(request["execution_id"] == root.name and request["expected_engine"] == status["requested_engine"]
+         and status["state"] == status["phase"] == first["terminalState"] and status["active_pids"] == []
+         and status.get("cpu_tokens_waiting", 0) == status.get("cpu_tokens_held", 0) == 0
+         and type(status["completed_cases"]) is int and status["completed_cases"] == 0
+         and type(status["total_cases"]) is int and status["total_cases"] == len(first["engineRequest"]["aoa"]["angles"])
+         and not any(status.get(k) for k in ("forces", "polars", "results", "evidence_artifacts", "frame_track", "steady_history")))
     if os.path.lexists(root / "result.json"):
         result = d.decode(d.host.read_regular(root / "result.json", 2 * 1024**2))
         need(result["job_id"] == root.name and result["state"] == status["state"] and result["polars"] == []
+             and not any(result.get(k) for k in ("points", "attempts", "evidence_artifacts"))
              and d.digest(d.raw.canonical(result)) == first["nativeResultSha256"])
     runtime = d.decode(d.host.read_regular(root / "runtime.json", 2 * 1024**2))
     if first["terminalState"] == "failed":
@@ -187,6 +198,7 @@ def controls(d, root, submission, first, journal):
              and first["stopProof"]["fence"] == "terminal_result")
     else:
         need(first["terminalState"] == "cancelled" and runtime["phase"] == "cancelled"
+             and status.get("active_solver") is None and status.get("active_case_slug") is None
              and first["stopProof"]["fence"] == "cancel_marker" and ".submission-cancelled.json" in names)
 
 
@@ -293,11 +305,16 @@ def native_turn(d, first, root, source, recheck, inspect_inventory, authority, r
             check(False)
             need(census(root_fd, expected, hash_files=False) == found)
             return
-        need(command["op"] == "raw-unlink" and command["planSha256"] == plan == request["approved"])
+        # A non-renewable local monotonic lease starts BEFORE either DB gate.
+        # Peer clock offsets or delay in a network leg cannot extend it.
+        need(command == {"op": "raw-arm", "planSha256": plan} and plan == request["approved"])
+        until = time.monotonic() + 4.5
+        command = yield {"armed": True, "planSha256": plan}
+        need(command["op"] == "raw-unlink" and command["planSha256"] == plan)
         end = command["expiresAt"] / 1000
         left = end - time.time()
         need(0 < left <= 5)
-        until = time.monotonic() + left
+        until = min(until, time.monotonic() + left)
 
         def held():
             need(time.monotonic() < until and time.time() < end)
@@ -308,7 +325,7 @@ def native_turn(d, first, root, source, recheck, inspect_inventory, authority, r
         check(recovering)
         need(census(root_fd, expected, hash_files=False, remaining=recovering) == found)
         if not recovering:
-            need(time.monotonic() < until)
+            need(time.monotonic() < until and time.time() < end)
             publish(sub_fd, body)
         intent = stamp(journal.lstat())
         need(d.host.read_regular(journal, MAX_JOURNAL, private=True) == body)
@@ -455,7 +472,9 @@ def apply(d, peers, native, item, pin, deadline):
     # No retry or second unlink on an exception or an uncertain transaction.
     expires = min(deadline.end_at, int(time.time() * 1000) + 4500)
     end = time.monotonic() + 4.5
+    need(native.ask({"op": "raw-arm", "planSha256": pin}) == {"armed": True, "planSha256": pin})
     for role, peer in zip(("hz", "hub"), peers):
+        need(time.monotonic() < end and time.time() * 1000 < expires)
         answer = peer.ask({"op": "raw-lock", "item": item, "planSha256": pin, "expiresAt": expires})
         need(answer == {"held": role, "planSha256": pin, "expiresAt": expires})
     need(time.monotonic() < end and time.time() * 1000 < expires)

@@ -194,10 +194,19 @@ def _registered_raw(tmp_path, monkeypatch, p, tool):
         server.update(deploymentRevision=revision, engineRevision=revision,
                       databaseName=unquote(urlsplit(os.environ["DATABASE_URL"]).path[1:]))
     history, sources = d.ack.historical_package(d, root, revision, p.servers)
+    # Replace the synthetic transport placeholder with the complete reviewed
+    # package. The shared fixture checks equality of the entire dictionary.
+    p.package.clear()
     p.package.update(history)
+    for path in p.submission.glob(".submission-*.json"):
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), "recorded_at":"2025-12-31T23:59:59+00:00"}))
     if p.stop["fence"] == "cancel_marker":
         (p.source / "cancelled").write_bytes(b"cancelled")
-        (p.source / "status.json").write_text(json.dumps(json.loads(p.terminal)["status"]))
+    (p.source / "status.json").write_text(json.dumps({
+        "requested_engine":json.loads((p.source / "request.json").read_bytes())["expected_engine"], "phase":"cancelled",
+        "active_pids":[], "cpu_tokens_waiting":0, "cpu_tokens_held":0,
+        **json.loads(p.terminal)["status"],
+    }))
     with p.cloud(p.scope) as bucket:
         store = bucket
 
@@ -301,7 +310,13 @@ def _registered_raw(tmp_path, monkeypatch, p, tool):
                     events.append((side,message["op"]))
                     if message["op"] == "raw-lock":
                         assert p.source_peer.held
-                    return send(message)
+                        if side == "hz" and hasattr(p, "race"):
+                            p.race()
+                    try:
+                        return send(message)
+                    except d.OperatorFailure as error:
+                        error.add_note(f"{side} {message['op']} {error.phase} {error.reason}")
+                        raise
                 yield SimpleNamespace(ask=ask)
     monkeypatch.setattr(d, "endpoint", endpoint)
     operator = {"operationId":"73000000-2222-4222-8222-222222222222","actor":"governed","reason":"raw capture"}
@@ -314,6 +329,20 @@ def _registered_raw(tmp_path, monkeypatch, p, tool):
     action = {**operator,"job":p.source.name,"operationId":"74000000-2222-4222-8222-222222222222","reason":"working files"}
     def run(mode, plan=None):
         before = p.client.downloads
+        if mode == "preview-cli":
+            directory = p.operation / "raw-release"
+            manifest = p.operation / "servers.json"
+            report = p.operation / "terminal.json"
+            args = ["preview", "--repository", str(root), "--tool-revision", revision,
+                    "--operation-dir", str(directory), "--job", p.source.name,
+                    "--operation-id", action["operationId"], "--actor", action["actor"], "--reason", action["reason"],
+                    "--servers", str(manifest), "--servers-sha256", d.write_private(manifest, d.raw.canonical(p.servers)),
+                    "--terminal-report", str(report), "--terminal-sha256", d.write_private(report, p.terminal),
+                    "--acknowledgement-id", anchor["id"], "--acknowledgement-sha256", anchor["acknowledgementSha256"]]
+            assert tool.main(d,args) == 0
+            item = d.decode((directory / "plan.json").read_bytes())
+            assert p.client.downloads == before + 3 and d.digest((directory / "inventory.json").read_bytes()) == item["inventorySha256"]
+            return item
         item, inventory = tool.run(d,package,p.servers,history,sources,anchor,registered["anchors"],
                                    p.terminal,action,mode,plan,d.host.Deadline())
         assert p.client.downloads == before + 3 and d.digest(inventory)==item["inventorySha256"]
@@ -345,9 +374,15 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
         assert tree() == before and not journal.exists()
         assert ("hz","raw-lock") not in events
         if not watchdog:
-            assert run("preview") == plan
+            assert run("preview-cli") == plan
             with pytest.raises(ValueError):
                 run("apply", {**plan, "files":plan["files"]+1})
+            for obj in p.client.objects.values():
+                with monkeypatch.context() as broken:
+                    broken.setattr(obj, "data", bytes([obj.data[0] ^ 1]) + obj.data[1:])
+                    with pytest.raises(ValueError):
+                        run("apply", plan)
+                assert tree() == before and not journal.exists()
             job = p.source.name
             for role, insert, remove in (
                 ("hub",f"INSERT INTO progressive_cfd_budget_extensions(source_engine_job_id,state) VALUES ('{job}','exhausted')",
@@ -355,6 +390,8 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
                 ("hz",f"INSERT INTO remote_asset_references(remote_download_url) VALUES ('/jobs/%31{job[1:]}/files/cases/raw')",
                  "DELETE FROM remote_asset_references"),
                 ("hub","UPDATE calculation_epochs SET current=false","UPDATE calculation_epochs SET current=true"),
+                ("hz","UPDATE progressive_worker_reports SET report=jsonb_set(report,'{status,completed_cases}','1')",
+                 "UPDATE progressive_worker_reports SET report=jsonb_set(report,'{status,completed_cases}','0')"),
                 ("hz","UPDATE sim_jobs SET strip_report='{\"workerRetirement\":{}}'","UPDATE sim_jobs SET strip_report=NULL"),
                 ("hub","UPDATE progressive_cfd_execution_stops SET acknowledged_at=observed_at-interval '1 microsecond'",
                  "UPDATE progressive_cfd_execution_stops SET acknowledged_at=clock_timestamp()"),
@@ -364,6 +401,15 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
                     run("apply", plan)
                 _fixture_query(p.fixture_schemas[role], remove)
                 assert tree() == before and not journal.exists()
+            # A reference inserted after both standalone proofs must also
+            # refuse at the actual commit fence, before the first unlink.
+            with monkeypatch.context() as change:
+                change.setattr(p, "race", lambda: _fixture_query(p.fixture_schemas["hz"],
+                    f"INSERT INTO result_media(storage_key) VALUES ('jobs/{job}/cases/owned')"), raising=False)
+                with pytest.raises(p.driver.OperatorFailure):
+                    run("apply", plan)
+            _fixture_query(p.fixture_schemas["hz"], "DELETE FROM result_media")
+            assert tree() == before and not journal.exists()
             p.process_ids.append(10000)
             with pytest.raises(ValueError):
                 run("apply", plan)
@@ -385,7 +431,7 @@ def test_manual_zero_angle_raw_release_uses_registered_restore_and_real_owner_ga
             assert journal.exists() and len(tree()) == len(before)-1
             survivor = tree()
             extra.write_bytes(b"new")
-            with pytest.raises((KeyError,ValueError)):
+            with pytest.raises(ValueError):
                 run("recover", plan)
             extra.unlink()
             assert tree() == survivor

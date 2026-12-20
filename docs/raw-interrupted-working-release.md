@@ -60,6 +60,12 @@ generation, current plan and closed promise must still agree. An authenticated
 watchdog sidecar and truncated compressor output remain opaque Google-held
 originals. They never become a result or a canonical archive.
 
+The final report's identity, counts and stop must agree with the stored
+header on each side. Each execution attempt present must match the signed
+unit, token and angle. The registered stop must equal the signed instant
+or its deterministic legacy millisecond projection. Acknowledgement can
+never precede the full signed instant, including its microseconds.
+
 Only the listed single-link regular files and approved internal links are
 unlinked in place. Directories, native records, cancellation markers, locks,
 original reports and submission anti-replay fences stay intact. Full job
@@ -67,7 +73,11 @@ removal would require independent authority over the surviving records.
 No result, history, case or archive is moved under submissions.
 
 The tighter release cap is 8,192 inventory entries and a 4 MiB journal.
-One absolute commit lease covers both NOWAIT database fences and unlink.
+One 4.5-second commit lease covers both NOWAIT database fences and unlink.
+The worker starts its own monotonic timer before either database gate.
+Every statement consumes the remaining budget. A busy table or a slow
+alias scan can hold an otherwise complete job. Measure the read-only preview
+on each installation before scheduling any manual maintenance window.
 All Google work and bulk original hashing finish before the database gate.
 The fsynced journal in the existing submission directory contains hashes,
 names and file identities only. Recovery rechecks every surviving byte and

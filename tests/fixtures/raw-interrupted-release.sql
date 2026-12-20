@@ -5,7 +5,7 @@ ALTER TABLE results ADD COLUMN id uuid PRIMARY KEY;
 ALTER TABLE result_attempts ADD COLUMN result_id uuid, ADD UNIQUE(id,result_id);
 ALTER TABLE progressive_cfd_attempts ADD COLUMN token uuid, ADD COLUMN unit_id uuid, ADD COLUMN finished_at timestamptz,
   ADD FOREIGN KEY (sim_job_id) REFERENCES sim_jobs;
-CREATE TABLE progressive_cfd_units (id uuid, lease_token uuid);
+CREATE TABLE progressive_cfd_units (id uuid, lease_token uuid, aoa_deg float8);
 CREATE TABLE progressive_cfd_evidence (result_attempt_id uuid REFERENCES result_attempts,attempt_token uuid);
 CREATE TABLE progressive_cfd_recovery_plans (parent_job_id uuid REFERENCES sim_jobs,parent_attempt_token uuid);
 CREATE TABLE progressive_cfd_budget_extensions (source_attempt_token uuid,claim_attempt_token uuid,source_result_attempt_id uuid,source_engine_job_id text,state text);
@@ -33,7 +33,7 @@ CREATE TABLE attempt_evidence_archives (sim_job_id uuid);
 CREATE TABLE progressive_cfd_execution_stops (sim_job_id uuid,engine_job_id text,epoch_id uuid,proof jsonb,proof_signature text,observed_at timestamptz,acknowledged_at timestamptz);
 
 ALTER TABLE progressive_worker_submission_intents ADD FOREIGN KEY(sim_job_id) REFERENCES sim_jobs;
-ALTER TABLE progressive_worker_reports ADD COLUMN stopped_engine_job_id text, ADD PRIMARY KEY(sim_job_id,sequence),
+ALTER TABLE progressive_worker_reports ADD COLUMN stopped_engine_job_id text, ADD COLUMN report jsonb, ADD PRIMARY KEY(sim_job_id,sequence),
   ADD FOREIGN KEY(sim_job_id) REFERENCES sim_jobs;
 CREATE TABLE progressive_worker_evidence_receipts (sim_job_id uuid, sequence bigint, content_signature text,
   PRIMARY KEY(sim_job_id,sequence), FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_worker_reports);
@@ -53,7 +53,7 @@ ALTER TABLE progressive_worker_report_conflicts ADD FOREIGN KEY(sim_job_id) REFE
 CREATE TABLE progressive_worker_delivery_failures (sim_job_id uuid);
 
 ALTER TABLE progressive_remote_dispatches ADD PRIMARY KEY(sim_job_id), ADD FOREIGN KEY(sim_job_id) REFERENCES sim_jobs;
-ALTER TABLE progressive_remote_reports ADD PRIMARY KEY(sim_job_id,sequence), ADD FOREIGN KEY(sim_job_id) REFERENCES progressive_remote_dispatches;
+ALTER TABLE progressive_remote_reports ADD COLUMN report jsonb, ADD PRIMARY KEY(sim_job_id,sequence), ADD FOREIGN KEY(sim_job_id) REFERENCES progressive_remote_dispatches;
 CREATE TABLE progressive_remote_progress_receipts (sim_job_id uuid,sequence bigint,content_signature text,
   FOREIGN KEY(sim_job_id,sequence) REFERENCES progressive_remote_reports ON DELETE CASCADE);
 CREATE TABLE progressive_remote_report_inventories (sim_job_id uuid,sequence bigint,report_content_signature text,source_count int,
