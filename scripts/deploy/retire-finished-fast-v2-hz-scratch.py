@@ -193,6 +193,105 @@ retained AS MATERIALIZED (
 ), proof_plans AS MATERIALIZED (
   SELECT value::uuid AS id FROM retained r,
     jsonb_array_elements_text(r.proof#>'{{ids,plans}}') value
+), proof_work AS MATERIALIZED (
+  SELECT value::uuid AS id FROM retained r,
+    jsonb_array_elements_text(r.proof#>'{{ids,work}}') value
+), proof_units AS MATERIALIZED (
+  SELECT value::uuid AS id FROM retained r,
+    jsonb_array_elements_text(r.proof#>'{{ids,units}}') value
+), proof_tokens AS MATERIALIZED (
+  SELECT value::uuid AS id FROM retained r,
+    jsonb_array_elements_text(r.proof#>'{{ids,tokens}}') value
+), proof_archives AS MATERIALIZED (
+  SELECT value::uuid AS id FROM retained r,
+    jsonb_array_elements_text(r.proof#>'{{ids,evidenceArchives}}') value
+), proof_blobs AS MATERIALIZED (
+  SELECT value::uuid AS id FROM retained r,
+    jsonb_array_elements_text(r.proof#>'{{ids,evidenceBlobs}}') value
+), target_work AS MATERIALIZED (
+  SELECT row.*
+  FROM proof_work target
+  CROSS JOIN LATERAL (
+    SELECT w.* FROM progressive_work w WHERE w.id=target.id
+  ) row
+), target_units AS MATERIALIZED (
+  SELECT row.*
+  FROM proof_units target
+  CROSS JOIN LATERAL (
+    SELECT u.* FROM progressive_cfd_units u WHERE u.id=target.id
+  ) row
+), target_cfd_attempts AS MATERIALIZED (
+  SELECT row.*
+  FROM proof_tokens target
+  CROSS JOIN LATERAL (
+    SELECT a.* FROM progressive_cfd_attempts a WHERE a.token=target.id
+  ) row
+), target_result_attempts AS MATERIALIZED (
+  SELECT row.*
+  FROM proof_attempts target
+  CROSS JOIN LATERAL (
+    SELECT a.* FROM result_attempts a WHERE a.id=target.id
+  ) row
+), target_media_repair_ids AS MATERIALIZED (
+  SELECT repair.id
+  FROM proof_results target
+  CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media_repairs m WHERE m.result_id=target.id
+  ) repair
+  UNION
+  SELECT repair.id
+  FROM proof_attempts target
+  CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media_repairs m WHERE m.result_attempt_id=target.id
+  ) repair
+), target_media_repairs AS MATERIALIZED (
+  SELECT row.*
+  FROM target_media_repair_ids target
+  CROSS JOIN LATERAL (
+    SELECT m.* FROM result_media_repairs m WHERE m.id=target.id
+  ) row
+), target_media AS MATERIALIZED (
+  SELECT DISTINCT media.id
+  FROM proof_results target
+  CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media m WHERE m.result_id=target.id
+  ) media
+), target_artifacts AS MATERIALIZED (
+  SELECT DISTINCT artifact.id
+  FROM proof_results target
+  CROSS JOIN LATERAL (
+    SELECT a.id FROM solver_evidence_artifacts a WHERE a.result_id=target.id
+  ) artifact
+), target_archives_by_blob AS MATERIALIZED (
+  SELECT archive.id
+  FROM proof_blobs target
+  CROSS JOIN LATERAL (
+    SELECT a.id FROM solver_evidence_archives a WHERE a.blob_id=target.id
+  ) archive
+), generation_work AS MATERIALIZED (
+  SELECT row.*
+  FROM proof_generations target
+  CROSS JOIN LATERAL (
+    SELECT w.* FROM progressive_work w WHERE w.generation_id=target.id
+  ) row
+), generation_units AS MATERIALIZED (
+  SELECT row.*
+  FROM generation_work target
+  CROSS JOIN LATERAL (
+    SELECT u.* FROM progressive_cfd_units u WHERE u.work_id=target.id
+  ) row
+), generation_cfd_attempts AS MATERIALIZED (
+  SELECT row.*
+  FROM generation_units target
+  CROSS JOIN LATERAL (
+    SELECT a.* FROM progressive_cfd_attempts a WHERE a.unit_id=target.id
+  ) row
+), result_attempts_for_results AS MATERIALIZED (
+  SELECT row.*
+  FROM proof_results target
+  CROSS JOIN LATERAL (
+    SELECT a.* FROM result_attempts a WHERE a.result_id=target.id
+  ) row
 ), locked_plans AS MATERIALIZED (
   SELECT p.id FROM sim_campaign_plan_revisions p JOIN proof_plans x ON x.id=p.id
   ORDER BY p.id
@@ -251,36 +350,45 @@ retained AS MATERIALIZED (
         OR NOT g.benchmark_only OR g.stage<>2 OR g.status NOT IN ('attention','complete'))
     AND (SELECT count(*) FROM locked_generations)={len(GENERATIONS)}
     AS retained_generations,
-  NOT EXISTS(SELECT FROM progressive_work w JOIN proof_generations x ON x.id=w.generation_id
+  NOT EXISTS(SELECT FROM generation_work w
       WHERE NOT ((w.stage=1 AND w.state='complete') OR (w.stage=2 AND w.state IN ('complete','gap')))
         OR w.lease_token IS NOT NULL OR w.lease_owner IS NOT NULL OR w.lease_until IS NOT NULL
-        OR NOT EXISTS(SELECT FROM retained r,jsonb_array_elements_text(r.proof#>'{{ids,work}}') AS declared(value) WHERE declared.value::uuid=w.id))
-    AND NOT EXISTS(SELECT FROM retained r,jsonb_array_elements_text(r.proof#>'{{ids,work}}') AS declared(value)
-      WHERE NOT EXISTS(SELECT FROM progressive_work w JOIN proof_generations g ON g.id=w.generation_id WHERE w.id=declared.value::uuid))
-    AND NOT EXISTS(SELECT FROM progressive_work_attempts a JOIN progressive_work w ON w.id=a.work_id
-      JOIN proof_generations g ON g.id=w.generation_id WHERE a.outcome='running' OR a.finished_at IS NULL)
-    AND NOT EXISTS(SELECT FROM progressive_cfd_units u JOIN progressive_work w ON w.id=u.work_id
-      JOIN proof_generations x ON x.id=w.generation_id
+        OR NOT EXISTS(SELECT FROM proof_work declared WHERE declared.id=w.id))
+    AND NOT EXISTS(SELECT FROM proof_work declared
+      WHERE NOT EXISTS(SELECT FROM target_work w JOIN proof_generations g ON g.id=w.generation_id
+        WHERE w.id=declared.id))
+    AND NOT EXISTS(SELECT FROM progressive_work_attempts a JOIN generation_work w ON w.id=a.work_id
+      WHERE a.outcome='running' OR a.finished_at IS NULL)
+    AND NOT EXISTS(SELECT FROM generation_units u
       WHERE u.state NOT IN ('complete','gap') OR u.lease_token IS NOT NULL
         OR u.lease_owner IS NOT NULL OR u.lease_until IS NOT NULL
-        OR NOT EXISTS(SELECT FROM retained r,jsonb_array_elements_text(r.proof#>'{{ids,units}}') AS declared(value) WHERE declared.value::uuid=u.id))
-    AND NOT EXISTS(SELECT FROM retained r,jsonb_array_elements_text(r.proof#>'{{ids,units}}') AS declared(value)
-      WHERE NOT EXISTS(SELECT FROM progressive_cfd_units u JOIN progressive_work w ON w.id=u.work_id
-        JOIN proof_generations g ON g.id=w.generation_id WHERE u.id=declared.value::uuid))
-    AND NOT EXISTS(SELECT FROM progressive_cfd_attempts a JOIN progressive_cfd_units u ON u.id=a.unit_id
-      JOIN progressive_work w ON w.id=u.work_id JOIN proof_generations x ON x.id=w.generation_id
+        OR NOT EXISTS(SELECT FROM proof_units declared WHERE declared.id=u.id))
+    AND NOT EXISTS(SELECT FROM proof_units declared
+      WHERE NOT EXISTS(SELECT FROM target_units u JOIN generation_work w ON w.id=u.work_id
+        WHERE u.id=declared.id))
+    AND NOT EXISTS(SELECT FROM generation_cfd_attempts a
       WHERE a.outcome='running' OR a.finished_at IS NULL
-        OR NOT EXISTS(SELECT FROM retained r,jsonb_array_elements_text(r.proof#>'{{ids,tokens}}') AS declared(value) WHERE declared.value::uuid=a.token))
-    AND NOT EXISTS(SELECT FROM retained r,jsonb_array_elements_text(r.proof#>'{{ids,tokens}}') AS declared(value)
-      WHERE NOT EXISTS(SELECT FROM progressive_cfd_attempts a JOIN progressive_cfd_units u ON u.id=a.unit_id
-        JOIN progressive_work w ON w.id=u.work_id JOIN proof_generations g ON g.id=w.generation_id WHERE a.token=declared.value::uuid)) AS no_open_work,
-  NOT EXISTS(SELECT FROM sim_jobs child JOIN old parent ON parent.id=child.parent_job_id
+        OR NOT EXISTS(SELECT FROM proof_tokens declared WHERE declared.id=a.token))
+    AND NOT EXISTS(SELECT FROM proof_tokens declared
+      WHERE NOT EXISTS(SELECT FROM target_cfd_attempts a JOIN target_units u ON u.id=a.unit_id
+        WHERE a.token=declared.id)) AS no_open_work,
+  NOT EXISTS(SELECT FROM old parent
+      CROSS JOIN LATERAL (SELECT child.id FROM sim_jobs child
+        WHERE child.parent_job_id=parent.id) child
       WHERE NOT EXISTS(SELECT FROM old own WHERE own.id=child.id))
     AND NOT EXISTS(SELECT FROM selected s WHERE s.parent_job_id IS NOT NULL
       AND NOT EXISTS(SELECT FROM old parent WHERE parent.id=s.parent_job_id))
-    AND NOT EXISTS(SELECT FROM sim_jobs child JOIN old parent ON child.engine_job_id=parent.id::text
-      OR child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=parent.id::text
-      OR child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=parent.id::text
+    AND NOT EXISTS(SELECT FROM old parent
+      CROSS JOIN LATERAL (SELECT child.id FROM sim_jobs child
+        WHERE child.engine_job_id=parent.id::text) child
+      WHERE NOT EXISTS(SELECT FROM old own WHERE own.id=child.id))
+    AND NOT EXISTS(SELECT FROM old parent
+      CROSS JOIN LATERAL (SELECT child.id FROM sim_jobs child
+        WHERE child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=parent.id::text) child
+      WHERE NOT EXISTS(SELECT FROM old own WHERE own.id=child.id))
+    AND NOT EXISTS(SELECT FROM old parent
+      CROSS JOIN LATERAL (SELECT child.id FROM sim_jobs child
+        WHERE child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=parent.id::text) child
       WHERE NOT EXISTS(SELECT FROM old own WHERE own.id=child.id)) AS no_foreign_jobs,
   NOT EXISTS(SELECT FROM progressive_worker_reports r JOIN old o ON o.id=r.sim_job_id
       WHERE r.acknowledged_at IS NULL)
@@ -296,70 +404,51 @@ retained AS MATERIALIZED (
     AND NOT EXISTS(SELECT FROM sync_remote_result_deliveries d JOIN old o ON o.id=d.sim_job_id
       WHERE d.state NOT IN ('delivered','superseded','conflict','blocked')
         OR d.claim_token IS NOT NULL OR d.claim_expires_at IS NOT NULL)
-    AND NOT EXISTS(SELECT FROM result_media_repairs m
-      WHERE (m.result_id IN (SELECT id FROM proof_results) OR m.result_attempt_id IN (SELECT id FROM proof_attempts))
-      AND NOT coalesce(m.claim_token IS NULL AND m.claim_expires_at IS NULL
+    AND NOT EXISTS(SELECT FROM target_media_repairs m
+      WHERE NOT coalesce(m.claim_token IS NULL AND m.claim_expires_at IS NULL
         AND m.selected_recovery_receipt_id IS NULL
-        AND EXISTS(SELECT FROM result_attempts a JOIN proof_attempts p ON p.id=a.id
-          JOIN proof_results result ON result.id=a.result_id
+        AND EXISTS(SELECT FROM target_result_attempts a JOIN proof_results result ON result.id=a.result_id
           WHERE a.id=m.result_attempt_id AND a.result_id=m.result_id)
         AND ((m.state='done' AND m.downstream_finalized_at IS NOT NULL)
           OR (m.state='blocked' AND m.downstream_finalized_at IS NULL
             AND m.attempt_count=3 AND m.max_attempts=3
             AND m.last_error='media-repair result '||m.result_id::text||' has no valid reference chord')),false))
-    AND NOT EXISTS(SELECT FROM result_media_storage_bindings binding JOIN result_media media ON media.id=binding.result_media_id
-      JOIN proof_results result ON result.id=media.result_id
+    AND NOT EXISTS(SELECT FROM target_media media
+      JOIN result_media_storage_bindings binding ON binding.result_media_id=media.id
       WHERE binding.state<>'reclaimed' OR binding.claim_token IS NOT NULL OR binding.claim_expires_at IS NOT NULL)
-    AND NOT EXISTS(SELECT FROM result_media_storage_uploads upload JOIN result_media media ON media.id=upload.result_media_id
-      JOIN proof_results result ON result.id=media.result_id
+    AND NOT EXISTS(SELECT FROM target_media media
+      JOIN result_media_storage_uploads upload ON upload.result_media_id=media.id
       WHERE upload.state<>'bound' OR upload.claim_token IS NOT NULL OR upload.claim_expires_at IS NOT NULL) AS no_open_deliveries,
-  NOT EXISTS(SELECT FROM result_attempts a
-      JOIN proof_results result ON result.id=a.result_id
+  NOT EXISTS(SELECT FROM result_attempts_for_results a
       WHERE NOT EXISTS(SELECT FROM proof_attempts attempt WHERE attempt.id=a.id))
-    AND NOT EXISTS(SELECT FROM sim_campaign_points p
-      WHERE p.result_id IN (SELECT value::uuid FROM retained r,
-        jsonb_array_elements_text(r.proof#>'{{ids,results}}') value))
-    AND NOT EXISTS(SELECT FROM sim_campaign_lane_steps p
-      WHERE p.solved_result_id IN (SELECT value::uuid FROM retained r,
-        jsonb_array_elements_text(r.proof#>'{{ids,results}}') value))
-    AND NOT EXISTS(SELECT FROM sim_urans_requests r
-      WHERE r.continue_from_result_id IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,results}}') value))
-    AND NOT EXISTS(SELECT FROM sim_urans_verify_queue r
-      WHERE r.verify_result_id IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,results}}') value))
-    AND NOT EXISTS(SELECT FROM sim_precalc_obligations r
-      WHERE r.source_result_id IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,results}}') value))
-    AND NOT EXISTS(SELECT FROM solver_cutover_continuation_checks r
-      WHERE r.evidence_result_id IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,results}}') value))
-    AND NOT EXISTS(SELECT FROM solver_evidence_archives a
-      WHERE a.blob_id IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,evidenceBlobs}}') value)
-        AND a.id NOT IN (SELECT value::uuid FROM retained p,
-          jsonb_array_elements_text(p.proof#>'{{ids,evidenceArchives}}') value))
-    AND NOT EXISTS(SELECT FROM solver_evidence_archives archive JOIN solver_evidence_artifacts artifact
-      ON artifact.id=archive.source_artifact_id JOIN proof_results result ON result.id=artifact.result_id
-      WHERE archive.id NOT IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,evidenceArchives}}') value))
-    AND NOT EXISTS(SELECT FROM solver_evidence_artifact_members member JOIN solver_evidence_artifacts artifact
-      ON artifact.id=member.artifact_id JOIN proof_results result ON result.id=artifact.result_id
-      WHERE member.archive_id NOT IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,evidenceArchives}}') value)) AS no_other_campaign_references,
+    AND NOT EXISTS(SELECT FROM proof_results result JOIN sim_campaign_points p ON p.result_id=result.id)
+    AND NOT EXISTS(SELECT FROM proof_results result JOIN sim_campaign_lane_steps p ON p.solved_result_id=result.id)
+    AND NOT EXISTS(SELECT FROM proof_results result JOIN sim_urans_requests r ON r.continue_from_result_id=result.id)
+    AND NOT EXISTS(SELECT FROM proof_results result JOIN sim_urans_verify_queue r ON r.verify_result_id=result.id)
+    AND NOT EXISTS(SELECT FROM proof_results result JOIN sim_precalc_obligations r ON r.source_result_id=result.id)
+    AND NOT EXISTS(SELECT FROM proof_results result JOIN solver_cutover_continuation_checks r ON r.evidence_result_id=result.id)
+    AND NOT EXISTS(SELECT FROM target_archives_by_blob archive
+      WHERE NOT EXISTS(SELECT FROM proof_archives declared WHERE declared.id=archive.id))
+    AND NOT EXISTS(SELECT FROM target_artifacts artifact
+      CROSS JOIN LATERAL (SELECT archive.id FROM solver_evidence_archives archive
+        WHERE archive.source_artifact_id=artifact.id) archive
+      WHERE NOT EXISTS(SELECT FROM proof_archives declared WHERE declared.id=archive.id))
+    AND NOT EXISTS(SELECT FROM target_artifacts artifact
+      CROSS JOIN LATERAL (SELECT member.archive_id FROM solver_evidence_artifact_members member
+        WHERE member.artifact_id=artifact.id) member
+      WHERE NOT EXISTS(SELECT FROM proof_archives declared WHERE declared.id=member.archive_id)) AS no_other_campaign_references,
   NOT EXISTS(SELECT FROM progressive_worker_staging_copies c JOIN old o ON o.id=c.sim_job_id)
     AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives a JOIN old o ON o.id=a.sim_job_id)
-    AND NOT EXISTS(SELECT FROM solver_evidence_incomplete_quarantines q
-      WHERE q.engine_job_id IN (SELECT id::text FROM old))
-    AND NOT EXISTS(SELECT FROM solver_evidence_orphan_quarantines q
-      WHERE q.engine_job_id IN (SELECT id::text FROM old)) AS no_retained_byte_dependencies,
+    AND NOT EXISTS(SELECT FROM old o JOIN solver_evidence_incomplete_quarantines q
+      ON q.engine_job_id=o.id::text)
+    AND NOT EXISTS(SELECT FROM old o JOIN solver_evidence_orphan_quarantines q
+      ON q.engine_job_id=o.id::text) AS no_retained_byte_dependencies,
   NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses r JOIN proof_generations g
       ON g.id=r.source_generation_id)
-    AND NOT EXISTS(SELECT FROM progressive_cfd_evidence_reuses r
-      WHERE r.source_attempt_token IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,tokens}}') value)
-      AND r.successor_unit_id NOT IN (SELECT value::uuid FROM retained p,
-        jsonb_array_elements_text(p.proof#>'{{ids,units}}') value)) AS no_evidence_reuse)
+    AND NOT EXISTS(SELECT FROM proof_tokens token
+      CROSS JOIN LATERAL (SELECT r.successor_unit_id FROM progressive_cfd_evidence_reuses r
+        WHERE r.source_attempt_token=token.id) reuse
+      WHERE NOT EXISTS(SELECT FROM proof_units unit WHERE unit.id=reuse.successor_unit_id)) AS no_evidence_reuse)
 SELECT concat_ws('|',
   retained_proof::text, proof_identity::text, proof_graph_counts::text, proof_scope_subset::text,
   terminal_jobs::text, exact_progressive_scope::text, retained_plans::text, retained_generations::text,
@@ -823,21 +912,77 @@ def selection(pairs) -> str:
     ) + ")"
 
 
+def _sanitized_database_error(db, prefix: str, cache: list[str | None]) -> ValueError:
+    detail = cache[0]
+    if detail is None:
+        detail = ""
+        stream = getattr(db, "stderr", None)
+        if stream is not None:
+            try:
+                raw = stream.read(MAX_RESPONSE_BYTES + 1)
+            except (OSError, ValueError):
+                raw = ""
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", "replace")
+            if raw:
+                detail = " ".join(raw.split())
+                detail = re.sub(
+                    r"(?i)(password|secret|token|credential|authorization)\s*[:=]\s*\S+",
+                    r"\1=<redacted>", detail,
+                )
+                detail = re.sub(r"(?i)(postgres(?:ql)?://)\S+", r"\1<redacted>", detail)
+                detail = re.sub(r"/[^\s'\";,)]*", "<path>", detail)
+                detail = detail[:512]
+        cache[0] = detail
+    return ValueError(prefix + ((": " + detail) if detail else ""))
+
+
+def _sanitized_worker_error(stream, phase: str, returncode: int) -> ValueError:
+    try:
+        stream.seek(0)
+        raw = stream.read(MAX_RESPONSE_BYTES + 1)
+    except (OSError, ValueError):
+        raw = b""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    detail = " ".join(raw.split())
+    detail = re.sub(
+        r"(?i)(password|secret|token|credential|authorization|bearer)\s*[:=]?\s*\S+",
+        r"\1=<redacted>", detail,
+    )
+    detail = re.sub(r"(?i)(postgres(?:ql)?://)\S+", r"\1<redacted>", detail)
+    detail = re.sub(r"/[^\x00-\u0020'\";,)]*", "<path>", detail)
+    detail = detail[-512:]
+    if len(raw.encode("utf-8", "replace")) > MAX_RESPONSE_BYTES:
+        detail = "diagnostic exceeds limit"
+    return ValueError(
+        f"HZ worker_call {phase} failed (exit {returncode})" +
+        ((": " + detail) if detail else "")
+    )
+
+
 @contextmanager
 def database(hub):
     docker = ["docker", "exec", "-i", HUB_CONTAINER if hub else POSTGRES_CONTAINER, *PSQL]
     command = SHARED["ssh"](HUB_HOST) + [" ".join(docker)] if hub else docker
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, text=True, bufsize=1) as db:
+                          stderr=subprocess.PIPE, text=True, bufsize=1) as db:
+        stderr_cache: list[str | None] = [None]
+        failed = False
+
         def query(sql):
             require(db.stdin is not None and db.stdout is not None, "database session unavailable")
-            db.stdin.write(sql + ";\n\\echo END-CHECK\n")
-            db.stdin.flush()
+            try:
+                db.stdin.write(sql + ";\n\\echo END-CHECK\n")
+                db.stdin.flush()
+            except BrokenPipeError as error:
+                raise _sanitized_database_error(db, "database check pipe closed", stderr_cache) from error
             rows = []
             size = 0
             while True:
                 row = db.stdout.readline(MAX_RESPONSE_BYTES + 1)
-                require(row, "database check interrupted")
+                if not row:
+                    raise _sanitized_database_error(db, "database check interrupted", stderr_cache)
                 size += len(row.encode("utf-8"))
                 require(size <= MAX_RESPONSE_BYTES, "database response exceeds limit")
                 if row == "END-CHECK\n":
@@ -848,10 +993,26 @@ def database(hub):
             query("SET statement_timeout='55s'; SET lock_timeout='2s'; SET jit=off; "
                   "SET idle_in_transaction_session_timeout='180s'")
             yield query
+        except BaseException:
+            failed = True
+            raise
         finally:
-            if db.stdin is not None:
-                db.stdin.close()
-            db.wait(timeout=12)
+            close_error = None
+            try:
+                if db.stdin is not None:
+                    db.stdin.close()
+            except BrokenPipeError as error:
+                close_error = error
+            try:
+                returncode = db.wait(timeout=12)
+            except subprocess.TimeoutExpired as error:
+                db.kill()
+                db.wait(timeout=5)
+                if not failed:
+                    raise _sanitized_database_error(db, "database session close timed out", stderr_cache) from error
+                returncode = None
+            if not failed and (close_error is not None or returncode not in (0, None)):
+                raise _sanitized_database_error(db, "database session failed", stderr_cache)
 
 
 def hub_scope_sql(pairs) -> str:
@@ -1182,6 +1343,22 @@ def verify_gcs_blob(blob):
         client.close()
 
 
+def _worker_path_job_sql(column: str) -> str:
+    require(re.fullmatch(r"[a-z_]+(?:\.[a-z_]+)?", column), "unsafe HZ path column")
+    volume_prefix = str(VOLUME) + "/jobs/"
+    data_prefix = "/data/airfoilfoam/jobs/"
+    return f"""CASE
+    WHEN starts_with({column},'jobs/')
+      AND position('/' IN substring({column} FROM 6)) > 0 THEN split_part({column},'/',2)
+    WHEN starts_with({column},'{volume_prefix}')
+      AND position('/' IN substring({column} FROM {len(volume_prefix) + 1})) > 0 THEN
+      split_part(substring({column} FROM {len(volume_prefix) + 1}), '/', 1)
+    WHEN starts_with({column},'{data_prefix}')
+      AND position('/' IN substring({column} FROM {len(data_prefix) + 1})) > 0 THEN
+      split_part(substring({column} FROM {len(data_prefix) + 1}), '/', 1)
+  END"""
+
+
 def worker_locked_sql(scope: list[dict]) -> str:
     require(type(scope) is list and len(scope) == EXPECTED_JOBS, "HZ scope must contain 61 jobs")
     _pair_roster([[row["id"], row["signature"]] for row in scope])
@@ -1196,11 +1373,113 @@ def worker_locked_sql(scope: list[dict]) -> str:
         f"'{r['epoch_id']}'::uuid,'{r['promise_id']}'::uuid,'{r['solver_id']}'::uuid)"
         for r in scope
     ) + ")"
+    blob_path_job = _worker_path_job_sql("b.object_key")
+    binding_path_job = _worker_path_job_sql("binding.local_storage_key")
     return f"""WITH chosen(id,signature,completed_cases,generation_id,epoch_id,promise_id,solver_id) AS {chosen},
-locked_attempts AS MATERIALIZED (
-  SELECT a.* FROM result_attempts a WHERE a.sim_job_id IN (SELECT id FROM chosen)
-    OR a.engine_job_id IN (SELECT id::text FROM chosen)
+locked_attempt_ids AS MATERIALIZED (
+  SELECT attempt.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT a.id FROM result_attempts a WHERE a.sim_job_id=c.id
+  ) attempt
+  UNION
+  SELECT attempt.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT a.id FROM result_attempts a WHERE a.engine_job_id=c.id::text
+  ) attempt
+), locked_attempts AS MATERIALIZED (
+  SELECT a.* FROM locked_attempt_ids target JOIN result_attempts a ON a.id=target.id
   ORDER BY a.id
+), locked_result_ids AS MATERIALIZED (
+  SELECT DISTINCT a.result_id AS id FROM locked_attempts a WHERE a.result_id IS NOT NULL
+), job_result_ids AS MATERIALIZED (
+  SELECT result.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT r.id FROM results r WHERE r.sim_job_id=c.id
+  ) result
+  UNION
+  SELECT result.id FROM chosen c CROSS JOIN LATERAL (
+    SELECT r.id FROM results r WHERE r.engine_job_id=c.id::text
+  ) result
+), job_results AS MATERIALIZED (
+  SELECT r.* FROM job_result_ids target JOIN results r ON r.id=target.id
+), attempts_for_locked_results AS MATERIALIZED (
+  SELECT attempt.* FROM locked_result_ids target CROSS JOIN LATERAL (
+    SELECT a.* FROM result_attempts a WHERE a.result_id=target.id
+  ) attempt
+), locked_media_ids AS MATERIALIZED (
+  SELECT media.id FROM locked_attempts attempt CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media m WHERE m.result_attempt_id=attempt.id
+  ) media
+  UNION
+  SELECT media.id FROM locked_result_ids result CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media m WHERE m.result_id=result.id
+  ) media
+), locked_media AS MATERIALIZED (
+  SELECT m.* FROM locked_media_ids target JOIN result_media m ON m.id=target.id
+), locked_media_repair_ids AS MATERIALIZED (
+  SELECT repair.id FROM locked_attempts attempt CROSS JOIN LATERAL (
+    SELECT m.id FROM result_media_repairs m WHERE m.result_attempt_id=attempt.id
+  ) repair
+), locked_media_repairs AS MATERIALIZED (
+  SELECT m.* FROM locked_media_repair_ids target JOIN result_media_repairs m ON m.id=target.id
+), job_child_refs AS MATERIALIZED (
+  SELECT c.id AS job_id, child.id AS child_id, true AS parent_ref
+  FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child WHERE child.parent_job_id=c.id
+  ) child
+  UNION ALL
+  SELECT c.id, child.id, false FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child WHERE child.engine_job_id=c.id::text
+  ) child
+  UNION ALL
+  SELECT c.id, child.id, false FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child
+    WHERE child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=c.id::text
+  ) child
+  UNION ALL
+  SELECT c.id, child.id, false FROM chosen c CROSS JOIN LATERAL (
+    SELECT child.id FROM sim_jobs child
+    WHERE child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=c.id::text
+  ) child
+), prestart_reports AS MATERIALIZED (
+  SELECT c.id AS job_id, report.assignment_signature, report.acknowledged_at,
+    report.stopped_engine_job_id, report.report
+  FROM chosen c CROSS JOIN LATERAL (
+    SELECT r.assignment_signature,r.acknowledged_at,r.stopped_engine_job_id,r.report
+    FROM progressive_worker_reports r WHERE r.sim_job_id=c.id
+  ) report
+), artifact_path_refs AS MATERIALIZED (
+  SELECT path.id, path.sim_job_id, c.id AS job_id
+  FROM chosen c CROSS JOIN LATERAL (
+    -- Matching engine owners are outside the partial path index predicate;
+    -- use the existing engine-owner index for this bounded path arm.
+    SELECT a.id, a.sim_job_id
+    FROM solver_evidence_artifacts a
+    WHERE a.engine_job_id=c.id::text
+      AND starts_with(a.storage_key,'jobs/')
+      AND split_part(a.storage_key,'/',2)=c.id::text
+      AND a.sim_job_id IS DISTINCT FROM c.id
+    UNION ALL
+    -- Keep this predicate text aligned with solver_evidence_artifacts_path_job_idx.
+    SELECT a.id, a.sim_job_id
+    FROM solver_evidence_artifacts a
+    WHERE starts_with(a.storage_key,'jobs/')
+      AND split_part(a.storage_key,'/',2)=c.id::text
+      AND a.engine_job_id IS DISTINCT FROM split_part(a.storage_key,'/',2)
+      AND a.sim_job_id IS DISTINCT FROM c.id
+  ) path
+), blob_path_refs AS MATERIALIZED (
+  SELECT b.id, c.id AS job_id
+  FROM solver_evidence_blobs b JOIN chosen c ON c.id::text={blob_path_job}
+  WHERE b.backend='volume'
+), media_path_refs AS MATERIALIZED (
+  SELECT path.id, c.id AS job_id
+  FROM chosen c CROSS JOIN LATERAL (
+    SELECT m.id
+    FROM result_media m
+    WHERE starts_with(m.storage_key,'jobs/')
+      AND split_part(m.storage_key,'/',2)=c.id::text
+  ) path
+), binding_path_refs AS MATERIALIZED (
+  SELECT binding.result_media_id, c.id AS job_id
+  FROM result_media_storage_bindings binding JOIN chosen c ON c.id::text={binding_path_job}
 )
 SELECT j.id,j.engine_state,j.completed_cases,p.id,
   encode(sha256(convert_to(jsonb_build_object('job',to_jsonb(j),'intent',to_jsonb(i),'promise',to_jsonb(p),
@@ -1214,10 +1493,8 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
   AND j.ingest_lease_token IS NULL AND j.ingest_lease_expires_at IS NULL
   AND p.status IN ('cancelled','expired')
   AND j.parent_job_id IS NULL
-  AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.parent_job_id=j.id)
-  AND NOT EXISTS (SELECT FROM sim_jobs child WHERE child.id<>j.id AND
-    (child.engine_job_id=j.id::text OR child.request_payload#>>'{{engineRequest,continue_from,engine_job_id}}'=j.id::text
-      OR child.request_payload#>>'{{remoteProgressiveExecution,request,continue_from,engine_job_id}}'=j.id::text))
+  AND NOT EXISTS (SELECT FROM job_child_refs child WHERE child.job_id=j.id
+                  AND (child.parent_ref OR child.child_id<>j.id))
   AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions x WHERE x.source_engine_job_id=j.id::text)
   AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.sim_job_id=j.id
                   AND (a.outcome='running' OR a.finished_at IS NULL))
@@ -1242,30 +1519,20 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
   AND NOT EXISTS (SELECT FROM locked_attempts a WHERE
     (a.engine_job_id=j.id::text OR a.sim_job_id=j.id)
       AND (a.sim_job_id IS DISTINCT FROM j.id OR a.engine_job_id IS DISTINCT FROM j.id::text))
-  AND NOT EXISTS (SELECT FROM results r WHERE (r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
-                  AND NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.result_id=r.id))
-  AND NOT EXISTS (SELECT FROM result_attempts a WHERE a.sim_job_id IS DISTINCT FROM j.id
+  AND NOT EXISTS (SELECT FROM job_results r
+                  WHERE (r.sim_job_id=j.id OR r.engine_job_id=j.id::text)
+                    AND NOT EXISTS(SELECT FROM locked_attempts a WHERE a.sim_job_id=j.id AND a.result_id=r.id))
+  AND NOT EXISTS (SELECT FROM attempts_for_locked_results a WHERE a.sim_job_id IS DISTINCT FROM j.id
                   AND a.result_id IN (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id))
-  AND NOT EXISTS (SELECT FROM solver_evidence_blobs b WHERE b.backend='volume' AND
-                  (b.object_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR b.object_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR b.object_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%'))
-  AND NOT EXISTS (SELECT FROM solver_evidence_artifacts a WHERE
-                  (a.storage_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR a.storage_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR a.storage_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%')
-                  AND a.sim_job_id IS DISTINCT FROM j.id)
-  AND NOT EXISTS (SELECT FROM result_media m LEFT JOIN locked_attempts a ON a.id=m.result_attempt_id
+  AND NOT EXISTS (SELECT FROM blob_path_refs path WHERE path.job_id=j.id)
+  AND NOT EXISTS (SELECT FROM artifact_path_refs path
+                  WHERE path.job_id=j.id AND path.sim_job_id IS DISTINCT FROM j.id)
+  AND NOT EXISTS (SELECT FROM locked_media m LEFT JOIN locked_attempts a ON a.id=m.result_attempt_id
                   WHERE a.sim_job_id=j.id OR m.result_id IN
-                    (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id)
-                    OR m.storage_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR m.storage_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR m.storage_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%')
-  AND NOT EXISTS (SELECT FROM result_media_storage_bindings binding
-                  WHERE binding.local_storage_key LIKE 'jobs/'||j.id::text||'/%'
-                    OR binding.local_storage_key LIKE '{VOLUME}/jobs/'||j.id::text||'/%'
-                    OR binding.local_storage_key LIKE '/data/airfoilfoam/jobs/'||j.id::text||'/%')
-  AND NOT EXISTS (SELECT FROM result_media_repairs m JOIN locked_attempts a ON a.id=m.result_attempt_id
+                    (SELECT result_id FROM locked_attempts WHERE sim_job_id=j.id))
+  AND NOT EXISTS (SELECT FROM media_path_refs path WHERE path.job_id=j.id)
+  AND NOT EXISTS (SELECT FROM binding_path_refs path WHERE path.job_id=j.id)
+  AND NOT EXISTS (SELECT FROM locked_media_repairs m JOIN locked_attempts a ON a.id=m.result_attempt_id
                   WHERE a.sim_job_id=j.id AND NOT coalesce(m.result_id=a.result_id
                     AND m.claim_token IS NULL AND m.claim_expires_at IS NULL AND m.selected_recovery_receipt_id IS NULL
                     AND ((m.state='done' AND m.downstream_finalized_at IS NOT NULL)
@@ -1279,15 +1546,56 @@ SELECT j.id,j.engine_state,j.completed_cases,p.id,
                   WHERE a.sim_job_id=j.id)
   AND NOT EXISTS (SELECT FROM sim_precalc_obligations r JOIN locked_attempts a ON a.result_id=r.source_result_id
                   WHERE a.sim_job_id=j.id)
+  AND (
+    j.engine_job_id IS NOT NULL
+    OR (
+      j.engine_job_id IS NULL
+      AND j.total_cases=0
+      AND j.stripped_at IS NULL
+      AND NOT EXISTS (SELECT FROM locked_attempts a
+                      WHERE a.sim_job_id=j.id OR a.engine_job_id=j.id::text)
+      AND NOT EXISTS (SELECT FROM progressive_worker_submission_intents intent
+                      WHERE intent.sim_job_id=j.id)
+      AND (SELECT count(*) FROM prestart_reports report WHERE report.job_id=j.id)=1
+      AND EXISTS (SELECT FROM prestart_reports report
+                  WHERE report.job_id=j.id
+                    AND report.assignment_signature=c.signature
+                    AND report.acknowledged_at IS NOT NULL
+                    AND report.stopped_engine_job_id=j.id::text
+                    AND report.report->>'version'='1'
+                    AND report.report->>'executionId'=j.id::text
+                    AND report.report->'result'='null'::jsonb
+                    AND report.report#>>'{{status,state}}'='cancelled'
+                    AND report.report#>>'{{status,total_cases}}'='0'
+                    AND report.report#>>'{{status,completed_cases}}'='0'
+                    AND report.report#>>'{{stopProof,ownership_basis}}'='never_started_cancellation_fence'
+                    AND report.report#>>'{{stopProof,fence}}'='cancel_marker'
+                    AND report.report#>>'{{stopProof,job_id}}'=j.id::text
+                    AND report.report#>>'{{stopProof,execution_stopped}}'='true'
+                    AND report.report#>>'{{stopProof,producer_stopped}}'='true'
+                    AND report.report#>>'{{stopProof,namespace_verified}}'='true'
+                    AND report.report#>>'{{stopProof,remaining}}'='[]'
+                    AND report.report#>'{{stopProof,error}}'='null'::jsonb)
+    )
+  )
   AND NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses r
                   WHERE r.source_generation_id=c.generation_id)) AS safe
+  ,(j.engine_job_id IS NULL) AS prestart
 FROM chosen c JOIN sim_jobs j ON j.id=c.id
-JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id AND i.assignment_signature=c.signature
+LEFT JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
 JOIN sync_sweep_promises p ON p.id=c.promise_id AND p.id=(j.request_payload->>'syncPromiseId')::uuid
-WHERE j.engine_job_id=j.id::text AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
+WHERE j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
   AND p.registered_solver_id=c.solver_id
-  AND i."authorization"->>'kind'='authorized' AND i."authorization"->>'executionId'=j.id::text
-  AND i."authorization"->>'contentSignature'=c.signature
+  AND (
+    (j.engine_job_id=j.id::text
+      AND i.sim_job_id=j.id
+      AND i.assignment_signature=c.signature
+      AND i."authorization"->>'kind'='authorized'
+      AND i."authorization"->>'executionId'=j.id::text
+      AND i."authorization"->>'contentSignature'=c.signature)
+    OR (j.engine_job_id IS NULL AND j.status='cancelled' AND j.engine_state='cancelled'
+      AND j.stripped_at IS NULL AND i.sim_job_id IS NULL)
+  )
   AND j.request_payload->>'remoteSolver'='true'
   AND j.request_payload#>>'{{remoteProgressiveExecution,contentSignature}}'=c.signature
   AND j.request_payload#>>'{{remoteProgressiveExecution,scope,executionId}}'=j.id::text
@@ -1408,6 +1716,150 @@ def _active_fence(query, role, plan, ids):
     return _fence_receipt(query, role, plan, ids) == ['true', 'true']
 
 
+def _owned_reference_holds(query, ids, reference_holds):
+    """Keep only reference holds with a row outside the retained ownership graph.
+
+    Migration 0264 deliberately reports counts, so it cannot tell an existing
+    retained-to-retained edge from a new consumer of a retained identity.  The
+    four relationships below are the only reviewed false-positive shapes for
+    this benchmark.  Every source and target is checked against the exact
+    proof scope; brokered uploads additionally have to preserve their result,
+    attempt, promise and solver ownership.  The database guard function and
+    its installed trigger coverage remain independent prerequisites.
+    """
+    known = {
+        'progressive_generations.plan_revision_id',
+        'results.current_result_attempt_id',
+        'solver_evidence_archives.blob_id',
+        'sync_brokered_evidence_uploads.canonical_artifact_id',
+    }
+    if not reference_holds:
+        return {}
+    if not set(reference_holds).issubset(known):
+        # A newly introduced consumer has no reviewed ownership rule.
+        return reference_holds
+    document = canonical(ids).replace("'", "''")
+    holds = canonical(reference_holds).replace("'", "''")
+    raw, = query(f"""WITH
+plans AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'plans') value
+), generations AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'generations') value
+), jobs AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'jobs') value
+), attempts AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'resultAttempts') value
+), retained_results AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'results') value
+), archives AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'evidenceArchives') value
+), blobs AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'evidenceBlobs') value
+), artifacts AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'evidenceArtifacts') value
+), promises AS MATERIALIZED (
+  SELECT value::uuid AS id FROM jsonb_array_elements_text('{document}'::jsonb->'promises') value
+), edges(hold_key,source_id,target_id,safe,details) AS MATERIALIZED (
+  SELECT 'progressive_generations.plan_revision_id', source.id::text, target.id::text,
+    (retained_source.id IS NOT NULL
+      AND source.campaign_id IS NULL
+      AND source.retained_benchmark_campaign_id='{CAMPAIGN}'::uuid
+      AND source.benchmark_only AND source.stage=2
+      AND source.status IN ('attention','complete')),
+    jsonb_build_object('sourceInRetained',retained_source.id IS NOT NULL,
+      'targetInRetained',true,'campaignId',source.campaign_id,
+      'retainedBenchmarkCampaignId',source.retained_benchmark_campaign_id,
+      'stage',source.stage,'status',source.status)
+  FROM plans target
+  CROSS JOIN LATERAL (
+    SELECT g.* FROM progressive_generations g WHERE g.plan_revision_id=target.id
+  ) source
+  LEFT JOIN generations retained_source ON retained_source.id=source.id
+  UNION ALL
+  SELECT 'results.current_result_attempt_id', source.id::text, target.id::text,
+    (retained_source.id IS NOT NULL AND owner.result_id=source.id),
+    jsonb_build_object('sourceInRetained',retained_source.id IS NOT NULL,
+      'targetInRetained',true,'resultSimJobId',source.sim_job_id,
+      'attemptSimJobId',owner.sim_job_id,'currentAttemptId',target.id)
+  FROM attempts target
+  CROSS JOIN LATERAL (
+    SELECT r.* FROM results r WHERE r.current_result_attempt_id=target.id
+  ) source
+  LEFT JOIN retained_results retained_source ON retained_source.id=source.id
+  LEFT JOIN result_attempts owner ON owner.id=target.id
+  UNION ALL
+  SELECT 'solver_evidence_archives.blob_id', source.id::text, target.id::text,
+    (retained_source.id IS NOT NULL AND retained_result.id IS NOT NULL
+      AND retained_attempt.id IS NOT NULL AND retained_artifact.id IS NOT NULL
+      AND source.state='current' AND owner_attempt.result_id=source.result_id
+      AND owner_artifact.result_id=source.result_id
+      AND owner_artifact.result_attempt_id=source.result_attempt_id),
+    jsonb_build_object('sourceInRetained',retained_source.id IS NOT NULL,
+      'targetInRetained',true,'resultId',source.result_id,
+      'resultAttemptId',source.result_attempt_id,'state',source.state)
+  FROM blobs target
+  CROSS JOIN LATERAL (
+    SELECT a.* FROM solver_evidence_archives a WHERE a.blob_id=target.id
+  ) source
+  LEFT JOIN archives retained_source ON retained_source.id=source.id
+  LEFT JOIN retained_results retained_result ON retained_result.id=source.result_id
+  LEFT JOIN attempts retained_attempt ON retained_attempt.id=source.result_attempt_id
+  LEFT JOIN artifacts retained_artifact ON retained_artifact.id=source.source_artifact_id
+  LEFT JOIN result_attempts owner_attempt ON owner_attempt.id=source.result_attempt_id
+  LEFT JOIN solver_evidence_artifacts owner_artifact ON owner_artifact.id=source.source_artifact_id
+  UNION ALL
+  SELECT 'sync_brokered_evidence_uploads.canonical_artifact_id', source.id::text, target.id::text,
+    (source.state='bound' AND source.bound_at IS NOT NULL AND source.revoked_at IS NULL
+      AND retained_result.id IS NOT NULL AND retained_attempt.id IS NOT NULL
+      AND retained_job.id IS NOT NULL AND retained_promise.id IS NOT NULL
+      AND artifact_row.result_id=source.canonical_result_id
+      AND artifact_row.result_attempt_id=source.canonical_result_attempt_id
+      AND owner_attempt.result_id=source.canonical_result_id
+      AND promise_row.registered_solver_id=source.solver_id),
+    jsonb_build_object('sourceInRetained',false,'targetInRetained',true,
+      'state',source.state,'canonicalResultId',source.canonical_result_id,
+      'canonicalAttemptId',source.canonical_result_attempt_id,
+      'artifactResultId',artifact_row.result_id,
+      'artifactAttemptId',artifact_row.result_attempt_id,
+      'engineJobId',source.engine_job_id,'promiseId',source.promise_id,
+      'sameSolver',promise_row.registered_solver_id=source.solver_id)
+  FROM artifacts target
+  CROSS JOIN LATERAL (
+    SELECT u.* FROM sync_brokered_evidence_uploads u
+    WHERE u.canonical_artifact_id=target.id
+  ) source
+  LEFT JOIN solver_evidence_artifacts artifact_row ON artifact_row.id=target.id
+  LEFT JOIN retained_results retained_result ON retained_result.id=source.canonical_result_id
+  LEFT JOIN attempts retained_attempt ON retained_attempt.id=source.canonical_result_attempt_id
+  LEFT JOIN jobs retained_job ON retained_job.id::text=source.engine_job_id
+  LEFT JOIN promises retained_promise ON retained_promise.id=source.promise_id
+  LEFT JOIN sync_sweep_promises promise_row ON promise_row.id=source.promise_id
+  LEFT JOIN result_attempts owner_attempt ON owner_attempt.id=source.canonical_result_attempt_id
+), requested AS MATERIALIZED (
+  SELECT jsonb_object_keys('{holds}'::jsonb) AS hold_key
+), unresolved AS (
+  SELECT requested.hold_key,
+    CASE WHEN NOT EXISTS (
+      SELECT FROM edges e WHERE e.hold_key=requested.hold_key
+    ) THEN jsonb_build_array(jsonb_build_object('reason','reference-hold-not-classified'))
+    ELSE jsonb_build_array(jsonb_build_object(
+      'reason','ownership-or-reference-mismatch',
+      'edge',(SELECT jsonb_build_object('sourceId',e.source_id,'targetId',e.target_id,
+        'details',e.details) FROM edges e
+        WHERE e.hold_key=requested.hold_key AND e.safe IS NOT TRUE
+        ORDER BY e.source_id,e.target_id LIMIT 1))) END AS edges
+  FROM requested
+  WHERE NOT EXISTS (SELECT FROM edges e WHERE e.hold_key=requested.hold_key)
+     OR EXISTS (SELECT FROM edges e
+       WHERE e.hold_key=requested.hold_key AND e.safe IS NOT TRUE)
+)
+SELECT coalesce(jsonb_object_agg(hold_key,edges),'{{}}'::jsonb)::text FROM unresolved""")
+    unresolved = json.loads(raw)
+    require(type(unresolved) is dict and set(unresolved).issubset(set(reference_holds)),
+            "invalid retained reference classification")
+    return {key: reference_holds[key] for key in unresolved}
+
+
 def _guards_ready(query):
     exists, = query("SELECT (to_regprocedure('retired_fast_v2_scratch_guards_ready(text)') IS NOT NULL)::text")
     return exists == 'true' and query("SELECT retired_fast_v2_scratch_guards_ready()::text") == ['true']
@@ -1470,13 +1922,23 @@ def remote(scope, plans=None, *, volume=None, install_guards=False):
             rows = {}
             source_rows = query(worker_locked_sql(scope))
             for line in source_rows:
-                job, engine, completed, promise, receipt, attempts, status, promise_status, safe = line.split("|")
+                job, engine, completed, promise, receipt, attempts, status, promise_status, safe, prestart = line.split("|")
                 require(job not in rows and SHA.fullmatch(receipt), "duplicate or invalid HZ receipt")
                 rows[job] = {"engine": engine, "completed": int(completed),
                              "promise": promise, "receipt": receipt, "attempts": int(attempts),
-                             "status": status, "promise_status": promise_status, "safe": safe == "t"}
+                             "status": status, "promise_status": promise_status, "safe": safe == "t",
+                             "prestart": prestart == "t"}
             ids = sorted(row["id"] for row in scope)
-            require(sorted(rows) == ids, "HZ dispatch or closed-owner scope changed")
+            if sorted(rows) != ids:
+                missing = sorted(set(ids) - set(rows))
+                unexpected = sorted(set(rows) - set(ids))
+                detail = []
+                if missing:
+                    detail.append("missing=" + str(len(missing)) + ":" + ",".join(missing[:4]))
+                if unexpected:
+                    detail.append("unexpected=" + str(len(unexpected)) + ":" + ",".join(unexpected[:4]))
+                raise ValueError("HZ dispatch or closed-owner scope changed" +
+                                 ((" (" + "; ".join(detail) + ")") if detail else ""))
             census_ok = Counter((row["engine"], row["promise_status"]) for row in rows.values()) == {
                         ("completed", "expired"): 26, ("failed", "expired"): 12,
                         ("failed", "cancelled"): 8, ("cancelled", "expired"): 4,
@@ -1485,7 +1947,10 @@ def remote(scope, plans=None, *, volume=None, install_guards=False):
             held = {row["id"]: row["hold_reason"] for row in scope if row.get("hold_reason")}
             for row in scope:
                 local = rows[row["id"]]
-                if not local["safe"] or local["attempts"] != row["canonical_attempts"]:
+                if local["prestart"]:
+                    held.setdefault(row["id"], "never-started-cancellation-no-release"
+                                    if local["safe"] else "never-started-cancellation-ledger-changed")
+                elif not local["safe"] or local["attempts"] != row["canonical_attempts"]:
                     held.setdefault(row["id"], "worker-dependency-or-attempt-mismatch")
                 if not census_ok:
                     held.setdefault(row['id'], 'worker-terminal-census-changed')
@@ -1563,13 +2028,21 @@ def worker_call(scope, plans, *, install_guards=False):
     _validate_plans(plans, [row['id'] for row in scope])
     args = {"scope": scope, "plans": plans, 'install_guards': install_guards}
     command = SHARED["ssh"](HZ_HOST) + ["ionice -c3 nice -n19 python3 -IB -"]
-    with tempfile.TemporaryFile() as output:
-        subprocess.run(command, input=_embedded_source() +
-                       "\nprint(canonical(remote(**json.loads(" + repr(canonical(args)) + "))), flush=True)\n",
-                       text=True, stdout=output, stderr=subprocess.DEVNULL,
-                       timeout=3600 if plans is not None else (300 if install_guards else 900), check=True,
-                       preexec_fn=lambda: resource.setrlimit(
-                           resource.RLIMIT_FSIZE, (MAX_RESPONSE_BYTES + 1, MAX_RESPONSE_BYTES + 1)))
+    phase = "guard-installation" if install_guards else ("discard" if plans is not None else "preview")
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:
+        try:
+            result = subprocess.run(command, input=_embedded_source() +
+                                    "\nprint(canonical(remote(**json.loads(" + repr(canonical(args)) + "))), flush=True)\n",
+                                    text=True, stdout=output, stderr=diagnostic,
+                                    timeout=3600 if plans is not None else (300 if install_guards else 900), check=False,
+                                    preexec_fn=lambda: resource.setrlimit(
+                                        resource.RLIMIT_FSIZE, (MAX_RESPONSE_BYTES + 1, MAX_RESPONSE_BYTES + 1)))
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"HZ worker_call {phase} timed out") from None
+        except OSError as error:
+            raise ValueError(f"HZ worker_call {phase} could not start ({type(error).__name__})") from None
+        if result.returncode != 0:
+            raise _sanitized_worker_error(diagnostic, phase, result.returncode)
         output.seek(0)
         raw = output.read(MAX_RESPONSE_BYTES + 1)
         require(len(raw) <= MAX_RESPONSE_BYTES, "HZ response exceeds limit")
@@ -1594,6 +2067,8 @@ def _hub_read(query, pairs):
         raw, = query(f"""SELECT retired_fast_v2_scratch_reference_holds('{ids}'::jsonb,proof->'retained')::text
           FROM retained_fast_v2_benchmarks WHERE original_campaign_id='{CAMPAIGN}'::uuid""")
         reference_holds = json.loads(raw)
+        if reference_holds and guards_ready:
+            reference_holds = _owned_reference_holds(query, json.loads(ids), reference_holds)
     if failed or reference_holds or any(row['hold_reason'] and row['id'] != HELD_JOB for row in scope):
         reason = 'hub-safety-hold:' + ','.join(failed or sorted(reference_holds) or ['changed-owner-or-extra-results'])
         for row in scope:

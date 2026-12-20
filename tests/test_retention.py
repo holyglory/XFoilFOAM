@@ -12883,6 +12883,17 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed(monkeypatch)
         "progressive_cfd_evidence_reuses",
     ):
         assert required in sql
+    for required in (
+        "target_work AS MATERIALIZED",
+        "target_units AS MATERIALIZED",
+        "target_cfd_attempts AS MATERIALIZED",
+        "target_media_repair_ids AS MATERIALIZED",
+        "generation_units AS MATERIALIZED",
+        "generation_cfd_attempts AS MATERIALIZED",
+        "CROSS JOIN LATERAL",
+    ):
+        assert required in sql
+    assert "WHERE (m.result_id IN (SELECT id FROM proof_results)" not in sql
     signed_jobs = [*jobs[:60], module["HELD_JOB"]]
     pairs = [[job, f"{index + 1:064x}"] for index, job in enumerate(signed_jobs)]
     for generated in (sql, module["hub_scope_sql"](pairs)):
@@ -12917,6 +12928,84 @@ def test_finished_fast_v2_hz_scratch_proof_is_exact_and_fail_closed(monkeypatch)
         monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
         with pytest.raises(ValueError, match=message):
             module["controller"]([])
+
+
+def test_fast_v2_database_pipe_failure_reports_sanitized_stderr(monkeypatch):
+    import runpy
+    from types import SimpleNamespace
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                               "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+
+    class ClosedInput:
+        def write(self, _):
+            raise BrokenPipeError("pipe closed")
+
+        def close(self):
+            return None
+
+    class ClosedDatabase:
+        def __init__(self):
+            self.stdin = ClosedInput()
+            self.stdout = io.StringIO()
+            self.stderr = io.StringIO(
+                "psql: ERROR: canceling statement due to statement timeout "
+                "password=super-secret /private/operator/diagnostic"
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def wait(self, timeout=None):
+            return 1
+
+    op = module["controller"].__globals__
+    monkeypatch.setitem(op, "subprocess", SimpleNamespace(
+        Popen=lambda *args, **kwargs: ClosedDatabase(),
+        PIPE=object(),
+        TimeoutExpired=TimeoutError,
+    ))
+    with pytest.raises(ValueError) as error:
+        with module["database"](False):
+            pass
+    message = str(error.value)
+    assert "database check pipe closed" in message
+    assert "statement timeout" in message
+    assert "super-secret" not in message
+    assert "/private/operator/diagnostic" not in message
+    assert "BrokenPipeError" not in message
+
+
+def test_fast_v2_worker_call_failure_reports_sanitized_bounded_diagnostic(monkeypatch):
+    import runpy
+    from types import SimpleNamespace
+
+    module = runpy.run_path(str(Path(__file__).parents[1] /
+                               "scripts/deploy/retire-finished-fast-v2-hz-scratch.py"))
+    seen = {}
+
+    def failed_run(*args, **kwargs):
+        seen["stderr"] = kwargs["stderr"]
+        kwargs["stderr"].write(
+            b"Traceback (most recent call last): File '/private/worker.py', line 7, in remote "
+            b"ValueError: worker_locked_sql password=super-secret token=private-token"
+        )
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setitem(module, "SHARED", {"ssh": lambda host: ["ssh", host]})
+    monkeypatch.setattr(module["subprocess"], "run", failed_run)
+    with pytest.raises(ValueError) as error:
+        module["worker_call"]([{"id": "00000000-0000-4000-8000-000000000001"}], None)
+    message = str(error.value)
+    assert "HZ worker_call preview failed (exit 1)" in message
+    assert "ValueError" in message and "worker_locked_sql" in message
+    assert "super-secret" not in message and "private-token" not in message
+    assert "/private/worker.py" not in message
+    assert "DEVNULL" not in module["worker_call"].__code__.co_names
+    assert seen["stderr"].closed is True
 
 
 def test_finished_fast_v2_hz_scratch_retires_only_pinned_native_directory_and_replays(
@@ -13229,6 +13318,7 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     attempts = [str(uuid.uuid4()) for _ in range(54)]
     results = [str(uuid.uuid4()) for _ in range(51)]
     artifacts = [str(uuid.uuid4()) for _ in range(54)]
+    uploads = [str(uuid.uuid4()) for _ in range(51)]
     archives = [str(uuid.uuid4()) for _ in range(51)]
     blobs = [str(uuid.uuid4()) for _ in range(51)]
     work_ids = [str(uuid.uuid4()) for _ in range(16)]
@@ -13248,6 +13338,8 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
                    {"registered_remote_solvers", "retired_fast_v2_scratch_fence", "retired_fast_v2_scratch_keys"})
     literals = ",".join("'" + name + "'" for name in names)
     tables = sql(f"SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename IN ({literals})").splitlines()
+    tables = sorted(set(tables) | {"progressive_worker_reports", "sync_sweep_promise_points",
+                                   "sync_brokered_evidence_uploads"})
     # Even though the worker query never reads these hub tables, retain empty
     # copies to demonstrate the measured 1:0 proof and 61:0 dispatch split.
     assert {"retained_fast_v2_benchmarks", "progressive_remote_dispatches"} <= set(tables)
@@ -13347,6 +13439,17 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
             '{index + 10000:064x}',1,'AAAAAA==','{index + 10000:064x}',1,'2026-10-31');
           INSERT INTO {hub}.solver_evidence_archives(id,result_id,result_attempt_id,source_artifact_id,blob_id)
           VALUES('{archives[index]}','{result}','{attempt}','{artifacts[index]}','{blobs[index]}');""")
+            statements.append(f"""INSERT INTO {hub}.sync_brokered_evidence_uploads
+              (id,idempotency_key,promise_id,promise_point_id,solver_id,source_instance_id,
+               remote_result_id,remote_result_attempt_id,aoa_deg,engine_job_id,bucket,object_key,
+               stored_sha256,stored_byte_size,tar_sha256,tar_byte_size,manifest_sha256,manifest_byte_size,
+               zstd_level,bundled_file_count,state,generation,crc32c,verified_at,
+               canonical_result_id,canonical_result_attempt_id,canonical_artifact_id,bound_at)
+              VALUES('{uploads[index]}','{uuid.uuid4()}','{promises[index]}','{uuid.uuid4()}','{solver}',
+                'retention-fixture','{result}','{attempt}',{aoa},'{jobs[index]}','retention-fixture',
+                'fixture/{index}','{index + 10000:064x}',1,'{index + 10000:064x}',1,
+                '{index + 10000:064x}',1,3,1,'bound','{index + 1}','AAAAAA==','2026-10-31',
+                '{result}','{attempt}','{artifacts[index]}','2026-10-31');""")
     for index in range(12, 24):
         statements.append(f"""UPDATE {hub}.results SET current_result_attempt_id='{attempts[index]}'
           WHERE id='{results[index]}';""")
@@ -13381,6 +13484,16 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
           '{{}}'::jsonb,'{hub}')::text"""))
         proof['retained'].update({key: {'count': value['observed']} for key, value in baseline.items()
                                   if key != 'solver_evidence_archives.source_artifact_id'})
+        # These four rows are intentionally absent from the immutable proof's
+        # baseline.  The operator must prove their ownership row by row rather
+        # than accepting a count that happens to match this fixture.
+        for key in (
+            'progressive_generations.plan_revision_id',
+            'results.current_result_attempt_id',
+            'solver_evidence_archives.blob_id',
+            'sync_brokered_evidence_uploads.canonical_artifact_id',
+        ):
+            proof['retained'].pop(key, None)
         proof_hash = sql(f"SELECT encode(sha256(convert_to(({doc(proof)})::text,'UTF8')),'hex')")
         monkeypatch.setitem(op, "PROOF_HASH", proof_hash)
         sql(f"""INSERT INTO {hub}.retained_fast_v2_benchmarks
@@ -13472,7 +13585,7 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
         monkeypatch.setitem(op["SHARED"], "ssh", lambda *a: pytest.fail("unexpected SSH transport"))
         monkeypatch.setitem(op["SHARED"], "in_use", lambda *a: set())
         yield dict(op=op, sql=sql, hub=hub, hz=hz, pairs=pairs, scope=scope, jobs=jobs, promises=promises,
-                   results=results, attempts=attempts, artifacts=artifacts, archives=archives, blobs=blobs,
+                   results=results, attempts=attempts, artifacts=artifacts, uploads=uploads, archives=archives, blobs=blobs,
                    plan=plan, proof=proof, hash=proof_hash, volume=volume, keep=keep, active=active, events=events,
                    gcs_reads=gcs_reads, stage_checks=stage_checks,
                    pids=pids, observers=observers, solver=solver, transport=transport,
@@ -13482,6 +13595,57 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
                    held_result=held_result, held_attempt=held_attempt)
     finally:
         sql(f"SET client_min_messages=warning; DROP SCHEMA IF EXISTS {hub} CASCADE; DROP SCHEMA IF EXISTS {hz} CASCADE;")
+
+
+def test_fast_v2_reference_classifier_requires_exact_retained_ownership(fast_v2_two_host_peer):
+    import uuid
+
+    p = fast_v2_two_host_peer
+    op, sql, hub = p["op"], p["sql"], p["hub"]
+    expected = {
+        "progressive_generations.plan_revision_id",
+        "results.current_result_attempt_id",
+        "solver_evidence_archives.blob_id",
+        "sync_brokered_evidence_uploads.canonical_artifact_id",
+    }
+
+    holds = {key: {"observed": 1, "retained": 0} for key in expected}
+
+    def classify():
+        with op["database"](True) as query:
+            ids = op["_fence_scope"](query, "hub", [row["id"] for row in p["scope"]])
+            return holds, op["_owned_reference_holds"](query, ids, holds)
+
+    classified, unresolved = classify()
+    assert set(classified) == expected and unresolved == {}
+
+    external_generation = str(uuid.uuid4())
+    sql(f"""INSERT INTO {hub}.progressive_generations
+      (id,epoch_id,retained_benchmark_campaign_id,plan_revision_id,scope_key,scope_signature,
+       benchmark_only,stage,status)
+      SELECT '{external_generation}',epoch_id,'{op['CAMPAIGN']}','{p['plan']}','external-reader',
+        '{'b' * 64}',true,2,'complete'
+      FROM {hub}.progressive_generations
+      WHERE id='{op['GENERATIONS'][0]}'""")
+    try:
+        classified, unresolved = classify()
+        assert "progressive_generations.plan_revision_id" in unresolved
+        assert unresolved["progressive_generations.plan_revision_id"] == \
+            classified["progressive_generations.plan_revision_id"]
+    finally:
+        sql(f"DELETE FROM {hub}.progressive_generations WHERE id='{external_generation}'")
+
+    upload, result = p["uploads"][0], p["results"][1]
+    sql(f"UPDATE {hub}.sync_brokered_evidence_uploads SET canonical_result_id='{result}' "
+        f"WHERE id='{upload}'")
+    try:
+        classified, unresolved = classify()
+        assert "sync_brokered_evidence_uploads.canonical_artifact_id" in unresolved
+        assert unresolved["sync_brokered_evidence_uploads.canonical_artifact_id"] == \
+            classified["sync_brokered_evidence_uploads.canonical_artifact_id"]
+    finally:
+        sql(f"UPDATE {hub}.sync_brokered_evidence_uploads SET canonical_result_id='{p['results'][0]}' "
+            f"WHERE id='{upload}'")
 
 
 def _fast_v2_prepare_test_fence(p, schema):
@@ -13551,6 +13715,99 @@ def test_fast_v2_durable_fence_blocks_recovery_and_new_references_without_shared
     with pytest.raises(ValueError, match="durably fenced"):
         sql(f"INSERT INTO {hub}.new_scratch_reader VALUES(gen_random_uuid(),'{p['results'][0]}')")
     sql(f"INSERT INTO {hub}.new_scratch_reader VALUES(gen_random_uuid(),NULL)")
+
+
+def test_fast_v2_guard_projection_preserves_rules_old_new_documents_and_frozen_rows(
+    fast_v2_two_host_peer,
+):
+    import uuid
+
+    p = fast_v2_two_host_peer
+    op, sql, hub = p["op"], p["sql"], p["hub"]
+    job, attempt = p["jobs"][0], p["attempts"][0]
+    unrelated_result, unrelated_attempt = str(uuid.uuid4()), str(uuid.uuid4())
+    bulk = 6 * 1024 * 1024
+    bulk_expression = "(SELECT string_agg(md5(n::text),'') FROM generate_series(1,196608) n)"
+
+    # 0266 must leave the existing frozen-row trigger as the authority for
+    # report identity changes while the disposal guard is still empty.  LIKE
+    # copies do not carry triggers, so install the exact migrated trigger on
+    # this isolated schema before exercising it.
+    sql(f"""CREATE TRIGGER progressive_worker_report_immutable
+      BEFORE UPDATE ON {hub}.progressive_worker_reports FOR EACH ROW WHEN (NOT (
+        (OLD.sim_job_id,OLD.sequence,OLD.content_signature,OLD.created_at,OLD.acknowledged_at)
+          IS NOT DISTINCT FROM (NEW.sim_job_id,NEW.sequence,NEW.content_signature,NEW.created_at,NEW.acknowledged_at)
+        AND progressive_verified_status_transition(OLD.report,NEW.report,OLD.archive_bundle_id,NEW.archive_bundle_id,
+          OLD.archived_at,NEW.archived_at,OLD.result_payload_hash,NEW.result_payload_hash)))
+      EXECUTE FUNCTION protect_progressive_worker_report()""")
+    report_sequence = 900
+    sql(f"""INSERT INTO {hub}.progressive_worker_reports
+      (sim_job_id,sequence,content_signature,report)
+      VALUES('{job}',{report_sequence},repeat('a',64),
+        jsonb_build_object('version','1','executionId','{job}','sequence','{report_sequence}'))""")
+    with pytest.raises(ValueError, match="Progressive worker report"):
+        sql(f"""UPDATE {hub}.progressive_worker_reports
+          SET content_signature=repeat('b',64)
+          WHERE sim_job_id='{job}' AND sequence={report_sequence}""")
+
+    # The catalog and every installed trigger must retain the 0264 function
+    # identity and exact per-column argument JSON after 0266 replaces its body.
+    assert sql(f"SELECT retired_fast_v2_scratch_guards_ready('{hub}')::text") == "true"
+    assert sql(f"""SELECT count(*) FROM retired_fast_v2_scratch_rules('{hub}') rules
+      WHERE NOT EXISTS (
+        SELECT FROM pg_trigger trigger
+        WHERE trigger.tgrelid=rules.relation_
+          AND trigger.tgname='retired_fast_v2_scratch_guard'
+          AND trigger.tgenabled='O' AND trigger.tgtype=31
+          AND trigger.tgfoid='guard_retired_fast_v2_scratch()'::regprocedure
+          AND trigger.tgargs=convert_to(rules.rules_::text,'UTF8')||decode('00','hex'))""") == "0"
+
+    _fast_v2_prepare_test_fence(p, hub)
+    sql(f"UPDATE {hub}.retired_fast_v2_scratch_fence SET active_at=clock_timestamp()")
+
+    # SQL NULL in an unkeyed scalar field remains non-matching, and a large
+    # evidence_payload is accepted without converting the complete row.
+    sql(f"""INSERT INTO {hub}.results(id,airfoil_id,bc_id,aoa_deg)
+      SELECT '{unrelated_result}',airfoil_id,bc_id,99 FROM {hub}.results
+      WHERE id='{p['results'][0]}';
+      INSERT INTO {hub}.result_attempts
+        (id,result_id,airfoil_id,bc_id,aoa_deg,sim_job_id,engine_job_id,status,evidence_payload)
+      SELECT '{unrelated_attempt}','{unrelated_result}',airfoil_id,bc_id,99,NULL,'unrelated-engine',
+        'failed',jsonb_build_object('bulk',{bulk_expression})
+      FROM {hub}.results WHERE id='{unrelated_result}';""")
+    assert int(sql(f"SELECT pg_column_size(evidence_payload) FROM {hub}.result_attempts "
+                   f"WHERE id='{unrelated_attempt}'")) >= bulk
+
+    # A no-op UPDATE exits before projection, while OLD and NEW references are
+    # both protected when either side carries a retired identity.
+    assert sql(f"UPDATE {hub}.result_attempts SET error=error WHERE id='{attempt}' RETURNING id") == attempt
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"UPDATE {hub}.result_attempts SET error='old-side' WHERE id='{attempt}'")
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"UPDATE {hub}.result_attempts SET engine_job_id='{job}' WHERE id='{unrelated_attempt}'")
+
+    # Nested strings in an explicitly declared document column still match a
+    # retained job path, without consulting unrelated JSON columns.
+    document_job = str(uuid.uuid4())
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"""INSERT INTO {hub}.sim_jobs
+          (id,airfoil_id,bc_ids,reference_chord_m,status,engine_state,request_payload)
+          SELECT '{document_job}',airfoil_id,bc_ids,reference_chord_m,'cancelled','cancelled',
+            jsonb_build_object('nested',jsonb_build_object('path','jobs/{job}/cases/c1'))
+          FROM {hub}.sim_jobs WHERE id='{job}'""")
+
+    # A newly installed FK consumer is covered by the same exact rule JSON and
+    # cannot point at a retired result after activation.
+    sql(f"""CREATE TABLE {hub}.new_scratch_reader(
+      id uuid PRIMARY KEY, saved_result uuid REFERENCES {hub}.results(id))""")
+    _fast_v2_install_guards(sql, hub)
+    with pytest.raises(ValueError, match="durably fenced"):
+        sql(f"INSERT INTO {hub}.new_scratch_reader VALUES(gen_random_uuid(),'{p['results'][0]}')")
+
+    # The unrelated row remains writable and its large payload is retained
+    # exactly; only its new engine identity is refused above.
+    assert int(sql(f"SELECT pg_column_size(evidence_payload) FROM {hub}.result_attempts "
+                   f"WHERE id='{unrelated_attempt}'")) >= bulk
 
 
 def test_fast_v2_retired_media_does_not_break_a_live_poller_batch(fast_v2_two_host_peer):
@@ -13648,7 +13905,8 @@ def test_fast_v2_two_host_cli_preview_is_read_only_consistent_and_does_not_block
     def evidence():
         tables = ("retained_fast_v2_benchmarks", "sim_jobs", "result_attempts", "results",
                   "solver_evidence_artifacts", "solver_evidence_archives", "solver_evidence_blobs",
-                  "sync_sweep_promises", "progressive_worker_submission_intents",
+                  "sync_sweep_promises", "sync_brokered_evidence_uploads",
+                  "progressive_worker_submission_intents",
                   "sim_campaigns", "registered_remote_solvers")
         return {(schema, table): sql(f"""SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(r)
           ORDER BY to_jsonb(r)::text)::text,'UTF8')),'hex') FROM {schema}.{table} r""")
@@ -13989,7 +14247,7 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
     fast_v2_two_host_peer, monkeypatch, capsys,
 ):
     p = fast_v2_two_host_peer
-    op, sql, hub = p["op"], p["sql"], p["hub"]
+    op, sql, hub, hz = p["op"], p["sql"], p["hub"], p["hz"]
     with op["database"](True) as query:
         query(op["READ_ONLY_BEGIN"])
         try:
@@ -14019,8 +14277,79 @@ def test_fast_v2_two_host_exact_attempt_graph_counts_and_indexed_scope_equivalen
             query("EXPLAIN (FORMAT JSON, COSTS OFF) " + prefix + " SELECT count(*) FROM locked_artifacts")
         finally:
             query("ROLLBACK")
+    worker_sql = op["worker_locked_sql"](p["scope"])
+    assert "locked_attempt_ids AS MATERIALIZED" in worker_sql
+    assert "job_child_refs AS MATERIALIZED" in worker_sql
+    assert "prestart_reports AS MATERIALIZED" in worker_sql
+    assert "never_started_cancellation_fence" in worker_sql
+    assert "LEFT JOIN progressive_worker_submission_intents i" in worker_sql
+    assert "starts_with(a.storage_key,'jobs/')" in worker_sql
+    assert "split_part(a.storage_key,'/',2)=c.id::text" in worker_sql
+    assert "a.engine_job_id IS DISTINCT FROM split_part(a.storage_key,'/',2)" in worker_sql
+    assert "starts_with(m.storage_key,'jobs/')" in worker_sql
+    assert "split_part(m.storage_key,'/',2)=c.id::text" in worker_sql
+    assert "FROM solver_evidence_artifacts a JOIN chosen c ON c.id::text=CASE" not in worker_sql
+    chosen = ",".join(f"('{row['id']}'::uuid)" for row in p["scope"])
+    with op["database"](False) as query:
+        query(op["READ_ONLY_BEGIN"])
+        try:
+            actual = query(worker_sql)
+            legacy = query(f"""WITH chosen(id) AS (VALUES {chosen})
+              SELECT a.sim_job_id,count(*) FROM result_attempts a
+              WHERE a.sim_job_id IN (SELECT id FROM chosen)
+                 OR a.engine_job_id IN (SELECT id::text FROM chosen)
+              GROUP BY a.sim_job_id ORDER BY a.sim_job_id""")
+            expected_counts = dict(line.split("|") for line in legacy)
+            observed_counts = {line.split("|")[0]: line.split("|")[5] for line in actual}
+            assert observed_counts == {
+                row["id"]: expected_counts.get(row["id"], "0") for row in p["scope"]
+            }
+        finally:
+            query("ROLLBACK")
     assert sql(f"""SELECT count(*) FROM {hub}.results WHERE sim_job_id IS NOT NULL
       AND current_result_attempt_id IS NOT NULL""") == "0"
+    # Historical HZ can contain a signed cancellation that never acquired an
+    # engine namespace or submission intent. It remains in the exact 61-job
+    # identity result, but its authenticated zero-work report is held out of
+    # release so preview output never claims a deletion.
+    no_start_scope = [dict(row) for row in p["scope"]]
+    no_start = no_start_scope[-2]
+    no_start["completed_cases"] = 0
+    report = {
+        "version": "1", "executionId": no_start["id"], "sequence": "1",
+        "assignmentSignature": no_start["signature"], "solverId": no_start["solver_id"],
+        "status": {"state": "cancelled", "total_cases": 0, "completed_cases": 0},
+        "result": None,
+        "stopProof": {"job_id": no_start["id"], "execution_stopped": True,
+                      "producer_stopped": True, "namespace_verified": True,
+                      "remaining": [], "error": None, "fence": "cancel_marker",
+                      "ownership_basis": "never_started_cancellation_fence"},
+    }
+    report_json = json.dumps(report, separators=(",", ":")).replace("'", "''")
+    sql(f"""UPDATE {hz}.sim_jobs SET engine_job_id=NULL,status='cancelled',engine_state='cancelled',
+        total_cases=0,completed_cases=0,stripped_at=NULL WHERE id='{no_start['id']}';
+      DELETE FROM {hz}.progressive_worker_submission_intents WHERE sim_job_id='{no_start['id']}';
+      INSERT INTO {hz}.progressive_worker_reports(sim_job_id,sequence,content_signature,report,acknowledged_at)
+        VALUES('{no_start['id']}',1,'{'a' * 64}','{report_json}'::jsonb,'2026-10-31');""")
+    no_start_sql = op["worker_locked_sql"](no_start_scope)
+    with op["database"](False) as query:
+        query(op["READ_ONLY_BEGIN"])
+        try:
+            rows = query(no_start_sql)
+            by_id = {line.split("|")[0]: line.split("|") for line in rows}
+            assert len(rows) == 61 and by_id[no_start["id"]][8:] == ["t", "t"]
+        finally:
+            query("ROLLBACK")
+    sql(f"UPDATE {hz}.progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id='{no_start['id']}'")
+    with op["database"](False) as query:
+        query(op["READ_ONLY_BEGIN"])
+        try:
+            changed = query(no_start_sql)
+            changed_by_id = {line.split("|")[0]: line.split("|") for line in changed}
+            assert len(changed) == 61 and changed_by_id[no_start["id"]][8:] == ["f", "t"]
+        finally:
+            query("ROLLBACK")
+    sql(f"UPDATE {hz}.progressive_worker_reports SET acknowledged_at='2026-10-31' WHERE sim_job_id='{no_start['id']}'")
     # A new attempt on the SAME benchmark job is still outside the retained
     # exact attempt list. Job membership must never hide that dependency.
     extra = "ffffffff-ffff-4fff-8fff-fffffffffff1"
