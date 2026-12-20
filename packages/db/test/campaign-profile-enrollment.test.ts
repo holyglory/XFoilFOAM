@@ -2946,7 +2946,7 @@ describe("progressive durable stage transitions", () => {
     }
   });
 
-  it("recovers only expired unbound claims, bounds retries, and advances an evidence-free fast gap", async () => {
+  it("recovers only expired unbound claims, bounds retries, and advances an evidence-free fast gap", cfdDbCase, isolatedCfdCase(async () => {
     const campaignId = await campaign();
     await materializeProgressiveCampaignScope(db, campaignId);
     const baseline = (await claim([1]))!;
@@ -3018,7 +3018,7 @@ describe("progressive durable stage transitions", () => {
     );
     expect(generation.stage).toBe(3);
     expect(await db.select().from(resultAttempts)).toHaveLength(0);
-  });
+  }));
 
   it("never treats a bound job as safe to retry just because its work lease expired", async () => {
     const fixture = await cfdEvidenceFixture();
