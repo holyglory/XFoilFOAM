@@ -35,6 +35,8 @@ FILES = {
     "source": "scripts/deploy/raw_interrupted_source.py",
     "owner": "scripts/deploy/raw-interrupted-owner.mjs",
     "driver": "scripts/deploy/raw_interrupted_operator.py",
+    "ack": "scripts/deploy/raw_interrupted_ack.py",
+    "ack_node": "scripts/deploy/raw-interrupted-ack.mjs",
 }
 ENGINE = ("config", "storage", "models", "execution_stop", "submission", "jobs", "evidence_store")
 ALIASES = {"hz": ("hz-solver2", "hz-solver2"), "hub": ("airfoils.pro", "app")}
@@ -47,7 +49,8 @@ REFUSED = "Raw preservation refused; original source remains required"
 ERROR_KIND = "raw-preservation-error-v1"
 PHASES = frozenset(("local-input", "package", "receipt", "host-bootstrap", "engine-bootstrap", "host-runtime",
     "engine-runtime", "owner-runtime", "owner-check", "owner-recheck", "source-open", "source-inventory",
-    "source-capture", "source-check", "source-finalize", "capture-verify", "cloud-binding", "cloud-copy", "cloud-restore"))
+    "source-capture", "source-check", "source-finalize", "capture-verify", "cloud-binding", "cloud-copy", "cloud-restore",
+    "hub-ack", "ack-restore", "historical-reader", "owner-bridge"))
 REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency-missing", "runtime-unavailable",
     "runtime-mismatch", "not-eligible", "busy", "deadline", "child-start", "child-exited", "transport-closed",
     "protocol", "access-refused", "io-failed", "operation-failed", "working-directory-mismatch", "helper-mismatch",
@@ -133,7 +136,7 @@ def load_modules():
     if "_pinned_modules" in globals():
         return _pinned_modules
     result = {}
-    for key in ("host", "base", "raw", "source"):
+    for key in ("host", "base", "raw", "source", "ack"):
         path = Path(__file__).with_name(Path(FILES[key]).name)
         spec = importlib.util.spec_from_file_location("_raw_operator_" + key, path)
         module = importlib.util.module_from_spec(spec)
@@ -153,6 +156,7 @@ except Exception as error:
         raise SystemExit(1) from None
     raise safe from None
 host, raw, native = M["host"], M.get("raw"), M.get("source")
+ack = M.get("ack")
 MAX_STREAM = 16 * 1024**3 + 32 * 1024**2 + 100_000 * 1024
 MAX_ENVELOPE = MAX_STREAM + (MAX_STREAM + 999) // 1000 + 65536
 FORMAT = "raw-interrupted-ustar-gzip-v2"
@@ -557,11 +561,11 @@ try:
  p=json.loads(line)
  reason='deadline'
  if type(p.get('deadlineAt')) is not int or not 0<p['deadlineAt']/1000-time.time()<=1800:raise ValueError()
- for name in ('host','base','raw','source','driver'):
+ for name in ('host','base','raw','source','ack','driver'):
   reason='integrity'
   body=base64.b64decode(p['package']['sources'][name],validate=True)
   if hashlib.sha256(body).hexdigest()!=p['package']['hashes'][name]:raise ValueError()
-  if not engine and name in ('base','raw','source'):continue
+  if not engine and name in ('base','raw','source','ack'):continue
   reason='runtime-unavailable'
   m=types.ModuleType('_pinned_'+name);m.__file__='/raw-private/'+name+'.py'
   if name=='raw':m._pinned_raw_contract=mods['base']
@@ -607,11 +611,13 @@ class Remote:
     def ask(self, value):
         name = {"inspect": "owner-check", "lock": "owner-recheck", "release": "owner-recheck", "close": "owner-runtime",
                 "open": "source-open", "inventory": "source-inventory", "check": "source-check", "finish": "source-finalize",
-                "restore": "cloud-restore"}.get(value["op"], "host-runtime")
+                "restore": "cloud-restore", "reader-load": "historical-reader", "inspect-both": "owner-check",
+                "owner-bridge": "owner-bridge", "ack-read": "hub-ack", "ack-register": "hub-ack",
+                "ack-verify": "hub-ack", "ack-restore": "ack-restore"}.get(value["op"], "host-runtime")
         with phase(name, "protocol", self.deadline):
             frame_send(self.process.stdin, value, self.deadline)
             result = frame_read(self.process.stdout, self.deadline)
-            if value["op"] in {"finish", "close", "restore"}:
+            if value["op"] in {"finish", "close", "restore", "ack-verify", "ack-restore"}:
                 self.finish()
             return result
     def capture(self, inventory, pin, output, *, stream_bytes):
@@ -870,7 +876,7 @@ async function take(n){let out=[],size=0;while(size<n){
  const part=process.stdin.read(Math.min(65536,n-size,Math.max(1,process.stdin.readableLength)));
  if(part===null){if(process.stdin.readableEnded)throw Error();await once(process.stdin,'readable');continue;}
  out.push(part);size+=part.length;}return Buffer.concat(out,size);}
-let timer=setTimeout(()=>process.exit(1),1800000), client, frames, owner;
+let timer=setTimeout(()=>process.exit(1),1800000), client, frames, owner, catalogue, historyOwner, historical, compiler;
 let phase='owner-runtime',reason='packet-invalid';
 try {
  const n=(await take(4)).readUInt32BE();need(n>0&&n<=2097152);const bytes=await take(n);
@@ -881,6 +887,12 @@ try {
  for(const name of ['frames','owner'])need(sha(Buffer.from(boot.sources[name],'base64'))===boot.hashes[name]);
  const protocol=await import('data:text/javascript;base64,'+boot.sources.frames);
  owner=await import('data:text/javascript;base64,'+boot.sources.owner);
+ if(boot.custody){
+  need(sha(Buffer.from(boot.custody.source,'base64'))===boot.custody.sha256);
+  catalogue=await import('data:text/javascript;base64,'+boot.custody.source);
+  if(boot.custody.historyOwner){need(sha(Buffer.from(boot.custody.historyOwner,'base64'))===boot.custody.historyOwnerSha256);
+   historyOwner=await import('data:text/javascript;base64,'+boot.custody.historyOwner);}
+ }
  frames=new protocol.PrivateFrames(process.stdin,process.stdout,boot.deadlineAt);
  reason='source-mismatch';
  const actual={};
@@ -907,6 +919,7 @@ try {
  const loaderVersion=appRequire('tsx/package.json').version;
  need(typeof loaderVersion==='string'&&readFileSync('/app/pnpm-lock.yaml','utf8').includes('\n  tsx@'+loaderVersion+':\n'));
  entries.tsxVersion=loaderVersion;
+ if(boot.custody){compiler=appRequire('typescript');entries.typescript=sha(readFileSync(appRequire.resolve('typescript')));}
  reason='fingerprint-mismatch';
  const runtime=sha(Buffer.from(protocol.canonical({sources:actual,entries,binary:sha(readFileSync(process.execPath)),versions:process.versions},2097152)));
  reason='deployment-role-mismatch';
@@ -921,20 +934,67 @@ try {
  while(true){
   const request=await frames.next(boot.maxFrame);
   phase=request.op==='lock'?'owner-recheck':request.op==='binding'?'cloud-binding':'owner-check';reason='not-eligible';
-  need(['inspect','lock','binding','close'].includes(request.op));
+  need(['inspect','lock','binding','close','reader-load','inspect-both','owner-bridge','ack-read','ack-register'].includes(request.op));
   if(request.op==='close'){await frames.send({closed:true});break;}
+  if(request.op==='reader-load'){
+   need(catalogue&&historyOwner&&!historical);
+   historical=catalogue.historicalDependencies(request.sources,boot.custody.historyNodeHashes,compiler,dbRequire,deps);
+   historical.runtime=sha(Buffer.from(protocol.canonical({current:runtime,sources:historical.sources,externals:historical.externals},2097152)));
+   await frames.send({loaded:true,runtimeSha256:historical.runtime});continue;
+  }
+  if(request.op==='owner-bridge'){
+   need(catalogue&&boot.role==='hub');const groups=request.groups;
+   const bytes=Buffer.from(request.terminal,'base64');need(sha(bytes)===request.terminalSha256);
+   const terminal=JSON.parse(bytes.toString('utf8'));
+   const semantic=catalogue.ownerBridge(groups.captured,groups.historical,groups.current);
+   await frames.send({semanticOwnerSha256:semantic,
+    hzSemanticSha256:sha(Buffer.from(catalogue.canonical(catalogue.semanticOwner(groups.current[0])))),
+    hubSemanticSha256:sha(Buffer.from(catalogue.canonical(catalogue.semanticOwner(groups.current[1])))),
+    resultSha256:sha(Buffer.from(catalogue.canonical(terminal.result))),statusSha256:sha(Buffer.from(catalogue.canonical(terminal.status))),
+    stopSha256:sha(Buffer.from(catalogue.canonical(terminal.stopProof))),pointsSha256:sha(Buffer.from(catalogue.canonical(groups.current[0].points)))});continue;
+  }
+  if(request.op==='ack-read'){
+   need(catalogue&&boot.role==='hub');await frames.send(await catalogue.readAcknowledgement(db,request.id,request.acknowledgementSha256,deps),boot.maxFrame);continue;
+  }
+  if(request.op==='ack-register'){
+   need(catalogue&&historical&&historyOwner&&boot.role==='hub');
+   const doc=request.anchors, bytes=Buffer.from(request.terminal,'base64');
+   need(sha(bytes)===doc.pins.terminalSha256);
+   const terminal=JSON.parse(bytes.toString('utf8'));
+   need(sha(Buffer.from(catalogue.canonical(terminal.result)))===doc.pins.resultSha256
+    &&sha(Buffer.from(catalogue.canonical(terminal.status)))===doc.pins.statusSha256
+    &&sha(Buffer.from(catalogue.canonical(terminal.stopProof)))===doc.pins.stopSha256);
+   const base={role:'hub',scope:JSON.parse(Buffer.from(doc.scope,'base64').toString('utf8')),scopeSha256:doc.pins.scopeSha256,
+    hubInstanceId:doc.hubInstanceId,terminalReport:terminal};
+   const verification={...deps,verifyCurrentOwner:async(tx,anchors)=>{
+    for(const [reader,readerDeps,fingerprint,label] of [[owner,deps,runtime,'current'],[historyOwner,historical.deps,historical.runtime,'historical']]){
+     const current=await reader.inspectOwner(tx,{...base,nodeRuntimeSha256:fingerprint},readerDeps);
+     need(sha(Buffer.from(catalogue.canonical(catalogue.semanticOwner(current))))===anchors.pins.hubSemanticSha256
+      &&current.ownerSha256===anchors.owners[label].hub.ownerSha256&&current.nodeRuntimeSha256===anchors.owners[label].hub.nodeRuntimeSha256);
+    }
+   }};
+   await frames.send(await catalogue.insertAcknowledgement(db,doc,request.acknowledgementSha256,verification),boot.maxFrame);continue;
+  }
   if(request.op==='binding'){need(boot.role==='hub');await frames.send(await db.transaction(tx=>owner.cloudBinding(tx,
     {scope:JSON.parse(Buffer.from(request.scope,'base64').toString('utf8')),hubInstanceId:request.hubInstanceId,nodeRuntimeSha256:runtime},deps),{accessMode:'read only'}));continue;}
   const report=Buffer.from(request.terminal,'base64');need(report.length<=536870912&&sha(report)===request.terminalSha256);
   const input={role:boot.role,scope:JSON.parse(Buffer.from(request.scope,'base64').toString('utf8')),
    scopeSha256:request.scopeSha256,hubInstanceId:request.hubInstanceId,terminalReport:JSON.parse(report.toString('utf8')),nodeRuntimeSha256:runtime};
-  if(request.op==='inspect')await frames.send(await db.transaction(tx=>owner.inspectOwner(tx,input,deps),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
+  if(request.op==='inspect-both'){
+   need(historical&&historyOwner);
+   await frames.send(await db.transaction(async tx=>({
+    current:await owner.inspectOwner(tx,input,deps),
+    historical:await historyOwner.inspectOwner(tx,{...input,nodeRuntimeSha256:historical.runtime},historical.deps)
+   }),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
+  }
+  else if(request.op==='inspect')await frames.send(await db.transaction(tx=>owner.inspectOwner(tx,input,deps),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
   else {await owner.lockedOwner(db,input,request.expected,async value=>{
     const release=frames.next();release.catch(()=>{});await frames.send(value,boot.maxFrame);
     need((await release).op==='release');return true;},deps);await frames.send({released:true});}
  }
 } catch(error) {
  if(owner&&error instanceof owner.OwnerRefusal)reason=error.reason;
+ else if(historyOwner&&error instanceof historyOwner.OwnerRefusal)reason=error.reason;
  else if(['MODULE_NOT_FOUND','ERR_MODULE_NOT_FOUND'].includes(error?.code))reason='dependency-missing';
  else if(['55P03','40001'].includes(error?.code??error?.cause?.code))reason='busy';
  else if(['57014','25P03'].includes(error?.code??error?.cause?.code))reason='deadline';
@@ -960,6 +1020,11 @@ def owner_channel(boot, side):
                      "hashes": {key: package["hashes"][key] for key in ("frames", "owner")},
                      "nodeHashes": package["runtimes"][side]["nodeHashes"], "role": side,
                      "databaseName": server["databaseName"], "deadlineAt": boot["deadlineAt"], "maxFrame": MAX_FRAME}
+        if package.get("custody"):
+            node_boot["custody"] = {"source": package["sources"]["ack_node"], "sha256": package["hashes"]["ack_node"]}
+            if package.get("history"):
+                node_boot["custody"].update(historyOwner=package["history"]["sources"]["owner"],
+                    historyOwnerSha256=package["history"]["hashes"]["owner"], historyNodeHashes=package["history"]["runtimes"][side]["nodeHashes"])
         packet = host.canonical(node_boot) + b"\n"
         require(len(packet) <= BOOT_LIMIT)
     argv = ["docker", "exec", "-i", "-w", NODE_CWD, "-e", "TSX_DISABLE_CACHE=1", "-e", "NODE_DISABLE_COMPILE_CACHE=1",
@@ -974,7 +1039,8 @@ def owner_channel(boot, side):
         closed = False
         def ask(request):
             nonlocal closed
-            require(not closed and request["op"] in {"inspect", "lock", "release", "binding", "close"})
+            require(not closed and request["op"] in {"inspect", "lock", "release", "binding", "close",
+                "reader-load", "inspect-both", "owner-bridge", "ack-read", "ack-register"})
             with phase("owner-runtime", "protocol", deadline):
                 frame_send(process.stdin, request, deadline)
                 response = frame_read(process.stdout, deadline)
@@ -1048,7 +1114,11 @@ def cloud_engine(boot):
     deadline = host.Deadline(boot["deadlineAt"])
     frame_send(sys.stdout.buffer, ready("engine-cloud", "runtime"), deadline)
     request = frame_read(sys.stdin.buffer, deadline)
-    require(request["op"] in {"copy", "restore"})
+    require(request["op"] in {"copy", "restore", "ack-verify", "ack-restore"})
+    if request["op"] in {"ack-verify", "ack-restore"}:
+        result = ack.cloud_execute(sys.modules[__name__], boot, request, runtime)
+        frame_send(sys.stdout.buffer, result, deadline)
+        return
     capture_bytes = base64.b64decode(request["capture"], validate=True)
     review_bytes = base64.b64decode(request["review"], validate=True)
     capture, review = decode(capture_bytes), decode(review_bytes)
@@ -1141,8 +1211,12 @@ def cloud_host(boot):
     deadline = host.Deadline(boot["deadlineAt"])
     frame_send(sys.stdout.buffer, ready("cloud", "runtime"), deadline)
     request = frame_read(sys.stdin.buffer, deadline)
-    review = decode(base64.b64decode(request["review"], validate=True))
-    scope = review["scope"]
+    if request["op"] in {"ack-verify", "ack-restore"}:
+        scope = request["scope"]
+        require(digest(base64.b64decode(scope, validate=True)) == request["scopeSha256"])
+    else:
+        review = decode(base64.b64decode(request["review"], validate=True))
+        scope = review["scope"]
     binding_request = {"op": "binding", "scope": scope, "hubInstanceId": boot["servers"]["hub"]["instanceId"]}
     server = boot["servers"]["hub"]
     # No deployment/DB lock is retained for any GCS or bulk network IO. A
@@ -1150,6 +1224,9 @@ def cloud_host(boot):
     topology = host.containers(server["project"], ("worker",), deadline)
     deployed = marker(server)
     with owner_channel(boot, "hub") as ask:
+        if request["op"] == "ack-restore":
+            stored = ask({"op": "ack-read", "id": request["id"], "acknowledgementSha256": request["acknowledgementSha256"]})
+            require(stored["anchors"] == request["anchors"] and stored["anchors"]["scope"] == scope)
         before = ask(binding_request)
         argv, packet = engine_argv(topology["worker"]["id"], boot, "engine-cloud")
         with host.child(argv) as process:
@@ -1219,6 +1296,13 @@ class PrivateParser(argparse.ArgumentParser):
 
 
 def main(argv=None):
+    selected = sys.argv[1:] if argv is None else argv
+    if selected and selected[0] in {"ack-review", "acknowledge", "restore-acknowledgement"}:
+        try:
+            return ack.main(sys.modules[__name__], selected)
+        except Exception as error:
+            print(json.dumps(failure(error, "hub-ack", "integrity").frame(), sort_keys=True), file=sys.stderr)
+            return 1
     parser = PrivateParser(description=__doc__)
     parser.add_argument("action", choices=("review", "capture", "copy", "restore"))
     parser.add_argument("--repository", type=Path, required=True)

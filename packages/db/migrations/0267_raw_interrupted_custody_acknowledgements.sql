@@ -61,8 +61,8 @@ BEGIN
   END IF;
   IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(a->'pins') k) IS DISTINCT FROM
     ARRAY['authorizationSha256','bindingSha256','captureSha256','cloudSha256','envelopeSha256',
-      'historicalPackageSha256','historicalServersSha256','hubSemanticSha256','hzSemanticSha256','inventorySha256',
-      'manualRestoreSha256','pointsSha256','reportsSha256','resultSha256','reviewSha256','scopeSha256',
+      'historicalCloudRuntimeSha256','historicalPackageSha256','historicalServersSha256','hubSemanticSha256','hzSemanticSha256','inventorySha256',
+      'manualRestoreSha256','pointsSha256','rawReceiptSha256','reportsSha256','resultSha256','reviewSha256','scopeSha256',
       'semanticOwnerSha256','statusSha256','stopSha256','terminalSha256']::text[]
     OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(a->'verification') k) IS DISTINCT FROM
       ARRAY['dualReaderSha256','envelopeBytes','envelopeFormat','envelopeSha256','restoredFiles','streamBytes','streamSha256','verifiedLinks']::text[]
@@ -91,9 +91,10 @@ BEGIN
   END IF;
   FOR item IN SELECT value FROM jsonb_each(a->'readers') LOOP
     IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(item) k) IS DISTINCT FROM
-      ARRAY['baseSha256','ownerSha256','packageSha256','rawSha256','revision']::text[]
-      OR item->>'revision' !~ '^[a-f0-9]{40}$'
-      OR EXISTS(SELECT FROM jsonb_each_text(item) t(k,v) WHERE k<>'revision' AND v !~ '^[a-f0-9]{64}$') THEN
+      ARRAY['baseSha256','hubEngineRevision','hubNodeRevision','hzEngineRevision','hzNodeRevision','ownerSha256','packageSha256','rawSha256','revision']::text[]
+      OR EXISTS(SELECT FROM jsonb_each_text(item) t(k,v)
+        WHERE (k='revision' OR k LIKE '%Revision') AND v !~ '^[a-f0-9]{40}$'
+          OR k<>'revision' AND k NOT LIKE '%Revision' AND v !~ '^[a-f0-9]{64}$') THEN
       RAISE EXCEPTION 'Invalid raw custody reader pin';
     END IF;
   END LOOP;
@@ -179,7 +180,8 @@ BEGIN
     AND j.request_payload#>>'{remoteStartAuthorization,executionId}'=j.id::text
     AND j.request_payload#>>'{remoteStartAuthorization,contentSignature}'=d.content_signature
     AND j.completed_cases=(b->>'completedCases')::integer
-    AND j.total_cases=jsonb_array_length(b->'units') AND j.completed_cases<j.total_cases;
+    AND j.total_cases=jsonb_array_length(b->'units') AND j.completed_cases<j.total_cases
+  FOR SHARE OF d,p,solver,g,e,c,cfg NOWAIT;
   IF NOT FOUND THEN RAISE EXCEPTION 'No exact current Hub raw custody owner'; END IF;
   IF (SELECT jsonb_agg(jsonb_build_object('unitId',u->'unitId','token',u->'token','alpha',u->'alpha') ORDER BY n)
       FROM jsonb_array_elements(r.envelope#>'{scope,units}') WITH ORDINALITY t(u,n)) <> b->'units'

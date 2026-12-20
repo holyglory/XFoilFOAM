@@ -1839,13 +1839,14 @@ def _raw_fake_cloud_envelope(p, path, proof):
         return p.module.canonical({**receipt, "proofObject": ref})
 
 
-def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False, acknowledgement=False):
+def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False, acknowledgement=False, persistent=False, engine_hashes_override=None):
     p = _raw_forensic(tmp_path, monkeypatch, partial=partial, real_links=database)
     spec = importlib.util.spec_from_file_location("raw_driver", Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_operator.py")
     driver = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, driver)
     spec.loader.exec_module(driver)
     monkeypatch.setattr(driver, "raw", p.module)
-    engine_hashes = {"synthetic-native-source": "0" * 64}
+    engine_hashes = engine_hashes_override or {"synthetic-native-source": "0" * 64}
     p.scope["binding"]["engineSourceSha256"] = p.module.sha(p.module.canonical(engine_hashes))
     coordinates = (Path(__file__).parent / "fixtures/naca0012/n0012points_superbig_clust_fix.dat").read_text()
     request = {"execution_id": p.scope["binding"]["engineJobId"], "airfoil": {"name": "existing-naca0012-test-fixture", "coordinates": coordinates},
@@ -1861,7 +1862,7 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
         # PostgreSQL, never a developer/production database or a second run.
         assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
         result = subprocess.run([shutil.which("node"), "--import", "tsx", "tests/fixtures/raw-interrupted-owner.mjs"],
-            cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64, "acknowledgement": acknowledgement}),
+                cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64, "acknowledgement": acknowledgement, "persistent": persistent}),
             text=True, capture_output=True, timeout=120)
         assert result.returncode == 0, result.stderr
         verified = json.loads(result.stdout)
@@ -1998,7 +1999,8 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False,
     operation.mkdir(mode=0o700)
     return SimpleNamespace(**vars(p), driver=driver, servers=servers, package=package, terminal=p.module.canonical(terminal),
         events=events, locked=locked, source_peer=source_peer, owner_peers=owner_peers, runtime=runtime,
-        namespace=namespace, process_ids=process_ids, request=request, stop=stop, submission=submission, operation=operation)
+        namespace=namespace, process_ids=process_ids, request=request, stop=stop, submission=submission, operation=operation,
+        fixture_schemas=verified.get("fixtureSchemas") if database else None)
 
 
 def _raw_boot_package(driver, *, old=False, fault=None):
@@ -2008,7 +2010,12 @@ def _raw_boot_package(driver, *, old=False, fault=None):
             return (root / path).read_bytes()
         return subprocess.run(["git", "show", "14f7c8f9:" + path], cwd=root, check=True,
                               capture_output=True, timeout=10).stdout
-    sources = {key: source(path) for key, path in driver.FILES.items()}
+    files = driver.FILES
+    if old:
+        prior = ast.parse(source(driver.FILES["driver"]))
+        files = ast.literal_eval(next(node.value for node in prior.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "FILES" for target in node.targets)))
+    sources = {key: source(path) for key, path in files.items()}
     tree = ast.parse(sources["driver"])
     boot = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "BOOT" for target in node.targets)))
@@ -2521,6 +2528,202 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
     for name, (st, target) in before.items():
         assert p.module.base._identity(st) == p.module.base._identity(after[name][0])
         assert target == after[name][1]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_without_source(tmp_path, monkeypatch, partial):
+    assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
+    root = Path(__file__).resolve().parents[1]
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, timeout=30).stdout
+    historical_revision = git("rev-parse", "1493090a").decode().strip()
+    engine_revision = git("rev-parse", "279c8357").decode().strip()
+    current_revision = git("rev-parse", "HEAD").decode().strip()
+    tree = ast.parse((root / "scripts/deploy/raw_interrupted_operator.py").read_bytes())
+    names = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "ENGINE" for target in node.targets)))
+    engine_hashes = {name: _sha(git("show", engine_revision + ":src/airfoilfoam/" + name.replace(".", "/") + ".py")) for name in names}
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True, persistent=True, engine_hashes_override=engine_hashes)
+    d = p.driver
+    try:
+        for role in ("hz", "hub"):
+            p.servers[role].update(deploymentRevision=engine_revision, engineRevision=engine_revision)
+        old_servers = deepcopy(p.servers)
+        history, _ = d.ack.historical_package(d, root, historical_revision, old_servers)
+        p.package.clear(); p.package.update(history)
+        # Generate the old receipts with the actual old DRIVER, not fabricated
+        # JSON. Its four native helpers are byte-identical to this checkout.
+        for key in ("host", "base", "raw", "source"):
+            assert _sha((root / d.ack.HISTORICAL_FILES[key]).read_bytes()) == history["hashes"][key]
+        legacy = type(sys)("raw_ack_historical_fixture")
+        legacy.__file__ = str(root / d.ack.HISTORICAL_FILES["driver"])
+        monkeypatch.setitem(sys.modules, legacy.__name__, legacy)
+        exec(compile(git("show", historical_revision + ":" + d.ack.HISTORICAL_FILES["driver"]), legacy.__file__, "exec"), vars(legacy))
+        monkeypatch.setattr(legacy, "raw", p.module)
+        original_endpoint = d.endpoint
+        monkeypatch.setattr(legacy, "endpoint", original_endpoint)
+        review = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+        review_sha = legacy.write_private(p.operation / "review.json", p.module.canonical(review))
+        capture = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+        capture_sha = legacy.write_private(p.operation / "capture.json", p.module.canonical(capture))
+        old_hub = tmp_path / "legacy-hub"
+        monkeypatch.setattr(legacy, "HUB_PRIVATE", old_hub)
+        monkeypatch.setattr(legacy, "engine_runtime", lambda *a: {"synthetic-installed-hub": "1" * 64})
+        with p.cloud(p.scope) as store:
+            p.client_store = store
+        @contextmanager
+        def sdk(server, work):
+            assert not p.source_peer.held  # No native lock spans Google IO.
+            assert server["bucket"] == p.servers["hub"]["bucket"]
+            yield p.client_store
+        monkeypatch.setattr(legacy, "cloud_binding", sdk)
+        def old_cloud(message, archive=None):
+            responses = []
+            transfer = legacy.transfer
+            def receive(source, destination, size, deadline):
+                with Path(archive).open("rb") as incoming:
+                    return transfer(incoming, destination, size, deadline)
+            with monkeypatch.context() as adapter:
+                adapter.chdir("/")
+                adapter.setattr(legacy, "frame_read", lambda *a: message)
+                adapter.setattr(legacy, "frame_send", lambda pipe, value, deadline: responses.append(value))
+                if archive is not None: adapter.setattr(legacy, "transfer", receive)
+                legacy.cloud_engine({"package": history, "servers": old_servers, "deadlineAt": d.host.Deadline().end_at})
+            return responses[-1]
+        common = {"capture": base64.b64encode(p.module.canonical(capture)).decode(), "captureSha256": capture_sha,
+            "review": base64.b64encode(p.module.canonical(review)).decode(), "reviewSha256": review_sha}
+        cloud = old_cloud({"op": "copy", **common}, p.operation / ("snapshot" + legacy.SUFFIX))
+        cloud_sha = legacy.write_private(p.operation / "cloud.json", p.module.canonical(cloud))
+        manual = old_cloud({"op": "restore", **common, "cloud": base64.b64encode(p.module.canonical(cloud)).decode(), "cloudSha256": cloud_sha})
+        manual_name = "restore-" + "a" * 32 + ".json"
+        manual_sha = legacy.write_private(p.operation / manual_name, p.module.canonical(manual))
+        assert len(p.client.objects) == 3
+
+        p.servers["hz"]["deploymentRevision"] = current_revision
+        p.servers["hub"]["deploymentRevision"] = current_revision
+        monkeypatch.setattr(d, "HUB_PRIVATE", tmp_path / "registered-hub")
+        monkeypatch.setattr(d, "cloud_binding", sdk)
+        from urllib.parse import unquote, urlsplit
+        database = unquote(urlsplit(os.environ["DATABASE_URL"]).path[1:])
+        class NodePeer:
+            def __init__(self, process, deadline):
+                self.process, self.deadline, self.completed = process, deadline, False
+            def ask(self, message):
+                d.frame_send(self.process.stdin, message, self.deadline)
+                value = d.frame_read(self.process.stdout, self.deadline)
+                if message["op"] == "close":
+                    d.host.finish(self.process, self.deadline); self.completed = True
+                return value
+        @contextmanager
+        def current_endpoint(role, package, servers, deadline):
+            if role == "source":
+                with original_endpoint(role, p.package, p.servers, deadline) as source:
+                    yield source
+                return
+            if role == "cloud":
+                class Cloud:
+                    completed = False
+                    def ask(self, request):
+                        runtime = d.engine_runtime(package, "hub")
+                        value = d.ack.cloud_execute(d, {"package": package, "servers": servers}, request, runtime)
+                        self.completed = True
+                        return value
+                peer = Cloud()
+                yield peer
+                assert peer.completed
+                return
+            side = role.removeprefix("owner-")
+            assert side in {"hz", "hub"} and servers == p.servers
+            schema = p.fixture_schemas[side]
+            assert re.fullmatch(r"raw_owner_[a-f0-9]{32}", schema)
+            custody = {"source": package["sources"]["ack_node"], "sha256": package["hashes"]["ack_node"]}
+            if package.get("history"):
+                custody.update(historyOwner=package["history"]["sources"]["owner"], historyOwnerSha256=package["history"]["hashes"]["owner"],
+                    historyNodeHashes=package["history"]["runtimes"][side]["nodeHashes"])
+            boot = {"sources": {key: package["sources"][key] for key in ("frames", "owner")},
+                "hashes": {key: package["hashes"][key] for key in ("frames", "owner")},
+                "nodeHashes": package["runtimes"][side]["nodeHashes"], "role": side,
+                "databaseName": database, "deadlineAt": deadline.end_at, "maxFrame": d.MAX_FRAME, "custody": custody}
+            packet = d.host.canonical(boot) + b"\n"
+            # Same production program; relocate only image root and the owned
+            # disposable SQL namespace, retaining the exact schema gate.
+            code = d.NODE_BOOT.replace("'/app/", "'" + root.as_posix() + "/")
+            code = code.replace("connection:{application_name:", "connection:{search_path:'" + schema + "',application_name:")
+            code = code.replace("database.schema==='public'", "database.schema==='" + schema + "'")
+            command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
+                "AIRFOILFOAM_DEPLOYMENT_ROLE=" + ("remote-solver" if side == "hz" else "hub"), "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
+                "TSX_TSCONFIG_PATH=" + str(root / "apps/sweeper/tsconfig.json"), shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", code, _sha(packet)]
+            with d.host.child(command) as process:
+                d.host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
+                assert d.frame_read(process.stdout, deadline) == {"ready": True}
+                peer = NodePeer(process, deadline)
+                yield peer
+                if not peer.completed: assert peer.ask({"op": "close"}) == {"closed": True}
+        monkeypatch.setattr(d, "endpoint", current_endpoint)
+        inputs = {}
+        for name, body in (("servers", p.module.canonical(p.servers)), ("historical-servers", p.module.canonical(old_servers)), ("terminal-report", p.terminal)):
+            path = tmp_path / (name + ".json"); path.write_bytes(body); path.chmod(0o400); inputs[name] = path
+        operation = tmp_path / "ack-operation"
+        args = ["--repository", str(root), "--tool-revision", current_revision, "--servers", str(inputs["servers"]),
+            "--servers-sha256", _sha(inputs["servers"].read_bytes()), "--operation-dir", str(operation)]
+        legacy_args = ["--historical-tool-revision", historical_revision, "--historical-servers", str(inputs["historical-servers"]),
+            "--historical-servers-sha256", _sha(inputs["historical-servers"].read_bytes()), "--capture-operation-dir", str(p.operation),
+            "--review-sha256", review_sha, "--capture-sha256", capture_sha, "--cloud-sha256", cloud_sha,
+            "--manual-restore-file", manual_name, "--manual-restore-sha256", manual_sha,
+            "--terminal-report", str(inputs["terminal-report"]), "--terminal-sha256", _sha(p.terminal),
+            "--operation-id", "73000000-2222-4222-8222-222222222222", "--actor", "governed-fixture", "--reason", "exact raw preservation"]
+        assert d.ack.main(d, ["ack-review", *args, *legacy_args]) == 0
+        preview_bytes = (operation / "ack-review.json").read_bytes()
+        preview = json.loads(preview_bytes)
+        assert preview["anchors"]["readers"]["historical"]["revision"] == historical_revision
+        assert preview["anchors"]["readers"]["current"]["revision"] == current_revision
+        assert preview["anchors"]["owners"]["captured"] != preview["anchors"]["owners"]["current"]
+        register_args = ["acknowledge", *args, *legacy_args, "--ack-review-sha256", _sha(preview_bytes),
+            "--acknowledgement-sha256", preview["acknowledgementSha256"]]
+        assert d.ack.main(d, register_args) == 0
+        acknowledgement_bytes = (operation / "acknowledgement.json").read_bytes()
+        acknowledgement = json.loads(acknowledgement_bytes)
+        assert d.ack.main(d, register_args) == 0
+        assert (operation / "acknowledgement.json").read_bytes() == acknowledgement_bytes
+        p.operation.rename(tmp_path / "old-controller-files-unavailable")
+        p.source.rename(p.source.with_name(p.source.name + "-unavailable"))
+        downloads = p.client.downloads
+        restore_operation = tmp_path / "registered-restore-operation"
+        restore_args = ["restore-acknowledgement", *args]
+        restore_args[restore_args.index(str(operation))] = str(restore_operation)
+        restore_args += ["--acknowledgement-id", acknowledgement["id"], "--acknowledgement-sha256", acknowledgement["acknowledgementSha256"]]
+        assert d.ack.main(d, restore_args) == 0
+        result = json.loads(next(restore_operation.glob("registered-restore-*.json")).read_bytes())
+        assert p.client.downloads > downloads and len(p.client.objects) == 3
+        assert result["verification"]["restoredFiles"] == len(p.files)
+        assert result["verification"]["verifiedLinks"] == (1 if partial else 2)
+        restored = Path(result["restoreDirectory"])
+        assert restored.is_dir() and not any(path.is_symlink() for path in restored.rglob("*"))
+        assert result["authorizesCleanup"] is result["authorizesPublication"] is result["authorizesReplay"] is False
+        # A local prior success cannot cover changed Google bytes: repeat the
+        # SAME registered generation while old workspaces remain unavailable.
+        archive_ref = acknowledgement["anchors"]["objects"]["archive"]
+        identity = (archive_ref["bucket"], archive_ref["key"])
+        original_object = p.client.objects[identity]
+        p.client.objects[identity] = replace(original_object, data=original_object.data[:-1] + bytes([original_object.data[-1] ^ 1]))
+        corrupt_args = list(restore_args)
+        corrupt_args[corrupt_args.index(str(restore_operation))] = str(tmp_path / "corrupt-registered-restore")
+        with pytest.raises(ValueError):
+            d.ack.main(d, corrupt_args)
+        assert len(p.client.objects) == 3
+        p.client.objects[identity] = original_object
+        wrong_ack = list(restore_args)
+        wrong_ack[wrong_ack.index(str(restore_operation))] = str(tmp_path / "wrong-registered-anchor")
+        wrong_ack[-1] = "f" * 64
+        with pytest.raises(d.OperatorFailure):
+            d.ack.main(d, wrong_ack)
+    finally:
+        # Only the two random schemas created by this governed fixture. The
+        # disposable server belongs to Coordinator; no shared fixture rows.
+        if p.fixture_schemas:
+            cleanup = 'import {createRequire} from "node:module";const require=createRequire(process.cwd()+"/packages/db/package.json"),postgres=require("postgres");const names=JSON.parse(await new Promise(r=>{let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>r(s))}));const db=postgres(process.env.DATABASE_URL,{onnotice:()=>{}});try{for(const n of names){if(!/^raw_owner_[a-f0-9]{32}$/.test(n))throw Error();await db.unsafe(`DROP SCHEMA "${n}" CASCADE`)}}finally{await db.end()}'
+            subprocess.run([shutil.which("node"), "--input-type=module", "-e", cleanup], cwd=root,
+                input=json.dumps(list(p.fixture_schemas.values())), text=True, capture_output=True, check=True, timeout=30)
 
 
 @pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "authorization mismatch", "worker campaign mismatch", "hub campaign missing", "hub generation mismatch", "signed owner mismatch", "owner race", "producer race", "identity race", "record inode race"])

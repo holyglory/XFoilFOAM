@@ -20,6 +20,7 @@ const { OPENCFD_2606_ENGINE } = require("../engine-client/src/engine-identity.ts
 const { REMOTE_HUB_SYNC_PATH } = require("@aerodb/core");
 const hubBase = "https://hub.example.org" + REMOTE_HUB_SYNC_PATH;
 const input = JSON.parse(readFileSync(0, "utf8"));
+assert.ok(process.env.DEVCOORDINATOR_RUN_ID);
 const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = randomUUID(), plan = randomUUID(), other = randomUUID();
 // Cross both decimal boundaries in the real PostgreSQL reader: an unqualified
 // ORDER BY sequence can bind the text projection and sort 1,10,100,...,2.
@@ -260,12 +261,13 @@ try {
   const foreignCampaign = { ...peers[0].proof, localCampaignId: other };
   assert.throws(() => compareOwners(foreignCampaign, peers[1].proof));
   assert.throws(() => compareOwners({ ...peers[0].proof, campaignOwner: peers[1].proof.campaignOwner }, peers[1].proof));
-  if (input.acknowledgement) {
+  if (input.acknowledgement || input.persistent) {
     const peer = peers[1];
     const migration = readFileSync(root + "/packages/db/migrations/0267_raw_interrupted_custody_acknowledgements.sql", "utf8")
       .replaceAll("public.", `"${peer.schema}".`)
       .replaceAll("search_path = pg_catalog, public", `search_path = pg_catalog, "${peer.schema}"`);
     for (const statement of migration.split("--> statement-breakpoint")) await peer.db.execute(sql.raw(statement));
+    if (!input.persistent) {
     const digest = value => createHash("sha256").update(value).digest("hex");
     const scopeBytes = custody.canonical(scope), bindingBytes = custody.canonical(b), scopeSha = digest(scopeBytes);
     const ownerPair = Object.fromEntries(peers.map(({ proof }) => [proof.role,
@@ -276,7 +278,8 @@ try {
       hzSemanticSha256: digest(custody.canonical(custody.semanticOwner(peers[0].proof))),
       hubSemanticSha256: digest(custody.canonical(custody.semanticOwner(peer.proof))) });
     const reader = { revision: "1".repeat(40), packageSha256: pins.historicalPackageSha256,
-      ownerSha256: "1".repeat(64), rawSha256: "1".repeat(64), baseSha256: "1".repeat(64) };
+      ownerSha256: "1".repeat(64), rawSha256: "1".repeat(64), baseSha256: "1".repeat(64),
+      hzNodeRevision: "3".repeat(40), hubNodeRevision: "3".repeat(40), hzEngineRevision: "4".repeat(40), hubEngineRevision: "4".repeat(40) };
     const object = (sha256, suffix, byteSize) => ({ bucket: "test-bucket", key:
       "solver-evidence-forensic-held-hz/v1/raw-interrupted/v2/" + scopeSha + "/" + sha256 + suffix,
       generation: "9007199254740993", sha256, byteSize, crc32c: "AAAAAA==" });
@@ -309,10 +312,12 @@ try {
     const [stored] = await peer.db.execute(sql`SELECT anchors FROM raw_interrupted_custody_acknowledgements`);
     assert.equal(stored.anchors, custody.canonical(doc));
     assert.ok(!stored.anchors.includes("solver_active_seconds") && !stored.anchors.includes("coordinates"));
+    }
   }
-  process.stdout.write(JSON.stringify({ scope, engineRequest, terminal, hub, owners: peers.map(peer => peer.proof) }));
+  process.stdout.write(JSON.stringify({ scope, engineRequest, terminal, hub, owners: peers.map(peer => peer.proof),
+    ...(input.persistent ? { fixtureSchemas: Object.fromEntries(peers.map(peer => [peer.request.role, peer.schema])) } : {}) }));
 } finally {
   await Promise.all(clients.map(client => client.end({ timeout: 2 })));
-  for (const schema of schemas) await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+  if (!input.persistent) for (const schema of schemas) await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
   await admin.end({ timeout: 2 });
 }

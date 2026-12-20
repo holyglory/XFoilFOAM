@@ -1,10 +1,13 @@
 // Private in-memory Hub adapter. No IO starts on import; no raw histories are
 // accepted by this catalogue. SQL and signed readers are installed, pinned deps.
 import { createHash } from "node:crypto";
+import { compileFunction } from "node:vm";
+import { posix } from "node:path";
+import { readFileSync } from "node:fs";
 
 export const PURPOSE = "raw-interrupted-hub-custody-ack-v1";
 export const PIN_FIELDS = ("scopeSha256 bindingSha256 inventorySha256 reviewSha256 captureSha256 cloudSha256 " +
-  "manualRestoreSha256 terminalSha256 resultSha256 statusSha256 stopSha256 authorizationSha256 envelopeSha256 " +
+  "manualRestoreSha256 rawReceiptSha256 historicalCloudRuntimeSha256 terminalSha256 resultSha256 statusSha256 stopSha256 authorizationSha256 envelopeSha256 " +
   "reportsSha256 pointsSha256 semanticOwnerSha256 hzSemanticSha256 hubSemanticSha256 historicalPackageSha256 historicalServersSha256").split(" ");
 const SHA = /^[a-f0-9]{64}$/, REV = /^[a-f0-9]{40}$/;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -21,6 +24,65 @@ const integer = (value, min, max) => Number.isSafeInteger(value) && value >= min
 const ordered = value => Array.isArray(value) ? Array.from(value, ordered)
   : value && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value;
 export const canonical = value => JSON.stringify(ordered(value)) + "\n";
+
+/** Execute only the pinned historical dependency graph in memory. SQL remains
+ * the installed adapter; no env-loading DB barrel, network client or arbitrary
+ * module filename is exposed. Source bodies must match the captured manifest. */
+export function historicalDependencies(encoded, expected, compiler, nativeRequire, current) {
+  need(exact(encoded, Object.keys(expected)));
+  const sources = {}, cache = new Map(), externals = {};
+  for (const [path, body] of Object.entries(encoded)) {
+    need(typeof body === "string" && Buffer.from(body, "base64").toString("base64") === body);
+    const raw = Buffer.from(body, "base64");
+    need(hash(raw) === expected[path]);
+    sources[path] = raw.toString("utf8");
+  }
+  const roots = ["packages/db/src/", "packages/core/src/", "packages/engine-client/src/"];
+  const load = path => {
+    need(roots.some(root => path.startsWith(root)) && !path.split("/").includes("..")
+      && path.endsWith(".ts") && Object.hasOwn(sources, path)
+      && !["packages/db/src/index.ts", "packages/db/src/client.ts"].includes(path));
+    if (cache.has(path)) return cache.get(path).exports;
+    const module = { exports: {} }; cache.set(path, module);
+    const require = name => {
+      if (name === "drizzle-orm") return { sql: current.sql };
+      if (name.startsWith(".")) {
+        const base = posix.normalize(posix.join(posix.dirname(path), name));
+        const selected = [base, base + ".ts", base + "/index.ts"].find(candidate => Object.hasOwn(sources, candidate));
+        need(selected); return load(selected);
+      }
+      const workspace = { "@aerodb/core": "packages/core/src/index.ts", "@aerodb/engine-client": "packages/engine-client/src/index.ts" }[name];
+      if (workspace) return load(workspace);
+      if (["crypto", "path", "url", "util", "buffer", "assert", "os"].some(builtin => name === builtin || name === "node:" + builtin))
+        return nativeRequire(name);
+      need(!["postgres", "dotenv", "@aerodb/db"].includes(name)
+        && /^(?:@[a-z0-9_.-]+\/)?[a-z0-9_.-]+(?:\/[a-zA-Z0-9_./-]+)?$/.test(name) && !name.split("/").includes(".."));
+      const packageName = name.startsWith("@") ? name.split("/").slice(0, 2).join("/") : name.split("/")[0];
+      const manifest = nativeRequire(packageName + "/package.json");
+      const token = packageName + "@" + manifest.version;
+      need(sources["pnpm-lock.yaml"].includes("\n  " + token + ":\n")
+        || sources["pnpm-lock.yaml"].includes("\n  '" + token + "':\n"));
+      const loaded = nativeRequire(name);
+      externals[name] = { version: manifest.version, entrySha256: hash(readFileSync(nativeRequire.resolve(name))) };
+      return loaded;
+    };
+    const compiled = compiler.transpileModule(sources[path], {
+      compilerOptions: { target: compiler.ScriptTarget.ES2022, module: compiler.ModuleKind.CommonJS },
+      fileName: path,
+    });
+    compileFunction(compiled.outputText, ["require", "exports", "module"], { filename: "<pinned-history>/" + path })(require, module.exports, module);
+    return module.exports;
+  };
+  const execution = load("packages/db/src/progressive-remote-execution.ts");
+  const reports = load("packages/db/src/progressive-remote-report.ts");
+  const archive = load("packages/db/src/registered-worker-archive-owner.ts");
+  return { deps: { sql: current.sql, verifyProgressiveRemoteExecution: execution.verifyProgressiveRemoteExecution,
+    validateProgressiveRemoteReport: reports.validateProgressiveRemoteReport,
+    isFinalProgressiveRemoteReport: reports.isFinalProgressiveRemoteReport,
+    progressiveReportedPointSources: reports.progressiveReportedPointSources,
+    registeredWorkerArchiveOwner: archive.registeredWorkerArchiveOwner },
+    sources: Object.fromEntries([...cache.keys()].sort().map(path => [path, expected[path]])), externals };
+}
 
 export function semanticOwner(value) {
   need(exact(value, ("role scopeSha256 workerInstanceId hubInstanceId nodeRuntimeSha256 authorizationSha256 " +
@@ -101,8 +163,10 @@ export function validateDocument(doc, expectedSha) {
     && doc.objects.capture.sha256 === doc.pins.captureSha256);
   need(exact(doc.readers, ["historical", "current"]));
   for (const reader of Object.values(doc.readers))
-    need(exact(reader, ["revision", "packageSha256", "ownerSha256", "rawSha256", "baseSha256"])
-      && REV.test(reader.revision) && ["packageSha256", "ownerSha256", "rawSha256", "baseSha256"].every(key => SHA.test(reader[key])));
+    need(exact(reader, ["revision", "packageSha256", "ownerSha256", "rawSha256", "baseSha256",
+      "hzNodeRevision", "hubNodeRevision", "hzEngineRevision", "hubEngineRevision"])
+      && ["revision", "hzNodeRevision", "hubNodeRevision", "hzEngineRevision", "hubEngineRevision"].every(key => REV.test(reader[key]))
+      && ["packageSha256", "ownerSha256", "rawSha256", "baseSha256"].every(key => SHA.test(reader[key])));
   need(doc.readers.historical.packageSha256 === doc.pins.historicalPackageSha256);
   need(exact(doc.owners, ["captured", "historical", "current"]));
   for (const pair of Object.values(doc.owners))
