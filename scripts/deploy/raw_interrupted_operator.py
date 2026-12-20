@@ -627,7 +627,7 @@ try {
  const entries={};for(const name of ['postgres','drizzle-orm/postgres-js'])entries[name]=sha(readFileSync(dbRequire.resolve(name)));
  const runtime=sha(Buffer.from(protocol.canonical({sources:actual,entries,binary:sha(readFileSync(process.execPath)),versions:process.versions},2097152)));
  need((process.env.AIRFOILFOAM_DEPLOYMENT_ROLE??'hub')===(boot.role==='hz'?'remote-solver':'hub'));
- client=dbRequire('postgres')(process.env.DATABASE_URL,{max:1,connection:{application_name:'raw_forensic_owner',statement_timeout:'5s',lock_timeout:'50ms',idle_in_transaction_session_timeout:'5s'}});
+ client=dbRequire('postgres')(process.env.DATABASE_URL,{max:1,onnotice:()=>{},connection:{application_name:'raw_forensic_owner',statement_timeout:'5s',lock_timeout:'50ms',idle_in_transaction_session_timeout:'5s'}});
  const db=dbRequire('drizzle-orm/postgres-js').drizzle(client);
  const [database]=await db.execute(deps.sql`SELECT current_database() AS database,current_schema() AS schema`);
  need(database.database===boot.databaseName&&database.schema==='public');

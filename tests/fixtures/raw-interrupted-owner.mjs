@@ -42,7 +42,7 @@ const terminal = { version: 1, solverId: b.registeredSolverId, promiseId: b.prom
     points: units.slice(0, b.completedCases).map(unit => ({ aoa_deg: unit.alpha, case_slug: "c12_u34",
       converged: false, unsteady: true, solver_active_seconds: 900, engine: runtime })) }] : [] }, stopProof };
 b.stop.contentSignature = reports.validateProgressiveRemoteReport(terminal, envelope).contentSignature;
-const admin = postgres(process.env.DATABASE_URL, { max: 1 });
+const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 const clients = [], schemas = [];
 const deps = { sql, ...execution, ...reports, registeredWorkerArchiveOwner };
 const peers = [];
@@ -50,7 +50,7 @@ try {
   for (const role of ["hz", "hub"]) {
     const schema = "raw_owner_" + randomUUID().replaceAll("-", ""); schemas.push(schema);
     await admin.unsafe(`CREATE SCHEMA ${schema}`);
-    const client = postgres(process.env.DATABASE_URL, { max: 1, connection: { search_path: schema } });
+    const client = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {}, connection: { search_path: schema } });
     clients.push(client); const db = drizzle(client);
     await client.unsafe(`
       CREATE TABLE sim_jobs (id uuid PRIMARY KEY,engine_job_id text,status text,engine_state text,

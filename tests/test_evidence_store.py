@@ -2028,7 +2028,7 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
         assert target == after[name][1]
 
 
-@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "owner race", "producer race", "identity race", "record inode race"])
+@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "authorization mismatch", "owner race", "producer race", "identity race", "record inode race"])
 def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tmp_path, monkeypatch, fault):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
@@ -2050,6 +2050,8 @@ def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tm
         monkeypatch.setattr(p.driver.native, "reject_mounts", lambda *a: (_ for _ in ()).throw(ValueError("same-device bind mount")))
     elif fault == "owner race":
         p.owner_peers[1].changed = True
+    elif fault == "authorization mismatch":
+        p.owner_peers[1].value["authorizationSha256"] = "0" * 64
     else:
         capture = p.source_peer.capture
         def race(*args):
