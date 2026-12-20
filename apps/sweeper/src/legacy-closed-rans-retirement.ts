@@ -8,7 +8,9 @@ import { inspectLegacyClosedRansCustody, isClosedProgressiveNativeOwner } from "
 import { RetentionFiles, type LegacyClosedRansInventory } from "./retention-files";
 import { callNative, readLegacyClosedRansState, type LegacyClosedRansState } from "./worker-retirement";
 import { assertOrdinaryRegisteredCustody, assertRegisteredCheckpointReleased } from "./registered-retention-owner";
-import { prepareWorkerRetirementOriginalMedia, type WorkerRetirementOriginalMedia } from "./worker-retirement-original-media";
+import type { WorkerRetirementOriginalMedia } from "./worker-retirement-original-media";
+import { prepareWorkerRetirementDualMedia } from "./worker-retirement-dual-media";
+import type { LegacyNativeOriginalAuthority, NativeMediaAggregate } from "./native-original-media-custody-client";
 
 const kind = "legacy-closed-rans-retirement" as const;
 const sha = /^[a-f0-9]{64}$/;
@@ -34,9 +36,28 @@ type Authorization = NativeReceipt & {
   adoption: Adoption;
   restoreSha256: string;
   originalMedia: WorkerRetirementOriginalMedia["receipt"][];
+  selectedMedia?: WorkerRetirementOriginalMedia["receipt"][];
 };
 
 function identity({retirement: _retirement, ...state}: LegacyClosedRansState) { return digest(state); }
+function legacyMediaAuthority(adoption: Adoption): LegacyNativeOriginalAuthority {
+  return {inventorySha256: adoption.inventorySha256, scientificSha256: adoption.scientificSha256,
+    originalStripSha256: adoption.originalStripSha256, strippedAt: adoption.strippedAt};
+}
+function legacyMediaAggregate(authority: LegacyNativeOriginalAuthority): NativeMediaAggregate {
+  return {planSha256: authority.originalStripSha256, scientificSha256: authority.scientificSha256,
+    mediaSha256: authority.inventorySha256};
+}
+function selectedMediaInventory(rows: LegacyClosedRansState["media"]) {
+  return rows.filter(row => row.storage_key.includes("/scaled_media/")).map(row => ({
+    mediaId: row.id, path: row.storage_key, sha256: row.sha256, byteSize: Number(row.byte_size),
+    mimeType: row.mime_type, remoteResultId: row.result_id, remoteAttemptId: row.result_attempt_id,
+  }));
+}
+function mediaPacket(rows: LegacyClosedRansState["media"], prepared: Awaited<ReturnType<typeof prepareWorkerRetirementDualMedia>>) {
+  const inventory = selectedMediaInventory(rows);
+  return inventory.length ? {selectedMedia: prepared.selectedMedia, selectedMediaInventory: inventory} : {};
+}
 
 async function owner(db: DB, job: string, prior: LegacyClosedRansState, signal: AbortSignal) {
   if (await assertOrdinaryRegisteredCustody(db,job,signal) !== prior.assignment ||
@@ -133,27 +154,35 @@ export async function retireLegacyClosedRansJob(db: DB, job: string, options: Op
   let packet: Record<string, unknown>;
   if (action === "recover") {
     if (!authorization || authorization.plan !== options.plan) throw Error("Missing durable legacy retirement authorization");
-    const originalMedia = await prepareWorkerRetirementOriginalMedia(db,job,
-      {rows:prior.media,prior:authorization.originalMedia,signal});
+    const authority = legacyMediaAuthority(authorization.adoption);
+    const prepared = await prepareWorkerRetirementDualMedia(db,job,{rows:prior.media,
+      prior:authorization.originalMedia,selectedPrior:authorization.selectedMedia,
+      aggregate:legacyMediaAggregate(authority),legacyNativeAuthority:authority,allowSmallPngWaves:false,signal});
+    const originalMedia = prepared.originalMedia;
     packet = {kind,job,action,owner:authorization.inventory.nativeOwner,adoption:authorization.adoption,
-      originalMedia,plan:authorization.plan,files:authorization.files,allocatedBytes:authorization.allocatedBytes};
+      originalMedia,...mediaPacket(prior.media,prepared),plan:authorization.plan,files:authorization.files,
+      allocatedBytes:authorization.allocatedBytes};
   } else {
     const proof = await inspectLegacyClosedRansCustody(db,new RetentionFiles(options.volume,signal),job,signal);
     if (proof.assignment !== prior.assignment) throw Error("Legacy scientific assignment differs");
-    const originalMedia = await prepareWorkerRetirementOriginalMedia(db,job,{rows:prior.media,
+    const adoption: Adoption = {inventorySha256:proof.inventory.inventorySha256,scientificSha256:proof.scientificSha256,
+      originalStripSha256:digest(prior.originalStrip),strippedAt:prior.originalStrip.strippedAt};
+    const mediaAuthority = legacyMediaAuthority(adoption);
+    const prepared = await prepareWorkerRetirementDualMedia(db,job,{rows:prior.media,
       files:proof.inventory.mediaFiles,points:proof.points,signal,prior:authorization?.originalMedia,
+      selectedPrior:authorization?.selectedMedia,aggregate:legacyMediaAggregate(mediaAuthority),
+      legacyNativeAuthority:mediaAuthority,allowSmallPngWaves:false,
       ...(action === "prepare" && !authorization ? {transfer:{mediaRoot:options.volume}} : {})});
+    const originalMedia = prepared.originalMedia;
     await owner(db,job,prior,signal);
     const current = await readLegacyClosedRansState(db,job);
     if (!isDeepStrictEqual(current,prior)) throw Error("Legacy custody changed during readback");
     if (action === "prepare") return {kind,job,status:"prepared" as const,originals:originalMedia.length};
-    const adoption: Adoption = {inventorySha256:proof.inventory.inventorySha256,scientificSha256:proof.scientificSha256,
-      originalStripSha256:digest(prior.originalStrip),strippedAt:prior.originalStrip.strippedAt};
     const restoreSha256 = digest(proof.readbacks.map(({verifiedAt: _at,...r}) => r));
     if (authorization && (!isDeepStrictEqual(adoption,authorization.adoption) || restoreSha256 !== authorization.restoreSha256))
       throw Error("Legacy inventory or archive generation changed");
     packet = {kind,job,action:"preview",adoption,manifests:proof.manifests,readbacks:proof.readbacks,
-      scientificPoints:proof.points,originalMedia,owner:proof.inventory.nativeOwner};
+      scientificPoints:proof.points,originalMedia,...mediaPacket(prior.media,prepared),owner:proof.inventory.nativeOwner};
     const preview = await native(options,packet,authorization ?? undefined);
     if (options.plan && preview.plan !== options.plan) throw Error("Legacy physical plan changed");
     await owner(db,job,prior,signal);
@@ -161,7 +190,7 @@ export async function retireLegacyClosedRansJob(db: DB, job: string, options: Op
     if (!authorization) {
       const intent: Authorization = {...preview,kind,state:"authorized",authority,authorizedAt:new Date().toISOString(),
         originalStrip:prior.originalStrip,inventory:proof.inventory,adoption,restoreSha256,
-        originalMedia:originalMedia.map(m => m.receipt)};
+        originalMedia:originalMedia.map(m => m.receipt),selectedMedia:prepared.selectedMedia.map(m => m.receipt)};
       await fenced(db,job,prior,timeoutMs,tx => persist(tx,job,intent));
       authorization = intent;
     }

@@ -6,7 +6,8 @@ import {
 import {
   assertNativeOriginalBinding, nativeOriginalSource, putNativeOriginalMediaCustody,
   preflightNativeOriginalMedia,
-  verifyNativeOriginalMediaCustody, type NativeMediaAggregate, type NativeMediaFile,
+  verifyNativeOriginalMediaCustody, legacyNativeOriginalSource,
+  type LegacyNativeOriginalAuthority, type NativeMediaAggregate, type NativeMediaFile,
 } from "./native-original-media-custody-client";
 import {
   prepareWorkerRetirementOriginalMedia, prepareWorkerRetirementMediaSources,
@@ -24,6 +25,11 @@ const nativePath = (path: string) => {
   if (!match) throw Error("Registered rendition has no exact native image identity");
   return match[1] + "/images/" + (match[2] ?? match[3]);
 };
+const legacyNativePath = (path: string) => {
+  const match = /^(cases\/[^/]+\/a[0-9]+)\/(?:images\/([^/]+)|evidence\/scaled_media\/default_v1_zoom2\/v8\/([^/]+))$/.exec(path);
+  if (!match) throw Error("Legacy rendition has no exact v8 native image identity");
+  return match[1] + "/images/" + (match[2] ?? match[3]);
+};
 
 /** New ordinary jobs can have only selected rendition rows. The authenticated
  * native replay, not those selected bytes, supplies missing original sources.
@@ -34,13 +40,15 @@ export async function prepareWorkerRetirementDualMedia(
     files?: NativeMediaFile[];
     points?: Point[];
     aggregate: NativeMediaAggregate;
+    legacyNativeAuthority?: LegacyNativeOriginalAuthority;
+    allowSmallPngWaves?: boolean;
     prior?: OriginalMediaCustodyReceipt[];
     selectedPrior?: OriginalMediaCustodyReceipt[];
     transfer?: { mediaRoot: string };
     signal: AbortSignal;
   },
 ) {
-  const { rows, files, points, aggregate, prior, selectedPrior, transfer, signal } = input;
+  const { rows, files, points, aggregate, legacyNativeAuthority, prior, selectedPrior, transfer, signal } = input;
   if (!rows.some(row => row.storage_key.includes("/scaled_media/"))) {
     if (selectedPrior?.length) throw Error("Selected retirement media authority changed");
     return { originalMedia: await prepareWorkerRetirementOriginalMedia(db, job, input), selectedMedia: [] };
@@ -70,7 +78,7 @@ export async function prepareWorkerRetirementDualMedia(
         (files && (!file || file.sha256 !== source.sha256 || file.byteSize !== source.byteSize)) ||
         (points && (!point || point.resultId !== source.remoteResultId || point.pointSignature !== source.pointSignature)))
       throw Error("Registered media differs from its acknowledged scientific source");
-    const original = nativePath(path);
+    const original = legacyNativeAuthority ? legacyNativePath(path) : nativePath(path);
     if (originals.has(original)) throw Error("Overlapping native original identities");
     originals.set(original, { row, source });
     if (path !== original) selectedIds.add(source.mediaId);
@@ -82,7 +90,7 @@ export async function prepareWorkerRetirementDualMedia(
     });
   }
   if (files && (files.filter(file => !file.path.includes("/scaled_media/")).length !== originals.size ||
-      files.some(file => !originals.has(nativePath(file.path)))))
+      files.some(file => !originals.has((legacyNativeAuthority ? legacyNativePath : nativePath)(file.path)))))
     throw Error("Native originals differ from the complete signed replay");
   if ((prior && prior.length !== originals.size) ||
       (selectedPrior && selectedPrior.length !== selectedIds.size) ||
@@ -95,11 +103,16 @@ export async function prepareWorkerRetirementDualMedia(
       path, sha256: pinned.source.sha256, byteSize: pinned.source.byteSize,
     });
     if (!file) throw Error("Native original has no authenticated replay identity");
-    const source = nativeOriginalSource(parent, file, aggregate);
+    const source = legacyNativeAuthority
+      ? legacyNativeOriginalSource(parent, file, legacyNativeAuthority)
+      : nativeOriginalSource(parent, file, aggregate);
     if (rows.some(row => row.id === source.mediaId) ||
         (pinned && analysisContentHash(source) !== pinned.sourceSha256))
       throw Error("Native original aliases a rendition or changed its pinned identity");
-    const binding = { aggregate, representativeMediaId: row.id, file, source };
+    const binding = {
+      aggregate, representativeMediaId: row.id, file, source,
+      ...(legacyNativeAuthority ? {legacy: legacyNativeAuthority} : {}),
+    };
     await assertNativeOriginalBinding(db, binding);
     if (transfer) await preflightNativeOriginalMedia(transfer.mediaRoot, binding, signal);
     entries.push({
@@ -112,7 +125,7 @@ export async function prepareWorkerRetirementDualMedia(
   const nativeEntries = entries.filter(entry => entry.kind === "native");
   const proofs = await prepareWorkerRetirementMediaSources(db, entries, {
     prior: prior && [...prior, ...selectedPrior!], transfer: Boolean(transfer), signal,
-    allowSmallPngWaves: Boolean(
+    allowSmallPngWaves: input.allowSmallPngWaves ?? Boolean(
       transfer && !prior && !selectedPrior && nativeEntries.length &&
         nativeEntries.every(entry => entry.source.mimeType === "image/png" && entry.source.byteSize <= 256 * 1024),
     ),
