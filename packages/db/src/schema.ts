@@ -7620,6 +7620,42 @@ export const progressiveWork = pgTable(
   }),
 );
 
+/** Opt-in scheduling policy. Existing campaigns are unchanged on migration. */
+export const campaignFastPassPolicies = pgTable("campaign_fast_pass_policies", {
+  campaignId: uuid("campaign_id").primaryKey().references(() => simCampaigns.id, { onDelete: "cascade" }),
+  policy: text("policy").notNull().default("steady-fast-passes-v1"),
+  activatedAt: timestamp("activated_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, table => ({
+  policyCheck: check("campaign_fast_pass_policy_check", sql`${table.policy} = 'steady-fast-passes-v1'`),
+}));
+
+/** Rebuildable Stage 2 scheduling state. Missing or dirty rows grant no coverage. */
+export const progressiveFastPassTargets = pgTable("progressive_fast_pass_targets", {
+  workId: uuid("work_id").primaryKey().references(() => progressiveWork.id, { onDelete: "cascade" }),
+  campaignId: uuid("campaign_id").notNull(),
+  generationId: uuid("generation_id").notNull(),
+  targetId: text("target_id").notNull(),
+  high: boolean("high").notNull(),
+  required: integer("required").notNull(),
+  credited: integer("credited").notNull().default(0),
+  readyIds: uuid("ready_ids").array().notNull().default(sql`'{}'::uuid[]`),
+  dirty: boolean("dirty").notNull().default(true),
+  checkedAt: timestamp("checked_at", { withTimezone: true }),
+}, table => ({
+  scope: uniqueIndex("progressive_fast_pass_targets_scope_idx").on(table.generationId, table.targetId),
+  refresh: index("progressive_fast_pass_targets_dirty_idx")
+    .on(table.campaignId, table.high, table.generationId, table.workId).where(sql`${table.dirty}`),
+  next: index("progressive_fast_pass_targets_next_idx")
+    .on(table.campaignId, table.high, sql`greatest(2, ${table.credited} + 1)`, table.generationId, table.workId)
+    .where(sql`NOT ${table.dirty} AND ${table.credited} < ${table.required}`),
+  counts: check("progressive_fast_pass_counts_check", sql`${table.required} > 0
+    AND ${table.credited} BETWEEN 0 AND ${table.required}
+    AND cardinality(${table.readyIds}) <= ${table.required} - ${table.credited}`),
+  ready: check("progressive_fast_pass_ready_check", sql`coalesce(array_ndims(${table.readyIds}), 1) = 1
+    AND array_position(${table.readyIds}, NULL) IS NULL
+    AND CASE WHEN ${table.dirty} THEN cardinality(${table.readyIds}) = 0 ELSE ${table.checkedAt} IS NOT NULL END`),
+}));
+
 export const progressiveWorkAttempts = pgTable(
   "progressive_work_attempts",
   {
