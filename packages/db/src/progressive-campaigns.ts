@@ -4,7 +4,8 @@ import {
   effectiveProgressiveStageSql,
   initializeProgressiveGenerationCohorts,
   progressiveAdmissionFrontierSql,
-  progressiveCfdAdmissionSql,
+  progressiveSpeedAdmissionSql,
+  progressiveFastPassPolicySql,
 } from "./progressive-execution-policy";
 import { sql } from "drizzle-orm";
 import type { DB } from "./client";
@@ -407,7 +408,8 @@ export async function claimProgressiveWork(
             AND generation.plan_revision_id = campaign.current_plan_revision_id
             AND ${groupFilter}
             AND generation.status = 'active' AND work.stage = ${effectiveProgressiveStageSql()}
-            AND (work.stage = 1 OR ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)})
+            AND (work.stage = 1 OR (NOT ${progressiveFastPassPolicySql()}
+              AND ${progressiveSpeedAdmissionSql("generation", sql`work.target_id`, true)}))
             AND NOT EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id)
             AND work.stage IN (${sql.join(
               input.stages.map((stage) => sql`${stage}`),
@@ -442,7 +444,8 @@ export async function claimProgressiveWork(
         AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
         AND ${groupFilter}
         AND generation.status = 'active' AND work.stage = ${effectiveProgressiveStageSql()}
-        AND (work.stage = 1 OR ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)})
+        AND (work.stage = 1 OR (NOT ${progressiveFastPassPolicySql()}
+          AND ${progressiveSpeedAdmissionSql("generation", sql`work.target_id`, true)}))
         AND NOT EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id)
         AND work.stage IN (${sql.join(
           input.stages.map((stage) => sql`${stage}`),
