@@ -10,6 +10,7 @@ import { registeredWorkerArchiveOwner } from "./registered-worker-archive-owner"
 import {
   canonicalReportJson,
   parseReportJson,
+  readWithWorkerDecode,
   reportTextIdentity,
   reportValidationValue,
   reportValidationValueWithNumberRange,
@@ -698,7 +699,7 @@ async function materializeProgressiveReport(
     header.assignmentSignature === preparedOwner.assignmentSignature;
 
   const verifyRestored = (body: unknown, identity: ProgressiveReportArchiveIdentity,
-    owner = preparedOwner, immutable = Boolean(scoped)) => {
+    owner = preparedOwner, immutable = Boolean(scoped), decoded?: () => unknown) => {
     if (typeof body !== "string")
       throw new Error("Archived progressive full report reader must return exact JSON text");
     const raw = reportTextIdentity(body);
@@ -706,7 +707,9 @@ async function materializeProgressiveReport(
       throw progressiveReportIdentityError(new Error("Archived progressive full report member bytes changed"));
     let report: ProgressiveRemoteReport;
     const page = storedIdentity.archiveFormat === "worker-result-ref-v1" && owner ? workerPage.getStore() : undefined;
-    if (page && owner && storedIdentity.workerResultSha256) {
+    if (decoded) {
+      report = verifyBody(decoded(), reference, identity.signature);
+    } else if (page && owner && storedIdentity.workerResultSha256) {
       report = page.materialize(body, reference, owner, storedIdentity.workerResultSha256);
     } else {
       const parsed = parseReportJson(body);
@@ -813,10 +816,10 @@ async function materializeProgressiveReport(
             pending.set(key, bounded);
             sharedValue = true;
           }
-          const body = await observeWorkerReportRead("worker_report_restore", () => {
+          const { body, decoded } = await observeWorkerReportRead("worker_report_restore", () => {
             checkDeadline();
-            const reading = reportReadSignal.run(identity.signal, () =>
-              active.reader.read(identity, workerReportDeliveryReadDatabase(db), { deadlineAtMs }));
+            const reading = readWithWorkerDecode(identity, () => reportReadSignal.run(identity.signal, () =>
+              active.reader.read(identity, workerReportDeliveryReadDatabase(db), { deadlineAtMs })));
             if (active.reader.join) {
               const joined = active.reader.join(identity.signal);
               delivery.joins.add(joined);
@@ -826,7 +829,7 @@ async function materializeProgressiveReport(
           });
           checkDeadline();
           report = await observeWorkerReportRead("worker_report_verify", () =>
-            verifyRestored(body, identity, owner, sharedValue));
+            verifyRestored(body, identity, owner, sharedValue, decoded));
         }
       }
       checkDeadline();
@@ -886,8 +889,8 @@ async function materializeProgressiveReport(
     const identity = Object.freeze({ ...storedIdentity, signal });
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-        const body = await Promise.race([
-        active.reader.read(identity, db),
+      const { body, decoded } = await Promise.race([
+        readWithWorkerDecode(identity, () => active.reader.read(identity, db)),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             reject(archiveReadTimeout(identity, String(stored.archive_bundle_id)));
@@ -896,7 +899,7 @@ async function materializeProgressiveReport(
         }),
       ]);
       signal.throwIfAborted();
-      return verifyRestored(body, identity);
+      return verifyRestored(body, identity, preparedOwner, Boolean(scoped), decoded);
     } finally {
       clearTimeout(timer);
       controller.abort();

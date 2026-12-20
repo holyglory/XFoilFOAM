@@ -1762,6 +1762,9 @@ async function withDiagnosticReplayFixture(
   }, { runningDiagnostics: true, pendingCount: 1, diagnosticFailureKind: history.failureKind });
 }
 
+// Real database replay matrices need time for every refusal and rollback.
+const DIAGNOSTIC_REPLAY_TEST_TIMEOUT_MS = 30_000;
+
 it.each(diagnosticReplayHistories)(
   "previews and signature-fences one exact stopped v2 $failureKind diagnostic without minting custody or credit",
   async history => {
@@ -1817,6 +1820,7 @@ it.each(diagnosticReplayHistories)(
         .toMatchObject([{ result_attempt_id: point.resultAttemptId, point_content_signature: point.pointContentSignature }]);
     });
   },
+  DIAGNOSTIC_REPLAY_TEST_TIMEOUT_MS,
 );
 
 it.each(diagnosticReplayHistories)(
@@ -1871,6 +1875,7 @@ it.each(diagnosticReplayHistories)(
       expect(fetcher).toHaveBeenCalledOnce();
     });
   },
+  DIAGNOSTIC_REPLAY_TEST_TIMEOUT_MS,
 );
 
 it("refuses untrusted diagnostic replay selections and receipt pins before changing any retained row", async () => {
@@ -1928,7 +1933,7 @@ it("refuses untrusted diagnostic replay selections and receipt pins before chang
       }
     }
   });
-});
+}, DIAGNOSTIC_REPLAY_TEST_TIMEOUT_MS);
 
 it("refuses diagnostic owner, alias, attempt, signature and import-conflict drift without changing any retained row", async () => {
   await withDiagnosticReplayFixture(diagnosticReplayHistories[0], async ({ connection, input, otherDiagnostic, importConflictId }) => {
@@ -1997,7 +2002,7 @@ it("refuses diagnostic owner, alias, attempt, signature and import-conflict drif
       }
     }
   });
-});
+}, DIAGNOSTIC_REPLAY_TEST_TIMEOUT_MS);
 
 it.each(["status engine", "result engine", "mesh version", "associated omission", "physical speed", "running final"] as const)(
   "rejects a correctly signed diagnostic history with changed %s instead of trusting the operator's pins",
@@ -2027,6 +2032,7 @@ it.each(["status engine", "result engine", "mesh version", "associated omission"
       expect(await diagnosticReplaySnapshot(connection)).toEqual(before);
     });
   },
+  DIAGNOSTIC_REPLAY_TEST_TIMEOUT_MS,
 );
 
 it("refuses a newly associated final alias after inspection and any changed retained original receipt", async () => {
@@ -2087,7 +2093,7 @@ it("refuses a newly associated final alias after inspection and any changed reta
       }
     }
   });
-});
+}, DIAGNOSTIC_REPLAY_TEST_TIMEOUT_MS);
 
 it("defers pending diagnostic delivery until stop acknowledgement without blocking physical points", async () => {
   await withFixture(async ({ connection, input, receipt, stopProof }) => {

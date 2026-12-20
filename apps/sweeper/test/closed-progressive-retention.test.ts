@@ -36,7 +36,9 @@ import {
   registeredMediaIds,
   reverifyClosedWorkingFileRead,
   stripClosedProgressiveJobs,
+  withClosedProgressiveArchiveAdmissionRetry,
 } from "../src/closed-progressive-retention";
+import { ArchiveAdmissionBusy } from "../src/registered-retention-owner";
 import {
   knownTerminalRankForeignOwner,
   normalizedTerminalRankIndexExpression,
@@ -852,7 +854,47 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     await expect(finish(planned.plan)).rejects.toThrow(/settled/);
     await connection.db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=now() WHERE sim_job_id=${future}::uuid`);
     expect(await readFile(rankFile,"utf8")).toBe("rank-local field");
-    expect(await finish(planned.plan)).toEqual({...planned,status:"removed"});
+    // The verified native process keeps the file locks throughout. Another
+    // database session can write before and after the atomic rename, even
+    // when the process has not finished deleting the detached directory.
+    const observer = open();
+    const beforePython = process.env.AIRFOILFOAM_RETENTION_PYTHON;
+    const observerScript = join(rootPath,"apps/sweeper/test-support/observe-retirement-fence.py");
+    const wrapper = join(volume,"observe-peer");
+    const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
+    await writeFile(wrapper, `#!/bin/sh
+case "$3" in
+  *airfoilfoam.worker_retirement*) exec ${quote(python)} -IB ${quote(observerScript)} "$@" ;;
+  *) exec ${quote(python)} "$@" ;;
+esac
+`, {mode:0o700});
+    process.env.AIRFOILFOAM_RETENTION_PYTHON = wrapper;
+    const applied = finish(planned.plan);
+    const ended = applied.then(() => { throw Error("peer finished before lock probe"); });
+    const phases = ["verified","detaching","unlinking"];
+    try {
+      for (const phase of phases) {
+        const marker = join(volume,phase);
+        const until = Date.now()+60_000;
+        while (!existsSync(marker)) {
+          if (Date.now() > until) throw Error("retirement peer missed " + phase);
+          await Promise.race([ended, new Promise(resolve => setTimeout(resolve,25))]);
+        }
+        const witness = await observer.db.execute(sql`SELECT id FROM sim_jobs
+          WHERE id=${future}::uuid FOR UPDATE SKIP LOCKED`);
+        expect(witness.length,phase).toBe(phase === "detaching" ? 0 : 1);
+        expect(existsSync(directory)).toBe(phase !== "unlinking");
+        expect(existsSync(join(registration,".retiring"))).toBe(phase === "unlinking");
+        await writeFile(marker+".continue","");
+      }
+      expect(await applied).toEqual({...planned,status:"removed"});
+    } finally {
+      if (beforePython === undefined) delete process.env.AIRFOILFOAM_RETENTION_PYTHON;
+      else process.env.AIRFOILFOAM_RETENTION_PYTHON = beforePython;
+      for (const phase of phases) await writeFile(join(volume,phase+".continue"),"");
+      await ended.catch(() => {});
+      await observer.sql.end();
+    }
     expect(existsSync(directory)).toBe(false);
     expect(existsSync(join(registration,".retiring"))).toBe(false);
     expect(existsSync(join(registration,".retirement-intent"))).toBe(false);
@@ -1184,6 +1226,154 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
         // queued proof spends no archive download of its own.
         expect(archiveReads).toBe(before+4);
         expect(existsSync(join(volume,"jobs",id))).toBe(false);
+        expect(await report()).toMatchObject({workerRetirement:{state:"removed",queueLane:"new"}});
+        // Include the unread fixture's real attempt in the conservation proof.
+        const queuedScience = await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`);
+
+        // Continue this real registration/native-retirement journey with the
+        // observed queue shape. These candidates deliberately lack scientific
+        // custody: selection must rotate, but the normal gate must retain them.
+        // A bounded transfer's next ready turn is represented only by its
+        // existing durable retry metadata, never by new files or weaker proof.
+        const fresh = Array.from({length:2039},() => randomUUID());
+        const recovery = randomUUID(), preparation = [randomUUID(),randomUUID()], failures =
+          Array.from({length:5},() => randomUUID()), deferred = randomUUID();
+        const candidates = [...fresh,recovery,...preparation,...failures,deferred];
+        const indexedReport = {closedProgressiveFiles:original.closedProgressiveFiles,
+          closedWorkingFileRead:registered.closedWorkingFileRead};
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,engine_job_id,request_payload,"ingestedAt",strip_report)
+          SELECT candidate::uuid,'cancelled','completed',candidate,${JSON.stringify(request)}::jsonb,
+            clock_timestamp(),${JSON.stringify(indexedReport)}::jsonb
+          FROM jsonb_array_elements_text(${JSON.stringify(candidates)}::jsonb) rows(candidate)`);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+          '{closedProgressiveFiles,bytes}',to_jsonb(40000000000::bigint-ordinality))
+          FROM jsonb_array_elements_text(${JSON.stringify(fresh)}::jsonb) WITH ORDINALITY rows(candidate,ordinality)
+          WHERE id=candidate::uuid`);
+        for (const [index,job] of failures.entries()) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object(
+            'workerRetirementRetry',jsonb_build_object('reason',${index===3 ? "bounded frame image transfer" : "timeout"}::text,
+              'queueLane','retry','progressFiles',0,'progressBytes',0,
+              'attemptedAt',clock_timestamp()-(${10-index}::int*interval '1 day'),
+              'after',clock_timestamp()-interval '1 second')) WHERE id=${job}`);
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveFiles,bytes}',
+            to_jsonb(${index===4 ? 41000000000 : (index+1)*1000000000}::bigint)) WHERE id=${job}`);
+        }
+        // Existing retry records need no new marker to earn a progress turn.
+        for (const [index,job] of preparation.entries())
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object(
+            'workerRetirementRetry',jsonb_build_object('reason',${index ? "bounded frame image transfer" : "bounded original media transfer"}::text,
+              'progressFiles',8,'progressBytes',1024,
+              'attemptedAt',clock_timestamp()-(${5-index}::int*interval '1 day'),
+              'after',clock_timestamp()-interval '1 second')) WHERE id=${job}`);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object('workerRetirement',
+          jsonb_build_object('state','authorized','plan',${sha("recovery-first")}::text,'queueLane','new',
+            'authorizedAt',clock_timestamp()-interval '2 days')) WHERE id=${recovery}`);
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object('workerRetirementRetry',
+          jsonb_build_object('reason','bounded original media transfer','progressFiles',0,'progressBytes',0,
+            'queueLane','retry','attemptedAt',clock_timestamp()-interval '1 day',
+            'after',clock_timestamp()+interval '1 hour')) WHERE id=${deferred}`);
+
+        const selected: string[] = [], dialect = new PgDialect();
+        let selectorStatement = "";
+        const observeQueue = new Proxy(db,{get(target,key) {
+          if (key!=="transaction") return Reflect.get(target,key);
+          return (fn: Parameters<DB["transaction"]>[0]) => target.transaction(tx => fn(new Proxy(tx,{get(connection,prop) {
+            if (prop!=="execute") return Reflect.get(connection,prop);
+            return async (query: Parameters<DB["execute"]>[0]) => {
+              const statement = typeof query==="string" ? query : dialect.sqlToQuery(query.getSQL()).sql;
+              const rows = await connection.execute(query);
+              if (statement.startsWith("WITH queued AS MATERIALIZED")) {
+                expect(statement.match(/FROM sim_jobs\b/g)).toHaveLength(1);
+                selectorStatement = statement;
+                if (rows[0]) selected.push(String(rows[0].id));
+              }
+              return rows;
+            };
+          }})));
+        }});
+        const dispatch = async (expected: string) => {
+          const count = selected.length;
+          expect(await retireNextWorkerJob(observeQueue,AbortSignal.timeout(150_000),volume)).toBeNull();
+          expect(selected.slice(count)).toEqual([expected]);
+          const [row] = await db.execute(sql`SELECT strip_report->'workerRetirementRetry' AS retry FROM sim_jobs WHERE id=${expected}`);
+          expect(row!.retry).toMatchObject({queueLane:expect.stringMatching(/^(new|preparation|retry)$/)});
+          return row!.retry as {queueLane:string};
+        };
+        expect((await dispatch(recovery)).queueLane).toBe("new");
+        for (let turn=0;turn<5;turn++) {
+          const progress = preparation[turn%2]!;
+          expect((await dispatch(progress)).queueLane).toBe("preparation");
+          // A later bounded wave is due; preserve its actual last-selection
+          // timestamp so fairness is obtained from the database, not memory.
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{workerRetirementRetry}',
+            strip_report->'workerRetirementRetry' || jsonb_build_object('reason',${turn%2 ? "bounded frame image transfer" : "bounded original media transfer"}::text,
+              'progressFiles',8,'progressBytes',1024,'after',clock_timestamp()-interval '1 second')) WHERE id=${progress}`);
+          expect((await dispatch(failures[turn]!)).queueLane).toBe("retry");
+          // Even if a failure becomes due immediately, its new timestamp must
+          // move it behind older failures, including the 41-GB timeout.
+          await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{workerRetirementRetry,after}',
+            to_jsonb((clock_timestamp()-interval '1 second')::text)) WHERE id=${failures[turn]!}`);
+          expect((await dispatch(fresh[turn]!)).queueLane).toBe("new");
+        }
+        expect(selected).not.toContain(deferred);
+        expect(archiveReads).toBe(before+4);
+
+        // Compare the actual selector's unchanged eligibility predicate before
+        // and after the index/detoast fence, including SQL/JSON null, scalar,
+        // array, unknown and malformed nested input. None is sent to removal.
+        const malformed = [undefined,null,false,true,0,"closedWorkingFileRead","processorRegistered",[],
+          ["closedWorkingFileRead","processorRegistered","remoteProgressiveExecution"],[request,indexedReport],{}];
+        const requestVariants = [
+          ...malformed.map(value => ({value,eligible:false})),
+          {value:request,eligible:true},
+          {value:{...(request as Record<string,unknown>),unknown:{nested:[null,"future"]}},eligible:true},
+          {value:{remoteSolver:true,remoteProgressiveExecution:null},eligible:true},
+          {value:{remoteSolver:"true",remoteProgressiveExecution:[]},eligible:true},
+          {value:{remoteSolver:false,remoteProgressiveExecution:{}},eligible:false},
+          {value:{remoteSolver:[true],remoteProgressiveExecution:{}},eligible:false},
+          {value:{remoteSolver:true},eligible:false},
+        ];
+        const withoutRead = {...indexedReport} as Record<string,unknown>;
+        delete withoutRead.closedWorkingFileRead;
+        const reportVariants = [
+          ...malformed.map(value => ({value,eligible:false})),
+          {value:indexedReport,eligible:true},
+          {value:{...indexedReport,unknown:{nested:[null,"future"]}},eligible:true},
+          {value:{...indexedReport,closedWorkingFileRead:null},eligible:true},
+          {value:{...withoutRead,closedProcessorFileRead:{},processorRegistered:true},eligible:false},
+          {value:{...indexedReport,closedProgressiveFiles:[]},eligible:false},
+          {value:{...indexedReport,closedProgressiveFiles:{...original.closedProgressiveFiles,complete:1}},eligible:false},
+          {value:{...indexedReport,closedProgressiveFiles:{...original.closedProgressiveFiles,
+            automaticVerification:{state:"unknown"}}},eligible:false},
+        ];
+        const semanticCases = requestVariants.flatMap(req => reportVariants.map(rep => ({id:randomUUID(),
+          request:req.value,report:rep.value,eligible:req.eligible && rep.eligible})));
+        await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,engine_job_id,request_payload,"ingestedAt",strip_report)
+          SELECT (v->>'id')::uuid,'cancelled','completed',v->>'id',v->'request',clock_timestamp(),v->'report'
+          FROM jsonb_array_elements(${JSON.stringify(semanticCases)}::jsonb) rows(v)`);
+        const endOfQueue = selectorStatement.indexOf("), classified AS MATERIALIZED");
+        expect(endOfQueue).toBeGreaterThan(0);
+        const fencedQuery = selectorStatement.slice(0,endOfQueue+1)+" SELECT * FROM queued ORDER BY id";
+        expect(fencedQuery).not.toMatch(/\$\d+/);
+        const fencedSource = fencedQuery.match(/FROM \(SELECT id,status,engine_state[\s\S]*?OFFSET 0\) j/)?.[0];
+        expect(fencedSource).toContain("request_payload || '{}'::jsonb AS request_payload");
+        expect(fencedSource).toContain("strip_report || '{}'::jsonb AS strip_report");
+        const originalQuery = fencedQuery.replace(fencedSource!,"FROM sim_jobs j");
+        const fencedRows = await db.execute(sql.raw(fencedQuery));
+        expect(fencedRows).toEqual(await db.execute(sql.raw(originalQuery)));
+        const semanticIds = new Set(semanticCases.map(v => v.id));
+        expect(fencedRows.filter(v => semanticIds.has(String(v.id))).map(v => String(v.id)).sort())
+          .toEqual(semanticCases.filter(v => v.eligible).map(v => v.id).sort());
+        // Bad numeric proof on an otherwise eligible row must still fail closed.
+        const malformedProof = semanticCases.find(v => v.eligible)!;
+        await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,
+          '{closedProgressiveFiles,bytes}',to_jsonb('malformed'::text)) WHERE id=${malformedProof.id}::uuid`);
+        await expect(db.execute(sql.raw(fencedQuery))).rejects.toMatchObject({code:"22P02"});
+        await expect(db.execute(sql.raw(originalQuery))).rejects.toMatchObject({code:"22P02"});
+        expect(await db.execute(sql`SELECT * FROM result_attempts ORDER BY id`)).toEqual(queuedScience);
+        expect((await db.execute(sql`SELECT count(*)::int AS count FROM sim_jobs
+          WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text(${JSON.stringify(candidates)}::jsonb))
+            AND strip_report#>>'{workerRetirement,state}'='removed'`))[0]!.count).toBe(0);
       } else {
         // An empty legacy media proof does not grant historical retirement.
         expect(await retireNextWorkerJob(db,AbortSignal.timeout(150_000),volume)).toBeNull();
@@ -1514,7 +1704,10 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
           sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${p.attempt},${`jobs/${job}/${image.path}`},
           'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${p.remote.manifestSha256},${scale})`);
     }
-    const opts = {volume,timeoutMs:10000,signal:AbortSignal.timeout(180000)};
+    // Each invocation is a separate operator call. A deliberate failure or
+    // earlier transfer wave must not consume the next call's abort signal.
+    // The test itself still has its own wall-clock deadline.
+    const opts = {volume,timeoutMs:10000,get signal() { return AbortSignal.timeout(180000); }};
     const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
     const original = await snapshot();
     for (const [bad,restore] of [
@@ -4843,6 +5036,84 @@ it("lets a delayed archive response finish inside the proof deadline and restore
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 15_000);
+
+it("retries only pre-body closed archive admission with the exact retry-after and preserves the stream", async () => {
+  const controller = new AbortController();
+  const body = new ReadableStream<Uint8Array>();
+  let opens = 0;
+  const waits: Array<{ retryAfterMs: number; signal: AbortSignal }> = [];
+  const opened = await withClosedProgressiveArchiveAdmissionRetry(
+    async () => {
+      opens += 1;
+      if (opens === 1) throw new ArchiveAdmissionBusy(2300);
+      if (opens === 2) throw new ArchiveAdmissionBusy(4700);
+      return body;
+    },
+    controller.signal,
+    async (retryAfterMs, signal) => {
+      waits.push({ retryAfterMs, signal });
+      signal.throwIfAborted();
+    },
+  );
+  expect(opened).toBe(body);
+  expect(opens).toBe(3);
+  expect(waits.map(wait => wait.retryAfterMs)).toEqual([2300, 4700]);
+  expect(waits.every(wait => wait.signal === controller.signal)).toBe(true);
+});
+
+it("does not retry other errors, retries at most three passes, and honors abort during admission backoff", async () => {
+  const signal = new AbortController().signal;
+  const permanent = new Error("archive transport failed");
+  let opens = 0;
+  const waits: number[] = [];
+  await expect(
+    withClosedProgressiveArchiveAdmissionRetry(
+      async () => {
+        opens += 1;
+        throw permanent;
+      },
+      signal,
+      async retryAfterMs => {
+        waits.push(retryAfterMs);
+      },
+    ),
+  ).rejects.toBe(permanent);
+  expect(opens).toBe(1);
+  expect(waits).toEqual([]);
+
+  opens = 0;
+  await expect(
+    withClosedProgressiveArchiveAdmissionRetry(
+      async () => {
+        opens += 1;
+        throw new ArchiveAdmissionBusy(1900);
+      },
+      signal,
+      async retryAfterMs => {
+        waits.push(retryAfterMs);
+      },
+    ),
+  ).rejects.toBeInstanceOf(ArchiveAdmissionBusy);
+  expect(opens).toBe(3);
+  expect(waits).toEqual([1900, 1900]);
+
+  const controller = new AbortController();
+  opens = 0;
+  await expect(
+    withClosedProgressiveArchiveAdmissionRetry(
+      async () => {
+        opens += 1;
+        throw new ArchiveAdmissionBusy(9000);
+      },
+      controller.signal,
+      async (_retryAfterMs, waitSignal) => {
+        controller.abort();
+        waitSignal.throwIfAborted();
+      },
+    ),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(opens).toBe(1);
+});
 
 // Separate connections are essential here: intent and the one-use apply fence
 // must really commit before the guarded native callback is allowed to run.

@@ -3198,6 +3198,63 @@ export interface CampaignReconcileResult {
   orphanedPendingDeleted: number;
 }
 
+// A progressive campaign can keep the original demand grid untouched while
+// results accumulate under its separate execution revisions. In that case
+// the legacy projection is exactly one requested count per key and zeros
+// elsewhere. Verify the entire set in one snapshot before skipping writes.
+// Any result on a referenced revision could also be a correction root.
+// With competing campaigns always refresh timestamps for oldest-first rotation.
+async function legacyProgressUnchanged(db: DB, campaignId: string): Promise<boolean> {
+  const [proof] = await db.execute(sql`
+    WITH owned AS MATERIALIZED (
+      SELECT c.id
+      FROM sim_campaigns c
+      WHERE c.id = ${campaignId} AND c.status = 'active'
+        AND EXISTS (
+          SELECT 1 FROM progressive_generations g
+          JOIN calculation_epochs e ON e.id = g.epoch_id AND e.current
+          WHERE g.campaign_id = c.id AND g.plan_revision_id = c.current_plan_revision_id
+            AND g.status <> 'cancelled'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM sim_campaigns other
+          WHERE other.id <> c.id AND other.status IN ('active', 'paused', 'attention', 'completed')
+        )
+    ), grouped AS MATERIALIZED (
+      SELECT p.condition_id, p.airfoil_id, p.revision_id, COUNT(*) AS requested,
+        BOOL_AND(p.state = 'requested' AND p.result_id IS NULL
+          AND p.result_attempt_id IS NULL AND p.derived_by_symmetry IS FALSE) AS untouched
+      FROM sim_campaign_points p JOIN owned ON owned.id = p.campaign_id
+      GROUP BY p.condition_id, p.airfoil_id, p.revision_id
+    ), revisions AS MATERIALIZED (
+      SELECT DISTINCT revision_id FROM grouped
+    )
+    SELECT EXISTS (SELECT 1 FROM grouped)
+      AND NOT EXISTS (SELECT 1 FROM grouped WHERE untouched IS NOT TRUE OR revision_id IS NULL)
+      AND NOT EXISTS (
+        SELECT 1 FROM results r JOIN revisions ON revisions.revision_id = r.simulation_preset_revision_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM sim_precalc_obligations o JOIN revisions ON revisions.revision_id = o.revision_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM (
+          SELECT condition_id, airfoil_id, SUM(requested) AS requested
+          FROM grouped GROUP BY condition_id, airfoil_id
+        ) expected
+        FULL JOIN (
+          SELECT * FROM sim_campaign_progress WHERE campaign_id = ${campaignId}
+        ) saved USING (condition_id, airfoil_id)
+        WHERE expected.requested IS DISTINCT FROM saved.requested
+          OR (saved.solved, saved.failed, saved.running, saved.superseded, saved.derived,
+              saved.rejected, saved.blocked, saved.precalc_mesh_repairing, saved.blocked_mesh_quality,
+              saved.blocked_precalc_exhausted, saved.blocked_engine_submit, saved.blocked_other)
+            IS DISTINCT FROM (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+      ) AS unchanged
+  `);
+  return proof?.unchanged === true;
+}
+
 export async function reconcileCampaigns(
   db: DB,
 ): Promise<CampaignReconcileResult> {
@@ -3215,20 +3272,22 @@ export async function reconcileCampaigns(
   const campaignId = target?.id ?? null;
 
   if (campaignId) {
-    // Full counter recompute for this campaign + drop counter rows whose
-    // points disappeared entirely. Set-based and scoped by campaign_id: a
-    // large campaign has 10^4-10^5 (condition, airfoil) keys, and enumerating
-    // them as SQL tuples overflows both the JS stack (template flattening)
-    // and postgres's 65,534-parameter cap.
-    await recomputeProgressForCampaign(db, campaignId);
-    await db.execute(sql`
-      DELETE FROM sim_campaign_progress pr
-      WHERE pr.campaign_id = ${campaignId}
-        AND NOT EXISTS (
-          SELECT 1 FROM sim_campaign_points p
-          WHERE p.campaign_id = pr.campaign_id AND p.condition_id = pr.condition_id AND p.airfoil_id = pr.airfoil_id
-        )
-    `);
+    if (!(await legacyProgressUnchanged(db, campaignId))) {
+      // Full counter recompute for this campaign + drop counter rows whose
+      // points disappeared entirely. Set-based and scoped by campaign_id: a
+      // large campaign has 10^4-10^5 (condition, airfoil) keys, and enumerating
+      // them as SQL tuples overflows both the JS stack (template flattening)
+      // and postgres's 65,534-parameter cap.
+      await recomputeProgressForCampaign(db, campaignId);
+      await db.execute(sql`
+        DELETE FROM sim_campaign_progress pr
+        WHERE pr.campaign_id = ${campaignId}
+          AND NOT EXISTS (
+            SELECT 1 FROM sim_campaign_points p
+            WHERE p.campaign_id = pr.campaign_id AND p.condition_id = pr.condition_id AND p.airfoil_id = pr.airfoil_id
+          )
+      `);
+    }
     await probeCampaignCompletion(db, campaignId);
   }
 

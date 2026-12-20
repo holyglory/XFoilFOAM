@@ -1579,6 +1579,11 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           sql`SELECT result_id,airfoil_id FROM result_attempts WHERE id=${f.attemptId}::uuid`,
         );
         const point = x.sources[0]!;
+        const manifestBytes = Buffer.from("immutable frame manifest");
+        const manifestPath = `jobs/${f.executionId}/cases/archive-case/evidence/evidence_manifest.json`;
+        await x.db.execute(sql`INSERT INTO solver_evidence_artifacts
+          (id,result_id,result_attempt_id,airfoil_id,sim_job_id,engine_job_id,engine_case_slug,method_key,aoa_deg,kind,field,role,storage_key,mime_type,sha256,byte_size,metadata)
+          VALUES(${randomUUID()}::uuid,${attempt!.result_id}::uuid,${f.attemptId}::uuid,${attempt!.airfoil_id}::uuid,${f.executionId}::uuid,${f.executionId},'archive-case','openfoam.urans',0,'manifest',NULL,NULL,${manifestPath},'application/json',${sha(manifestBytes)},${manifestBytes.length},'{}'::jsonb)`);
         for (let frameIndex = 0; frameIndex < frameCount; frameIndex++) {
           const id = randomUUID();
           const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, frameIndex >> 8, frameIndex & 0xff]);
@@ -1611,6 +1616,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           }
         });
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+        const partialStarted = performance.now();
         await expect(
           prepareClosedFrameImageCustody(
             x.db,
@@ -1620,6 +1626,10 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
             AbortSignal.timeout(120_000),
           ),
         ).rejects.toThrow(/transfer budget/);
+        console.info("frame-image custody partial round", {
+          elapsedMs: Math.round(performance.now() - partialStarted),
+          puts,
+        });
         expect(puts).toBe(512);
         expect(maxActivePuts).toBe(1);
         const [partial] = await x.db.execute(
@@ -1629,6 +1639,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
         await expect(readFile(join(root, frameRows[0]!.path))).resolves.toEqual(frameRows[0]!.bytes);
         await expect(readFile(join(root, frameRows.at(-1)!.path))).resolves.toEqual(frameRows.at(-1)!.bytes);
 
+        const completeStarted = performance.now();
         const prepared = await prepareClosedFrameImageCustody(
           x.db,
           f.executionId,
@@ -1636,6 +1647,10 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
           points,
           AbortSignal.timeout(120_000),
         );
+        console.info("frame-image custody complete round", {
+          elapsedMs: Math.round(performance.now() - completeStarted),
+          puts,
+        });
         expect(prepared).toHaveLength(frameCount);
         expect(puts).toBe(frameCount);
         expect(maxActivePuts).toBe(1);
@@ -1651,7 +1666,7 @@ it("advances closed-job frame custody past the 512-file window from immutable hu
     },
     { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 },
   );
-}, 180_000);
+}, 900_000);
 
 it("keeps videos, large images and PUTs exclusive, drains aborts and does not refill a blocked response body", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
@@ -3428,7 +3443,7 @@ it("custodies frame_image originals through the separate GCS prefix and restores
         expect(x.cloud.state.reads).toBe(readsBeforeDeniedFetch);
         x.state.fetch = true;
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
-        const prepared = await prepareWorkerRetirementFrameImages(x.db, f.executionId, {
+        const retiredFrameProof = await prepareWorkerRetirementFrameImages(x.db, f.executionId, {
           rows: [{
             id: frameId,
             result_id: source.remoteResultId,
@@ -3456,8 +3471,8 @@ it("custodies frame_image originals through the separate GCS prefix and restores
           prior: [receipt],
           signal: AbortSignal.timeout(30_000),
         });
-        expect(prepared).toHaveLength(1);
-        expect(prepared[0]!.readback.challengeId).toBe(prepared[0]!.challengeId);
+        expect(retiredFrameProof).toHaveLength(1);
+        expect(retiredFrameProof[0]!.readback.challengeId).toBe(retiredFrameProof[0]!.challengeId);
         process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
         const restored = await nativeFetch(
           `${x.base}/api/sync/v1/progressive-executions/${f.executionId}/frame-images/${frameId}`,

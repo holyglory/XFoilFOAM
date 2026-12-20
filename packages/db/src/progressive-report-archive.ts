@@ -604,6 +604,41 @@ export async function visitProgressiveReportArchive(
 
 export class WorkerReportMemberMismatch extends Error {}
 
+// Each read gets a new frozen catalog pin, even on a retry of the same
+// sequence. Only the signed decoder below can populate its private slot.
+// No parsed value is cached across reads or exposed to the visitor.
+interface WorkerDecodeSlot {
+  pin: ProgressiveReportArchiveReadIdentity;
+  verified?: { text: string; report: ReportJson };
+}
+const activeWorkerDecodes = new WeakMap<ProgressiveReportArchiveStoredIdentity, WorkerDecodeSlot>();
+
+/**
+ * Avoid parsing and signing a large native worker report twice in one read.
+ * A different pin, a copied pin in a subprocess, an unrelated adapter or even
+ * one changed character takes the normal independent verification path.
+ */
+export async function readWithWorkerDecode(
+  pin: ProgressiveReportArchiveReadIdentity,
+  read: () => Promise<string>,
+): Promise<{ body: string; decoded?: () => unknown }> {
+  if (pin.sourceKind !== "worker" || pin.memberKind !== "report" ||
+      pin.archiveFormat !== "jsonl" || !Object.isFrozen(pin) || activeWorkerDecodes.has(pin))
+    return { body: await read() };
+  const slot: WorkerDecodeSlot = { pin };
+  activeWorkerDecodes.set(pin, slot);
+  try {
+    const body = await read();
+    const match = slot.verified;
+    if (!match || match.text !== body) return { body };
+    // The domain view is fresh and preserves overflow tokens. Its numbers
+    // never participate in the archive or content-signature comparison.
+    return { body, decoded: () => reportValidationValue(match.report) };
+  } finally {
+    activeWorkerDecodes.delete(pin);
+  }
+}
+
 /** Scope and sign every reconstructed envelope. Only the immutable text is
  * exposed to callers. The decoder reuses a parsed result solely when the delta
  * copies its entire validated token; even then each hash receives all its bytes. */
@@ -640,6 +675,8 @@ export async function visitVerifiedSignedReportArchive(
   signal?: AbortSignal,
 ): Promise<void> {
   let previous: { result: ReportJson; bytes: Buffer } | undefined;
+  const slot = sourceKind === "worker" ? activeWorkerDecodes.get(identity) : undefined;
+  let match: WorkerDecodeSlot["verified"];
   await consumeBundle(
     source,
     identity,
@@ -678,12 +715,19 @@ export async function visitVerifiedSignedReportArchive(
         throw new WorkerReportMemberMismatch(
           "Worker report archive member failed content verification",
         );
+      if (slot && entry.kind === slot.pin.memberKind && entry.executionId === slot.pin.executionId &&
+          entry.sequence === slot.pin.sequence && entry.contentSignature === slot.pin.signature)
+        match = { text: entry.reportText, report };
       return visit(entry);
     },
     limits,
     signal,
     true,
   );
+  // A corrupt tail, a failed visitor, cancellation or a wrong member count
+  // must never leave a reusable value, even if the wanted member came first.
+  if (slot && match && !signal?.aborted && activeWorkerDecodes.get(identity) === slot)
+    slot.verified = match;
 }
 
 export async function readProgressiveReportArchiveBundle(

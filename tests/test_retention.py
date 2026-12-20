@@ -1625,53 +1625,6 @@ def test_api_running_guard_and_delete_status_codes(tmp_path):
     assert client.delete("/jobs/retention-api-missing").status_code == 404
 
 
-def test_progressive_root_discard_requires_terminal_receipts_and_removes_only_known_state(tmp_path):
-    from airfoilfoam.automatic_retention import discard_progressive_root, inode
-
-    job = "12345678-1234-1234-1234-123456789012"
-    root = tmp_path / "jobs" / job
-    _write_json(root / "request.json", {"execution_id": job})
-    _write_json(root / "status.json", {
-        "job_id": job, "state": "completed", "phase": "completed",
-        "active_pids": [], "active_solver": None, "cpu_tokens_held": 0,
-    })
-    _write(root / ".execute.lock", b"")
-    _write(root / ".publication.lock", b"")
-    _write(root / "result.json", b'{"job_id":"12345678-1234-1234-1234-123456789012"}')
-    _write_json(root / "closed_progressive_duplicate_files.intent.json", {
-        "job_id": job, "plan": "a" * 64, "files": [], "bytes": 0,
-    })
-    _write_json(root / "closed_progressive_duplicate_files.complete.json", {
-        "job_id": job, "plan": "a" * 64, "files": 0, "bytes": 0,
-    })
-    _write_json(root / "cases/c1/evidence/evidence_manifest.json", {"files": []})
-    owner = {"jobs": inode(root.parent), "job": inode(root), "lock": inode(root / ".execute.lock")}
-
-    result = discard_progressive_root(root, {"plan": "a" * 64, "owner": owner})
-    assert result["state"] == "removed"
-    assert result["files"] == 8
-    assert not root.exists()
-
-    blocked = tmp_path / "jobs" / "blocked"
-    _write_json(blocked / "request.json", {"execution_id": "blocked"})
-    _write_json(blocked / "status.json", {
-        "job_id": "blocked", "state": "completed", "phase": "completed",
-        "active_pids": [], "active_solver": None, "cpu_tokens_held": 0,
-    })
-    _write(blocked / ".execute.lock", b"")
-    _write_json(blocked / "closed_progressive_duplicate_files.intent.json", {
-        "job_id": "blocked", "plan": "b" * 64,
-    })
-    _write_json(blocked / "closed_progressive_duplicate_files.complete.json", {
-        "job_id": "blocked", "plan": "b" * 64, "files": 0, "bytes": 0,
-    })
-    _write(blocked / "cases/c1/a0/unclassified.log", b"keep me")
-    blocked_owner = {"jobs": inode(blocked.parent), "job": inode(blocked), "lock": inode(blocked / ".execute.lock")}
-    with pytest.raises(JobRetentionRefused, match="unaccounted progressive case file"):
-        discard_progressive_root(blocked, {"plan": "b" * 64, "owner": blocked_owner})
-    assert (blocked / "cases/c1/a0/unclassified.log").is_file()
-
-
 @pytest.mark.parametrize("first_import", [
     "automatic_retention", "closed_progressive_retention", "working_file_recovery", "working_file_restore",
     "worker_retirement", "legacy_closed_rans",
@@ -7098,6 +7051,50 @@ def test_worker_retirement_cancelled_partial_holds_incomplete_evidence(worker_re
     assert state.other.read_bytes() == b"another execution"
 
 
+@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True, "selected": True},
+                                                  {"cancelledPartial": 3}], indirect=True)
+@pytest.mark.parametrize("fault", ["lock-refused", "changed-file", "lost-authorization", "lost-commit"])
+def test_worker_retirement_does_not_unlink_before_fence_commit(worker_retirement_job, fault):
+    from contextlib import contextmanager
+
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    planned = state.call()["result"]
+    packet = {**state.packet, **planned, "action": "apply"}
+    detached = state.fence / ".retiring"
+    journal = state.fence / ".retirement-intent"
+
+    @contextmanager
+    def interrupt(plan):
+        assert plan == planned["plan"] and state.root.is_dir()
+        if fault == "lock-refused":
+            raise InterruptedError()
+        if fault == "changed-file":
+            (state.root / "late-file").write_bytes(b"additional evidence")
+        def confirm():
+            assert fault in ("lost-authorization", "lost-commit")
+            if fault == "lost-authorization":
+                raise InterruptedError()
+        yield confirm
+        assert fault == "lost-commit" and not state.root.exists()
+        assert detached.is_dir() and journal.is_file()
+        raise InterruptedError()
+
+    with pytest.raises((InterruptedError, state.retirement.JobRetentionRefused)):
+        state.retirement.retire(state.volume, packet, gate=interrupt)
+    if fault == "lost-commit":
+        assert journal.is_file() and detached.is_dir()
+        assert _retention_snapshot(detached) == before
+        assert state.call({**packet, "action": "recover"})["result"] == {**planned, "status": "removed"}
+        assert not journal.exists() and not detached.exists()
+    else:
+        assert state.root.is_dir() and not detached.exists() and not journal.exists()
+        if fault == "changed-file":
+            assert (state.root / "late-file").read_bytes() == b"additional evidence"
+        else:
+            assert _retention_snapshot(state.root) == before
+
+
 @pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",
     pytest.param({"angle": 0.125, "wireAngle": "0.125"}, id="fractional-angle"),
     pytest.param({"angle": 1e-6, "wireAngle": "0.000001"}, id="decimal-angle"),
@@ -7558,6 +7555,37 @@ def test_cancelled_compare_diagnostic_is_bounded_and_body_free():
     assert "private" not in str(result)
 
 
+def _cancelled_delivered_preservation(module, job, result, assignment, *, count=None):
+    """Pin the exact fixture result bytes for native workspace preservation checks."""
+    if count is None:
+        count = sum(len(polar['attempts']) for polar in result['polars'])
+    report = dict(executionId=job, assignmentSignature=assignment, sequence=3,
+                  solverId=module['N']['SOLVER'], promiseId=job,
+                  status=dict(state=result['state'], completed_cases=count), result=result)
+    text = json.dumps(report, separators=(',', ':'), allow_nan=False)
+    raw = text.encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    pin = dict(sourceKind='remote', sequence=3, contentSignature='c'*64,
+               member=sha, memberSize=len(raw), assignmentSignature=assignment,
+               solverId=module['N']['SOLVER'], promiseId=job, preserveOriginalText=True,
+               archiveIdentity=dict(storedSha256=sha, storedByteSize=len(raw),
+                                    reportSha256=sha, reportByteSize=len(raw)))
+    receipt = {key: pin[key] for key in ('sourceKind', 'archiveIdentity', 'member', 'memberSize',
+                                        'sequence', 'contentSignature')}
+    return dict(pin=pin, cloud=dict(checked=1, bytes=len(raw), reports=[dict(originalText=text)],
+                receipts=[receipt], projections=[dict(sourceKind='remote')]))
+
+
+def _assert_workspace_preservation_hold(module, root, invoke, paths):
+    before = _retention_snapshot(root)
+    with pytest.raises(module['WorkspacePreservationError']) as refused:
+        invoke()
+    diagnostics = refused.value.diagnostics
+    assert diagnostics['kind'] == 'workspace-preservation' and diagnostics['complete'] is True
+    assert set(paths) <= {item['path'] for item in diagnostics['examples']}
+    assert _retention_snapshot(root) == before
+
+
 def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path, monkeypatch):
     import runpy
     m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
@@ -7619,15 +7647,22 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     _write(root / ".execute.lock", b"")
     _write_json(root / "request.json", {"execution_id": job})
     _write_json(root / "status.json", {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 1})
-    mesh = root / "meshes" / "real" / "constant" / "polyMesh"
+    recipe = root / "meshes" / "real" / ("recipe-" + "a" * 64)
+    mesh = recipe / "constant" / "polyMesh"
     _write(mesh / "faces", b"mesh faces")
     case = root / "cases" / "c1"
     constant = case / "constant"
     constant.mkdir(parents=True)
-    (constant / "polyMesh").symlink_to(f"/data/airfoilfoam/jobs/{job}/meshes/real/constant/polyMesh")
+    (constant / "polyMesh").symlink_to(f"/data/airfoilfoam/jobs/{job}/" + mesh.relative_to(root).as_posix())
     evidence = case / "a0/evidence"
+    # Native reclaim already removed the unpacked copy; its exact mesh member
+    # remains declared in the archived manifest and present in the shared mesh.
+    mesh_member = mesh / "faces"
     manifest = _write_json(evidence / "evidence_manifest.json", {
-        "aoaDeg": -2, "methodKey": "openfoam.urans", "files": [], "media": {}})
+        "casePath": f"/data/airfoilfoam/jobs/{job}/cases/c1", "postPath": f"/data/airfoilfoam/jobs/{job}/cases/c1",
+        "aoaDeg": -2, "methodKey": "openfoam.urans", "files": [
+            {"path": "openfoam/constant/polyMesh/faces", "byteSize": mesh_member.stat().st_size,
+             "sha256": hashlib.sha256(mesh_member.read_bytes()).hexdigest()}], "media": {}})
     p = {"manifestSize": manifest.stat().st_size, "manifest": hashlib.sha256(manifest.read_bytes()).hexdigest(),
          "sha": "a" * 64, "size": 475, "hmac": "e" * 64, "receipt": {"version": 1},
          "method": "openfoam.urans", "history": None}
@@ -7647,17 +7682,18 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
                     "byte_size": p["manifestSize"], "kind": "manifest"},
                    {"path": "a0/evidence/engine_evidence.tar.zst", "sha256": p["sha"],
                     "byte_size": p["size"], "kind": "engine_bundle"}]}
-    _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": [
-        {"points": [attempt], "attempts": [attempt]}]})
+    result = {"job_id": job, "state": "cancelled", "polars": [{"points": [attempt], "attempts": [attempt]}]}
+    _write_json(root / "result.json", result)
+    preservation = _cancelled_delivered_preservation(m, job, result, sig)
     args = (tmp_path, job, "cancelled", {("c1", -2): p}, sig, set(), lambda: True)
     def check(apply=False, expected=None):
-        return m["retire"](*args, apply, expected)
+        return m["retire"](*args, apply, expected, preservation=preservation)
     sibling = {"planSha256": "c" * 64, "files": 4, "bytes": 157, "preservedSolver": {}}
     marker = _write_json(root / "closed_progressive_sibling_files.complete.json", {
         "job_id": job, "plan": sibling["planSha256"], "files": 4, "bytes": 157, "preservedSolver": {}})
-    assert m["retire"](*args, False, None, sibling)["plan"]
+    assert m["retire"](*args, False, None, sibling, preservation=preservation)["plan"]
     with pytest.raises(ValueError, match="changed sibling proof"):
-        m["retire"](*args, False, None, dict(sibling, files=5))
+        m["retire"](*args, False, None, dict(sibling, files=5), preservation=preservation)
     marker.unlink()
     # A cancellation during packaging can leave one more local angle than was
     # reported. Exercise the real retention and zstd paths on a separate root.
@@ -7694,23 +7730,28 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
             raise ValueError("unverified interrupted archive") from exc
         return data.stored_sha256, data.stored_size, data.tar_sha256, data.tar_size, count
 
-    def interrupted_check(expected=None):
-        return m["retire"](trial, *args[1:], expected is not None, expected, allow_interrupted=True)
+    def interrupted_check():
+        return m['interrupted_angle'](interrupted_root, {interrupted_root / 'cases/c1/a0/evidence'},
+                                      args[3], json.loads((interrupted_root / 'status.json').read_text()))
 
     with monkeypatch.context() as native:
         native.setitem(m["interrupted_angle"].__globals__, "verify_aborted_bundle", authenticated)
-        with pytest.raises(ValueError, match="local archive"):
-            m["retire"](trial, *args[1:], False, None)
+        # A complete local archive authenticates its bytes, but does not grant
+        # permission to delete the unpublished evidence without retained custody.
+        for allow in (False, True):
+            _assert_workspace_preservation_hold(m, interrupted_root,
+                lambda: m['retire'](trial, *args[1:], False, None, allow_interrupted=allow,
+                                     preservation=preservation), ['cases/c1/a1/evidence/engine_evidence.tar.zst'])
         allowed = interrupted_check()
-        assert allowed["unpublishedCancelledAngle"]["archive"] == record.stored_sha256
+        assert allowed['archive'] == record.stored_sha256
         valid = archive.read_bytes()
         archive.write_bytes(valid[:-12])
         with pytest.raises(ValueError, match="unverified interrupted"):
-            interrupted_check(allowed["plan"])
+            interrupted_check()
         archive.write_bytes(valid)
         member.write_bytes(b"tampered")
         with pytest.raises(ValueError, match="interrupted member bytes"):
-            interrupted_check(allowed["plan"])
+            interrupted_check()
         member.write_bytes(b"pressure")
         extra_field = _write(last / "openfoam/unlisted", b"extra")
         with pytest.raises(ValueError, match="unlisted interrupted member"):
@@ -7721,12 +7762,12 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
             interrupted_check()
         next_angle.unlink()
         assert archive.exists() and member.exists()
-        with pytest.raises(ValueError, match="workspace changed"):
-            interrupted_check(allowed["plan"])
-        approved = interrupted_check()
-        assert interrupted_check(approved["plan"]) == approved
-        assert not interrupted_root.exists()
-        m["confirm_retirement"](trial, job, approved)
+        assert interrupted_check() == allowed
+        _assert_workspace_preservation_hold(m, interrupted_root,
+            lambda: m['retire'](trial, *args[1:], False, None, allow_interrupted=True,
+                                 preservation=preservation), ['cases/c1/a1/evidence/engine_evidence.tar.zst'])
+        assert archive.read_bytes() == valid and member.read_bytes() == b'pressure'
+        assert not (trial / 'submissions' / job / m['JOURNAL']).exists()
     plan = check()
     assert not (root / ".publication.lock").exists()
     original = manifest.read_bytes()
@@ -7735,8 +7776,8 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
         check(True, plan["plan"])
     manifest.write_bytes(original)
     extra = _write(case / "a1/evidence/engine_evidence.tar.zst", b"unpublished")
-    with pytest.raises(ValueError, match="local archive"):
-        check(True, plan["plan"])
+    _assert_workspace_preservation_hold(m, root, lambda: check(True, plan['plan']),
+                                        ['cases/c1/a1/evidence/engine_evidence.tar.zst'])
     assert extra.is_file() and manifest.is_file()
     extra.unlink()
     with pytest.raises(ValueError, match="workspace changed"):
@@ -7796,7 +7837,7 @@ def _cancelled_diagnostic_node(module, value):
     return json.loads(run.stdout)
 
 
-def _cancelled_diagnostic_cloud(module, data, points, mode="present"):
+def _cancelled_diagnostic_cloud(module, data, points, mode="present", *, script_name="CLOUD"):
     import subprocess
 
     fixture = json.dumps({"mode": mode, "bytes": data["bundle"], **data["archiveIdentity"]})
@@ -7826,8 +7867,8 @@ class Storage {
   }
 }
 """.replace("FIXTURE", fixture)
-    source = module["CLOUD"].replace('import {Storage} from "@google-cloud/storage";', transport)
-    assert source != module["CLOUD"]
+    source = module[script_name].replace('import {Storage} from "@google-cloud/storage";', transport)
+    assert source != module[script_name]
     run = subprocess.run(["node", "--import", "tsx", "--input-type=module", "-e", source],
         cwd=Path(__file__).parents[1] / "apps/api", input=json.dumps({data["job"]: points}),
         capture_output=True, text=True, timeout=90)
@@ -8283,9 +8324,9 @@ def test_cancelled_v1_unstaged_middle_receipt_keeps_exact_terminal_copies(
             state = _cancelled_native_workspace(tmp_path,
                 SimpleNamespace(module=m, data=peer["data"], points=points, count=2))
             args = (*state.args[:4], authority, *state.args[5:])
-            plan = m["retire"](*args, False, None)
+            plan = m["retire"](*args, False, None, preservation=state.preservation)
             assert state.result["polars"][0]["points"] == []
-            assert m["retire"](*args, True, plan["plan"]) == plan
+            assert m["retire"](*args, True, plan["plan"], preservation=state.preservation) == plan
             m["confirm_retirement"](tmp_path, job, plan)
             assert not state.root.exists()
 
@@ -8427,8 +8468,8 @@ def test_cancelled_v1_v2_unstaged_hard_solver_requires_explicit_complete_proof(
                 SimpleNamespace(module=m, data=peer["data"], points=points, count=2))
             authority = m["digest"]([peer["hub"][job], worker[job], peer["cloud"]])
             args = (*state.args[:4], authority, *state.args[5:])
-            plan = m["retire"](*args, False, None)
-            assert m["retire"](*args, True, plan["plan"]) == plan
+            plan = m["retire"](*args, False, None, preservation=state.preservation)
+            assert m["retire"](*args, True, plan["plan"], preservation=state.preservation) == plan
             m["confirm_retirement"](tmp_path, job, plan)
             assert not state.root.exists()
         for hub, schema in zip((True, False), peer["schemas"]):
@@ -8607,7 +8648,7 @@ def test_cancelled_v1_v2_unstaged_hard_solver_keeps_cancellation_fence(
         else: _write_json(marker, {"job_id": "00000000-0000-0000-0000-000000000001" if fault == "wrong-job" else job,
                                    "state": "accepted" if fault == "wrong-state" else "cancelled"})
         with pytest.raises((FileNotFoundError, ValueError)):
-            m["retire"](*state.args, False, None)
+            m["retire"](*state.args, False, None, preservation=state.preservation)
         assert state.root.is_dir() and not (state.fence / m["JOURNAL"]).exists()
 
 
@@ -8619,19 +8660,29 @@ def test_cancelled_v1_v2_unstaged_hard_solver_passes_opt_in_through_hub_controll
     peer = cancelled_v2_hard_contract
     m, job = peer["module"], peer["data"]["job"]
     scope = m["inspect_group"].__globals__
-    sent = []
+    sent, preserved = [], []
     def transport(command, **options):
         assert command[0] == "isolated-fixture-transport"
+        if not options["input"].startswith("# isolated transport fixture\n"):
+            groups = json.loads(options["input"])
+            assert groups == {job: [pin]}
+            preserved.append(groups)
+            return SimpleNamespace(returncode=0, stdout=json.dumps({job: terminal_cloud}))
         call = ast.parse(options["input"].splitlines()[-1]).body[0].value
+        assert isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "remote"
         sent.append(json.loads(ast.literal_eval(call.args[0].value.args[0])))
         return SimpleNamespace(stdout=json.dumps({"ok": {}, "held": {job: "transport-only-fixture"}}))
     monkeypatch.setitem(m["N"], "ssh", lambda _: ["isolated-fixture-transport"])
     monkeypatch.setitem(scope, "cloud_check", lambda _: {job: peer["cloud"]})
     with _cancelled_diagnostic_transaction(peer, True) as query:
+        pin = m["delivered_report_pins"](query, peer["pairs"])[job]
+        terminal_cloud = _cancelled_diagnostic_cloud(m, peer["data"], [pin], script_name="TERMINAL_REPORT_CLOUD")
+        m["validate_terminal_cloud"]([pin], terminal_cloud)
         monkeypatch.setattr(scope["subprocess"], "run", transport)
         result = m["inspect_group"](query, peer["pairs"], None, "# isolated transport fixture",
                                      allow_unstaged_diagnostics=True)
     assert result["ok"] == {} and set(result["held"]) == {job}
+    assert preserved == [{job: [pin]}]
     assert len(sent) == 1 and sent[0][-1] is True
     assert all(point["unstagedHardSolver"] is True for point in sent[0][1][job][3])
 
@@ -8686,8 +8737,8 @@ def test_cancelled_v1_unstaged_raw_copies_require_explicit_flag(cancelled_unstag
         authority = m["digest"]([peer["hub"][job], worker[job], peer["cloud"]])
         state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=m, data=peer["data"], points=points, count=8))
         args = (*state.args[:4], authority, *state.args[5:])
-        plan = m["retire"](*args, False, None)
-        assert m["retire"](*args, True, plan["plan"]) == plan
+        plan = m["retire"](*args, False, None, preservation=state.preservation)
+        assert m["retire"](*args, True, plan["plan"], preservation=state.preservation) == plan
         m["confirm_retirement"](tmp_path, job, plan)
         assert not state.root.exists()
     # No association, staging row, original report or scientific record is
@@ -8814,7 +8865,7 @@ def test_cancelled_v1_unstaged_raw_copies_preserve_native_ownership_guards(cance
         assert held == {}
         points = m["compare"](job, peer["hub"][job], worker[job], query, allow_unstaged_diagnostics=True)
         state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=m, data=peer["data"], points=points, count=8))
-        plan = m["retire"](*state.args, False, None)
+        plan = m["retire"](*state.args, False, None, preservation=state.preservation)
         args = list(state.args)
         with contextlib.ExitStack() as locks:
             if fault == "expired-lease":
@@ -8834,7 +8885,7 @@ def test_cancelled_v1_unstaged_raw_copies_preserve_native_ownership_guards(cance
                 lock = locks.enter_context(path.open("rb"))
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with pytest.raises((ValueError, BlockingIOError)):
-                m["retire"](*args, True, plan["plan"])
+                m["retire"](*args, True, plan["plan"], preservation=state.preservation)
         assert state.root.is_dir() and not (state.fence / m["JOURNAL"]).exists()
 
 
@@ -8927,8 +8978,8 @@ def test_cancelled_v1_repeated_sequence_keeps_every_proof(cancelled_replay_contr
         assert proof["attempt"]["id"] and repeated["attempt"]["id"]
     contract = SimpleNamespace(module=peer["module"], data=peer["data"], points=points, count=8)
     state = _cancelled_native_workspace(tmp_path, contract)
-    plan = peer["module"]["retire"](*state.args, False, None)
-    assert peer["module"]["retire"](*state.args, True, plan["plan"]) == plan
+    plan = peer["module"]["retire"](*state.args, False, None, preservation=state.preservation)
+    assert peer["module"]["retire"](*state.args, True, plan["plan"], preservation=state.preservation) == plan
     peer["module"]["confirm_retirement"](tmp_path, peer["data"]["job"], plan)
     for hub, schema in zip((True, False), peer["schemas"]):
         assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == "8"
@@ -8952,8 +9003,8 @@ def test_cancelled_v1_sparse_cumulative_replay_proves_released_warning(cancelled
         assert repeated["attempt"]["projection"]["qualityWarnings"] == expected_warnings
     state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=peer["module"], data=peer["data"],
                                                                     points=points, count=8))
-    plan = peer["module"]["retire"](*state.args, False, None)
-    assert peer["module"]["retire"](*state.args, True, plan["plan"]) == plan
+    plan = peer["module"]["retire"](*state.args, False, None, preservation=state.preservation)
+    assert peer["module"]["retire"](*state.args, True, plan["plan"], preservation=state.preservation) == plan
 
 
 @pytest.mark.parametrize("fault", ["warning", "canonical-owner"])
@@ -9102,8 +9153,8 @@ def test_cancelled_v1_disjoint_mixed_diagnostics_have_full_custody(cancelled_dis
     assert all(p["metadataOnly"] is True and p["attempt"]["id"] for p in worker[3])
     assert len(peer["data"]["reports"]) == 8 and all(len(r["result"]["polars"][0]["attempts"]) == 1 for r in peer["data"]["reports"])
     state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=peer["module"], data=peer["data"], points=points, count=8))
-    plan = peer["module"]["retire"](*state.args, False, None)
-    assert peer["module"]["retire"](*state.args, True, plan["plan"]) == plan
+    plan = peer["module"]["retire"](*state.args, False, None, preservation=state.preservation)
+    assert peer["module"]["retire"](*state.args, True, plan["plan"], preservation=state.preservation) == plan
     peer["module"]["confirm_retirement"](tmp_path, job, plan)
     for hub, schema in zip((True, False), peer["schemas"]):
         assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == ("0" if hub else "8")
@@ -9214,26 +9265,28 @@ def test_cancelled_v1_overlap_proves_real_reports_attempts_and_journal(cancelled
     _write_json(root / "status.json", {"job_id": job, "state": "failed", "active_pids": [], "completed_cases": 8})
     _write_json(root / "result.json", data["localResult"])
     assert m["scientific"](root, "failed", points) == set()
+    preservation = _cancelled_delivered_preservation(m, job, data["localResult"], data["envelope"]["contentSignature"])
     args = (tmp_path, job, "failed", points, "a" * 64, set(), lambda: True)
-    plan = m["retire"](*args, False, None)
+    plan = m["retire"](*args, False, None, preservation=preservation)
     # Any unreported raw evidence or different local signed point still holds
     # the whole job; the v1 proof cannot broaden the filesystem remover.
     artifact = _write(root / "cases/condition/a0/evidence/engine_evidence.tar.zst", b"unpublished")
-    with pytest.raises(ValueError, match="local archive"):
-        m["retire"](*args, True, plan["plan"])
+    _assert_workspace_preservation_hold(m, root,
+        lambda: m['retire'](*args, True, plan['plan'], preservation=preservation),
+        ['cases/condition/a0/evidence/engine_evidence.tar.zst'])
     assert artifact.is_file()
     shutil.rmtree(root / "cases")
-    plan = m["retire"](*args, False, None)
+    plan = m["retire"](*args, False, None, preservation=preservation)
     def interrupted(*_args):
         raise InterruptedError("after retained journal")
     with monkeypatch.context() as patch:
         patch.setitem(m["N"], "detach", interrupted)
         with pytest.raises(InterruptedError):
-            m["retire"](*args, True, plan["plan"])
+            m["retire"](*args, True, plan["plan"], preservation=preservation)
     assert (sub / m["JOURNAL"]).is_file() and root.is_dir()
-    assert m["retire"](*args, True, plan["plan"]) == plan
+    assert m["retire"](*args, True, plan["plan"], preservation=preservation) == plan
     assert not root.exists() and (sub / m["JOURNAL"]).is_file()
-    assert m["retire"](*args, True, plan["plan"]) == plan
+    assert m["retire"](*args, True, plan["plan"], preservation=preservation) == plan
     m["confirm_retirement"](tmp_path, job, plan)
     assert not (sub / m["JOURNAL"]).exists()
     for hub, schema in zip((True, False), peer["schemas"]):
@@ -9381,7 +9434,9 @@ def _cancelled_native_workspace(tmp_path, contract):
     store.write_result(JobResult.model_validate(contract.data["localResult"]))
     result = json.loads((root / "result.json").read_text())
     args = (tmp_path, job, terminal_state, contract.points, "b" * 64, set(), lambda: True)
-    return SimpleNamespace(root=root, fence=fence, result=result, args=args)
+    preservation = _cancelled_delivered_preservation(contract.module, job, result,
+        contract.data['envelope']['contentSignature'], count=contract.count)
+    return SimpleNamespace(root=root, fence=fence, result=result, args=args, preservation=preservation)
 
 
 def test_cancelled_v1_v2_native_empty_useful_points_retains_all_signed_attempts(cancelled_native_contract, tmp_path):
@@ -9392,8 +9447,10 @@ def test_cancelled_v1_v2_native_empty_useful_points_retains_all_signed_attempts(
     assert (state.root / ".publication.lock").read_bytes() == b""
     assert len(list((state.root / "continuation-metadata").glob("*.json"))) == 1
     assert peer.module["scientific"](state.root, "failed", peer.points) == set()
-    plan = peer.module["retire"](*state.args, False, None)
-    assert peer.module["retire"](*state.args, True, plan["plan"]) == plan
+    with pytest.raises(ValueError, match="delivered terminal report preservation missing"):
+        peer.module["retire"](*state.args, False, None)
+    plan = peer.module["retire"](*state.args, False, None, preservation=state.preservation)
+    assert peer.module["retire"](*state.args, True, plan["plan"], preservation=state.preservation) == plan
     assert not state.root.exists() and (state.fence / ".submission-accepted.json").is_file()
     peer.module["confirm_retirement"](tmp_path, peer.data["job"], plan)
     assert not (state.fence / peer.module["JOURNAL"]).exists()
@@ -9447,7 +9504,7 @@ def test_cancelled_v1_v2_native_empty_useful_points_refuses_changed_or_unmatched
         (state.root / "result.json").write_text(text.replace('"points": []', '"points": [], "points": []', 1))
     args = (*state.args[:3], points, *state.args[4:])
     with pytest.raises(ValueError, match=reason):
-        peer.module["retire"](*args, False, None)
+        peer.module["retire"](*args, False, None, preservation=state.preservation)
     assert state.root.is_dir() and not (state.fence / peer.module["JOURNAL"]).exists()
 
 
@@ -9467,19 +9524,24 @@ def test_cancelled_v1_v2_native_producer_files_keep_independent_guards(cancelled
     elif fault == "partial-publication": _write(state.root / ".result.json.interrupted.tmp", b"{}")
     elif fault == "raw-file": _write(state.root / "cases/condition/a0/evidence/engine_evidence.tar.zst", b"retained raw")
     elif fault == "publication-marker": _write(state.root / ".publication.lock", b"not an empty lock")
-    with pytest.raises(ValueError, match=reason):
-        peer.module["retire"](*state.args, False, None)
+    if fault == 'raw-file':
+        _assert_workspace_preservation_hold(peer.module, state.root,
+            lambda: peer.module['retire'](*state.args, False, None, preservation=state.preservation),
+            ['cases/condition/a0/evidence/engine_evidence.tar.zst'])
+    else:
+        with pytest.raises(ValueError, match=reason):
+            peer.module['retire'](*state.args, False, None, preservation=state.preservation)
     assert state.root.is_dir() and not (state.fence / peer.module["JOURNAL"]).exists()
 
 
 def test_cancelled_v1_v2_native_refuses_sidecar_changes_after_preview(cancelled_native_contract, tmp_path):
     peer = cancelled_native_contract
     state = _cancelled_native_workspace(tmp_path, peer)
-    plan = peer.module["retire"](*state.args, False, None)
+    plan = peer.module["retire"](*state.args, False, None, preservation=state.preservation)
     sidecar, = (state.root / "continuation-metadata").glob("*.json")
     sidecar.write_bytes(sidecar.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="workspace changed since preview"):
-        peer.module["retire"](*state.args, True, plan["plan"])
+        peer.module["retire"](*state.args, True, plan["plan"], preservation=state.preservation)
     assert sidecar.is_file() and state.root.is_dir()
     assert not (state.fence / peer.module["JOURNAL"]).exists()
 
@@ -11122,6 +11184,28 @@ def cancelled_discard_alias_job(cancelled_historical_job, monkeypatch):
             item['force_history'] = None
         result['polars'][index-1]['points'] = result['polars'][index-1]['attempts']
     _write_json(root / 'result.json', result)
+    # This alias fixture's mesh is an exact archived member; the historical
+    # working-file fixture intentionally keeps a different original mesh.
+    _write(root / 'meshes/shared/constant/polyMesh/faces', b'retained original mesh\n')
+    def retained(value):
+        report = dict(executionId=job, assignmentSignature=p['assignment'], sequence=3,
+                      solverId=n['N']['SOLVER'], promiseId=job,
+                      status=dict(state='cancelled', completed_cases=sum(len(polar['attempts']) for polar in value['polars'])),
+                      result=value)
+        text = json.dumps(report, separators=(',', ':'), allow_nan=False)
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        pin = dict(sourceKind='remote', sequence=3, contentSignature='c'*64,
+                   member=sha, memberSize=len(text.encode()), assignmentSignature=p['assignment'],
+                   solverId=n['N']['SOLVER'], promiseId=job, preserveOriginalText=True,
+                   archiveIdentity=dict(storedSha256=sha, storedByteSize=len(text.encode()),
+                                        reportSha256=sha, reportByteSize=len(text.encode())))
+        receipt = {key: pin[key] for key in ('sourceKind', 'archiveIdentity', 'member', 'memberSize',
+                                            'sequence', 'contentSignature')}
+        return dict(pin=pin, cloud=dict(checked=1, bytes=len(text.encode()),
+                    reports=[dict(originalText=text)], receipts=[receipt], projections=[dict(sourceKind='remote')]))
+    preservation = retained(result)
+    monkeypatch.setitem(n, 'delivered_report_pins', lambda query, pairs, **kwargs: {job: preservation['pin']})
+    monkeypatch.setitem(n, 'terminal_cloud_check', lambda groups: {job: preservation['cloud']})
     def verify(local_root, folder, sha):
         assert local_root == root
         manifest = (folder / 'evidence_manifest.json').read_bytes()
@@ -11139,9 +11223,11 @@ def cancelled_discard_alias_job(cancelled_historical_job, monkeypatch):
     def invoke(expected=None, guard=None):
         points = n['compare'](job, json.loads(n['encode'](hub)), worker)
         return n['retire'](root.parents[1], job, 'cancelled', points, 'f'*64, set(), lambda: True,
-                           expected is not None, expected, alias_mode=a, final_guard=guard)
+                           expected is not None, expected, alias_mode=a, final_guard=guard,
+                           preservation=preservation)
     return dict(**{k: p[k] for k in ('job','root','assignment','h')}, n=n, a=a, hub=hub, worker=worker,
-                pairs=[[job,p['assignment']]], invoke=invoke, sub=sub, result=result)
+                pairs=[[job,p['assignment']]], invoke=invoke, sub=sub, result=result,
+                preservation=preservation, retained=retained)
 
 
 @pytest.fixture
@@ -11172,7 +11258,8 @@ def cancelled_discard_alias_database(cancelled_discard_alias_job, obsolete_attem
             # First compile the actual proof against the governed migrated schema.
             for statement in (a['owner_sql'](n, p['pairs'], hub), n['points_sql'](p['pairs'], hub),
                               n['points_sql'](p['pairs'], hub, historical_aliases=True),
-                              a['aliases_sql'](n, p['pairs'])):
+                              a['aliases_sql'](n, p['pairs']),
+                              n['delivered_report_sql'](p['pairs'], lock=True)):
                 sql('BEGIN; ' + statement + '; ROLLBACK;')
             setup = f'CREATE SCHEMA {schema}; SET search_path={schema},public;' + ''.join(
                 f'CREATE TABLE {table} AS SELECT * FROM public.{table} WITH NO DATA;' for table in tables)
@@ -11302,14 +11389,14 @@ def test_cancelled_historical_aliases_preview_then_remove(cancelled_discard_alia
     monkeypatch.setitem(n, 'check_volume', lambda: None)
     monkeypatch.setitem(n, 'VOLUME', p['root'].parents[1])
     monkeypatch.setitem(n['N'], 'in_use', lambda _: set())
-    cloud = {job:dict(checked=2, bytes=sum(point['size'] for point in hub[job][3]))}
+    cloud = {job:dict(checked=2, bytes=sum(point['size'] for point in hub[job][3]), preservation=p['preservation'])}
     a['remote'](n, p['h'], p['pairs'][0], hub, cloud, None, 'a'*64)
     preview = json.loads(capsys.readouterr().out)['result']['ok'][job][0]
     assert p['root'].exists() and not (p['root'] / '.publication.lock').exists()
     with contextlib.ExitStack() as held_hub:
         def reply(_stream, _deadline):
             active = held_hub.enter_context(a['final_gate'](n, p['h'], held_hub.enter_context(p['database'](True)),
-                                                         p['pairs'][0], True, hub))
+                                                         p['pairs'][0], True, hub, preservation=p['preservation']))
             assert active.deadline > __import__('time').monotonic()
             age = active.deadline - time.monotonic()
             if grant == 'expired': age = 0
@@ -11421,6 +11508,442 @@ def test_cancelled_historical_aliases_keep_every_byte_on_unproved_source(cancell
     with pytest.raises((ValueError, FileNotFoundError)):
         p['invoke'](plan['plan'], None if fault == 'gate' else guard)
     assert bundle.exists() and p['root'].exists() and not (p['sub'] / p['n']['STAGE']).exists()
+
+
+def _cancelled_alias_reclaimed_folders(p):
+    """Use the same signed sources through ordinary delivered retirement."""
+    n = p['n']
+    points = n['compare'](p['job'], json.loads(n['encode'](p['hub'])), p['worker'])
+    for point in points.values():
+        folder = p['root'] / 'cases' / point['case'] / 'a0/evidence'
+        for name in ('openfoam', 'time_directories'):
+            shutil.rmtree(folder / name)
+        (folder / 'engine_evidence.tar.zst').unlink()
+        auth = dict(jobId=p['job'], caseSlug=point['case'], evidenceBase='a0/evidence',
+                    receiptHmac=point['hmac'], receipt=point['receipt'])
+        _write_json(folder / 'brokered_hub_binding.database.json', dict(state='hub_progressive_custody', authorization=auth))
+        intent = dict(kind='brokered-local-evidence-reclaim-intent', authorization=auth,
+                      paths=[dict(name='engine_evidence.tar.zst', byteSize=point['size'])], plannedBytes=point['size'])
+        _write_json(folder / 'brokered_local_reclaim.intent.json', intent)
+        _write_json(folder / 'brokered_local_reclaim.json', dict(authorization=auth, state='complete',
+                    intentSha256=n['digest'](intent), deletedPaths=['engine_evidence.tar.zst'], bytesDeleted=point['size']))
+    return points
+
+
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+@pytest.mark.parametrize('fault', ['new-history', 'new-rank', 'new-json', 'new-mesh', 'changed-log',
+                                  'coefficient', 'polar', 'header', 'history', 'continuation'])
+def test_cancelled_historical_aliases_preserve_unique_sources_before_preview(cancelled_discard_alias_job, mode, fault):
+    p = cancelled_discard_alias_job
+    points = _cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else None
+    root = p['root']
+    if fault == 'new-history': _write(root / 'cases/c1/transient_a0/postProcessing/unique/coefficient.dat', b'unpublished history')
+    elif fault == 'new-rank': _write(root / 'cases/c1/processor17/3/U', b'unpublished rank field')
+    elif fault == 'new-json': _write_json(root / 'cases/c1/unreported.json', {'scientific': [3, 5]})
+    elif fault == 'new-mesh': _write(root / 'meshes/shared/constant/polyMesh/newFaces', b'unpublished mesh')
+    elif fault == 'changed-log': _write(root / 'cases/c1/transient_a0/log.pimpleFoam', b'new solver history')
+    elif fault == 'continuation':
+        case = 'c1'
+        _write_json(root / 'continuation-metadata' / (hashlib.sha256(case.encode()).hexdigest() + '.json'),
+                    dict(schema_version=1, case_slug=case, job_id=p['job'], engine=None, requested_engine=None,
+                         polars=[dict(p['result']['polars'][0], new_history=[1, 2, 3])]))
+    else:
+        value = json.loads((root / 'result.json').read_text())
+        if fault == 'coefficient': value['polars'][0]['attempts'][0]['cl'] = 0.71
+        elif fault == 'polar': value['polars'][0]['reynolds'] = 1234567
+        elif fault == 'header': value['unreported_history'] = [1, 2, 3]
+        elif fault == 'history': value['polars'][0]['attempts'][0]['force_history'] = {'cl': [0.71]}
+        if fault == 'history':
+            p['hub'][3][0]['history'] = {'preserved': 'original history'}
+            if points is not None: points[('c1', 1)]['history'] = p['hub'][3][0]['history']
+        # Keep the redundant collection consistent so the full retained source,
+        # rather than the older points/attempts shape guard, rejects the delta.
+        value['polars'][0]['points'] = value['polars'][0]['attempts']
+        _write_json(root / 'result.json', value)
+    before = _retention_snapshot(root)
+    with pytest.raises(ValueError):
+        if mode == 'alias': p['invoke']()
+        else:
+            p['n']['retire'](root.parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+                             False, None, preservation=p['preservation'])
+    assert _retention_snapshot(root) == before
+    assert not (root / '.publication.lock').exists() and not (p['sub'] / p['n']['JOURNAL']).exists()
+    assert not (p['sub'] / p['n']['STAGE']).exists()
+
+
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_exact_nested_history_and_control_roundtrip(cancelled_discard_alias_job, mode):
+    import time
+    p = cancelled_discard_alias_job
+    result = json.loads((p['root'] / 'result.json').read_text())
+    result['polars'][0]['attempts'][0]['force_history'] = dict(
+        t=[0, 1], cl=[0.4, 0.5], cd=[0.03, 0.04], cm=[0, 0], samples=2)
+    result['polars'][0]['points'] = result['polars'][0]['attempts']
+    _write_json(p['root'] / 'result.json', result)
+    preservation = p['retained'](result)
+    p['hub'][3][0]['history'] = {'preserved': 'original full history'}
+    case = 'c1'
+    sidecar = dict(schema_version=1, case_slug=case, job_id=p['job'], engine=result.get('engine'),
+                   requested_engine=result.get('requested_engine'), polars=[result['polars'][0]])
+    _write_json(p['root'] / 'continuation-metadata' / (hashlib.sha256(case.encode()).hexdigest() + '.json'), sidecar)
+    _write_json(p['root'] / 'runtime.json', {'job_id': p['job'], 'active_pids': []})
+    points = (_cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else
+              p['n']['compare'](p['job'], json.loads(p['n']['encode'](p['hub'])), p['worker']))
+    def invoke(plan=None):
+        return p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+            plan is not None, plan, preservation=preservation,
+            **(dict(alias_mode=p['a'], final_guard=lambda _: time.monotonic()+5) if mode == 'alias' else {}))
+    preview = invoke()
+    assert preview['preservedReport']['member'] == preservation['pin']['member']
+    assert invoke(preview['plan']) == preview
+    assert not p['root'].exists() and (p['sub'] / '.submission-cancelled.json').exists()
+
+
+def test_cancelled_historical_aliases_preservation_keeps_exact_json_numbers(cancelled_discard_alias_job):
+    from decimal import Decimal
+    n = cancelled_discard_alias_job['n']
+    original = n['preservation_json']('{"nested":{"history":[9007199254740993,1e-500]}}')
+    rounded = n['preservation_json']('{"nested":{"history":[9007199254740992,0]}}')
+    assert original['nested']['history'] == [Decimal('9007199254740993'), Decimal('1e-500')]
+    assert not n['same_json'](original, rounded)
+    for text in ('{"x":1,"x":2}', '{"x":{"y":1,"y":2}}', '{"x":NaN}'):
+        with pytest.raises(ValueError): n['preservation_json'](text)
+
+
+def test_cancelled_historical_aliases_preservation_requires_full_bound_cloud_source(cancelled_discard_alias_job):
+    import copy
+    p, job = cancelled_discard_alias_job, cancelled_discard_alias_job['job']
+    n = p['n']
+    assert n['preserved_delivered_result'](job, 'cancelled', 2, p['preservation'])
+    for fault in ('missing', 'receipt', 'scope', 'original', 'body'):
+        value = copy.deepcopy(p['preservation'])
+        if fault == 'missing': value = None
+        elif fault == 'receipt': value['cloud']['receipts'][0]['member'] = '0'*64
+        elif fault == 'scope': value['pin']['assignmentSignature'] = '0'*64
+        elif fault == 'original': value['cloud']['reports'][0] = json.loads(value['cloud']['reports'][0]['originalText'])
+        elif fault == 'body': value['cloud']['reports'][0]['originalText'] += ' '
+        with pytest.raises(ValueError): n['preserved_delivered_result'](job, 'cancelled', 2, value)
+    sql = n['delivered_report_sql'](p['pairs'], lock=True)
+    assert 'resolve_progressive_report' not in sql and 'FOR SHARE OF j,latest,b,m NOWAIT' in sql
+
+
+def test_cancelled_historical_aliases_preservation_rechecks_source_before_unlink(
+    cancelled_discard_alias_database, monkeypatch,
+):
+    import copy
+    p = cancelled_discard_alias_database
+    with p['database'](True) as query:
+        pinned, held = p['a']['read_only'](p['n'], query, p['pairs'], True)
+        assert not held
+        changed = copy.deepcopy(p['preservation']['pin'])
+        changed['archiveIdentity']['storedSha256'] = '0'*64
+        monkeypatch.setitem(p['n'], 'delivered_report_pins', lambda *args, **kwargs: {p['job']: changed})
+        before = _retention_snapshot(p['root'])
+        with pytest.raises(ValueError, match='preserved report changed'):
+            with p['a']['final_gate'](p['n'], p['h'], query, p['pairs'][0], True, pinned,
+                                    preservation=p['preservation']):
+                pytest.fail('changed preservation admitted to the removal gate')
+    assert _retention_snapshot(p['root']) == before
+    assert not (p['sub'] / p['n']['JOURNAL']).exists()
+
+
+def _cancelled_alias_refresh_native(p):
+    from airfoilfoam.evidence_store import create_tar_zst
+    root = p['root']
+    folder = root / 'cases/c1/a0/evidence'
+    manifest_path = folder / 'evidence_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    current = {row['path']: row for row in manifest['files']}
+    raw = manifest_path.read_bytes()
+    (folder / 'engine_evidence.tar.zst').unlink()
+    record = create_tar_zst(folder, folder / 'engine_evidence.tar.zst', level=10)
+    point = p['hub'][3][0]
+    point.update(sha=record.stored_sha256, size=record.stored_size, tarSha=record.tar_sha256, tarSize=record.tar_size,
+                 manifest=hashlib.sha256(raw).hexdigest(), manifestSize=len(raw), members=len(current))
+    point['alias'].update(stored_sha256=point['sha'], stored_bytes=point['size'], tar_sha256=point['tarSha'],
+        tar_bytes=point['tarSize'], manifest_sha256=point['manifest'], manifest_bytes=point['manifestSize'],
+        bundled_file_count=point['members'])
+    remote = p['worker'][3][0]['receipt']['remote']
+    remote.update(storedSha256=point['sha'], storedByteSize=point['size'], tarSha256=point['tarSha'],
+        tarByteSize=point['tarSize'], manifestSha256=point['manifest'], manifestByteSize=point['manifestSize'],
+        bundledFileCount=point['members'])
+    attempt = p['result']['polars'][0]['attempts'][0]
+    artifacts = [dict(kind='manifest', path='a0/evidence/evidence_manifest.json', sha256=point['manifest'], byte_size=point['manifestSize']),
+                 dict(kind='engine_bundle', path='a0/evidence/engine_evidence.tar.zst', sha256=point['sha'], byte_size=point['size'])]
+    artifacts.extend(dict(kind='field_data', path='a0/evidence/' + name, sha256=row['sha256'], byte_size=row['byteSize'])
+                     for name, row in current.items())
+    attempt['evidence_artifacts'] = artifacts
+    p['result']['polars'][0]['points'] = p['result']['polars'][0]['attempts']
+    _write_json(root / 'result.json', p['result'])
+    fresh = p['retained'](p['result'])
+    p['preservation'].clear(); p['preservation'].update(fresh)
+
+
+def _cancelled_alias_standard_openfoam(p):
+    """Native archive members and the actual standard live aliases they protect."""
+    root, n = p['root'], p['n']
+    case = root / 'cases/c1'
+    post, folder = case / 'transient_a0', case / 'a0/evidence'
+    recipe = root / 'meshes/c1' / ('recipe-' + '7'*64)
+    (case / 'constant').mkdir(exist_ok=True)
+    recipe.mkdir(parents=True)
+    (case / 'constant/polyMesh').symlink_to(
+        '/data/airfoilfoam/jobs/' + p['job'] + '/' + recipe.relative_to(root).as_posix() + '/constant/polyMesh')
+    members = {}
+    def archived(member, body, *live):
+        members[member] = body
+        _write(folder / member, body)
+        for path in live:
+            _write(path, body)
+    archived('openfoam/constant/polyMesh/faces', b'retained original mesh\n', recipe / 'constant/polyMesh/faces')
+    for name in ('boundary', 'points', 'owner', 'neighbour', 'cellZones', 'faceZones', 'pointZones'):
+        archived('openfoam/constant/polyMesh/' + name, ('native mesh ' + name).encode(), recipe / 'constant/polyMesh' / name)
+    mesh_members = {
+        'manifest.json': b'{"schemaVersion":1,"status":"verified"}\n',
+        'manifest.sha256': b'fixture native mesh manifest checksum\n',
+        'mesh-qa-verified.json': b'{"schemaVersion":1,"negativeVolume":false}\n',
+        'logs/log.blockMesh': b'original mesher log\n', 'logs/log.checkMesh': b'original mesh QA log\n',
+        'system/blockMeshDict': b'original mesher dictionary\n',
+    }
+    for tail, body in mesh_members.items():
+        archived('openfoam/mesh_evidence/' + tail, body, case / 'mesh-evidence' / tail,
+                 post / 'mesh-evidence' / tail, recipe / 'mesh-evidence' / tail)
+        if tail.startswith('logs/'): _write(recipe / Path(tail).name, body)
+        elif tail.startswith('system/'): _write(recipe / tail, body)
+        elif tail == 'mesh-qa-verified.json': _write(recipe / tail, body)
+    pipeline._write_minimal_controldict(recipe)
+    dictionaries = {'decomposeParDict': b'numberOfSubdomains 2;\nmethod scotch;\n',
+                    'controlDict': b'preserved solver control dictionary\n',
+                    'fvSolution': b'preserved numerical tolerances\n', 'fvSchemes': b'preserved numerical schemes\n'}
+    for name, body in dictionaries.items():
+        archived('openfoam/transient/system/' + name, body, post / 'system' / name)
+        archived('openfoam/system/' + name, body, case / 'system' / name)
+    init = 'attempt-' + '3'*32
+    for tail in ('original/0/T', 'original/constant/thermophysicalProperties', 'U.potential',
+                 'U.applied', 'log.potentialFoam', 'system/fvSolution', 'pressure-initialization.json'):
+        archived('openfoam/pressure_initialization/' + post.name + '/' + init + '/' + tail,
+                 ('preserved initializer ' + tail).encode(), post / 'pressure_initialization' / init / tail)
+    archived('openfoam/logs/' + post.name + '/pressure-initialization.json', b'{"state":"completed"}\n',
+             post / 'pressure-initialization.json')
+    addressing = ('boundary', 'faces', 'points', 'owner', 'neighbour', 'pointProcAddressing',
+                  'faceProcAddressing', 'cellProcAddressing', 'boundaryProcAddressing')
+    def field(name, time):
+        return (f'FoamFile\n{{\nformat ascii;\nclass {n["OPENFOAM_WORKING_FIELDS"][name]};\n'
+                f'location "{time}";\nobject {name};\n}}\ninternalField uniform 0;\n').encode()
+    archived('openfoam/pressure_initialization/' + post.name + '/' + init + '/U.freestream',
+             field('U', '0'), post / 'pressure_initialization' / init / 'U.freestream')
+    archived('openfoam/pressure_initialization/' + post.name + '/' + init + '/original/0/p',
+             field('p', '0'), post / 'pressure_initialization' / init / 'original/0/p')
+    for rank in (0, 1):
+        rank_root = post / f'processor{rank}'
+        for name in addressing:
+            archived(f'openfoam/transient/processor{rank}/constant/polyMesh/{name}',
+                     f'native rank {rank} {name}'.encode(), rank_root / 'constant/polyMesh' / name)
+        for time in ('0', '0.5'):
+            for name in ('U', 'p'):
+                archived(f'openfoam/transient/processor{rank}/{time}/{name}', field(name, time), rank_root / time / name)
+            archived(f'openfoam/transient/processor{rank}/{time}/uniform/time', b'preserved uniform time state\n',
+                     rank_root / time / 'uniform/time', post / time / 'uniform/time')
+    for time in ('0', '0.5'):
+        for name in ('U', 'p'):
+            _write(post / time / name, field(name, time))
+    for name in ('U', 'p'):
+        _write(case / '0' / name, field(name, '0'))
+    pipeline.write_march_budget_marker(post, 2, 60, 1000)
+    manifest_path = folder / 'evidence_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    current = {row['path']: row for row in manifest['files']}
+    for name, body in members.items():
+        current[name] = dict(path=name, byteSize=len(body), sha256=hashlib.sha256(body).hexdigest())
+    manifest['files'] = list(current.values())
+    _write_json(manifest_path, manifest)
+    _cancelled_alias_refresh_native(p)
+    return dict(case=case, post=post, recipe=recipe, folder=folder)
+
+
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_standard_openfoam_roundtrip(cancelled_discard_alias_job, mode):
+    import time
+    p = cancelled_discard_alias_job
+    paths = _cancelled_alias_standard_openfoam(p)
+    points = (_cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else
+              p['n']['compare'](p['job'], json.loads(p['n']['encode'](p['hub'])), p['worker']))
+    assert paths['recipe'].name.startswith('recipe-')
+    def invoke(plan=None):
+        return p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+            plan is not None, plan, preservation=p['preservation'],
+            **(dict(alias_mode=p['a'], final_guard=lambda _: time.monotonic()+5) if mode == 'alias' else {}))
+    preview = invoke()
+    assert invoke(preview['plan']) == preview and not p['root'].exists()
+
+
+@pytest.mark.parametrize('fault', ['mesh', 'mesh-log', 'mesh-dictionary', 'solver-dictionary', 'initializer',
+    'bootstrap', 'bootstrap-extra', 'watchdog-extra', 'late-field', 'unknown-field', 'wrong-field-header',
+    'missing-rank-proof', 'missing-addressing-proof', 'shared-restart', 'foreign-mesh-link', 'unknown-path'])
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_standard_openfoam_refuses_unproved_sources(
+    cancelled_discard_alias_job, fault, mode,
+):
+    p = cancelled_discard_alias_job
+    paths = _cancelled_alias_standard_openfoam(p)
+    post, recipe, folder = paths['post'], paths['recipe'], paths['folder']
+    if fault == 'mesh': _write(recipe / 'constant/polyMesh/faces', b'unpreserved new mesh')
+    elif fault == 'mesh-log': _write(recipe / 'log.blockMesh', b'unpreserved new log')
+    elif fault == 'mesh-dictionary': _write(recipe / 'system/blockMeshDict', b'unpreserved new mesher settings')
+    elif fault == 'solver-dictionary': _write(post / 'system/fvSolution', b'unpreserved numerical settings')
+    elif fault == 'initializer': _write(next((post / 'pressure_initialization').glob('*/U.potential')), b'unpreserved initializer')
+    elif fault in ('bootstrap', 'bootstrap-extra'):
+        with (recipe / 'system/controlDict').open('ab') as stream: stream.write(b'\nunknown 1;\n')
+    elif fault == 'watchdog-extra': _write_json(post / 'march_budget.json', dict(end_t=2, budget_s=60, wall_start=1000, science=[1]))
+    elif fault == 'late-field': _write(post / '4/U', (post / '0.5/U').read_bytes())
+    elif fault == 'unknown-field': _write(post / '0.5/newScientificField', b'unpreserved field')
+    elif fault == 'wrong-field-header': _write(post / '0.5/U', b'FoamFile { object private; class dictionary; format ascii; }')
+    elif fault in ('missing-rank-proof', 'missing-addressing-proof'):
+        # A manifest-authenticated but incomplete partition set must not protect
+        # an unarchived reconstruction. Keep its missing raw member absent too.
+        target = ('openfoam/transient/processor1/0.5/U' if fault == 'missing-rank-proof' else
+                  'openfoam/transient/processor1/constant/polyMesh/cellProcAddressing')
+        manifest_path = folder / 'evidence_manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['files'] = [row for row in manifest['files'] if row['path'] != target]
+        _write_json(manifest_path, manifest)
+        (folder / target).unlink()
+        (post / Path(*Path(target).parts[2:])).unlink()
+        _cancelled_alias_refresh_native(p)
+    elif fault == 'shared-restart': os.link(post / '0.5/U', p['root'].parent / 'another-restart-U')
+    elif fault == 'foreign-mesh-link':
+        link = paths['case'] / 'constant/polyMesh'
+        link.unlink(); link.symlink_to(p['root'].parent / 'another-job/constant/polyMesh')
+    elif fault == 'unknown-path': _write(post / 'unknown/system/controlDict', b'unreported dictionary')
+    points = _cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else None
+    before = _retention_snapshot(p['root'])
+    with pytest.raises((ValueError, FileNotFoundError)):
+        if mode == 'alias': p['invoke']()
+        else:
+            p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+                            False, None, preservation=p['preservation'])
+    assert _retention_snapshot(p['root']) == before
+    assert not (p['sub'] / p['n']['JOURNAL']).exists() and not (p['sub'] / p['n']['STAGE']).exists()
+
+
+def _cancelled_alias_generated_inputs(p, monkeypatch, family='rhoPimpleFoam'):
+    from types import SimpleNamespace
+    import subprocess
+    import sys
+    from airfoilfoam.meshing import get_mesher
+    from airfoilfoam.models import PolarRequest
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606
+    from airfoilfoam.openfoam.execution import configure_flow_execution
+    from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
+
+    paths = _cancelled_alias_standard_openfoam(p)
+    gas = GasThermodynamics(gas_constant=287.05, heat_capacity_cp=1005, transport_model='constant',
+        reference_dynamic_viscosity=1.82e-5, reference_temperature_k=298, prandtl=0.71,
+        provenance='isolated alias native-input regression')
+    state = ThermodynamicState(temperature_k=298, pressure_pa=100000)
+    coordinates = (Path(__file__).parents[1] / 'packages/db/seed/selig-database/ag24.dat').read_text()
+    request = PolarRequest(execution_id=p['job'], airfoil=dict(name='AG24', coordinates=coordinates),
+        chord_lengths=[1], speeds=[20], aoa=dict(angles=[1, 2]), expected_engine=OPENCFD_2606.identity,
+        **(dict(flow_state=state,
+            fluid=dict(gas=gas, density=gas.density(state), dynamic_viscosity=gas.dynamic_viscosity(298)),
+            solver=dict(flow_solver_family=family, force_transient=True, turbulent_prandtl=0.85)) if family else {}))
+    runner = SimpleNamespace(flow_dialect=OPENCFD_2606)
+    configure_flow_execution(runner, request)
+    builder = pipeline._case_builder(runner, None, get_mesher(request.mesh.mesher).patches(request.mesh),
+        request.mesh, request.cases()[0], request.fluid, request.roughness, request.solver,
+        dialect=OPENCFD_2606)
+    source = p['root'].parent / 'generated-input-fixture'
+    builder.write(source)
+    for path in (source / '0').iterdir():
+        for origin in (paths['case'], paths['post']):
+            _write(origin / '0' / path.name, path.read_bytes())
+    folder, post = paths['folder'], paths['post']
+    manifest_path = folder / 'evidence_manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(chordM=1, speedMps=20)
+    # Latest exports and ordinary uniform copies require exact native members.
+    extra = {
+        'time_directories/2/yPlus': b'original measured latest-time yPlus export\n',
+        'time_directories/2/uniform/time': b'original latest time-index metadata\n',
+        'openfoam/transient/processor0/0.5/uniform/cumulativeContErr': b'original continuity counter\n',
+        'openfoam/transient/processor0/0.5/uniform/functionObjects/functionObjectProperties': b'original function state\n',
+    }
+    current = {row['path']: row for row in manifest['files']}
+    for name, body in extra.items():
+        _write(folder / name, body)
+        relative = name.removeprefix('time_directories/').removeprefix('openfoam/transient/')
+        _write(post / relative, body)
+        if '/uniform/' in relative and relative.startswith('processor0/'):
+            _write(post / relative.removeprefix('processor0/'), body)
+        current[name] = dict(path=name, byteSize=len(body), sha256=hashlib.sha256(body).hexdigest())
+    manifest['files'] = list(current.values())
+    _write_json(manifest_path, manifest)
+    _cancelled_alias_refresh_native(p)
+    p['preservation']['pin']['envelope'] = dict(request=request.model_dump(mode='json'))
+    _write_json(p['root'] / 'request.json', request.model_dump(mode='json'))
+    real_run = subprocess.run
+    calls = []
+    def native_generator(command, **kwargs):
+        if command[:4] != ['docker', 'exec', '-i', 'hz-solver2-worker-1']:
+            return real_run(command, **kwargs)
+        assert command[4:-1] == ['nice', '-n', '19', '/opt/airfoilfoam-venv/bin/python', '-IB', '-c']
+        assert command[-1] == p['n']['GENERATED_ZERO'] and kwargs['timeout'] == 30
+        calls.append(json.loads(kwargs['input']))
+        prefix = 'import sys;sys.path.insert(0,' + repr(str(Path(__file__).parents[1] / 'src')) + ');'
+        return real_run([sys.executable, '-IB', '-c', prefix + command[-1]], **kwargs)
+    monkeypatch.setattr(subprocess, 'run', native_generator)
+    return paths, calls
+
+
+@pytest.mark.parametrize('family', [None, 'rhoPimpleFoam'])
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_exact_generated_inputs_and_latest_exports(
+    cancelled_discard_alias_job, monkeypatch, family, mode,
+):
+    import time
+    p = cancelled_discard_alias_job
+    paths, calls = _cancelled_alias_generated_inputs(p, monkeypatch, family)
+    points = (_cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else
+              p['n']['compare'](p['job'], json.loads(p['n']['encode'](p['hub'])), p['worker']))
+    before = _retention_snapshot(p['root'])
+    def invoke(plan=None):
+        return p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+            plan is not None, plan, preservation=p['preservation'],
+            **(dict(alias_mode=p['a'], final_guard=lambda _: time.monotonic()+5) if mode == 'alias' else {}))
+    preview = invoke()
+    assert _retention_snapshot(p['root']) == before and calls
+    assert invoke(preview['plan']) == preview and not p['root'].exists()
+
+
+@pytest.mark.parametrize('fault', ['initial-value', 'initial-extra', 'latest-export', 'uniform-copy',
+                                  'signed-request', 'generator-unavailable'])
+@pytest.mark.parametrize('mode', ['alias', 'delivered'])
+def test_cancelled_historical_aliases_generated_inputs_remain_exact(
+    cancelled_discard_alias_job, monkeypatch, fault, mode,
+):
+    p = cancelled_discard_alias_job
+    paths, calls = _cancelled_alias_generated_inputs(p, monkeypatch)
+    if fault == 'initial-value':
+        path = paths['case'] / '0/p'
+        path.write_text(path.read_text().replace('uniform 100000', 'uniform 99999'))
+    elif fault == 'initial-extra':
+        with (paths['post'] / '0/k').open('ab') as stream: stream.write(b'\nuniqueResult 9;\n')
+    elif fault == 'latest-export': _write(paths['post'] / '2/yPlus', b'unpreserved new export')
+    elif fault == 'uniform-copy': _write(paths['post'] / '0.5/uniform/cumulativeContErr', b'unpreserved counter')
+    elif fault == 'signed-request':
+        p['preservation']['pin']['envelope']['request']['flow_state']['pressure_pa'] = 99999
+    elif fault == 'generator-unavailable':
+        monkeypatch.setitem(p['n'], 'generated_zero_fields', lambda *_: (_ for _ in ()).throw(ValueError('generator unavailable')))
+    points = _cancelled_alias_reclaimed_folders(p) if mode == 'delivered' else None
+    before = _retention_snapshot(p['root'])
+    with pytest.raises(p['n']['WorkspacePreservationError']) as error:
+        if mode == 'alias': p['invoke']()
+        else:
+            p['n']['retire'](p['root'].parents[1], p['job'], 'cancelled', points, 'f'*64, set(), lambda: True,
+                            False, None, preservation=p['preservation'])
+    assert error.value.diagnostics['unprovedFiles'] > 0
+    assert _retention_snapshot(p['root']) == before
+    assert not (p['sub'] / p['n']['JOURNAL']).exists() and not (p['sub'] / p['n']['STAGE']).exists()
 
 
 @pytest.mark.parametrize('fault', ['missing','generation','stored-sha256','zstd-level','mixed',None])
@@ -11761,7 +12284,8 @@ def test_cancelled_historical_aliases_read_only_and_late_drift(cancelled_discard
         schema = p['schemas'][0 if hub else 1]
         p['sql'](f'SET search_path={schema},public; UPDATE sim_jobs SET completed_cases=1')
         with pytest.raises(ValueError, match='ownership changed'):
-            with p['a']['final_gate'](p['n'], p['h'], query, p['pairs'][0], hub, pinned):
+            with p['a']['final_gate'](p['n'], p['h'], query, p['pairs'][0], hub, pinned,
+                                    preservation=p['preservation'] if hub else None):
                 pytest.fail('late drift passed the final gate')
     assert p['root'].exists() and not (p['root'] / '.publication.lock').exists()
 
@@ -11778,7 +12302,8 @@ def test_cancelled_historical_aliases_cli_modes_remain_disjoint(other):
     assert result.returncode == 2 and 'Traceback' not in result.stderr and not result.stdout
 
 
-def test_cancelled_historical_aliases_full_local_cli(cancelled_discard_alias_database, monkeypatch, capsys):
+@pytest.mark.parametrize('unproved_files', [0, 79])
+def test_cancelled_historical_aliases_full_local_cli(cancelled_discard_alias_database, monkeypatch, capsys, unproved_files):
     """Real parser, framing, two database gates, archive streams, removal and ACK.
 
     Only SSH/cloud/container transports are replaced. No credentials, remote
@@ -11853,7 +12378,20 @@ def verify_aborted_bundle(root,folder,sha):
         monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(values)))
         n['controller']()
         return [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    for index in range(unproved_files):
+        _write(p['root'] / f'cases/c1/transient_a0/unmatched/note{index:03d}.json', b'{"unique":true}\n')
+    before = _retention_snapshot(p['root'])
     preview = cli(p['pairs'])
+    if unproved_files:
+        assert preview[-1]['count'] == 0 and not preview[0]['ok']
+        diagnostic = preview[0]['diagnostics'][job]
+        assert diagnostic['kind'] == 'workspace-preservation' and diagnostic['complete'] is True
+        assert diagnostic['unprovedFiles'] == 79 and diagnostic['omittedFiles'] == 15
+        assert len(diagnostic['examples']) == 64
+        assert all(set(row) == {'path', 'byteSize', 'reason'} for row in diagnostic['examples'])
+        assert _retention_snapshot(p['root']) == before and transports == ['local-worker']
+        assert not (p['sub'] / n['JOURNAL']).exists() and not (p['sub'] / n['STAGE']).exists()
+        return
     assert preview[-1]['count'] == 1, preview
     reviewed = [[job,p['assignment'],preview[0]['ok'][job][0]]]
     assert preview[-1]['sha'] == n['digest'](reviewed)
@@ -11912,7 +12450,8 @@ def test_cancelled_historical_aliases_raw_folder_boundary(cancelled_discard_alia
     _write_json(root / 'status.json',dict(job_id=p['job'],state='cancelled',active_pids=[],completed_cases=len(points)))
     def invoke(expected=None):
         return n['retire'](root.parents[1],p['job'],'cancelled',points,'f'*64,set(),lambda:True,
-            expected is not None,expected,alias_mode=p['a'],final_guard=lambda _:time.monotonic()+5)
+            expected is not None,expected,alias_mode=p['a'],final_guard=lambda _:time.monotonic()+5,
+            preservation=p['retained'](p['result']))
     if 1 <= raw_count <= 3:
         preview = invoke()
         assert invoke(preview['plan']) == preview and not root.exists()
@@ -13436,6 +13975,8 @@ def _terminal_failed_workspace(tmp_path, module, point, job):
                                      "completed_cases": 0, "total_cases": 8})
     evidence = p / "cases" / point["case"] / "a0" / "evidence"
     manifest = _write_json(evidence / "evidence_manifest.json", {
+        "casePath": f"/data/airfoilfoam/jobs/{job}/cases/{point['case']}",
+        "postPath": f"/data/airfoilfoam/jobs/{job}/cases/{point['case']}",
         "aoaDeg": point["alpha"], "methodKey": point["method"], "files": [],
         "media": {"instantaneous": {}, "mean": {}, "video": {}},
     })
@@ -14081,6 +14622,10 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         assert (peer["root"] / "status.json").read_bytes() == before
         with pytest.raises(ValueError, match="workspace changed since preview"):
             m["retire"](*args, True, "0" * 64, **kwargs)
+        fresh_volume = tmp_path / 'fresh-retirement'
+        fresh_root, fresh_sub = fresh_volume / 'jobs' / job, fresh_volume / 'submissions' / job
+        shutil.copytree(peer['root'], fresh_root)
+        shutil.copytree(peer['sub'], fresh_sub)
         def interrupted_unlink(path):
             raise OSError("isolated unlink interruption")
         interrupted_unlink.avoids_symlink_attacks = m["shutil"].rmtree.avoids_symlink_attacks
@@ -14089,6 +14634,17 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
             with pytest.raises(OSError, match="isolated unlink interruption"):
                 m["retire"](*args, True, preview["plan"], **kwargs)
         assert not peer["root"].exists() and (peer["sub"] / m["STAGE"]).is_dir()
+        held_stage = peer['sub'] / m['STAGE']
+        held_snapshot = _retention_snapshot(held_stage)
+        with pytest.raises(ValueError, match='staged retirement requires preserved-file reconciliation'):
+            m['retire'](*args, True, preview['plan'], **kwargs)
+        assert _retention_snapshot(held_stage) == held_snapshot
+        assert (peer['sub'] / m['JOURNAL']).is_file()
+        # Verify the uninterrupted DB acknowledgement/confirmation journey on
+        # a separate fresh fixture; never turn the held stage into deletion authority.
+        peer['root'], peer['sub'] = fresh_root, fresh_sub
+        args = (fresh_volume, *args[1:])
+        preview = m['retire'](*args, False, None, **kwargs)
         assert m["retire"](*args, True, preview["plan"], **kwargs) == preview
         assert not peer["root"].exists() and not (peer["sub"] / m["STAGE"]).exists()
         sql, hz = peer["sql"], peer["schemas"][1]
@@ -14105,12 +14661,14 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         namespace = m["confirm_committed"].__globals__
         with monkeypatch.context() as patch:
             patch.setitem(namespace, "database", database)
-            patch.setitem(namespace, "VOLUME", tmp_path)
+            patch.setitem(namespace, "VOLUME", fresh_volume)
             patch.setitem(namespace, "check_volume", lambda: None)
             m["confirm_committed"](peer["pairs"], {job: preview["plan"]})
             m["confirm_committed"](peer["pairs"], {job: preview["plan"]})
         assert not (peer["sub"] / m["JOURNAL"]).exists()
         assert (peer["sub"] / ".submission-cancelled.json").is_file()
+        assert _retention_snapshot(held_stage) == held_snapshot
+        assert (held_stage.parent / m['JOURNAL']).is_file()
         assert '"confirmed":1' in capsys.readouterr().out
         with _terminal_failed_transaction(peer, False) as query:
             ready, held = m["snapshot"](query, peer["pairs"], False, terminal_failed=True)

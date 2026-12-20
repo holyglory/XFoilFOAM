@@ -1,4 +1,4 @@
-"""Run the complete native retirement suite in its own disposable database.
+"""Run each governed native retention check in its own disposable database.
 
 The benchmark guard must see every open transaction. A pooled case role
 cannot see other writers, so use the check's ordinary PostgreSQL service.
@@ -18,7 +18,9 @@ def test_cluster(env):
     port = env["PGPORT"]
     if not (
         re.fullmatch(r"t[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}", env["DEVCOORDINATOR_RUN_ID"])
-        and env["DEVCOORDINATOR_CHECK_NAME"] == "closed-job-file-verification"
+        and env["DEVCOORDINATOR_CHECK_NAME"] in {
+            "closed-job-file-verification", "engine-retention", "cancelled-historical-release",
+        }
         and env["NODE_ENV"] == "test"
         and env["PGHOST"] == url.hostname == "127.0.0.1"
         and port.isdecimal() and 1024 < int(port) == url.port <= 65535
@@ -40,9 +42,16 @@ def sql(env, statement):
     ).stdout.strip()
 
 
-def main():
+def main(argv=None):
     env = os.environ.copy()
     url = test_cluster(env)
+    check = env["DEVCOORDINATOR_CHECK_NAME"]
+    arguments = sys.argv[1:] if argv is None else argv
+    if check in {"engine-retention", "closed-job-file-verification"}:
+        if len(arguments) != 1 or arguments[0] not in {"0", "1", "2"}:
+            raise RuntimeError("Retention check requires one declared shard")
+    elif arguments:
+        raise RuntimeError("This retention check does not accept shard arguments")
     report = Path(env["DEVCOORDINATOR_DIAGNOSTICS_DIR"]) / "report.xml"
     owner = sql(env, """SELECT current_database()='aerodb' AND current_user='aerodb'
         AND (rolsuper OR (rolcreatedb AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')))
@@ -55,12 +64,29 @@ def main():
         private = dict(env, PGDATABASE=name, DATABASE_URL=urlunsplit(url._replace(path="/" + name)))
         if sql(private, "SELECT current_database()") != name:
             raise RuntimeError("Retirement database identity changed")
-        for check in ("pg16", "locks"):
-            sql(private, Path(f"scripts/dev/postgres/{check}.sql").read_text())
-        return subprocess.run([
+        for preflight in ("pg16", "locks"):
+            sql(private, Path(f"scripts/dev/postgres/{preflight}.sql").read_text())
+        command = [
             sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",
             sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",
-        ], env=private).returncode
+        ]
+        if check in {"engine-retention", "closed-job-file-verification"}:
+            private["PYTHONPATH"] = os.pathsep.join(filter(None, (
+                str(Path(__file__).resolve().parents[2]), private.get("PYTHONPATH", ""),
+            )))
+            command.extend([
+                "-p", "scripts.dev.retention_shard", "--closed-retention-shard", arguments[0], "-vv",
+            ])
+        if check == "engine-retention":
+            command.extend([
+                "tests/test_hz_processor_custody.py", "apps/sweeper/test/test_processor_working_file_probe.py",
+                "-k", "not cancelled_historical",
+            ])
+        elif check == "cancelled-historical-release":
+            command.extend(["-k", "cancelled_historical"])
+        if check != "closed-job-file-verification":
+            command.extend(["-o", "tmp_path_retention_policy=failed"])
+        return subprocess.run(command, env=private).returncode
     finally:
         sql(env, f'DROP DATABASE "{name}";')
 

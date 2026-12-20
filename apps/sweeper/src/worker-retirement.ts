@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -66,6 +67,7 @@ const installed = "/opt/airfoilfoam-retention/bin/python";
 const live = sql`('pending','submitted','running','ingesting')`;
 const boundedTransferRetryReason = "bounded original media transfer";
 const boundedFrameTransferRetryReason = "bounded frame image transfer";
+type WorkerRetirementQueueLane = "new" | "preparation" | "retry";
 
 type Options = {
   action: "preview" | "apply" | "recover";
@@ -74,6 +76,7 @@ type Options = {
   timeoutMs: number;
   plan?: string;
   ordinaryPlan?: string;
+  queueLane?: WorkerRetirementQueueLane;
 };
 type Receipt = {
   version: 1;
@@ -123,6 +126,7 @@ type RecordState = {
         state: "authorized" | "removed";
         authority: string;
         authorizedAt: string;
+        queueLane?: WorkerRetirementQueueLane;
         removedAt?: string;
         originalMedia?: WorkerRetirementOriginalMedia["receipt"][];
         selectedMedia?: WorkerRetirementOriginalMedia["receipt"][];
@@ -244,29 +248,79 @@ function authentic(value: Receipt, job: string) {
   );
 }
 
+export type WorkerDetachFence = (detach: (checkTransaction: () => Promise<void>) => Promise<void>) => Promise<void>;
+
+/** The native peer holds the submission, execution and publication locks.
+ * The database fence covers the last inventory check and rename only. Neither
+ * hashing the archive nor removing the detached tree blocks live writers. */
+async function guardNativeDetach(
+  channel: Duplex, plan: string, fence: WorkerDetachFence, signal: AbortSignal,
+) {
+  const chunks = channel[Symbol.asyncIterator]();
+  const expect = async (stage: string) => {
+    const expected = Buffer.from(stage + " " + plan + "\n");
+    let received = 0;
+    while (received < expected.length) {
+      const { value, done } = await chunks.next();
+      if (done && received === 0 && stage === "ready") return false;
+      if (done || !Buffer.isBuffer(value) || !value.length ||
+          !value.equals(expected.subarray(received, received + value.length)))
+        throw Error("Worker retirement peer changed its detachment proof");
+      received += value.length;
+    }
+    return true;
+  };
+  if (!await expect("ready")) return false;
+  let detached = false;
+  await fence(async checkTransaction => {
+    signal.throwIfAborted();
+    if (detached) throw Error("Repeated worker retirement detachment");
+    // Never hold shared database locks for an unresponsive native peer.
+    const deadline = setTimeout(() => channel.destroy(Error("Worker detachment timed out")), 8_000);
+    try {
+      channel.write("detach " + plan + "\n");
+      await expect("verified");
+      await checkTransaction();
+      signal.throwIfAborted();
+      if (channel.destroyed) throw Error("Worker detachment expired");
+      channel.write("rename " + plan + "\n");
+      await expect("detached");
+      detached = true;
+    } finally {
+      clearTimeout(deadline);
+    }
+  });
+  signal.throwIfAborted();
+  if (!detached) throw Error("Worker detachment was not authorized");
+  channel.end("finish " + plan + "\n");
+  return true;
+}
+
 // Never inherit the database URL, the registered hub token or cloud credentials in the remover.
 export async function callNative(
   options: Pick<Options, "signal" | "volume">,
   packet: unknown,
+  gate?: { plan: string; fence: WorkerDetachFence },
 ): Promise<unknown> {
   const { signal, volume } = options;
   signal.throwIfAborted();
   const python =
     process.env.AIRFOILFOAM_RETENTION_PYTHON ||
     (existsSync(installed) ? installed : resolve(root, "../.venv/bin/python"));
-  const body = JSON.stringify(packet);
+  if (gate && !sha.test(gate.plan)) throw Error("Invalid detachment plan");
+  const body = JSON.stringify(gate ? { protocol: "fenced-detach-v1", packet } : packet);
   if (!isAbsolute(volume) || Buffer.byteLength(body) > 4 * 1024 ** 2)
     throw Error("Invalid retirement request");
   const child = spawn(python, ["-IB", "-c", main, root, volume], {
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "ignore", gate ? "pipe" : "ignore"],
     env: { PATH: process.env.PATH },
     signal,
   });
   let message = "";
-  await new Promise<void>((complete, fail) => {
+  const exited = new Promise<void>((complete, fail) => {
     child.once("error", fail);
-    child.stdin.once("error", fail);
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdin!.once("error", fail);
+    child.stdout!.on("data", (chunk: Buffer) => {
       if (message.length > 8192) return;
       message += chunk.toString("utf8");
       if (message.length > 8192) child.kill();
@@ -276,18 +330,37 @@ export async function callNative(
         fail(Error("Worker retirement peer failed"));
       else complete();
     });
-    child.stdin.end(body);
+    child.stdin!.end(body);
   });
+  let detached = false;
+  if (gate) {
+    const channel = child.stdio[3];
+    const handoff = channel instanceof Duplex
+      ? guardNativeDetach(channel, gate.plan, gate.fence, signal)
+      : Promise.reject(Error("Missing worker retirement channel"));
+    try {
+      [, detached] = await Promise.all([exited, handoff]);
+    } catch (error) {
+      child.kill();
+      await Promise.allSettled([exited, handoff]);
+      throw error;
+    }
+  } else {
+    await exited;
+  }
   signal.throwIfAborted();
   const { refused, result } = JSON.parse(message);
   if (refused) throw new FileRetentionHold(String(refused));
+  if (gate && !detached) throw Error("Worker retirement peer skipped the database fence");
   return result;
 }
 
-async function native(options: Options, packet: Packet): Promise<Receipt> {
+async function native(options: Options, packet: Packet, gate?: WorkerDetachFence): Promise<Receipt> {
   if (!isClosedProgressiveNativeOwner(packet.owner))
     throw Error("Missing exact retirement filesystem owner");
-  const result = (await callNative(options, packet)) as Receipt;
+  if ((packet.action !== "preview") !== Boolean(gate))
+    throw Error("Missing worker retirement fence");
+  const result = (await callNative(options, packet, gate && { plan: packet.plan!, fence: gate })) as Receipt;
   if (
     !authentic(result, packet.job) ||
     result.status !== (packet.action === "preview" ? "planned" : "removed") ||
@@ -942,6 +1015,7 @@ async function retireClosedWorkerJobInternal(
         authority,
         state: "authorized" as const,
         authorizedAt: new Date().toISOString(),
+        ...(options.queueLane ? { queueLane: options.queueLane } : {}),
         ...(packet.originalMedia
           ? {
               originalMedia: packet.originalMedia.map((p) => p.receipt),
@@ -968,34 +1042,24 @@ async function retireClosedWorkerJobInternal(
   if (!authorization) throw Error("Retirement has no durable authorization");
   const pinned = authorization;
   await released(db, job, prior, signal);
-  return fenced(
-    db,
-    job,
-    { ...prior, retirement: pinned },
-    timeoutMs,
-    async (tx) => {
-      if ((!saved.automaticVerification || prior.media.length) && workingPaths)
-        await assertWorkingPathsUnreferenced(tx, job, workingPaths);
-      const result = await native(options, {
-        ...packet,
-        plan: pinned.plan,
-        files: pinned.files,
-        allocatedBytes: pinned.allocatedBytes,
-      });
-      if (
-        result.files !== pinned.files ||
-        result.allocatedBytes !== pinned.allocatedBytes
-      )
-        throw Error("Retirement result does not match the authorized tree");
-      await persist(tx, job, {
-        ...pinned,
-        ...result,
-        state: "removed",
-        removedAt: new Date().toISOString(),
-      });
-      return result;
-    },
-  );
+  const expected = { ...prior, retirement: pinned };
+  const result = await native(options, {
+    ...packet, plan: pinned.plan, files: pinned.files, allocatedBytes: pinned.allocatedBytes,
+  }, detach => fenced(db, job, expected, timeoutMs, async tx => {
+    if ((!saved.automaticVerification || prior.media.length) && workingPaths)
+      await assertWorkingPathsUnreferenced(tx, job, workingPaths);
+    await detach(async () => { await tx.execute(sql`SELECT 1`); });
+  }));
+  if (result.files !== pinned.files || result.allocatedBytes !== pinned.allocatedBytes)
+    throw Error("Retirement result does not match the authorized tree");
+  // A lost reply leaves the durable authorization for recovery. Only a
+  // verified native removal can turn it into a completed receipt.
+  return fenced(db, job, expected, timeoutMs, async tx => {
+    await persist(tx, job, {
+      ...pinned, ...result, state: "removed", removedAt: new Date().toISOString(),
+    });
+    return result;
+  });
 }
 
 let workerRetentionTail: Promise<void> = Promise.resolve();
@@ -1090,18 +1154,49 @@ async function findNextWorkerRetirement(db: DB) {
       id: string;
       authorization: string | null;
       ordinary: string;
-    }>(sql`SELECT j.id,
-      j.strip_report#>>'{workerRetirement,plan}' AS authorization,
-      j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS ordinary
-      FROM sim_jobs j WHERE ${eligible}
-        AND COALESCE(j.strip_report#>>'{workerRetirement,state}','authorized')='authorized'
-        AND COALESCE((j.strip_report#>>'{workerRetirementRetry,after}')::timestamptz,'-infinity')<=now()
-      ORDER BY (j.strip_report ? 'workerRetirement') DESC,
-        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
-          THEN 1 ELSE 0 END,
-        CASE WHEN j.strip_report#>>'{workerRetirementRetry,reason}' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
-          THEN (j.strip_report#>>'{workerRetirementRetry,attemptedAt}')::timestamptz END ASC NULLS LAST,
-        (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint DESC NULLS LAST,j.id LIMIT 1`);
+      queueLane: WorkerRetirementQueueLane;
+    }>(sql`WITH queued AS MATERIALIZED (
+      SELECT j.id,j.strip_report->'workerRetirement' AS retirement,
+        j.strip_report->'workerRetirementRetry' AS retry,
+        j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS ordinary,
+        (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint AS bytes
+      -- Expose the existing partial-index predicate, then detoast each JSON
+      -- object once. OFFSET 0 retains that boundary without changing eligible.
+      FROM (SELECT id,status,engine_state,engine_job_id,"ingestedAt",stripped_at,
+        request_payload || '{}'::jsonb AS request_payload,
+        strip_report || '{}'::jsonb AS strip_report,ingest_lease_token,ingest_lease_expires_at
+        FROM sim_jobs WHERE strip_report ?| ARRAY['closedProcessorFileRead','closedWorkingFileRead','processorRegistered'] OFFSET 0) j
+      WHERE ${eligible}
+    ), classified AS MATERIALIZED (
+      SELECT *,CASE WHEN retry IS NULL THEN 0
+        WHEN retry->>'reason' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
+          AND coalesce((retry->>'progressFiles')::bigint,0)>0
+          AND coalesce((retry->>'progressBytes')::bigint,0)>0 THEN 1
+        ELSE 2 END AS lane,
+        (retry->>'attemptedAt')::timestamptz AS attempted,
+        (retirement->>'authorizedAt')::timestamptz AS authorized
+      FROM queued
+    ), previous AS (
+      -- Reuse the same eligible-row snapshot, including not-yet-due retries
+      -- and completed authorizations. Successful work must advance fairness
+      -- too; a process restart must not reset it. No second job-table scan.
+      SELECT CASE WHEN attempted>coalesce(authorized,'-infinity') THEN
+        CASE retry->>'queueLane' WHEN 'new' THEN 0 WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
+          ELSE CASE WHEN lane=1 THEN 1 ELSE 2 END END
+        ELSE CASE retirement->>'queueLane' WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2 ELSE 0 END
+        END AS lane
+      FROM classified WHERE greatest(attempted,authorized) IS NOT NULL
+      ORDER BY greatest(attempted,authorized) DESC,id LIMIT 1
+    ) SELECT id,retirement->>'plan' AS authorization,ordinary,
+      CASE lane WHEN 0 THEN 'new' WHEN 1 THEN 'preparation' ELSE 'retry' END AS "queueLane"
+      FROM classified
+      WHERE COALESCE(retirement->>'state','authorized')='authorized'
+        AND COALESCE((retry->>'after')::timestamptz,'-infinity')<=now()
+      -- Recovery remains first. Otherwise take the next nonempty queue in a
+      -- durable three-turn rotation, then rotate retries by age, not bytes.
+      ORDER BY (retirement IS NOT NULL) DESC,
+        mod(lane-coalesce((SELECT lane FROM previous),2)+5,3),
+        attempted ASC NULLS FIRST,bytes DESC NULLS LAST,id LIMIT 1`);
   });
 }
 
@@ -1150,6 +1245,7 @@ export async function retireNextWorkerJob(
           action: resume ? "recover" : "apply",
           plan: candidate.authorization ?? undefined,
           ordinaryPlan: candidate.ordinary,
+          queueLane: candidate.queueLane,
           volume,
           signal: deadline,
           timeoutMs: 30_000,
@@ -1189,6 +1285,7 @@ export async function retireNextWorkerJob(
           : sql`interval '30 minutes'`;
         await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report ||
           jsonb_build_object('workerRetirementRetry',jsonb_build_object('reason',${reason}::text,
+            'queueLane',${candidate.queueLane}::text,
             'after',clock_timestamp()+${retryInterval},'attemptedAt',clock_timestamp(),
             'progressFiles',${boundedTransferProgress ? transferBudget!.successfulFiles : null}::int,
             'progressBytes',${boundedTransferProgress ? transferBudget!.successfulBytes : null}::bigint))

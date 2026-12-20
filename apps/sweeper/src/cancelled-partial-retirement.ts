@@ -16,7 +16,7 @@ import {
   type RegisteredStop,
 } from "./closed-progressive-retention";
 import { RetentionFiles } from "./retention-files";
-import { callNative } from "./worker-retirement";
+import { callNative, type WorkerDetachFence } from "./worker-retirement";
 import {
   prepareWorkerRetirementOriginalMedia,
   type WorkerRetirementMediaRow,
@@ -248,6 +248,7 @@ async function native(
   originals: WorkerRetirementOriginalMedia[],
   authority: { adoption: Adoption; plan: string; files: number; allocatedBytes: number },
   owner: ClosedProgressiveNativeOwner,
+  gate?: WorkerDetachFence,
 ) {
   const packet: Record<string, unknown> = {
     kind,
@@ -267,7 +268,9 @@ async function native(
     packet.files = authority.files;
     packet.allocatedBytes = authority.allocatedBytes;
   }
-  const receipt = ensureReceipt(await callNative({ signal: options.signal, volume: options.volume }, packet), job, action);
+  if ((action !== "preview") !== Boolean(gate)) throw Error("Missing cancelled partial retirement fence");
+  const receipt = ensureReceipt(await callNative({ signal: options.signal, volume: options.volume }, packet,
+    gate && { plan: authority.plan, fence: gate }), job, action);
   if (action !== "preview" &&
       (receipt.plan !== authority.plan || receipt.files !== authority.files || receipt.allocatedBytes !== authority.allocatedBytes))
     throw Error("Cancelled partial native removal differs from the authorized plan");
@@ -345,9 +348,13 @@ export async function retireCancelledPartialJob(
     const finalRecoveryAuthority = await assertCancelledPartialAuthority(
       db, job, signal, saved.adoption.terminalSha256,
     );
+    const result = await native(options, job, "recover", undefined, receiptRows, saved, saved.nativeOwner,
+      detach => fenced(db, job, initial!.strip_report, timeoutMs, async tx => {
+        await assertCancelledPartialLocalAuthority(tx, job, finalRecoveryAuthority);
+        await detach(async () => { await tx.execute(sql`SELECT 1`); });
+      }));
     const removed = await fenced(db, job, initial!.strip_report, timeoutMs, async (tx) => {
       await assertCancelledPartialLocalAuthority(tx, job, finalRecoveryAuthority);
-      const result = await native(options, job, "recover", undefined, receiptRows, saved, saved.nativeOwner);
       const value: Authorization = { ...saved, ...result, state: "removed", removedAt: new Date().toISOString() };
       const updated = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||
         jsonb_build_object('cancelledPartialRetirement',${JSON.stringify(value)}::jsonb)) WHERE id=${job}::uuid RETURNING id`);
@@ -416,9 +423,13 @@ export async function retireCancelledPartialJob(
   const finalAuthority = await assertCancelledPartialAuthority(
     db, job, signal, authority.adoption.terminalSha256,
   );
+  const result = await native(options, job, "apply", inspected, originals, authority, authority.nativeOwner,
+    detach => fenced(db, job, authorizedReport, timeoutMs, async tx => {
+      await assertCancelledPartialLocalAuthority(tx, job, finalAuthority);
+      await detach(async () => { await tx.execute(sql`SELECT 1`); });
+    }));
   const removed = await fenced(db, job, authorizedReport, timeoutMs, async (tx) => {
     await assertCancelledPartialLocalAuthority(tx, job, finalAuthority);
-    const result = await native(options, job, "apply", inspected, originals, authority, authority.nativeOwner);
     const value: Authorization = { ...authority, ...result, state: "removed", removedAt: new Date().toISOString() };
     const updated = await tx.execute(sql`UPDATE sim_jobs SET strip_report=(strip_report ||
       jsonb_build_object('cancelledPartialRetirement',${JSON.stringify(value)}::jsonb)) WHERE id=${job}::uuid RETURNING id`);

@@ -2,8 +2,8 @@
 set -eu
 case "$1" in
   historical)
-    # This focused path uses only the isolated checkout's installed environment.
-    PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 exec .venv/bin/python scripts/dev/run-test-scratch.py --tmpfs-fallback -- .venv/bin/python -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py -k cancelled_historical -q --junitxml="${DEVCOORDINATOR_DIAGNOSTICS_DIR:?}/report.xml" ;;
+    . ./scripts/dev/retention-python.sh
+    PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 exec "$python" scripts/dev/isolated-retirement.py ;;
   workspace) exec corepack pnpm install --offline --frozen-lockfile --ignore-scripts ;;
   schema|seed)
     action="$1"
@@ -12,16 +12,10 @@ case "$1" in
   types)
     exec corepack pnpm --filter @aerodb/sweeper --filter @aerodb/api --filter @aerodb/engine-client typecheck ;;
   node|engine|custody|retirement)
-    # Worktrees can use the repository's installed interpreter; always import this checkout's sources.
-    python="$PWD/.venv/bin/python"
-    if [ ! -x "$python" ]; then
-      common=$(git rev-parse --path-format=absolute --git-common-dir)
-      python="${common%/*}/.venv/bin/python"
-    fi
-    test -x "$python"
+    . ./scripts/dev/retention-python.sh
     export AIRFOILFOAM_RETENTION_PYTHON="$python" PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1
-    if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py; fi
-    if [ "$1" = engine ]; then exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -o tmp_path_retention_policy=failed tests/test_retention.py tests/test_hz_processor_custody.py apps/sweeper/test/test_processor_working_file_probe.py -q; fi
+    if [ "$1" = retirement ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared retirement shard required}"; fi
+    if [ "$1" = engine ]; then exec "$python" scripts/dev/isolated-retirement.py "${2:?Declared engine shard required}"; fi
     if [ "$1" = custody ]; then
       # Coordinator admits each workload separately with its own diagnostics.
       # Native proof needs no database; API and sweeper each get a case clone.

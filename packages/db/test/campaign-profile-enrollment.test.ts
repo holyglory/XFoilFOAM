@@ -218,6 +218,7 @@ import { progressiveCfdOrdinaryAttemptCountSql } from "../src/progressive-attemp
 
 import { createClient, type DB } from "../src/client";
 import { databaseUrl } from "../src/env";
+import { reconcileCampaigns } from "../src/campaign-execution";
 import {
   campaignAirfoilRows,
   campaignEnrollmentScope,
@@ -2498,6 +2499,54 @@ describe("progressive durable stage transitions", () => {
     )!;
     expect(cell.progressive).toMatchObject({ requested: 3 });
     expect(cell.solved).toBe(0);
+
+    // The periodic pass heals missing rows, but a second pass over an
+    // unchanged progressive-only grid must not rewrite them all.
+    const snapshot = () => db.execute(sql`
+      SELECT requested, solved, running, blocked_other, "updatedAt" = 'epoch'::timestamptz AS untouched
+      FROM sim_campaign_progress WHERE campaign_id = ${fixture.campaignId} ORDER BY condition_id
+    `);
+    const expected = { requested: 3, solved: 0, running: 0, blocked_other: 0, untouched: false };
+    const markOld = () => db.execute(sql`
+      UPDATE sim_campaign_progress SET "updatedAt" = 'epoch' WHERE campaign_id = ${fixture.campaignId}
+    `);
+    expect((await reconcileCampaigns(db)).campaignId).toBe(fixture.campaignId);
+    expect(await snapshot()).toEqual([expected, expected]);
+    await markOld();
+    await reconcileCampaigns(db);
+    expect(await snapshot()).toEqual([expected, expected].map(counts => ({ ...counts, untouched: true })));
+
+    // Keep the reason breakdown consistent with the blocked total, but
+    // deliberately inconsistent with the underlying campaign points.
+    await db.execute(sql`
+      UPDATE sim_campaign_progress SET blocked = 1, blocked_other = 1
+      WHERE campaign_id = ${fixture.campaignId} AND condition_id = ${condition.id}
+    `);
+    await reconcileCampaigns(db);
+    expect(await snapshot()).toEqual([expected, expected]);
+
+    // A changed source point invalidates a previously exact projection.
+    await db.execute(sql`
+      UPDATE sim_campaign_points SET state = 'released'
+      WHERE campaign_id = ${fixture.campaignId} AND condition_id = ${condition.id} AND aoa_deg = 0
+    `);
+    await reconcileCampaigns(db);
+    expect((await snapshot()).map(row => row.requested).sort()).toEqual([2, 3]);
+    await db.execute(sql`
+      UPDATE sim_campaign_points SET state = 'requested'
+      WHERE campaign_id = ${fixture.campaignId} AND condition_id = ${condition.id} AND aoa_deg = 0
+    `);
+    await reconcileCampaigns(db);
+    expect(await snapshot()).toEqual([expected, expected]);
+
+    // A second eligible campaign relies on timestamp rotation to get its turn.
+    await markOld();
+    const other = await campaign("paused", [35.713]);
+    expect((await reconcileCampaigns(db)).campaignId).toBe(fixture.campaignId);
+    expect(await snapshot()).toEqual([expected, expected]);
+    expect((await reconcileCampaigns(db)).campaignId).toBe(other);
+    expect((await campaignSummary(db, fixture.campaignId)).conditions.map(c => c.progressive))
+      .toEqual([expectedCoverage, expectedCoverage]);
   }, 120_000);
 
   it.skipIf(process.env.PROGRESSIVE_PREDICTION_REPAIR_LIVE !== "1")(
@@ -6005,13 +6054,15 @@ describe("progressive CPU admission", () => {
     });
   }, 120_000);
 
+  const remoteDispatchJourneyTimeoutMs = 300_000;
   // This journey also clones the hub and worker databases and starts the
   // registered HTTP service to verify a genuine rejection and expiry fence.
+  // Its case lease must outlast the test; promise expiry is forced below.
   it("progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop", async () => {
     await ready(async () => {
       const leases = await claimProgressiveCfdBatch(db, {
         owner: "remote-dispatch-fixture",
-        leaseSeconds: 120,
+        leaseSeconds: Math.ceil((2 * remoteDispatchJourneyTimeoutMs) / 1_000),
         solverBudgetVersion: 2,
       });
       const composed = await composeProgressiveCfdJob(db, leases, {
@@ -6466,7 +6517,7 @@ describe("progressive CPU admission", () => {
         );
       }
     });
-  }, 300_000);
+  }, remoteDispatchJourneyTimeoutMs);
 
   it("does not reserve remote CPU for an unstarted dispatch after its case lease expires", async () => {
     await ready(async () => {

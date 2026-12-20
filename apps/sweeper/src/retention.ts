@@ -18,11 +18,7 @@ import { eq, inArray, sql } from "drizzle-orm";
 import { readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-import {
-  removeClosedProgressiveRoots,
-  stripClosedProgressiveJobs as stripVerifiedClosedJobs,
-  type ClosedProgressiveBackend,
-} from "./closed-progressive-retention";
+import { stripClosedProgressiveJobs as stripVerifiedClosedJobs, type ClosedProgressiveBackend } from "./closed-progressive-retention";
 import { configuredDeploymentRole } from "./config";
 import { RetentionFiles } from "./retention-files";
 import { prepareClosedFrameImageCustody } from "./worker-retirement";
@@ -241,16 +237,11 @@ export async function stripTerminalJobs(
     : 0;
   const remainingStripMax = config.stripMaxPerTick - progressiveStripped;
   if (remainingStripMax <= 0) return progressiveStripped;
-  const progressiveRootsRemoved = backend
-    ? await removeClosedProgressiveRoots(db, backend, now, config.stripMinAgeMs, remainingStripMax, queryTimeoutMs, options.signal)
-    : 0;
-  const remainingAfterRoots = remainingStripMax - progressiveRootsRemoved;
-  if (remainingAfterRoots <= 0) return progressiveStripped + progressiveRootsRemoved;
   const reclaimOptionalCaseState = options.reclaimOptionalCaseState === true;
   const requireDurableMediaBinding =
     options.requireDurableMediaBinding ??
     Boolean(process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim());
-  const candidateScanLimit = Math.min(64, Math.max(8, remainingAfterRoots * 4));
+  const candidateScanLimit = Math.min(64, Math.max(8, remainingStripMax * 4));
   const candidates = (await db.transaction(async (rawTransaction) => {
     const transaction = rawTransaction as unknown as DB;
     await transaction.execute(
@@ -585,7 +576,7 @@ export async function stripTerminalJobs(
       AND (NOT ${requireDurableMediaBinding} OR NOT has_unbound_result_media
            OR error = ${DISK_PRESSURE_CANCELLATION_MARKER})
     ORDER BY terminal_at ASC, id ASC
-    LIMIT ${remainingAfterRoots}
+    LIMIT ${remainingStripMax}
   `);
   })) as unknown as StripCandidate[];
 
