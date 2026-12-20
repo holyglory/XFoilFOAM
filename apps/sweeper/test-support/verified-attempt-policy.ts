@@ -119,7 +119,7 @@ function stored(db: DB) {
     WHERE e.completed AND e.action='shorten' ORDER BY a.id`);
 }
 
-export async function verifyMixedAttemptPolicy(db: DB, namespace: string) {
+export async function seedMixedAttemptPolicy(db: DB) {
   const memory = new SettlementGcs();
   const local = await seedSettledHistory(db, { memory });
   const scientific = await seedSettledHistory(db, { memory });
@@ -133,6 +133,14 @@ export async function verifyMixedAttemptPolicy(db: DB, namespace: string) {
     memory,
     uransPoint: { ...periodicPoint(0, 3, false), fidelity: "urans_precalc" },
   });
+  return { local, scientific, transient, noReceipt };
+}
+
+export async function verifyMixedAttemptPolicy(
+  db: DB,
+  namespace: string,
+  { local, scientific, transient, noReceipt }: Awaited<ReturnType<typeof seedMixedAttemptPolicy>>,
+) {
   const deps = verifiedAttemptTestDependencies(db, local);
   const originalBucket = env.evidenceBucket;
   try {
@@ -143,7 +151,6 @@ export async function verifyMixedAttemptPolicy(db: DB, namespace: string) {
     const url = new URL(databaseUrl());
     url.searchParams.set("options", `-c search_path=${namespace},public`);
     vi.stubEnv("DATABASE_URL", url.toString());
-    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
     vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "fixture");
     const invoke = async (...args: string[]) => {
       const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
@@ -313,7 +320,6 @@ export async function verifyMixedAttemptPolicy(db: DB, namespace: string) {
   } finally {
     env.evidenceBucket = originalBucket;
     vi.restoreAllMocks();
-    vi.unstubAllEnvs();
   }
 }
 
@@ -493,7 +499,6 @@ export async function verifyPausedWorkerRole(db: DB) {
   } finally {
     env.evidenceBucket = priorBucket;
     vi.restoreAllMocks();
-    vi.unstubAllEnvs();
   }
 }
 
@@ -518,20 +523,16 @@ export async function verifyAttemptPolicyRole(db: DB) {
   expect((await getAttemptEvidenceStoragePolicy(db))?.shorteningEnabled).toBe(
     false,
   );
-  try {
-    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
-    await expect(
-      attemptEvidenceStorageMain([
-        "enable-verified",
-        "--consumer-contract",
-        "1",
-      ]),
-    ).rejects.toThrow("HZ custody");
-    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "unsupported-role");
-    await expect(
-      attemptEvidenceStorageMain(["preview-verified"]),
-    ).rejects.toThrow("must be hub or remote-solver");
-  } finally {
-    vi.unstubAllEnvs();
-  }
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  await expect(
+    attemptEvidenceStorageMain([
+      "enable-verified",
+      "--consumer-contract",
+      "1",
+    ]),
+  ).rejects.toThrow("HZ custody");
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "unsupported-role");
+  await expect(
+    attemptEvidenceStorageMain(["preview-verified"]),
+  ).rejects.toThrow("must be hub or remote-solver");
 }
