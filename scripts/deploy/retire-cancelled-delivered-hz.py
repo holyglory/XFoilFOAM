@@ -2988,7 +2988,7 @@ VERIFY_ABORTED = r"""
 import sys,json,hashlib,os
 from pathlib import Path
 src=Path("/app/src")
-if hashlib.sha256((src/"airfoilfoam/evidence_store.py").read_bytes()).hexdigest()!="6a8d73f28e699579f80f368cd7457f2af71852cd3c00025d7c4909d093047a58":
+if hashlib.sha256((src/"airfoilfoam/evidence_store.py").read_bytes()).hexdigest()!="f0faa9c24a0577671ddfed8fd489ac70e6d557abbf1c4418b379611472efd5ab":
  print(json.dumps({"error":"verifier-revision"}));raise SystemExit(2)
 sys.path.insert(0,str(src))
 from airfoilfoam.evidence_store import verify_local_archive_manifest_members
