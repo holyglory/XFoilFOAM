@@ -1729,6 +1729,17 @@ for (const { members, resultBytes, points, inline } of [
             expect(
               new Set((await coveredRows(f)).map((r) => r.source_sequence)),
             ).toEqual(new Set([f.sourceSequence]));
+            // Equal result tokens must never substitute one report's signed
+            // envelope for another, including across the page boundary.
+            const signatures = await f.db.execute(sql`
+              SELECT sequence::int, report_signature, source_signature
+              FROM progressive_worker_staging_copies
+              WHERE sim_job_id=${f.executionId}::uuid ORDER BY sequence`);
+            expect([...signatures]).toEqual(p.page.members.map((member) => ({
+              sequence: member.sequence,
+              report_signature: member.contentSignature,
+              source_signature: sourcePage.page.members[0].contentSignature,
+            })));
           }
           // Retained by the parent's governed log. maxRSS is the process peak,
           // including fixture construction; child failure containment is tested
@@ -1788,17 +1799,19 @@ for (const { members, resultBytes, points, inline } of [
   );
 }
 
-it("refuses an authenticated archived history after one stored evidence sample changes", async () => {
+it.each([false, true])("refuses an authenticated archived history after one stored evidence sample changes (separate source=%s)", async (separateSource) => {
   await fixture(
     async (f) => {
       await prepareBackground(f);
-      await apply(f, await pageFor(f, [3473, f.sourceSequence]));
+      if (separateSource) await apply(f, await pageFor(f, [f.sourceSequence]));
+      await apply(f, await pageFor(f, separateSource ? [3473] : [3473, f.sourceSequence]));
       const prepared = await prepareHistoricalWorkerStagingCopies(
         f.db,
         f.executionId,
         3473,
       );
       expect(prepared).not.toBeNull();
+      expect(prepared?.metrics.pages).toBe(separateSource ? 2 : 1);
       await f.db
         .execute(sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{force_history,cl,399}','0.420001'::jsonb,false)
       WHERE id IN (SELECT result_attempt_id FROM progressive_worker_evidence_attempts WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence})`);
