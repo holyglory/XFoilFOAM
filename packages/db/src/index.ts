@@ -27,6 +27,7 @@ export * from "./solver-evidence-geometry";
 export * from "./progressive-cfd-settlement";
 export * from "./progressive-cfd-numerical-recovery";
 export * from "./progressive-cfd-stages";
+export * from "./progressive-fast-pass-policy";
 export * from "./progressive-cfd-recovery";
 export * from "./progressive-fast-no-start-gap-recovery";
 export * from "./progressive-fast-exhausted-claims";

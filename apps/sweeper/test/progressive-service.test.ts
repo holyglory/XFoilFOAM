@@ -6,6 +6,7 @@ import type { SQL } from "drizzle-orm";
 const mocks = vi.hoisted(() => ({
   reconcileScope: vi.fn(),
   initialize: vi.fn(),
+  fastPass: vi.fn(),
   reuse: vi.fn(),
   unbound: vi.fn(),
   inactive: vi.fn(),
@@ -37,6 +38,9 @@ vi.mock("@aerodb/db/progressive-execution-policy", () => ({
 vi.mock("@aerodb/db/progressive-cfd-reuse", () => ({
   reconcileAcceptedProgressiveCfdEvidence: mocks.reuse,
 }));
+vi.mock("@aerodb/db/progressive-fast-pass-planner", () => ({
+  refreshFastPassTargets: mocks.fastPass,
+}));
 vi.mock("@aerodb/db/progressive-diagnostic-retry-reviews", () => ({
   processDiagnosticRetryReviews: mocks.diagnosticReviews,
 }));
@@ -67,6 +71,7 @@ function notifications() {
 }
 
 beforeEach(() => {
+  mocks.fastPass.mockResolvedValue(0);
   mocks.expiredDeliveries.mockResolvedValue(0);
   mocks.diagnosticReviews.mockResolvedValue({ inspected: 0, inserted: 0, deferred: 0, stale: 0 });
 });
@@ -101,9 +106,11 @@ it("runs stage maintenance again without a solver notification and cleans its wa
     campaignsCompleted: 0,
   });
   const dialect = new PgDialect();
+  let fastEpoch: string | null = null;
   const db = {
     execute: vi.fn(async (query: SQL) =>
-      dialect.sqlToQuery(query).sql.includes("FROM sweeper_state") ? [{ enabled: true, remote: false }] : []),
+      dialect.sqlToQuery(query).sql.includes("FROM sweeper_state")
+        ? [{ enabled: true, remote: false, fast_epoch: fastEpoch }] : []),
   } as unknown as DB;
   const channel = notifications();
   const owner = new AbortController();
@@ -124,6 +131,14 @@ it("runs stage maintenance again without a solver notification and cleans its wa
   expect(mocks.initialize).toHaveBeenCalledTimes(2);
   expect(mocks.stages).toHaveBeenCalledTimes(2);
   expect(mocks.diagnosticReviews).toHaveBeenCalledTimes(2);
+  expect(mocks.fastPass).not.toHaveBeenCalled();
+  fastEpoch = "11111111-1111-4111-8111-111111111111";
+  mocks.fastPass.mockResolvedValueOnce(16).mockResolvedValueOnce(3);
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(mocks.fastPass.mock.calls).toEqual([[db, fastEpoch], [db, fastEpoch], [db, fastEpoch]]);
+  expect(mocks.fastPass.mock.invocationCallOrder[2]).toBeLessThan(mocks.stages.mock.invocationCallOrder.at(-1)!);
+  expect(mocks.initialize).toHaveBeenCalledTimes(3);
+  expect(reports.filter(r => r.component === "progressive-fast-passes").map(r => r.targets)).toEqual([16, 3]);
   expect(mocks.classifyRetained).not.toHaveBeenCalled();
   expect(mocks.expiredDeliveries).not.toHaveBeenCalled();
   expect(reports.filter(receipt => "error" in receipt)).toEqual([]);
@@ -164,7 +179,8 @@ it("keeps retained evidence classification on the maintenance cadence", async ()
   const db = {
     execute: vi.fn(async (query: SQL) => {
       const text = dialect.sqlToQuery(query).sql;
-      if (text.includes("FROM sweeper_state")) return [{ enabled: true, remote: true }];
+      if (text.includes("FROM sweeper_state"))
+        return [{ enabled: true, remote: true, fast_epoch: "11111111-1111-4111-8111-111111111111" }];
       if (text.includes("SELECT DISTINCT receipt.sim_job_id")) return [{ id: "11111111-1111-4111-8111-111111111111" }];
       if (text.includes("FROM sim_jobs job"))
         return [{ id: "job-1", airfoil_id: "airfoil-1", simulation_preset_revision_id: "preset-1" }];
@@ -189,6 +205,7 @@ it("keeps retained evidence classification on the maintenance cadence", async ()
     "job-1",
   );
   expect(mocks.classifyRetained).toHaveBeenCalledOnce();
+  expect(mocks.fastPass).not.toHaveBeenCalled();
   expect(reports).toContainEqual({
     component: "progressive-terminal-evidence-classification",
     classified: 1,

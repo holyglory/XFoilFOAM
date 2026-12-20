@@ -16,6 +16,7 @@ import type { EngineClient } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { effectiveProgressiveStageSql } from "@aerodb/db/progressive-execution-policy";
 import { reconcileAcceptedProgressiveCfdEvidence } from "@aerodb/db/progressive-cfd-reuse";
+import { refreshFastPassTargets } from "@aerodb/db/progressive-fast-pass-planner";
 import { processDiagnosticRetryReviews } from "@aerodb/db/progressive-diagnostic-retry-reviews";
 import { runProgressiveBaselineBatch } from "./progressive-baselines";
 import { requeueExpiredProgressiveDeliveries } from "./progressive-expired-evidence-retry";
@@ -93,6 +94,7 @@ async function runProgressiveBaselineWork(
   let maintenancePage: Promise<void> | undefined;
   let nextMaintenance = Infinity;
   let maintenanceDue = true;
+  let fastStageDue = false;
   let remoteExpiryDue = false;
   let nextRemoteExpiry = Infinity;
   let remoteWorker = false;
@@ -200,9 +202,11 @@ async function runProgressiveBaselineWork(
         let runMaintenance = maintenanceDue;
         maintenanceDue = false;
         const [settings] = (await db.execute(sql`
-          SELECT state.enabled, coalesce((SELECT remote_solver_enabled FROM sync_api_settings LIMIT 1), false) AS remote
+          SELECT state.enabled, coalesce((SELECT remote_solver_enabled FROM sync_api_settings LIMIT 1), false) AS remote,
+            (SELECT id FROM calculation_epochs WHERE current AND EXISTS
+              (SELECT FROM campaign_fast_pass_policies)) AS fast_epoch
           FROM sweeper_state state WHERE state.id = 1
-        `)) as unknown as Array<{ enabled: boolean; remote: boolean }>;
+        `)) as unknown as Array<{ enabled: boolean; remote: boolean; fast_epoch: string | null }>;
         remoteWorker = Boolean(settings?.remote);
         const firstForegroundPass = initialForegroundPass;
         initialForegroundPass = false;
@@ -279,6 +283,18 @@ async function runProgressiveBaselineWork(
           continue;
         }
         if (!settings?.enabled || signal.aborted) continue;
+        // One independently committed planner page per foreground turn. A
+        // productive page wakes its successor without rerunning all recovery
+        // scans. The empty confirmation pass checks for a newly settled cohort.
+        const refreshed = settings.fast_epoch
+          ? await refreshFastPassTargets(db, settings.fast_epoch)
+          : 0;
+        if (refreshed > 0) {
+          pending = true;
+          fastStageDue = true;
+          report({ component: "progressive-fast-passes", targets: refreshed });
+        }
+        if (signal.aborted) break;
         if (!policyReconciled) {
           const invalidated = await invalidateProgressiveFitPolicy(
             db,
@@ -333,9 +349,12 @@ async function runProgressiveBaselineWork(
           pending = true;
           report({ component: "progressive-fitting", ...fitting });
         }
-        const stages = runMaintenance
+        const settleFast = fastStageDue && !refreshed;
+        const stages = runMaintenance || settleFast
           ? await advanceProgressiveCfdStages(db)
           : { admitted: 0, closed: 0, waiting: 0, campaignsCompleted: 0 };
+        if (runMaintenance || settleFast)
+          fastStageDue = Boolean(settings.fast_epoch && (refreshed || stages.closed));
         if (stages.admitted || stages.closed || stages.campaignsCompleted) {
           pending = true;
           report({ component: "progressive-cfd-stages", ...stages });
