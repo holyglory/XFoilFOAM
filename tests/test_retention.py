@@ -10877,8 +10877,12 @@ def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_pat
     _write_json(root / "request.json", {"execution_id": job})
     state = {"job_id": job, "state": "cancelled", "active_pids": [], "completed_cases": 0}
     _write_json(root / "status.json", state)
-    assert discard(tmp_path, job, False, set(), lambda: True) == "planned"
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="scientific or unknown"):
+            discard(tmp_path, job, apply, set(), lambda: True)
     assert working.is_file()
+    (working.parent / "link").unlink()
+    working.unlink()
     for path in locks:
         with path.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -10896,8 +10900,7 @@ def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_pat
     _write_json(root / "result.json", {**state, "polars": [{"attempts": [{}]}]})
     with pytest.raises(ValueError, match="has results"):
         discard(tmp_path, job, True, set(), lambda: True)
-    _write_json(root / "result.json", {**state, "polars": []})
-    assert working.is_file()
+    _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": []})
     (root / ".publication.lock").unlink()
     assert discard(tmp_path, job, False, set(), lambda: True) == "planned"
     assert not (root / ".publication.lock").exists()
@@ -10905,6 +10908,12 @@ def test_cancelled_workspace_requires_no_results_and_exclusive_execution(tmp_pat
     with pytest.raises(ValueError, match="lost database transaction"):
         discard(tmp_path, job, True, set(), lambda: next(sequence))
     assert (sub / module["STAGE"] / ".publication.lock").is_file()
+    staged_raw = _write(sub / module["STAGE"] / "meshes/held/points", b"old peer retained raw mesh")
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="scientific or unknown"):
+            discard(tmp_path, job, apply, set(), lambda: True)
+        assert staged_raw.read_bytes() == b"old peer retained raw mesh"
+    staged_raw.unlink()
     assert discard(tmp_path, job, False, set(), lambda: True) == "interrupted"
     assert discard(tmp_path, job, True, set(), lambda: True) == "removed"
     assert discard(tmp_path, job, True, set(), lambda: True) == "absent"
@@ -12818,7 +12827,7 @@ def test_finished_fast_v2_hz_scratch_previews_native_owners_and_historical_marke
     assert _retention_snapshot(roots[job][1]) == before
     assert keep.read_bytes() == b"unrelated native bytes"
 
-def test_started_zero_output_cancellation_retirement_keeps_fences_and_orders_missing_publication_lock(tmp_path):
+def test_started_zero_output_cancellation_retirement_keeps_fences_and_orders_missing_publication_lock(tmp_path, monkeypatch):
     import airfoilfoam.worker_retirement as retirement
     from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
 
@@ -12850,6 +12859,51 @@ def test_started_zero_output_cancellation_retirement_keeps_fences_and_orders_mis
     })
     _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": []})
 
+    status = json.loads((root / "status.json").read_text())
+    empty_result = {"job_id": job, "state": "cancelled", "polars": []}
+    # The live failure has no published point, but raw bytes are still evidence.
+    for relative in (
+        "cases/polar/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat",
+        "cases/polar/log.rhoPimpleFoam", "cases/polar/transient_a0/300/U",
+        "cases/polar/unknown.bin", "meshes/polar/constant/polyMesh/points",
+        "cases/polar/empty-unknown",
+    ):
+        raw = _write(root / relative, b"" if relative.endswith("empty-unknown") else b"original raw bytes")
+        for preview in (True, False):
+            receipt = retirement._started_cancelled_batch(tmp_path, {"preview": preview, "owners": [packet]})[0]
+            assert receipt["status"] == "held"
+            assert raw.read_bytes() == (b"" if relative.endswith("empty-unknown") else b"original raw bytes")
+            assert root.exists() and not (submission / ".retiring-explicit-cancellation-v1").exists()
+        raw.unlink()
+    for name, value in (
+        ("result", {**empty_result, "metadata": {"force_history": {"cl": [0.2]}}}),
+        ("status", {**status, "extra": {"history": [1]}}),
+        ("runtime", {"job_id": job, "process_count": 0, "nested": {"results": [1]}}),
+        ("runtime", {"job_id": job, "process_count": 0, "solver_budget_progress": {
+            "version": 1, "job_id": job, "observed_at": "2026-12-20T00:00:00Z", "cases": [
+                {"chord": 2, "speed": 89, "aoa_deg": -5, "solver_active_seconds": 43182.38275611587,
+                 "limit_seconds": 43159.70306248404, "solver_running": False}]}}),
+    ):
+        path = root / (name + ".json")
+        before = path.read_bytes() if path.exists() else None
+        _write_json(path, value)
+        held = path.read_bytes()
+        for preview in (True, False):
+            assert retirement._started_cancelled_batch(tmp_path, {"preview": preview, "owners": [packet]})[0]["status"] == "held"
+            assert path.read_bytes() == held
+        if before is None:
+            path.unlink()
+        else:
+            path.write_bytes(before)
+    # Authenticated report fields must not hide output absent from local JSON.
+    published = {**packet, "published": {"status": status,
+        "result": {**empty_result, "metadata": {"forces": [1]}}}}
+    assert retirement._started_cancelled_batch(tmp_path, {"preview": False, "owners": [published]})[0]["status"] == "held"
+
+    # Genuinely disposable process metadata and empty subdirectories still retire.
+    _write_json(root / "cases/polar/march_budget.json", {"end_t": 1.0, "budget_s": 900.0, "wall_start": 1.0})
+    _write_json(root / "runtime.json", {"job_id": job, "worker_pid": 17, "process_count": 0, "processes": []})
+
     batch = {"preview": True, "owners": [packet]}
     assert retirement._started_cancelled_batch(tmp_path, batch)[0]["status"] == "planned"
     assert not (root / ".publication.lock").exists(), "preview must remove a lock created for an old root"
@@ -12858,6 +12912,17 @@ def test_started_zero_output_cancellation_retirement_keeps_fences_and_orders_mis
     assert retirement._started_cancelled_batch(tmp_path, batch)[0]["status"] == "held"
     _write_json(root / "result.json", {"job_id": job, "state": "cancelled", "polars": []})
 
+    stage = submission / ".retiring-explicit-cancellation-v1"
+    with monkeypatch.context() as patched:
+        patched.setattr(retirement.shutil, "rmtree", lambda _: (_ for _ in ()).throw(OSError("interrupted unlink")))
+        assert retirement._started_cancelled_batch(tmp_path, {"preview": False, "owners": [packet]})[0]["status"] == "held"
+    assert stage.exists() and not root.exists()
+    saved = _write(stage / "cases/old-peer/coefficient.dat", b"detached unpublished history")
+    for preview in (True, False):
+        assert retirement._started_cancelled_batch(tmp_path, {"preview": preview, "owners": [packet]})[0]["status"] == "held"
+        assert saved.read_bytes() == b"detached unpublished history"
+    saved.unlink()
+    assert retirement._started_cancelled_batch(tmp_path, {"preview": True, "owners": [packet]})[0]["status"] == "interrupted"
     result = retirement._started_cancelled_batch(tmp_path, {"preview": False, "owners": [packet]})[0]
     assert result["status"] == "removed"
     assert not root.exists() and not (submission / ".retiring-explicit-cancellation-v1").exists()

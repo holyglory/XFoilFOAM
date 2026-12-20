@@ -29,6 +29,7 @@ from .closed_progressive_retention import _case_path, _point_media, reclaim_clos
 from .evidence_store import manifest_bundle_member_set_sha256
 from .retention import JobRetentionRefused
 from .worker_retirement_vtk import verified_transient_vtk
+from .cancelled_zero_output import metadata as zero_output_metadata, workspace as zero_output_workspace
 
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -942,6 +943,7 @@ def _started_cancelled_contents(directory, job, engine):
                 result.get("polars") == [] and not result.get("points") and
                 not result.get("attempts") and not result.get("evidence_artifacts"),
                 "cancelled workspace has a result")
+    zero_output_workspace(directory, job)
     files, allocated = _zero_output_entries(directory)
     return files, allocated
 
@@ -952,6 +954,12 @@ def discard_started_cancellation(volume, packet, preview):
     engine = packet["engine"]
     require(isinstance(engine, dict) and engine.get("family") == "openfoam" and _UUID.fullmatch(job)
             and volume.is_absolute(), "invalid started cancellation owner")
+    if "published" in packet:
+        published = packet["published"]
+        require(type(published) is dict and set(published) == {"status", "result"}, "invalid published cancellation")
+        zero_output_metadata(published["status"], "status", job)
+        if published["result"] is not None:
+            zero_output_metadata(published["result"], "result", job)
     root = volume / "jobs" / job
     submission = volume / "submissions" / job
     staged = submission / ".retiring-explicit-cancellation-v1"
@@ -981,9 +989,16 @@ def discard_started_cancellation(volume, packet, preview):
         require(staged.resolve(strict=True) == staged and staged.is_dir() and
                 staged.stat().st_dev == submission.stat().st_dev and not os.path.lexists(root) and
                 shutil.rmtree.avoids_symlink_attacks, "unverified cancelled stage")
-        if preview:
-            return {"job": job, "status": "interrupted", "files": 0, "allocatedBytes": 0}
-        shutil.rmtree(staged)
+        # A detached tree from an older peer has no trustworthy zero-output
+        # proof. Revalidate it under both native locks before any replay unlink.
+        with _lock(staged / ".execute.lock"), _optional_lock(staged / ".publication.lock"):
+            files, allocated = _started_cancelled_contents(staged, job, engine)
+            if preview:
+                return {"job": job, "status": "interrupted", "files": 0, "allocatedBytes": 0}
+            require(not os.path.lexists(root) and
+                    _started_cancelled_fence(submission, job, engine, {staged.name}) == fence,
+                    "cancelled workspace owner changed before unlink")
+            shutil.rmtree(staged)
         _sync(submission)
         require(not os.path.lexists(root) and not os.path.lexists(staged) and
                 _started_cancelled_fence(submission, job, engine, set()) == fence,

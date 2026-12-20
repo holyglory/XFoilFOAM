@@ -5931,6 +5931,53 @@ it("retires a started zero-output cancellation after current hub affirmation and
       expect(JSON.parse(await readFile(join(directory, "result.json"), "utf8"))).toMatchObject({ job_id: id });
       // An unrelated continuation with the same prefix must never be truncated to a UUID.
       await db.execute(sql`UPDATE sim_jobs SET request_payload=${continuation(id + "-other")}::jsonb WHERE id=${child}`);
+      // The real incident's absent polars remains ineligible; never widen that
+      // SQL guard to make the strengthened native rejection reachable.
+      const absentPolars = { ...report, result: { state: "cancelled" } };
+      await db.execute(sql`UPDATE progressive_worker_reports SET report=${JSON.stringify(absentPolars)}::jsonb,
+        content_signature=${analysisContentHash(absentPolars)} WHERE sim_job_id=${id}`);
+      expect(await retireCancelledWorkers(db, AbortSignal.timeout(30000), { volume, job: id, preview: true })).toEqual([]);
+      await db.execute(sql`UPDATE progressive_worker_reports SET report=${JSON.stringify(report)}::jsonb,
+        content_signature=${analysisContentHash(report)} WHERE sim_job_id=${id}`);
+
+      for (const [relative, body] of [
+        ["cases/polar/transient_a0/postProcessing/forceCoeffs/0/coefficient.dat", "original force samples"],
+        ["cases/polar/log.rhoPimpleFoam", "original solver log"],
+        ["cases/polar/300/U", "original final field"],
+        ["meshes/polar/constant/polyMesh/points", "original mesh"],
+        ["cases/polar/unknown", ""],
+        ["runtime.json", JSON.stringify({ job_id: id, process_count: 0, nested: { force_history: { cl: [0.2] } } })],
+        ["result.json", JSON.stringify({ job_id: id, state: "cancelled", polars: [], metadata: { history: [1] } })],
+      ]) {
+        const path = join(directory, relative);
+        const parent = path.slice(0, path.lastIndexOf("/"));
+        await mkdir(parent, { recursive: true });
+        const previous = existsSync(path) ? await readFile(path) : null;
+        await writeFile(path, body);
+        // Named preview and ordinary batch apply share the real DB/native path.
+        for (const options of [{ job: id, preview: true }, { preview: false }]) {
+          await db.execute(sql`UPDATE sim_jobs SET strip_report='{}'::jsonb WHERE id=${id}`);
+          expect(await retireCancelledWorkers(db, AbortSignal.timeout(30000), { volume, ...options }), relative)
+            .toMatchObject([{ job: id, status: "held" }]);
+          expect(await readFile(path, "utf8"), relative).toBe(body);
+          expect(existsSync(directory)).toBe(true);
+          expect(existsSync(join(submission, ".retiring-explicit-cancellation-v1"))).toBe(false);
+        }
+        if (previous === null) await rm(path);
+        else await writeFile(path, previous);
+      }
+      const nestedReport = { ...report, result: { job_id: id, state: "cancelled", polars: [], metadata: { forces: [1] } } };
+      await db.execute(sql`UPDATE sim_jobs SET strip_report='{}'::jsonb WHERE id=${id}`);
+      await db.execute(sql`UPDATE progressive_worker_reports SET report=${JSON.stringify(nestedReport)}::jsonb,
+        content_signature=${analysisContentHash(nestedReport)} WHERE sim_job_id=${id}`);
+      expect(await retireCancelledWorkers(db, AbortSignal.timeout(30000), { volume, preview: true }))
+        .toMatchObject([{ job: id, status: "held" }]);
+      expect(existsSync(directory)).toBe(true);
+      await db.execute(sql`UPDATE progressive_worker_reports SET report=${JSON.stringify(report)}::jsonb,
+        content_signature=${analysisContentHash(report)} WHERE sim_job_id=${id}`);
+      await db.execute(sql`UPDATE sim_jobs SET strip_report='{}'::jsonb WHERE id=${id}`);
+      await writeFile(join(directory, "runtime.json"), JSON.stringify({ job_id: id, worker_pid: 123, process_count: 0, processes: [] }));
+      await writeFile(join(directory, "cases/polar/march_budget.json"), JSON.stringify({ end_t: 1, budget_s: 900, wall_start: 1 }));
       const receipts = await retireCancelledWorkers(db, AbortSignal.timeout(30000), { volume });
       expect(receipts).toMatchObject([{ job: id, status: "removed" }]);
       expect(await readFile(join(submission, ".submission-accepted.json"), "utf8")).toContain("accepted");
