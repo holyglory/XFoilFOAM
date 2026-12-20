@@ -123,6 +123,45 @@ function requestedGrid(angles: number[]): number[] {
   return [...new Set(angles)].sort((left, right) => left - right);
 }
 
+/** Fill the endpoints first, then maximize separation in degrees on the sealed grid. */
+export function nextEvenFastAngle(
+  requestedAngles: number[],
+  occupiedAngles: number[],
+): number | null {
+  const grid = requestedGrid(requestedAngles);
+  const occupied = new Set(occupiedAngles);
+  const anchors = grid.filter((angle) => occupied.has(angle));
+  if (anchors.length !== occupied.size)
+    throw new Error("Occupied angle is outside the sealed requested scope");
+
+  const low = grid[0];
+  const high = grid.at(-1)!;
+  if (!occupied.has(low)) return low;
+  if (!occupied.has(high)) return high;
+
+  // Both endpoints are occupied, so each candidate has two bracketing anchors.
+  const middle = low / 2 + high / 2;
+  let right = 1;
+  let best: number | null = null;
+  let bestDistance = 0;
+  for (const angle of grid) {
+    if (occupied.has(angle)) continue;
+    while (anchors[right] < angle) right++;
+    const distance = Math.min(angle - anchors[right - 1], anchors[right] - angle);
+    // Ascending order keeps the lower angle on a symmetric tie.
+    if (
+      best === null ||
+      distance > bestDistance ||
+      (distance === bestDistance &&
+        Math.abs(angle - middle) < Math.abs(best - middle))
+    ) {
+      best = angle;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
 export function initialFastAnchors(
   angles: number[],
   prediction: PredictionAnchorSample[] | null,
