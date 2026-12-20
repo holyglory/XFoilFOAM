@@ -261,6 +261,10 @@ No error message, cause, query, path, source identity, URL or credential enters
 this diagnostic. Manual CLI failures use fixed reason text; automatic logs keep
 their existing retry bucket. The `workerRetirementRetry` document, intervals,
 successful transfer counters and all custody/removal gates remain unchanged.
+Batch receipt failures distinguish the actual `httpStatus` from an individual
+`itemStatus`: `receipt-item-held`, HTTP 200 and item 503 can explain a hold even
+when every observed HTTP response succeeded. No item failure is retried or
+accepted as partial proof.
 
 Both registered and native-original fresh verification use the same existing
 read-only POST admission helper. Only the exact `sync_capacity_busy` response

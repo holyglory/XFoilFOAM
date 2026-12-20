@@ -259,7 +259,8 @@ export async function readWorkerOriginalMediaCustodies(
     if ((item.status !== 409 && item.status !== 503) || Object.hasOwn(item, "receipt"))
       throw Error("Invalid original media lookup outcome");
     return markRetirementFailure(Error(`Original media custody request failed (${item.status})`), {
-      phase: "receipt", code: item.status === 503 ? "http-503" : "source-changed", httpStatus: item.status,
+      ...mediaResponses.get(response), phase: "receipt", code: item.status === 503 ? "receipt-item-held" : "source-changed",
+      httpStatus: response.status, itemStatus: item.status,
     });
   });
 }
