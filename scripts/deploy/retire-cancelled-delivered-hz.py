@@ -1394,7 +1394,7 @@ import {analysisContentHash} from "@aerodb/db/analysis-target";
 
 const diagnosticPointFields=new Set(__DIAGNOSTIC_POINT_FIELDS__);
 export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagnostics=null,openArchive=null) {
-  const check=(ok)=>{if(!ok) throw Error("diagnostic");};
+  const check=(ok,reason="diagnostic")=>{if(!ok) throw Error(reason);};
   const r=x.diagnostic, envelope=x.envelope;
   const hard=x.unstagedHardSolver===true;
   check([1,2].includes(r?.version) && Object.keys(r).sort().join(",")===
@@ -1436,7 +1436,7 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
   };
   addCatalog(x.archiveIdentity);
   if(x.copies!==undefined) {
-    check(Array.isArray(x.copies) && x.copies.length>0 && x.copies.length<=128);
+    check(Array.isArray(x.copies) && x.copies.length>0 && x.copies.length<=128,"diagnostic-copy-limit");
     for(const copy of x.copies) {
       check(Number.isSafeInteger(copy.seq) && copy.seq>0 && !expectedCopies.has(copy.seq) &&
         /^[a-f0-9]{64}$/.test(copy.report) && /^[a-f0-9]{64}$/.test(copy.member) &&
@@ -1445,8 +1445,16 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
       expectedCopies.set(copy.seq,copy);
     }
   }
-  check(catalogs.size<=128 && [...catalogs.values()].every(a=>Number.isSafeInteger(a.storedByteSize) && a.storedByteSize>0) &&
-    [...catalogs.values()].reduce((n,a)=>n+a.storedByteSize,0)<=32*1024*1024);
+  check(catalogs.size<=128,"diagnostic-catalog-limit");
+  check([...catalogs.values()].every(a=>Number.isSafeInteger(a.storedByteSize) && a.storedByteSize>0) &&
+    [...catalogs.values()].reduce((n,a)=>n+a.storedByteSize,0)<=32*1024*1024,"diagnostic-byte-limit");
+  // The producer's 128-member limit belongs to each catalog, including signed
+  // status-only heartbeats. Copies remain limited separately above. Bound the
+  // total by the exact declared inventories (at most 128 catalogs * 128), then
+  // authenticate each inventory and every member through EOF below.
+  check([...catalogs.values()].every(a=>Number.isSafeInteger(a.memberCount) &&
+    a.memberCount>0 && a.memberCount<=128),"diagnostic-member-limit");
+  const totalMembers=[...catalogs.values()].reduce((n,a)=>n+a.memberCount,0);
   let original=null, decodedMembers=0, decodedBytes=0;
   const copies=new Map();
   for(const [catalogKey,catalog] of catalogs) {
@@ -1458,7 +1466,8 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
   },entry=>{
     decodedMembers++;
     decodedBytes+=Buffer.byteLength(entry.reportText,"utf8");
-    check(decodedMembers<=128 && decodedBytes<=64*1024*1024);
+    check(decodedMembers<=totalMembers,"diagnostic-member-limit");
+    check(decodedBytes<=64*1024*1024,"diagnostic-byte-limit");
     const report=JSON.parse(entry.reportText);
     const validated=validateProgressiveRemoteReport(report,envelope);
     check(validated.contentSignature===entry.contentSignature);
@@ -1497,8 +1506,15 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
   // Divide the existing wire-decompression budget across catalogs, including
   // JSONL wrappers/deltas, rather than multiplying that budget per stream.
   },{maxMembers:128,maxDecodedBytes:Math.floor(64*1024*1024/catalogs.size),maxReportBytes:16*1024*1024});
+    } catch(e) {
+      // Only fixed codes leave this helper; archive/parser errors can contain
+      // report data. The reader still authenticates all bytes and members.
+      if(!/^diagnostic(?:-(?:copy-limit|catalog-limit|member-limit|byte-limit))?$/.test(e?.message))
+        throw Error("diagnostic-archive");
+      throw e;
     } finally { sourceStream.destroy?.(); }
   }
+  check(decodedMembers===totalMembers,"diagnostic-member-limit");
   if(x.copies!==undefined) check(seenCopies.size===expectedCopies.size && copies.size===expectedCopies.size);
   // No result leaves the verifier before gzip EOF, CRC, byte size, SHA and
   // every signed member have passed the production archive reader.
@@ -1584,7 +1600,7 @@ async function verify([id,x,history]) {
     count.checked++;
     count.bytes+=x.size;
   } catch(e) {
-    count.error=String(e.message).match(/^(identity|generation|diagnostic|history(-limit)?|object-[a-z0-9-]+)$/)?.[0]
+    count.error=String(e.message).match(/^(identity|generation|diagnostic(?:-(?:archive|copy-limit|catalog-limit|member-limit|byte-limit))?|history(-limit)?|object-[a-z0-9-]+)$/)?.[0]
       ?? (e.code===404?"missing":"storage");
   }
 }
@@ -2207,6 +2223,20 @@ def same_diagnostic_projection(local, signed, released_cell):
                           "canonical row not changed")
 
 
+def same_disjoint_diagnostic_projection(local, signed, receipt, released_cell):
+    # Disjoint custody compares every persisted attempt field; the signed
+    # projection also carries physical context not stored on that attempt.
+    # Reuse the existing exact, owner-proved warning rule for v1/infrastructure
+    # diagnostics only. Hard-solver authority and raw signed warnings stay exact.
+    if (type(local) is not dict or type(signed) is not dict or type(receipt) is not dict
+            or not local.keys() <= signed.keys()):
+        return False
+    release_allowed = (type(receipt.get("version")) is int and (receipt["version"] == 1
+        or receipt["version"] == 2 and receipt.get("failureKind") == "infrastructure"))
+    return same_diagnostic_projection(local, {key: signed[key] for key in local},
+                                      released_cell if release_allowed else None)
+
+
 def diagnostic_json_literal(value):
     return "'" + encode(value).replace("'", "''") + "'::jsonb"
 
@@ -2452,9 +2482,8 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query, *, disjoint_s
         # context fields. Diagnostics must not mistake those extra signed keys
         # for mismatches, or hide a differing persisted field.
         disjoint_matches = (disjoint_scope and signed.get("diagnosticOnly") is True
-                            and signed.get("attempt") is None and all(
-                                key in verified_projection and same_json(value, verified_projection[key])
-                                for key, value in local_projection.items()))
+                            and signed.get("attempt") is None and same_disjoint_diagnostic_projection(
+                                local_projection, verified_projection, receipt, worker_point.get("releasedCell")))
         if not disjoint_matches and (signed_differs or not same_diagnostic_projection(
                 local_projection, verified_projection, worker_point.get("releasedCell"))):
             projection_differences = diagnostic_field_differences(*projections)
@@ -2775,8 +2804,8 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
                 verified = signed.get("verified")
                 projection_matches = verified is not None and (
                     (all(p.get("diagnosticOnly") is True and p.get("attempt") is None for p in hub[3])
-                     and all(same_json(v, verified["projection"].get(k))
-                             for k, v in local["attempt"]["projection"].items()))
+                     and same_disjoint_diagnostic_projection(local["attempt"]["projection"], verified["projection"],
+                                                            receipt, local.get("releasedCell")))
                     if disjoint else
                     (signed.get("attempt", {}).get("id")
                      and same_json(verified["projection"], signed["attempt"]["projection"])
