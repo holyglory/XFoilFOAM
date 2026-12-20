@@ -361,6 +361,10 @@ it("isolates exact local worker JSONL delivery while preserving EOF rejection", 
   directories.push(volume);
   vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", volume);
   const reader = makeWorkerDeliveryArchiveReader(f.db);
+  const awaitReader = async (signal: AbortSignal) => {
+    if (!reader.join) throw new Error("Expected supervised worker reader join");
+    await reader.join(signal);
+  };
   const deadlineAtMs = Date.now() + 10_000;
 
   const raw = new Error("raw owner diagnostic must stay inside the child");
@@ -377,7 +381,7 @@ it("isolates exact local worker JSONL delivery while preserving EOF rejection", 
   ).rejects.toMatchObject({
     message: "Worker report restoration process failed",
   });
-  await reader.join(firstSignal.signal);
+  await awaitReader(firstSignal.signal);
 
   await storeWorkerReportVolume(Readable.from([f.bytes]), f.archive);
   const signal = new AbortController();
@@ -388,7 +392,7 @@ it("isolates exact local worker JSONL delivery while preserving EOF rejection", 
       { deadlineAtMs: Date.now() + 10_000 },
     ),
   ).resolves.toBe(f.texts[1]);
-  await reader.join(signal.signal);
+  await awaitReader(signal.signal);
 
   const damaged = Buffer.from(f.bytes);
   damaged[damaged.length - 1] ^= 1;
@@ -415,7 +419,7 @@ it("isolates exact local worker JSONL delivery while preserving EOF rejection", 
   ).rejects.toMatchObject({
     message: "Worker report restoration process failed",
   });
-  await reader.join(damagedSignal.signal);
+  await awaitReader(damagedSignal.signal);
 });
 
 it("rejects changed restore headers and mismatched exact member identities", async () => {
