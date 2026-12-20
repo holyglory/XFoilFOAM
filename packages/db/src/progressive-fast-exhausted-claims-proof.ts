@@ -26,6 +26,7 @@ import {
   progressiveCfdOrdinaryRetryHistoryAvailableSql,
 } from "./progressive-attempt-budget";
 import type { SimulationSetupSnapshot } from "./simulation-setup";
+import type { AttemptEvidenceArchiveReader } from "./attempt-evidence-reader";
 
 export class FastExhaustedClaimsRefused extends Error {}
 export function requireExhausted(condition: unknown, reason: string): asserts condition {
@@ -47,8 +48,9 @@ export interface ExhaustedGroup {
 /** Reuse the bounded diagnostic snapshot, including every original member and
  * its historical jobs. Also pin the whole work group: a different pending
  * original sweep is still a FAST barrier, even if it shares no parent job. */
-export async function readExhaustedGroup(db: DB, parentId: string, reviewed: readonly string[], lock: boolean): Promise<ExhaustedGroup> {
-  const state = await readTargetedDiagnosticState(db, parentId, lock);
+export async function readExhaustedGroup(db: DB, parentId: string, reviewed: readonly string[], lock: boolean, signal?: AbortSignal): Promise<ExhaustedGroup> {
+  signal?.throwIfAborted();
+  const state = await readTargetedDiagnosticState(db, parentId, lock,signal);
   const workId = state.context?.work.id;
   requireExhausted(workId, "missing current work group");
   const members = await db.execute<DiagnosticRow>(sql`SELECT to_jsonb(unit) AS unit,
@@ -73,8 +75,10 @@ export async function readExhaustedGroup(db: DB, parentId: string, reviewed: rea
     JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
     WHERE unit.id IN (${uuidList(selected)}) ORDER BY unit.id`);
   const histories: ExhaustedGroup["histories"] = [];
-  for (const candidate of candidates) histories.push({ unitId:candidate.id,
-    history:await fastNoStartGapProof.readHistory(db, fastNoStartGapProof.asCandidate(candidate)) });
+  for (const candidate of candidates) {
+    signal?.throwIfAborted();
+    histories.push({ unitId:candidate.id,history:await fastNoStartGapProof.readHistory(db, fastNoStartGapProof.asCandidate(candidate)) });
+  }
   const raw = await db.execute<DiagnosticRow>(sql`SELECT raw.id,raw.result_id,raw.sim_job_id,raw.engine_job_id,raw.airfoil_id,
       raw.simulation_preset_revision_id,raw.aoa_deg,raw.regime,raw.status,raw.valid_for_polar,
       ${attemptDigestColumns(sql`raw`, true)},receipt.attempt_token,receipt.evidence_signature,
@@ -119,6 +123,7 @@ export async function readExhaustedGroup(db: DB, parentId: string, reviewed: rea
     WHERE parent_job_id IN (${uuidList(state.jobs.map(row => String(row.id)))}) ORDER BY id LIMIT 513
     ${lock ? sql`FOR SHARE` : sql``}`);
   requireExhausted(children.length<=512, "unbounded child ownership");
+  signal?.throwIfAborted();
   return diagnosticJson({ state,members,candidates,histories,raw,children,planClaims,cells });
 }
 
@@ -220,8 +225,9 @@ async function prepareNoStart(db: DB, value: ReturnType<typeof execution>) {
  * caller has proved the exact two claims. Reuse its signed point/receipt
  * comparison and exact signature construction without reopening that planner. */
 async function proveTargetedDiagnostic(db: DB, group: ExhaustedGroup,
-  parent: ReturnType<typeof execution>, original: DiagnosticRow, plan: DiagnosticRow, alpha: number) {
-  return withPreparedProgressiveRemoteRetention(db,parent.job.id,progressiveRetentionReader(),async () => {
+  parent: ReturnType<typeof execution>, original: DiagnosticRow, plan: DiagnosticRow, alpha: number,
+  attemptReader?: AttemptEvidenceArchiveReader) {
+  return withPreparedProgressiveRemoteRetention(db,parent.job.id,attemptReader ?? progressiveRetentionReader(),async () => {
     const sources = (await readProgressiveRemoteSourceClassifications(db,parent.job.id)).filter(row => row.aoaDeg===alpha);
     const stored = group.state.diagnostics.filter(row => row.sim_job_id===parent.job.id &&
       row.point_content_signature===plan.diagnostic_point_content_signature);
@@ -270,7 +276,9 @@ async function proveTargetedDiagnostic(db: DB, group: ExhaustedGroup,
 
 /** Full external authentication happens before the final admission transaction.
  * That transaction compares the entire pinned DB snapshot without cold reads. */
-export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
+export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup,
+  options: { attemptReader?: AttemptEvidenceArchiveReader; signal?: AbortSignal } = {}) {
+  options.signal?.throwIfAborted();
   const { state } = group;
   const context = state.context!;
   requireExhausted(state.epoch && state.campaign && ["active","attention","paused"].includes(state.campaign.status) &&
@@ -291,6 +299,7 @@ export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
   for (const value of executions.values()) if (value.noStart)
     sources.push({ jobId:value.job.id,noStartSignature:await prepareNoStart(db,value) });
   for (const candidateRow of group.candidates) {
+    options.signal?.throwIfAborted();
     const candidate = fastNoStartGapProof.asCandidate(candidateRow);
     const position = state.units.find(row => row.unit.id===candidate.id)!;
     const history = group.histories.find(row => row.unitId===candidate.id)!.history;
@@ -370,14 +379,15 @@ export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
       requireExhausted(plan.reason==="hard_solver" && typeof plan.diagnostic_point_content_signature==="string",
         "missing exclusive hard-solver diagnostic receipt");
       if (plan.scope==="targeted") {
-        sources.push(await proveTargetedDiagnostic(db,group,parent,original,plan,candidate.aoa_deg));
+        sources.push(await proveTargetedDiagnostic(db,group,parent,original,plan,candidate.aoa_deg,options.attemptReader));
       } else {
         const receipt = state.diagnostics.find(row => row.sim_job_id===state.simJobId &&
           row.point_content_signature===plan.diagnostic_point_content_signature);
         const reference = receipt?.receipt;
         const key = `${plan.diagnostic_point_content_signature}:${plan.diagnostic_signature}`;
         if (!sweepSources.has(key)) sweepSources.set(key,reference
-          ? await readProgressiveDiagnosticRecoverySources(db,state.simJobId,reference) : null);
+          ? await withPreparedProgressiveRemoteRetention(db,state.simJobId,options.attemptReader ?? progressiveRetentionReader(),
+            () => readProgressiveDiagnosticRecoverySources(db,state.simJobId,reference)) : null);
         const trigger = sweepSources.get(key);
         requireExhausted(trigger && analysisContentHash(trigger.reference)===plan.diagnostic_signature,
           "original-sweep diagnostic or complete retained source history changed");
@@ -385,5 +395,6 @@ export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
       }
     }
   }
+  options.signal?.throwIfAborted();
   return analysisContentHash(sources);
 }
