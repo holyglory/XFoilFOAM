@@ -1762,8 +1762,11 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:true,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:true,selectedMissing:false},
-  {count:8,staleMirror:false,dual:true,selectedMissing:true}])(
-"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual, selected missing $selectedMissing)", async ({count,staleMirror,dual,selectedMissing}) => {
+  {count:8,staleMirror:false,dual:true,selectedMissing:true},
+  {count:8,staleMirror:false,dual:true,selectedMissing:false,unbundled:true},
+  {count:8,staleMirror:false,dual:true,selectedMissing:true,unbundled:true},
+  {count:8,staleMirror:false,dual:true,selectedMissing:false,archiveMismatch:true}])(
+"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual, selected missing $selectedMissing, unbundled $unbundled, mismatch $archiveMismatch)", async ({count,staleMirror,dual,selectedMissing,unbundled,archiveMismatch}) => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
   const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
   const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
@@ -1865,7 +1868,8 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
     await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
       VALUES(${promiseId},${base},${solver},'cancelled')`);
-    const generated = generate(dual ? "legacy-create-dual" : "legacy-create") as {remotes:ProgressiveEvidenceCustodyReceipt["remote"][];
+    const generated = generate(archiveMismatch ? "legacy-create-dual-mismatch" : unbundled ? "legacy-create-dual-unbundled"
+      : dual ? "legacy-create-dual" : "legacy-create") as {remotes:ProgressiveEvidenceCustodyReceipt["remote"][];
       originals:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>;
       selected?:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>};
     const reportedResult = JSON.parse(await readFile(join(volume,"jobs",job,"result.json"),"utf8")) as JobResult;
@@ -1946,6 +1950,25 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     });
     const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
     const original = await snapshot();
+    if (unbundled) {
+      expect(generated.originals).toHaveLength(64);
+      expect(generated.selected).toHaveLength(16);
+      for (let index=0;index<count;index++) expect(await readFile(join(volume,"jobs",job,"cases/foil",`a${index}/evidence/evidence_manifest.json`),"utf8"))
+        .not.toContain('scaled_media');
+      for (const selected of generated.selected!) expect(selected.sha256)
+        .not.toBe(generated.originals.find(native=>native.index===selected.index && native.field===selected.field)!.sha256);
+    }
+    if (archiveMismatch) {
+      const uploads=cloud.state.uploads;
+      await expect(preparePreview()).rejects.toThrow('scaled legacy media has no exact archived byte proof');
+      expect(cloud.state.uploads).toBe(uploads);
+      expect(await snapshot()).toEqual(original);
+      expect(existsSync(join(volume,"jobs",job))).toBe(true);
+      expect(existsSync(join(volume,"submissions",job,".retirement-intent"))).toBe(false);
+      for (const image of [...generated.originals,...generated.selected!])
+        expect(sha(await readFile(join(volume,"jobs",job,image.path)))).toBe(image.sha256);
+      return;
+    }
     if (dual) {
       const missing = generated.selected?.[0];
       if (!missing) throw Error("Missing dual selected fixture");
