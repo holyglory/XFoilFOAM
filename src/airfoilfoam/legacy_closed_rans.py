@@ -83,9 +83,12 @@ def _polar_attempts(polar):
     return attempts
 
 
-def _member_path(case, path):
-    """The versioned _archive_case_evidence mappings, never basename aliases."""
+def _member_path(case, path, point):
+    """Map only versioned archive members to their exact live owner."""
     name = _relative(path)
+    if (re.fullmatch(r"scaled_media/default_v1_zoom2/v8/[^/]+", name.as_posix()) and
+            re.fullmatch(r"a[0-9]+", point)):
+        return (case / point / "evidence" / name).as_posix()
     for archived, live in (("openfoam/system", case / "system"),
                            ("openfoam/constant", case / "constant"),
                            (f"openfoam/logs/{case.name}", case),
@@ -131,7 +134,7 @@ def inventory(root, proofs, *, readbacks=None, scientific_points=None):
             require((restore["manifestSha256"], restore["memberCount"], restore["memberSetSha256"]) ==
                     (proof["manifestSha256"], count, digest), "legacy all-member restore differs")
         for member in members:
-            live = _member_path(case, member["path"])
+            live = _member_path(case, member["path"], PurePosixPath(place).parent.name)
             if live is not None:
                 copies.setdefault(live, set()).add((member["byteSize"], member["sha256"]))
         _, ack = regular_json(root / place / "brokered_hub_binding.database.json", 65536)
@@ -239,7 +242,7 @@ def inventory(root, proofs, *, readbacks=None, scientific_points=None):
 
 def verify(root, packet):
     """Fresh all-member scientific and independent original-media verification."""
-    from .worker_retirement import _originals
+    from .worker_retirement import _media_authority
     require(hashlib.sha256(_wire(packet["scientificPoints"])).hexdigest() == packet["adoption"]["scientificSha256"],
             "legacy scientific inventory digest changed")
     current = inventory(root, packet["manifests"], readbacks=packet["readbacks"],
@@ -256,6 +259,18 @@ def verify(root, packet):
             require(path not in originals, "overlapping legacy originals")
             originals[path] = (sources[place], "image/png")
     media_files = {f["path"]: f for f in current["mediaFiles"]}
-    authority = _originals(root, packet["originalMedia"], originals, media_files)
+    selected = packet.get("selectedMedia", [])
+    selected_inventory = packet.get("selectedMediaInventory", ())
+    if selected:
+        require(isinstance(selected_inventory, list), "missing selected legacy media inventory")
+        for row in selected:
+            source = row.get("receipt", {}).get("source", {}) if isinstance(row, dict) else {}
+            path = source.get("path") if isinstance(source, dict) else None
+            require(isinstance(path, str) and re.fullmatch(
+                rf"jobs/{re.escape(root.name)}/cases/[^/]+/a[0-9]+/evidence/"
+                r"scaled_media/default_v1_zoom2/v8/[^/]+", path),
+                "legacy selected media is not an exact v8 rendition")
+    authority = _media_authority(root, packet["originalMedia"], selected, originals, media_files,
+                                 selected_inventory)
     return {"legacyFiles": {f["path"]: {(f["byteSize"], f["sha256"])} for f in current["files"]},
             "mediaAuthority": authority}

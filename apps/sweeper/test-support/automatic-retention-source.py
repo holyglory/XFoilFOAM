@@ -35,11 +35,12 @@ if action == "legacy-bind":
     print(json.dumps({"bound": len(signed)}))
     sys.exit(0)
 
-if action in {"legacy-create", "cancelled-partial-create"}:
+if action in {"legacy-create", "legacy-create-dual", "cancelled-partial-create"}:
     import struct
     import zlib
     count = int(sys.argv[4])
     partial = action == "cancelled-partial-create"
+    dual = action == "legacy-create-dual"
     assert count == 3 if partial else count in (2, 8)
     def png(color):
         def chunk(name, body):
@@ -52,7 +53,7 @@ if action in {"legacy-create", "cancelled-partial-create"}:
     write(root / "request.json", json.dumps({"execution_id":job}).encode())
     fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
               "pressure", "pressure_coefficient", "velocity_magnitude")
-    attempts, remotes, originals = [], [], []
+    attempts, remotes, originals, selected = [], [], [], []
     for index in range(count):
         evidence = case / f"a{index}/evidence"
         post_path = case / f"transient_a{index}"
@@ -83,6 +84,12 @@ if action in {"legacy-create", "cancelled-partial-create"}:
                 images[field] = name
                 originals.append({"path": f"cases/foil/{name}", "sha256":sha(body), "byteSize":len(body),
                                   "field":field,"index":index})
+                if dual and index in {0, 1}:
+                    scaled = f"scaled_media/default_v1_zoom2/v8/{field}.png"
+                    write(evidence / scaled, body)
+                    archived[scaled] = body
+                    selected.append({"path": f"cases/foil/a{index}/evidence/{scaled}", "sha256":sha(body),
+                                     "byteSize":len(body), "field":field, "index":index})
         manifest = {"schemaVersion":2,"methodKey":"openfoam.urans" if partial else "openfoam.rans",
                     "unsteady":partial,"aoaDeg":index,
                     "casePath":str(case),"postPath":str(post_path if partial else case),"bundleExcludes":["frames"],
@@ -122,7 +129,7 @@ if action in {"legacy-create", "cancelled-partial-create"}:
     for state in ("accepted","dispatching"):
         write(fence / f".submission-{state}.json",json.dumps({"version":1,"job_id":job,"state":state,
             "recorded_at":"2025-01-01T00:00:00Z","request_sha256":sha((root/"request.json").read_bytes())}).encode())
-    print(json.dumps({"remotes":remotes,"originals":originals}))
+    print(json.dumps({"remotes":remotes,"originals":originals,"selected":selected}))
     sys.exit(0)
 
 if action == "bind":

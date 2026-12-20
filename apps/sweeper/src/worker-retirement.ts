@@ -575,7 +575,9 @@ async function readState(
           OR (SELECT count(DISTINCT m.field) FROM result_media m WHERE m.result_attempt_id=a.id AND m.result_id=a.result_id)<>8)
         AND NOT EXISTS(SELECT FROM ${selectedMediaRows} WHERE
           (m.kind IS DISTINCT FROM 'image' OR m.role IS DISTINCT FROM 'instantaneous'
-           OR m.mime_type IS DISTINCT FROM 'image/png' OR m.storage_key LIKE '%/scaled_media/%'
+           OR m.mime_type IS DISTINCT FROM 'image/png'
+           OR (m.storage_key LIKE '%/scaled_media/%' AND m.storage_key !~
+             ('^jobs/'||j.id::text||'/cases/[^/]+/a[0-9]+/evidence/scaled_media/default_v1_zoom2/v8/[^/]+$'))
            OR m.field IS NULL OR m.field NOT IN ('vorticity','turbulent_viscosity','turbulent_kinetic_energy','velocity_x',
              'velocity_y','pressure','pressure_coefficient','velocity_magnitude')))` : sql``}
       AND NOT EXISTS(SELECT FROM owned a WHERE a.sim_job_id IS DISTINCT FROM j.id
