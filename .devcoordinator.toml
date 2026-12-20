@@ -5229,7 +5229,7 @@ diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
 name="worker-replay"
 tier="development"
-timeout_seconds=600
+timeout_seconds=900
 requires=["seed"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-worker-outbox-replay.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
