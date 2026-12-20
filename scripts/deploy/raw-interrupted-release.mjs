@@ -254,7 +254,9 @@ export function session(ctx) {
     need(sha.test(planSha256) && hash(catalogue.canonical(item))===planSha256
       && item.basis==="raw-interrupted-working-files-v1" && item.job===id
       && item.acknowledgementId===staged.anchor.id && item.acknowledgementSha256===staged.anchor.acknowledgementSha256
-      && item[boot.role+"Pin"]===staged.verified.pin && item.files>0 && item.files+item.links<=8192
+      && item[boot.role+"Pin"]===staged.verified.pin
+      && Number.isSafeInteger(item.files) && item.files>0
+      && Number.isSafeInteger(item.links) && item.links>=0 && item.files+item.links<=32768
       && Number.isSafeInteger(expiresAt) && expiresAt<=boot.deadlineAt && expiresAt-Date.now()<=5000);
     const cutoff = performance.now() + expiresAt - Date.now();
     const held = () => need(Date.now()<expiresAt && performance.now()<cutoff);

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 
@@ -184,6 +185,18 @@ try{await db.unsafe(readFileSync(0,'utf8'));}finally{await db.end();}
                    input=statement, text=True, timeout=15, check=True, cwd=Path(__file__).resolve().parents[1])
 
 
+def _raw_release_records(p):
+    for path in p.submission.glob(".submission-*.json"):
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), "recorded_at":"2025-12-31T23:59:59+00:00"}))
+    if p.stop["fence"] == "cancel_marker":
+        (p.source / "cancelled").write_bytes(b"cancelled")
+    (p.source / "status.json").write_text(json.dumps({
+        "requested_engine":json.loads((p.source / "request.json").read_bytes())["expected_engine"], "phase":"cancelled",
+        "active_pids":[], "cpu_tokens_waiting":0, "cpu_tokens_held":0,
+        **json.loads(p.terminal)["status"],
+    }))
+
+
 def _registered_raw(tmp_path, monkeypatch, p, tool):
     """Reuse the actual owner bootstrap, two PG schemas, native locks and fake
     generation-pinned storage of test_evidence_store's registered raw journey."""
@@ -198,15 +211,7 @@ def _registered_raw(tmp_path, monkeypatch, p, tool):
     # package. The shared fixture checks equality of the entire dictionary.
     p.package.clear()
     p.package.update(history)
-    for path in p.submission.glob(".submission-*.json"):
-        path.write_text(json.dumps({**json.loads(path.read_bytes()), "recorded_at":"2025-12-31T23:59:59+00:00"}))
-    if p.stop["fence"] == "cancel_marker":
-        (p.source / "cancelled").write_bytes(b"cancelled")
-    (p.source / "status.json").write_text(json.dumps({
-        "requested_engine":json.loads((p.source / "request.json").read_bytes())["expected_engine"], "phase":"cancelled",
-        "active_pids":[], "cpu_tokens_waiting":0, "cpu_tokens_held":0,
-        **json.loads(p.terminal)["status"],
-    }))
+    _raw_release_records(p)
     with p.cloud(p.scope) as bucket:
         store = bucket
 
@@ -468,3 +473,97 @@ def test_raw_release_refuses_mixed_or_partial_and_independently_recounts_restore
         next(p.source.rglob("log.solver")).write_bytes(b"same length drift".ljust(len(b"original interrupted solver log\n")))
         with pytest.raises(ValueError):
             tool.census(fd,mapped)
+
+
+def test_raw_release_watchdog_scale_durable_prefix_and_exact_recovery(tmp_path, monkeypatch, capsys):
+    """Measure native metadata cost only. PG and both registered readers are
+    exercised separately above. Never synthesize a receipt for the large tree.
+    """
+    from test_evidence_store import _raw_driver_fixture
+
+    p = _raw_driver_fixture(tmp_path, monkeypatch, watchdog=True)
+    _raw_release_records(p)
+    d, peer, tool = p.driver, p.source_peer, _raw_operator()
+    parents = [p.source / f"cases/c12_u34/transient_a0/processor{i}/postProcessing/surfaceSampling" for i in range(2)]
+    for parent in parents:
+        parent.mkdir(parents=True)
+    existing = sum(1 for path in p.source.rglob("*") if not path.is_symlink() and path.is_dir())
+    times = [parents[i % 2] / f"0.{i:09d}" for i in range(6093 - existing)]
+    for directory in times:
+        directory.mkdir()
+    fields = ("pressure", "velocity", "wallShearStress", "vorticity", "temperature")
+    for i in range(24_249 - len(p.files)):
+        (times[i % len(times)] / f"airfoil_{fields[i // len(times)]}.raw").write_bytes(b"field\n")
+
+    terminal = d.decode(p.terminal)
+    opening = d.source_request({"scope": tool.encode(p.raw), "terminalSha256": d.digest(p.terminal)},
+                               p.pins, [owner.value for owner in p.owner_peers], p.terminal)
+    opening.update(terminalState="failed", nativeResultSha256=d.digest(d.raw.canonical(terminal["result"])))
+    journal = p.submission / tool.JOURNAL
+    try:
+        source = peer.ask(opening)
+        inventory = peer.ask({"op": "inventory"})
+        body = tool.decoded(inventory["inventory"])
+        expected, order = tool.working_set(d, p.scope, body, p.request, True)
+        assert len(expected) == 30_344 and len(order) == 24_251
+        assert sum(row["kind"] == "directory" for row in expected.values()) == 6093
+        assert 4_831_285 <= len(body) <= d.raw.MAX_JSON
+        # Account for the measured logical bytes without generating 13 GB.
+        # Charge a full header and worst-case padding for each USTAR member.
+        logical = 13_084_630_400
+        bound = logical + len(body) + len(p.raw) + (24_249 + 2) * 1023 + 1024 + 10239
+        assert logical <= d.raw.MAX_BYTES and bound <= d.raw.MAX_STREAM
+        assert d.raw.envelope_limit(bound) <= d.MAX_ENVELOPE
+        proof = {"job": p.source.name, "inventorySha256": inventory["inventorySha256"],
+                 "nativeSha256": d.digest(d.raw.canonical(source))}
+
+        def turn(action, approved=None):
+            return tool.native_turn(d, opening, p.source, source, peer.recheck, peer.inspect_inventory,
+                                    peer.authority, {"op": "raw-plan", "action": action,
+                                    "proof": proof, "inventory": inventory["inventory"], "approved": approved})
+
+        preview = turn("preview")
+        plan = next(preview)
+        assert (plan["files"], plan["links"]) == (24_249, 2)
+        with pytest.raises(StopIteration):
+            preview.send({"op": "finish"})
+        assert not journal.exists()
+        pin = d.digest(d.raw.canonical(plan))
+        apply = turn("apply", pin)
+        assert next(apply) == plan
+        # Advance only the native monotonic clock, only after an exact durable
+        # prefix. Real time and the absolute outer deadline remain in force.
+        unlink, removed, sample = tool.unlink_leaf, [], 512
+        def measure(*args):
+            if not removed:
+                measure.start = time.monotonic()
+            unlink(*args)
+            removed.append(args[1])
+        def clock():
+            return time.monotonic() + (5 if len(removed) == sample else 0)
+        with monkeypatch.context() as expiry:
+            expiry.setattr(tool, "time", SimpleNamespace(time=time.time, monotonic=clock))
+            expiry.setattr(tool, "unlink_leaf", measure)
+            start = time.monotonic()
+            assert apply.send({"op": "raw-arm", "planSha256": pin}) == {"armed": True, "planSha256": pin}
+            with pytest.raises(ValueError, match="Raw working-file release refused"):
+                apply.send({"op": "raw-unlink", "planSha256": pin, "expiresAt": int(time.time()*1000)+4500})
+            stopped = time.monotonic()
+        assert removed == order[:sample]
+        saved = d.host.read_regular(journal, tool.MAX_JOURNAL, private=True)
+        assert 4 * 1024**2 < len(saved) <= tool.MAX_JOURNAL == 8 * 1024**2
+        assert d.decode(saved)["planSha256"] == pin
+        with capsys.disabled():
+            print(f"\nRaw native scale entries={len(expected)} inventoryBytes={len(body)} journalBytes={len(saved)} "
+                  f"censusAndIntentMs={(measure.start-start)*1000:.1f} "
+                  f"durableUnlinks={sample} unlinkMs={(stopped-measure.start)*1000:.1f}", flush=True)
+        replay = turn("recover", pin)
+        assert next(replay) == plan
+        replay.close()
+        # A hole beyond the authorized prefix must stop before any more work.
+        (p.source / order[-1]).unlink()
+        with pytest.raises(ValueError, match="Raw working-file release refused"):
+            next(turn("recover", pin))
+        assert journal.read_bytes() == saved and (p.source / order[sample]).is_file()
+    finally:
+        peer.close()

@@ -72,10 +72,17 @@ original reports and submission anti-replay fences stay intact. Full job
 removal would require independent authority over the surviving records.
 No result, history, case or archive is moved under submissions.
 
-The tighter release cap is 8,192 inventory entries and a 4 MiB journal.
+The release cap is 32,768 inventory entries including directories and an
+8 MiB journal. Both limits apply to the complete set before approval. The
+reader limits remain 16 MiB for inventory JSON and 16 GiB for file bytes.
 One 4.5-second commit lease covers both NOWAIT database fences and unlink.
 The worker starts its own monotonic timer before either database gate.
-Every statement consumes the remaining budget. A busy table or a slow
+Every statement consumes the remaining budget. The worker checks expiry
+throughout the final census, before publishing the durable intent and
+immediately before each unlink. Each unlink still requires a directory
+sync. At 24,251 leaves even 186 microseconds per leaf would exhaust the
+lease before allowing for SQL, transport, metadata checks or confirmation.
+Inventory size alone cannot establish that the job fits. A busy table or a slow
 alias scan can hold an otherwise complete job. Measure the read-only preview
 on each installation before scheduling any manual maintenance window.
 All Google work and bulk original hashing finish before the database gate.

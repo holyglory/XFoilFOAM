@@ -21,8 +21,8 @@ UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 SHA = re.compile(r"[a-f0-9]{64}")
 # Keep the entire sealed metadata pass and in-place unlink bounded. No
 # pagination or partial approval is possible for a larger source.
-MAX_ENTRIES = 8192
-MAX_JOURNAL = 4 * 1024**2
+MAX_ENTRIES = 32_768
+MAX_JOURNAL = 8 * 1024**2
 EXTRAS = {"release": "scripts/deploy/raw_interrupted_release.py",
           "node": "scripts/deploy/raw-interrupted-release.mjs",
           "guards": "scripts/deploy/cancelled_historical_receipts.py"}
@@ -70,7 +70,7 @@ def child(parent, name, before):
         os.close(fd)
 
 
-def census(root_fd, expected, *, hash_files=True, remaining=False):
+def census(root_fd, expected, *, hash_files=True, remaining=False, deadline=None):
     """Independent no-follow enumeration, including empty directories.
 
     A restore has no materialized symlinks. A recovering worker must still
@@ -80,6 +80,8 @@ def census(root_fd, expected, *, hash_files=True, remaining=False):
     device = os.fstat(root_fd).st_dev
 
     def visit(parent, name, path):
+        if deadline is not None:
+            deadline()
         need(path in expected and path not in seen)
         row = expected[path]
         st = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -202,7 +204,7 @@ def controls(d, root, submission, first, journal):
              and first["stopProof"]["fence"] == "cancel_marker" and ".submission-cancelled.json" in names)
 
 
-def publish(submission_fd, body):
+def publish(submission_fd, body, deadline):
     # Same linkable anonymous inode protocol as worker_retirement._publish_journal.
     # An unsupported filesystem fails before any source can be removed.
     need(len(body) <= MAX_JOURNAL)
@@ -210,11 +212,12 @@ def publish(submission_fd, body):
         need(output.write(body) == len(body))
         output.flush()
         os.fsync(output.fileno())
+        deadline()
         os.link(f"/proc/self/fd/{output.fileno()}", JOURNAL, dst_dir_fd=submission_fd, follow_symlinks=True)
         os.fsync(submission_fd)
 
 
-def unlink_leaf(root_fd, path, identities, held):
+def unlink_leaf(root_fd, path, identities, held, deadline):
     with ExitStack() as stack:
         parent = root_fd
         parts = path.split("/")
@@ -222,6 +225,7 @@ def unlink_leaf(root_fd, path, identities, held):
             parent = stack.enter_context(child(parent, part, identities["/".join(parts[:i])]))
         held()
         need(stamp(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)) == identities[path])
+        deadline()
         os.unlink(parts[-1], dir_fd=parent)
         os.fsync(parent)
 
@@ -316,24 +320,28 @@ def native_turn(d, first, root, source, recheck, inspect_inventory, authority, r
         need(0 < left <= 5)
         until = min(until, time.monotonic() + left)
 
-        def held():
+        def deadline():
             need(time.monotonic() < until and time.time() < end)
+
+        def held():
+            deadline()
             for fd, path in ((sub_fd, submission), (root_fd, root)):
                 need(os.path.samestat(os.fstat(fd), path.lstat()))
             need(stamp(journal.lstat()) == intent)
 
         check(recovering)
-        need(census(root_fd, expected, hash_files=False, remaining=recovering) == found)
+        need(census(root_fd, expected, hash_files=False, remaining=recovering, deadline=deadline) == found)
         if not recovering:
-            need(time.monotonic() < until and time.time() < end)
-            publish(sub_fd, body)
+            deadline()
+            publish(sub_fd, body, deadline)
         intent = stamp(journal.lstat())
         need(d.host.read_regular(journal, MAX_JOURNAL, private=True) == body)
         held()
         for path in pending:
-            unlink_leaf(root_fd, path, identities, held)
+            unlink_leaf(root_fd, path, identities, held, deadline)
+        deadline()
         check(True)
-        need(census(root_fd, expected, hash_files=False, remaining=True) == empty)
+        need(census(root_fd, expected, hash_files=False, remaining=True, deadline=deadline) == empty)
         held()
         confirmation = yield {"removed": True, "planSha256": plan}
         need(confirmation == {"op": "raw-confirm", "planSha256": plan})
