@@ -82,7 +82,10 @@ BEGIN
     OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(a->'owners') k) IS DISTINCT FROM ARRAY['captured','current','historical']::text[]
     OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(a->'operator') k) IS DISTINCT FROM ARRAY['actor','operationId','reason']::text[]
     OR a#>>'{operator,operationId}' !~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
-    OR a#>>'{operator,actor}' !~ '^[ -~]{1,500}$' OR a#>>'{operator,reason}' !~ '^[ -~]{1,500}$'
+    OR a#>>'{operator,actor}' IS NULL OR a#>>'{operator,reason}' IS NULL
+    OR length(a#>>'{operator,actor}') NOT BETWEEN 1 AND 500
+    OR length(a#>>'{operator,reason}') NOT BETWEEN 1 AND 500
+    OR a#>>'{operator,actor}' !~ '^[ -~]+$' OR a#>>'{operator,reason}' !~ '^[ -~]+$'
     OR a#>>'{readers,historical,packageSha256}' IS DISTINCT FROM a#>>'{pins,historicalPackageSha256}' THEN
     RAISE EXCEPTION 'Raw custody reader or operator metadata differs';
   END IF;
