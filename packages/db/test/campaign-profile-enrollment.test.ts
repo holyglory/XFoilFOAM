@@ -20401,6 +20401,147 @@ describe("subsonic through precise priority", () => {
       return { campaignId, epochId: String(row.id), planRevisionId: String(row.current_plan_revision_id) };
     }
 
+    it("advances ordinary FAST passes from archived attempts and keeps an issued Mach 1 lease across new low enrollment", async () => {
+      const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
+      const grid = [0, 2, 5, 10];
+      const { campaignId, epochId, generationId, baselines } = await scope(false, grid, 1);
+      const low = baselines.filter(b => (b.physical.derived.mach ?? Infinity) < 1).map(b => b.targetId);
+      expect(new Set(low).size).toBe(2);
+      const identity = await policyScope(campaignId);
+      const preview = await previewFastPassPolicy(db, identity);
+      expect(await activateFastPassPolicy(db, identity, preview.reviewSha256)).toMatchObject({ activated: true });
+
+      // Like the foreground service, let each productive page commit before
+      // recomputing the next quota. Never write the scheduler projection here.
+      async function refresh() {
+        for (let turn = 0; turn < 6; turn++)
+          if (await refreshFastPassTargets(db, epochId) === 0) return;
+        throw new Error("Small FAST campaign did not reach a stable projection");
+      }
+      async function frontier(high: boolean, quota: number | null, fastComplete = false) {
+        expect(await db.execute(sql`WITH ${fastPassFrontierSql(epochId)}
+          SELECT high,quota,fast_complete FROM fast_pass_frontier WHERE campaign_id=${campaignId}::uuid`))
+          .toEqual([{ high, quota, fast_complete: fastComplete }]);
+      }
+      async function complete(lease: ProgressiveCfdLease, lastLowFast = false) {
+        const { evidenceId, settlement, composed } = await finish(lease, true);
+        expect(settlement).toMatchObject({ complete: 1 });
+        const credit = sql`SELECT ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
+          JOIN progressive_work work ON work.id=unit.work_id
+          JOIN progressive_generations generation ON generation.id=work.generation_id
+          WHERE unit.id=${lease.id}::uuid`;
+        expect(await db.execute(credit)).toEqual([{ credited: false }]);
+        if (lastLowFast) {
+          // All eight attempts are accepted and physically stopped. Without
+          // the final archive, neither closure nor precise admission is valid.
+          await refresh();
+          await frontier(false, grid.length);
+          expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 0 });
+          expect(await initializeProgressiveCfdWork(db, campaignId)).toBe(0);
+          expect(await claimCfd()).toBeNull();
+        }
+
+        await registerFastArchive(evidenceId);
+        expect(await db.execute(credit)).toEqual([{ credited: lease.stage === 2 }]);
+        if (lease.stage === 2) {
+          expect(await db.execute(sql`SELECT dirty,cardinality(ready_ids) AS ready FROM progressive_fast_pass_targets
+            WHERE work_id=${lease.workId}::uuid`)).toEqual([{ dirty: true, ready: 0 }]);
+          await refresh();
+        }
+        return composed.jobId;
+      }
+
+      expect(await initializeProgressiveCfdWork(db, campaignId)).toBe(4);
+      await refresh();
+      const seen = new Map(low.map(target => [target, new Set<number>()] as const));
+      for (const expected of [[2, 5], [2, 5, 10], grid]) {
+        const quota = expected.length;
+        const count = quota === 2 ? 4 : 2;
+        for (let index = 0; index < count; index++) {
+          await frontier(false, quota);
+          const lease = (await claimCfd())!;
+          expect(lease).toMatchObject({ stage: 2, generationId });
+          expect(await db.execute(sql`SELECT purpose FROM progressive_cfd_units WHERE id=${lease.id}::uuid
+            AND state='leased' AND lease_token=${lease.token}::uuid`))
+            .toEqual([{ purpose: quota === 2 ? "initial" : "adaptive" }]);
+          expect(low).toContain(lease.targetId);
+          const angles = seen.get(lease.targetId)!;
+          expect(angles.size).toBeLessThan(quota);
+          expect(expected).toContain(lease.alpha);
+          expect(angles.has(lease.alpha)).toBe(false);
+          angles.add(lease.alpha);
+          await complete(lease, quota === grid.length && index === count - 1);
+          expect(await db.execute(sql`SELECT credited,dirty FROM progressive_fast_pass_targets
+            WHERE work_id=${lease.workId}::uuid`)).toEqual([{ credited: angles.size, dirty: false }]);
+        }
+        for (const angles of seen.values()) expect([...angles].sort((a, b) => a - b)).toEqual(expected);
+      }
+
+      await frontier(false, null, true);
+      expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 2 });
+      await refresh();
+      // Closure invalidates the FAST projection. The next service turn
+      // recounts the reverified rows without issuing duplicate decisions.
+      expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 0 });
+      expect(await db.execute(sql`SELECT cohort,stage,status FROM progressive_generation_cohorts
+        WHERE generation_id=${generationId}::uuid ORDER BY cohort`)).toEqual([
+        { cohort: "high", stage: 2, status: "active" }, { cohort: "low", stage: 3, status: "active" },
+      ]);
+      expect(await initializeProgressiveCfdWork(db, campaignId)).toBe(8);
+      const preciseCells = new Set(low.flatMap(target => grid.map(angle => `${target}:${angle}`)));
+      for (let index = 0; index < 8; index++) {
+        const lease = (await claimCfd())!;
+        expect(lease).toMatchObject({ stage: 3, generationId });
+        expect(preciseCells.delete(`${lease.targetId}:${lease.alpha}`)).toBe(true);
+        if (index === 7) {
+          await frontier(false, null, true);
+          expect(await initializeProgressiveCfdWork(db, campaignId)).toBe(0);
+          expect(await claimCfd()).toBeNull();
+        }
+        await complete(lease);
+      }
+      expect(preciseCells.size).toBe(0);
+      expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 2 });
+      await frontier(true, 2);
+      await initializeProgressiveCfdWork(db, campaignId);
+      await refresh();
+      const issued = (await claimCfd())!;
+      expect(issued).toMatchObject({ stage: 2, generationId });
+      expect(issued.physical.derived.mach).toBe(1);
+      const active = await cfdEvidenceFixture(undefined, 2, [], [issued.alpha], false,
+        { campaignId, leases: [issued] });
+
+      // A second high polar still has work when a new low obligation arrives.
+      await refresh();
+      expect(await db.execute(sql`SELECT 1 FROM progressive_fast_pass_targets WHERE campaign_id=${campaignId}::uuid
+        AND high AND NOT dirty AND cardinality(ready_ids)>0 AND work_id<>${issued.workId}::uuid LIMIT 1`)).toHaveLength(1);
+      const added = await newProfile();
+      await reconcileCampaignProfileEnrollment(db);
+      await expect(previewFastPassPolicy(db, identity)).rejects.toThrow("outstanding campaign scope");
+      expect(await claimCfd()).toBeNull();
+      const enrollment = (await reconcileProgressiveGenerationRequest(db))!;
+      expect(enrollment).toMatchObject({ campaignId, error: null });
+      expect(enrollment.generationId).not.toBe(generationId);
+      await frontier(false, 2);
+      expect(await heartbeatProgressiveCfdUnit(db, issued, { leaseSeconds: 120, attemptActiveSeconds: 1 }))
+        .toMatchObject({ stopRequired: false });
+      expect(await complete(issued)).toBe(active.composed.jobId);
+      expect(await db.execute(sql`SELECT credited FROM progressive_fast_pass_targets
+        WHERE work_id=${issued.workId}::uuid AND high AND NOT dirty`)).toEqual([{ credited: 1 }]);
+      expect(await claimCfd()).toBeNull();
+      for (let target = 0; target < 3; target++) {
+        const baseline = (await claim([1]))!;
+        expect(baseline.generationId).toBe(enrollment.generationId);
+        await storeNeuralFoilPrediction(db, baseline, predictionFixture(baseline));
+      }
+      await initializeProgressiveCfdWork(db, campaignId);
+      await refresh();
+      const fresh = (await claimCfd())!;
+      expect(fresh).toMatchObject({ stage: 2, generationId: enrollment.generationId, physical: { airfoilId: added } });
+      expect(fresh.physical.derived.mach).toBeLessThan(1);
+      await complete(fresh);
+    }, 120_000);
+
     it("closes settled fast anchors without a NeuralFoil prior only on a clean full low grid, leaving high pending", async () => {
       const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
       const campaignId = await campaign("active", [32.173, 42.173, 680.6], [0]);
