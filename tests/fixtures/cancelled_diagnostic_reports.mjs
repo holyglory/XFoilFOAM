@@ -50,16 +50,18 @@ if (input.op === "fixture") {
   for (const [index, fields] of (input.pointOverrides ?? []).entries()) Object.assign(failures[index], fields);
   // The first sequence owns two points. Later reports repeat every earlier
   // source, as real cumulative worker reports do.
-  const reportPoints = input.reportPointCounts ? input.reportPointCounts.map(n=>failures.slice(0,n)) :
+  const reportPoints = input.reportPointCounts ? input.reportPointCounts.map(n=>n===null ? null : failures.slice(0,n)) :
     input.fullInitialReport ? [failures] : input.singleSource ? failures.map(p=>[p]) :
     Array.from({length:count-1},(_,i)=>failures.slice(0,i+2));
+  let completed=0;
   const reports = reportPoints.map((points, index) => {
+    completed=input.singleSource ? index+1 : Math.max(completed,points?.length??0);
     const state = index === reportPoints.length - 1 ? (input.terminalState ?? "failed") : "running";
     return { version: 1, solverId: envelope.solverId, promiseId: promise, executionId: job,
       assignmentSignature: envelope.contentSignature,
       sequence: input.reportSequences?.[index] ?? index + (input.firstSequence ?? 1),
-      status: { job_id: job, state, total_cases: count, completed_cases: input.singleSource ? index+1 : points.length, engine },
-      result: { job_id: job, state, engine, execution_pool: "retirement-fixture",
+      status: { job_id: job, state, total_cases: count, completed_cases: completed, engine },
+      result: points===null ? null : { job_id: job, state, engine, execution_pool: "retirement-fixture",
         mesh_recovery_version: 1, polars: [{ chord: 1, speed: 30, reynolds: 2000000,
           points: [], attempts: points }] }, stopProof: index !== reportPoints.length - 1 ? null : {
         version: 1, job_id: job, execution_stopped: true, producer_stopped: true,
@@ -95,8 +97,13 @@ if (input.op === "fixture") {
     memberCount: reports.length, firstSequence: reports[0].sequence, lastSequence: reports.at(-1).sequence };
   const workerArchiveIdentity = { ...archiveIdentity, objectKey: "fixture/worker-reports.jsonl.gz",
     storedSha256: hash(workerBytes), storedByteSize: workerBytes.length, crc32c: crc32c(workerBytes) };
-  const catalogs = input.bundleCount ? Array.from({length:input.bundleCount},(_,index)=>{
-    const first=Math.floor(index*reports.length/input.bundleCount), last=Math.floor((index+1)*reports.length/input.bundleCount);
+  const bundleSizes=input.bundleSizes ?? (input.bundleCount ? Array.from({length:input.bundleCount},(_,index)=>
+    Math.floor((index+1)*reports.length/input.bundleCount)-Math.floor(index*reports.length/input.bundleCount)) : null);
+  if(bundleSizes && bundleSizes.reduce((n,size)=>n+size,0)!==reports.length) throw Error("invalid fixture inventory");
+  let offset=0;
+  const catalogs = bundleSizes?.map((size,index)=>{
+    const first=offset, last=offset+size;
+    offset=last;
     const members=lines.slice(first,last), selected=reports.slice(first,last);
     if(!members.length) throw Error("empty fixture catalog");
     const packed=gzipSync(members.join("\n")+"\n");
@@ -107,10 +114,10 @@ if (input.op === "fixture") {
     return {archiveIdentity:remote,workerArchiveIdentity:{...remote,objectKey:`fixture/worker-reports-${index}.jsonl.gz`,
       storedSha256:hash(workerPacked),storedByteSize:workerPacked.length,crc32c:crc32c(workerPacked)},
       bundle:packed.toString("base64"),workerBundle:workerPacked.toString("base64"),sequences:selected.map(r=>r.sequence)};
-  }) : undefined;
+  });
   const points = failures.map((point, index) => {
     const report = input.receiptSequences ? reports.find(report=>report.sequence===input.receiptSequences[index]) :
-      input.reportPointCounts ? reports.find(report=>report.result.polars[0].attempts.some(
+      input.reportPointCounts ? reports.find(report=>report.result?.polars[0].attempts.some(
       source=>source.aoa_deg===point.aoa_deg)) :
       reports[input.fullInitialReport ? 0 : input.singleSource ? index : Math.max(0, index - 1)];
     const source = progressiveReportedPointSources(report.result).find(s => s.point.aoa_deg === point.aoa_deg);
