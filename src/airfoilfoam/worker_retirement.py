@@ -472,6 +472,7 @@ def _scientific(root, packet):
 
 _ZONES = {"cellZones", "faceZones", "pointZones", "nonOrthoFaces"}
 _ZONE_PATH = r"constant/polyMesh/(?:(?:cell|face|point)Zones|sets/nonOrthoFaces)"
+_MATERIAL_DOMAIN_DIAGNOSTIC = "material-domain-diagnostic.json"
 
 
 def _archived_working_logs(job, place, manifest):
@@ -503,6 +504,7 @@ def _archived_working_logs(job, place, manifest):
         return {}
     exclusions = [PurePosixPath(value) for value in (*manifest.get("bundleExcludes", []), "frames")]
     copies = {}
+    required = {}
     for member in manifest["files"]:
         path = PurePosixPath(member["path"])
         if path.as_posix() != member["path"] or any(path.is_relative_to(excluded) for excluded in exclusions):
@@ -510,6 +512,9 @@ def _archived_working_logs(job, place, manifest):
         name = None
         if path.parts == ("openfoam", "logs", transient.name, "log.pimpleFoam"):
             name = "log.pimpleFoam"
+        elif path.parts == ("openfoam", "logs", transient.name, _MATERIAL_DOMAIN_DIAGNOSTIC):
+            name = _MATERIAL_DOMAIN_DIAGNOSTIC
+            required[(transient / name).as_posix()] = {(member["byteSize"], member["sha256"])}
         elif path.parts[:3] == ("openfoam", "logs", transient.name) and len(path.parts) == 4:
             match = re.fullmatch(r"log\.material-domain-([a-f0-9]{64})", path.name)
             if match and match[1] == member["sha256"]:
@@ -520,7 +525,22 @@ def _archived_working_logs(job, place, manifest):
             name = "log.material-domain-" + member["sha256"]
         if name is not None:
             copies.setdefault((transient / name).as_posix(), set()).add((member["byteSize"], member["sha256"]))
+    if required:
+        copies["requiredFiles"] = required
     return copies
+
+
+def _matches_archived_bytes(path, st, identities):
+    if not any(size == st.st_size for size, _ in identities):
+        return False
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        held = os.fstat(stream.fileno())
+        require(os.path.samestat(held, st) and held.st_size == st.st_size, "diagnostic owner changed")
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        require(os.fstat(stream.fileno()).st_ctime_ns == st.st_ctime_ns, "diagnostic changed")
+        return (st.st_size, digest.hexdigest()) in identities
 
 
 def _restored_extra(entry, path, st, copies):
@@ -531,20 +551,20 @@ def _restored_extra(entry, path, st, copies):
         return rank[1] in (copies or {}).get("partitions", ())
     mesh = re.fullmatch(r"meshes/[^/]+/recipe-[a-f0-9]+/(" + _ZONE_PATH + ")", path)
     identities = (copies or {}).get(mesh[1] if mesh else path, ())
-    if not any(size == st.st_size for size, _ in identities):
-        return False
-    with os.fdopen(os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        held = os.fstat(stream.fileno())
-        require(os.path.samestat(held, st) and held.st_size == st.st_size, "diagnostic owner changed")
-        digest = hashlib.sha256()
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-        require(os.fstat(stream.fileno()).st_ctime_ns == st.st_ctime_ns, "diagnostic changed")
-        return (st.st_size, digest.hexdigest()) in identities
+    return _matches_archived_bytes(entry.path, st, identities)
 
 
 def _entries(root, *, detached=False, copies=None, content=False, snapshot=None):
     """Pin each inode. Directory times change during the removal of its children."""
+    for path, identities in (copies or {}).get("requiredFiles", {}).items():
+        candidate = root / path
+        try:
+            st = candidate.lstat()
+        except FileNotFoundError:
+            raise JobRetentionRefused("required archived diagnostic is absent") from None
+        require(stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and
+                _matches_archived_bytes(candidate, st, identities),
+                "required archived diagnostic changed")
     device = root.lstat().st_dev
     stack = [(root, "")]
     fingerprints = set()

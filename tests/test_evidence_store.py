@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import base64
+import ast
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import errno
 import fcntl
 import gzip
@@ -12,11 +13,17 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
+import shlex
 import subprocess
+import sys
+import sysconfig
 import tarfile
+import tempfile
 import threading
 import time
+import venv
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1707,7 +1714,7 @@ def test_verified_archive_extractor_bounds_local_tar_and_manifest(
     assert not (tmp_path / "manifest-limit").exists()
 
 
-def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
+def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False, real_links=False):
     path = Path(__file__).resolve().parents[1] / "scripts/deploy/raw_interrupted_forensic.py"
     spec = importlib.util.spec_from_file_location("raw_forensic_operator", path)
     module = importlib.util.module_from_spec(spec)
@@ -1717,11 +1724,13 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
     source.mkdir(mode=0o700)
     ordinal = 3 if partial else 0
     transient = f"cases/c12_u34/transient_a{ordinal}"
+    mesh = "meshes/c12/recipe-" + "6" * 64 + "/constant/polyMesh" if real_links else "meshes/shared/polyMesh"
+    link = "/data/airfoilfoam/jobs/" + job + "/" + mesh if real_links else "../../../../meshes/shared/polyMesh"
     files = {
         transient + "/postProcessing/forceCoeffs/0/coefficient.dat": b"# Time Cd Cl\n0.25 0.02 0.1\n",
         transient + "/log.solver": b"original interrupted solver log\n",
         transient + "/0.25/U": b"original field bytes\n",
-        "meshes/shared/polyMesh/faces": b"original mesh faces\n",
+        mesh + "/faces": b"original mesh faces\n",
     }
     for name, raw in files.items():
         target = source / name
@@ -1736,7 +1745,7 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
         files[target.relative_to(source).as_posix()] = None
     (source / transient / "empty").mkdir()
     (source / transient / "constant").mkdir()
-    (source / transient / "constant/polyMesh").symlink_to("../../../../meshes/shared/polyMesh")
+    (source / transient / "constant/polyMesh").symlink_to(link)
     if partial:
         # Published siblings are excluded, byte-for-byte, from this scope.
         for n in range(3):
@@ -1745,16 +1754,16 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
             (prior / "engine_evidence.tar.zst").write_bytes(b"existing attempt must remain outside copy")
     else:
         (source / "cases/c12_u34/constant").mkdir()
-        (source / "cases/c12_u34/constant/polyMesh").symlink_to("../../../meshes/shared/polyMesh")
+        (source / "cases/c12_u34/constant/polyMesh").symlink_to(link if real_links else "../../../meshes/shared/polyMesh")
     units = [{"unitId": f"{n:08d}-3333-4333-8333-333333333333", "token": f"{n:08d}-4444-4444-8444-444444444444", "alpha": n - 2}
              for n in range(1, 5)]
-    binding = {"sourceInstanceId": "synthetic-worker", "registeredSolverId": "20000000-2222-4222-8222-222222222222",
+    binding = {"sourceInstanceId": "80000000-2222-4222-8222-222222222222" if real_links else "synthetic-worker", "registeredSolverId": "20000000-2222-4222-8222-222222222222",
                "engineJobId": job, "engineSourceSha256": "d" * 64, "assignmentSignature": "a" * 64,
                "epochId": "30000000-2222-4222-8222-222222222222", "generationId": "40000000-2222-4222-8222-222222222222",
                "promiseId": "50000000-2222-4222-8222-222222222222", "units": units, "completedCases": ordinal,
                "stop": {"simJobId": job, "assignmentSignature": "a" * 64, "sequence": 9,
                         "contentSignature": "b" * 64, "stoppedEngineJobId": job}}
-    selection = {"kind": "next-unreported-angle", "roots": [transient, "meshes/shared"], "unitId": units[ordinal]["unitId"]} if partial else {
+    selection = {"kind": "next-unreported-angle", "roots": [transient, mesh if real_links else "meshes/shared"], "unitId": units[ordinal]["unitId"]} if partial else {
         "kind": "whole-unreported-job", "roots": ["cases", "meshes"], "unitId": None}
     scope = {"schemaVersion": 1, "purpose": module.PURPOSE, "binding": binding, "selection": selection}
     raw = module.canonical(scope)
@@ -1780,7 +1789,7 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
 def _raw_encode(p, tmp_path):
     inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
     digest = p.module.sha(inventory)
-    archive = tmp_path / "snapshot.raw-forensic.tar"
+    archive = tmp_path / "snapshot.raw-forensic.tar.gz"
     proof = p.module.encode(p.source, p.raw, inventory, archive, pins=p.pins, inventory_sha256=digest, authority=p.authority)
     p.inventory, p.inventory_sha256, p.archive, p.proof = inventory, digest, archive, proof
     return p
@@ -1788,7 +1797,1163 @@ def _raw_encode(p, tmp_path):
 
 def _raw_copy(p):
     return p.module.copy_to_google(p.archive, p.raw, p.inventory, pins=p.pins, inventory_sha256=p.inventory_sha256,
-        envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority, cloud=p.cloud)
+        envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"], authority=p.authority, cloud=p.cloud)
+
+
+def _raw_plain_stream(p):
+    with p.archive.open("rb") as source, tempfile.TemporaryFile(dir=p.archive.parent) as output:
+        p.module._inflate_verified(source.fileno(), output,
+            stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"])
+        output.seek(0)
+        return output.read(p.proof["streamBytes"] + 1)
+
+
+def _raw_gzip_bytes(body):
+    output = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=9, mtime=0) as compressed:
+        compressed.write(body)
+    return output.getvalue()
+
+
+def _raw_fake_cloud_envelope(p, path, proof):
+    """Independent fake-provider bytes, not a successful custody receipt.
+
+    The adversarial object has consistent outer hashes/metadata/generations;
+    only the real restore path can establish that its contents are safe.
+    """
+    metadata = p.module.cloud_metadata(p.pins, p.inventory_sha256, proof)
+    with p.cloud(p.scope) as store:
+        remote = p.module._remote(store, path,
+            f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{proof["envelopeSha256"]}.tar.gz', metadata)
+        verification = {**proof, "restoredFiles": len(p.files),
+                        "verifiedLinks": sum(row["kind"] == "symlink" for row in json.loads(p.inventory)["entries"])}
+        receipt = {"schemaVersion": 2, "purpose": p.module.PURPOSE, "pins": p.pins,
+                   "inventorySha256": p.inventory_sha256, "object": remote, "verification": verification,
+                   "authorizesRegistration": False, "authorizesCleanup": False}
+        body = p.module.canonical(receipt)
+        receipt_file = path.with_suffix(".json")
+        receipt_file.write_bytes(body)
+        receipt_file.chmod(0o400)
+        ref = p.module._remote(store, receipt_file,
+            f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{p.module.sha(body)}.json', metadata)
+        return p.module.canonical({**receipt, "proofObject": ref})
+
+
+def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False):
+    p = _raw_forensic(tmp_path, monkeypatch, partial=partial, real_links=database)
+    spec = importlib.util.spec_from_file_location("raw_driver", Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_operator.py")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    monkeypatch.setattr(driver, "raw", p.module)
+    engine_hashes = {"synthetic-native-source": "0" * 64}
+    p.scope["binding"]["engineSourceSha256"] = p.module.sha(p.module.canonical(engine_hashes))
+    coordinates = (Path(__file__).parent / "fixtures/naca0012/n0012points_superbig_clust_fix.dat").read_text()
+    request = {"execution_id": p.scope["binding"]["engineJobId"], "airfoil": {"name": "existing-naca0012-test-fixture", "coordinates": coordinates},
+               "chord_lengths": [12], "speeds": [34], "aoa": {"angles": [u["alpha"] for u in p.scope["binding"]["units"]]}}
+    stop = {"job_id": p.scope["binding"]["engineJobId"], "ownership_basis": "recorded_execution_namespace",
+            "execution_stopped": True, "producer_stopped": True, "namespace_verified": True,
+            "remaining": [], "error": None, "fence": "cancel_marker"}
+    terminal = {"synthetic": "only local native-guard fixture"}
+    owners = None
+    hub = "60000000-2222-4222-8222-222222222222"
+    if database:
+        # This is the closest existing governed integration graph's ephemeral
+        # PostgreSQL, never a developer/production database or a second run.
+        assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
+        result = subprocess.run([shutil.which("node"), "--import", "tsx", "tests/fixtures/raw-interrupted-owner.mjs"],
+            cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64}),
+            text=True, capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr
+        verified = json.loads(result.stdout)
+        p.scope.clear()
+        p.scope.update(verified["scope"])
+        request, terminal, hub, owners = (verified[k] for k in ("engineRequest", "terminal", "hub", "owners"))
+        stop = terminal["stopProof"]
+    p.raw = p.module.canonical(p.scope)
+    p.pins = {"scopeSha256": p.module.sha(p.raw), "bindingSha256": p.module.sha(p.module.canonical(p.scope["binding"]))}
+    b = p.scope["binding"]
+    if owners is None:
+        common = {"scopeSha256": p.pins["scopeSha256"], "workerInstanceId": b["sourceInstanceId"],
+                  "authorizationSha256": "5" * 64,
+                  "assignmentOwner": {"executionId": b["engineJobId"], "solverId": b["registeredSolverId"], "promiseId": b["promiseId"],
+                                      "generationId": b["generationId"], "epochId": b["epochId"]},
+                  "hubInstanceId": hub, "envelopeSha256": "1" * 64, "reportsSha256": "2" * 64,
+                  "points": [], "engineRequest": request, "stopProof": stop}
+        owners = [{**common, "role": role, "ownerSha256": ("3" if role == "hz" else "4") * 64} for role in ("hz", "hub")]
+        owners[0].update(localCampaignId=None, campaignOwner=None)
+        owners[1].update(localCampaignId="70000000-2222-4222-8222-222222222222", campaignOwner={
+            "campaignId": "70000000-2222-4222-8222-222222222222", "generationId": b["generationId"], "epochId": b["epochId"]})
+    for owner in owners:
+        owner["scopeSha256"] = p.pins["scopeSha256"]
+    from airfoilfoam.models import PolarRequest
+    from airfoilfoam.storage import JobStore
+    from airfoilfoam.execution_stop import _namespace_identity
+    data = tmp_path / "native-data"
+    (data / "jobs").mkdir(parents=True)
+    source = data / "jobs" / p.source.name
+    p.source.rename(source)
+    p.source = source
+    settings = Settings(_env_file=None, data_dir=data)
+    store = JobStore(settings)
+    process_ids = []
+    monkeypatch.setattr(store, "job_processes", lambda job_id, strict: list(process_ids))
+    namespace = _namespace_identity()
+    request_model = PolarRequest.model_validate(request)
+    records = {"request.json": request_model.model_dump(mode="json"), ".execution-owner.json": namespace,
+               "status.json": {"job_id": b["engineJobId"], "state": "cancelled", "completed_cases": b["completedCases"], "active_pids": []},
+               "runtime.json": {"job_id": b["engineJobId"], "phase": "cancelled", "process_count": 0, "processes": []}}
+    for name, value in records.items():
+        (source / name).write_text(json.dumps(value))
+    (source / "cancelled").write_text("synthetic closed source")
+    for name in (".execute.lock", ".publication.lock"):
+        (source / name).touch()
+    submission = data / "submissions" / b["engineJobId"]
+    submission.mkdir(parents=True)
+    (submission / ".submission.lock").touch()
+    for state, extra in (("dispatching", {"request_sha256": hashlib.sha256(request_model.model_dump_json().encode()).hexdigest()}), ("accepted", {}),
+                         ("cancelled", {"requested_engine": request_model.model_dump(mode="json")["expected_engine"]})):
+        (submission / f".submission-{state}.json").write_text(json.dumps({"version": 1, "state": state, "job_id": b["engineJobId"], **extra}))
+    runtime = lambda: (settings, store, PolarRequest, lambda: dict(namespace))
+    servers = {"schemaVersion": 1, "hz": {"alias": "hz-solver2", "project": "hz-solver2", "instanceId": b["sourceInstanceId"],
+               "databaseName": "synthetic", "deploymentRevision": "1" * 40, "engineRevision": "2" * 40},
+               "hub": {"alias": "airfoils.pro", "project": "app", "instanceId": hub, "databaseName": "synthetic",
+                       "deploymentRevision": "3" * 40, "engineRevision": "4" * 40, "bucket": "test-bucket",
+                       "account": "fixture@synthetic-project.iam.gserviceaccount.com"}}
+    package = {"synthetic": "reviewed transport fixture"}
+    events, locked = [], set()
+
+    class Owner:
+        def __init__(self, value):
+            self.value, self.changed = value, False
+        def ask(self, message):
+            if message["op"] == "inspect":
+                return deepcopy(self.value)
+            if message["op"] == "lock":
+                events.append("row-lock:" + self.value["role"])
+                assert not self.changed, "owner identity changed before handoff"
+                assert message["expected"] == self.value
+                locked.add(self.value["role"])
+                return deepcopy(self.value)
+            assert message["op"] == "release"
+            locked.remove(self.value["role"])
+            events.append("row-release:" + self.value["role"])
+            return {"released": True}
+
+    class Source:
+        def __init__(self):
+            self.guard = None
+            self.held = False
+        def ask(self, message):
+            assert not locked  # No file/process scan under target-row locks.
+            op = message["op"]
+            events.append("source:" + op)
+            if op == "open":
+                assert message["scope"] == base64.b64encode(p.raw).decode() and message["pins"] == p.pins
+                self.guard = driver.native.source_guard(p.module, p.raw, p.pins, request, stop, runtime=runtime)
+                self.root, native_identity, self.recheck = self.guard.__enter__()
+                self.held = True
+                self.identity = {"native": native_identity, "runtime": {"sourceSha256": b["engineSourceSha256"]}}
+                return deepcopy(self.identity)
+            self.recheck()
+            if op == "inventory":
+                self.inventory = p.module.inspect_source(self.root, p.raw, pins=p.pins, authority=self.authority)
+                return {"inventory": base64.b64encode(self.inventory).decode(), "inventorySha256": p.module.sha(self.inventory)}
+            if op == "finish":
+                assert p.module.inspect_source(self.root, p.raw, pins=p.pins, authority=self.authority) == self.inventory
+                self.guard.__exit__(None, None, None)
+                self.held = False
+                return {"released": True, "source": deepcopy(self.identity)}
+            assert op == "check"
+            return deepcopy(self.identity)
+        @contextmanager
+        def authority(self, scope):
+            assert self.held and scope == p.scope
+            self.recheck()
+            yield self.recheck
+            self.recheck()
+        def capture(self, inventory, pin, output, *, stream_bytes):
+            assert not locked and self.held
+            events.append("source:stream")
+            assert stream_bytes == p.module.stream_size(p.raw, base64.b64decode(inventory))
+            return p.module.stream_capture(self.root, p.raw, base64.b64decode(inventory), output,
+                                           pins=p.pins, inventory_sha256=pin, authority=self.authority)
+        def close(self):
+            if self.held:
+                self.guard.__exit__(None, None, None)
+                self.held = False
+    Source.engine_hashes = engine_hashes
+    source_peer = Source()
+    owner_peers = [Owner(owner) for owner in owners]
+    @contextmanager
+    def endpoints(role, selected_package, selected_servers, deadline):
+        assert selected_package == package and selected_servers == servers
+        peer = source_peer if role == "source" else owner_peers[0 if role == "owner-hz" else 1]
+        try:
+            yield peer
+        finally:
+            if role == "source":
+                peer.close()
+    monkeypatch.setattr(driver, "endpoint", endpoints)
+    operation = tmp_path / "operation"
+    operation.mkdir(mode=0o700)
+    return SimpleNamespace(**vars(p), driver=driver, servers=servers, package=package, terminal=p.module.canonical(terminal),
+        events=events, locked=locked, source_peer=source_peer, owner_peers=owner_peers, runtime=runtime,
+        namespace=namespace, process_ids=process_ids, request=request, stop=stop, submission=submission, operation=operation)
+
+
+def _raw_boot_package(driver, *, old=False, fault=None):
+    root = Path(__file__).parents[1]
+    def source(path):
+        if not old:
+            return (root / path).read_bytes()
+        return subprocess.run(["git", "show", "14f7c8f9:" + path], cwd=root, check=True,
+                              capture_output=True, timeout=10).stdout
+    sources = {key: source(path) for key, path in driver.FILES.items()}
+    tree = ast.parse(sources["driver"])
+    boot = ast.literal_eval(next(node.value for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "BOOT" for target in node.targets)))
+    # These are test-only, hash-bound transport peers. Real module imports and
+    # BOOT bytes are untouched; Docker, SSH, DB, GCS and source jobs are unused.
+    shim = b'''
+@contextmanager
+def owner_channel(boot, side):
+    def ask(value):
+        return {"closed": True} if value["op"] == "close" else {"fixtureOwner": "verified"}
+    yield ask
+def source_engine(boot):
+    native.native_runtime()
+    engine_runtime(boot["package"], "hz")
+    deadline = host.Deadline(boot["deadlineAt"])
+    if "ready" in globals(): frame_send(sys.stdout.buffer, ready("engine-source", "runtime"), deadline)
+    require(frame_read(sys.stdin.buffer, deadline) == {"op": "inspect"})
+    frame_send(sys.stdout.buffer, {"fixtureRuntime": "imports-ready"}, deadline)
+'''
+    if fault == "runtime":
+        shim += b'\ndef owner_host(role, boot):\n    raise RuntimeError("synthetic-private-exception-token")\n'
+    elif fault == "owner-code":
+        shim += b'\ndef owner_host(role, boot):\n    raise OperatorFailure("owner-runtime", "owner-job-finish")\n'
+    sources["driver"] += shim
+    engine = {name: _sha(Path(importlib.util.find_spec("airfoilfoam." + name).origin).read_bytes()) for name in driver.ENGINE}
+    package = {"sources": {key: base64.b64encode(body).decode() for key, body in sources.items()},
+               "hashes": {key: _sha(body) for key, body in sources.items()},
+               "runtimes": {role: {"engineHashes": engine} for role in ("hz", "hub")}}
+    if fault == "integrity":
+        package["hashes"]["driver"] = "0" * 64
+    return boot, package
+
+
+def _raw_boot_run(driver, package, boot, tmp_path, *, role="owner-hz", minimal=True, block_zlib=False, python=None):
+    packet = driver.host.canonical({"package": package, "servers": {}, "deadlineAt": driver.host.Deadline().end_at}) + b"\n"
+    frames = [{"op": "inspect"}, {"op": "close"}] if role == "owner-hz" else [{"op": "inspect"}]
+    payload = len(packet).to_bytes(4, "big") + packet + b"".join(driver.host.canonical(value) + b"\n" for value in frames)
+    prefix = "import sys;sys.modules['zlib']=None;" if block_zlib else ""
+    return subprocess.run([python or sys.executable, "-IBS" if minimal else "-IB", "-c", prefix + boot, _sha(packet), role],
+        input=payload, cwd=tmp_path, env={"PATH": os.defpath, "AIRFOILFOAM_DATA_DIR": str(tmp_path / "unused-native")},
+        capture_output=True, timeout=30)
+
+
+def test_raw_pinned_bootstrap_reproduces_host_import_risk_and_preserves_newline_semantics(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    old_boot, old_package = _raw_boot_package(p.driver, old=True)
+    guards = [ast.literal_eval(node.args[0]) for node in ast.walk(ast.parse(old_boot))
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "endswith"]
+    assert guards == [b"\n"]  # The shipped newline guard was correct.
+    normal = _raw_boot_run(p.driver, old_package, old_boot, tmp_path)
+    assert normal.returncode == 0 and normal.stderr == b""
+    assert [json.loads(line) for line in normal.stdout.splitlines()] == [{"fixtureOwner": "verified"}, {"closed": True}]
+    minimal = _raw_boot_run(p.driver, old_package, old_boot, tmp_path, block_zlib=True)
+    assert minimal.returncode == 1 and minimal.stdout == minimal.stderr == b""
+    boot, package = _raw_boot_package(p.driver)
+    fixed = _raw_boot_run(p.driver, package, boot, tmp_path, block_zlib=True)
+    assert fixed.returncode == 0 and fixed.stderr == b""
+    assert [json.loads(line) for line in fixed.stdout.splitlines()] == [p.driver.ready("owner-hz", "bootstrap"),
+        p.driver.ready("owner-hz", "runtime"), {"fixtureOwner": "verified"}, {"closed": True}]
+
+
+def test_raw_bootstrap_uses_isolated_real_engine_imports_and_reports_missing_sdk_safely(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    boot, package = _raw_boot_package(p.driver)
+    # Production installs airfoilfoam; pytest instead supplies src/ with
+    # PYTHONPATH, which -I correctly ignores. Model the installed layout without
+    # relaxing isolation, fetching dependencies or writing into the source tree.
+    installed = tmp_path / "installed-engine"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(installed)
+    site = installed / "lib" / ("python" + sysconfig.get_python_version()) / "site-packages"
+    assert site.is_dir()
+    shutil.copytree(Path(importlib.util.find_spec("airfoilfoam").origin).parent, site / "airfoilfoam",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (site / "fixture-dependencies.pth").write_text(sysconfig.get_paths()["purelib"] + "\n")
+    good = _raw_boot_run(p.driver, package, boot, tmp_path, role="engine-source", minimal=False,
+                         python=str(installed / "bin/python"))
+    assert good.returncode == 0, good.stderr
+    assert good.stderr == b""
+    assert [json.loads(line) for line in good.stdout.splitlines()] == [p.driver.ready("engine-source", "bootstrap"),
+        p.driver.ready("engine-source", "runtime"), {"fixtureRuntime": "imports-ready"}]
+    bad = _raw_boot_run(p.driver, package, boot, tmp_path, role="engine-source")
+    assert bad.returncode == 1 and bad.stderr == b""
+    assert json.loads(bad.stdout) == {"error": p.driver.ERROR_KIND, "phase": "engine-bootstrap", "reason": "dependency-missing"}
+    assert not (tmp_path / "unused-native").exists()
+
+
+@pytest.mark.parametrize("fault,expected", [("runtime", "runtime-unavailable"), ("integrity", "integrity"),
+                                            ("owner-code", "owner-job-finish")])
+def test_raw_bootstrap_reports_only_whitelisted_failure_codes(tmp_path, monkeypatch, fault, expected):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    boot, package = _raw_boot_package(p.driver, fault=fault)
+    result = _raw_boot_run(p.driver, package, boot, tmp_path)
+    assert result.returncode == 1 and result.stderr == b""
+    values = [json.loads(line) for line in result.stdout.splitlines()]
+    assert values[-1] == {"error": p.driver.ERROR_KIND,
+        "phase": {"runtime": "host-runtime", "integrity": "host-bootstrap", "owner-code": "owner-runtime"}[fault],
+        "reason": expected}
+    assert b"synthetic-private-exception-token" not in result.stdout
+
+
+def test_raw_node_preload_resolves_only_in_deployed_workspace_and_driver_pins_cwd(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    root = Path(__file__).parents[1]
+    argv = [shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", 'process.stdout.write("ready")']
+    environment = {"PATH": os.defpath, "TSX_DISABLE_CACHE": "1", "NODE_DISABLE_COMPILE_CACHE": "1"}
+    empty = subprocess.run(argv, cwd=tmp_path, env=environment, capture_output=True, timeout=15)
+    assert empty.returncode != 0 and b"ERR_MODULE_NOT_FOUND" in empty.stderr and empty.stdout == b""
+    deployed = subprocess.run(argv, cwd=root / "apps/sweeper", env=environment, capture_output=True, timeout=15)
+    assert deployed.returncode == 0 and deployed.stdout == b"ready" and deployed.stderr == b""
+    seen = []
+    @contextmanager
+    def child(command):
+        seen.append(command)
+        yield SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+    monkeypatch.setattr(p.driver.host, "child", child)
+    monkeypatch.setattr(p.driver.host, "containers", lambda *a: {"sweeper": {"id": "e" * 64}})
+    monkeypatch.setattr(p.driver, "marker", lambda *a: "d" * 64)
+    monkeypatch.setattr(p.driver.host, "write_bytes", lambda *a: None)
+    monkeypatch.setattr(p.driver.host, "finish", lambda *a: None)
+    responses = iter([{"ready": True}, {"closed": True}])
+    monkeypatch.setattr(p.driver, "frame_read", lambda *a: next(responses))
+    _, package = _raw_boot_package(p.driver)
+    package["runtimes"]["hz"]["nodeHashes"] = {}
+    with p.driver.owner_channel({"servers": p.servers, "package": package, "deadlineAt": p.driver.host.Deadline().end_at}, "hz"):
+        pass
+    assert seen[0][seen[0].index("-w") + 1] == p.driver.NODE_CWD == "/app/apps/sweeper"
+    assert "--import" in seen[0] and "tsx" in seen[0]
+    assert "process.cwd()==='/app/apps/sweeper'" in p.driver.NODE_BOOT
+    assert "entries.tsxVersion=loaderVersion" in p.driver.NODE_BOOT
+
+
+@pytest.mark.parametrize("fault", [None, "source", "role", "database"])
+def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_private_frames(tmp_path, monkeypatch, fault):
+    assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
+    from urllib.parse import unquote, urlsplit
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    driver = p.driver
+    root = Path(__file__).resolve().parents[1]
+    paths = {path.relative_to(root).as_posix() for package in ("db", "core", "engine-client")
+             for path in (root / "packages" / package / "src").rglob("*.ts")}
+    paths.update(("pnpm-lock.yaml", "package.json", "apps/sweeper/package.json", "tsconfig.base.json",
+                  "apps/sweeper/tsconfig.json", "packages/db/package.json", "packages/core/package.json",
+                  "packages/engine-client/package.json"))
+    sources = {key: (root / driver.FILES[key]).read_bytes() for key in ("frames", "owner")}
+    pins = {path: _sha((root / path).read_bytes()) for path in sorted(paths)}
+    if fault == "source":
+        pins["apps/sweeper/tsconfig.json"] = "0" * 64
+    deadline = driver.host.Deadline(int((time.time() + 30) * 1000))
+    boot = {"sources": {key: base64.b64encode(body).decode() for key, body in sources.items()},
+            "hashes": {key: _sha(body) for key, body in sources.items()}, "nodeHashes": pins,
+            "role": "hz", "databaseName": unquote(urlsplit(os.environ["DATABASE_URL"]).path[1:]),
+            "deadlineAt": deadline.end_at, "maxFrame": driver.MAX_FRAME}
+    packet = driver.host.canonical(boot) + b"\n"
+    if fault == "database":
+        boot["databaseName"] = "synthetic_wrong_database"
+        packet = driver.host.canonical(boot) + b"\n"
+    assert 65536 < len(packet) <= driver.BOOT_LIMIT
+    # Relocate only the fixed image root to this governed checkout. Execute the
+    # actual program, installed tsx, verifiers and protocol against disposable
+    # PostgreSQL; no Docker, remote endpoint or owner tables are needed to close.
+    code = driver.NODE_BOOT.replace("'/app/", "'" + root.as_posix() + "/")
+    command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
+        "AIRFOILFOAM_DEPLOYMENT_ROLE=" + ("hub" if fault == "role" else "remote-solver"),
+        "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
+        "TSX_TSCONFIG_PATH=" + str(root / "apps/sweeper/tsconfig.json"),
+        shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", code, _sha(packet)]
+    with driver.host.child(command) as process:
+        assert process.stderr is None
+        driver.host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
+        if fault:
+            with pytest.raises(driver.OperatorFailure) as refused:
+                driver.frame_read(process.stdout, deadline)
+            assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime",
+                "reason": {"source": "source-mismatch", "role": "deployment-role-mismatch", "database": "database-mismatch"}[fault]}
+            process.stdin.close()
+            assert process.wait(timeout=deadline.remaining()) == 1
+        else:
+            assert driver.frame_read(process.stdout, deadline) == {"ready": True}
+            driver.frame_send(process.stdin, {"op": "close"}, deadline)
+            assert driver.frame_read(process.stdout, deadline) == {"closed": True}
+            driver.host.finish(process, deadline)
+        assert not driver.READ_AHEAD.get(process.stdout)
+        assert os.read(process.stdout.fileno(), 1) == b""
+
+
+@pytest.mark.parametrize("fault,reason", [("containers", "container-mismatch"), ("deployment", "deployment-mismatch"),
+    ("launch", "child-start"), ("readiness", "protocol"), ("node", "owner-job-finish")])
+def test_raw_actual_owner_wrapper_keeps_specific_safe_bootstrap_failures(tmp_path, monkeypatch, fault, reason):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    driver = p.driver
+    _, package = _raw_boot_package(driver)
+    package["runtimes"]["hz"]["nodeHashes"] = {}
+    def refuse():
+        raise ValueError("synthetic-private-exception-token")
+    monkeypatch.setattr(driver.host, "containers", lambda *a: refuse() if fault == "containers" else {"sweeper": {"id": "e" * 64}})
+    monkeypatch.setattr(driver, "marker", lambda *a: refuse() if fault == "deployment" else "d" * 64)
+    @contextmanager
+    def child(command):
+        if fault == "launch":
+            raise RuntimeError("synthetic-private-exception-token")
+        yield SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+    monkeypatch.setattr(driver.host, "child", child)
+    monkeypatch.setattr(driver.host, "write_bytes", lambda *a: None)
+    def read(*a):
+        if fault == "node":
+            return driver.check_error({"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "owner-job-finish"})
+        return {"unexpected": True}
+    monkeypatch.setattr(driver, "frame_read", read)
+    with pytest.raises(driver.OperatorFailure) as refused:
+        driver.owner_host("owner-hz", {"servers": p.servers, "package": package, "deadlineAt": driver.host.Deadline().end_at})
+    assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": reason}
+    assert str(refused.value) == driver.REFUSED
+
+
+def _raw_release_fixture(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    install = tmp_path.resolve() / "deployment"
+    revision, tree = "1" * 40, "2" * 64
+    name = revision + "-" + tree[:16]
+    release = install / "releases" / name
+    release.mkdir(parents=True)
+    marker = release / ".deployment-source.json"
+    body = p.driver.host.canonical({"schemaVersion": 1, "sourceRevision": revision, "sourceTreeSha256": tree, "fileCount": 3}) + b"\n"
+    marker.write_bytes(body)
+    marker.chmod(0o644)
+    app = install / "app"
+    app.symlink_to(release, target_is_directory=True)
+    monkeypatch.setattr(p.driver.host, "DEPLOY_MARKER", app / marker.name)
+    servers = deepcopy(p.servers)
+    for role in ("hz", "hub"):
+        servers[role]["deploymentRevision"] = revision
+    return SimpleNamespace(**{**vars(p), "servers": servers}, install=install, app=app, release=release,
+                           marker=marker, marker_body=body, release_name=name)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_raw_deployment_marker_pins_exact_release_symlink_without_relaxing_file_reader(tmp_path, monkeypatch, relative):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    if relative:
+        p.app.unlink()
+        p.app.symlink_to("releases/" + p.release_name, target_is_directory=True)
+    # The shared helper must continue refusing a path through ANY symlink.
+    with pytest.raises(ValueError):
+        p.driver.host.read_regular(p.app / p.marker.name, 65536)
+    before = p.driver.marker(p.servers["hz"])
+    assert re.fullmatch(r"[a-f0-9]{64}", before)
+    assert p.driver.marker(p.servers["hz"]) == before
+    assert p.marker.read_bytes() == p.marker_body and p.marker.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize("fault", ["escape", "dot-segment", "revision", "suffix", "release-link", "releases-link",
+                                  "marker-link", "marker-hardlink", "manifest-revision", "unknown-field", "regular-app"])
+def test_raw_deployment_marker_refuses_unbound_namespaces_and_unsafe_regular_files(tmp_path, monkeypatch, fault):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    if fault in {"escape", "dot-segment", "revision", "suffix"}:
+        p.app.unlink()
+        target = {"escape": str(tmp_path / p.release_name),
+                  "dot-segment": "releases/../releases/" + p.release_name,
+                  "revision": str(p.release.parent / ("3" * 40 + "-" + "2" * 16)),
+                  "suffix": str(p.release.parent / ("1" * 40 + "-" + "3" * 16))}[fault]
+        p.app.symlink_to(target, target_is_directory=True)
+    elif fault in {"release-link", "releases-link"}:
+        path = p.release if fault == "release-link" else p.release.parent
+        moved = path.with_name(path.name + "-moved")
+        path.rename(moved)
+        path.symlink_to(moved, target_is_directory=True)
+    elif fault == "marker-link":
+        moved = p.marker.with_name("other-marker.json")
+        p.marker.rename(moved)
+        p.marker.symlink_to(moved)
+    elif fault == "marker-hardlink":
+        os.link(p.marker, p.install / "other-marker.json")
+    elif fault in {"manifest-revision", "unknown-field"}:
+        value = json.loads(p.marker_body)
+        value["sourceRevision" if fault == "manifest-revision" else "unknown"] = "3" * 40
+        p.marker.write_bytes(p.driver.host.canonical(value))
+    else:
+        p.app.unlink()
+        p.app.mkdir()
+        (p.app / p.marker.name).write_bytes(p.marker_body)
+    with pytest.raises((ValueError, OSError)):
+        p.driver.marker(p.servers["hz"])
+
+
+@pytest.mark.parametrize("fault", ["pointer", "marker", "release"])
+def test_raw_deployment_marker_refuses_identity_changes_during_read(tmp_path, monkeypatch, fault):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    original = p.driver.host.read_regular
+    def raced(path, limit):
+        body = original(path, limit)
+        if fault == "pointer":
+            p.app.unlink()
+            p.app.symlink_to("releases/" + p.release_name, target_is_directory=True)
+        elif fault == "marker":
+            replacement = p.marker.with_name("replacement.json")
+            replacement.write_bytes(body)
+            os.replace(replacement, p.marker)
+        else:
+            p.release.rename(p.release.with_name(p.release.name + "-old"))
+            p.release.mkdir()
+            p.marker.write_bytes(body)
+        return body
+    monkeypatch.setattr(p.driver.host, "read_regular", raced)
+    with pytest.raises((ValueError, OSError)):
+        p.driver.marker(p.servers["hz"])
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_raw_actual_owner_channel_pins_release_before_and_after_private_response(tmp_path, monkeypatch, changed):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    driver = p.driver
+    _, package = _raw_boot_package(driver)
+    package["runtimes"]["hz"]["nodeHashes"] = {}
+    @contextmanager
+    def child(command):
+        yield SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+    monkeypatch.setattr(driver.host, "child", child)
+    inspect_calls = []
+    def inspect(command, **kwargs):
+        assert command[:3] == ["docker", "inspect", "--format"]
+        assert command[-1] == p.servers["hz"]["project"] + "-sweeper-1"
+        row = _held_container_row(p.servers["hz"]["project"], "sweeper")
+        if inspect_calls:
+            row["mounts"].reverse()
+        inspect_calls.append(row)
+        return driver.host.canonical(row)
+    monkeypatch.setattr(driver.host, "command", inspect)
+    monkeypatch.setattr(driver.host, "write_bytes", lambda *a: None)
+    monkeypatch.setattr(driver.host, "finish", lambda *a: None)
+    responses = iter(({"ready": True}, {"closed": True}))
+    def read(*a):
+        response = next(responses)
+        if changed and "closed" in response:
+            p.app.unlink()
+            p.app.symlink_to("releases/" + p.release_name, target_is_directory=True)
+        return response
+    monkeypatch.setattr(driver, "frame_read", read)
+    def operation():
+        with driver.owner_channel({"servers": p.servers, "package": package, "deadlineAt": driver.host.Deadline().end_at}, "hz") as ask:
+            assert ask({"op": "close"}) == {"closed": True}
+    if changed:
+        with pytest.raises(driver.OperatorFailure) as refused:
+            operation()
+        assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "deployment-mismatch"}
+    else:
+        operation()
+        assert len(inspect_calls) == 2 and inspect_calls[0]["mounts"] != inspect_calls[1]["mounts"]
+
+
+def test_raw_driver_cli_diagnostics_never_include_caller_paths_or_exception_details(tmp_path, monkeypatch, capsys):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    owner_source = (Path(__file__).parents[1] / p.driver.FILES["owner"]).read_text()
+    enum = re.search(r"OWNER_FAILURE_REASONS = Object.freeze\((\[[\s\S]*?\])\);", owner_source)
+    assert enum is not None
+    reasons = re.findall(r'"([a-z-]+)"', enum.group(1))
+    assert reasons and set(reasons) <= p.driver.REASONS
+    for reason in reasons:
+        safe = {"error": p.driver.ERROR_KIND, "phase": "owner-check", "reason": reason}
+        with pytest.raises(p.driver.OperatorFailure) as refused:
+            p.driver.check_error(safe)
+        assert refused.value.frame() == safe and len(json.dumps(safe).encode()) <= 192
+    assert p.driver.main(["--synthetic-private-caller-path"]) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert json.loads(result.err) == {"error": p.driver.ERROR_KIND, "phase": "local-input", "reason": "input-invalid"}
+    for frame in ({"error": p.driver.ERROR_KIND, "phase": "secret-path", "reason": "secret-token"},
+                  {"error": p.driver.ERROR_KIND, "phase": "host-runtime", "reason": "protocol", "detail": "private"}):
+        with pytest.raises(p.driver.OperatorFailure) as refused:
+            p.driver.check_error(frame)
+        assert refused.value.frame() == {"error": p.driver.ERROR_KIND, "phase": "host-runtime", "reason": "protocol"}
+
+
+def test_raw_remote_waits_for_real_local_bootstrap_before_first_owner_frame(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    _, package = _raw_boot_package(p.driver)
+    original_child = p.driver.host.child
+    @contextmanager
+    def local_child(command):
+        # Replace SSH transport only; run the exact pinned BOOT and real host
+        # modules with no site packages and no zlib. No server is contacted.
+        script, pin, role = shlex.split(command[-1])[-3:]
+        assert script == p.driver.BOOT and role == "owner-hz"
+        with original_child([sys.executable, "-IBS", "-c", "import sys;sys.modules['zlib']=None;" + script, pin, role]) as process:
+            assert process.stderr is None  # The existing child supervisor discards it.
+            yield process
+    monkeypatch.setattr(p.driver.host, "child", local_child)
+    peer = p.driver.Remote("owner-hz", package, p.servers)
+    try:
+        assert peer.ask({"op": "inspect"}) == {"fixtureOwner": "verified"}
+        assert peer.ask({"op": "close"}) == {"closed": True}
+        assert peer.completed
+    finally:
+        peer.close()
+
+
+def test_raw_remote_child_failure_and_stderr_never_escape_cli(tmp_path, monkeypatch, capsys):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    _, package = _raw_boot_package(p.driver)
+    original_child = p.driver.host.child
+    @contextmanager
+    def failed_child(command):
+        script = 'import sys;print("synthetic-private-stderr-token",file=sys.stderr);raise RuntimeError("synthetic-private-exception-token")'
+        with original_child([sys.executable, "-IBS", "-c", script]) as process:
+            assert process.stderr is None
+            yield process
+    monkeypatch.setattr(p.driver.host, "child", failed_child)
+    def collect(*args, **kwargs):
+        return p.driver.Remote("owner-hz", package, p.servers)
+    monkeypatch.setattr(p.driver, "collect", collect)
+    monkeypatch.setattr(p.driver, "source_package", lambda *a: package)
+    inputs = {}
+    for name, body in (("servers", p.module.canonical(p.servers)), ("scope", p.raw), ("terminal-report", p.terminal)):
+        path = tmp_path / (name + ".json")
+        path.write_bytes(body)
+        path.chmod(0o400)
+        inputs[name] = path
+    result = p.driver.main(["review", "--repository", str(Path(__file__).parents[1]), "--tool-revision", "1" * 40,
+        "--servers", str(inputs["servers"]), "--servers-sha256", _sha(inputs["servers"].read_bytes()),
+        "--operation-dir", str(tmp_path / "private-review"), "--scope", str(inputs["scope"]),
+        "--scope-sha256", p.pins["scopeSha256"], "--binding-sha256", p.pins["bindingSha256"],
+        "--terminal-report", str(inputs["terminal-report"]), "--terminal-sha256", _sha(p.terminal)])
+    output = capsys.readouterr()
+    assert result == 1 and output.out == ""
+    safe = json.loads(output.err)
+    assert safe["error"] == p.driver.ERROR_KIND and safe["phase"] == "host-bootstrap"
+    assert safe["reason"] in {"transport-closed", "child-exited"}
+    assert len(output.err.encode()) <= 192
+    for secret in ("synthetic-private-stderr-token", "synthetic-private-exception-token", str(tmp_path), str(inputs["scope"])):
+        assert secret not in output.err
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tmp_path, monkeypatch, partial):
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True)
+    before = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
+              for path in p.source.rglob("*")}
+    review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    assert not p.source_peer.held and not p.locked
+    review_sha = p.driver.write_private(p.operation / "review.json", p.module.canonical(review))
+    capture = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+    capture_sha = p.driver.write_private(p.operation / "capture.json", p.module.canonical(capture))
+    package_sha = p.module.sha(p.module.canonical(p.package))
+    sealed, _, scope, inventory, authority = p.driver.snapshot_authority(p.operation, capture_sha, review_sha, package_sha)
+    assert sealed == capture and scope == p.raw
+    assert p.events.index("source:stream") < p.events.index("row-lock:hz", p.events.index("source:stream"))
+    assert not p.source_peer.held and not p.locked
+    proof = capture["envelope"]
+    hub_private = tmp_path / "hub-private"
+    monkeypatch.setattr(p.driver, "HUB_PRIVATE", hub_private)
+    monkeypatch.setattr(p.driver, "engine_runtime", lambda *a: {"synthetic-installed-hub": "1" * 64})
+    @contextmanager
+    def private_sdk(server, work):
+        assert not p.source_peer.held and not p.locked
+        assert server == p.servers["hub"]
+        yield p.client_store
+    # Keep the existing fake native SDK; run the ACTUAL cloud adapter and its
+    # receipt association, create-only readback, and fresh-restore caller path.
+    with p.cloud(p.scope) as store:
+        p.client_store = store
+    monkeypatch.setattr(p.driver, "cloud_binding", private_sdk)
+    class Cloud:
+        def execute(self, message, archive=None):
+            assert not p.source_peer.held and not p.locked
+            responses = []
+            original_transfer = p.driver.transfer
+            def receive(source, destination, size, deadline):
+                assert archive is not None
+                with Path(archive).open("rb") as incoming:
+                    return original_transfer(incoming, destination, size, deadline)
+            with monkeypatch.context() as adapter:
+                adapter.chdir("/")
+                adapter.setattr(p.driver, "frame_read", lambda *a: message)
+                adapter.setattr(p.driver, "frame_send", lambda pipe, value, deadline: responses.append(value))
+                adapter.setattr(p.driver, "transfer", receive)
+                p.driver.cloud_engine({"package": p.package, "servers": p.servers,
+                                       "deadlineAt": p.driver.host.Deadline().end_at})
+            assert responses.pop(0) == p.driver.ready("engine-cloud", "runtime")
+            assert len(responses) == (2 if archive else 1)
+            if archive:
+                assert responses[0] == {"ready": True}
+            return responses[-1]
+        def send_archive(self, message, path, size):
+            assert size == proof["envelopeBytes"]
+            return self.execute(message, path)
+        def ask(self, message):
+            return self.execute(message)
+    @contextmanager
+    def cloud_endpoint(role, package, servers, deadline):
+        assert role == "cloud" and package == p.package and servers == p.servers
+        yield Cloud()
+    monkeypatch.setattr(p.driver, "endpoint", cloud_endpoint)
+    cloud_result = p.driver.cloud_operation("copy", p.operation, capture_sha, review_sha, p.package, p.servers)
+    cloud_sha = p.driver.write_private(p.operation / "cloud.json", p.module.canonical(cloud_result))
+    assert len(p.client.objects) == 3  # Envelope, full-restore proof, capture seal.
+    cloud_reads = p.client.downloads
+    (p.operation / "snapshot.raw-forensic.tar.gz").unlink()
+    (hub_private / capture_sha / "snapshot.raw-forensic.tar.gz").unlink()
+    with pytest.raises(p.driver.OperatorFailure) as missing:
+        p.driver.snapshot_authority(p.operation, capture_sha, review_sha, package_sha)
+    assert missing.value.phase == "capture-verify" and missing.value.reason == "io-failed"
+    restored = p.driver.cloud_operation("restore", p.operation, capture_sha, review_sha, p.package, p.servers, cloud_sha=cloud_sha)
+    verified = restored["verified"]
+    assert p.client.downloads > cloud_reads
+    assert Path(restored["restoreDirectory"]).is_dir()
+    assert verified["restoredFiles"] == len(p.files) and verified["verifiedLinks"] == (1 if partial else 2)
+    assert verified["authorizesRegistration"] is verified["authorizesCleanup"] is False
+    after = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
+             for path in p.source.rglob("*")}
+    assert before.keys() == after.keys()
+    for name, (st, target) in before.items():
+        assert p.module.base._identity(st) == p.module.base._identity(after[name][0])
+        assert target == after[name][1]
+
+
+@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "authorization mismatch", "worker campaign mismatch", "hub campaign missing", "hub generation mismatch", "signed owner mismatch", "owner race", "producer race", "identity race", "record inode race"])
+def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    if fault == "active":
+        p.process_ids.append(1234)
+    elif fault == "missing lock":
+        (p.source / ".execute.lock").unlink()
+    elif fault == "missing submission":
+        (p.submission / ".submission-accepted.json").unlink()
+    elif fault == "wrong dispatch":
+        (p.submission / ".submission-dispatching.json").write_text(json.dumps({"version": 1, "state": "dispatching", "job_id": p.source.name, "request_sha256": "0" * 64}))
+    elif fault == "wrong namespace":
+        p.namespace["boot_id"] = "different-producer"
+    elif fault == "wrong request":
+        value = json.loads((p.source / "request.json").read_text())
+        value["chord_lengths"] = [13]
+        (p.source / "request.json").write_text(json.dumps(value))
+    elif fault == "mounted":
+        monkeypatch.setattr(p.driver.native, "reject_mounts", lambda *a: (_ for _ in ()).throw(ValueError("same-device bind mount")))
+    elif fault == "owner race":
+        p.owner_peers[1].changed = True
+    elif fault == "authorization mismatch":
+        p.owner_peers[1].value["authorizationSha256"] = "0" * 64
+    elif fault == "worker campaign mismatch":
+        p.owner_peers[0].value["localCampaignId"] = "90000000-2222-4222-8222-222222222222"
+    elif fault == "hub campaign missing":
+        p.owner_peers[1].value["campaignOwner"] = None
+    elif fault == "hub generation mismatch":
+        p.owner_peers[1].value["campaignOwner"]["generationId"] = "90000000-2222-4222-8222-222222222222"
+    elif fault == "signed owner mismatch":
+        p.owner_peers[1].value["assignmentOwner"] = {**p.owner_peers[1].value["assignmentOwner"], "epochId": "90000000-2222-4222-8222-222222222222"}
+    else:
+        capture = p.source_peer.capture
+        def race(*args, **kwargs):
+            result = capture(*args, **kwargs)
+            if fault == "producer race":
+                p.process_ids.append(1234)
+            elif fault == "record inode race":
+                path = p.source / "runtime.json"
+                original = path.read_bytes()
+                path.unlink()
+                path.write_bytes(original)
+            else:
+                (p.source / ".publication.lock").unlink()
+                (p.source / ".publication.lock").touch()
+            return result
+        monkeypatch.setattr(p.source_peer, "capture", race)
+    with pytest.raises((ValueError, AssertionError, FileNotFoundError)):
+        p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+    assert not (p.operation / "capture.json").exists()
+    assert p.client.objects == {} and not p.locked
+
+
+def test_raw_manual_driver_refuses_same_device_bind_mount_and_unknown_mesh_closure(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=True)
+    original = Path.read_text
+    def mounts(path, *args, **kwargs):
+        if str(path) == "/proc/self/mountinfo":
+            return f"123 1 0:40 / {p.source}/cases rw - ext4 /dev/fixture rw\n"
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", mounts)
+    with pytest.raises(ValueError, match="mounted native source"):
+        p.driver.native.reject_mounts(p.source.parent.parent, p.source)
+    monkeypatch.setattr(Path, "read_text", original)
+    inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+    changed = deepcopy(p.scope)
+    changed["selection"]["roots"].append("meshes/unrelated")
+    with pytest.raises(ValueError):
+        p.driver.review_inventory(changed, inventory)
+
+
+def test_raw_manual_stream_protocol_keeps_coalesced_tar_and_next_frame(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as source, os.fdopen(write_fd, "wb", buffering=0) as output:
+        output.write(b'{"envelopeBytes":10}\n0123456789{"done":true}\n')
+        deadline = p.driver.host.Deadline()
+        assert p.driver.frame_read(source, deadline) == {"envelopeBytes": 10}
+        destination = io.BytesIO()
+        got = p.driver.transfer(source, destination, 10, deadline)
+        assert destination.getvalue() == b"0123456789" and got["envelopeBytes"] == 10
+        assert p.driver.frame_read(source, deadline) == {"done": True}
+
+
+def test_raw_compressed_capture_uses_actual_controller_and_host_relay_without_source_files(tmp_path, monkeypatch):
+    import random
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    extra = p.source / "cases/c12_u34/transient_a0/0.25/binary-field"
+    body = random.Random(123).randbytes(180_000)
+    extra.write_bytes(body)
+    p.files[extra.relative_to(p.source).as_posix()] = body
+    p = _raw_encode(p, tmp_path)
+    before = {path.relative_to(p.source).as_posix(): p.module.base._identity(path.lstat()) for path in p.source.rglob("*")}
+    deadline = p.driver.host.Deadline()
+    errors = []
+    with ExitStack() as stack:
+        def pipe():
+            a, b = os.pipe()
+            return (stack.enter_context(os.fdopen(a, "rb", buffering=0)), stack.enter_context(os.fdopen(b, "wb", buffering=0)))
+        request_read, request_write = pipe()
+        engine_read, engine_write = pipe()
+        controller_read, controller_write = pipe()
+        def engine():
+            try:
+                message = p.driver.frame_read(request_read, deadline)
+                assert message["op"] == "stream" and message["inventorySha256"] == p.inventory_sha256
+                p.driver.frame_send(engine_write, p.driver.capture_header(p.proof["streamBytes"]), deadline)
+                proof = p.module.stream_capture(p.source, p.raw, p.inventory,
+                    p.driver.CaptureOutput(engine_write, deadline), pins=p.pins,
+                    inventory_sha256=p.inventory_sha256, authority=p.authority)
+                p.driver.frame_send(engine_write, {"complete": proof}, deadline)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                engine_write.close()
+        def relay():
+            try:
+                proof = p.driver.receive_capture(engine_read, p.driver.CaptureOutput(controller_write, deadline),
+                    p.proof["streamBytes"], deadline, relay=controller_write)
+                p.driver.frame_send(controller_write, {"complete": proof}, deadline)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                controller_write.close()
+        threads = [threading.Thread(target=engine), threading.Thread(target=relay)]
+        for thread in threads:
+            thread.start()
+        peer = object.__new__(p.driver.Remote)
+        peer.process = SimpleNamespace(stdin=request_write, stdout=controller_read)
+        peer.deadline = deadline
+        output = io.BytesIO()
+        result = peer.capture(base64.b64encode(p.inventory).decode(), p.inventory_sha256, output,
+                              stream_bytes=p.proof["streamBytes"])
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert not errors
+    assert result == p.proof and output.getvalue() == p.archive.read_bytes()
+    assert len(output.getvalue()) > p.driver.CHUNK_BYTES  # Crosses multiple compressed-frame boundaries.
+    assert before == {path.relative_to(p.source).as_posix(): p.module.base._identity(path.lstat()) for path in p.source.rglob("*")}
+
+
+@pytest.mark.parametrize("fault", ["header", "chunk zero", "chunk big", "proof digest", "proof size", "proof format", "truncated", "missing complete"])
+def test_raw_compressed_capture_frames_refuse_drift_without_a_seal(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    p = _raw_encode(p, tmp_path)
+    header = p.driver.capture_header(p.proof["streamBytes"])
+    payload, proof = p.archive.read_bytes(), dict(p.proof)
+    chunk = {"chunkBytes": len(payload)}
+    if fault == "header":
+        header["streamBytes"] += 1
+    elif fault == "chunk zero":
+        chunk["chunkBytes"] = 0
+    elif fault == "chunk big":
+        chunk["chunkBytes"] = p.driver.CHUNK_BYTES + 1
+    elif fault == "proof digest":
+        proof["envelopeSha256"] = "0" * 64
+    elif fault == "proof size":
+        proof["envelopeBytes"] += 1
+    elif fault == "proof format":
+        proof["envelopeFormat"] = "raw-interrupted-ustar-v1"
+    wire = p.driver.host.canonical(header) + b"\n" + p.driver.host.canonical(chunk) + b"\n" + payload
+    if fault == "truncated":
+        wire = wire[:-1]
+    elif fault != "missing complete":
+        wire += p.driver.host.canonical({"complete": proof}) + b"\n"
+    path = tmp_path / "private-wire"
+    path.write_bytes(wire)
+    with path.open("rb") as source, pytest.raises(ValueError):
+        p.driver.receive_capture(source, io.BytesIO(), p.proof["streamBytes"], p.driver.host.Deadline())
+    assert not p.client.objects and not (p.operation / "capture.json").exists()
+
+
+def test_raw_manual_driver_will_not_wait_for_busy_native_execution_or_create_missing_fences(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    with (p.source / ".execute.lock").open("rb") as producer:
+        fcntl.flock(producer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(p.driver.OperatorFailure) as busy:
+            p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+        assert busy.value.reason == "busy"
+    (p.source / "cancelled").unlink()
+    (p.submission / ".submission-cancelled.json").unlink()
+    with pytest.raises(ValueError):
+        p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    assert not (p.source / "cancelled").exists()
+    assert not (p.submission / ".submission-cancelled.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["other job", "sibling case", "dot escape", "missing mesh", "other absolute", "wrong target suffix", "wrong source suffix", "special", "uppercase recipe"])
+def test_raw_absolute_mesh_metadata_refuses_foreign_or_missing_links_at_every_boundary(tmp_path, monkeypatch, fault):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True, real_links=True), tmp_path)
+    inventory = json.loads(p.inventory)
+    row = next(r for r in inventory["entries"] if r["kind"] == "symlink")
+    original_path, original_target = row["path"], row["target"]
+    prefix = "/data/airfoilfoam/jobs/" + p.source.name + "/"
+    if fault == "other job":
+        row["target"] = row["target"].replace(p.source.name, "90000000-2222-4222-8222-222222222222")
+    elif fault == "sibling case":
+        row["target"] = prefix + "cases/c12_u34/transient_a2/constant/polyMesh"
+    elif fault == "dot escape":
+        row["target"] = row["target"].replace("/constant/", "/constant/../constant/")
+    elif fault == "missing mesh":
+        row["target"] = row["target"].replace("6" * 64, "7" * 64)
+    elif fault == "other absolute":
+        row["target"] = "/etc/hosts"
+    elif fault == "wrong target suffix":
+        row["target"] += "/faces"
+    elif fault == "wrong source suffix":
+        row["path"] += "Wrong"
+    elif fault == "special":
+        row["target"] = row["target"].replace("/meshes/", "//meshes/")
+    else:
+        row["target"] = row["target"].replace("6" * 64, "A" * 64)
+    bad = p.module.canonical(inventory)
+    pin = p.module.sha(bad)
+    source_link = p.source / original_path
+    source_link.unlink()
+    (p.source / row["path"]).symlink_to(row["target"])
+    with pytest.raises(ValueError):
+        p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+    (p.source / row["path"]).unlink()
+    source_link.symlink_to(original_target)
+    with pytest.raises(ValueError):
+        p.module.encode(p.source, p.raw, bad, tmp_path / "must-not-encode", pins=p.pins,
+                        inventory_sha256=pin, authority=p.authority)
+    with pytest.raises(ValueError):
+        p.module.restore(p.archive, p.raw, bad, tmp_path / "must-not-restore", pins=p.pins,
+            inventory_sha256=pin, envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"], authority=p.authority)
+    with pytest.raises(ValueError):
+        p.module.copy_to_google(p.archive, p.raw, bad, pins=p.pins, inventory_sha256=pin,
+            envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"], authority=p.authority, cloud=p.cloud)
+    assert not p.client.objects
+
+    # Even an internally checksummed, independently pinned private cloud object
+    # may contain unsafe link metadata. Rebuild only this synthetic outer tar;
+    # original source bytes are unchanged and no canonical evidence is made.
+    forged = tmp_path / "forged.raw-forensic.tar.gz"
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(_raw_plain_stream(p)), mode="r:") as source, tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as destination:
+        for member in source:
+            body = bad if member.name == p.module.INVENTORY else source.extractfile(member).read()
+            member.size = len(body)
+            destination.addfile(member, io.BytesIO(body))
+    forged.write_bytes(_raw_gzip_bytes(stream.getvalue()))
+    forged.chmod(0o400)
+    forged_proof = {**p.proof, "inventorySha256": pin,
+                    "streamSha256": p.module.sha(stream.getvalue()), "streamBytes": len(stream.getvalue()),
+                    "envelopeSha256": p.module.sha(forged.read_bytes()), "envelopeBytes": forged.stat().st_size}
+    metadata = p.module.cloud_metadata(p.pins, pin, forged_proof)
+    with p.cloud(p.scope) as store:
+        key = f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{forged_proof["envelopeSha256"]}.tar.gz'
+        remote = p.module._remote(store, forged, key, metadata)
+        verification = {**forged_proof, "restoredFiles": len(p.files), "verifiedLinks": 1}
+        receipt = {"schemaVersion": 2, "purpose": p.module.PURPOSE, "pins": p.pins,
+                   "inventorySha256": pin, "object": remote, "verification": verification,
+                   "authorizesRegistration": False, "authorizesCleanup": False}
+        proof_bytes = p.module.canonical(receipt)
+        proof_file = tmp_path / "forged-proof.json"
+        proof_file.write_bytes(proof_bytes)
+        proof_file.chmod(0o400)
+        ref = p.module._remote(store, proof_file,
+            f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{p.module.sha(proof_bytes)}.json', metadata)
+        receipt_bytes = p.module.canonical({**receipt, "proofObject": ref})
+    with pytest.raises(ValueError):
+        p.module.restore_from_google(receipt_bytes, receipt_sha256=p.module.sha(receipt_bytes), scope_bytes=p.raw,
+            inventory_bytes=bad, pins=p.pins, inventory_sha256=pin, destination=tmp_path / "must-not-cloud-restore",
+            authority=p.authority, cloud=p.cloud)
+    assert not (tmp_path / "must-not-cloud-restore").exists()
+
+
+@pytest.mark.parametrize("fault", [None, "metadata account", "sdk account", "key credentials", "configured bucket", "credential override"])
+def test_raw_manual_cloud_checks_actual_sdk_workload_account_and_deployment_bucket(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    from google.auth.compute_engine.credentials import Credentials
+    import urllib.request
+    account = p.servers["hub"]["account"]
+    credentials = Credentials(service_account_email=account if fault != "sdk account" else "other@synthetic-project.iam.gserviceaccount.com")
+    monkeypatch.setattr(Credentials, "refresh", lambda *a, **k: None)
+    p.client._credentials = object() if fault == "key credentials" else credentials
+    with p.cloud(p.scope) as store:
+        monkeypatch.setattr(p.module.base, "_configured_store", lambda work: store)
+    class Response:
+        status = 200
+        headers = {"Metadata-Flavor": "Google"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self, size):
+            return (account if fault != "metadata account" else "other@synthetic-project.iam.gserviceaccount.com").encode()
+    class Metadata:
+        def open(self, request, timeout):
+            assert request.full_url == "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email"
+            assert request.get_header("Metadata-flavor") == "Google" and timeout == 5
+            return Response()
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: Metadata())
+    for key in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT", "CLOUDSDK_AUTH_ACCESS_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    if fault == "configured bucket":
+        monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_BUCKET", "unapproved-bucket")
+    if fault == "credential override":
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/synthetic/never-read-key.json")
+    if fault is None:
+        with p.driver.cloud_binding(p.servers["hub"], tmp_path) as bound:
+            assert bound is store
+    else:
+        with pytest.raises(ValueError):
+            with p.driver.cloud_binding(p.servers["hub"], tmp_path):
+                pytest.fail("unapproved cloud identity was admitted")
+    assert p.client.objects == {}
+
+
+def test_raw_forensic_stream_matches_offline_envelope_without_source_writes(tmp_path, monkeypatch):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True), tmp_path)
+    original = p.archive.read_bytes()
+    def forbidden(*args, **kwargs):
+        pytest.fail("stream capture must create no scratch files")
+    monkeypatch.setattr(p.module.tempfile, "TemporaryDirectory", forbidden)
+    output = io.BytesIO()
+    proof = p.module.stream_capture(p.source, p.raw, p.inventory, output, pins=p.pins,
+        inventory_sha256=p.inventory_sha256, authority=p.authority)
+    assert output.getvalue() == original
+    assert proof == p.proof
+    # The private bootstrap uses these SAME reviewed bytes/dependencies in
+    # memory, without installing helper files on a source server.
+    namespace = {"__name__": "_in_memory_capture", "_pinned_raw_contract": p.module.base}
+    path = Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_forensic.py"
+    exec(compile(path.read_bytes(), str(path), "exec"), namespace)
+    second = io.BytesIO()
+    assert namespace["stream_capture"](p.source, p.raw, p.inventory, second, pins=p.pins,
+        inventory_sha256=p.inventory_sha256, authority=p.authority) == proof
+    assert second.getvalue() == original
+
+
+def test_raw_forensic_compression_has_independent_deterministic_pins_and_preserves_every_original(tmp_path, monkeypatch):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, large=True, real_links=True), tmp_path)
+    original = p.archive.read_bytes()
+    assert original[:10] == p.module.GZIP_HEADER
+    assert p.proof["envelopeFormat"] == p.module.FORMAT
+    assert p.proof["envelopeSha256"] == _sha(original)
+    plain = _raw_plain_stream(p)
+    assert p.proof["streamSha256"] == _sha(plain)
+    assert p.proof["streamBytes"] == len(plain) == p.module.stream_size(p.raw, p.inventory)
+    assert p.proof["envelopeBytes"] < p.proof["streamBytes"] // 10  # Deliberately repetitive fixture, no real-data ratio gate.
+    assert p.module.PREFIX.endswith("/raw-interrupted/v2")
+    for path in p.source.rglob("*"):
+        if not path.is_symlink():
+            os.utime(path, (123456789, 123456789))
+    output = io.BytesIO()
+    assert p.module.stream_capture(p.source, p.raw, p.inventory, output, pins=p.pins,
+        inventory_sha256=p.inventory_sha256, authority=p.authority) == p.proof
+    assert output.getvalue() == original
+    with tarfile.open(fileobj=io.BytesIO(plain), mode="r:") as tar:
+        assert tar.extractfile(p.module.INVENTORY).read() == p.inventory
+        for name in p.files:
+            assert tar.extractfile("files/" + name).read() == (p.source / name).read_bytes()
+
+
+@pytest.mark.parametrize("fault", ["concatenated", "trailing", "zero trailer", "truncated", "checksum", "deflate", "plain TAR",
+                                   "mtime", "filename", "stream digest", "stream short", "stream long", "expansion"])
+def test_raw_compressed_envelope_refuses_corruption_before_cloud_and_on_fresh_readback(tmp_path, monkeypatch, fault):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True, real_links=True), tmp_path)
+    payload = p.archive.read_bytes()
+    proof = dict(p.proof)
+    if fault == "concatenated":
+        payload += _raw_gzip_bytes(b"")
+    elif fault == "trailing":
+        payload += b"trailing private bytes"
+    elif fault == "zero trailer":
+        payload += b"\0"
+    elif fault == "truncated":
+        payload = payload[:-1]
+    elif fault == "checksum":
+        payload = payload[:-8] + bytes([payload[-8] ^ 1]) + payload[-7:]
+    elif fault == "deflate":
+        index = len(payload) // 2
+        payload = payload[:index] + bytes([payload[index] ^ 255]) + payload[index + 1:]
+    elif fault == "plain TAR":
+        payload = _raw_plain_stream(p)
+    elif fault == "mtime":
+        payload = payload[:4] + b"\1" + payload[5:]
+    elif fault == "filename":
+        payload = payload[:3] + b"\x08" + payload[4:]
+    elif fault == "stream digest":
+        proof["streamSha256"] = "0" * 64
+    elif fault == "stream short":
+        proof["streamBytes"] -= 1
+    elif fault == "stream long":
+        proof["streamBytes"] += 1
+    else:
+        expanded = _raw_plain_stream(p) + b"x" * (2 * 1024**2)
+        payload = _raw_gzip_bytes(expanded)
+        proof["streamSha256"] = _sha(expanded)  # Cannot authorize a larger inventory-derived stream length.
+    proof.update(envelopeSha256=_sha(payload), envelopeBytes=len(payload))
+    bad = tmp_path / "bad.raw-forensic.tar.gz"
+    bad.write_bytes(payload)
+    bad.chmod(0o400)
+    arguments = dict(pins=p.pins, inventory_sha256=p.inventory_sha256,
+        envelope_sha256=proof["envelopeSha256"], envelope_bytes=proof["envelopeBytes"],
+        stream_sha256=proof["streamSha256"], stream_bytes=proof["streamBytes"], authority=p.authority)
+    with pytest.raises(ValueError):
+        p.module.restore(bad, p.raw, p.inventory, tmp_path / "bad-local-restore", **arguments)
+    assert not (tmp_path / "bad-local-restore").exists()
+    cloud_calls = []
+    @contextmanager
+    def cloud(scope):
+        cloud_calls.append("opened")
+        with p.cloud(scope) as store:
+            yield store
+    with pytest.raises(ValueError):
+        p.module.copy_to_google(bad, p.raw, p.inventory, cloud=cloud, **arguments)
+    assert not cloud_calls and not p.client.objects
+    receipt = _raw_fake_cloud_envelope(p, bad, proof)
+    with pytest.raises(ValueError):
+        _raw_restore(p, receipt, tmp_path / "bad-cloud-restore")
+    assert not (tmp_path / "bad-cloud-restore").exists()
+
+
+def test_raw_forensic_stream_refuses_producer_change_without_sealing(tmp_path, monkeypatch):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch), tmp_path)
+    class Changed(io.BytesIO):
+        changed = False
+        def write(self, data):
+            if not self.changed:
+                self.changed = True
+                (p.source / "meshes/shared/polyMesh/faces").write_bytes(b"new producer bytes")
+            return super().write(data)
+    with pytest.raises(ValueError):
+        p.module.stream_capture(p.source, p.raw, p.inventory, Changed(), pins=p.pins,
+            inventory_sha256=p.inventory_sha256, authority=p.authority)
 
 
 def _raw_restore(p, receipt, destination, **overrides):
@@ -1858,7 +3023,7 @@ def test_raw_forensic_refuses_unsafe_or_unauthenticated_source_without_copy(tmp_
     with pytest.raises((ValueError, OSError)):
         _raw_encode(p, tmp_path)
     assert not p.client.objects
-    assert not (tmp_path / "snapshot.raw-forensic.tar").exists()
+    assert not (tmp_path / "snapshot.raw-forensic.tar.gz").exists()
 
 
 def test_raw_forensic_rejects_inventory_and_directory_identity_drift(tmp_path, monkeypatch):
@@ -1866,7 +3031,7 @@ def test_raw_forensic_rejects_inventory_and_directory_identity_drift(tmp_path, m
     inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
     (p.source / "meshes/shared/polyMesh/faces").write_bytes(b"changed after independent review")
     with pytest.raises(ValueError):
-        p.module.encode(p.source, p.raw, inventory, tmp_path / "drift.raw-forensic.tar", pins=p.pins,
+        p.module.encode(p.source, p.raw, inventory, tmp_path / "drift.raw-forensic.tar.gz", pins=p.pins,
                         inventory_sha256=p.module.sha(inventory), authority=p.authority)
     original = p.module.snapshot
     def replaced(root, scope):
@@ -1928,10 +3093,10 @@ def test_raw_forensic_cloud_restore_refuses_corruption_wrong_provenance_and_pin_
 def test_raw_forensic_local_restore_never_follows_archive_links_or_ignores_extra_bytes(tmp_path, monkeypatch, fault):
     p = _raw_encode(_raw_forensic(tmp_path, monkeypatch), tmp_path)
     if fault == "EOF":
-        payload = p.archive.read_bytes() + b"unread trailer"
+        stream = _raw_plain_stream(p) + b"unread trailer"
     else:
         output = io.BytesIO()
-        with tarfile.open(p.archive, "r:") as source, tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        with tarfile.open(fileobj=io.BytesIO(_raw_plain_stream(p)), mode="r:") as source, tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for index, member in enumerate(source):
                 if index == 2 and fault != "extra member":
                     member.name = "../../outside" if fault == "traversal" else member.name
@@ -1940,13 +3105,15 @@ def test_raw_forensic_local_restore_never_follows_archive_links_or_ignores_extra
                 tar.addfile(member, source.extractfile(member) if member.isfile() else None)
             if fault == "extra member":
                 tar.addfile(tarfile.TarInfo("unscoped"), io.BytesIO())
-        payload = output.getvalue()
-    bad = tmp_path / "bad.raw-forensic.tar"
+        stream = output.getvalue()
+    payload = _raw_gzip_bytes(stream)
+    bad = tmp_path / "bad.raw-forensic.tar.gz"
     bad.write_bytes(payload)
     bad.chmod(0o400)
     with pytest.raises(ValueError):
         p.module.restore(bad, p.raw, p.inventory, tmp_path / "bad-restore", pins=p.pins,
-            inventory_sha256=p.inventory_sha256, envelope_sha256=_sha(payload), envelope_bytes=len(payload), authority=p.authority)
+            inventory_sha256=p.inventory_sha256, envelope_sha256=_sha(payload), envelope_bytes=len(payload),
+            stream_sha256=_sha(stream), stream_bytes=len(stream), authority=p.authority)
     assert not (tmp_path / "outside").exists()
 
 
@@ -3980,6 +5147,79 @@ def _held_operator_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _held_container_row(project, service):
+    return {"id": "e" * 64, "image": "sha256:" + "d" * 64, "running": True, "paused": False,
+        "restarting": False, "startedAt": "2026-01-01T00:00:00Z", "restarts": 0,
+        "project": project, "service": service, "mounts": [
+            {"Type": "volume", "Name": project + "_results", "Driver": "local", "Mode": "z",
+             "Source": "/var/lib/docker/volumes/" + project + "_results/_data", "Destination": "/data/airfoilfoam",
+             "RW": service != "node-api", "Propagation": ""},
+            {"Type": "bind", "Source": "/synthetic/pinned-release", "Destination": "/app", "Mode": "ro",
+             "RW": False, "Propagation": "rprivate", "preserveExtra": {"value": "unchanged"}},
+            {"Type": "tmpfs", "Source": "", "Destination": "/tmp/private-cache", "Mode": "", "RW": True, "Propagation": ""},
+        ]}
+
+
+def test_held_operator_container_snapshots_ignore_only_mount_order_and_keep_all_fields(monkeypatch):
+    host = _held_operator_module()
+    services = ("worker", "api", "sweeper", "node-api")
+    calls = []
+    def inspect(command, **kwargs):
+        assert command[:3] == ["docker", "inspect", "--format"]
+        assert kwargs["limit"] == 64 * 1024
+        service = command[-1].removeprefix("fixture-").removesuffix("-1")
+        row = _held_container_row("fixture", service)
+        offset = len(calls) % 3
+        row["mounts"] = row["mounts"][offset:] + row["mounts"][:offset]
+        calls.append(deepcopy(row))
+        return host.canonical(row)
+    monkeypatch.setattr(host, "command", inspect)
+    before = host.containers("fixture", services, host.Deadline())
+    after = host.containers("fixture", services, host.Deadline())
+    assert before == after
+    assert calls[0]["mounts"] != calls[4]["mounts"]
+    for service in services:
+        expected = _held_container_row("fixture", service)
+        expected["mounts"].sort(key=lambda row: row["Destination"])
+        assert before[service] == expected  # Includes every original/unknown field.
+
+
+@pytest.mark.parametrize("field,value", [("Source", "/different/source"), ("Name", "different-volume"),
+    ("Type", "volume"), ("Destination", "/different-destination"),
+    ("RW", True), ("Mode", "different-mode"), ("Propagation", "rshared"), ("Driver", "different-driver"),
+    ("preserveExtra", {"value": "changed"})])
+def test_held_operator_normalized_mounts_retain_every_identity_difference(monkeypatch, field, value):
+    host = _held_operator_module()
+    first = _held_container_row("fixture", "sweeper")
+    second = deepcopy(first)
+    second["mounts"][1][field] = value
+    snapshots = iter((first, second))
+    monkeypatch.setattr(host, "command", lambda *a, **k: host.canonical(next(snapshots)))
+    assert host.containers("fixture", ("sweeper",), host.Deadline()) != host.containers("fixture", ("sweeper",), host.Deadline())
+
+
+@pytest.mark.parametrize("fault", ["not-object", "missing", "not-string", "relative", "dot", "parent", "duplicate",
+                                  "double-slash", "trailing-slash", "control", "type", "source", "rw", "mode"])
+def test_held_operator_container_snapshot_refuses_malformed_or_duplicate_mounts(monkeypatch, fault):
+    host = _held_operator_module()
+    row = _held_container_row("fixture", "sweeper")
+    mount = row["mounts"][1]
+    if fault == "not-object":
+        row["mounts"][1] = None
+    elif fault == "missing":
+        del mount["Destination"]
+    elif fault == "duplicate":
+        row["mounts"].append(deepcopy(mount))
+    elif fault in {"type", "source", "rw", "mode"}:
+        mount[{"type": "Type", "source": "Source", "rw": "RW", "mode": "Mode"}[fault]] = None
+    else:
+        mount["Destination"] = {"not-string": 7, "relative": "app", "dot": "/./app", "parent": "/x/../app",
+            "double-slash": "//app", "trailing-slash": "/app/", "control": "/app\n"}[fault]
+    monkeypatch.setattr(host, "command", lambda *a, **k: json.dumps(row).encode())
+    with pytest.raises(host.HeldOperatorRefused):
+        host.containers("fixture", ("sweeper",), host.Deadline())
 
 
 @pytest.mark.parametrize("fault", ["after-link", "competing-link", "replaced-before-sync", "persistent-sync"])

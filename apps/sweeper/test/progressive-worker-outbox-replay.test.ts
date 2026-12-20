@@ -3512,6 +3512,69 @@ it("rechecks the authenticated hub immediately before storage and leaves a chang
   });
 }, LATE_STOP_TEST_TIMEOUT_MS);
 
+it("restores a definite pre-send refusal after a sibling claim and permits the exact retry", async () => {
+  await withLateStopRecoveryFixture(async ({ connection, input, fetcher, receipt }) => {
+    const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });
+    const point = input.points[0];
+    const [originalFailure] = await connection.execute(sql`SELECT sequence,result_attempt_id,state,attempt_count,retry_after,
+      last_http_status,last_error,remote_conflict_ids,
+      to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+      FROM progressive_worker_delivery_failures WHERE point_content_signature=${point.pointContentSignature}`);
+    // Fire after the reservation UPDATE. The sibling claim is therefore
+    // committed before the second revalidation, while every active-claim guard
+    // remains in force.
+    await connection.execute(sql.raw(`CREATE FUNCTION pg_temp.inject_late_stop_sibling_archive_claim() RETURNS trigger
+      LANGUAGE plpgsql AS $body$
+      BEGIN
+        IF OLD.last_error = 'Stopped progressive storage delivery failed (409): Stopped storage requires closed ownership and its exact stop acknowledgement'
+          AND NEW.last_error = 'Operator late-stop retained storage blocked' THEN
+          INSERT INTO progressive_worker_archive_deliveries(sim_job_id,point_content_signature,claim_token,claim_expires_at)
+          SELECT NEW.sim_job_id,source.point_content_signature,'11111111-1111-1111-1111-111111111111'::uuid,
+            clock_timestamp()+interval '1 hour'
+          FROM progressive_worker_evidence_attempts source
+          WHERE source.sim_job_id=NEW.sim_job_id AND source.point_content_signature<>NEW.point_content_signature
+          LIMIT 1;
+        END IF;
+        RETURN NEW;
+      END $body$`));
+    await connection.execute(sql`CREATE TRIGGER inject_late_stop_sibling_archive_claim
+      AFTER UPDATE OF last_error ON progressive_worker_delivery_failures
+      FOR EACH ROW EXECUTE FUNCTION pg_temp.inject_late_stop_sibling_archive_claim()`);
+    fetcher.mockClear();
+    const blocked = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher });
+    expect(blocked).toMatchObject({ storedCount: 0, points: [
+      { pointContentSignature: point.pointContentSignature, outcome: "blocked", reason: expect.stringContaining("active delivery") },
+      { pointContentSignature: input.points[1].pointContentSignature, outcome: "not_sent" },
+    ] });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    expect(await connection.execute(sql`SELECT sequence,result_attempt_id,state,attempt_count,retry_after,
+      last_http_status,last_error,remote_conflict_ids,
+      to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+      FROM progressive_worker_delivery_failures WHERE point_content_signature=${point.pointContentSignature}`))
+      .toEqual([originalFailure]);
+    expect(await connection.execute(sql`SELECT claim_token FROM progressive_worker_archive_deliveries
+      WHERE sim_job_id=${input.executionId}::uuid AND point_content_signature<>${point.pointContentSignature}`))
+      .toEqual([{ claim_token: "11111111-1111-1111-1111-111111111111" }]);
+
+    await connection.execute(sql`DROP TRIGGER inject_late_stop_sibling_archive_claim ON progressive_worker_delivery_failures`);
+    await connection.execute(sql`DROP FUNCTION pg_temp.inject_late_stop_sibling_archive_claim()`);
+    await connection.execute(sql`DELETE FROM progressive_worker_archive_deliveries
+      WHERE sim_job_id=${input.executionId}::uuid`);
+    const retried = await recoverProgressiveWorkerLateStopStorage(connection, preview.manifest, { apply: true, fetcher });
+    expect(retried).toMatchObject({ storedCount: 2, points: input.points.map(point => ({
+      pointContentSignature: point.pointContentSignature, outcome: "stored",
+    })) });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2);
+    expect(await connection.execute(sql`SELECT receipt FROM progressive_worker_hub_receipts
+      WHERE sim_job_id=${input.executionId}::uuid
+        AND point_content_signature IN (${sql.join(input.points.map(point => sql`${point.pointContentSignature}`), sql`,`)})
+      ORDER BY point_content_signature`))
+      .toEqual(input.points.map(point => ({ receipt: receipt(point) })).sort((a,b) =>
+        String(a.receipt.pointContentSignature).localeCompare(String(b.receipt.pointContentSignature))));
+    expect(await connection.execute(sql`SELECT FROM progressive_worker_delivery_failures`)).toHaveLength(0);
+  });
+}, LATE_STOP_TEST_TIMEOUT_MS);
+
 it("accepts storage-only acknowledgements only from the retained path and refuses changed receipt identities or import conflicts", async () => {
   await withLateStopRecoveryFixture(async ({ connection, input, fetcher, receipt }) => {
     const preview = await recoverProgressiveWorkerLateStopStorage(connection, input, { fetcher });

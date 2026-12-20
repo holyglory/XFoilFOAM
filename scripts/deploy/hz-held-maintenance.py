@@ -396,6 +396,25 @@ def source_package(repo, revision, deadline):
     return package
 
 
+def ordered_mounts(mounts):
+    """Docker mount order is incidental; every complete mount record is not."""
+    require(type(mounts) is list)
+    destinations = set()
+    for mount in mounts:
+        require(type(mount) is dict and type(mount.get("Destination")) is str)
+        destination = mount["Destination"]
+        require(destination.startswith("/") and not destination.startswith("//")
+                and all(32 <= ord(char) <= 126 for char in destination)
+                and str(Path(destination)) == destination and ".." not in Path(destination).parts
+                and destination not in destinations)
+        require(type(mount.get("Type")) is str and bool(mount["Type"])
+                and type(mount.get("Source")) is str and type(mount.get("RW")) is bool
+                and all(key not in mount or type(mount[key]) is str for key in ("Name", "Driver", "Mode", "Propagation")))
+        destinations.add(destination)
+    # Do not project, default, merge or rewrite any field of a mount tuple.
+    return sorted(mounts, key=lambda mount: mount["Destination"])
+
+
 def containers(project, services, deadline):
     rows = {}
     for service in services:
@@ -406,6 +425,7 @@ def containers(project, services, deadline):
                 and type(row["image"]) is str and re.fullmatch(r"sha256:[a-f0-9]{64}", row["image"])
                 and row["running"] is True and row["paused"] is False and row["restarting"] is False
                 and row["project"] == project and row["service"] == service and type(row["mounts"]) is list)
+        row["mounts"] = ordered_mounts(row["mounts"])
         mounts = [mount for mount in row["mounts"] if mount.get("Destination") == str(DATA_ROOT)]
         require(len(mounts) == 1 and mounts[0].get("Type") == "volume" and mounts[0].get("Name") == project + "_results"
                 and mounts[0].get("RW") is (service != "node-api"))

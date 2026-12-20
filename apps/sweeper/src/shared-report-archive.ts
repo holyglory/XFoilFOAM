@@ -1,4 +1,4 @@
-import { DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS } from "@aerodb/db/progressive-report-reader";
+import { currentProgressiveReportReadTimeoutMs } from "@aerodb/db/progressive-report-reader";
 import { Readable, addAbortSignal } from "node:stream";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
@@ -256,9 +256,7 @@ async function withSharedReadDeadline<T>(
   signal: AbortSignal | undefined,
   read: (bounded: AbortSignal) => Promise<T>,
 ) {
-  const deadline = AbortSignal.timeout(
-    DEFAULT_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
-  );
+  const deadline = AbortSignal.timeout(currentProgressiveReportReadTimeoutMs());
   const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
   bounded.throwIfAborted();
   let onAbort: () => void = () => {};

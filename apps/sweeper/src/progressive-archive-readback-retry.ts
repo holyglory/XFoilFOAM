@@ -3,10 +3,16 @@ import {
   analysisContentHash, verifyProgressiveEvidenceCustodyReceipt,
   type DB, type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
-import { withProgressiveReportReadSignal } from "@aerodb/db/progressive-report-reader";
+import {
+  installProgressiveReportArchiveReader,
+  withProgressiveReportReadSignal,
+} from "@aerodb/db/progressive-report-reader";
 import { sql } from "drizzle-orm";
+import { configuredDeploymentRole } from "./config";
 import { preflightProgressiveArchive } from "./progressive-archive-reclaim";
 import { assertProgressiveWorkerReportSignature } from "./progressive-remote-jobs";
+import { ProgressiveReportArchiveStore } from "./progressive-report-archive-store";
+import { makeWorkerDeliveryArchiveReader } from "./progressive-worker-report-read";
 
 const ARCHIVED_REPORT_READ_TIMEOUT = "Archived progressive full report read timed out";
 
@@ -16,6 +22,27 @@ type RetryTarget = {
   uploadId: string;
   attemptCount: number;
 };
+
+export type ProgressiveArchiveReadbackReaderKind = "bucket" | "broker" | "none";
+
+/** Select the same authenticated archive reader used by the sweeper process.
+ * Remote-solver mode always uses its registered broker; a hub may use its
+ * configured bucket, while a bucketless hub remains deliberately refused. */
+export function installProgressiveArchiveReadbackReader(
+  db: DB,
+): ProgressiveArchiveReadbackReaderKind {
+  if (configuredDeploymentRole() === "remote-solver") {
+    installProgressiveReportArchiveReader(makeWorkerDeliveryArchiveReader(db));
+    return "broker";
+  }
+  const bucket = process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim();
+  if (bucket) {
+    installProgressiveReportArchiveReader(new ProgressiveReportArchiveStore(bucket));
+    return "bucket";
+  }
+  installProgressiveReportArchiveReader(null);
+  return "none";
+}
 
 /** Bring one deferred queue entry forward after an authenticated complete read.
  * The normal claim service retains exclusive ownership of filesystem reclamation.

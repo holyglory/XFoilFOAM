@@ -34,6 +34,21 @@ attempt. Ordinary no-start gaps have no recovery plan. Material, precise
 verification, budget-extension, publication, diagnostic-review, reuse,
 ambiguous-RANS and other protected records are refused.
 
+This v1 scope admits exactly two no-start cancellations and at most one failed
+historical parent stopped under `recorded_execution_namespace`. Three no-start
+cancellations remain outside this authorization. Every job's immutable
+`progressive.targetId` must equal the work target, with matching epoch,
+generation, stage, execution identity and exact unit/token authorization.
+Each no-start must remain cancelled with zero charged work, no positive or
+running runtime observation, and no solver evidence, result attempt or artifact.
+A genuine parent may retain measured runtime: its authenticated observation
+must precede its exact terminal stop, match its original allocation and have
+already been credited to the attempt. The cumulative attempt charges must
+match the unit total within the existing runtime-accounting roundoff bound.
+Every stored evidence-time receipt must also fit within its attempt's charge;
+positive charges require a retained runtime observation or measured evidence.
+No runtime, warning, evidence or charge is removed or rewritten by recovery.
+
 Apply changes only the unit state to `gap` and clears scheduling lease fields;
 it preserves attempts, active time, stop proofs, evidence, classifications,
 errors and recovery plans. It never marks work successful, creates an attempt,

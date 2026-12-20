@@ -10,6 +10,7 @@ import {
   progressiveCfdOrdinaryRetryHistoryAvailableSql,
 } from "./progressive-attempt-budget";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
+import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_REVIEWED_UNITS = 128;
@@ -28,6 +29,8 @@ type Candidate = {
   generation_id: string;
   epoch_id: string;
   campaign_id: string;
+  target_id: string;
+  aoa_deg: number;
   stage: number;
   purpose: string;
   state: string;
@@ -62,10 +65,26 @@ type History = {
   stop_epoch_id: string | null;
   proof: unknown;
   proof_signature: string | null;
+  request_payload: unknown;
   has_evidence: boolean;
+  measured_evidence_seconds: number | null;
   has_result_attempt: boolean;
   has_artifact: boolean;
   has_runtime_work: boolean;
+  runtime: {
+    engineJobId: string;
+    activeSeconds: number;
+    limitSeconds: number;
+    solverRunning: boolean;
+    exactTime: boolean;
+    beforeStop: boolean;
+    observation: {
+      job_id: string;
+      observed_at: string;
+      case: { aoa_deg: number; solver_active_seconds: number; limit_seconds: number; solver_running: boolean };
+    };
+    signature: string;
+  } | null;
 };
 
 type RecoveryPlan = {
@@ -99,6 +118,8 @@ function asCandidate(row: Record<string, unknown>): Candidate {
     generation_id: String(row.generation_id),
     epoch_id: String(row.epoch_id),
     campaign_id: String(row.campaign_id),
+    target_id: String(row.target_id),
+    aoa_deg: asNumber(row.aoa_deg),
     stage: asNumber(row.stage),
     purpose: String(row.purpose),
     state: String(row.state),
@@ -142,27 +163,45 @@ async function readHistory(connection: DB, candidate: Candidate): Promise<Histor
       job.request_payload->'progressive'->>'stage' AS progressive_stage,
       stopped.engine_job_id AS stop_engine_job_id,
       stopped.epoch_id AS stop_epoch_id, stopped.proof,
-      stopped.proof_signature,
+      stopped.proof_signature, job.request_payload,
       EXISTS (SELECT 1 FROM progressive_cfd_evidence evidence
         WHERE evidence.attempt_token = history.token) AS has_evidence,
+      (SELECT max(evidence.solver_active_seconds) FROM progressive_cfd_evidence evidence
+        WHERE evidence.attempt_token = history.token) AS measured_evidence_seconds,
       EXISTS (SELECT 1 FROM result_attempts raw
         WHERE raw.sim_job_id = history.sim_job_id) AS has_result_attempt,
       EXISTS (SELECT 1 FROM solver_evidence_artifacts artifact
         WHERE artifact.sim_job_id = history.sim_job_id) AS has_artifact,
-      EXISTS (SELECT 1 FROM progressive_cfd_runtime_progress runtime
-        WHERE runtime.attempt_token = history.token AND runtime.active_seconds > 0) AS has_runtime_work
+      (EXISTS (SELECT 1 FROM progressive_cfd_attempts sibling
+        WHERE sibling.sim_job_id = history.sim_job_id AND sibling.active_seconds > 0)
+      OR EXISTS (SELECT 1 FROM progressive_cfd_runtime_progress progress
+        JOIN progressive_cfd_attempts sibling ON sibling.token = progress.attempt_token
+        WHERE sibling.sim_job_id = history.sim_job_id
+          AND (progress.active_seconds > 0 OR progress.solver_running))) AS has_runtime_work,
+      CASE WHEN runtime.attempt_token IS NULL THEN NULL ELSE jsonb_build_object(
+        'engineJobId',runtime.engine_job_id,'activeSeconds',runtime.active_seconds,
+        'limitSeconds',runtime.limit_seconds,'solverRunning',runtime.solver_running,
+        'exactTime',runtime.observed_at=(runtime.observation->>'observed_at')::timestamptz,
+        'beforeStop',runtime.observed_at<=stopped.observed_at,
+        'observation',runtime.observation,'signature',runtime.observation_signature) END AS runtime
     FROM progressive_cfd_attempts history
     LEFT JOIN sim_jobs job ON job.id = history.sim_job_id
     LEFT JOIN progressive_cfd_execution_stops stopped
       ON stopped.sim_job_id = history.sim_job_id
       AND stopped.engine_job_id = job.engine_job_id
+    LEFT JOIN progressive_cfd_runtime_progress runtime ON runtime.attempt_token = history.token
     WHERE history.unit_id = ${candidate.id}::uuid
     ORDER BY history.started_at DESC, history.token DESC
   `)) as unknown as History[];
 }
 
 function validateHistory(candidate: Candidate, history: History[]): boolean {
-  if (history.length !== candidate.attempts || history.length < 2) return false;
+  if (history.length !== candidate.attempts || history.length < 2 || history.length > 3) return false;
+  const credited = history.reduce((sum, item) => sum + Number(item.active_seconds), 0);
+  // Use the existing cancelled-runtime charge accounting bound; no new solver
+  // allowance or uncharged historical work is admitted by this transition.
+  if (!Number.isFinite(credited) || Math.abs(credited - candidate.active_seconds) >
+      Number.EPSILON * Math.max(1, credited, candidate.active_seconds) * (history.length + 1) * 8) return false;
   let noStarts = 0;
   for (const item of history) {
     if (
@@ -174,17 +213,24 @@ function validateHistory(candidate: Candidate, history: History[]): boolean {
       item.campaign_id !== candidate.campaign_id ||
       item.generation_id !== candidate.generation_id ||
       item.epoch_id !== candidate.epoch_id ||
-      item.target_id === null ||
+      item.target_id !== candidate.target_id ||
       item.progressive_stage !== "2" ||
       !item.stop_engine_job_id ||
       item.stop_engine_job_id !== item.engine_job_id ||
       item.stop_epoch_id !== candidate.epoch_id ||
       !item.proof ||
       !item.proof_signature ||
-      item.has_runtime_work
+      !Number.isFinite(Number(item.active_seconds)) || Number(item.active_seconds) < 0
     )
       return false;
     try {
+      assertProgressiveExecutionIdentity(item.sim_job_id, item.engine_job_id, item.request_payload);
+      const authorization = (item.request_payload as { progressive: {
+        tokens: string[]; units: { token: string; unitId: string; alpha: number; activeBudgetSeconds: number }[];
+      } }).progressive;
+      const bindings = authorization.units.filter(unit => unit.token === item.token);
+      if (authorization.tokens.filter(token => token === item.token).length !== 1 || bindings.length !== 1 ||
+          bindings[0]!.unitId !== candidate.id || bindings[0]!.alpha !== candidate.aoa_deg) return false;
       const proof = item.proof as EngineExecutionStopProof;
       validateProgressiveExecutionStopProof(proof);
       if (
@@ -192,19 +238,29 @@ function validateHistory(candidate: Candidate, history: History[]): boolean {
         analysisContentHash(proof) !== item.proof_signature
       )
         return false;
-      if (
-        proof.ownership_basis === "never_started_cancellation_fence" &&
-        (item.outcome !== "cancelled" ||
-          item.active_seconds !== 0 ||
+      const evidenceSeconds = item.measured_evidence_seconds;
+      if (evidenceSeconds !== null && (!Number.isFinite(Number(evidenceSeconds)) ||
+          Number(evidenceSeconds) < 0 || Number(evidenceSeconds) > Number(item.active_seconds))) return false;
+      if (Number(item.active_seconds) > 0 && !item.runtime && evidenceSeconds === null) return false;
+      const runtime = item.runtime;
+      if (runtime && (runtime.engineJobId !== item.engine_job_id || runtime.exactTime !== true ||
+          runtime.beforeStop !== true || !Number.isFinite(runtime.activeSeconds) || runtime.activeSeconds < 0 ||
+          runtime.activeSeconds > Number(item.active_seconds) || runtime.limitSeconds !== bindings[0]!.activeBudgetSeconds ||
+          runtime.observation.job_id !== item.engine_job_id ||
+          runtime.observation.case.aoa_deg !== candidate.aoa_deg ||
+          runtime.observation.case.solver_active_seconds !== runtime.activeSeconds ||
+          runtime.observation.case.limit_seconds !== runtime.limitSeconds ||
+          runtime.observation.case.solver_running !== runtime.solverRunning ||
+          analysisContentHash(runtime.observation) !== runtime.signature)) return false;
+      if (proof.ownership_basis === "never_started_cancellation_fence") {
+        if (item.outcome !== "cancelled" || item.job_status !== "cancelled" || item.engine_state !== "cancelled" ||
+          Number(item.active_seconds) !== 0 || item.has_runtime_work ||
           item.has_evidence ||
           item.has_result_attempt ||
-          item.has_artifact)
-      )
-        return false;
-      if (
-        proof.ownership_basis === "never_started_cancellation_fence"
-      )
+          item.has_artifact) return false;
         noStarts += 1;
+      } else if (proof.ownership_basis !== "recorded_execution_namespace" || item.outcome !== "failed" ||
+          item.job_status !== "failed" || item.engine_state !== "failed") return false;
     } catch {
       return false;
     }
@@ -340,10 +396,10 @@ export async function recoverProgressiveFastNoStartGaps(
       sql`, `,
     );
     const candidates = (await connection.execute(sql`
-      SELECT unit.id, unit.work_id, unit.attempts, unit.active_seconds,
+      SELECT unit.id, unit.work_id, unit.attempts, unit.active_seconds, unit.aoa_deg,
         unit.active_budget_seconds, unit.state, unit.error, unit.lease_token,
         unit.lease_owner, unit.lease_until, unit.purpose,
-        work.state AS work_state, work.stage,
+        work.state AS work_state, work.stage, work.target_id,
         generation.id AS generation_id, generation.epoch_id,
         generation.campaign_id, generation.status AS generation_status,
         campaign.status AS campaign_status,

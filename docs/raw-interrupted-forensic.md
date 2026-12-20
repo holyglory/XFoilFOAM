@@ -1,14 +1,18 @@
 # Private raw interrupted-output custody
 
-`scripts/deploy/raw_interrupted_forensic.py` is an operator library, without a
-CLI, source-discovery endpoint, database writer, automation or cleanup operation.
-It preserves original bytes in a separately named `.raw-forensic.tar` outer
+`scripts/deploy/raw_interrupted_forensic.py` is an operator library.
+`scripts/deploy/raw_interrupted_operator.py` is its private manual trusted caller.
+Neither adds a source-discovery endpoint, database writer, automation or cleanup operation.
+It preserves original bytes in a separately named `.raw-forensic.tar.gz` outer
 envelope. It does not produce a canonical solver archive or migration 0263
 package. Neither the envelope nor its receipt authorizes results, claims,
 registration, acceptance, publication or deletion.
 
 The operator must review the complete source and authenticated binding before
-first use. There are no incident IDs, default scopes, hosts, aliases or accounts.
+first use. There are no incident IDs, default scopes, revisions, buckets or accounts.
+Only the existing SSH aliases `hz-solver2` (project `hz-solver2`) and
+`airfoils.pro` (project `app`) are accepted; the server manifest must name them
+explicitly. Existing SSH authentication and strict host-key checking apply.
 The existing permissions and `security-assumptions.md` continue to apply.
 
 ## Trusted-driver interface
@@ -31,7 +35,9 @@ Selection has exactly `kind`, `roots`, `unitId`. `whole-unreported-job` requires
 zero completed cases, roots exactly `cases`, `meshes`, and a null unit ID.
 `next-unreported-angle` requires the exact next ordered unit; its first root is
 `cases/<case-slug>/transient_a<completedCases>`, followed only by explicitly
-owned `meshes/<mesh-id>` roots. No published sibling case is included. The source
+owned `meshes/<mesh-id>` roots or exact
+`meshes/<mesh-id>/recipe-<64 lowercase hex>/constant/polyMesh` roots. The latter
+select only the exact mesh dependency of an absolute native link. No published sibling case is included. The source
 directory's basename must equal the exact engine job UUID. Only selected case
 and mesh trees are read; links cannot add directories to the scope.
 
@@ -42,8 +48,13 @@ assignment and ordered units, engine source/namespace, signed exact stop,
 unpublished ownership and absence of live producers. It must hold the existing
 DB/assignment and native execution/publication locks, exclude mounts/other
 owners and server configuration/credentials from the complete selected source,
-and prove the exact mesh dependency closure. Recheck repeats the same binding
-and stopped-namespace checks. Nested verification reuses these held locks.
+and prove the exact mesh dependency closure. The live caller holds existing
+native execution/publication/submission locks while reading. It uses bounded
+NOWAIT locks on the two target job rows only for the final identity handshake;
+no database lock spans inventory, capture, restore or cloud I/O. Recheck repeats
+the same binding and stopped-namespace checks. Nested verification reuses the
+native locks. After sealing, authority is the independently pinned private
+capture/review chain and complete snapshot; HZ locks are already released.
 There is deliberately no JSON `authenticated` flag or unauthenticated CLI mode.
 
 1. `inspect_source(job_root, scope_bytes, pins=..., authority=...)` returns exact
@@ -57,7 +68,7 @@ There is deliberately no JSON `authenticated` flag or unauthenticated CLI mode.
    yielding the existing configured native `EvidenceObjectStore`. Reuse the
    existing SDK/configuration used by `backup-held-hz-evidence.py`; do not add
    credentials, roles or grants. The library checks that configured bucket and
-   forensic prefix, writes create-only under its distinct `raw-interrupted/v1`
+   forensic prefix, writes create-only under its distinct `raw-interrupted/v2`
    subprefix, reads exact generations, and restores/authenticates every file
    before publishing the private proof. Save the returned receipt bytes and
    their SHA independently and immutably using the driver's existing mechanism.
@@ -66,15 +77,249 @@ There is deliberately no JSON `authenticated` flag or unauthenticated CLI mode.
    authority=..., cloud=...)` restores freshly without local archive/cache use.
    No identity, generation or scope is discovered from a latest object.
 
+## Compressed envelope contract
+
+New envelopes use `envelopeFormat: raw-interrupted-ustar-gzip-v2`: deterministic
+USTAR inside one Python-standard-library gzip member, level 9, mtime 0, no
+filename, fixed header and no chunk-dependent compression flushes. No additional
+native library or pip installation is needed. Original file and link-target
+bytes are unchanged. Compression is outside the original members; an original
+gzip/Zstandard/blob member is not unpacked or rewritten.
+
+Independent capture pins contain `envelopeSha256`/`envelopeBytes` for the stored
+gzip and `streamSha256`/`streamBytes` for the exact decompressed USTAR, plus
+`envelopeFormat`, scope/inventory pins and the existing false authority flags.
+`restore` and `copy_to_google` require both digest/length pairs explicitly.
+The operator must review and independently pin the complete capture receipt,
+which authenticates both pairs, before explicit cloud copy. Cloud receipts
+have schemaVersion 2 and repeat all pins in their verification; Google metadata
+also binds format and decompressed stream digest/length.
+
+Before decoding, the approved inventory determines the exact TAR length,
+including metadata, every header/member padding and final TAR record padding.
+A claimed larger or smaller expansion refuses. Compressed input has a separate
+bounded size. Decoding uses bounded zlib output chunks, one fixed-header gzip
+member, verified CRC/ISIZE, exact SHA-256/64-bit length and end-of-file. It
+rejects concatenated members (even an empty second member), trailing bytes
+(including zeros), truncation, corrupt data/header/footer, uncompressed TAR,
+and any expansion beyond the approved inventory. No auto-detection, general
+decompression command or recovery bypass exists.
+
+The complete decoded stream is authenticated and read back from private
+controller/Hub scratch before the restore directory is created. The existing
+TAR member authentication, owner-only writes, all-file readback, directory
+identity and metadata-only link checks then run unchanged. Cloud copy completes
+local verification before opening the SDK; fresh generation-pinned cloud
+readback and each explicit restore repeat full gzip and TAR verification.
+
+HZ emits bounded compressed frames through the existing private SSH/STDIO
+channel; it creates no files and needs no advance compressed size. The host
+relay and controller independently check chunk bounds and the completed stored
+length/digest. Controller/Hub/archive sends open pinned files without following
+symlinks. Hub validates capture format and inventory expansion bounds before
+accepting bulk staging bytes. Every command retains its existing deadline and
+ownership, stop, namespace, scientific and publication gates.
+
+The v2 namespace and `.tar.gz` keys are separate from former v1 `.tar` keys.
+Scope and inventory schemas remain version 1 because source identity and
+selection have not changed. Review, capture, cloud and restore receipt kinds
+are explicitly v2; no older receipt/object is silently relabeled or reused.
+Generate fresh review/capture pins with the new committed driver. Runtime
+receipts record the gzip format and actual zlib version; readback authenticates
+stored bytes and never recompresses an existing object.
+
 Restore requires a new owner-only directory outside solver jobs. Every regular
 file is streamed, synced and read back with its size/hash checked. All empty
 directories are restored. Every original internal symlink is authenticated in
 the inventory and checked against the selected closure, but remains metadata:
 restore never creates a symlink or writes through one. Unsafe/dangling links,
 hardlinks, special files, traversal and private configuration names are refused.
+An original absolute `constant/polyMesh` link is permitted only as unchanged
+metadata: its prefix must be `/data/airfoilfoam/jobs/<this exact job UUID>/`,
+its remainder must match `meshes/<id>/recipe-<64 lowercase hex>/constant/polyMesh`,
+and the complete inventory must contain that target as a real selected directory.
+The source must itself end in `/constant/polyMesh` inside `cases/`. No other
+absolute, dot segment, sibling job/case, missing mesh or symlink target is allowed.
+Neither capture nor restore dereferences it; restore still creates no symlinks.
 
-The driver still owns real source authentication, locking and account checks;
-this library supplies none of that live authority. Its tests use only synthetic
-trees and a fake private bucket. Real source verification, cloud use, any DB
-acknowledgement and any later retirement require separate owner review. Keep
+## Manual operator contract
+
+Run the committed driver from its exact checkout. Every command requires
+`--repository`, `--tool-revision` (the checkout's exact HEAD), `--servers`,
+`--servers-sha256`, and `--operation-dir`. Input JSON and receipts are private
+owner-only regular files (0400/0600), in owner-only directories (0700).
+Review creates a new operation directory below an existing private parent;
+later commands reuse it. Failure never grants a receipt or overwrites a file.
+An interrupted capture needs a new review/operation directory, not an overwrite.
+
+The canonical server manifest has exactly:
+
+```json
+{"schemaVersion":1,"hz":{"alias":"hz-solver2","project":"hz-solver2","deploymentRevision":"<40 hex>","engineRevision":"<40 hex>","instanceId":"<registered source>","databaseName":"<existing DB>"},"hub":{"alias":"airfoils.pro","project":"app","deploymentRevision":"<40 hex>","engineRevision":"<40 hex>","instanceId":"<hub instance>","databaseName":"<existing DB>","bucket":"<configured bucket>","account":"<existing metadata workload account>"}}
+```
+
+`deploymentRevision` binds the installed Node sources and deployment marker;
+`engineRevision` binds the installed Python sources. They can differ after an
+ordinary control-plane-only deployment. `binding.engineSourceSha256` is SHA-256
+of `canonical({module: sha256(sourceBytes), ...})` for the driver's fixed ENGINE
+module list at the HZ engine revision, not the Git revision itself. These are
+independent operator-reviewed inputs, never discovered from a cloud object or
+accepted as an authentication flag. No secret, settings file or environment dump
+belongs in this manifest or scope.
+
+| Action | Additional independent inputs | Result |
+| --- | --- | --- |
+| `review` | `--scope`, `--scope-sha256`, `--binding-sha256`, `--terminal-report`, `--terminal-sha256` | Reviewable `scope.json`, full `inventory.json`, `review.json`; no cloud writes |
+| `capture` | Same live inputs plus `--review-sha256`, `--inventory-sha256` | Exact immutable snapshot, complete controller restore, `capture.json` |
+| `copy` | `--review-sha256`, `--capture-sha256` | Explicit create-only upload/readback through Hub; `cloud.json` |
+| `restore` | Same pins plus `--cloud-sha256` | Fresh generation-pinned all-file restore in a new private Hub directory; new restore receipt |
+
+Before `capture`, independently review ALL inventory entries and their sizes,
+hashes, link targets and exact case/mesh closure. Compare the scope, binding,
+inventory and review digests outside this tool. Before `copy`, independently
+review and pin the sealed capture receipt and envelope. Before `restore`, pin
+the returned cloud receipt independently. The driver prints only the receipt
+filename and SHA; detailed identity and inventory remain in private files.
+It has no unattended combined copy/restore/cleanup command.
+
+HZ executes the reviewed helpers in memory with Python bytecode and Node/tsx
+caches disabled. No helper, archive, journal, directory or lock file is created
+there. The shared deployment lock and existing native locks are read-only,
+nonblocking opens. Missing dispatch/acceptance receipts or locks refuse capture.
+The actual recorded producer boot/PID namespace/UID must match the installed
+worker. Strict process and open-FD scans must prove absence of producers;
+inaccessible process inventory refuses. API/worker volume and job inode identity,
+mount IDs and mount inventory must match, including same-device bind mounts.
+Container, deployment, source and record identity are rechecked before success.
+No mount, symlink, ownership, runtime or scientific record is repaired.
+
+Both actual databases independently verify the registered source, signed
+dispatch/authorization, ordered units, complete acknowledged report sequence and
+the independently supplied full terminal report/stop signature. A normalized
+header with missing report bytes cannot replace that report.
+Hub alone proves the current epoch, the signed generation's exact campaign,
+active/attention generation, active/attention/paused campaign and current plan
+revision. HZ has no local campaign/generation/epoch requirement. Its proof uses
+the installed `registeredWorkerArchiveOwner`, current authenticated upstream,
+registered solver, closed promise, immutable authorized submission intent and
+the same complete verified envelope. The controller explicitly pairs the
+assignment identities and Hub owner; an optional non-null worker campaign ID
+must match Hub. Divergent partial identities refuse. Both proofs and Hub owner
+facts are pinned into the review and final NOWAIT recheck.
+
+Existing prior
+attempt IDs and point signatures must match across both instances; selected
+unreported angles may have no result, attempt or evidence artifact. Active
+leases, producers, deliveries, reclamation, conflicts or continuations refuse.
+Only the two approved selections are accepted. At least one nonempty original
+force-history file is required. A partial selection's mesh roots must be reached
+through its actual internal link closure; unrelated mesh roots refuse.
+
+The controller seals only after complete restore, final paired NOWAIT identity
+checks, final source hashing and successful native/deployment lock release.
+Cloud work then contacts Hub alone. Hub rechecks its registered-source binding
+before/after transfer without holding SQL or deployment locks. Its configured
+bucket must equal the manifest; both metadata and the native SDK's **actual**
+Compute Engine credential must match the confirmed account. Key-file,
+impersonation, credential override, account or bucket mismatch refuses.
+The capture seal is also create-only and generation-pinned in the distinct raw
+namespace, alongside the envelope and full-restore proof. Each explicit restore
+freshly reads all three objects; controller and Hub upload files may be absent.
+
+Allow controller space for the compressed envelope, a temporary verified TAR,
+and full restore. Hub copy also retains its local verification while checking
+fresh cloud bytes: allow about three times raw bytes plus two compressed
+envelopes at peak, in addition to the unchanged archive capacity
+reserve. Each command has the established 30-minute total deadline. A busy target
+or transient identity change refuses; it never pauses other worker jobs or waits
+under a database lock for a large cloud read.
+
+The tests use synthetic trees, actual installed verifier functions against
+isolated governed PostgreSQL schemas, and a fake private bucket. No test makes
+live calls. Run the existing `progressive-archive-reclaim/native-reclaim`
+Coordinator check from the assigned worktree. Live use and any later DB
+acknowledgement/retirement remain separately authorized owner operations. Keep
 source custody until that separate workflow proves it can safely release it.
+
+The native adapter imports `get_settings`, `PolarRequest`, `JobStore` and
+`_namespace_identity` from the exact per-server engine revision. The worker
+image installs them in `/opt/airfoilfoam-venv`; the API image uses its own Python
+installation. `importlib` locates their actual installed source files before
+hashing; `/app/src` is not assumed to be the executing package. The fixed data
+namespace remains `/data/airfoilfoam/jobs/<job>` and `submissions/<job>`. Native
+owner boot/PID namespace/UID, request normalization/dispatch digest and runtime
+process fields are read and rechecked, not reconstructed from a build label.
+The bundle's `engineSourceSha256` is distinct from a stored solver runtime's
+`application_source_sha256`, package/binary fingerprints and `source_revision`;
+those scientific provenance fields remain unchanged.
+
+Node runs the actual `/app/packages/{db,core,engine-client}/src` exports in the
+installed sweeper through tsx, with working directory pinned to
+`/app/apps/sweeper` and `TSX_TSCONFIG_PATH` fixed to its pinned `tsconfig.json`.
+Starting Node with `--import tsx` from `/` cannot resolve the workspace preload.
+The sweeper tsconfig and its root base config, sources, manifests and lockfile are hash-pinned
+to the Node revision; Node binary/runtime and database-driver entry hashes enter
+the owner proof together with the resolved tsx entry, package manifest and exact
+lockfile version. Python remains isolated outside the application directory.
+The limited `/opt/airfoilfoam-retention` Python environment in
+the Node image is not used for raw capture or GCS. Actual Python SDK/package
+versions enter the source/cloud runtime proof; API and worker versions need not
+be equal, but each reviewed identity must remain exact throughout its command.
+
+## Safe failure diagnostics
+
+Host and engine Python bootstraps acknowledge hash-checked module startup before
+the parent writes any request. Runtime readiness is separate: the owner waits
+for the installed Node reader, and nested workers acknowledge their isolated
+runtime before receiving scope/transfer input. Early child failure cannot be
+mistaken for eligibility or successful capture. Module hashes, fixed roles,
+private framing and the established deadline are required at every stage.
+Host Python imports no solver/GCS SDK or zlib; engine imports remain checked.
+
+Failures emit only `error: raw-preservation-error-v1`, a fixed `phase`, and a
+fixed `reason`. Phases identify local input/package, host/engine bootstrap or
+runtime, owner check/recheck, source open/inventory/capture/check/finalize,
+capture verification, cloud binding/copy/restore, or receipt handling. Reasons
+are bounded enums for invalid input/packet, integrity, missing dependency,
+unavailable/mismatched runtime, ineligibility, contention, deadline, child
+start/exit, closed transport, protocol, access, I/O or generic operation failure.
+Owner startup distinguishes a wrong working directory, helper or installed
+source mismatch, loader mismatch, runtime fingerprint failure, deployment-role
+mismatch, unavailable database, wrong database and wrong schema. Each is a
+fixed reason code; no expected or observed identity value is returned.
+The host owner wrapper also distinguishes deployment-marker and container
+identity mismatches from child startup and private-protocol failures. A safe
+Node failure code survives that wrapper and the Python bootstrap unchanged.
+Eligibility uses the fixed `owner-*` reasons exported by the pinned owner
+module: row/assignment/promise, job identity/state/finish/lease/counts,
+authorization/envelope/scope/registration/current campaign, terminal/stop proof,
+selected scope, report history/acknowledgement/obligations, stored scientific
+evidence, live claims/children, paired point receipts and final owner changes.
+The code identifies the failed gate, without returning any actual or expected
+field, identity, report or SQL value. Unclassified check failures remain
+`owner-check-failed`; database contention/deadline codes keep their meanings.
+
+The host deployment pointer is the sole namespace-specific symlink exception:
+`/opt/airfoils-pro/app` must point directly to
+`/opt/airfoils-pro/releases/<deploymentRevision>-<tree hash first 16 hex>`
+(an exact `releases/<name>` relative target is also accepted). The marker's
+existing four-field deployment manifest must confirm both hashes. Canonical
+release paths, unchanged symlink/parent/release/file identities and the marker
+bytes enter the deployment fingerprint, rechecked after responses and capture.
+The shared regular-file reader still refuses symlink traversal, linked marker
+files and identity changes. No caller path or alternate deployment root is
+accepted. Existing reviews must be regenerated with this source identity.
+Shared host topology checks sort complete Docker mount records by their unique
+canonical destination. Inspection order may vary; every mount field, source,
+access mode and all other container identity fields must still match exactly.
+Malformed records and duplicate destinations refuse before comparison.
+Unknown or extra diagnostic fields refuse as protocol errors. These are safe
+categories, not underlying exception messages or claims that a retry is safe.
+
+The local CLI prints one bounded JSON diagnostic on stderr and no failure
+payload on stdout. SSH/Docker/Node/Python child stderr remains discarded.
+Provider text, SQL, stack traces, credentials, caller paths, report/source
+contents and request details never pass through these diagnostics. Failed
+startup/eligibility/transfer still grants no receipt, cloud custody, publication
+or cleanup authority. Use a new reviewed operation directory after a failed
+review; do not overwrite partial artifacts or bypass a refusal.

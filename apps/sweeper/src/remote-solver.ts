@@ -1,5 +1,8 @@
 import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
-import { withWorkerReportDeliveryReads } from "@aerodb/db/progressive-report-reader";
+import {
+  withProgressiveReportReadTimeout,
+  withWorkerReportDeliveryReads,
+} from "@aerodb/db/progressive-report-reader";
 import { measureRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import { readSweeperAttemptEvidence, sweeperAttemptArchiveReader } from "./attempt-evidence-consumer-reader";
 import { installProgressiveRetentionReader } from "@aerodb/db/progressive-remote-retention";
@@ -80,6 +83,7 @@ import {
   archiveAdmissionRetry,
   checkArchiveAdmission,
   claimProgressiveWorkerArchive,
+  progressiveArchiveClaimReadTimeout,
   renewProgressiveWorkerArchiveClaim,
   settleProgressiveWorkerArchiveClaim,
 } from "./progressive-worker-archive-delivery";
@@ -5003,6 +5007,19 @@ async function deliverProgressiveWorkerArchive(
   signal?.throwIfAborted();
   const claim = await claimProgressiveWorkerArchive(db);
   if (!claim) return false;
+  const timeoutMs = progressiveArchiveClaimReadTimeout(claim);
+  const deliver = () => deliverClaimedProgressiveWorkerArchive(db, engine, signal, claim);
+  return timeoutMs === undefined
+    ? deliver()
+    : withProgressiveReportReadTimeout(timeoutMs, deliver);
+}
+
+async function deliverClaimedProgressiveWorkerArchive(
+  db: DB,
+  engine: EngineClient,
+  signal: AbortSignal | undefined,
+  claim: NonNullable<Awaited<ReturnType<typeof claimProgressiveWorkerArchive>>>,
+): Promise<boolean> {
   let transferLease: RemotePromiseTransferLease | null = null;
   try {
     signal?.throwIfAborted();
