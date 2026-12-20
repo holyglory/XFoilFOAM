@@ -1,9 +1,17 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DB, Sql } from "@aerodb/db";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
+import { fastWakePolicyFailure, runFastWakePolicyCli } from "../src/fast-wake-policy-cli";
 
 const mocks = vi.hoisted(() => ({
+  client: vi.fn(),
+  previewWake: vi.fn(),
+  activateWake: vi.fn(),
+  disableWake: vi.fn(),
+  installReports: vi.fn(),
+  installAttempts: vi.fn(),
+  readReport: vi.fn(),
   reconcileScope: vi.fn(),
   initialize: vi.fn(),
   fastPass: vi.fn(),
@@ -22,6 +30,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@aerodb/db", () => ({
+  createClient: mocks.client,
+  previewFastWakePolicy: mocks.previewWake,
+  activateFastWakePolicy: mocks.activateWake,
+  disableFastWakePolicy: mocks.disableWake,
   reconcileProgressiveGenerationRequest: mocks.reconcileScope,
   initializeProgressiveCfdWork: mocks.initialize,
   advanceProgressiveCfdStages: mocks.stages,
@@ -31,6 +43,22 @@ vi.mock("@aerodb/db", () => ({
   settleSpentProgressiveMaterialGaps: mocks.spent,
   refreshPolarClassificationsForJob: mocks.classifyRetained,
   invalidateProgressiveFitPolicy: mocks.invalidate,
+}));
+vi.mock("@aerodb/db/progressive-report-reader", () => ({
+  installProgressiveReportArchiveReader: mocks.installReports,
+}));
+vi.mock("@aerodb/db/progressive-remote-retention", () => ({
+  installProgressiveRetentionReader: mocks.installAttempts,
+}));
+vi.mock("../src/attempt-evidence-consumer-reader", () => ({
+  sweeperAttemptArchiveReader: () => ({ read: vi.fn() }),
+}));
+vi.mock("../src/progressive-report-archive-store", () => ({
+  ProgressiveReportArchiveStore: class {
+    read = mocks.readReport;
+    visitRemoteJsonl = vi.fn();
+    visitRemoteSharedResult = vi.fn();
+  },
 }));
 vi.mock("@aerodb/db/progressive-execution-policy", () => ({
   effectiveProgressiveStageSql: () => "stage",
@@ -79,6 +107,95 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.resetAllMocks();
+});
+
+describe("reviewed FAST wake operator alongside paused campaign maintenance", () => {
+  const id = (n: number) => `31000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  const expiresAt = "2026-12-21T02:00:00.000Z";
+  const scope = {
+    campaignId: id(1), epochId: id(2), generationId: id(3), planRevisionId: id(4), solverId: id(5),
+    expiresAt, unitIds: [9, 8, 11, 12, 13, 14, 15, 16].map(id),
+  };
+  const base = ["--campaign-id", id(1), "--epoch-id", id(2), "--generation-id", id(3),
+    "--plan-revision-id", id(4), "--solver-id", id(5), "--expires-at", expiresAt];
+  const units = scope.unitIds.flatMap(unit => ["--unit-id", unit]);
+  const digest = "c".repeat(64);
+  const approval = ["--review-sha256", digest];
+  const db = { execute: vi.fn() };
+  const end = vi.fn();
+
+  beforeEach(() => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+    vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "fixture-archive");
+    vi.stubEnv("DATABASE_URL", "fixture-only");
+    db.execute.mockResolvedValue([{ remote_solver_enabled: false }]);
+    mocks.client.mockReturnValue({ db, sql: { end } });
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it("preserves order and the exact digest, reads only HUB sources and never runs the scheduler", async () => {
+    const preview = { reviewSha256: digest, review: { scope, mesher: "blockmesh-cgrid-fast-wake-v1" } };
+    mocks.previewWake.mockResolvedValue(preview);
+    mocks.activateWake.mockResolvedValue({ ...preview, activated: true, enabled: true });
+    mocks.disableWake.mockResolvedValue({ reviewSha256: digest, disabled: true, enabled: false });
+    expect(await runFastWakePolicyCli(["preview", ...base, ...units]))
+      .toEqual({ version: 1, action: "preview", result: preview });
+    expect(mocks.previewWake.mock.calls).toEqual([[db, scope]]);
+    expect(mocks.activateWake).not.toHaveBeenCalled();
+    const reader = mocks.installReports.mock.calls[0][0];
+    expect(() => reader.read({ sourceKind: "remote", bucket: "other" })).toThrow("outside");
+    expect(() => reader.read({ sourceKind: "worker", bucket: "fixture-archive" })).toThrow("outside");
+    expect(mocks.readReport).not.toHaveBeenCalled();
+    expect(await runFastWakePolicyCli(["activate", ...base, ...units, ...approval]))
+      .toMatchObject({ result: { activated: true, enabled: true } });
+    expect(mocks.activateWake.mock.calls).toEqual([[db, scope, digest]]);
+    vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "");
+    expect(await runFastWakePolicyCli(["disable", ...base, ...units, ...approval]))
+      .toMatchObject({ result: { disabled: true, enabled: false } });
+    expect(mocks.disableWake.mock.calls).toEqual([[db, scope, digest]]);
+    expect(mocks.installAttempts).toHaveBeenCalledTimes(2);
+    expect(mocks.installReports.mock.calls.map(([r]) => Boolean(r))).toEqual([true, false, true, false]);
+    expect(end).toHaveBeenCalledTimes(3);
+    for (const service of [mocks.fastPass, mocks.stages, mocks.initialize, mocks.baseline, mocks.reconcileScope])
+      expect(service).not.toHaveBeenCalled();
+  });
+
+  it("rejects ambiguous scope, overrides and unreviewed changes before opening the database", async () => {
+    const one = ["--unit-id", id(9)];
+    for (const args of [
+      ["preview", ...base], ["preview", ...base, ...one, ...one],
+      ["preview", ...base, ...units, "--unit-id", id(10)],
+      ["preview", ...base, ...one, "--solver-id", id(6)],
+      ["preview", ...base.slice(2), ...one], ["preview", ...base, "--unit-id", "all"],
+      ["preview", ...base.slice(0, -1), "2026-02-31T02:00:00.000Z", ...one],
+      ["preview", ...base.slice(0, -1), "2026-12-21T02:00:00+00:00", ...one],
+      ["preview", ...base, ...one, ...approval], ["activate", ...base, ...one],
+      ["disable", ...base, ...one], ["activate", ...base, ...one, ...approval, ...approval],
+      ["disable", ...base, ...one, "--review-sha256", digest.slice(1)],
+      ["activate", ...base, ...one, ...approval, "--resume"], ["run", ...base, ...one],
+    ]) await expect(runFastWakePolicyCli(args)).rejects.toThrow();
+    expect(mocks.client).not.toHaveBeenCalled();
+  });
+
+  it("refuses either remote role, propagates changed proof once and closes on uncertainty", async () => {
+    const args = ["activate", ...base, "--unit-id", id(9), ...approval];
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    await expect(runFastWakePolicyCli(args)).rejects.toThrow("hub-only");
+    expect(mocks.client).not.toHaveBeenCalled();
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+    db.execute.mockResolvedValueOnce([{ remote_solver_enabled: true }]);
+    await expect(runFastWakePolicyCli(args)).rejects.toThrow("configured hub");
+    expect(mocks.activateWake).not.toHaveBeenCalled();
+    const lost = new Error("private diagnostic detail");
+    mocks.activateWake.mockRejectedValueOnce(lost);
+    await expect(runFastWakePolicyCli(args)).rejects.toBe(lost);
+    expect(fastWakePolicyFailure(lost).message).not.toContain(lost.message);
+    expect(mocks.activateWake.mock.calls).toEqual([[db, { ...scope, unitIds: [id(9)] }, digest]]);
+    expect(mocks.previewWake).not.toHaveBeenCalled();
+    expect(mocks.disableWake).not.toHaveBeenCalled();
+    expect(mocks.installReports).toHaveBeenLastCalledWith(null);
+    expect(end).toHaveBeenCalledTimes(2);
+  });
 });
 
 it("runs stage maintenance again without a solver notification and cleans its wake", async () => {
