@@ -45,7 +45,7 @@ import {
 } from "@aerodb/core";
 import { sourceAirModel } from "../../core/test/fixtures/source-air-model";
 import { progressivePredictionFixture as predictionFixture } from "../test-support/progressive-prediction";
-import { buildPolarRequest, REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../../../apps/sweeper/src/build-request";
+import { buildPolarRequest, engineIdentityForSetup, REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../../../apps/sweeper/src/build-request";
 import { progressiveRecipes } from "../src/progressive-materialization";
 import { delimiter, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -246,6 +246,7 @@ import {
   analysisContentHash,
   canonicalAnalysisJson,
   progressiveComparisonConditionKey,
+  type AnalysisPhysical,
 } from "../src/analysis-target";
 import {
   ensureSimulationPresetRevision,
@@ -20272,6 +20273,206 @@ describe("subsonic through precise priority", () => {
     const read = (c: DB) => c.execute(sql`SELECT precise_completion_cursor FROM progressive_cfd_claim_turns WHERE campaign_id=${campaignId}::uuid`);
     return connection ? read(connection) : completionQuery(read);
   }
+
+  async function steadySpareScope(options: { steadyProcesses?: number; ordinaryProcesses?: number; badCoordinate?: boolean } = {}) {
+    const prior = await scope(true, [-2, 0, 2], 1, 0.1);
+    const rows = await storedState(prior.campaignId);
+    const low = rows.filter(row => (row.physical as AnalysisPhysical).derived.mach! < 1);
+    const ordinary = String(low[0]!.target_id);
+    const [campaign] = await db.execute(sql`SELECT current_plan_revision_id FROM sim_campaigns WHERE id=${prior.campaignId}::uuid`);
+    const targets: SealedPolarTarget[] = [];
+    for (const row of rows) {
+      const recipes = structuredClone(row.recipes as SealedPolarTarget["recipes"]);
+      // Prepare valid legacy physical-time and current steady recipes BEFORE
+      // sealing; never edit a sealed recipe or weaken an immutability trigger.
+      if (row.target_id === ordinary) delete recipes.precise.selectionPolicy;
+      else if (options.badCoordinate && low.includes(row)) recipes.precise.timeCoordinate = "physical_time_seconds";
+      const processes = row.target_id === ordinary ? options.ordinaryProcesses : options.steadyProcesses;
+      let revisionId = String(row.revision_id);
+      if (processes !== undefined) {
+        const snapshot = structuredClone(row.snapshot as SimulationSetupSnapshot);
+        snapshot.scheduling.solverProcesses = processes;
+        revisionId = randomUUID();
+        await db.execute(sql`INSERT INTO simulation_preset_revisions(id,preset_id,revision_number,signature_hash,snapshot,reynolds,mach,
+          reference_length_m,solver_implementation_id,physics_hash,method_compatibility_hash_version,method_compatibility_hash)
+          SELECT ${revisionId}::uuid,preset_id,(SELECT max(revision_number)+1 FROM simulation_preset_revisions WHERE preset_id=source.preset_id),
+            ${simulationSetupSignature(snapshot)},${JSON.stringify(snapshot)}::jsonb,source.reynolds,source.mach,
+            source.reference_length_m,source.solver_implementation_id,${physicsHashForSnapshot(snapshot)},
+            source.method_compatibility_hash_version,${methodCompatibilityHashForSnapshot(snapshot)}
+          FROM simulation_preset_revisions source WHERE id=${row.revision_id}::uuid`);
+      }
+      targets.push({ airfoilId: (row.physical as AnalysisPhysical).airfoilId, targetId: String(row.target_id),
+        revisionId, physical: row.physical as AnalysisPhysical, angles: row.angles as number[], recipes });
+    }
+    const generation = await sealProgressiveGeneration(db, { campaignId: prior.campaignId,
+      planRevisionId: String(campaign.current_plan_revision_id), scopeKey: `steady-spare:${randomUUID()}`, targets });
+    expect(await reusePreviousBaselines(db, generation.id, [prior.generationId], prior.epochId)).toBe(targets.length);
+    await db.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE id=${prior.generationId}::uuid`);
+    while (await initializeProgressiveCfdWork(db)) { /* normal bounded initialization */ }
+    await db.execute(sql`UPDATE progressive_cfd_units unit SET state='gap' FROM progressive_work work
+      JOIN polar_analysis_targets target ON target.id=work.target_id WHERE unit.work_id=work.id
+        AND work.generation_id=${generation.id}::uuid AND work.stage=2 AND target.mach<1`);
+    await advanceProgressiveCfdStages(db);
+    while (await initializeProgressiveCfdWork(db)) { /* precise low cohort only */ }
+    const works = await db.execute(sql`SELECT work.id,work.target_id,unit.recipe#>>'{selection,solver}' AS family
+      FROM progressive_work work JOIN progressive_cfd_units unit ON unit.work_id=work.id
+      JOIN polar_analysis_targets target ON target.id=work.target_id WHERE work.generation_id=${generation.id}::uuid
+        AND work.stage=3 AND target.mach<1 AND unit.ordinal=0 ORDER BY work.target_id`);
+    expect(works[0]!.target_id).toBe(ordinary);
+    expect(works[0]!.family).toMatch(/^(rho)?PimpleFoam$|^pimpleFoam$/);
+    return { ...prior, generationId: generation.id, ordinary, works };
+  }
+
+  async function steadySpareWorker(fixture: Awaited<ReturnType<typeof steadySpareScope>>, free: number,
+    run: (connection: DB, solverId: string) => Promise<void>, budget = 96, stale = false) {
+    await completionRollback(async connection => {
+      const solverId = randomUUID();
+      const [source] = await connection.execute(sql`SELECT revision.snapshot FROM progressive_generation_targets scope
+        JOIN simulation_preset_revisions revision ON revision.id=scope.revision_id
+        WHERE scope.generation_id=${fixture.generationId}::uuid AND scope.target_id=${fixture.ordinary}`);
+      const snapshot = source.snapshot as SimulationSetupSnapshot;
+      const pools = await connection.execute(sql`SELECT routing_key FROM solver_execution_pools
+        WHERE enabled AND solver_implementation_id=${snapshot.engine!.implementationId}::uuid ORDER BY id`);
+      const metadata = { progressiveExecutionObservedAt: new Date().toISOString(), progressiveExecution: {
+        version: 1, solverBudgetVersion: 2, localTimeStepVersion: 1, meshRecoveryVersion: 3,
+        uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, checkpointArchiveVersion: 1,
+        engine: engineIdentityForSetup(snapshot), executionPools: pools.map(pool => String(pool.routing_key)) },
+        health: { sampledAt: new Date(Date.now() - (stale ? 61_000 : 0)).toISOString(),
+          execution: { capacityCpuSlots: 96, reservedCpuSlots: 96-free }, storage: { admissionBlocked: false } } };
+      await connection.execute(sql`UPDATE sweeper_state SET enabled=true,admission_fence_active=false,disk_admission_blocked=false WHERE id=1`);
+      await connection.execute(sql`UPDATE sync_api_settings SET enabled=true,remote_solver_enabled=false WHERE id=1`);
+      await connection.execute(sql`INSERT INTO sync_api_permissions(data_type,can_fetch) VALUES('sweeps',true)
+        ON CONFLICT(data_type) DO UPDATE SET can_fetch=true`);
+      await connection.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,
+        max_active_polar_promises,auth_token_hash,credential_version,last_heartbeat_at,metadata)
+        VALUES(${solverId}::uuid,${solverId},'steady spare journey',96,${budget},96,${"d".repeat(64)},1,clock_timestamp(),${JSON.stringify(metadata)}::jsonb)`);
+      await run(connection, solverId);
+    });
+  }
+
+  it("steady spare prefers fitting genuine steady launches, retains every other ordinary turn and rolls back admission", async () => {
+    const fixture = await steadySpareScope();
+    const sealed = await storedState(fixture.campaignId);
+    for (const free of [1, 2]) for (const family of ["simpleFoam", "rhoSimpleFoam"]) {
+      const fitting = fixture.works.find(work => work.target_id !== fixture.ordinary && work.family === family)!;
+      expect(fitting).toBeDefined();
+      await steadySpareWorker(fixture, free, async (connection, solverId) => {
+        await connection.execute(sql`UPDATE progressive_cfd_units unit SET retry_after=clock_timestamp()+interval '1 hour'
+          FROM progressive_work work WHERE unit.work_id=work.id AND work.generation_id=${fixture.generationId}::uuid AND work.stage=3
+            AND work.target_id<>${fixture.ordinary} AND work.id<>${fitting.id}::uuid`);
+        const before = await completionCursor(fixture.campaignId, connection);
+        const claim = async (c: DB) => {
+          const prepared = await prepareProgressiveRemoteDispatch(c, solverId);
+          if (prepared.kind !== "prepared") throw new Error(prepared.reason);
+          return prepared.envelope;
+        };
+        const refused = new Error("rollback steady spare offer");
+        await expect(connection.transaction(async tx => {
+          const envelope = await claim(tx as unknown as DB);
+          expect(envelope.scope.targetId).toBe(fitting.target_id);
+          throw refused;
+        })).rejects.toBe(refused);
+        expect(await completionCursor(fixture.campaignId, connection)).toEqual(before);
+        const steady = await claim(connection);
+        expect(steady.scope.targetId).toBe(fitting.target_id);
+        expect(steady.request.solver).toMatchObject({ flow_solver_family: family, force_transient: false, warm_start: true });
+        expect(steady.request.resources).toMatchObject({ case_concurrency: 1, case_solver_budget_seconds: 43200 });
+        expect(steady.request.resources?.solver_processes).toBeUndefined();
+        expect(steady.scope.units).toHaveLength(3);
+        expect((await claim(connection)).scope.targetId).toBe(fixture.ordinary);
+        expect(await connection.execute(sql`SELECT unit.id FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+          JOIN polar_analysis_targets target ON target.id=work.target_id WHERE work.generation_id=${fixture.generationId}::uuid
+            AND target.mach>=1 AND unit.attempts>0`)).toEqual([]);
+      });
+    }
+    expect(await storedState(fixture.campaignId)).toEqual(sealed);
+  }, 120_000);
+
+  it("steady spare leaves ordinary policy unchanged for larger vacancies, stale observations, local and non-96 workers", async () => {
+    const fixture = await steadySpareScope();
+    for (const [free, budget, stale] of [[3,96,false],[2,95,false],[2,96,true]] as const)
+      await steadySpareWorker(fixture, free, async (connection, solverId) => {
+        const prepared = await prepareProgressiveRemoteDispatch(connection, solverId);
+        expect(prepared.kind).toBe("prepared");
+        if (prepared.kind === "prepared") expect(prepared.envelope.scope.targetId).toBe(fixture.ordinary);
+      }, budget, stale);
+    await completionRollback(async connection => {
+      const [local] = await claimProgressiveCfdBatch(connection, { owner: "steady spare local guard", leaseSeconds: 120,
+        solverBudgetVersion: 2, localTimeStepVersion: 1, remoteSpareSlots: 2 });
+      expect(local!.targetId).toBe(fixture.ordinary);
+    });
+  }, 120_000);
+
+  it.each(["prefix", "full fallback"] as const)("steady spare retains FAST priority and the bounded %s selector", async mode => {
+    const fixture = await steadySpareScope();
+    const fitting = fixture.works[1]!;
+    const blocker = fixture.works[2]!;
+    await steadySpareWorker(fixture, 2, async (connection, solverId) => {
+      // Reproduce legal cohort overlap with an unbound expired FAST claim.
+      // Its own precise target stays blocked until that FAST scope settles.
+      const [fast] = await connection.execute(sql`SELECT unit.id,unit.work_id FROM progressive_cfd_units unit
+        JOIN progressive_work work ON work.id=unit.work_id WHERE work.generation_id=${fixture.generationId}::uuid
+          AND work.stage=2 AND work.target_id=${blocker.target_id} ORDER BY unit.ordinal LIMIT 1`);
+      await connection.execute(sql`UPDATE progressive_generation_cohorts SET stage=2 WHERE generation_id=${fixture.generationId}::uuid AND cohort='low'`);
+      await connection.execute(sql`UPDATE progressive_work SET state='pending',completed_at=NULL WHERE id=${fast.work_id}::uuid`);
+      await connection.execute(sql`UPDATE progressive_cfd_units SET state='pending',attempts=1 WHERE id=${fast.id}::uuid`);
+      await connection.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,outcome,active_seconds,started_at,lease_until,finished_at)
+        VALUES(${randomUUID()}::uuid,${fast.id}::uuid,'steady spare expired FAST owner','expired',0,
+          clock_timestamp()-interval '1 minute',clock_timestamp()-interval '1 minute',clock_timestamp()-interval '1 minute')`);
+      await connection.execute(sql`INSERT INTO progressive_cfd_claim_turns(campaign_id,epoch_id,plan_revision_id,last_stage,last_precise_measured)
+        SELECT id,${fixture.epochId}::uuid,current_plan_revision_id,2,true FROM sim_campaigns WHERE id=${fixture.campaignId}::uuid
+        ON CONFLICT(campaign_id) DO UPDATE SET last_stage=2,last_precise_measured=true,precise_completion_cursor='{}'::jsonb`);
+      await connection.execute(sql`UPDATE progressive_cfd_units unit SET retry_after=clock_timestamp()+interval '1 hour'
+        FROM progressive_work work WHERE unit.work_id=work.id AND work.generation_id=${fixture.generationId}::uuid AND work.stage=3
+          AND work.target_id<>${fixture.ordinary} AND work.id<>${fitting.id}::uuid`);
+      const input = { owner: "steady spare prefix journey", leaseSeconds: 120, maximumUnits: 3,
+        solverBudgetVersion: 2, localTimeStepVersion: 1, remoteSolverId: solverId, remoteSpareSlots: 2 };
+      const untouched = new Error("rollback untouched initial FAST priority");
+      await expect(connection.transaction(async tx => {
+        const c = tx as unknown as DB;
+        await c.execute(sql`DELETE FROM progressive_cfd_attempts WHERE unit_id=${fast.id}::uuid`);
+        await c.execute(sql`UPDATE progressive_cfd_units SET attempts=0 WHERE id=${fast.id}::uuid`);
+        expect((await claimProgressiveCfdBatch(c, input))[0]).toMatchObject({ id: fast.id, stage: 2 });
+        throw untouched;
+      })).rejects.toBe(untouched);
+      const statements: string[] = [];
+      let discarded = false;
+      const capture = (c: DB): DB => ({ execute: async (statement: SQL) => {
+        const query = new PgDialect().sqlToQuery(statement).sql;
+        statements.push(query);
+        const rows = await c.execute(statement);
+        // Discard one real prefix read to force the unchanged complete SQL
+        // fallback; never fabricate a candidate or bypass its guards/locks.
+        if (mode === "full fallback" && !discarded && query.includes("candidate_heads AS MATERIALIZED")) {
+          discarded = true;
+          return [];
+        }
+        return rows;
+      }, transaction: async (run: (tx: DB) => Promise<unknown>) => c.transaction(tx => run(capture(tx as unknown as DB))) }) as unknown as DB;
+      const steady = await claimProgressiveCfdBatch(capture(connection), input);
+      expect(steady.map(lease => lease.targetId)).toEqual(Array(3).fill(fitting.target_id));
+      expect(statements.some(query => query.includes("candidate_heads AS MATERIALIZED"))).toBe(true);
+      expect(discarded).toBe(mode === "full fallback");
+      expect(statements.filter(query => query.includes("bounded precise completion exact alternative")).length)
+        .toBeLessThanOrEqual(PROGRESSIVE_CFD_COMPLETION_EXACT_LIMIT);
+      expect((await claimProgressiveCfdBatch(connection, input))[0]).toMatchObject({ id: fast.id, stage: 2 });
+      expect((await claimProgressiveCfdBatch(connection, input))[0]).toMatchObject({ targetId: fixture.ordinary, stage: 3 });
+    });
+  }, 120_000);
+
+  it.each(["oversized steady", "explicit physical", "physical coordinate"] as const)(
+    "steady spare retains ordinary fallback for %s", async variant => {
+      const fixture = await steadySpareScope(variant === "oversized steady" ? { steadyProcesses: 4 }
+        : variant === "explicit physical" ? { ordinaryProcesses: 2 } : { badCoordinate: true });
+      await steadySpareWorker(fixture, 2, async (connection, solverId) => {
+        const prepared = await prepareProgressiveRemoteDispatch(connection, solverId);
+        expect(prepared.kind).toBe("prepared");
+        if (prepared.kind === "prepared") {
+          expect(prepared.envelope.scope.targetId).toBe(fixture.ordinary);
+          expect(prepared.envelope.request.resources?.solver_processes).toBe(variant === "explicit physical" ? 2 : 4);
+        }
+      });
+    }, 120_000);
 
   it("completion-aware precise closes the exact two-angle grid, preserves fair ordinary admissions and rolls back the first batch", async () => {
     const fixture = await completionScope();
