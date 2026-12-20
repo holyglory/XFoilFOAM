@@ -320,100 +320,27 @@ command=[".venv/bin/python","-m","pytest","tests/test_compressible_case.py","tes
 
 [test.cfd-source-geometry]
 timeout_seconds=1800
-
-[test.cfd-source-geometry.postgres]
-image="postgres:16-alpine"
-database="aerodb"
-user="aerodb"
-[[test.cfd-source-geometry.check]]
-name="workspace"
-tier="development"
-command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]
-[[test.cfd-source-geometry.check]]
-name="schema"
-tier="development"
-requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
-[[test.cfd-source-geometry.check]]
-name="seed"
-tier="development"
-requires=["schema"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
-[[test.cfd-source-geometry.check]]
-name="api-types"
-tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]
-[[test.cfd-source-geometry.check]]
-name="public-and-pinned-detail"
-tier="development"
-requires=["seed","api-types"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","run","test/detail-polar-compatibility.test.ts","test/pinned-detail.test.ts","test/symmetry-detail.test.ts"]
-[[test.cfd-source-geometry.check]]
-name="catalog-metrics"
-tier="development"
-requires=["seed","api-types"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","run","test/catalog.test.ts","-t","catalog solved-metric evidence"]
-[[test.cfd-source-geometry.check]]
-name="cache-writers"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/polar-cache-atomicity.test.ts","test/polar-compatibility-cache.test.ts"]
-[[test.cfd-source-geometry.check]]
-name="classifier"
-tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/core","exec","vitest","run","test/core.test.ts"]
-[[test.cfd-source-geometry.check]]
-name="immutable-target-and-raw-ingestion"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","requires source-preserving CFD|conserves rejected evidence and charges cumulative"]
-[[test.cfd-source-geometry.check]]
-name="progressive-fast-budget-continuation"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","admits one exact saved-case FAST continuation"]
-[[test.cfd-source-geometry.check]]
-name="progressive-precise-budget-continuation"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","continues one bounded precise full-URANS case from settled wall-clock evidence"]
-[[test.cfd-source-geometry.check]]
-name="progressive-precise-execution-contract"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/engine-client","exec","vitest","run","test/progressive-execution.test.ts"]
-[[test.cfd-source-geometry.check]]
-name="progressive-precise-types"
-tier="development"
-requires=["seed"]
-command=["/bin/bash","-euc","/usr/bin/corepack pnpm --filter @aerodb/db typecheck && /usr/bin/corepack pnpm --filter @aerodb/engine-client typecheck && /usr/bin/corepack pnpm --filter @aerodb/sweeper typecheck"]
-[[test.cfd-source-geometry.check]]
-name="progressive-remote-intake-contract"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-remote-jobs.test.ts"]
-[[test.cfd-source-geometry.check]]
-name="progressive-fast-marched-remote-contract"
-tier="development"
-requires=["seed"]
-timeout_seconds=300
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","composes a sequential stage-2 marched multi-AoA remote execution"]
-[[test.cfd-source-geometry.check]]
-name="progressive-fast-budget-recovery"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","reopens only settled FAST budget gaps|refuses FAST budget extension"]
-[[test.cfd-source-geometry.check]]
-name="progressive-fast-budget-types"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","typecheck"]
-[[test.cfd-source-geometry.check]]
-name="progressive-cfd-priority"
-tier="development"
-requires=["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","prioritizes subsonic CFD targets|prioritizes a pending bounded continuation"]
-
+postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
+check=[
+{name="workspace",tier="development",command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]},
+{name="schema",tier="development",requires=["workspace"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]},
+{name="seed",tier="development",requires=["schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]},
+{name="api-types",tier="development",command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]},
+{name="public-and-pinned-detail",tier="development",requires=["seed","api-types"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","run","test/detail-polar-compatibility.test.ts","test/pinned-detail.test.ts","test/symmetry-detail.test.ts"]},
+{name="catalog-metrics",tier="development",requires=["seed","api-types"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","run","test/catalog.test.ts","-t","catalog solved-metric evidence"]},
+{name="cache-writers",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/polar-cache-atomicity.test.ts","test/polar-compatibility-cache.test.ts"]},
+{name="classifier",tier="development",command=["/usr/bin/corepack","pnpm","--filter","@aerodb/core","exec","vitest","run","test/core.test.ts"]},
+{name="immutable-target-and-raw-ingestion",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","requires source-preserving CFD|conserves rejected evidence and charges cumulative"]},
+{name="progressive-fast-budget-continuation",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","admits one exact saved-case FAST continuation"]},
+{name="progressive-precise-budget-continuation",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","continues one bounded precise full-URANS case from settled wall-clock evidence"]},
+{name="progressive-precise-execution-contract",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/engine-client","exec","vitest","run","test/progressive-execution.test.ts"]},
+{name="progressive-precise-types",tier="development",requires=["seed"],command=["/bin/bash","-euc","/usr/bin/corepack pnpm --filter @aerodb/db typecheck && /usr/bin/corepack pnpm --filter @aerodb/engine-client typecheck && /usr/bin/corepack pnpm --filter @aerodb/sweeper typecheck"]},
+{name="progressive-remote-intake-contract",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-remote-jobs.test.ts"]},
+{name="progressive-fast-marched-remote-contract",tier="development",requires=["seed"],timeout_seconds=300,command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","composes a sequential stage-2 marched multi-AoA remote execution"]},
+{name="progressive-fast-budget-recovery",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","reopens only settled FAST budget gaps|refuses FAST budget extension"]},
+{name="progressive-fast-budget-types",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","typecheck"]},
+{name="progressive-cfd-priority",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","prioritizes subsonic CFD targets|prioritizes a pending bounded continuation"]},
+]
 [test.mach3-cartesian-diagnosis]
 timeout_seconds=300
 [[test.mach3-cartesian-diagnosis.check]]
@@ -728,74 +655,22 @@ env={PYTHONPATH="src",PYTHONDONTWRITEBYTECODE="1"}
 
 [test.local-step-policy]
 timeout_seconds=900
-
-[test.local-step-policy.postgres]
-image="postgres:16-alpine"
-database="aerodb"
-user="aerodb"
-[[test.local-step-policy.check]]
-name="native-artifact-directory"
-tier="development"
-command=["/bin/bash","-euc","mkdir -p .codex-artifacts/local-step-smoothing .codex-artifacts/control-rpc-native; test -w .codex-artifacts; test -w .codex-artifacts/local-step-smoothing; test -w .codex-artifacts/control-rpc-native"]
-[[test.local-step-policy.check]]
-name="workspace"
-tier="development"
-command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]
-[[test.local-step-policy.check]]
-name="python"
-tier="development"
-command=["/home/holyglory/.local/bin/uv","sync","--frozen","--extra","dev","--python","/usr/bin/python3"]
-[[test.local-step-policy.check]]
-name="python-contract"
-tier="development"
-requires=["python"]
-command=["/home/holyglory/.local/bin/uv","run","--frozen","--extra","dev","-m","pytest","tests/test_compressible_execution.py","tests/test_local_time_step_smoothing.py","tests/test_mach3_failure_reproduction.py","tests/test_cache.py","tests/test_solver_domain_reset.py","-q"]
-[[test.local-step-policy.check]]
-name="types"
-tier="development"
-requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","-r","typecheck"]
-[[test.local-step-policy.check]]
-name="schema"
-tier="development"
-requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
-[[test.local-step-policy.check]]
-name="seed"
-tier="development"
-requires=["schema"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
-[[test.local-step-policy.check]]
-name="engine-contract"
-tier="development"
-requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/engine-client","exec","vitest","run","test/local-time-step.test.ts","test/solver-budget.test.ts","test/progressive-execution.test.ts"]
-[[test.local-step-policy.check]]
-name="numeric-identity"
-tier="development"
-requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/polar-compatibility-cache.test.ts"]
-[[test.local-step-policy.check]]
-name="immutable-execution"
-tier="development"
-requires=["types","schema","python"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","composes high-Mach fast local-time|local density"]
-[[test.local-step-policy.check]]
-name="local-step-adoption"
-tier="development"
-requires=["types","schema","python"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","adopts the explicit local-step policy"]
-[[test.local-step-policy.check]]
-name="capability-routing"
-tier="development"
-requires=["types","schema"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/build-request-transient-pin.test.ts","test/progressive-capabilities.test.ts","test/progressive-remote-admission.test.ts","test/engine-capabilities.test.ts"]
-[[test.local-step-policy.check]]
-name="profile-lifecycle"
-tier="development"
-requires=["types","seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","run","test/local-time-step-profile.test.ts"]
-
+postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
+check=[
+{name="native-artifact-directory",tier="development",command=["/bin/bash","-euc","mkdir -p .codex-artifacts/local-step-smoothing .codex-artifacts/control-rpc-native; test -w .codex-artifacts; test -w .codex-artifacts/local-step-smoothing; test -w .codex-artifacts/control-rpc-native"]},
+{name="workspace",tier="development",command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]},
+{name="python",tier="development",command=["/home/holyglory/.local/bin/uv","sync","--frozen","--extra","dev","--python","/usr/bin/python3"]},
+{name="python-contract",tier="development",requires=["python"],command=["/home/holyglory/.local/bin/uv","run","--frozen","--extra","dev","-m","pytest","tests/test_compressible_execution.py","tests/test_local_time_step_smoothing.py","tests/test_mach3_failure_reproduction.py","tests/test_cache.py","tests/test_solver_domain_reset.py","-q"]},
+{name="types",tier="development",requires=["workspace"],command=["/usr/bin/corepack","pnpm","-r","typecheck"]},
+{name="schema",tier="development",requires=["workspace"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]},
+{name="seed",tier="development",requires=["schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]},
+{name="engine-contract",tier="development",requires=["workspace"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/engine-client","exec","vitest","run","test/local-time-step.test.ts","test/solver-budget.test.ts","test/progressive-execution.test.ts"]},
+{name="numeric-identity",tier="development",requires=["workspace"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/polar-compatibility-cache.test.ts"]},
+{name="immutable-execution",tier="development",requires=["types","schema","python"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","composes high-Mach fast local-time|local density"]},
+{name="local-step-adoption",tier="development",requires=["types","schema","python"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","adopts the explicit local-step policy"]},
+{name="capability-routing",tier="development",requires=["types","schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/build-request-transient-pin.test.ts","test/progressive-capabilities.test.ts","test/progressive-remote-admission.test.ts","test/engine-capabilities.test.ts"]},
+{name="profile-lifecycle",tier="development",requires=["types","seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","exec","vitest","run","test/local-time-step-profile.test.ts"]},
+]
 [test.local-step-smoothing]
 timeout_seconds=900
 [[test.local-step-smoothing.check]]
@@ -4057,79 +3932,22 @@ health = { path = "/health", timeout_seconds = 120 }
 timeout_seconds = 900
 
 [test.progressive-preview-recovery]
-timeout_seconds = 2700
-
-[test.progressive-preview-recovery.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
-[[test.progressive-preview-recovery.check]]
-name = "native-schema"
-tier = "development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
-[[test.progressive-preview-recovery.check]]
-name = "native-seed"
-tier = "development"
-requires = ["native-schema"]
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
-[[test.progressive-preview-recovery.check]]
-name = "native-ag24"
-tier = "development"
-requires = ["native-seed","preview-ready"]
-timeout_seconds = 2100
-env={PROGRESSIVE_LIVE_SPEED_MPS="30",PROGRESSIVE_LIVE_ENGINE_DEPLOYMENT="progressive-engine"}
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","node","--import","tsx","src/verify-progressive-live.ts"]
-retained_artifacts = [{ name = "real-native-ag24", path = ".codex-artifacts/progressive-live-30", max_bytes = 10485760 }]
-[[test.progressive-preview-recovery.check]]
-name = "preview-origin"
-tier = "development"
-command = ["node","--test","scripts/dev/progressive-preview-origin.test.mjs","scripts/dev/prepare-progressive-tsconfig.test.mjs","scripts/dev/verify-progressive-web-delivery.test.mjs"]
-[[test.progressive-preview-recovery.check]]
-name = "preview-ready"
-tier = "development"
-requires = ["preview-origin"]
-command = ["node","scripts/dev/verify-progressive-preview-ready.mjs"]
-[[test.progressive-preview-recovery.check]]
-name = "fixture-import"
-tier = "development"
-requires = ["preview-ready","native-ag24"]
-timeout_seconds = 600
-env={PROGRESSIVE_PREVIEW_NATIVE_REPORT=".codex-artifacts/progressive-live-30/report.json"}
-command = ["node","--import","tsx","scripts/dev/restore-progressive-preview-fixture.mjs"]
-retained_artifacts = [{ name = "native-fixture-recovery", path = ".codex-artifacts/preview-fixture-recovery", max_bytes = 1048576 }]
-[[test.progressive-preview-recovery.check]]
-name = "restore-sync"
-tier = "development"
-after = ["fixture-import"]
-requires = ["preview-ready"]
-command = ["node","--import","tsx","scripts/dev/restore-progressive-preview-fixture.mjs","--restore-access-only"]
-[[test.progressive-preview-recovery.check]]
-name = "interactions"
-tier = "development"
-requires = ["fixture-import","restore-sync"]
-command = ["node","scripts/dev/verify-progressive-preview.mjs"]
-[[test.progressive-preview-recovery.check]]
-name = "comparison-interactions"
-tier = "development"
-requires = ["fixture-import","restore-sync"]
-command = ["node","scripts/dev/verify-progressive-comparison.mjs"]
-[[test.progressive-preview-recovery.check]]
-name = "real-cfd-evidence"
-tier = "development"
-requires = ["fixture-import","restore-sync"]
-command = ["node","scripts/dev/verify-progressive-cfd-preview.mjs"]
-[[test.progressive-preview-recovery.check]]
-name = "deferred-cfd-points"
-tier = "development"
-requires = ["fixture-import","restore-sync"]
-command = ["node","scripts/dev/verify-deferred-cfd-points.mjs"]
-[[test.progressive-preview-recovery.check]]
-name = "web-delivery-proof"
-tier = "development"
-requires = ["interactions","comparison-interactions","real-cfd-evidence","deferred-cfd-points"]
-command = ["node","scripts/dev/verify-progressive-web-delivery.mjs"]
-retained_artifacts = [{ name = "verified-web-route", path = ".codex-artifacts/progressive-web-delivery", max_bytes = 8388608 }]
-
+timeout_seconds=2700
+postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
+check=[
+{name="native-schema",tier="development",command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]},
+{name="native-seed",tier="development",requires=["native-schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]},
+{name="native-ag24",tier="development",requires=["native-seed","preview-ready"],timeout_seconds=2100,env={PROGRESSIVE_LIVE_SPEED_MPS="30",PROGRESSIVE_LIVE_ENGINE_DEPLOYMENT="progressive-engine"},command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","node","--import","tsx","src/verify-progressive-live.ts"],retained_artifacts=[{name="real-native-ag24",path=".codex-artifacts/progressive-live-30",max_bytes=10485760}]},
+{name="preview-origin",tier="development",command=["node","--test","scripts/dev/progressive-preview-origin.test.mjs","scripts/dev/prepare-progressive-tsconfig.test.mjs","scripts/dev/verify-progressive-web-delivery.test.mjs"]},
+{name="preview-ready",tier="development",requires=["preview-origin"],command=["node","scripts/dev/verify-progressive-preview-ready.mjs"]},
+{name="fixture-import",tier="development",requires=["preview-ready","native-ag24"],timeout_seconds=600,env={PROGRESSIVE_PREVIEW_NATIVE_REPORT=".codex-artifacts/progressive-live-30/report.json"},command=["node","--import","tsx","scripts/dev/restore-progressive-preview-fixture.mjs"],retained_artifacts=[{name="native-fixture-recovery",path=".codex-artifacts/preview-fixture-recovery",max_bytes=1048576}]},
+{name="restore-sync",tier="development",after=["fixture-import"],requires=["preview-ready"],command=["node","--import","tsx","scripts/dev/restore-progressive-preview-fixture.mjs","--restore-access-only"]},
+{name="interactions",tier="development",requires=["fixture-import","restore-sync"],command=["node","scripts/dev/verify-progressive-preview.mjs"]},
+{name="comparison-interactions",tier="development",requires=["fixture-import","restore-sync"],command=["node","scripts/dev/verify-progressive-comparison.mjs"]},
+{name="real-cfd-evidence",tier="development",requires=["fixture-import","restore-sync"],command=["node","scripts/dev/verify-progressive-cfd-preview.mjs"]},
+{name="deferred-cfd-points",tier="development",requires=["fixture-import","restore-sync"],command=["node","scripts/dev/verify-deferred-cfd-points.mjs"]},
+{name="web-delivery-proof",tier="development",requires=["interactions","comparison-interactions","real-cfd-evidence","deferred-cfd-points"],command=["node","scripts/dev/verify-progressive-web-delivery.mjs"],retained_artifacts=[{name="verified-web-route",path=".codex-artifacts/progressive-web-delivery",max_bytes=8388608}]},
+]
 [test.cfd-curve-display]
 timeout_seconds = 300
 
@@ -4420,140 +4238,36 @@ command = ["node","scripts/dev/package-fast-v2-report.mjs"]
 retained_artifacts = [{ name = "measured-benchmark-report", path = "scripts/dev/.codex-artifacts/fast-v2-report-20261105-v2", max_bytes = 8388608 }]
 
 [test.solver-throughput-recovery]
-timeout_seconds = 3600
-
-[test.solver-throughput-recovery.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
-[[test.solver-throughput-recovery.check]]
-name = "schema"
-tier = "development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
-[[test.solver-throughput-recovery.check]]
-name = "seed"
-tier = "development"
-requires = ["schema"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
-[[test.solver-throughput-recovery.check]]
-name = "terminal-ingestion"
-tier = "development"
-requires = ["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","recovers terminal remote material failure ingestion without publishing CFD"]
-[[test.solver-throughput-recovery.check]]
-name = "mixed-delivery"
-tier = "development"
-requires = ["terminal-ingestion"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","delivers an exact physical case beside a retained terminal material diagnostic"]
-[[test.solver-throughput-recovery.check]]
-name = "stage-progress"
-tier = "development"
-requires = ["schema"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-fast-v2-cohorts.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "report-selection"
-tier = "development"
-requires=["mixed-delivery","stage-progress","outbox-replay","admission-and-leases","progressive-orphans"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-delivery-selection.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "report-policy"
-tier = "development"
-requires = ["schema"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-remote-progress-policy.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "outbox-replay"
-tier = "development"
-requires = ["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","--no-file-parallelism","test/progressive-worker-outbox-replay.test.ts","test/progressive-stopped-storage.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "admission-and-leases"
-tier = "development"
-requires = ["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/ingest-lease.test.ts","test/progressive-remote-admission.test.ts","test/progressive-remote-admission-lock.test.ts","test/admission-predicate-transitions.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "progressive-orphans"
-tier = "development"
-requires = ["seed"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/worker-restart-orphan.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "retry-selection"
-tier = "development"
-requires=["mixed-delivery","stage-progress","report-selection","report-policy","outbox-replay","admission-and-leases","progressive-orphans"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","--no-file-parallelism","test/progressive-attempt-selection.test.ts","test/progressive-precise-attempt-selection.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "retry-recovery-integration"
-tier = "development"
-requires = ["retry-selection"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","recovers later terminal gaps through canonical admission after a saturated recovery prefix|bounded completion retry eligibility|reconciles a stranded terminal retry before normal admission"]
-[[test.solver-throughput-recovery.check]]
-name = "stopped-failure-storage"
-tier = "development"
-requires = ["retry-recovery-integration"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","retains exact stopped failed attempts without canonical publication"]
-[[test.solver-throughput-recovery.check]]
-name = "initial-fast-coverage"
-tier = "development"
-requires = ["stopped-failure-storage"]
-
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","prioritizes untouched initial fast|subsonic through precise priority|distributes initial coverage before additional angles"]
-[[test.solver-throughput-recovery.check]]
-name = "artifact-metadata-replay"
-tier = "development"
-requires = ["initial-fast-coverage"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/evidence-object-storage-ingest.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "artifact-locking"
-tier = "development"
-requires = ["artifact-metadata-replay"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-object-storage-migration.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "interrupted-package-custody"
-tier = "development"
-requires = ["schema"]
-timeout_seconds = 300
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-interrupted-packages.test.ts","--reporter=default"]
-[[test.solver-throughput-recovery.check]]
-name = "report-contracts"
-tier = "development"
-requires = ["artifact-locking"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-remote-report.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "physical-reservations"
-tier = "development"
-requires = ["report-contracts"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-promise-count-query.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "cumulative-evidence-reuse"
-tier = "development"
-requires = ["physical-reservations"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request|does not reserve remote CPU for an unstarted dispatch after its case lease expires"]
-[[test.solver-throughput-recovery.check]]
-name = "stored-media-recovery"
-tier = "development"
-requires = ["cumulative-evidence-reuse"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name = "quarantine-schema-recovery"
-tier="development"
-requires=["stored-media-recovery"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","--no-file-parallelism","test/evidence-orphan-quarantine.test.ts","test/evidence-incomplete-quarantine.test.ts"]
-[[test.solver-throughput-recovery.check]]
-name="preview-contracts"
-tier="development"
-command=["node","--test","scripts/dev/progressive-preview-origin.test.mjs","scripts/dev/prepare-progressive-tsconfig.test.mjs","scripts/dev/verify-progressive-web-delivery.test.mjs"]
-[[test.solver-throughput-recovery.check]]
-name="database-types"
-tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","typecheck"]
-[[test.solver-throughput-recovery.check]]
-name="sweeper-types"
-tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
-[[test.solver-throughput-recovery.check]]
-name="api-types"
-tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]
-
+timeout_seconds=3600
+postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
+check=[
+{name="schema",tier="development",command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]},
+{name="seed",tier="development",requires=["schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]},
+{name="terminal-ingestion",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","recovers terminal remote material failure ingestion without publishing CFD"]},
+{name="mixed-delivery",tier="development",requires=["terminal-ingestion"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","delivers an exact physical case beside a retained terminal material diagnostic"]},
+{name="stage-progress",tier="development",requires=["schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-fast-v2-cohorts.test.ts"]},
+{name="report-selection",tier="development",requires=["mixed-delivery","stage-progress","outbox-replay","admission-and-leases","progressive-orphans"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-delivery-selection.test.ts"]},
+{name="report-policy",tier="development",requires=["schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/progressive-remote-progress-policy.test.ts"]},
+{name="outbox-replay",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","--no-file-parallelism","test/progressive-worker-outbox-replay.test.ts","test/progressive-stopped-storage.test.ts"]},
+{name="admission-and-leases",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/ingest-lease.test.ts","test/progressive-remote-admission.test.ts","test/progressive-remote-admission-lock.test.ts","test/admission-predicate-transitions.test.ts"]},
+{name="progressive-orphans",tier="development",requires=["seed"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/worker-restart-orphan.test.ts"]},
+{name="retry-selection",tier="development",requires=["mixed-delivery","stage-progress","report-selection","report-policy","outbox-replay","admission-and-leases","progressive-orphans"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","--no-file-parallelism","test/progressive-attempt-selection.test.ts","test/progressive-precise-attempt-selection.test.ts"]},
+{name="retry-recovery-integration",tier="development",requires=["retry-selection"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","recovers later terminal gaps through canonical admission after a saturated recovery prefix|bounded completion retry eligibility|reconciles a stranded terminal retry before normal admission"]},
+{name="stopped-failure-storage",tier="development",requires=["retry-recovery-integration"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","retains exact stopped failed attempts without canonical publication"]},
+{name="initial-fast-coverage",tier="development",requires=["stopped-failure-storage"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","prioritizes untouched initial fast|subsonic through precise priority|distributes initial coverage before additional angles"]},
+{name="artifact-metadata-replay",tier="development",requires=["initial-fast-coverage"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/evidence-object-storage-ingest.test.ts"]},
+{name="artifact-locking",tier="development",requires=["artifact-metadata-replay"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-object-storage-migration.test.ts"]},
+{name="interrupted-package-custody",tier="development",requires=["schema"],timeout_seconds=300,command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/solver-evidence-interrupted-packages.test.ts","--reporter=default"]},
+{name="report-contracts",tier="development",requires=["artifact-locking"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-remote-report.test.ts"]},
+{name="physical-reservations",tier="development",requires=["report-contracts"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/progressive-promise-count-query.test.ts"]},
+{name="cumulative-evidence-reuse",tier="development",requires=["physical-reservations"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","progressive remote dispatch pins one exact request|does not reserve remote CPU for an unstarted dispatch after its case lease expires"]},
+{name="stored-media-recovery",tier="development",requires=["cumulative-evidence-reuse"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/media-repair.test.ts"]},
+{name="quarantine-schema-recovery",tier="development",requires=["stored-media-recovery"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","--no-file-parallelism","test/evidence-orphan-quarantine.test.ts","test/evidence-incomplete-quarantine.test.ts"]},
+{name="preview-contracts",tier="development",command=["node","--test","scripts/dev/progressive-preview-origin.test.mjs","scripts/dev/prepare-progressive-tsconfig.test.mjs","scripts/dev/verify-progressive-web-delivery.test.mjs"]},
+{name="database-types",tier="development",command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","typecheck"]},
+{name="sweeper-types",tier="development",command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]},
+{name="api-types",tier="development",command=["/usr/bin/corepack","pnpm","--filter","@aerodb/api","typecheck"]},
+]
 [test.artifact-metadata-replay]
 timeout_seconds=28800
 
@@ -4861,109 +4575,24 @@ retained_artifacts = [{ name = "placement-receipt", path = ".codex-artifacts/che
 
 # Test the integrated frozen snapshot.
 [test.ingestion-recovery-final]
-timeout_seconds = 28800
-
-[test.ingestion-recovery-final.postgres]
-image = "postgres:16-alpine"
-database = "aerodb"
-user = "aerodb"
-[[test.ingestion-recovery-final.check]]
-name = "workspace"
-tier = "development"
-timeout_seconds = 600
-command = ["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]
-[[test.ingestion-recovery-final.check]]
-name = "schema"
-tier = "development"
-timeout_seconds = 300
-requires = ["workspace"]
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
-[[test.ingestion-recovery-final.check]]
-name = "seed"
-tier = "development"
-timeout_seconds = 600
-requires = ["schema"]
-command = ["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]
-[[test.ingestion-recovery-final.check]]
-name = "workspace-types"
-tier = "development"
-timeout_seconds = 1200
-requires = ["workspace"]
-command = ["/usr/bin/corepack","pnpm","-r","typecheck"]
-[[test.ingestion-recovery-final.check]]
-name = "retention-test-types"
-tier = "development"
-timeout_seconds = 600
-requires = ["workspace"]
-command=["/bin/bash","scripts/dev/narrow-check.sh","retention-types"]
-[[test.ingestion-recovery-final.check]]
-name = "report-contracts"
-tier = "development"
-timeout_seconds = 300
-requires = ["workspace"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-remote-report.test.ts","test/progressive-remote-execution.test.ts"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
-[[test.ingestion-recovery-final.check]]
-name = "retention-contract"
-tier = "development"
-timeout_seconds = 300
-requires = ["schema"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-report-retention.test.ts","test/progressive-attempt-selection.test.ts","test/progressive-precise-attempt-selection.test.ts"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
-[[test.ingestion-recovery-final.check]]
-name = "report-progress-poll-services"
-tier = "development"
-timeout_seconds = 600
-requires = ["schema"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-report-service.test.ts","test/progressive-hub-progress-service.test.ts","test/progressive-remote-progress-lock.test.ts","test/progressive-remote-progress-policy.test.ts","test/progressive-remote-admission-lock.test.ts","test/progressive-service.test.ts","test/progressive-restart-retention.test.ts","test/service-lifecycle.test.ts"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
-[[test.ingestion-recovery-final.check]]
-name = "sweeper-retention"
-tier = "development"
-timeout_seconds = 900
-requires = ["schema"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/retention.test.ts"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
-[[test.ingestion-recovery-final.check]]
-name = "progress-selection-regressions"
-tier = "development"
-timeout_seconds = 300
-requires = ["schema"]
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-delivery-selection.test.ts","test/progressive-staging-selection.test.ts","test/progressive-publication-selection.test.ts"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
-[[test.ingestion-recovery-final.check]]
-name = "settlement-campaign-regressions"
-tier = "development"
-timeout_seconds = 1200
-requires = ["seed"]
-command=["/bin/bash","scripts/dev/narrow-check.sh","settlement-campaigns"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
-resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
-[[test.ingestion-recovery-final.check]]
-name = "campaign-lock-order-and-guards"
-tier = "development"
-timeout_seconds = 1200
-requires = ["seed"]
-command=["/bin/bash","scripts/dev/narrow-check.sh","campaign-lock-order-final"]
-diagnostic_sources=[{format="junit",path="report.xml"}]
-env={XFOILFOAM_PYTHON="/home/holyglory/XFoilFOAM/.venv/bin/python"}
-resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
-[[test.ingestion-recovery-final.check]]
-name = "old-source-lock-regressions"
-tier = "development"
-timeout_seconds = 600
-requires = ["seed"]
-command = ["/usr/bin/python3","packages/db/test-support/progressive-lock-order-baseline.py"]
-resources = [{ kind = "database", id = "ingestion-recovery-campaign-fixtures", access = "exclusive" }]
-retained_artifacts = [{ name = "old-source-lock-order", path = ".codex-artifacts/progressive-lock-order-baseline", max_bytes = 1048576 }]
-[[test.ingestion-recovery-final.check]]
-name = "maintenance-contracts"
-tier = "development"
-timeout_seconds = 1800
-command = ["/bin/bash","-c","exec /home/holyglory/XFoilFOAM/.venv/bin/python -m pytest tests/test_deploy_sweeper_state.py tests/test_deployment_env_preflight.py tests/test_deployment_source_promotion.py tests/test_deployment_storage_prune.py -q --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/maintenance.xml\""]
-env={PYTHONPATH="src:.",PYTHONDONTWRITEBYTECODE="1"}
-diagnostic_sources=[{format="junit",path="maintenance.xml"}]
-
+timeout_seconds=28800
+postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
+check=[
+{name="workspace",tier="development",timeout_seconds=600,command=["/usr/bin/corepack","pnpm","install","--frozen-lockfile","--ignore-scripts"]},
+{name="schema",tier="development",timeout_seconds=300,requires=["workspace"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]},
+{name="seed",tier="development",timeout_seconds=600,requires=["schema"],command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","seed"]},
+{name="workspace-types",tier="development",timeout_seconds=1200,requires=["workspace"],command=["/usr/bin/corepack","pnpm","-r","typecheck"]},
+{name="retention-test-types",tier="development",timeout_seconds=600,requires=["workspace"],command=["/bin/bash","scripts/dev/narrow-check.sh","retention-types"]},
+{name="report-contracts",tier="development",timeout_seconds=300,requires=["workspace"],command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-remote-report.test.ts","test/progressive-remote-execution.test.ts"],diagnostic_sources=[{format="junit",path="report.xml"}]},
+{name="retention-contract",tier="development",timeout_seconds=300,requires=["schema"],command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-report-retention.test.ts","test/progressive-attempt-selection.test.ts","test/progressive-precise-attempt-selection.test.ts"],diagnostic_sources=[{format="junit",path="report.xml"}]},
+{name="report-progress-poll-services",tier="development",timeout_seconds=600,requires=["schema"],command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-report-service.test.ts","test/progressive-hub-progress-service.test.ts","test/progressive-remote-progress-lock.test.ts","test/progressive-remote-progress-policy.test.ts","test/progressive-remote-admission-lock.test.ts","test/progressive-service.test.ts","test/progressive-restart-retention.test.ts","test/service-lifecycle.test.ts"],diagnostic_sources=[{format="junit",path="report.xml"}]},
+{name="sweeper-retention",tier="development",timeout_seconds=900,requires=["schema"],command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/retention.test.ts"],diagnostic_sources=[{format="junit",path="report.xml"}]},
+{name="progress-selection-regressions",tier="development",timeout_seconds=300,requires=["schema"],command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/progressive-delivery-selection.test.ts","test/progressive-staging-selection.test.ts","test/progressive-publication-selection.test.ts"],diagnostic_sources=[{format="junit",path="report.xml"}]},
+{name="settlement-campaign-regressions",tier="development",timeout_seconds=1200,requires=["seed"],command=["/bin/bash","scripts/dev/narrow-check.sh","settlement-campaigns"],diagnostic_sources=[{format="junit",path="report.xml"}],resources=[{kind="database",id="ingestion-recovery-campaign-fixtures",access="exclusive"}]},
+{name="campaign-lock-order-and-guards",tier="development",timeout_seconds=1200,requires=["seed"],command=["/bin/bash","scripts/dev/narrow-check.sh","campaign-lock-order-final"],diagnostic_sources=[{format="junit",path="report.xml"}],env={XFOILFOAM_PYTHON="/home/holyglory/XFoilFOAM/.venv/bin/python"},resources=[{kind="database",id="ingestion-recovery-campaign-fixtures",access="exclusive"}]},
+{name="old-source-lock-regressions",tier="development",timeout_seconds=600,requires=["seed"],command=["/usr/bin/python3","packages/db/test-support/progressive-lock-order-baseline.py"],resources=[{kind="database",id="ingestion-recovery-campaign-fixtures",access="exclusive"}],retained_artifacts=[{name="old-source-lock-order",path=".codex-artifacts/progressive-lock-order-baseline",max_bytes=1048576}]},
+{name="maintenance-contracts",tier="development",timeout_seconds=1800,command=["/bin/bash","-c","exec /home/holyglory/XFoilFOAM/.venv/bin/python -m pytest tests/test_deploy_sweeper_state.py tests/test_deployment_env_preflight.py tests/test_deployment_source_promotion.py tests/test_deployment_storage_prune.py -q --junitxml=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/maintenance.xml\""],env={PYTHONPATH="src:.",PYTHONDONTWRITEBYTECODE="1"},diagnostic_sources=[{format="junit",path="maintenance.xml"}]},
+]
 [test.march-checkpoint]
 timeout_seconds = 600
 env={PYTHONPATH=".",PYTHONDONTWRITEBYTECODE="1"}
