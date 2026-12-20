@@ -29,4 +29,3 @@ try {
 } finally {
   await sql.end();
 }
-
