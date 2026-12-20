@@ -153,6 +153,21 @@ export async function verifyProgressiveEvidenceReuse(
             FROM jsonb_array_elements_text(${JSON.stringify(entries.map((row) => row.sequence))}::jsonb) incoming(sequence)`);
           };
           await append(reports);
+          // Model a normalized hot original plus a newer compact/archived
+          // duplicate. Reuse must authenticate the hot row rather than open
+          // the newer cold member.
+          const archivedSource = reports[reports.length - 1]!;
+          const hotSource = reports[reports.length - 2]!;
+          const [payload] = await nested.execute(sql`SELECT public.store_progressive_report_result(report->'result') AS hash
+            FROM progressive_worker_reports report WHERE sim_job_id=${executionId}::uuid AND sequence=${archivedSource.sequence}`);
+          await nested.execute(sql`UPDATE progressive_worker_reports
+            SET result_payload_hash=${String(payload.hash)},
+              report=jsonb_set(report,'{result}',public.progressive_report_result_header(report->'result'),false),
+              archived_at=CASE WHEN sequence=${archivedSource.sequence} THEN clock_timestamp() ELSE NULL END
+            WHERE sim_job_id=${executionId}::uuid AND sequence IN (${hotSource.sequence},${archivedSource.sequence})`);
+          expect(
+            await existingProgressiveReportAttempts(scoped, repeated, envelope),
+          ).toEqual(before.map((row) => String(row.id)));
           let loadedRows = 0;
           const measured = new Proxy(scoped, {
             get(target, property, receiver) {
@@ -226,6 +241,7 @@ export async function verifyProgressiveEvidenceReuse(
             JSON.stringify({
               repeatedSourceReports: reports.length,
               loadedEvidenceRows: loadedRows,
+              hotEquivalentHistoricalSourceReused: true,
               conflictingAttemptRejected: true,
               distinctBindingBoundPreserved: true,
               stageReusedWithoutEngineCall: true,
