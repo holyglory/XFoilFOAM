@@ -6751,7 +6751,6 @@ def test_worker_retirement_vtk_seals_content_and_recovers_partial_unlink(worker_
 @pytest.mark.parametrize("worker_retirement_job", [{"vtk": True}], indirect=True)
 @pytest.mark.parametrize("fault", ["live-content", "detached-content", "takeover"])
 def test_worker_retirement_vtk_rechecks_sealed_bytes_and_owner(worker_retirement_job, monkeypatch, fault):
-    from contextlib import contextmanager
     from copy import deepcopy
     state = worker_retirement_job
     apply = {**state.packet, **state.call()["result"], "action": "apply"}
@@ -6790,11 +6789,24 @@ def test_worker_retirement_vtk_rechecks_sealed_bytes_and_owner(worker_retirement
                     return getattr(self.value, key)
                 def stat(self, **kwargs):
                     return st if self.value.path == str(path) else self.value.stat(**kwargs)
-            @contextmanager
-            def stable_metadata(directory):
-                with original_scan(directory) as entries:
-                    yield (Entry(entry) for entry in entries)
-            monkeypatch.setattr(os, "scandir", stable_metadata)
+            class StableMetadataScan:
+                # scandir is both an iterator and a context manager. Path.walk
+                # iterates the original object; other consumers use __enter__'s
+                # result. Preserve both contracts on Python 3.12 and 3.13.
+                def __init__(self, directory):
+                    self.entries = original_scan(directory)
+                def __iter__(self):
+                    return self
+                def __next__(self):
+                    return Entry(next(self.entries))
+                def __enter__(self):
+                    self.entries.__enter__()
+                    return self
+                def __exit__(self, *error):
+                    return self.entries.__exit__(*error)
+                def close(self):
+                    self.entries.close()
+            monkeypatch.setattr(os, "scandir", StableMetadataScan)
     before = _retention_snapshot(tree)
     assert "refused" in state.call(packet)
     assert _retention_snapshot(tree) == before
