@@ -11,10 +11,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
 import tarfile
 import tempfile
+import time
 import types
 
 PURPOSE = "raw-interrupted-hub-custody-ack-v1"
@@ -289,9 +291,9 @@ def inspect_pair(d, peers, request, captured):
 
 
 @contextmanager
-def native_review(d, package, servers, context, current, expected=None):
+def native_review(d, package, servers, context, current, expected=None, deadline=None):
     review = context["review"]
-    deadline = d.host.Deadline()
+    deadline = deadline or d.host.Deadline()
     with d.endpoint("source", package, servers, deadline) as source:
         opened = source.ask({"op": "open", "scope": review["scope"], "pins": review["pins"],
             "engineRequest": current[0]["engineRequest"], "stopProof": current[0]["stopProof"]})
@@ -304,8 +306,11 @@ def native_review(d, package, servers, context, current, expected=None):
         d.require(inventory["inventorySha256"] == review["inventorySha256"]
             and inventory["inventory"] == review["inventory"])
         yield opened
-        d.require(source.ask({"op": "check"}) == opened)
-        d.require(source.ask({"op": "finish"}) == {"released": True, "source": opened})
+        with d.phase("source-check", "integrity", deadline):
+            d.require(source.ask({"op": "check"}) == opened)
+        with d.phase("source-finalize", "ack-release-unconfirmed", deadline):
+            finished = source.ask({"op": "finish"})
+            d.require(finished == {"released": True, "source": opened} and finished["released"] is True)
 
 
 def document(d, context, verified, groups, bridge, current_reader, historical_reader, operator):
@@ -331,46 +336,86 @@ def document(d, context, verified, groups, bridge, current_reader, historical_re
         "operator": operator, "authorizesCleanup": False, "authorizesPublication": False, "authorizesReplay": False}
 
 
+def retry_pause(deadline):
+    # Interruptible by controller cancellation, never extends the original budget.
+    until = time.monotonic() + random.SystemRandom().uniform(0.1, 0.35)
+    while (remaining := until - time.monotonic()) > 0:
+        time.sleep(min(0.05, remaining, deadline.remaining()))
+    deadline.remaining()
+
+
 def acknowledgement_flow(d, current_package, servers, history, node_sources, context, terminal, operator, reviewed=None):
     package = {**current_package, "custody": True, "history": history}
     req = owner_request(d, context, terminal, servers["hub"]["instanceId"])
+    # One original absolute deadline, including verification and every retry.
+    deadline = d.host.Deadline()
     with ExitStack() as stack:
-        peers = [stack.enter_context(d.endpoint("owner-" + role, package, servers, d.host.Deadline())) for role in ("hz", "hub")]
+        peers = [stack.enter_context(d.endpoint("owner-" + role, package, servers, deadline)) for role in ("hz", "hub")]
         for role, peer in zip(("hz", "hub"), peers):
             with d.phase("historical-reader", "integrity"):
                 loaded = peer.ask({"op": "reader-load", "sources": node_sources[role]})
                 d.require(loaded["loaded"] is True and re.fullmatch(r"[a-f0-9]{64}", loaded["runtimeSha256"]))
         before = inspect_pair(d, peers, req, context["capture"]["ownerBefore"])
-        with native_review(d, package, servers, context, before["current"]) as source:
+        with native_review(d, package, servers, context, before["current"], deadline=deadline) as source:
             initial_source = source
         # All HZ native/deployment locks above are RELEASED during bulk GCS IO.
-        with d.endpoint("cloud", package, servers, d.host.Deadline()) as cloud:
+        with d.endpoint("cloud", package, servers, deadline) as cloud:
             verified = cloud.ask({"op": "ack-verify", "scope": req["scope"], "scopeSha256": req["scopeSha256"], "context": context})
-        after = inspect_pair(d, peers, req, verified["capture"]["ownerBefore"])
-        d.require(after == before)
-        bridge = peers[1].ask({"op": "owner-bridge", "groups": {"captured": verified["capture"]["ownerBefore"], **after},
-            "terminal": req["terminal"], "terminalSha256": req["terminalSha256"]})
-        doc = document(d, context, verified, after, bridge, reader(current_package, servers),
-            reader(history, context["historicalVersions"]), operator)
-        pin = sha_json(doc)
-        if reviewed is not None:
-            d.require(reviewed["kind"] == "raw-ack-review-v1" and reviewed["anchors"] == doc
-                and reviewed["acknowledgementSha256"] == pin)
-        with native_review(d, package, servers, context, after["current"], initial_source):
-            if reviewed is None:
-                return {"kind": "raw-ack-review-v1", "anchors": doc, "acknowledgementSha256": pin,
+        for attempt in range(5):
+            with d.phase("hub-ack", "deadline", deadline):
+                deadline.remaining()
+            after = inspect_pair(d, peers, req, verified["capture"]["ownerBefore"])
+            d.require(after == before)
+            message = {"op": "owner-bridge", "groups": {"captured": verified["capture"]["ownerBefore"], **after},
+                "terminal": req["terminal"], "terminalSha256": req["terminalSha256"]}
+            if reviewed is not None:
+                message["acknowledgementSha256"] = reviewed["acknowledgementSha256"]
+            response = peers[1].ask(message)  # Bulk transfer BEFORE native/HZ owner locks.
+            handle = None
+            if reviewed is not None:
+                d.require(type(response) is dict and set(response) == {"bridge", "terminalStage"}
+                    and type(response["terminalStage"]) is str and re.fullmatch(r"[a-f0-9]{64}", response["terminalStage"]))
+                bridge, handle = response["bridge"], response["terminalStage"]
+            else:
+                bridge = response
+            doc = document(d, context, verified, after, bridge, reader(current_package, servers),
+                reader(history, context["historicalVersions"]), operator)
+            pin = sha_json(doc)
+            if reviewed is not None:
+                d.require(reviewed["kind"] == "raw-ack-review-v1" and reviewed["anchors"] == doc
+                    and reviewed["acknowledgementSha256"] == pin)
+            retry = False
+            with native_review(d, package, servers, context, after["current"], initial_source, deadline):
+                if reviewed is None:
+                    return {"kind": "raw-ack-review-v1", "anchors": doc, "acknowledgementSha256": pin,
+                        "authorizesCleanup": False, "authorizesPublication": False, "authorizesReplay": False}
+                with d.phase("hub-ack", "not-eligible"):
+                    locked = peers[0].ask({"op": "lock", **req, "expected": after["current"][0]})
+                    try:
+                        d.require(locked == after["current"][0])
+                        result = peers[1].ask({"op": "ack-register", "anchors": doc,
+                            "acknowledgementSha256": pin, "terminalStage": handle})
+                        d.require(type(result) is dict)
+                        if result.get("kind") == "raw-ack-nowait-rolled-back-v1":
+                            d.require(set(result) == {"kind", "acknowledgementSha256", "terminalStageSha256"}
+                                and result["acknowledgementSha256"] == pin and result["terminalStageSha256"] == sha(handle.encode()))
+                            retry = True
+                        else:
+                            d.require(set(result) == {"id", "acknowledgementSha256", "anchors"}
+                                and type(result["id"]) is str and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", result["id"])
+                                and result["acknowledgementSha256"] == pin and result["anchors"] == doc)
+                    finally:
+                        with d.phase("owner-recheck", "ack-release-unconfirmed", deadline):
+                            release = peers[0].ask({"op": "release"})
+                            d.require(release == {"released": True} and release["released"] is True)
+            # Normal exit above positively checked and released native locks too.
+            if not retry:
+                return {"kind": "raw-hub-acknowledgement-v1", **result,
                     "authorizesCleanup": False, "authorizesPublication": False, "authorizesReplay": False}
-            with d.phase("hub-ack", "not-eligible"):
-                locked = peers[0].ask({"op": "lock", **req, "expected": after["current"][0]})
-                d.require(locked == after["current"][0])
-                try:
-                    result = peers[1].ask({"op": "ack-register", "anchors": doc, "acknowledgementSha256": pin,
-                        "terminal": req["terminal"]})
-                    d.require(result["acknowledgementSha256"] == pin and result["anchors"] == doc)
-                finally:
-                    d.require(peers[0].ask({"op": "release"}) == {"released": True})
-        return {"kind": "raw-hub-acknowledgement-v1", **result,
-            "authorizesCleanup": False, "authorizesPublication": False, "authorizesReplay": False}
+            if attempt == 4:
+                raise d.OperatorFailure("hub-ack", "ack-nowait-exhausted")
+            with d.phase("hub-ack", "deadline", deadline):
+                retry_pause(deadline)
 
 
 def main(d, argv):
