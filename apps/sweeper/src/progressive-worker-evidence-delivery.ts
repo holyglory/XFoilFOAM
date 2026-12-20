@@ -21,7 +21,7 @@ import {
 } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
-import { assertProgressiveWorkerEvidenceJob } from "./progressive-remote-jobs";
+import { assertProgressiveWorkerEvidenceJob, assertProgressiveWorkerReportSignature } from "./progressive-remote-jobs";
 import { progressiveDeliveryProbeSql, progressiveDeliverySelectionSql, workerEvidenceStorageColumns } from "./progressive-delivery-selection";
 import { recordInactiveStoppedPromise } from "./progressive-inactive-promise";
 import {
@@ -563,8 +563,9 @@ export async function progressiveWorkerEvidenceReference(
     throw new Error(
       "Progressive source requires a positive exact report sequence",
     );
-  const [source] = await db.execute(sql`
-    SELECT association.sequence, association.point_content_signature, report.content_signature, resolve_progressive_report(to_jsonb(report.*)) AS report
+  const selectReference = (includeReport = false) => db.execute(sql`
+    SELECT association.sequence, association.point_content_signature, report.content_signature
+      ${includeReport ? sql`, resolve_progressive_report(to_jsonb(report.*)) AS report` : sql``}
     FROM progressive_worker_evidence_attempts association
     JOIN progressive_worker_reports report ON report.sim_job_id = association.sim_job_id AND report.sequence = association.sequence
     JOIN result_attempts attempt ON attempt.id = association.result_attempt_id
@@ -576,17 +577,32 @@ export async function progressiveWorkerEvidenceReference(
       AND (${sequence === undefined} OR association.sequence = ${sequence ?? 0})
     ORDER BY CASE WHEN retained.sequence = association.sequence THEN 0 ELSE 1 END, association.sequence LIMIT 1
   `);
+  // Delivery prepares the body once and checks registration on both sides
+  // of each use. Ordinary reclaim has no delivery cache or prepared body.
+  const delivery = workerReportDeliverySignal() !== undefined;
+  const [source] = await selectReference(delivery);
   if (!source)
     throw new Error(
       "Progressive archive has no acknowledged exact report association",
     );
-  const report = await resolveStoredProgressiveReport(db, "worker", source, executionId);
-  await assertProgressiveWorkerEvidenceJob(db, {
-    simJobId: executionId,
-    engineJobId: executionId,
-    reportSequence: Number(source.sequence),
-    result: report.result!,
-  });
+  if (delivery) {
+    const report = await resolveStoredProgressiveReport(db, "worker", source, executionId);
+    await assertProgressiveWorkerEvidenceJob(db, {
+      simJobId: executionId, engineJobId: executionId,
+      reportSequence: Number(source.sequence), result: report.result!,
+    });
+  } else {
+    await assertProgressiveWorkerReportSignature(
+      db, executionId, Number(source.sequence), String(source.content_signature),
+    );
+  }
+  // A cold read can outlast an ownership change. Check the acknowledged
+  // attempt binding again without detoasting or downloading the payload.
+  const [current] = await selectReference();
+  if (!current || current.sequence !== source.sequence ||
+      current.content_signature !== source.content_signature ||
+      current.point_content_signature !== source.point_content_signature)
+    throw new Error("Progressive archive report association changed during verification");
   return {
     sequence: Number(source.sequence),
     reportContentSignature: String(source.content_signature),

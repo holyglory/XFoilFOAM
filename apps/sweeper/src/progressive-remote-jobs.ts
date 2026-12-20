@@ -112,15 +112,13 @@ export function progressiveRemoteExecutionSolverFamily(
   return configuredFamily;
 }
 
-export async function assertProgressiveWorkerEvidenceJob(
-  db: DB,
-  input: {
-    simJobId: string;
-    engineJobId: string;
-    result: JobResult;
-    reportSequence?: number;
-  },
-): Promise<boolean> {
+type WorkerEvidenceOwner = {
+  simJobId: string;
+  engineJobId: string;
+  reportSequence?: number;
+};
+
+async function readOwnedWorkerEvidence(db: DB, input: WorkerEvidenceOwner) {
   const [job] =
     await db.execute(sql`SELECT job.request_payload, job.engine_job_id, promise.id AS promise_id,
     promise.registered_solver_id AS owner_id, promise.source_base_url,
@@ -135,7 +133,7 @@ export async function assertProgressiveWorkerEvidenceJob(
   if (payload.remoteProgressiveExecution == null) {
     if (input.reportSequence !== undefined)
       throw new Error("Worker report cannot bind an ordinary solver job");
-    return false;
+    return null;
   }
   if (
     payload.remoteSolver !== true ||
@@ -176,12 +174,37 @@ export async function assertProgressiveWorkerEvidenceJob(
   const validated = validateProgressiveRemoteReport(await resolveStoredProgressiveReport(db, "worker", stored, input.simJobId), envelope);
   if (
     validated.contentSignature !== stored.content_signature ||
-    validated.report.result === null ||
-    canonicalAnalysisJson(validated.report.result) !==
-      canonicalAnalysisJson(input.result)
+    validated.report.sequence !== input.reportSequence ||
+    validated.report.result === null
   )
     throw new Error("Worker evidence does not match its stored report bytes");
+  return validated;
+}
+
+export async function assertProgressiveWorkerEvidenceJob(
+  db: DB,
+  input: WorkerEvidenceOwner & { result: JobResult },
+): Promise<boolean> {
+  const validated = await readOwnedWorkerEvidence(db, input);
+  if (!validated) return false;
+  if (canonicalAnalysisJson(validated.report.result) !== canonicalAnalysisJson(input.result))
+    throw new Error("Worker evidence does not match its stored report bytes");
   return true;
+}
+
+/** A receipt pins the complete report by signature. Load and validate that
+ * report once, without fetching a second copy to compare its result to itself. */
+export async function assertProgressiveWorkerReportSignature(
+  db: DB,
+  executionId: string,
+  sequence: number,
+  signature: string,
+) {
+  const validated = await readOwnedWorkerEvidence(db, {
+    simJobId: executionId, engineJobId: executionId, reportSequence: sequence,
+  });
+  if (!validated || validated.contentSignature !== signature)
+    throw new Error("Worker evidence report differs from the acknowledged signature");
 }
 
 export async function mirrorProgressiveRemoteJob(
