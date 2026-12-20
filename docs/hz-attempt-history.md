@@ -41,6 +41,23 @@ The command exits successfully only after four reads agree on the original Postg
 
 The bounded two-generation comparison follows an ordinary or storage-only acknowledgment for the exact local attempt, result, sequence and point. It requires a settled worker job, a closed scheduling promise, a locally archived final report with verified stop evidence and a mapped hub original. The archive-only operator handles genuine worker originals with no mapped hub result. Each check accepts one attempt of at most 256 KiB of PostgreSQL text. A bundle may contain up to 128 members, 16 MiB packed and 32 MiB decoded, with at most 4 MiB per reconstructed report. An unsupported, absent or conflicting source fails the check.
 
+Controller RPC failures carry a bounded `rpc` diagnostic: fixed endpoint role
+and operation, send/read/response stage, numeric child exit code, signal category,
+spawn-failure flag, reused-channel flag, acknowledged read-session flag, completed
+message count, and elapsed/session-age/idle milliseconds. It contains no host,
+path, identifier, request/reply, exception text, environment, stderr or credential.
+Recognized framed errors retain their category even if their helper then exits.
+
+For an allowlisted read on an acknowledged reused read-only channel, code-zero
+EOF is reported as `attempt_read_session_closed/transport`, with `retryable:false`.
+The existing wire permits 30-second idle, 120-second lifetime and 64-message
+session closure, but sends no affirmative expiry reason. Timing and exit zero
+cannot distinguish expiry from an unexpected clean exit; this release therefore
+adds no automatic fresh-channel retry. Fresh/one-shot channels, writes, denial,
+malformed replies and nonzero crashes cannot acquire expiry authority. Existing
+typed contention, transfer/deployment fences and established transport retry
+rules remain in effect. No remote endpoint or read/scientific limit changes.
+
 To measure one page of the full attempt table after the field-audit fix is deployed, run the existing storage audit on HZ. It returns grouped PostgreSQL field byte counts, inspected and skipped rows, and a continuation ID. Follow its continuation with `--after UUID` for the next page.
 
 ```sh

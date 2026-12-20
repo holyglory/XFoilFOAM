@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { HistoryOperationError, SETTLED_REPORT_SIZE_LIMIT } from "@aerodb/core/point-history-protocol";
-import { HistorySshEndpoint } from "./hz-point-history-relay";
+import { HistorySshEndpoint, historyRpcFailureFields } from "./hz-point-history-relay";
 import { atomicJson, lockDirectory } from "./hz-point-history-relay-service";
 import { ZERO_ID, exactId } from "./hz-attempt-custody";
 import { migrateHzAttempt, MAX_ATTEMPT_OWNER_TRIES, type HzAttemptOwnerRetry, type AttemptRelay } from "./hz-attempt-migration";
@@ -109,12 +109,12 @@ export async function hzAttemptStorage(
     if (!write && isAttemptRead(role, request.operation)) {
       let session = sessions.get(role);
       if (!session) {
-        session = new AttemptReadSession(role, () => new HistorySshEndpoint(host, box, entry));
+        session = new AttemptReadSession(role, () => new HistorySshEndpoint(host, box, entry, false, role));
         sessions.set(role, session);
       }
       return session.ask(request);
     }
-    const ssh = new HistorySshEndpoint(host, box, entry, write);
+    const ssh = new HistorySshEndpoint(host, box, entry, write, role);
     try {
       return await ssh.ask(request);
     } finally {
@@ -162,6 +162,7 @@ export async function hzAttemptStorage(
             operation: e.operation,
             category: e.category,
             retryable: true,
+            ...historyRpcFailureFields(e),
           });
         await delay(wait, undefined, { signal: control.signal });
         wait = Math.min(30000, wait * 2);
@@ -364,7 +365,7 @@ export async function hzAttemptStorage(
           const durable = observed ??
             (await relay.worker({ operation: "pending", attemptId: id })).find((r: { id: string }) => r.id === id);
           if (!durable) throw error;
-          report({ pendingReadback: id, event: durable.event, operation: error.operation });
+          report({ pendingReadback: id, event: durable.event, operation: error.operation, ...historyRpcFailureFields(error) });
           nextPendingCheck = Date.now() + 60_000;
           return { pendingReadback: true as const };
         }
@@ -559,6 +560,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
               operation: e.operation,
               category: e.category,
               retryable: e.retryable,
+              ...historyRpcFailureFields(e),
             }
           : {
               operation: "hz_attempt_operator",

@@ -6,6 +6,8 @@ import {
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { isAttemptRead, type AttemptReadRole } from "./hz-attempt-read-session";
 import {
   HistoryMessages,
   boundedPacked,
@@ -63,12 +65,59 @@ export function validateRelayOptions(value: HZRelayOptions) {
     throw new HistoryOperationError("options", "input");
 }
 export const HZ_ORIGINAL_VERSION_READ = Symbol("hzOriginalVersionRead");
+const RPC_OPERATIONS = new Set([
+  "hello", "bound", "one", "page", "pending", "status", "prepare", "catalog", "science",
+  "canonical-candidates", "registered-state", "read", "read-canonical-source", "api", "canonical-read",
+  "put", "stage", "replay", "commit", "confirm", "restore", "canonical-bind", "canonical-confirm",
+  "canonical-restore", "inventory", "mapping", "objects", "register", "snapshot", "recheck",
+  "transfer_fence", "scan", "store", "apply", "close",
+]);
+const safeOperation = (value: unknown) => typeof value === "string" && RPC_OPERATIONS.has(value) ? value : "other";
+const safeFailureOperation = (value: string) => [
+  "ssh", "ssh_target", "response", "read", "send", "message", "deploy_lock", "container_restart",
+  "remote_helper", "attempt_read_session_closed", "worker", "hub_history", "api_history_read",
+  "worker_transfer_paused", "attempt_read_scope", "attempt_replay_ingest_active", SETTLED_REPORT_SIZE_LIMIT,
+].includes(value) || /^(worker|attempt|original)_(hello|status|scan|bound|one|page|pending|prepare|apply|stage|replay|commit|confirm|restore|science|catalog|inventory|register|registration|owner)(_(lock_timeout|serialization|deadlock))?$/.test(value)
+  || /^hub_history_(put|read)_transport$/.test(value) ? value : "remote_response";
+const boundedCounter = (value: number) => Math.min(2147483647, Math.max(0, Math.floor(value)));
+const SIGNALS = new Set(["SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL",
+  "SIGSEGV", "SIGPIPE", "SIGTERM", "SIGXCPU", "SIGXFSZ", "SIGSYS"]);
+export interface HistoryRpcDiagnostic {
+  version: 1;
+  role: AttemptReadRole | "other";
+  operation: string;
+  stage: "send" | "read" | "response";
+  exitCode: number | null;
+  signal: string | null;
+  spawnFailed: boolean;
+  reused: boolean;
+  readSessionAcknowledged: boolean;
+  completedMessages: number;
+  sessionAgeMs: number;
+  idleMs: number | null;
+  elapsedMs: number;
+}
+/** Local controller metadata only. Never retain the exception, request, child
+ * command, host, identifier, stderr or provider response in the failure. */
+export class HistoryRpcFailure extends HistoryOperationError {
+  constructor(failure: HistoryOperationError, readonly rpc: Readonly<HistoryRpcDiagnostic>) {
+    super(safeFailureOperation(failure.operation), failure.category, failure.retryable);
+  }
+}
+export function historyRpcFailureFields(error: unknown) {
+  return error instanceof HistoryRpcFailure ? { rpc: error.rpc } : {};
+}
 export class HistorySshEndpoint {
   private child: ChildProcessWithoutNullStreams;
   private wire: HistoryMessages;
   private stderr = "";
   continuesAttemptReadSession = false;
   private ended: Promise<unknown>;
+  private readonly openedAt = performance.now();
+  private lastReplyAt?: number;
+  private completedMessages = 0;
+  private readSessionAcknowledged = false;
+  private spawnFailed = false;
   constructor(
     host: string,
     container: string,
@@ -76,7 +125,8 @@ export class HistorySshEndpoint {
       | string
       | typeof LEGACY_HZ_FENCE_PROBE
       | typeof HZ_ORIGINAL_VERSION_READ,
-    write = false,
+    private readonly write = false,
+    private readonly diagnosticRole: AttemptReadRole | "other" = "other",
   ) {
     if (
       !HOST.test(host) ||
@@ -124,6 +174,7 @@ export class HistorySshEndpoint {
       { stdio: ["pipe", "pipe", "pipe"] },
     );
     this.child.on("error", () => {
+      this.spawnFailed = true;
       this.child.stdout.destroy();
     });
     this.ended = once(this.child, "close").catch(() => undefined);
@@ -137,14 +188,28 @@ export class HistorySshEndpoint {
   }
   async ask(request: Record<string, unknown>, timeout = 180000) {
     const id = randomUUID();
+    const started = performance.now(),
+      idle = this.lastReplyAt === undefined ? null : boundedCounter(started - this.lastReplyAt),
+      reused = this.completedMessages > 0,
+      acknowledged = this.readSessionAcknowledged;
+    let stage: HistoryRpcDiagnostic["stage"] = "send";
     try {
       await this.wire.send({ ...request, id });
+      stage = "read";
       const response = await this.wire.read(timeout);
-      if (response.id !== id)
+      stage = "response";
+      if (!response || typeof response !== "object" || Array.isArray(response) || response.id !== id
+        || Object.hasOwn(response, "error") === Object.hasOwn(response, "result")
+        || (Object.hasOwn(response, "attemptReadSession") &&
+          (typeof request.attemptReadSession !== "string" || response.attemptReadSession !== request.attemptReadSession)))
         throw new HistoryOperationError("response", "integrity");
       this.continuesAttemptReadSession = typeof request.attemptReadSession === "string" &&
         response.attemptReadSession === request.attemptReadSession;
       if (response.error) {
+        if (typeof response.error !== "object" || Array.isArray(response.error)
+          || typeof response.error.operation !== "string" || typeof response.error.retryable !== "boolean"
+          || !["input", "transport", "denied", "integrity"].includes(response.error.category))
+          throw new HistoryOperationError("response", "integrity");
         const category = response.error.category;
         const operation = String(response.error.operation ?? "worker");
         if (category === "input" && operation === SETTLED_REPORT_SIZE_LIMIT && response.error.retryable === false)
@@ -174,41 +239,65 @@ export class HistorySshEndpoint {
       }
       if (!Object.hasOwn(response, "result"))
         throw new HistoryOperationError("response", "integrity");
+      this.completedMessages = boundedCounter(this.completedMessages + 1);
+      this.lastReplyAt = performance.now();
+      this.readSessionAcknowledged = this.continuesAttemptReadSession;
       return response.result;
     } catch (error) {
+      let failure: HistoryOperationError;
       if (
         error instanceof HistoryOperationError &&
-        error.category !== "transport"
+        (error.category !== "transport" || stage === "response")
       )
-        throw error;
-      // EPIPE on the first write can precede stdout EOF, the exit status
-      // and stderr. Allow the child close event to deliver its sanitized cause.
-      await Promise.race([
-        this.ended,
-        new Promise<void>((resolve) => setTimeout(resolve, 250)),
-      ]);
-      if (this.child.exitCode === 75)
-        throw new HistoryOperationError("deploy_lock", "deployment_busy", true);
-      if (
-        /permission denied|host key verification|identification has changed|authentication failed/i.test(
-          this.stderr,
+        failure = error;
+      else {
+        // EPIPE on the first write can precede stdout EOF, the exit status
+        // and stderr. Allow the child close event to deliver its sanitized cause.
+        await Promise.race([
+          this.ended,
+          new Promise<void>((resolve) => setTimeout(resolve, 250)),
+        ]);
+        if (this.child.exitCode === 75)
+          failure = new HistoryOperationError("deploy_lock", "deployment_busy", true);
+        else if (
+          /permission denied|host key verification|identification has changed|authentication failed/i.test(
+            this.stderr,
+          )
         )
-      )
-        throw new HistoryOperationError("ssh", "denied");
-      if (
-        this.child.exitCode === 1 &&
-        /(?:container [a-z0-9_.-]{1,128} is (?:not running|restarting)|cannot exec in a stopped container)/i.test(
-          this.stderr,
+          failure = new HistoryOperationError("ssh", "denied");
+        else if (
+          this.child.exitCode === 1 &&
+          /(?:container [a-z0-9_.-]{1,128} is (?:not running|restarting)|cannot exec in a stopped container)/i.test(
+            this.stderr,
+          )
         )
-      )
-        throw new HistoryOperationError("container_restart", "transport", true);
-      if (
-        this.child.exitCode !== null &&
-        this.child.exitCode !== 255 &&
-        ![137, 143].includes(this.child.exitCode)
-      )
-        throw new HistoryOperationError("remote_helper", "input");
-      throw new HistoryOperationError("ssh", "transport", true);
+          failure = new HistoryOperationError("container_restart", "transport", true);
+        else if (!this.write && this.child.exitCode === 0 && reused && acknowledged &&
+          this.diagnosticRole !== "other" && request.attemptReadSession === this.diagnosticRole &&
+          isAttemptRead(this.diagnosticRole, request.operation)) {
+          // The current protocol sends no affirmative expiry reason. A clean
+          // reused peer EOF is transport closure, not invalid input, but neither
+          // timing nor code zero proves normal expiry. Keep this non-retryable.
+          failure = new HistoryOperationError("attempt_read_session_closed", "transport");
+        }
+        else if (
+          this.child.exitCode !== null &&
+          this.child.exitCode !== 255 &&
+          ![137, 143].includes(this.child.exitCode)
+        )
+          failure = new HistoryOperationError("remote_helper", "input");
+        else failure = new HistoryOperationError("ssh", "transport", true);
+      }
+      const signal = this.child.signalCode;
+      throw new HistoryRpcFailure(failure, Object.freeze({
+        version: 1, role: ["worker", "hub", "api"].includes(this.diagnosticRole) ? this.diagnosticRole : "other",
+        operation: safeOperation(request.operation), stage,
+        exitCode: Number.isInteger(this.child.exitCode) ? this.child.exitCode : null,
+        signal: signal === null ? null : SIGNALS.has(signal) ? signal : "other",
+        spawnFailed: this.spawnFailed, reused, readSessionAcknowledged: acknowledged,
+        completedMessages: this.completedMessages, sessionAgeMs: boundedCounter(started - this.openedAt),
+        idleMs: idle, elapsedMs: boundedCounter(performance.now() - started),
+      }));
     }
   }
   async close() {
