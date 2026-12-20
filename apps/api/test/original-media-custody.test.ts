@@ -2833,11 +2833,13 @@ it("uploads and freshly verifies through the real worker client using only its e
 }, 120_000);
 
 it.each([
-  { regime: "urans" as const, mixed: false, missingSelected: false },
-  { regime: "rans" as const, mixed: true, missingSelected: false },
-  { regime: "urans" as const, mixed: false, missingSelected: true },
-  { regime: "rans" as const, mixed: false, missingSelected: true },
-])("preserves independent originals and selected generations for $regime retirement (mixed=$mixed, missing=$missingSelected)", async ({ regime, mixed, missingSelected }) => {
+  { regime: "urans" as const, mixed: false, missingSelected: false, missingFirst: false },
+  { regime: "rans" as const, mixed: true, missingSelected: false, missingFirst: false },
+  { regime: "urans" as const, mixed: false, missingSelected: true, missingFirst: false },
+  { regime: "rans" as const, mixed: false, missingSelected: true, missingFirst: false },
+  { regime: "urans" as const, mixed: false, missingSelected: true, missingFirst: true },
+  { regime: "rans" as const, mixed: false, missingSelected: true, missingFirst: true },
+])("preserves independent originals and selected generations for $regime retirement (mixed=$mixed, missing=$missingSelected) first missing=$missingFirst", async ({ regime, mixed, missingSelected, missingFirst }) => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(client, "remote", async f => {
     const x = await fixture(f, true);
@@ -2866,11 +2868,18 @@ it.each([
     const replayCounter = { count: 0 };
     try {
       await configureWorker(x, registered);
+      // released() probes the first UUID before scientific replay. Withhold
+      // by the worker's actual order, independently of fixture insertion order.
+      const ordered = await x.db.execute(sql`SELECT id FROM result_media
+        WHERE result_attempt_id=${registered[0]!.remoteAttemptId}::uuid ORDER BY id`);
+      expect(ordered).toHaveLength(8);
+      const withheld = missingSelected ? ordered.at(missingFirst ? 0 : -1)!.id : undefined;
+      if (missingSelected) expect(selected.some(s => s.mediaId === withheld)).toBe(true);
       for (const [index, source] of registered.entries()) {
         const bytes = mixed && index < 4 ? nativeBytes[index]! : x.originals.bytes[index]!;
         await mkdir(dirname(join(root, source.path)), { recursive: true });
         await writeFile(join(root, source.path), bytes);
-        if (!missingSelected || index !== registered.length - 1) {
+        if (source.mediaId !== withheld) {
           const response = await x.put(source, bytes);
           expect(response.status).toBe(200);
           acknowledgements.push(await response.json() as OriginalMediaCustodyReceipt);
@@ -2887,10 +2896,15 @@ it.each([
       await mkdir(dirname(join(root, oldPath)), { recursive: true });
       await writeFile(join(root, oldPath), oldBytes);
       const nativeFetch = globalThis.fetch;
-      let puts = 0;
+      let puts = 0, challenges = 0;
+      const probes: { url: string; status: number }[] = [];
       workerHttp(async (input, init) => {
         if (init?.method === "PUT") puts++;
-        return nativeFetch(input, init);
+        const url = String(input);
+        if (originalMediaRequestKind(url) === "verify") challenges++;
+        const response = await nativeFetch(input, init);
+        if (originalMediaRequestKind(url) === "receipt") probes.push({ url, status: response.status });
+        return response;
       });
       await verifyRetirementMediaConsumer(x.db, registered[0]!, root, () => {}, {
         sources: natives, selectedSources: selected, regime,
@@ -2898,23 +2912,35 @@ it.each([
         extraFiles: [{ path: oldPath.slice(("jobs/" + f.executionId + "/").length),
           sha256: sha(oldBytes), byteSize: oldBytes.length }],
         async exercise(run, plan, ordinary, capture) {
+          const withReplays = async <T>(expected: number, operation: () => Promise<T>) => {
+            const start = replayCounter.count;
+            const result = await operation();
+            expect(replayCounter.count - start).toBe(expected);
+            return result;
+          };
           const saved = async () => (await x.db.execute(sql`SELECT strip_report FROM sim_jobs
             WHERE id=${f.executionId}::uuid`))[0]!.strip_report as any;
           const rows = async () => await x.db.execute(sql`SELECT to_jsonb(m) AS row FROM result_media m
             WHERE result_attempt_id=${registered[0]!.remoteAttemptId}::uuid ORDER BY id`);
           const before = await rows();
-          await expect(run("preview")).rejects.toThrow(/409/);
+          await withReplays(missingFirst ? 0 : 1, () => expect(run("preview")).rejects.toThrow(/409/));
+          expect(probes[0]).toEqual({
+            url: x.url(registered.find(s => s.mediaId === ordered[0]!.id)!) + "/upload/receipt",
+            status: missingFirst ? 409 : 200,
+          });
+          if (missingFirst) expect(probes).toHaveLength(1);
           expect(puts).toBe(0);
-          if (!missingSelected) expect(replayCounter.count).toBe(1);
+          expect(challenges).toBe(0);
+          expect((await saved()).workerRetirement).toBeUndefined();
           const last = plan.mediaFiles.find(file => file.path === natives.at(-1)!.path.slice(("jobs/" + f.executionId + "/").length))!;
           const originalHash = last.sha256;
           last.sha256 = sha("unrelated native bytes");
-          await expect(run("apply")).rejects.toThrow(/SHA-256|native|Native/);
+          await withReplays(1, () => expect(run("apply")).rejects.toThrow(/SHA-256|native|Native/));
           last.sha256 = originalHash;
           expect(puts).toBe(0);
           expect((await saved()).workerRetirement).toBeUndefined();
           await x.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${randomUUID()}::uuid WHERE id=1`);
-          await expect(run("apply")).rejects.toThrow();
+          await withReplays(0, () => expect(run("apply")).rejects.toThrow(/No settled worker retirement authority/));
           await x.db.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${registered[0]!.solverId}::uuid WHERE id=1`);
           expect(puts).toBe(0);
           expect(await rows()).toEqual(before);
@@ -2922,17 +2948,18 @@ it.each([
           if (missingSelected) {
             // One selected rendition plus eight native originals share one
             // eight-file turn, with no intent or challenge for the missing tail.
-            await expect(run("apply")).rejects.toThrow(/transfer budget/);
+            await withReplays(1, () => expect(run("apply")).rejects.toThrow(/transfer budget/));
             expect(puts).toBe(8);
-            expect(replayCounter.count).toBe(3);
+            expect(challenges).toBe(0);
             expect((await saved()).workerRetirement).toBeUndefined();
             for (const original of natives)
               await expect(readFile(join(root, original.path))).resolves.toBeDefined();
           }
-          await withResultMediaAnalyzeFence(x.db, () =>
+          await withReplays(1, () => withResultMediaAnalyzeFence(x.db, () =>
             expect(run("apply")).rejects.toThrow(/Original media proof refused/),
-          );
-          if (!missingSelected) expect(replayCounter.count).toBe(3);
+          ));
+          expect(puts).toBe(selected.length + Number(missingSelected));
+          expect(challenges).toBe(8 + selected.length);
           const authorized = (await saved()).workerRetirement;
           expect(authorized.state).toBe("authorized");
           expect(authorized.originalMedia).toHaveLength(8);
@@ -2946,13 +2973,13 @@ it.each([
             const object = x.cloud.objects.get(receipt.object.objectKey)!;
             const generation = object.metadata.generation;
             object.metadata.generation = "9007199254740993999";
-            await expect(run("recover", authorized.plan)).rejects.toThrow();
+            await withReplays(0, () => expect(run("recover", authorized.plan)).rejects.toThrow());
             expect((await saved()).workerRetirement).toEqual(authorized);
             object.metadata.generation = generation;
           }
           expect(puts).toBe(copied);
           await rm(join(root, "retirement-fail-apply"));
-          expect((await run("apply", authorized.plan)).status).toBe("removed");
+          expect((await withReplays(1, () => run("apply", authorized.plan))).status).toBe("removed");
           expect(await rows()).toEqual(before);
           const packet = JSON.parse((await readFile(capture, "utf8")).trim().split("\n").at(-1)!);
           expect(packet.originalMedia.map((proof: any) => proof.receipt.source.mediaId).sort())
