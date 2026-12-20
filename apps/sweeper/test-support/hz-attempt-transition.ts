@@ -671,6 +671,10 @@ export async function verifyHzAttemptTransition(
       expect((await candidate()).limiter).not.toBeNull();
       await shortProofPolicy(true,true);
       expect((await candidate()).limiter).toBeNull();
+      if (tinyDelivery === "received") {
+        const { exerciseNativeReportRepair } = await import("./hz-native-report-repair");
+        await exerciseNativeReportRepair(db, fixture.namespace, id, fullReport);
+      }
       if (tinyDelivery === "failed") {
         await db.execute(sql`UPDATE progressive_worker_delivery_failures SET state='retry' WHERE result_attempt_id=${id}::uuid`);
         expect((await candidate()).limiter).not.toBeNull();
