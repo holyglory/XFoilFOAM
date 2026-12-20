@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { drizzle } from "drizzle-orm/postgres-js";
+import { PostgresJsSession } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { createClient } from "./client";
 import { prepareMigrationSession } from "./migration-session";
@@ -60,7 +60,13 @@ try {
       );
       // PgDialect.migrate takes a schema-free session. Wrap the same single-connection
       // pool so the prefix inherits the connection settings prepared above.
-      await new PgDialect().migrate(through0198, drizzle(sql)._.session, config);
+      const dialect = new PgDialect();
+      const session = new PostgresJsSession<
+        typeof sql,
+        Record<string, never>,
+        Record<string, never>
+      >(sql, dialect, undefined);
+      await dialect.migrate(through0198, session, config);
     }
     await prepareSolverEvidenceOwnerIndexes(sql);
     await prepareReportPayloadReferenceIndexes(sql);
