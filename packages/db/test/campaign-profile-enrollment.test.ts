@@ -12292,8 +12292,10 @@ describe("bounded progressive numerical recovery", () => {
     }
     expect(await settleProgressiveRemoteJob(db, executionId)).toMatchObject({ kind: "settled" });
     expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${executionId}::uuid`)).toEqual([]);
-    expect(await db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts WHERE sim_job_id=${executionId}::uuid`))
-      .toEqual(envelope.scope.units.map(unit => ({ active_seconds: attempted.some(row => row.unitId===unit.unitId) ? activeSeconds : 0 })));
+    expect(await db.execute(sql`SELECT unit_id,active_seconds FROM progressive_cfd_attempts
+      WHERE sim_job_id=${executionId}::uuid ORDER BY unit_id`))
+      .toEqual([...envelope.scope.units].sort((a,b)=>a.unitId.localeCompare(b.unitId)).map(unit => ({
+        unit_id:unit.unitId,active_seconds: attempted.some(row => row.unitId===unit.unitId) ? activeSeconds : 0 })));
     return { earlier, final, receipts };
   }
 
@@ -13288,7 +13290,8 @@ describe("bounded progressive numerical recovery", () => {
   it("caps repeated never-started submissions through the HUB operator with archived remote-only signed original-sweep reports", async () => {
     const { exhaustedClaimsArchiveObjects } = await import("../../../apps/sweeper/test/fast-exhausted-claims-archive-fixture");
     const { settleFastExhaustedClaimsFromHub } = await import("../../../apps/sweeper/src/fast-exhausted-claims-operator");
-    const { parseFastExhaustedClaimsCli } = await import("../../../apps/sweeper/src/settle-progressive-fast-exhausted-claims-cli");
+    const { parseFastExhaustedClaimsCli,fastExhaustedClaimsCliFailure } = await import("../../../apps/sweeper/src/settle-progressive-fast-exhausted-claims-cli");
+    const { FastExhaustedClaimsBusy,FAST_EXHAUSTED_CLAIMS_ADMISSION_RETRY_MS } = await import("../src/progressive-fast-exhausted-claims");
     const { installProgressiveReportArchiveReader } = await import("../src/progressive-report-reader");
     await withExhaustedClaims("remote_sweep",async (fixture,jobs) => {
       const cloud=exhaustedClaimsArchiveObjects();
@@ -13304,11 +13307,102 @@ describe("bounded progressive numerical recovery", () => {
       expect(await db.execute(sql`SELECT id FROM result_attempts WHERE sim_job_id=${fixture.composed.jobId}::uuid`)).toEqual([]);
       installProgressiveReportArchiveReader(null);
       await expect(settleProgressiveFastExhaustedClaims(db,chosen)).rejects.toThrow("reader is not installed");
-      const preview=await settleFastExhaustedClaimsFromHub(db,chosen,options);
+      const readStart=cloud.reads.length;
+      let preview=await settleFastExhaustedClaimsFromHub(db,chosen,options);
+      const preparedReads=cloud.reads.length-readStart;
       expect(preview).toMatchObject({eligible:2,transitioned:0,scopeSignature:expect.stringMatching(/^[a-f0-9]{64}$/)});
       expect(await units()).toEqual(before);
       expect(cloud.reads.length).toBeGreaterThan(0);
-      const apply=parseFastExhaustedClaimsCli([...args,"--apply",preview.scopeSignature!,...ids]);
+      let apply=parseFastExhaustedClaimsCli([...args,"--apply",preview.scopeSignature!,...ids]);
+      // Campaign presentation metadata is not authority. The explicit current
+      // plan/status and the exact work/generation/target tuples still are.
+      await db.execute(sql`UPDATE sim_campaigns SET name=name||' reviewed metadata' WHERE id=${fixture.campaignId}::uuid`);
+      expect((await settleFastExhaustedClaimsFromHub(db,chosen,options)).scopeSignature).toBe(preview.scopeSignature);
+      const retained=() => db.execute(sql`SELECT to_jsonb(history) AS history,to_jsonb(plan) AS plan,to_jsonb(claim) AS claim
+        FROM progressive_cfd_attempts history LEFT JOIN progressive_cfd_recovery_claims claim ON claim.attempt_token=history.token
+        LEFT JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id
+        WHERE history.sim_job_id IN (${sql.join(jobs.map(id=>sql`${id}::uuid`),sql`,`)}) ORDER BY history.token`);
+      const immutable=await retained();
+      const holder=await client.sql.reserve();let held=false;
+      const lock=async()=>{await holder`BEGIN`;held=true;await holder`SELECT pg_advisory_xact_lock(hashtextextended('progressive-cfd-admission',0))`;};
+      const release=async()=>{if(held){await holder`ROLLBACK`;held=false;}};
+      const failed:{xid:string;statements:string[];at:number}[]=[];
+      let onBusy: (()=>Promise<void>) | undefined;
+      const observed=new Proxy(db,{get(target,key){
+        if(key!=="transaction")return Reflect.get(target,key);
+        return (action:(tx:DB)=>Promise<unknown>)=>target.transaction(async raw=>{
+          const tx=raw as unknown as DB,statements:string[]=[];
+          const wrapped=new Proxy(tx,{get(connection,key){
+            if(key!=="execute")return Reflect.get(connection,key);
+            return async (query:Parameters<DB["execute"]>[0])=>{
+              const text=typeof query==="string" ? query : new PgDialect().sqlToQuery(query.getSQL()).sql;statements.push(text);
+              const result=await connection.execute(query);
+              if(text.includes("pg_try_advisory_xact_lock") && result[0]?.acquired===false){
+                const [row]=await connection.execute(sql`SELECT txid_current()::text AS xid`);
+                failed.push({xid:String(row!.xid),statements,at:performance.now()});await onBusy?.();
+              }
+              return result;
+            };
+          }});
+          return action(wrapped);
+        });
+      }});
+      try {
+        await lock();const reads=cloud.reads.length;
+        const busy=await settleFastExhaustedClaimsFromHub(observed,apply,options).catch(error=>error);
+        expect(busy).toBeInstanceOf(FastExhaustedClaimsBusy);
+        expect(FAST_EXHAUSTED_CLAIMS_ADMISSION_RETRY_MS).toBe(15_000);
+        expect(performance.now()-failed[0]!.at).toBeLessThan(FAST_EXHAUSTED_CLAIMS_ADMISSION_RETRY_MS+250);
+        console.info("FAST exhausted-claims busy proof",JSON.stringify({refusedTransactions:failed.length,
+          retryMs:performance.now()-failed[0]!.at,archiveReads:cloud.reads.length-reads,preparedReads}));
+        expect(failed.length).toBeGreaterThan(1);expect(failed.length).toBeLessThanOrEqual(61);
+        expect(new Set(failed.map(row=>row.xid)).size).toBe(failed.length);
+        for(const row of failed){
+          expect(row.statements.join(" ")).not.toMatch(/progressive_cfd_units|progressive_remote_reports|progressive_cfd_recovery/);
+          expect((await db.execute(sql`SELECT txid_status(${row.xid}::bigint) AS status`))[0]).toEqual({status:"aborted"});
+        }
+        expect(cloud.reads.length-reads).toBe(preparedReads);
+        busy.message="private provider response";
+        expect(fastExhaustedClaimsCliFailure(busy)).toMatchObject({code:"admission-busy",result:"incomplete"});
+        expect(JSON.stringify(fastExhaustedClaimsCliFailure(busy))).not.toContain("private provider");
+        expect(await units()).toEqual(before);expect(await retained()).toEqual(immutable);
+        // Abort while sleeping after a real refused lock, joining its rollback.
+        failed.length=0;const cancelled=new AbortController();let cancelTimer:ReturnType<typeof setTimeout>|undefined;
+        onBusy=async()=>{cancelTimer=setTimeout(()=>cancelled.abort(new Error("cancel admission wait")),10);};
+        const cancelStart=performance.now();
+        try {await expect(settleFastExhaustedClaimsFromHub(observed,apply,{...options,signal:cancelled.signal})).rejects.toThrow();}
+        finally {clearTimeout(cancelTimer);onBusy=undefined;}
+        expect(cancelled.signal.aborted).toBe(true);expect(failed).toHaveLength(1);
+        expect(performance.now()-cancelStart).toBeLessThan(2000);
+        expect(await units()).toEqual(before);expect(await retained()).toEqual(immutable);
+        // A different error after a refused SQL lock is not permission to retry.
+        failed.length=0;const other=new Error("sealed rollback or transport failure");onBusy=async()=>{throw other;};
+        await expect(settleFastExhaustedClaimsFromHub(observed,apply,options)).rejects.toBe(other);
+        expect(failed).toHaveLength(1);onBusy=undefined;await release();
+        // Releasing contention must not hide any change to the prepared proof.
+        for(const drift of ["source","charge","tuple"] as const){
+          preview=await settleFastExhaustedClaimsFromHub(db,chosen,options);
+          apply=parseFastExhaustedClaimsCli([...args,"--apply",preview.scopeSignature!,...ids]);
+          const [job]=await db.execute(sql`SELECT request_payload FROM sim_jobs WHERE id=${fixture.composed.jobId}::uuid`);
+          const [unit]=await db.execute(sql`SELECT active_seconds FROM progressive_cfd_units WHERE id=${ids[0]}::uuid`);
+          await lock();failed.length=0;
+          onBusy=async()=>{
+            if(drift==="source")await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload||'{"reviewed_source_drift":true}'::jsonb WHERE id=${fixture.composed.jobId}::uuid`);
+            if(drift==="charge")await db.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_seconds+1 WHERE id=${ids[0]}::uuid`);
+            if(drift==="tuple")await db.execute(sql`UPDATE progressive_work SET state=state WHERE id=${fixture.leases[0].workId}::uuid`);
+            await release();
+          };
+          await expect(settleFastExhaustedClaimsFromHub(observed,apply,options)).rejects.toThrow(/prepared proof changed/);
+          expect(failed).toHaveLength(1);onBusy=undefined;
+          expect(await retained()).toEqual(immutable);
+          await db.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify(job!.request_payload)}::jsonb WHERE id=${fixture.composed.jobId}::uuid`);
+          await db.execute(sql`UPDATE progressive_cfd_units SET active_seconds=${unit!.active_seconds} WHERE id=${ids[0]}::uuid`);
+          expect(await units()).toEqual(before);
+          expect((await settleFastExhaustedClaimsFromHub(db,chosen,options)).scopeSignature).not.toBe(preview.scopeSignature);
+        }
+      } finally {onBusy=undefined;await release();holder.release();}
+      preview=await settleFastExhaustedClaimsFromHub(db,chosen,options);
+      apply=parseFastExhaustedClaimsCli([...args,"--apply",preview.scopeSignature!,...ids]);
       const [key,object]=[...cloud.objects.entries()].find(([key]) => key.includes(fixture.composed.jobId))!;
       const original=Buffer.from(object.bytes);
       object.bytes=Buffer.from(original);object.bytes[object.bytes.length-1]=object.bytes.at(-1)! ^ 1;
@@ -13345,13 +13439,62 @@ describe("bounded progressive numerical recovery", () => {
         throw rollback;
       })).rejects.toBe(rollback);
       expect(await units()).toEqual(before);
-      const applied=await settleFastExhaustedClaimsFromHub(db,apply,options);
+      const admission=await client.sql.reserve();let busyTurns=0;
+      await admission`BEGIN`;await admission`SELECT pg_advisory_xact_lock(hashtextextended('progressive-cfd-admission',0))`;
+      const beforeApplyReads=cloud.reads.length;
+      onBusy=async()=>{if(++busyTurns===2)await admission`ROLLBACK`;};
+      let applied:Awaited<ReturnType<typeof settleFastExhaustedClaimsFromHub>>;
+      try {applied=await settleFastExhaustedClaimsFromHub(observed,apply,options);}
+      finally {onBusy=undefined;if(busyTurns<2)await admission`ROLLBACK`;admission.release();}
+      expect(busyTurns).toBe(2);expect(cloud.reads.length-beforeApplyReads).toBe(preparedReads);
       expect(applied).toMatchObject({mode:"apply",transitioned:2,scopeSignature:preview.scopeSignature});
+      expect(await retained()).toEqual(immutable);
+      expect(await units()).toEqual(before.map(row=>({unit:{...(row.unit as Record<string,unknown>),state:"gap",retry_after:null}})));
       expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid`))
         .toEqual([{state:"gap"},{state:"gap"}]);
       expect(await db.execute(sql`SELECT count(*)::integer AS n FROM progressive_cfd_recovery_claims claim
         JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id WHERE plan.parent_job_id=${fixture.composed.jobId}::uuid`)).toEqual([{n:4}]);
       await expect(settleProgressiveFastExhaustedClaims(db,chosen)).rejects.toThrow();
+    });
+  },240_000);
+
+  it("caps repeated never-started submissions without replaying an ambiguous exhausted-claims commit", async () => {
+    await withExhaustedClaims("needs_urans",async (fixture,jobs) => {
+      const chosen={campaignId:fixture.campaignId,generationId:fixture.leases[0].generationId,
+        expectedCount:fixture.leases.length,unitIds:fixture.leases.map(row=>row.id)};
+      const preview=await settleProgressiveFastExhaustedClaims(db,chosen);
+      const retained=()=>db.execute(sql`SELECT to_jsonb(history) AS history,to_jsonb(plan) AS plan,to_jsonb(claim) AS claim
+        FROM progressive_cfd_attempts history LEFT JOIN progressive_cfd_recovery_claims claim ON claim.attempt_token=history.token
+        LEFT JOIN progressive_cfd_recovery_plans plan ON plan.id=claim.recovery_plan_id
+        WHERE history.sim_job_id IN (${sql.join(jobs.map(id=>sql`${id}::uuid`),sql`,`)}) ORDER BY history.token`);
+      const before=await retained(),unknown=new Error("sealed commit reply lost");let updates=0;
+      const disconnected=new Proxy(db,{get(target,key){
+        if(key!=="transaction")return Reflect.get(target,key);
+        return async (action:(tx:DB)=>Promise<unknown>)=>{
+          let changed=false;
+          const result=await target.transaction(async raw=>{
+            const tx=raw as unknown as DB;
+            return action(new Proxy(tx,{get(connection,key){
+              if(key!=="execute")return Reflect.get(connection,key);
+              return (query:Parameters<DB["execute"]>[0])=>{
+                const text=typeof query==="string" ? query : new PgDialect().sqlToQuery(query.getSQL()).sql;
+                if(text.includes("UPDATE progressive_cfd_units unit")){changed=true;updates++;}
+                return connection.execute(query);
+              };
+            }}));
+          });
+          if(changed)throw unknown;return result;
+        };
+      }});
+      await expect(settleProgressiveFastExhaustedClaims(disconnected,{...chosen,apply:true,expectedSignature:preview.scopeSignature!}))
+        .rejects.toBe(unknown);
+      expect(updates).toBe(1);expect(await retained()).toEqual(before);
+      expect(await db.execute(sql`SELECT state FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid`))
+        .toEqual(fixture.leases.map(()=>({state:"gap"})));
+      const {fastExhaustedClaimsCliFailure}=await import("../../../apps/sweeper/src/settle-progressive-fast-exhausted-claims-cli");
+      expect(fastExhaustedClaimsCliFailure(unknown)).toMatchObject({code:"operator-failed",result:"incomplete"});
+      expect(JSON.stringify(fastExhaustedClaimsCliFailure(unknown))).not.toContain(unknown.message);
+      await expect(settleProgressiveFastExhaustedClaims(db,{...chosen,apply:true,expectedSignature:preview.scopeSignature!})).rejects.toThrow();
     });
   },240_000);
 

@@ -1,16 +1,83 @@
-import { sql } from "drizzle-orm";
+import { is,sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
+import { setTimeout as delay } from "node:timers/promises";
 import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import type { AttemptEvidenceArchiveReader } from "./attempt-evidence-reader";
 import { assertProgressiveStorageEvidenceRecoveryHost } from "./progressive-storage-recovery-scope";
 import { withRequiredPreparedRemoteReportReads } from "./progressive-report-reader";
-import { diagnosticJson, targetedDiagnosticTransaction, type DiagnosticRow } from "./progressive-targeted-diagnostic-state";
+import { diagnosticJson, targetedDiagnosticTransaction, TargetedDiagnosticRecoveryBusy,type DiagnosticRow } from "./progressive-targeted-diagnostic-state";
+import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { exhaustedGroupBlockers, proveExhaustedGroup, readExhaustedGroup, requireExhausted, type ExhaustedGroup } from "./progressive-fast-exhausted-claims-proof";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const SHA = /^[a-f0-9]{64}$/;
 const KIND = "progressive-fast-exhausted-claims-gap-v1";
 const MAX_UNITS = 128;
+export const FAST_EXHAUSTED_CLAIMS_ADMISSION_RETRY_MS = 15_000;
+const ADMISSION_RETRY_PAUSE_MS = 250;
+
+export class FastExhaustedClaimsBusy extends Error {
+  constructor() {
+    super("CFD admission stayed busy; no units were changed. Obtain and review a fresh preview before applying again.");
+    this.name = "FastExhaustedClaimsBusy";
+  }
+}
+
+/** Only this operator retries, and only its own pre-proof lock refusal after
+ * transaction rollback. Never retry a callback, SQL, rollback or commit error.
+ * No locks survive the abortable pause and no cloud preparation is repeated. */
+async function finalExhaustedClaimsTransaction<T>(db: DB, epochId: string,
+  action: (tx: DB) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const until = performance.now() + FAST_EXHAUSTED_CLAIMS_ADMISSION_RETRY_MS;
+  for (let attempt=0;attempt<60;attempt++) {
+    signal?.throwIfAborted();
+    let refused: TargetedDiagnosticRecoveryBusy | undefined;
+    try {
+      return await targetedDiagnosticTransaction(db,async tx => {
+        const preflight = async () => {
+          signal?.throwIfAborted();
+          const remaining = Math.floor(until-performance.now());
+          if (remaining<=0) throw new FastExhaustedClaimsBusy();
+          // Bound just the empty preflight, including epoch-lock contention.
+          // Restore the unchanged full-proof limits after admission succeeds.
+          await tx.execute(sql`SELECT set_config('lock_timeout',${Math.min(250,remaining)+"ms"},true),
+            set_config('statement_timeout',${Math.min(2000,remaining)+"ms"},true)`);
+        };
+        await preflight();
+        const epochs = await tx.execute(sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`);
+        requireExhausted(epochs.length===1 && epochs[0]!.id===epochId,
+          "prepared epoch changed before the guarded transaction; nothing was applied");
+        // Preserve epoch -> admission -> campaign order. The shared reader's
+        // later admission check is reentrant in this same transaction.
+        await preflight();
+        if (!await tryProgressiveAdmissionLock(tx)) {
+          refused = new TargetedDiagnosticRecoveryBusy("FAST exhausted claims admission preflight busy");
+          throw refused;
+        }
+        signal?.throwIfAborted();
+        if (performance.now()>=until) throw new FastExhaustedClaimsBusy();
+        await tx.execute(sql`SET LOCAL lock_timeout='3s'`);
+        await tx.execute(sql`SET LOCAL statement_timeout='20s'`);
+        signal?.throwIfAborted();
+        if (performance.now()>=until) throw new FastExhaustedClaimsBusy();
+        return action(tx);
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      // Exact identity also excludes errors from inside the proof and any
+      // replacement error from a failed rollback or an ambiguous commit.
+      if (!refused || error!==refused) throw error;
+      // Savepoints are not fresh final transactions; never sleep inside a
+      // caller-owned transaction that may retain unrelated locks or writes.
+      if (is(db,PgTransaction) || attempt===59 || until-performance.now()<=ADMISSION_RETRY_PAUSE_MS)
+        throw new FastExhaustedClaimsBusy();
+      try { await delay(ADMISSION_RETRY_PAUSE_MS,undefined,{signal}); }
+      catch (error) { signal?.throwIfAborted();throw error; }
+    }
+  }
+  throw new FastExhaustedClaimsBusy();
+}
 
 export interface FastExhaustedClaimsInput {
   campaignId: string;
@@ -93,7 +160,7 @@ export async function settleProgressiveFastExhaustedClaims(db: DB, input: FastEx
   requireExhausted(input.expectedSignature===undefined || input.expectedSignature===scopeSignature,
     "reviewed source, plan, membership or state changed; nothing was applied");
 
-  return withRequiredPreparedRemoteReportReads(() => targetedDiagnosticTransaction(db,async tx => {
+  return withRequiredPreparedRemoteReportReads(() => finalExhaustedClaimsTransaction(db,String(prepared[0]!.state.epoch!.id),async tx => {
     const current = await readGroups(tx,chosen,true,options.signal);
     requireExhausted(analysisContentHash(current)===analysisContentHash(prepared),
       "prepared proof changed before the guarded transaction; nothing was applied");
@@ -112,5 +179,5 @@ export async function settleProgressiveFastExhaustedClaims(db: DB, input: FastEx
     options.signal?.throwIfAborted();
     return { kind:KIND,mode:"apply" as const,eligible:chosen.expectedCount,transitioned:transitioned.length,
       unitIds:chosen.unitIds,heldGroups:[],scopeSignature };
-  }));
+  },options.signal));
 }

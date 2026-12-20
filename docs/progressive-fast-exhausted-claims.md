@@ -59,6 +59,20 @@ checkpoints, independent grants, reviews and competing recoveries refuse apply.
 The existing 3-second lock and 20-second statement bounds are retained. Even a
 benign change to a pinned tuple requires a new separately reviewed preview.
 
+This operator alone retries a refused admission try-lock for at most 15 seconds,
+in fresh, empty final transactions. Each refusal is rolled back before a
+250 ms abortable pause. Epoch then admission are checked before the heavy
+snapshot; the ordinary proof's 3-second lock/20-second statement limits resume
+after acquisition. No archive is downloaded again and no source is repinned.
+Savepoints, SQL errors, failed rollback/commit, changed proof and unknown outcomes
+are never retried. Exhaustion emits the fixed `admission-busy` incomplete code;
+no unit update was entered. Other failures retain their existing sealed codes.
+
+Campaign name or other unselected presentation metadata does not change the
+proof. Campaign status and current plan do. Work, generation, target, scope,
+revision, unit, job, history, recipe and report tuple versions are pinned: even a benign
+update of one of those tuples requires a new separately reviewed preview.
+
 After apply, the ordinary stage service decides whether the FAST target and all
 other required work have settled. Other pending units and normal campaign,
 subsonic, fitting and precise-admission gates remain barriers. Fully ingested
