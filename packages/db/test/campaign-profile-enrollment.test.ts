@@ -13031,11 +13031,16 @@ describe("bounded progressive numerical recovery", () => {
       }] : [])).toBe(angles.length);
       expect(await settleProgressiveCfdExecution(db,fixture.composed.jobId)).toMatchObject({ retry:angles.length });
       }
+      await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${envelope.promiseId}::uuid`);
+      await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${envelope.promiseId}::uuid`);
+      await releaseResultClaimsForJob(db,fixture.composed.jobId,["pending","queued","running","stale","failed"]);
       const jobs: string[] = [fixture.composed.jobId];
       for (let turn=0;turn<2;turn++) {
         const leases = await claimProgressiveCfdBatch(db,{ owner:"exhausted-claims-fixture",leaseSeconds:120,
           solverBudgetVersion:2,maximumUnits:angles.length });
-        expect(leases.map(row => row.id).sort()).toEqual(fixture.leases.map(row => row.id).sort());
+        const held = leases.length===angles.length ? [] : await db.execute(sql`SELECT id,state,attempts,active_seconds,error,
+          lease_token,retry_after FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid ORDER BY id`);
+        expect(leases.map(row => row.id).sort(),JSON.stringify({turn,held})).toEqual(fixture.leases.map(row => row.id).sort());
         expect(leases.every(row => row.recoveryPlanId)).toBe(true);
         const child = await composeRecovery(leases);
         jobs.push(child.jobId);
@@ -13062,6 +13067,7 @@ describe("bounded progressive numerical recovery", () => {
         await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${promiseId}::uuid`);
         await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
         expect(await settleProgressiveCfdExecution(db,child.jobId)).toMatchObject(turn===0 ? { retry:angles.length } : { gaps:angles.length,retry:0 });
+        await releaseResultClaimsForJob(db,child.jobId,["pending","queued","running","stale","failed"]);
       }
       await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${envelope.promiseId}::uuid`);
       await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${envelope.promiseId}::uuid`);
