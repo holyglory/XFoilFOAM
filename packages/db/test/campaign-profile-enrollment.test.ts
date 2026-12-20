@@ -20576,6 +20576,46 @@ describe("subsonic through precise priority", () => {
       await complete(fresh);
     }, 120_000);
 
+    it("previews steady FAST passes by default and applies only the exact reviewed scope through the operator", async () => {
+      const { spawnSync } = await import("node:child_process");
+      const campaignId = await campaign();
+      await reconcileProgressiveGenerationRequest(db);
+      const identity = await policyScope(campaignId);
+      const ids = [campaignId, identity.epochId, identity.planRevisionId];
+      const command = (...args: string[]) => spawnSync(process.execPath,
+        ["--import", "tsx", "src/adopt-progressive-fast-passes.ts", ...args],
+        { cwd: resolve(ROOT, "packages/db"), env: { ...process.env, DATABASE_URL: targetUrl.toString() },
+          timeout: 45_000, encoding: "utf8" });
+      const success = (...options: string[]) => {
+        const child = command(...ids, ...options);
+        expect(child.status).toBe(0);
+        return JSON.parse(child.stdout);
+      };
+      const preview = success();
+      expect(preview).toMatchObject({ version: 1, mode: "--dry-run", result: { active: false, activated: false,
+        review: { ...identity, policy: "steady-fast-passes-v1" }, reviewSha256: expect.stringMatching(/^[0-9a-f]{64}$/) } });
+      expect(success("--dry-run")).toEqual(preview);
+      const digest = preview.result.reviewSha256;
+      for (const args of [ids.slice(0, 2), ["invalid", ...ids.slice(1)], [...ids, "--unknown"],
+        [...ids, "--dry-run", "unexpected"], [...ids, "--apply"], [...ids, "--apply", "invalid"],
+        [...ids, "--apply", digest, "unexpected"]]) {
+        const rejected = command(...args);
+        expect(rejected.status).toBe(2);
+        expect(rejected.stdout).toBe("");
+        expect(rejected.stderr).toMatch(/^Usage: adopt-progressive-fast-passes /);
+        expect(rejected.stderr).not.toContain("unexpected");
+      }
+      const stale = command(...ids, "--apply", "0".repeat(64));
+      expect(stale.status).toBe(1);
+      expect(stale.stdout).toBe("");
+      expect(stale.stderr.trim()).toBe("FAST pass activation not confirmed");
+      expect(await db.execute(sql`SELECT 1 FROM campaign_fast_pass_policies WHERE campaign_id = ${campaignId}
+        UNION ALL SELECT 1 FROM campaign_progressive_execution_policies WHERE campaign_id = ${campaignId}`)).toHaveLength(0);
+      expect(success("--apply", digest)).toMatchObject({ version: 1, mode: "--apply",
+        result: { reviewSha256: digest, active: true, activated: true } });
+      expect(success("--apply", digest).result).toMatchObject({ active: true, activated: false });
+    }, 120_000);
+
     it("closes settled fast anchors without a NeuralFoil prior only on a clean full low grid, leaving high pending", async () => {
       const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
       const campaignId = await campaign("active", [32.173, 42.173, 680.6], [0]);
