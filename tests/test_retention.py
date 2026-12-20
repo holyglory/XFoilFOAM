@@ -6139,6 +6139,45 @@ def test_worker_retirement_archived_material_domain_diagnostic_is_exact_and_requ
     assert _retention_snapshot(root) == before
 
 
+@pytest.mark.parametrize("worker_retirement_job", [{"materialDiagnostics": 2}], indirect=True)
+def test_worker_retirement_merges_material_domain_diagnostics_across_manifests(worker_retirement_job):
+    state = worker_retirement_job
+    diagnostics = state.materialDiagnostics
+    assert len(diagnostics) == 2
+    before = _retention_snapshot(state.root)
+
+    preview = state.call()["result"]
+    assert preview["status"] == "planned"
+    assert _retention_snapshot(state.root) == before
+
+    changed = diagnostics[0]
+    original = changed.read_bytes()
+    changed.write_bytes(original + b"changed")
+    held = _retention_snapshot(state.root)
+    refused = state.call()
+    assert "refused" in refused and "AttributeError" not in repr(refused)
+    assert _retention_snapshot(state.root) == held
+    changed.write_bytes(original)
+    assert _retention_snapshot(state.root) == before
+
+    missing = diagnostics[1]
+    original_missing = missing.read_bytes()
+    missing.unlink()
+    held = _retention_snapshot(state.root)
+    refused = state.call()
+    assert "refused" in refused and "AttributeError" not in repr(refused)
+    assert _retention_snapshot(state.root) == held
+    missing.write_bytes(original_missing)
+    assert _retention_snapshot(state.root) == before
+
+    verified = state.call()["result"]
+    assert verified["status"] == "planned" and verified["files"] == preview["files"]
+    applied = state.call({**state.packet, **verified, "action": "apply"})["result"]
+    assert applied == {**verified, "status": "removed"}
+    assert not state.root.exists() and state.other.is_file()
+    assert all(path.is_file() for path in state.archive_paths)
+
+
 def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_format="16g", time_kind="Float32", series_format=None,
                                    index_order=None, neighbour_format=None):
     """A complete seven-file export backed by real archive members, not suffixes."""
@@ -6327,6 +6366,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     vtk_fault = options.get("vtkFault") if isinstance(options, dict) else None
     legacy_count = options.get("legacyAccepted") if isinstance(options, dict) else None
     partial_count = options.get("cancelledPartial") if isinstance(options, dict) else None
+    material_diagnostic_count = options.get("materialDiagnostics", 0) if isinstance(options, dict) else 0
     cancelled_partial = isinstance(partial_count, int) and partial_count > 0
     empty = options == "failed-no-media"
     legacy_rans = options == "closed-stripped-rans"
@@ -6372,7 +6412,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                     "recorded_at": "2026-01-01", "request_sha256": "1" * 64})
     _write_json(root / "request.json", {"execution_id": job})
     state = "cancelled" if cancelled_partial else ("failed" if empty else "completed")
-    case_count = partial_count or legacy_count or 8
+    case_count = partial_count or legacy_count or material_diagnostic_count or 8
     total_cases = 5 if cancelled_partial else case_count
     _write_json(root / "status.json", {"job_id": job, "state": state, "phase": state,
                 "completed_cases": case_count, "total_cases": total_cases, "active_pids": [], "cpu_tokens_held": 0,
@@ -6381,6 +6421,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     other = _write(root.parent / "unrelated/keep", b"another execution")
     proofs, reads, attempts, media = [], [], [], []
     originals, scaled = [], []
+    material_diagnostics = []
     archive_paths = []
     fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
               "pressure", "pressure_coefficient", "velocity_magnitude")
@@ -6395,7 +6436,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         kept = []
         success = ((rans and (not legacy_rans or index < 6)) or
                    (cancelled_partial and index == 0) or
-                   (not rans and not cancelled_partial and index == (3 if vtk else 7))) and not empty
+                   (material_diagnostic_count and index < material_diagnostic_count) or
+                   (not rans and not cancelled_partial and not material_diagnostic_count and index == (3 if vtk else 7))) and not empty
         point_originals = []
         if success:
             for number, field in enumerate(fields):
@@ -6413,6 +6455,20 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         members = {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
         for name, raw in members.items():
             _write(solver / Path(name).relative_to("time_directories"), raw)
+        if material_diagnostic_count:
+            diagnostic_log = f"material-domain diagnostic {index}\n".encode()
+            diagnostic_log_sha = sha(diagnostic_log)
+            diagnostic_log_name = "log.material-domain-" + diagnostic_log_sha
+            diagnostic = json.dumps({
+                "schemaVersion": 1,
+                "solver_log": diagnostic_log_name,
+                "solver_log_sha256": diagnostic_log_sha,
+            }, sort_keys=True, separators=(",", ":")).encode()
+            _write(solver / diagnostic_log_name, diagnostic_log)
+            diagnostic_path = _write(solver / "material-domain-diagnostic.json", diagnostic)
+            material_diagnostics.append(diagnostic_path)
+            members[f"openfoam/logs/{solver.name}/{diagnostic_log_name}"] = diagnostic_log
+            members[f"openfoam/logs/{solver.name}/material-domain-diagnostic.json"] = diagnostic
         if legacy_count:
             members["openfoam/constant/polyMesh/points"] = mesh.read_bytes()
             initializer = f"attempt-{index:032x}"
@@ -6609,7 +6665,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         return json.loads(capsys.readouterr().out)
 
     return SimpleNamespace(root=root, fence=fence, mesh=mesh, other=other, packet=packet, call=call,
-                           originals=originals, scaled=scaled, archive_paths=archive_paths, refresh_source=refresh_source,
+                           originals=originals, scaled=scaled, materialDiagnostics=material_diagnostics,
+                           archive_paths=archive_paths, refresh_source=refresh_source,
                            retirement=retirement, volume=tmp_path)
 
 

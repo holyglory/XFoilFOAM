@@ -264,6 +264,31 @@ def _media_authority(root, originals, selected, declared, media_files, selected_
     return hashlib.sha256(b"XFoilFOAM independent native and selected media v1\n" + native + presentation).digest()
 
 
+def _merge_archived_working_copies(copies, additions):
+    require(isinstance(additions, dict), "invalid archived working-log authority")
+    for path, identities in additions.items():
+        if path == "requiredFiles":
+            require(isinstance(identities, dict), "ambiguous required archived diagnostics")
+            required = copies.setdefault(path, {})
+            require(isinstance(required, dict), "ambiguous required archived diagnostics")
+            for required_path, required_identities in identities.items():
+                require(isinstance(required_path, str) and isinstance(required_identities, set) and
+                        len(required_identities) == 1, "invalid required archived diagnostic identity")
+                existing = required.setdefault(required_path, set())
+                require(isinstance(existing, set), "ambiguous required archived diagnostics")
+                merged = existing | required_identities
+                require(len(merged) == 1, "ambiguous overlapping archived diagnostics")
+                required[required_path] = merged
+            continue
+        require(isinstance(identities, set), "invalid archived working-log identity")
+        existing = copies.setdefault(path, set())
+        require(isinstance(existing, set), "ambiguous archived working-log authority")
+        # Flat aliases may legitimately collect identities from multiple
+        # manifests for a shared legacy path. The exact per-path ambiguity guard
+        # applies to requiredFiles, whose entries are independent live outputs.
+        copies[path] = existing | identities
+
+
 def _scientific(root, packet):
     """The ordinary replay authenticates manifests, solver paths and all signed point receipts."""
     if packet.get("kind") == "legacy-closed-rans-retirement":
@@ -335,8 +360,7 @@ def _scientific(root, packet):
         # A marched case can partition both its initial mesh and the per-angle
         # transient mesh. Restrict both to a case named by an authenticated point.
         copies.setdefault("partitions", set()).update((Path(place).parents[1].as_posix(), transient))
-        for path, identities in _archived_working_logs(root.name, place, manifest).items():
-            copies.setdefault(path, set()).update(identities)
+        _merge_archived_working_copies(copies, _archived_working_logs(root.name, place, manifest))
         exclusions = [*manifest.get("bundleExcludes", []), "frames"]
         for item in manifest["files"]:
             name = Path(item["path"])
@@ -556,7 +580,11 @@ def _restored_extra(entry, path, st, copies):
 
 def _entries(root, *, detached=False, copies=None, content=False, snapshot=None):
     """Pin each inode. Directory times change during the removal of its children."""
-    for path, identities in (copies or {}).get("requiredFiles", {}).items():
+    required_files = (copies or {}).get("requiredFiles", {})
+    require(isinstance(required_files, dict), "ambiguous required archived diagnostics")
+    for path, identities in required_files.items():
+        require(isinstance(path, str) and isinstance(identities, set) and len(identities) == 1,
+                "ambiguous required archived diagnostic")
         candidate = root / path
         try:
             st = candidate.lstat()
