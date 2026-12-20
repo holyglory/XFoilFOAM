@@ -14,6 +14,14 @@ const MAX_NATIVE_REPORT_BYTES = 32 * 1024 ** 2;
 let processes = 0;
 let bytes = 0;
 
+function localWorkerJsonl(identity: ProgressiveReportArchiveReadIdentity) {
+  return identity.sourceKind === "worker" &&
+    identity.archiveFormat === "jsonl" &&
+    identity.objectKey.endsWith(
+      `/worker/${identity.executionId}/${identity.storedSha256}.jsonl.gz`,
+    );
+}
+
 /** Only operation-scoped native delivery reads opt in. Other reads keep the
  * installed storage database and existing product path. No new database client
  * or transfer lane is constructed by this adapter. */
@@ -26,10 +34,20 @@ export function makeWorkerDeliveryArchiveReader(db: DB): ProgressiveReportArchiv
         (identity.archiveFormat === "shared-result-v1" ||
           (identity.archiveFormat === "jsonl" && identity.objectKey.endsWith(
             `/remote/${identity.executionId}/${identity.storedSha256}.jsonl.gz`)));
+      // A verified worker-volume JSONL object is a delivery candidate too. It
+      // still uses readStoredWorkerArchiveText in the child, so the existing
+      // owner, member, signature, compressed checksum and EOF checks remain
+      // unchanged. Keep this separate from `native`: the local object shape
+      // must not change the registered-owner binding policy.
+      const localVolume = localWorkerJsonl(identity);
       if (!delivery) return readStoredWorkerArchiveText(db, identity);
-      const isolated = native && Number.isSafeInteger(identity.reportByteSize) &&
-          identity.reportByteSize >= 1 && identity.reportByteSize <= MAX_NATIVE_REPORT_BYTES && processes < MAX_PROCESSES &&
-          bytes + identity.reportByteSize <= MAX_BYTES;
+      const reservedBytes = localVolume ? MAX_BYTES : identity.reportByteSize;
+      // The pin has no total decompressed-byte field. Reserve the complete
+      // lane budget for a local scan rather than admitting several compressed
+      // pages whose expanded JSONL bodies could exhaust the parent host.
+      const isolated = (native || localVolume) && Number.isSafeInteger(identity.reportByteSize) &&
+          identity.reportByteSize >= 1 && identity.reportByteSize <= MAX_NATIVE_REPORT_BYTES &&
+          processes < MAX_PROCESSES && bytes + reservedBytes <= MAX_BYTES;
       if (Date.now() >= delivery.deadlineAtMs)
         return Promise.reject(new Error("Worker report read deadline exceeded"));
       const { signal, ...pin } = identity;
@@ -38,7 +56,7 @@ export function makeWorkerDeliveryArchiveReader(db: DB): ProgressiveReportArchiv
       const ownedReads = reads;
       if (isolated) {
         processes++;
-        bytes += identity.reportByteSize;
+        bytes += reservedBytes;
       }
       const connection = { execute: (query: SQL) => executeWorkerReportReadSql(db, query,
         { signal, deadlineAtMs: delivery.deadlineAtMs }) } as unknown as DB;
@@ -71,7 +89,7 @@ export function makeWorkerDeliveryArchiveReader(db: DB): ProgressiveReportArchiv
         if (!ownedReads.size) pending.delete(signal);
         if (isolated) {
           processes--;
-          bytes -= identity.reportByteSize;
+          bytes -= reservedBytes;
         }
       });
       ownedReads.add(reading);
