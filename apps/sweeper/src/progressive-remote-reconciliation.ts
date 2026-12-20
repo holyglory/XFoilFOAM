@@ -121,7 +121,7 @@ export async function reconcileProgressiveRemoteWorker(
       -- Its exact receipts and archived final body are already durable, so
       -- loading that body again here only competes with the staging writer.
       -- Keep every other ingesting or stopped shape on the normal path.
-      AND NOT (
+      AND (
         job.status = 'ingesting'
         AND job."ingestedAt" IS NOT NULL
         AND job."finishedAt" IS NOT NULL
@@ -139,7 +139,7 @@ export async function reconcileProgressiveRemoteWorker(
         AND EXISTS (
           SELECT 1 FROM LATERAL (
             SELECT report.report, report.acknowledged_at, report.archived_at,
-              report.stopped_engine_job_id
+              report.archive_bundle_id, report.stopped_engine_job_id
             FROM progressive_worker_reports report
             WHERE report.sim_job_id = job.id
             ORDER BY report.sequence DESC
@@ -147,14 +147,20 @@ export async function reconcileProgressiveRemoteWorker(
           ) final_report
           WHERE final_report.acknowledged_at IS NOT NULL
             AND final_report.archived_at IS NOT NULL
+            AND final_report.archive_bundle_id IS NOT NULL
             AND final_report.stopped_engine_job_id = job.id::text
             AND final_report.report->>'executionId' = job.id::text
-            AND final_report.report#>>'{result,state}' IN ('completed','failed')
-            AND final_report.report#>>'{status,state}' <> 'cancelled'
-            AND final_report.report#>>'{stopProof,ownership_basis}' IS DISTINCT FROM
-              'never_started_cancellation_fence'
+            AND final_report.report->>'assignmentSignature' =
+              job.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
+            AND final_report.report#>>'{status,state}' = job.engine_state
+            AND final_report.report#>>'{result,state}' = job.engine_state
+            AND ((job.engine_state = 'completed' AND job.ingest_lease_previous_status = 'done')
+              OR (job.engine_state = 'failed' AND job.ingest_lease_previous_status = 'failed'))
+            AND final_report.report#>>'{stopProof,execution_stopped}' = 'true'
+            AND final_report.report#>>'{stopProof,ownership_basis}' =
+              'recorded_execution_namespace'
         )
-      )
+      ) IS NOT TRUE
       AND (NOT job.terminal_uningested OR (
         promise.status IN ('expired','cancelled') AND ${workerEvidenceDeliverySettled(sql`job.id`)}
       ))
