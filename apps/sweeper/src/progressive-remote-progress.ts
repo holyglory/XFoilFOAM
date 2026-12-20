@@ -41,6 +41,9 @@ const LIVE_REPORT_LANE_DELAY_MS = 15_000;
 const LIVE_REPORT_LANE_REPORT_LIMIT = MAX_PROGRESSIVE_REPORTS_PER_EXECUTION;
 const LIVE_REPORT_LANE_EXECUTION_LIMIT = 6;
 const LIVE_REPORT_LANE_FAIR_WINDOW = 96;
+const LIVE_REPORT_LANE_PRODUCTIVE_GAP_MS = 2_000;
+const LIVE_REPORT_LANE_IDLE_GAP_MS = 10_000;
+const LIVE_REPORT_LANE_ERROR_GAP_MS = 15_000;
 // Reports are authenticated and indexed in bounded pages, then committed one
 // at a time so a campaign lock never spans a whole report drain.
 const PROGRESSIVE_REPORT_PREPARATION_PAGE_SIZE = 8;
@@ -497,6 +500,15 @@ type LiveReportLaneFlight = {
   promise: Promise<void>;
   resolve: () => void;
   finish: () => void;
+  owners: Set<LiveReportLaneOwner>;
+  currentWork?: Promise<void>;
+  currentKind?: "applying" | "sleeping";
+};
+type LiveReportLaneOwner = {
+  signal: AbortSignal;
+  onAbort: () => void;
+  released: boolean;
+  release: () => Promise<void>;
 };
 let progressiveLiveReportLaneFlight: LiveReportLaneFlight | undefined;
 const progressiveLiveReportLaneRecent = new Set<string>();
@@ -551,7 +563,7 @@ async function runLiveReportLane(
   db: DB,
   settlingExecutionId: string,
   signal: AbortSignal,
-) : Promise<LiveReportLaneResult> {
+): Promise<LiveReportLaneResult> {
   signal.throwIfAborted();
   const receipt: LiveReportLaneResult = {
     selectedJobCount: 0,
@@ -593,75 +605,152 @@ async function runLiveReportLane(
   return receipt;
 }
 
-function stopLiveReportLane() {
-  const flight = progressiveLiveReportLaneFlight;
-  if (!flight) return;
-  flight.controller.abort();
-  if (!flight.started) {
-    if (flight.timer) clearTimeout(flight.timer);
-    flight.timer = undefined;
-    flight.finish();
+function delayLiveReportLane(signal: AbortSignal, delayMs: number) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    signal.addEventListener("abort", finish, { once: true });
+    timer = setTimeout(finish, delayMs);
+    timer.unref?.();
+  });
+}
+
+async function runLiveReportLaneRounds(
+  db: DB,
+  settlingExecutionId: string,
+  signal: AbortSignal,
+  flight: LiveReportLaneFlight,
+) {
+  let round = 0;
+  while (!signal.aborted) {
+    round += 1;
+    const work = runLiveReportLane(db, settlingExecutionId, signal)
+      .catch((error: unknown) => {
+        if (signal.aborted) return null;
+        console.error(
+          "[sweeper] progressive live report lane round failed:",
+          error instanceof Error ? error.message : "unknown error",
+        );
+        return { selectedJobCount: 0, applied: 0, indexed: 0, stopped: 0, errors: 1 };
+      });
+    const currentWork = work.then(() => undefined);
+    flight.currentWork = currentWork;
+    flight.currentKind = "applying";
+    const result = await work;
+    if (flight.currentWork === currentWork) {
+      flight.currentWork = undefined;
+      flight.currentKind = undefined;
+    }
+    if (!result || signal.aborted) return;
+    const productive = result.applied > 0 || result.indexed > 0 || result.stopped > 0;
+    const nextGapMs = result.errors > 0
+      ? LIVE_REPORT_LANE_ERROR_GAP_MS
+      : productive
+        ? LIVE_REPORT_LANE_PRODUCTIVE_GAP_MS
+        : LIVE_REPORT_LANE_IDLE_GAP_MS;
+    console.log(JSON.stringify({
+      component: "progressive-live-report-lane",
+      settlingExecutionId,
+      round,
+      nextGapMs,
+      ...result,
+    }));
+    const sleep = delayLiveReportLane(signal, nextGapMs);
+    flight.currentWork = sleep;
+    flight.currentKind = "sleeping";
+    await sleep;
+    if (flight.currentWork === sleep) {
+      flight.currentWork = undefined;
+      flight.currentKind = undefined;
+    }
   }
+}
+
+function releaseLiveReportLaneOwner(owner: LiveReportLaneOwner, flight: LiveReportLaneFlight) {
+  if (owner.released) return Promise.resolve();
+  owner.released = true;
+  owner.signal.removeEventListener("abort", owner.onAbort);
+  flight.owners.delete(owner);
+  if (!flight.owners.size) {
+    flight.controller.abort();
+    if (!flight.started) {
+      if (flight.timer) clearTimeout(flight.timer);
+      flight.timer = undefined;
+      flight.finish();
+    }
+    return flight.currentWork ?? flight.promise;
+  }
+  if (flight.currentKind === "applying" && flight.currentWork)
+    return flight.currentWork;
+  return Promise.resolve();
 }
 
 function scheduleLiveReportLane(
   db: DB,
   settlingExecutionId: string,
   signal: AbortSignal,
-) {
-  if (signal.aborted) return Promise.resolve();
+): LiveReportLaneOwner {
   const existing = progressiveLiveReportLaneFlight;
-  if (existing) return existing.promise;
-  const controller = new AbortController();
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
-  const flight: LiveReportLaneFlight = {
-    controller,
-    timer: undefined as ReturnType<typeof setTimeout> | undefined,
-    started: false,
-    promise,
-    resolve,
-    finish: () => undefined,
-  };
-  const finish = () => {
-    if (progressiveLiveReportLaneFlight !== flight) return;
-    if (flight.timer) clearTimeout(flight.timer);
-    flight.timer = undefined;
-    signal.removeEventListener("abort", abort);
-    progressiveLiveReportLaneFlight = undefined;
-    flight.resolve();
-  };
-  const abort = () => {
-    flight.controller.abort();
-    if (!flight.started) finish();
-  };
-  flight.finish = finish;
-  progressiveLiveReportLaneFlight = flight;
-  signal.addEventListener("abort", abort, { once: true });
-  flight.timer = setTimeout(() => {
-    flight.timer = undefined;
-    if (signal.aborted || flight.controller.signal.aborted) {
-      finish();
-      return;
-    }
-    flight.started = true;
-    runLiveReportLane(db, settlingExecutionId, flight.controller.signal)
-      .then((result) => console.log(JSON.stringify({
-        component: "progressive-live-report-lane",
-        settlingExecutionId,
-        ...result,
-      })))
-      .catch((error: unknown) => {
-        if (!flight.controller.signal.aborted)
-          console.error(
-            "[sweeper] progressive live report lane failed:",
-            error instanceof Error ? error.message : "unknown error",
-          );
-      })
-      .finally(finish);
-  }, LIVE_REPORT_LANE_DELAY_MS);
-  flight.timer.unref?.();
-  return promise;
+  if (signal.aborted) {
+    return {
+      signal,
+      onAbort: () => undefined,
+      released: true,
+      release: async () => undefined,
+    };
+  }
+  let flight = existing;
+  if (!flight) {
+    const controller = new AbortController();
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    flight = {
+      controller,
+      timer: undefined,
+      started: false,
+      promise,
+      resolve,
+      finish: () => undefined,
+      owners: new Set(),
+    };
+    const finish = () => {
+      if (progressiveLiveReportLaneFlight !== flight) return;
+      if (flight!.timer) clearTimeout(flight!.timer);
+      flight!.timer = undefined;
+      for (const owner of flight!.owners)
+        owner.signal.removeEventListener("abort", owner.onAbort);
+      flight!.owners.clear();
+      progressiveLiveReportLaneFlight = undefined;
+      flight!.resolve();
+    };
+    flight.finish = finish;
+    progressiveLiveReportLaneFlight = flight;
+    flight.timer = setTimeout(() => {
+      flight!.timer = undefined;
+      if (flight!.controller.signal.aborted) {
+        finish();
+        return;
+      }
+      flight!.started = true;
+      runLiveReportLaneRounds(db, settlingExecutionId, flight!.controller.signal, flight!)
+        .finally(finish);
+    }, LIVE_REPORT_LANE_DELAY_MS);
+    flight.timer.unref?.();
+  }
+  const owner = {} as LiveReportLaneOwner;
+  owner.signal = signal;
+  owner.released = false;
+  owner.release = () => releaseLiveReportLaneOwner(owner, flight!);
+  owner.onAbort = () => { void owner.release(); };
+  flight.owners.add(owner);
+  signal.addEventListener("abort", owner.onAbort, { once: true });
+  return owner;
 }
 
 async function settleProgressiveRemoteJobWithLiveReportLane(
@@ -676,8 +765,7 @@ async function settleProgressiveRemoteJobWithLiveReportLane(
   try {
     return await settleProgressiveRemoteJob(db, executionId);
   } finally {
-    stopLiveReportLane();
-    await lane;
+    await lane.release();
   }
 }
 
