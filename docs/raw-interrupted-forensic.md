@@ -461,6 +461,13 @@ ownership, and any uncertain commit, rollback, transport or release stop the
 command. Reconcile an uncertain outcome against the immutable Hub row before
 another manual operation. A new tool revision requires a fresh `ack-review`.
 
+For `ack-review` and `acknowledge`, Hub validates the complete inventory from
+the pinned capture review against its digest, scope and envelope bounds. Each
+invocation downloads the three exact generations afresh. Each reader performs
+its own full restore and disk readback, then the verifier compares the restored
+scope and inventory byte for byte with the review. This avoids a third full
+decompression to discover metadata the operator has already supplied.
+
 Future registered restore requires the trusted Git objects plus current server
 and reader pins, the immutable row ID and its separately retained hash. It
 reconstructs scope/inventory only after authenticating the entire strictly

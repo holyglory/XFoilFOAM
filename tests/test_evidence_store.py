@@ -2614,13 +2614,16 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
         assert target == after[name][1]
 
 
-@pytest.mark.parametrize("partial,watchdog", [(False, False), (True, False), (False, True)])
-def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_without_source(tmp_path, monkeypatch, partial, watchdog):
+@pytest.mark.parametrize("partial,watchdog,capture_ref", [
+    (False, False, "1493090a"), (True, False, "1493090a"), (False, True, "HEAD"),
+    (False, True, "76a712e42980d9292c8862fcfcbd9a006c9d8f18"),
+])
+def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_without_source(tmp_path, monkeypatch, partial, watchdog, capture_ref):
     assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
     root = Path(__file__).resolve().parents[1]
     def git(*args):
         return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, timeout=30).stdout
-    historical_revision = git("rev-parse", "HEAD" if watchdog else "1493090a").decode().strip()
+    historical_revision = git("rev-parse", capture_ref).decode().strip()
     engine_revision = git("rev-parse", "279c8357").decode().strip()
     current_revision = git("rev-parse", "HEAD").decode().strip()
     tree = ast.parse((root / "scripts/deploy/raw_interrupted_operator.py").read_bytes())
@@ -2643,13 +2646,15 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
             assert _sha((root / d.ack.HISTORICAL_FILES[key]).read_bytes()) == history["hashes"][key]
         assert _sha(git("show", historical_revision + ":" + d.ack.HISTORICAL_FILES["raw"])) == history["hashes"]["raw"]
         historical_raw = d.ack.history_codec(d, history)
-        if watchdog:
+        if capture_ref == "HEAD":
             assert history == d.source_package(root, historical_revision, old_servers)
         else:
             source = base64.b64decode(history["sources"]["source"], validate=True)
             assert _sha(source) == history["hashes"]["source"]
-            p.source_peer.historical_native = type(sys)("raw_native_historical_fixture")
-            exec(compile(source, "<original-native-guard>", "exec"), vars(p.source_peer.historical_native))
+            historical_native = type(sys)("raw_native_historical_fixture")
+            exec(compile(source, "<original-native-guard>", "exec"), vars(historical_native))
+            if not watchdog:
+                p.source_peer.historical_native = historical_native  # Original three-value guard.
         legacy = type(sys)("raw_ack_historical_fixture")
         legacy.__file__ = str(root / d.ack.HISTORICAL_FILES["driver"])
         monkeypatch.setitem(sys.modules, legacy.__name__, legacy)
@@ -2660,6 +2665,8 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         # The source peer also needs the exact writer from the original release.
         with monkeypatch.context() as original:
             original.setattr(p, "module", historical_raw)
+            if watchdog and capture_ref != "HEAD":
+                original.setattr(d, "native", historical_native)
             review = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
             review_sha = legacy.write_private(p.operation / "review.json", p.module.canonical(review))
             capture = legacy.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
@@ -2735,6 +2742,41 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         p.servers["hub"]["engineRevision"] = current_revision
         monkeypatch.setattr(d, "HUB_PRIVATE", tmp_path / "registered-hub")
         monkeypatch.setattr(d, "cloud_binding", sdk)
+        if watchdog and capture_ref != "HEAD":
+            # Use the catalogue-aware R5 capture, including its original ack
+            # helper, with the current verifier. Reject changed review bytes
+            # even if they would yield exactly the same USTAR record count.
+            package = {**d.source_package(root, current_revision, p.servers), "history": history, "custody": True}
+            context = d.ack.context_from_operation(d, p.operation, provenance_pins, history)
+            request = {"op": "ack-verify", "context": context}
+            changed = deepcopy(request)
+            inventory = json.loads(base64.b64decode(review["inventory"]))
+            file = next(row for row in inventory["entries"] if row["kind"] == "file")
+            file["sha256"] = ("1" if file["sha256"][0] == "0" else "0") + file["sha256"][1:]
+            changed["context"]["review"]["inventory"] = base64.b64encode(d.raw.canonical(inventory)).decode()
+            downloads = p.client.downloads
+            with pytest.raises(ValueError):
+                d.ack.verify_objects(d, changed, package, p.servers["hub"], tmp_path)
+            assert p.client.downloads == downloads
+            # Replace a metadata file after the real reader's disk check.
+            # The final comparison must use the exact restored file safely.
+            restore = d.raw.restore
+            for name in (d.raw.SCOPE, d.raw.INVENTORY):
+                work = tmp_path / ("tamper-" + name)
+                work.mkdir(mode=0o700)
+                def tamper(archive, scope, inventory, destination, **kwargs):
+                    result = restore(archive, scope, inventory, destination, **kwargs)
+                    path = destination / name
+                    body = path.read_bytes()
+                    path.unlink()
+                    path.write_bytes(b"!" + body[1:])
+                    path.chmod(0o400)
+                    return result
+                with monkeypatch.context() as fault:
+                    fault.setattr(d.raw, "restore", tamper)
+                    with pytest.raises(ValueError):
+                        d.ack.verify_objects(d, request, package, p.servers["hub"], work)
+                assert (work / "current-restore" / name).read_bytes().startswith(b"!")
         from urllib.parse import unquote, urlsplit
         database = unquote(urlsplit(os.environ["DATABASE_URL"]).path[1:])
         transport = SimpleNamespace(locked=False, stages=set(), registered=0, rolled_back=0, paired=0, pauses=0)
@@ -2796,7 +2838,22 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
                     completed = False
                     def ask(self, request):
                         runtime = d.engine_runtime(package, "hub")
-                        value = d.ack.cloud_execute(d, {"package": package, "servers": servers}, request, runtime)
+                        downloads, inflations = p.client.downloads, []
+                        load_history = d.ack.history_codec
+                        with monkeypatch.context() as observe:
+                            def track(codec, reader):
+                                inflate = codec._inflate_verified
+                                def observed(fd, output, **pins):
+                                    inflate(fd, output, **pins)
+                                    inflations.append((reader, Path(output.name).name))
+                                observe.setattr(codec, "_inflate_verified", observed)
+                                return codec
+                            track(d.raw, "current")
+                            observe.setattr(d.ack, "history_codec", lambda *a: track(load_history(*a), "historical"))
+                            value = d.ack.cloud_execute(d, {"package": package, "servers": servers}, request, runtime)
+                        assert p.client.downloads == downloads + 3
+                        bootstrap = [("current", "verified-metadata.tar")] if request["op"] == "ack-restore" else []
+                        assert inflations == bootstrap + [("historical", "verified.tar"), ("current", "verified.tar")]
                         self.completed = True
                         return value
                 peer = Cloud()

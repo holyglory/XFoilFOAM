@@ -205,9 +205,13 @@ def verify_objects(d, request, package, server, work, destination=None):
     scope = d.raw.scope_input(scope_bytes, pins)
     historical.scope_input(scope_bytes, pins)
     if request["op"] == "ack-verify":
-        approved_inventory = base64.b64decode(request["context"]["review"]["inventory"], validate=True)
+        # The pinned review already supplies the exact inventory. Authenticate
+        # it here on Hub before deriving any stream bounds from its file sizes.
+        inventory = base64.b64decode(review["inventory"], validate=True)
+        d.raw.inventory_input(inventory, inventory_sha, scope, pins["scopeSha256"])
+        d.require(type(verification["streamBytes"]) is int and 0 < verification["streamBytes"] <= d.raw.MAX_STREAM)
         for codec in (historical, d.raw):
-            codec.envelope_proof(request["context"]["capture"]["envelope"], scope_bytes, approved_inventory, pins, inventory_sha)
+            codec.envelope_proof(context["capture"]["envelope"], scope_bytes, inventory, pins, inventory_sha)
     d.require(sha_json(package["history"]) == (request["context"]["capture"]["packageSha256"]
         if request["op"] == "ack-verify" else request["anchors"]["pins"]["historicalPackageSha256"]))
     metadata = d.raw.cloud_metadata(pins, inventory_sha, verification)
@@ -232,7 +236,10 @@ def verify_objects(d, request, package, server, work, destination=None):
         d.require(capture["envelope"] == {key: value for key, value in verification.items() if key not in {"restoredFiles", "verifiedLinks"}})
         if request["op"] == "ack-verify":
             d.require(capture == request["context"]["capture"] and proof == {key: value for key, value in receipt.items() if key != "proofObject"})
-        inventory = bootstrap_inventory(d, work / "archive", scope_bytes, pins, inventory_sha, verification, work)
+        else:
+            # A registered restore has only the inventory hash. Recover the
+            # original metadata from a separately authenticated full stream.
+            inventory = bootstrap_inventory(d, work / "archive", scope_bytes, pins, inventory_sha, verification, work)
         parameters = {"envelope_sha256": verification["envelopeSha256"], "envelope_bytes": verification["envelopeBytes"],
             "stream_sha256": verification["streamSha256"], "stream_bytes": verification["streamBytes"]}
         @contextmanager
@@ -249,6 +256,15 @@ def verify_objects(d, request, package, server, work, destination=None):
             if package.get("release"):
                 d.require(request["op"] == "ack-restore" and destination is None)
                 d.M["release"].restored_census(d, target, scope_bytes, inventory)
+            if request["op"] == "ack-verify":
+                # Each restore has authenticated the full TAR and read back
+                # every member. Compare the two metadata members byte for byte
+                # with the review without inflating a third copy of the TAR.
+                with d.raw.directory(target, private=True) as root:
+                    for member, expected in ((d.raw.SCOPE, scope_bytes), (d.raw.INVENTORY, inventory)):
+                        with d.raw.base._regular(root, member, len(expected)) as (fd, before):
+                            d.require(d.raw.base._read(fd, len(expected)) == expected)
+                            d.require(d.raw.base._identity(before) == d.raw.base._identity(os.fstat(fd)))
             results.append({"reader": name, "rawSha256": package["history"]["hashes"]["raw"] if name == "historical" else package["hashes"]["raw"],
                 "verificationSha256": sha_json(result)})
         for blob, ref, etag in checks:
