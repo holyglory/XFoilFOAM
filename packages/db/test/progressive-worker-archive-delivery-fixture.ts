@@ -22,6 +22,7 @@ import {
 } from "../src/progressive-checkpoint-authority";
 import * as workerArchiveOwner from "../src/registered-worker-archive-owner";
 import {
+  currentProgressiveReportReadTimeoutMs,
   installProgressiveReportArchiveReader,
   workerReportDeliveryReadDatabase,
   type ProgressiveReportArchiveIdentity,
@@ -114,6 +115,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         SELECT * FROM public.progressive_worker_reports WHERE sim_job_id=${executionId}::uuid`);
       const archived = await archiveReportFixture(connection, "worker", executionId, Number(source.sequence));
       const readerScopes: Array<"wrapped-delivery" | "ordinary-reclaim"> = [];
+      const ordinaryReadTimeouts: number[] = [];
       let revokeDuringRead = false;
       const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, readerDb: DB,
         delivery?: { deadlineAtMs: number }) => {
@@ -126,6 +128,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         ).toBe(true);
         if (readerDb === connection) {
           readerScopes.push("ordinary-reclaim");
+          ordinaryReadTimeouts.push(currentProgressiveReportReadTimeoutMs());
           if (delivery !== undefined)
             expect(delivery.deadlineAtMs, "ordinary reclaim reader deadline").toBeGreaterThan(Date.now());
         } else {
@@ -793,6 +796,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         expect(protectedOriginal).toMatchObject({completed_at:null,last_error:"Historical raw gateway owns this execution"});
         expect(readerScopes.slice(wrappedSendReadCount),
           "ordinary reclaim must restore its own report exactly once outside delivery").toEqual(["ordinary-reclaim"]);
+        expect(ordinaryReadTimeouts).toEqual([15_000]);
         expect(engineReclaims).toBe(0);
         const due = () => connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET retry_after=clock_timestamp()-interval '1 second'
           WHERE sim_job_id=${executionId}::uuid`);
@@ -814,6 +818,13 @@ export async function verifyProgressiveWorkerArchiveDelivery(
           last_error: expect.stringContaining("readback"),
         });
         expect(engineReclaims).toBe(0);
+        await connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET attempt_count=1,
+          retry_after=clock_timestamp()-interval '1 second',last_error=${ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT}
+          WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${source.point_content_signature}`);
+        const beforeExtendedRead = ordinaryReadTimeouts.length;
+        expect(await reclaimProgressiveArchives(connection,reclaimSettings,1)).toBe(0);
+        expect(ordinaryReadTimeouts).toHaveLength(beforeExtendedRead + 1);
+        expect(ordinaryReadTimeouts.at(-1)).toBe(30_000);
         let priorReads = fetcher.mock.calls.length;
         expect(
           await reclaimProgressiveArchives(connection, reclaimSettings, 1),

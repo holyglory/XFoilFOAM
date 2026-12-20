@@ -3,8 +3,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ProgressiveEvidenceCustodyReceipt } from "@aerodb/db";
 import {
   preflightProgressiveArchive,
+  progressiveArchiveReclaimReadTimeout,
   runArchiveReclaimPass,
 } from "../src/progressive-archive-reclaim";
+import { ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT } from "../src/progressive-worker-read-timeout";
 
 const bytes = Buffer.from("immutable archive bytes");
 const remote = {
@@ -27,6 +29,33 @@ it("gives both archive queues work within the existing eight-claim pass", async 
   expect(await runArchiveReclaimPass(legacy, progressive)).toBe(7);
   expect(legacy).toHaveBeenCalledWith(4);
   expect(progressive).toHaveBeenCalledWith(4);
+});
+
+it("extends only repeated automatic reclaim report timeouts", () => {
+  expect(
+    progressiveArchiveReclaimReadTimeout({
+      attemptCount: 1,
+      lastError: ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT,
+    }),
+  ).toBeUndefined();
+  expect(
+    progressiveArchiveReclaimReadTimeout({
+      attemptCount: 2,
+      lastError: ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT,
+    }),
+  ).toBe(30_000);
+  expect(
+    progressiveArchiveReclaimReadTimeout({
+      attemptCount: 2,
+      lastError: "Progressive archive readback returned HTTP 503",
+    }),
+  ).toBeUndefined();
+  expect(
+    progressiveArchiveReclaimReadTimeout({
+      attemptCount: 2,
+      lastError: "Archived progressive full report read failed",
+    }),
+  ).toBeUndefined();
 });
 
 it("observes safe sibling completion before reporting a reclaim failure", async () => {
