@@ -1628,7 +1628,26 @@ beforeAll(async () => {
   };
 }, 120_000);
 
+// Use the same per-case clock as the adjacent database claim/compose journeys.
+// Vitest reports a timeout without cancelling the underlying asynchronous work.
+// Keep its fixtures owned until it settles, even if the case already failed.
+const cfdDbCase = { timeout: 30_000 };
+const activeCfdCases = new Set<Promise<void>>();
+function isolatedCfdCase<T extends unknown[]>(run: (...args: T) => Promise<void>) {
+  return async (...args: T) => {
+    const active = run(...args);
+    activeCfdCases.add(active);
+    try {
+      await active;
+    } finally {
+      activeCfdCases.delete(active);
+    }
+  };
+}
+
 const fixtureCleanup = fixtureCleanupLifecycle(async () => {
+  // The case itself propagates every error. Cleanup only waits for ownership.
+  if (activeCfdCases.size) await Promise.allSettled(activeCfdCases);
   if (campaignIds.length)
     await cleanupOwnedFixtureIds(campaignIds, (owned) =>
       cleanupCampaignFixtures(db, {
@@ -1889,6 +1908,10 @@ async function cfdEvidenceFixture(
     );
     throw error;
   }
+  // An empty or foreign batch is a fixture failure. Do not retry a refused
+  // admission or let it surface later as a missing execution owner.
+  expect(leases.length, "CFD fixture did not acquire a batch").toBeGreaterThan(0);
+  for (const lease of leases) expect(lease.campaignId).toBe(campaignId);
   const execution = await materializeProgressiveCfdExecution(db, leases[0]);
   const [pool] = await db
     .select()
@@ -5322,7 +5345,7 @@ describe("progressive durable stage transitions", () => {
     expect(decisions).toHaveLength(0);
   }, 120_000);
 
-  it("does not close or refine a logically completed unit without physical stop proof", async () => {
+  it("does not close or refine a logically completed unit without physical stop proof", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     await db.execute(
       sql`UPDATE progressive_cfd_units SET state = 'complete', lease_token = NULL, lease_owner = NULL, lease_until = NULL WHERE work_id = ${fixture.leases[0].workId}`,
@@ -5335,7 +5358,7 @@ describe("progressive durable stage transitions", () => {
       closed: 0,
       waiting: 0,
     });
-  });
+  }));
 
   it.each(["active", "paused", "cancelled"])(
     "preserves %s campaign semantics when the exact precise grid is finished",
@@ -5363,7 +5386,7 @@ describe("progressive durable stage transitions", () => {
     120_000,
   );
 
-  it("finishes a sealed generation with honest gaps and does not repeatedly finish an attention campaign", async () => {
+  it("finishes a sealed generation with honest gaps and does not repeatedly finish an attention campaign", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture(3);
     expect(await reconcileProgressiveGenerationRequest(db)).toMatchObject({
       campaignId: fixture.campaignId,
@@ -5392,7 +5415,7 @@ describe("progressive durable stage transitions", () => {
       closed: 0,
       campaignsCompleted: 0,
     });
-  });
+  }));
 
   it("reconciles campaign completion after a pending profile-expansion request settles, even with no open CFD work", async () => {
     const fixture = await finishedFixture(3);
@@ -18733,7 +18756,7 @@ describe("durable progressive CFD units", () => {
     }
   }, 30_000);
 
-  it("keeps prior-generation stop safety scoped to the exact target and execution", async () => {
+  it("keeps prior-generation stop safety scoped to the exact target and execution", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await cfdEvidenceFixture();
     const originalLease = fixture.leases[0];
     const [stored] = await db.execute(sql`
@@ -18808,7 +18831,7 @@ describe("durable progressive CFD units", () => {
       targetId: originalLease.targetId,
     });
     expect((await claimCfd())?.generationId).toBe(generation.id);
-  });
+  }));
 
   it("preserves candidate-prefix eligibility and lazily falls back beyond unavailable heads", async () => {
     expect(PROGRESSIVE_CFD_CANDIDATE_PREFIX_SIZE).toBe(64);
@@ -19238,7 +19261,8 @@ describe("durable progressive CFD units", () => {
 
   it.each(["rans", "urans"] as const)(
     "reclaims only its stopped failed %s cell for an authorized retry",
-    async (regime) => {
+    cfdDbCase,
+    isolatedCfdCase(async (regime: "rans" | "urans") => {
       const fixture = await cfdEvidenceFixture(32.173, 3);
       const originalLease = fixture.leases[0];
       const evidenceId = await fixture.save(25, regime, originalLease.alpha, {
@@ -19371,7 +19395,7 @@ describe("durable progressive CFD units", () => {
           .set({ enabled: pool.enabled })
           .where(eq(solverExecutionPools.id, pool.id));
       }
-    },
+    }),
   );
 
   it("matches comparison conditions across geometries without merging different physical inputs", async () => {
@@ -19941,7 +19965,7 @@ describe("durable progressive CFD units", () => {
     expect(resultCount.count).toBe(0);
   });
 
-  it("distributes initial coverage before additional angles across the finite cohort", async () => {
+  it("distributes initial coverage before additional angles across the finite cohort", cfdDbCase, isolatedCfdCase(async () => {
     await fastCfdGeneration(true);
     expect(await initializeProgressiveCfdWork(db)).toBe(4);
     const first = (await claimCfd())!;
@@ -19967,7 +19991,7 @@ describe("durable progressive CFD units", () => {
       alpha: -2,
       stage: 2,
     });
-  });
+  }));
 
   it("prioritizes subsonic CFD targets, orders high Mach targets, and ignores leased work", async () => {
     const id = await campaign(
@@ -20415,7 +20439,7 @@ describe("subsonic through precise priority", () => {
       AND state='leased'`)).toEqual([{ lease_token: high.token }]);
   }, 120_000);
 
-  it("keeps all low grids on the earliest quota and checks the latest solver before a FAST lease", async () => {
+  it("keeps all low grids on the earliest quota and checks the latest solver before a FAST lease", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await scope(true, [-2, 0, 2], 0, 0.6);
     expect(await initializeProgressiveCfdWork(db)).toBe(8);
     await completionRollback(async connection => {
@@ -20464,7 +20488,7 @@ describe("subsonic through precise priority", () => {
       await connection.execute(sql`DELETE FROM pg_temp.progressive_cfd_recovery_plans`);
       expect(await claimProgressiveCfdUnit(connection, options)).toMatchObject({ stage: 2, id: first!.first });
     });
-  });
+  }));
 
   async function storedState(campaignId: string) {
     return db.execute(sql`SELECT generation.id, generation.epoch_id, generation.scope_key, generation.scope_signature,
@@ -20524,38 +20548,38 @@ describe("subsonic through precise priority", () => {
     return lease;
   }
 
+  async function registerFastArchive(attemptId: string) {
+    const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, attemptId));
+    const digest = analysisContentHash({ attemptId, kind: "fast-pass-closure" });
+    const identity = {
+      bucket: "isolated-pass-closure", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
+      storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
+      crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
+      manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+    };
+    const owner = {
+      resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
+      engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
+      solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg,
+    };
+    const [bundle] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "engine_bundle",
+      storageKey: identity.objectKey, mimeType: "application/zstd", sha256: digest, byteSize: identity.storedByteSize }).returning();
+    const [manifest] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "manifest",
+      storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json", sha256: identity.manifestSha256,
+      byteSize: identity.manifestByteSize }).returning();
+    await registerVerifiedBrokeredEvidenceArchive(db, { resultId: raw.resultId!, resultAttemptId: raw.id,
+      sourceArtifactId: bundle.id, manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
+      memberSet: progressiveArchiveMembers });
+  }
+
+  async function policyScope(campaignId: string) {
+    const [row] = await db.execute(sql`SELECT epoch.id, campaign.current_plan_revision_id
+      FROM calculation_epochs epoch CROSS JOIN sim_campaigns campaign
+      WHERE epoch.current AND campaign.id = ${campaignId}::uuid`);
+    return { campaignId, epochId: String(row.id), planRevisionId: String(row.current_plan_revision_id) };
+  }
+
   describe("prioritizes subsonic CFD targets under steady FAST passes", () => {
-    async function registerFastArchive(attemptId: string) {
-      const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, attemptId));
-      const digest = analysisContentHash({ attemptId, kind: "fast-pass-closure" });
-      const identity = {
-        bucket: "isolated-pass-closure", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
-        storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
-        crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
-        manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
-      };
-      const owner = {
-        resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
-        engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
-        solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg,
-      };
-      const [bundle] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "engine_bundle",
-        storageKey: identity.objectKey, mimeType: "application/zstd", sha256: digest, byteSize: identity.storedByteSize }).returning();
-      const [manifest] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "manifest",
-        storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json", sha256: identity.manifestSha256,
-        byteSize: identity.manifestByteSize }).returning();
-      await registerVerifiedBrokeredEvidenceArchive(db, { resultId: raw.resultId!, resultAttemptId: raw.id,
-        sourceArtifactId: bundle.id, manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
-        memberSet: progressiveArchiveMembers });
-    }
-
-    async function policyScope(campaignId: string) {
-      const [row] = await db.execute(sql`SELECT epoch.id, campaign.current_plan_revision_id
-        FROM calculation_epochs epoch CROSS JOIN sim_campaigns campaign
-        WHERE epoch.current AND campaign.id = ${campaignId}::uuid`);
-      return { campaignId, epochId: String(row.id), planRevisionId: String(row.current_plan_revision_id) };
-    }
-
     it("advances ordinary FAST passes from archived attempts and keeps an issued Mach 1 lease across new low enrollment", async () => {
       const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
       const grid = [0, 2, 5, 10];
@@ -22665,13 +22689,35 @@ describe("subsonic through precise priority", () => {
       const batch = await claimProgressiveCfdBatch(capture(connection), { ...fixture.options, maximumUnits: 1 });
       expect(batch[0]!.workId).not.toBe(fixture.near.id);
     });
-    // Dedicated capture below also checks that the traversal remains directly
-    // usable by the pending target index rather than an aggregate over units.
-    const plans = await completionQuery(connection => connection.execute(sql`EXPLAIN (FORMAT JSON) SELECT id,target_id FROM progressive_work
-      WHERE generation_id=${fixture.generationId}::uuid AND stage=3 AND state='pending'
-        AND target_id > ${firstWindow[firstWindow.length - 1]!.target_id}
-      ORDER BY target_id,id LIMIT ${PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT}`));
-    expect(JSON.stringify(plans)).toMatch(/progressive_work_pending_target_idx|Index Scan|Index Only Scan/);
+    const traversal = sql`SELECT work.id, work.target_id FROM progressive_work work
+      WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=3 AND work.state='pending'
+        AND work.target_id > ${firstWindow[firstWindow.length - 1]!.target_id}
+      ORDER BY work.target_id, work.id LIMIT ${PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT}`;
+    expect(await completionQuery(connection => connection.execute(traversal))).toEqual(
+      pendingScopes.slice(firstWindow.length, firstWindow.length + PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT),
+    );
+    // A sequential scan can legitimately win for 198 scopes. Measure the same
+    // range at campaign size with the migrated indexes and normal planner costs.
+    // Only pending scheduling keys are staged, and only inside this rollback.
+    await completionRollback(async connection => {
+      await connection.execute(sql`CREATE TEMP TABLE progressive_work
+        (LIKE public.progressive_work INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES) ON COMMIT DROP`);
+      await connection.execute(sql`SET LOCAL search_path=pg_temp,public`);
+      await connection.execute(sql`INSERT INTO pg_temp.progressive_work(generation_id,target_id,stage)
+        SELECT ${fixture.generationId}::uuid, encode(sha256(convert_to(n::text,'UTF8')),'hex'), 3
+        FROM generate_series(1,32380) n`);
+      await connection.execute(sql`ANALYZE pg_temp.progressive_work`);
+      const plans = await connection.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${traversal}`);
+      expect(JSON.stringify(plans)).toMatch(/progressive_work_pending_target_idx|Index Scan|Index Only Scan/);
+      const plan = (plans[0]!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
+      expect(plan).toMatchObject({
+        "Node Type": "Limit", "Actual Rows": PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT, "Temp Written Blocks": 0,
+        Plans: [{
+          "Node Type": expect.stringMatching(/^Index (Only )?Scan$/), "Relation Name": "progressive_work",
+          "Index Cond": expect.stringContaining("target_id >"), "Actual Rows": PROGRESSIVE_CFD_COMPLETION_SCOPE_LIMIT,
+        }],
+      });
+    });
     const first = await boundedClaim(1);
     expect(first[0]!.workId).not.toBe(fixture.near.id);
     expect((await completionCursor(fixture.campaignId))[0]!.precise_completion_cursor).toMatchObject({
@@ -23909,17 +23955,26 @@ describe("subsonic through precise priority", () => {
   }, 120_000);
 
   it("holds dirty FAST obligations, then admits low precise independently of high FAST and rechecks enrollment", async () => {
+    const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
     const fixture = await scope(true);
     await initializeProgressiveCfdWork(db);
     const fast = (await claimCfd())!;
     expect(fast.physical.derived.mach).toBeCloseTo(0.5);
-    expect((await finish(fast, true)).settlement).toMatchObject({ complete: 1 });
-    await advanceProgressiveCfdStages(db);
-    await initializeProgressiveCfdWork(db);
-    await activatePasses(fixture);
+    const finished = await finish(fast, true);
+    expect(finished.settlement).toMatchObject({ complete: 1 });
+    expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 1 });
+    expect(await initializeProgressiveCfdWork(db)).toBe(1);
+    // The legacy fit is unavailable even though its one steady unit was
+    // accepted. Only real adoption reopens that terminal work for proof.
+    const fastState = () => db.execute(sql`SELECT state FROM progressive_work WHERE id=${fast.workId}::uuid`);
+    expect(await fastState()).toEqual([{ state: "gap" }]);
+    const identity = await policyScope(fixture.campaignId);
+    const preview = await previewFastPassPolicy(db, identity);
+    expect(await activateFastPassPolicy(db, identity, preview.reviewSha256)).toMatchObject({ activated: true });
+    expect(await fastState()).toEqual([{ state: "pending" }]);
 
-    async function readGate() {
-      const [gate] = await db.execute(sql`
+    async function readGate(connection = db) {
+      const [gate] = await connection.execute(sql`
         WITH ${progressiveAdmissionFrontierSql(fixture.epochId)}
         SELECT ${progressiveCampaignActiveStageSql(sql`generation.campaign_id`, sql`generation.stage`)} AS stage,
           ${progressiveFastPassCompleteSql()} AS initialized,
@@ -23931,30 +23986,32 @@ describe("subsonic through precise priority", () => {
     }
 
     const blocked = { stage: 2, initialized: false, admitted: false };
+    await completionRollback(async connection => {
+      await connection.execute(sql`DELETE FROM progressive_fast_pass_targets WHERE work_id=${fast.workId}::uuid`);
+      expect(await readGate(connection)).toEqual(blocked);
+      expect(await claimProgressiveCfdUnit(connection, {
+        owner: "isolated-cfd", leaseSeconds: 120, localTimeStepVersion: 1,
+      })).toBeNull();
+    });
     expect(await readGate()).toEqual(blocked);
     expect(await claimCfd()).toBeNull();
-    // The test supplies the projector's contract for a single stopped, accepted
-    // angle. All higher-speed targets stay dirty throughout low precise.
-    await db.execute(sql`
-      INSERT INTO progressive_fast_pass_targets(work_id,campaign_id,generation_id,target_id,high,required)
-      SELECT work.id,${fixture.campaignId}::uuid,work.generation_id,work.target_id,member.cohort='high',cardinality(scope.angles)
-      FROM progressive_work work JOIN progressive_generation_targets scope
-        ON scope.generation_id=work.generation_id AND scope.target_id=work.target_id
-      JOIN progressive_generation_cohort_targets member
-        ON member.generation_id=work.generation_id AND member.target_id=work.target_id
-      WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=2
-      ON CONFLICT (work_id) DO NOTHING
-    `);
+    await registerFastArchive(finished.evidenceId);
+    await refreshFastPassTargets(db, fixture.epochId);
+    expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 1 });
+    expect(await fastState()).toEqual([{ state: "complete" }]);
+    // Closing FAST dirties its proof. Recheck it before advancing the cursor,
+    // leaving both higher-speed targets dirty throughout low precise.
     expect(await readGate()).toEqual(blocked);
-    await db.execute(sql`UPDATE progressive_fast_pass_targets SET credited=1,dirty=false,checked_at=clock_timestamp()
-      WHERE work_id=${fast.workId}::uuid AND required=1 AND NOT high`);
-    await advanceProgressiveGenerationCohorts(db, fixture.generationId);
+    await refreshFastPassTargets(db, fixture.epochId);
+    expect(await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}'
+      WHERE generation_id=${fixture.generationId}::uuid AND high RETURNING work_id`)).toHaveLength(2);
+    expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 0 });
     expect(await readGate()).toEqual({ stage: 3, initialized: true, admitted: true });
     const low = (await claimCfd())!;
     expect(low).toMatchObject({ stage: 3, targetId: fast.targetId });
     expect(await claimCfd()).toBeNull();
     expect((await finish(low, true)).settlement).toMatchObject({ complete: 1 });
-    await advanceProgressiveCfdStages(db);
+    expect(await advanceProgressiveCfdStages(db)).toMatchObject({ closed: 1 });
     expect(await readGate()).toEqual(blocked);
     expect(await db.execute(sql`WITH ${progressiveAdmissionFrontierSql(fixture.epochId)}
       SELECT high_allowed FROM progressive_admission_frontier WHERE campaign_id=${fixture.campaignId}::uuid`))
