@@ -1132,6 +1132,41 @@ it("prepares 0252 online, retains all path owners, refuses drift and repairs onl
   }
 }, 120_000);
 
+it("normal migrate prepares 0223 online from the pre-0198 report schema with the exact ordered journal", async () => {
+  const name = dbName + "_0197";
+  const url = new URL(targetUrl);
+  url.pathname = "/" + name;
+  const prior = makeMigrationFolder(197);
+  await admin!.unsafe(`CREATE DATABASE "${name}"`);
+  const db = postgres(url.toString(), { max: 1 });
+  try {
+    await migrate(drizzle(db), { migrationsFolder: prior });
+    const columns = () => db`SELECT c.relname AS name, EXISTS (
+      SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attname='result_payload_hash'
+        AND NOT a.attisdropped) AS has_payload
+      FROM pg_class c WHERE c.oid IN ('public.progressive_worker_reports'::regclass,
+        'public.progressive_remote_reports'::regclass) ORDER BY c.relname`;
+    const expected = (has_payload: boolean) =>
+      ["progressive_remote_reports", "progressive_worker_reports"].map(name => ({ name, has_payload }));
+    expect([...(await columns())]).toEqual(expected(false));
+    await promisify(execFile)(process.execPath, ["--import", "tsx", resolve(here, "../src/migrate.ts")], {
+      cwd: resolve(here, "../../.."),
+      env: { ...process.env, DATABASE_URL: url.toString() },
+      timeout: 90_000,
+    });
+    expect([...(await columns())]).toEqual(expected(true));
+    const actual = await db`SELECT hash, created_at::text AS created_at
+      FROM drizzle.__drizzle_migrations ORDER BY id`;
+    expect([...actual]).toEqual(readMigrationFiles({ migrationsFolder: migrations }).map(m => ({
+      hash: m.hash, created_at: String(m.folderMillis),
+    })));
+  } finally {
+    await db.end();
+    await admin!.unsafe(`DROP DATABASE "${name}"`);
+    rmSync(prior, { recursive: true, force: true });
+  }
+}, 120_000);
+
 it("normal migrate prepares 0223 online, recovers an interrupted build and preserves real FK protection", async () => {
   const name = dbName + "_payloads",
     url = new URL(targetUrl);

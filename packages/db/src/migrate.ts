@@ -2,6 +2,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/postgres-js";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import { createClient } from "./client";
 import { prepareMigrationSession } from "./migration-session";
@@ -57,7 +58,9 @@ try {
       const through0198 = readMigrationFiles(config).filter(
         (m) => m.folderMillis <= 1794902400000,
       );
-      await new PgDialect().migrate(through0198, db._.session, config);
+      // PgDialect.migrate takes a schema-free session. Wrap the same single-connection
+      // pool so the prefix inherits the connection settings prepared above.
+      await new PgDialect().migrate(through0198, drizzle(sql)._.session, config);
     }
     await prepareSolverEvidenceOwnerIndexes(sql);
     await prepareReportPayloadReferenceIndexes(sql);
