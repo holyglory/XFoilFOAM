@@ -252,3 +252,21 @@ cases, including accepted RANS preview/apply/recovery and rejection of untyped,
 non-converged, stalled, unsteady, stale or mismatched RANS evidence. The consumer
 fixture covers both RANS and URANS through the same PostgreSQL, HTTP and storage
 boundary. No live cleanup is performed.
+
+Retirement failure logs carry a compact `diagnostic` with a fixed phase and
+class, optionally a bounded HTTP status, SQLSTATE and metadata-admission replay
+count/wait. Phases distinguish source, receipt, upload, fresh verification,
+checkpoint, archive replay, local ownership, authorization and native execution.
+No error message, cause, query, path, source identity, URL or credential enters
+this diagnostic. Manual CLI failures use fixed reason text; automatic logs keep
+their existing retry bucket. The `workerRetirementRetry` document, intervals,
+successful transfer counters and all custody/removal gates remain unchanged.
+
+Both registered and native-original fresh verification use the same existing
+read-only POST admission helper. Only the exact `sync_capacity_busy` response
+with consistent bounded `Retry-After`, byte length and JSON metadata can replay
+before admission. The existing eight-replay/30-second wait cap, same serialized
+challenge/source/generation and same absolute signal remain authoritative. A
+generic or post-admission 503, lost transport, authentication failure, changed
+source or malformed proof stays held. PUT is always single-shot. A late 503
+cannot be reclassified as pre-admission from its timing or status alone.

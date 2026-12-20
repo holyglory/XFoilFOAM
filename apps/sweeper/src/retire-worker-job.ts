@@ -90,16 +90,11 @@ try {
   console.log(JSON.stringify(receipt));
 } catch (error) {
   // Do not log request errors or SQL with payloads, bindings, signed links or credentials.
-  const reason = error instanceof ClosedWorkerRetentionBusy ? "Closed worker retention busy" :
-    error instanceof ArchiveAdmissionBusy ? "Archive admission busy" :
-    error instanceof FileRetentionHold ? error.message :
-    error instanceof Error && /^[a-zA-Z0-9 ,.-]{1,140}$/.test(error.message) ? error.message : "custody check failed";
-  const database = databaseSqlState(error);
-  console.error(JSON.stringify({ job, status: "held", reason,
+  const { workerRetirementFailureFields } = await import("./worker-retirement-diagnostics");
+  console.error(JSON.stringify({ job, status: "held",
     elapsedMs: Math.round(performance.now() - started), route, requests, responses, busy, lastStatus,
-    failure: error instanceof ClosedWorkerRetentionBusy || error instanceof ArchiveAdmissionBusy ? "busy" : error instanceof FileRetentionHold ? "native" :
-      error instanceof Error && ["TimeoutError","AbortError","TypeError"].includes(error.name) ? error.name : "verification",
-    ...(database ? { database } : {}) }));
+    ...workerRetirementFailureFields(error, { native: error instanceof FileRetentionHold,
+      busy: error instanceof ClosedWorkerRetentionBusy ? "worker" : error instanceof ArchiveAdmissionBusy ? "archive" : undefined }) }));
   process.exitCode = 1;
 } finally {
   requestChannel.unsubscribe(onRequest);

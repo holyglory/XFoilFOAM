@@ -15,6 +15,7 @@ import {
   putWorkerOriginalMediaCustody,
   verifyWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
+import { inRetirementPhase, markRetirementFailure } from "./worker-retirement-diagnostics";
 
 export type WorkerRetirementMediaRow = {
   id: string;
@@ -40,6 +41,7 @@ export class WorkerOriginalMediaTransferBudget extends Error {
   ) {
     super("Original media preparation reached its transfer budget");
     this.name = "WorkerOriginalMediaTransferBudget";
+    markRetirementFailure(this, { phase: "upload", code: "bounded-transfer" });
   }
 }
 type Point = {
@@ -252,7 +254,7 @@ export async function prepareWorkerRetirementMediaSources(
   };
   const read = async (entry: WorkerRetirementMediaSource, requestSignal: AbortSignal) => {
     try {
-      return await readWorkerOriginalMediaCustody(db, entry.source, requestSignal);
+      return await inRetirementPhase("receipt", () => readWorkerOriginalMediaCustody(db, entry.source, requestSignal));
     } catch (error) {
       requestSignal.throwIfAborted();
       // A 409 may also be an authority refusal. Only the existing create-only
@@ -291,7 +293,7 @@ export async function prepareWorkerRetirementMediaSources(
       }
       const batch = entries.slice(index, index + count);
       if (count > 1) {
-        const values = await readWorkerOriginalMediaCustodies(db, batch.map(e => e.source), signal);
+        const values = await inRetirementPhase("receipt", () => readWorkerOriginalMediaCustodies(db, batch.map(e => e.source), signal));
         if (values === null) {
           // A single absent collection route selects the old bounded contract
           // for the remaining turn, without retrying any other failure.
@@ -375,7 +377,7 @@ export async function prepareWorkerRetirementMediaSources(
         // cleanup even on abort. Reserve before dispatch, including failed PUTs.
         reservedFiles++;
         reservedBytes += source.byteSize;
-        receipt = await entry.put();
+        receipt = await inRetirementPhase("upload", () => entry.put());
         successfulFiles++;
         successfulBytes += source.byteSize;
         if (smallPngFastPath) {
@@ -404,7 +406,7 @@ export async function prepareWorkerRetirementMediaSources(
     ({ receipt }) => receipt.source,
     signal,
     async ({ receipt, entry }, requestSignal): Promise<WorkerRetirementOriginalMedia> => {
-      const readback = await entry.verify(receipt, requestSignal);
+      const readback = await inRetirementPhase("fresh-verification", () => entry.verify(receipt, requestSignal));
       return { receipt, challengeId: readback.challengeId, readback };
     },
   )) {
