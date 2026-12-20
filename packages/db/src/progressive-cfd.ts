@@ -357,8 +357,8 @@ export async function claimProgressiveCfdUnit(
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
-    const passFrontier = fastPassFrontierSql(String(epoch.id));
-    const admission = sql`${progressiveAdmissionFrontierSql(String(epoch.id))}, ${passFrontier}`;
+    // The combined policy already supplies both frontiers.
+    const admission = progressiveAdmissionFrontierSql(String(epoch.id));
     const passGuard = fastPassAllowsUnitSql();
     const managedFast = sql`(work.stage = 2 AND NOT generation.benchmark_only AND EXISTS (
       SELECT FROM fast_pass_frontier pass WHERE pass.campaign_id = generation.campaign_id))`;
@@ -1047,7 +1047,7 @@ export async function claimProgressiveCfdUnit(
         AND ${fastPassAllowsUnitSql(true)}
     )` : sql``;
     const [leased] = await connection.execute(sql`
-      ${campaign.fast_pass === true ? sql`WITH ${passFrontier}` : sql``}
+      ${campaign.fast_pass === true ? sql`WITH ${fastPassFrontierSql(String(epoch.id))}` : sql``}
       UPDATE progressive_cfd_units AS unit SET state = 'leased', lease_token = ${token}, lease_owner = ${input.owner},
         lease_until = clock_timestamp() + ${input.leaseSeconds} * interval '1 second', attempts = attempts + 1,
         error = CASE WHEN retry_after IS NOT NULL THEN NULL ELSE error END, retry_after = NULL
