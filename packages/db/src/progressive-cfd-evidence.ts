@@ -11,7 +11,7 @@ import {
 } from "../../engine-client/src/solver-budget";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import { readProgressiveRemoteRetention, readProgressiveRemoteSourceClassifications } from "./progressive-remote-retention";
-import { assertStoppedProgressiveStorage } from "./progressive-stopped-storage";
+import { assertStoppedProgressiveStorageRecovery } from "./progressive-stopped-storage";
 import { resolveProgressiveRemoteEvidence, assertProgressiveReportedManifest, ProgressiveRemoteEvidenceConflict, type ProgressiveRemoteEvidenceReference } from "./progressive-remote-evidence";
 import { readProgressiveDiagnosticRecoverySources } from "./progressive-cfd-diagnostic-recovery";
 import { progressiveRemotePointProjection, assertProgressiveRemotePhysicalCase } from "./progressive-remote-point-projection";
@@ -498,7 +498,7 @@ export async function assertProgressiveStorageEvidenceRecoveryJob(
       throw new ProgressiveCfdEvidenceScopeClosed(
         "Historical progressive recovery requires an immutable storage-only receipt",
       );
-    await assertStoppedProgressiveStorage(db, source.delivery);
+    await assertStoppedProgressiveStorageRecovery(db, source.delivery, retained.report);
     const { assertProgressiveRemoteEvidenceAttempt } =
       await import("./progressive-remote-evidence-receipts");
     await assertProgressiveRemoteEvidenceAttempt(db, {

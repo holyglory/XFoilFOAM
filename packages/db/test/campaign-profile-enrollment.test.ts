@@ -190,6 +190,8 @@ import { claimJobForIngest } from "../../../apps/sweeper/src/ingest-lease";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
 import {
   assertProgressiveCfdEvidenceJob,
+  assertProgressiveStorageEvidenceRecoveryJob,
+  ProgressiveCfdEvidenceScopeClosed,
   recordProgressiveCfdEvidence,
   recordProgressiveCfdRuntimeProgress,
 } from "../src/progressive-cfd-evidence";
@@ -18146,6 +18148,23 @@ describe("progressive CFD evidence accounting", () => {
           }
         },
       );
+      // The write-side recheck must hold both owners even for a receipt
+      // already linked by the previous pass. Probe locks must not survive.
+      await db.transaction(async (transaction) => {
+        const selected = fixtures[1];
+        await assertProgressiveStorageEvidenceRecoveryJob(
+          transaction as unknown as DB,
+          selected.jobId,
+          scope,
+          [selected.resultAttemptId],
+        );
+        for (const statement of [
+          sql`SELECT id FROM sim_jobs WHERE id=${selected.jobId}::uuid FOR UPDATE NOWAIT`,
+          sql`SELECT id FROM sync_sweep_promises WHERE id=${selected.promiseId}::uuid FOR UPDATE NOWAIT`,
+        ]) {
+          await expect(observer.db.execute(statement)).rejects.toMatchObject({ code: "55P03" });
+        }
+      });
       await withHeldRows(
         [
           sql`SELECT id FROM sim_campaigns WHERE id=${campaignId}::uuid FOR UPDATE`,
@@ -18363,8 +18382,21 @@ describe("progressive CFD evidence accounting", () => {
       "exact stored job evidence",
     );
     const wrongAngle = await fixture.save(55, "urans", 99);
-    await expect(fixture.record([wrongAngle])).rejects.toThrow(
-      "immutable physical/numerical scope",
+    const outsideScope = fixture.record([wrongAngle]);
+    await expect(outsideScope).rejects.toBeInstanceOf(ProgressiveCfdEvidenceScopeClosed);
+    await expect(outsideScope).rejects.toThrow(
+      /^Progressive CFD delivery changed its exact physical scope$/,
+    );
+    // A real angle with the campaign preset instead of the immutable
+    // execution revision reaches the separate numerical identity check.
+    const wrongRevision = await fixture.save(55);
+    expect(fixture.leases[0].revisionId).not.toBe(fixture.execution.revision.id);
+    await db
+      .update(resultAttempts)
+      .set({ simulationPresetRevisionId: fixture.leases[0].revisionId })
+      .where(eq(resultAttempts.id, wrongRevision));
+    await expect(fixture.record([wrongRevision])).rejects.toThrow(
+      "CFD evidence differs from the immutable physical/numerical scope",
     );
     await expect(
       assertProgressiveCfdEvidenceJob(
@@ -18385,6 +18417,10 @@ describe("progressive CFD evidence accounting", () => {
       sql`SELECT count(*)::integer AS count FROM progressive_cfd_evidence WHERE attempt_token = ${fixture.leases[0].token}`,
     );
     expect(count.count).toBe(0);
+    const [unit] = await db.execute(
+      sql`SELECT active_seconds FROM progressive_cfd_units WHERE id = ${fixture.leases[0].id}`,
+    );
+    expect(unit.active_seconds).toBe(0);
   });
 
   it("rolls back a batch containing evidence from outside the exact job", async () => {
