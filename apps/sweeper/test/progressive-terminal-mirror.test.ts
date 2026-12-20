@@ -4844,15 +4844,33 @@ describe("registered terminal progressive mirror reconciliation", () => {
             expect((await promise())[0]).toEqual(before);
             if (scenario.kind === "base")
               await fork(async (c) => {
-                const background = await reconcileTerminalMirrorBackgroundPass(
-                  c,
-                  http(),
-                );
+                const sweep = () => reconcileTerminalMirrorBackgroundPass(c, http());
+                const intake = () => reconcileTerminalProgressiveMirror(c, {
+                  promiseId, bounded: true, fetcher: http(),
+                });
+                // Intake loses this poll while the background check owns the
+                // flight. The next background poll cannot win the race again.
+                const [background, collision] = await Promise.all([sweep(), intake()]);
+                expect(collision).toEqual({ outcome: "busy", retryNextPass: true });
                 expect(background.outcome).toBe(
                   normalized ? "reconciled" : "checking",
                 );
                 if (normalized)
                   expect(background).toMatchObject({ settled: true });
+                expect(await sweep()).toEqual({ outcome: "busy" });
+                const [next, backgroundCollision] = await Promise.all([intake(), sweep()]);
+                expect(backgroundCollision).toEqual({ outcome: "busy" });
+                expect(next.outcome).toBe(normalized ? "no-candidate" : "recently-inspected");
+                // Also yield in reverse. An absent peer cannot hold the lane
+                // past two poll intervals, even when it never tries again.
+                expect(await intake()).toEqual({ outcome: "busy", retryNextPass: true });
+                const now = performance.now();
+                const later = vi.spyOn(performance, "now").mockReturnValue(now + 10_001);
+                try {
+                  expect((await intake()).outcome).toBe(next.outcome);
+                } finally {
+                  later.mockRestore();
+                }
               });
             const normal = () =>
               reconcileTerminalProgressiveMirror(db, {

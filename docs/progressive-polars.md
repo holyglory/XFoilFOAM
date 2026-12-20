@@ -288,7 +288,11 @@ The independent recovery loop uses the existing registered terminal-mirror
 reconciler for one named conflict per pass. It keeps the normal two-page/two-source
 verification bound and a 15-second request/launch budget, without capacity waits.
 Verified scan progress survives HTTP failure; overlapping reconciliation shares
-one in-flight owner. All terminal report, delivery, custody and hub receipt checks
+one in-flight owner. When intake and the background scan contend, the current
+owner yields the next turn to the other loop for up to ten seconds. Intake
+rotates a missed turn on its ordinary five-second poll. A check that actually
+runs without progress retains the one-minute backoff. All terminal report,
+delivery, custody and hub receipt checks
 still apply before release. Intake retries normally after reconciliation.
 
 The named terminal-mirror CLI also accepts the separate operator flag

@@ -316,7 +316,7 @@ it("queues a named rolled-back conflict for independent bounded reconciliation a
   await Promise.all([normal, recovery]);
 });
 
-it("advances named checking passes on ordinary turns without losing concurrent conflicts or blocking intake", async () => {
+it.each([false, true])("advances named checks without blocking intake or losing concurrent conflicts (contended handoff %s)", async (contended) => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-12-15T16:00:00Z"));
   vi.spyOn(console, "log").mockImplementation(() => {});
@@ -349,6 +349,7 @@ it("advances named checking passes on ordinary turns without losing concurrent c
     expect(options?.bounded).toBe(true);
     const id = options!.promiseId!;
     turns.push({ id, at: Date.now() - started });
+    if (contended && turns.length === 2) return { outcome: "busy", retryNextPass: true };
     if (id === first && ++checking <= 12) {
       if (checking === 1) {
         held = true;
@@ -376,21 +377,22 @@ it("advances named checking passes on ordinary turns without losing concurrent c
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(90_000);
     const firstTurns = turns.filter(turn => turn.id === first);
-    expect(firstTurns).toHaveLength(13);
+    expect(firstTurns).toHaveLength(contended ? 14 : 13);
     expect(firstTurns[1]!.at).toBe(25_000);
+    if (contended) expect(firstTurns[2]!.at).toBe(35_000);
     expect(firstTurns.at(-1)!.at).toBeLessThan(120_000);
     expect(turns.filter(turn => turn.id === second)).toEqual([{ id: second, at: 30_000 }]);
     expect(retired).toEqual(new Set([first, second]));
     expect(intake.mock.calls.filter(call => !call[3]?.expiredPending)).toHaveLength(23);
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(reconcile).toHaveBeenCalledTimes(14);
+    expect(reconcile).toHaveBeenCalledTimes(contended ? 15 : 14);
   } finally {
     owner.abort();
     release();
     await Promise.all([normal, recovery]);
   }
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(reconcile).toHaveBeenCalledTimes(14);
+  expect(reconcile).toHaveBeenCalledTimes(contended ? 15 : 14);
 });
 
 it("keeps at most 64 outstanding prior conflicts and admits overflow after cleanup", async () => {
