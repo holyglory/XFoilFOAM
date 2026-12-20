@@ -498,13 +498,15 @@ export async function claimProgressiveCfdUnit(
       JOIN progressive_generations generation ON generation.id = work.generation_id`;
     // A managed campaign that is still in FAST must not search the precise
     // backlog, even on a capability miss or a completely empty ready list.
-    const campaignCandidate = (mode: "ordinary" | "stage2" | "ready") => sql`
-      SELECT 1 ${mode === "ready" ? fastPassReadySourceSql() : ordinarySource}
+    const campaignCandidate = (mode: "ordinary" | "stage2" | "ready") => {
+      const probe = sql`SELECT 1 ${ordinarySource}
       WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
         AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
         AND work.state = 'pending' AND unit.state = 'pending'
-        AND ${mode === "ready" ? sql`NOT generation.benchmark_only` : sql`
+        AND ${mode === "ready" ? sql`unit.id = nominee.id AND work.id = ready.work_id
+          AND work.stage = 2 AND NOT generation.benchmark_only` : sql`
           ${mode === "stage2" ? sql`work.stage = 2` : sql`work.stage IN (2, 3)`}
+          AND (managed.campaign_id IS NULL OR work.stage = 3)
           AND work.stage = ${effectiveProgressiveStageSql()} AND (NOT generation.benchmark_only OR work.stage = 2)`}
         AND ${passGuard}
         AND ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)}
@@ -512,7 +514,14 @@ export async function claimProgressiveCfdUnit(
         AND ${previousExecutionStopped} AND ${campaignWindowFilter}
         AND ${attemptAvailable} AND unit.active_seconds < ${effectiveBudget}
         AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
-    `;
+      `;
+      if (mode !== "ready") return probe;
+      if (input.checkpointContinuationsOnly || input.allowedSolverFamilies?.every(family =>
+        family === "pimpleFoam" || family === "rhoPimpleFoam")) return sql`SELECT 1 WHERE false`;
+      return sql`SELECT 1 ${fastPassReadySourceSql(input.sameTarget)}
+        CROSS JOIN LATERAL (${probe} LIMIT 1) eligible
+        WHERE pass.campaign_id = campaign.id`;
+    };
     const [campaign] = await connection.execute(sql`
       WITH ${admission}
         ${shortOnly ? sql`, ${progressiveCohortReadinessSql(String(epoch.id))}` : sql``}
@@ -521,14 +530,14 @@ export async function claimProgressiveCfdUnit(
           WHERE frontier.campaign_id = campaign.id) AS subsonic_first,
         coalesce((SELECT high_allowed FROM progressive_admission_frontier frontier
           WHERE frontier.campaign_id = campaign.id), true) AS high_allowed,
-        managed.campaign_id IS NOT NULL AS fast_pass,
+        managed.campaign_id IS NOT NULL AS fast_pass, managed.high AS fast_high,
         CASE WHEN managed.campaign_id IS NOT NULL THEN managed.fast_complete
           ELSE NOT EXISTS (${campaignCandidate("stage2")}) END AS all_stage3
       FROM sim_campaigns campaign
       LEFT JOIN fast_pass_frontier managed ON managed.campaign_id = campaign.id
       WHERE campaign.status IN ('active', 'attention') AND CASE
         WHEN managed.campaign_id IS NOT NULL AND NOT managed.fast_complete
-          THEN EXISTS (${campaignCandidate("ready")})
+          THEN managed.quota IS NOT NULL AND EXISTS (${campaignCandidate("ready")})
         ELSE EXISTS (${campaignCandidate("ordinary")}) END
       -- Composition needs this same mutex. Acquire it before generation/work
       -- locks instead of upgrading a shared campaign lock afterwards.
@@ -586,7 +595,7 @@ export async function claimProgressiveCfdUnit(
     const preferredWork = input.preferredWorkId
       ? sql`AND work.id = ${input.preferredWorkId}::uuid AND target.mach > 0 AND target.mach < 1`
       : sql``;
-    const preciseOnly = campaign.all_stage3 && !maintenance;
+    const preciseOnly = campaign.all_stage3 && (!maintenance || campaign.fast_pass === true);
     const cohortReadiness = preciseOnly || (fastOnly && !shortOnly)
       ? sql``
       : sql`, ${progressiveCohortReadinessSql(
@@ -652,30 +661,24 @@ export async function claimProgressiveCfdUnit(
       AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
       AND (unit.purpose <> 'adaptive' OR ${initialCoverageComplete})`;
     if (fastOnly) {
-      // Only planner-selected IDs can become heads. Look up each head by
-      // primary key for the full guards and locks, continuing past a miss
-      // without falling back to an unrestricted scan or a different pass.
+      // Try untouched angles before retries. Within a class the planner's
+      // ready list supplies the angle order. Never sort or lock the whole
+      // population to choose one angle, even after a locked or exhausted head.
       selected = sql`selected AS MATERIALIZED (
         SELECT candidate.id
-        FROM (
-          SELECT unit.id ${fastPassReadySourceSql()}
-          JOIN polar_analysis_targets target ON target.id = work.target_id
-          WHERE generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
-            AND generation.plan_revision_id = ${campaign.current_plan_revision_id}::uuid
-            AND generation.status = 'active' AND work.state = 'pending'
-            AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
-            ${preferredWork}
-            ${input.sameTarget ? sql`AND generation.id = ${input.sameTarget.generationId}::uuid
-              AND work.target_id = ${input.sameTarget.targetId}` : sql``}
-          ORDER BY (unit.attempts = 0) DESC, generation.created_at, generation.id,
-            work.target_id, array_position(page.ready_ids, unit.id), unit.id
-          OFFSET 0
-        ) heads
-        JOIN LATERAL (
-          SELECT unit.id ${candidateFrom}
-          WHERE unit.id = heads.id AND ${candidateGuard}
-          LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
-        ) candidate ON true
+        FROM (SELECT fresh FROM (VALUES (true),(false)) classes(fresh) ORDER BY fresh DESC OFFSET 0) priority
+        CROSS JOIN LATERAL (
+          SELECT admitted.id ${fastPassReadySourceSql(input.sameTarget, input.preferredWorkId)}
+          CROSS JOIN LATERAL (
+            SELECT unit.id ${candidateFrom}
+            WHERE unit.id = nominee.id AND work.id = ready.work_id
+              AND (unit.attempts = 0 AND unit.active_seconds = 0) = priority.fresh
+              AND ${candidateGuard}
+            LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
+          ) admitted
+          WHERE pass.campaign_id = ${campaign.id}::uuid
+          LIMIT 1
+        ) candidate
         LIMIT 1
       )`;
     } else if (preciseOnly) {
@@ -713,14 +716,14 @@ export async function claimProgressiveCfdUnit(
         `);
         return candidate?.id ? String(candidate.id) : null;
       };
-      let selectedId = await selectStage3Candidate(
+      let selectedId = campaign.fast_high === true ? null : await selectStage3Candidate(
         sql`target.mach < 1.0`,
         sql`${alternateLowPrecise ? sql`CASE WHEN ${materialPriority} THEN 0 ELSE 1 END,
           CASE WHEN ${extensionPriority} THEN 0 ELSE 1 END, ${preciseClassOrder}` : sql``}
           generation.created_at, generation.id, CASE WHEN unit.purpose = 'initial' THEN 0 ELSE 1 END,
           unit.retry_after NULLS FIRST, unit.retry_after, unit.ordinal, work.target_id`,
       );
-      if (!selectedId && campaign.high_allowed)
+      if (!selectedId && campaign.high_allowed && campaign.fast_high !== false)
         selectedId = await selectStage3Candidate(
           sql`target.mach >= 1.0 OR target.mach IS NULL`,
           sql`target.mach, generation.created_at, generation.id,

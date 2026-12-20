@@ -11,7 +11,7 @@ import {
   progressiveFastPassCompleteSql,
   progressiveTargetCohortSql,
 } from "../src/progressive-execution-policy";
-import { fastPassAllowsUnitSql, fastPassFrontierSql } from "../src/progressive-fast-pass-admission";
+import { fastPassAllowsUnitSql, fastPassFrontierSql, fastPassReadySourceSql } from "../src/progressive-fast-pass-admission";
 import { authorizeProgressiveRemoteStart } from "../src/progressive-remote-start";
 import { readProgressiveRemoteContinuation } from "../src/progressive-remote-continuation";
 import { solverGeometryCompatibility } from "../src/solver-evidence-geometry";
@@ -20199,7 +20199,48 @@ describe("subsonic through precise priority", () => {
       expect(await connection.execute(sql`SELECT lease_token FROM progressive_cfd_units
         WHERE id=${low.first}::uuid AND state='leased'`)).toEqual([{ lease_token: first.token }]);
     });
-  });
+
+    // Measure the first-pass access path separately from the real claims
+    // above. Only scheduling keys are needed at campaign scale. No numerical
+    // requests, attempts, solver results or evidence are copied or inserted.
+    await completionRollback(async connection => {
+      await connection.execute(sql`INSERT INTO campaign_fast_pass_policies(campaign_id)
+        VALUES (${fixture.campaignId}::uuid)`);
+      await connection.execute(sql`CREATE TEMP TABLE progressive_fast_pass_targets
+        (LIKE public.progressive_fast_pass_targets INCLUDING INDEXES INCLUDING CONSTRAINTS) ON COMMIT DROP`);
+      await connection.execute(sql`SET LOCAL search_path=pg_temp,public`);
+      await connection.execute(sql`INSERT INTO pg_temp.progressive_fast_pass_targets
+        (work_id,campaign_id,generation_id,target_id,high,required,credited,dirty,checked_at,ready_ids)
+        SELECT gen_random_uuid(), ${fixture.campaignId}::uuid, ${fixture.generationId}::uuid, lpad(to_hex(n),64,'0'),
+          n>24285, 13, 0, false, clock_timestamp(), ARRAY[gen_random_uuid(),gen_random_uuid()]
+        FROM generate_series(1,32380) n`);
+      await connection.execute(sql`CREATE TEMP TABLE pending_keys ON COMMIT DROP AS
+        SELECT unnest(ready_ids) AS id,work_id,2 AS stage FROM pg_temp.progressive_fast_pass_targets
+        UNION ALL SELECT gen_random_uuid(),gen_random_uuid(),3 FROM generate_series(1,310000)`);
+      await connection.execute(sql`CREATE UNIQUE INDEX ON pending_keys(id)`);
+      await connection.execute(sql`ANALYZE pg_temp.progressive_fast_pass_targets`);
+      await connection.execute(sql`ANALYZE pending_keys`);
+      const read = sql`WITH ${progressiveAdmissionFrontierSql(fixture.epochId)}
+        SELECT pass.quota,pass.high,pass.fast_complete,candidate.stage ${fastPassReadySourceSql()}
+        CROSS JOIN LATERAL (
+          SELECT stage FROM pending_keys WHERE id=nominee.id AND work_id=ready.work_id LIMIT 1
+        ) candidate
+        WHERE pass.campaign_id=${fixture.campaignId}::uuid LIMIT 1`;
+      expect(await connection.execute(read)).toEqual([{ quota: 2, high: false, fast_complete: false, stage: 2 }]);
+      const [explained] = await connection.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${read}`);
+      const inspect = (node: Record<string, unknown>) => {
+        if (Number(node["Actual Loops"]) > 0) {
+          expect(Number(node["Temp Written Blocks"])).toBe(0);
+          expect(node["Relation Name"]).not.toBe("progressive_generation_targets");
+          if (node["Relation Name"] === "pending_keys") expect(node["Node Type"]).toBe("Index Scan");
+          if (node["Relation Name"] === "progressive_fast_pass_targets")
+            expect(Number(node["Actual Rows"]) + Number(node["Rows Removed by Filter"] ?? 0)).toBeLessThan(64);
+        }
+        for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) inspect(child);
+      };
+      inspect((explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+    });
+  }, 120_000);
 
   it("requires complete low FAST then low precise before Mach one and closes high on expansion", async () => {
     const fixture = await scope(true);
@@ -20281,7 +20322,7 @@ describe("subsonic through precise priority", () => {
         CROSS JOIN (VALUES ('simpleFoam',NULL), ('rhoSimpleFoam',NULL), ('pimpleFoam',NULL), ('rhoPimpleFoam',NULL),
           ('rhoCentralFoam',NULL), ('rhoCentralFoam','physical_time_seconds'),
           ('rhoCentralFoam','local_pseudo_time_iterations')) candidate(label,coordinate)
-        CROSS JOIN LATERAL (SELECT original.id, original.work_id, original.aoa_deg,
+        CROSS JOIN LATERAL (SELECT original.id, original.work_id, original.aoa_deg, original.purpose,
           jsonb_strip_nulls(jsonb_build_object('selection',jsonb_build_object('solver',candidate.label),
             'timeCoordinate',candidate.coordinate)) AS recipe) unit
         WHERE original.id=${first!.first}::uuid ORDER BY candidate.label,candidate.coordinate NULLS FIRST`);
@@ -20294,6 +20335,10 @@ describe("subsonic through precise priority", () => {
         SELECT id,1,recipe FROM progressive_cfd_units WHERE id=${first!.first}::uuid
         UNION ALL SELECT id,2,jsonb_set(recipe,'{selection,solver}','"rhoPimpleFoam"'::jsonb)
         FROM progressive_cfd_units WHERE id=${first!.first}::uuid`);
+      expect(await claimProgressiveCfdUnit(connection, options)).toBeNull();
+      await connection.execute(sql`DELETE FROM pg_temp.progressive_cfd_recovery_plans WHERE ordinal=2`);
+      // Even a steady-looking recovery still emits a recovery claim that
+      // the managed binding cannot accept.
       expect(await claimProgressiveCfdUnit(connection, options)).toBeNull();
       await connection.execute(sql`DELETE FROM pg_temp.progressive_cfd_recovery_plans`);
       expect(await claimProgressiveCfdUnit(connection, options)).toMatchObject({ stage: 2, id: first!.first });
