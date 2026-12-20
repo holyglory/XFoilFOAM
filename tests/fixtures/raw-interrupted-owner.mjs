@@ -58,7 +58,7 @@ try {
         remote_solver_enabled bool,upstream_base_url text,remote_solver_auth_token text);
       CREATE TABLE sync_sweep_promises (id uuid,status text,registered_solver_id uuid,source_instance_id text,source_base_url text);
       CREATE TABLE registered_remote_solvers (id uuid,instance_id text,revoked_at timestamptz);
-      CREATE TABLE progressive_worker_submission_intents (sim_job_id uuid,assignment_signature text,authorization jsonb);
+      CREATE TABLE progressive_worker_submission_intents (sim_job_id uuid,assignment_signature text,"authorization" jsonb);
       CREATE TABLE progressive_remote_dispatches (sim_job_id uuid,promise_id uuid,solver_id uuid,content_signature text,envelope jsonb);
       CREATE TABLE calculation_epochs (id uuid); CREATE TABLE progressive_generations (id uuid,epoch_id uuid,campaign_id uuid);
       CREATE TABLE progressive_worker_reports (sim_job_id uuid,sequence bigint,content_signature text,assignment_signature text,acknowledged_at timestamptz);

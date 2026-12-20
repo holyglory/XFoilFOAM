@@ -51,7 +51,7 @@ export async function inspectOwner(db, input, deps) {
     SELECT to_jsonb(j) AS job,p.id::text AS promise_id,p.status AS promise_status,
       cfg.instance_id::text AS instance_id,cfg.remote_solver_registered_id::text AS solver_id,
       cfg.upstream_base_url AS upstream,p.source_base_url AS promise_upstream,
-      i.assignment_signature,i.authorization,j.request_payload->'remoteProgressiveExecution' AS envelope
+      i.assignment_signature,i."authorization",j.request_payload->'remoteProgressiveExecution' AS envelope
     FROM sim_jobs j JOIN sync_api_settings cfg ON cfg.id=1 AND cfg.remote_solver_enabled
     JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
     JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
@@ -61,7 +61,7 @@ export async function inspectOwner(db, input, deps) {
     SELECT to_jsonb(j) AS job,p.id::text AS promise_id,p.status AS promise_status,
       cfg.instance_id::text AS instance_id,d.solver_id::text AS solver_id,
       solver.instance_id AS worker_instance,d.content_signature AS assignment_signature,d.envelope,
-      j.request_payload->'remoteStartAuthorization' AS authorization
+      j.request_payload->'remoteStartAuthorization' AS "authorization"
     FROM sim_jobs j JOIN sync_api_settings cfg ON cfg.id=1 AND NOT cfg.remote_solver_enabled
     JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id
     JOIN sync_sweep_promises p ON p.id=d.promise_id AND p.registered_solver_id=d.solver_id
