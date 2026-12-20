@@ -60,6 +60,9 @@ const terminal = { version: 1, solverId: b.registeredSolverId, promiseId: b.prom
   result: { job_id: b.engineJobId, state: "cancelled", engine: runtime, polars: b.completedCases ? [{ chord: 12, speed: 34, reynolds: 12 * 34 / 1.5e-5,
     points: units.slice(0, b.completedCases).map(unit => ({ aoa_deg: unit.alpha, case_slug: "c12_u34",
       converged: false, unsteady: true, solver_active_seconds: 900, engine: runtime })) }] : [] }, stopProof };
+// Exercise the real historical/current signed readers with a >9 MiB private
+// transport frame, including the bulk field in the original content signature.
+if (input.persistent && b.completedCases) terminal.status.message = "raw-fixture-private-" + "x".repeat(7418073);
 b.stop.contentSignature = reports.validateProgressiveRemoteReport(terminal, envelope).contentSignature;
 const admin = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
 const clients = [], schemas = [];
@@ -302,6 +305,9 @@ try {
     const ownerPair = Object.fromEntries(peers.map(({ proof }) => [proof.role,
       { ownerSha256: proof.ownerSha256, nodeRuntimeSha256: proof.nodeRuntimeSha256 }]));
     const pins = Object.fromEntries(custody.PIN_FIELDS.map(key => [key, "1".repeat(64)]));
+    const terminalBytes = Buffer.from(custody.canonical(terminal));
+    Object.assign(pins, { terminalSha256: digest(terminalBytes), resultSha256: digest(custody.canonical(terminal.result)),
+      statusSha256: digest(custody.canonical(terminal.status)), stopSha256: digest(custody.canonical(terminal.stopProof)) });
     Object.assign(pins, { scopeSha256: scopeSha, bindingSha256: digest(bindingBytes), captureSha256: "3".repeat(64),
       semanticOwnerSha256: custody.ownerBridge(peers.map(p => p.proof), peers.map(p => p.proof), peers.map(p => p.proof)),
       hzSemanticSha256: digest(custody.canonical(custody.semanticOwner(peers[0].proof))),
@@ -323,6 +329,34 @@ try {
       operator: { operationId: randomUUID(), actor: "governed-fixture", reason: "private raw preservation" },
       authorizesCleanup: false, authorizesPublication: false, authorizesReplay: false };
     const pin = digest(custody.canonical(doc));
+    const owners = peers.map(({ proof }) => ({ ...proof, scopeSha256: scopeSha }));
+    const groups = { current: owners, captured: owners, historical: owners };
+    const runtime = owners[1].nodeRuntimeSha256;
+    const stage = custody.terminalStage(Date.now() + 30000);
+    const put = (bytes = Buffer.from(terminalBytes), source = groups, expected = pin) =>
+      stage.put(bytes, expected, source, { resultSha256: pins.resultSha256 }, runtime, runtime);
+    const take = (key, selected = doc, expected = pin) => stage.take(key, selected, expected, runtime, runtime);
+    const handle = put();
+    assert.throws(() => put(), custody.AcknowledgementRefusal);
+    assert.deepEqual(take(handle), terminal);
+    assert.throws(() => take(handle), custody.AcknowledgementRefusal);
+    const fresh = put();
+    assert.throws(() => take(handle), custody.AcknowledgementRefusal);
+    assert.throws(() => take(fresh), custody.AcknowledgementRefusal);
+    const alteredTerminal = Buffer.from(terminalBytes), changed = put(alteredTerminal);
+    alteredTerminal[0] ^= 1;
+    assert.throws(() => take(changed), custody.AcknowledgementRefusal);
+    const wrongSource = structuredClone(groups);
+    wrongSource.current[1].workerInstanceId = other;
+    assert.throws(() => take(put(undefined, wrongSource)), custody.AcknowledgementRefusal);
+    const changedReview = structuredClone(doc);
+    changedReview.operator.reason = "different review";
+    assert.throws(() => take(put(), changedReview, digest(custody.canonical(changedReview))), custody.AcknowledgementRefusal);
+    assert.throws(() => custody.terminalStage(Date.now() - 1).put(terminalBytes, pin, groups, {}, runtime, runtime),
+      error => error.reason === "deadline");
+    const closed = put();
+    stage.clear();
+    assert.throws(() => take(closed), custody.AcknowledgementRefusal);
     const registeredDeps = { ...deps, verifyCurrentOwner: async (tx, anchors) => {
       const current = await inspectOwner(tx, peer.request, deps);
       assert.equal(digest(custody.canonical(custody.semanticOwner(current))), anchors.pins.hubSemanticSha256);
@@ -346,7 +380,52 @@ try {
         VALUES (${b.engineJobId}::uuid,${b.epochId}::uuid,${b.generationId}::uuid,${b.promiseId}::uuid,
           ${b.registeredSolverId}::uuid,${b.sourceInstanceId},${b.engineJobId},${scopeSha},${digest(body)},${body})`));
     }
-    const acknowledgement = await custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps);
+    // Drop a positive reply AFTER executing the real command. Neither a lost
+    // COMMIT nor a lost rollback/release can be promoted to retry authority.
+    const certified = async (lostReply, overrides = {}) => {
+      const client = clients[1];
+      const wrapped = { options: client.options, reserve: async () => {
+        const session = await client.reserve(), { unsafe, release } = session;
+        session.unsafe = (query, ...args) => {
+          const result = unsafe(query, ...args);
+          if (query !== lostReply) return result;
+          return result.then(() => { throw new Error("private synthetic transport loss"); });
+        };
+        session.release = () => {
+          release();
+          if (lostReply === "release") throw new Error("private synthetic release loss");
+        };
+        return session;
+      } };
+      return custody.certifiedAcknowledgement(wrapped, drizzle, doc, pin,
+        { ...registeredDeps, PostgresError: postgres.PostgresError, ...overrides }, Date.now() + 30000);
+    };
+    const refused = reason => error => error instanceof custody.AcknowledgementRefusal && error.reason === reason;
+    await admin.begin(async tx => {
+      await tx.unsafe(`SELECT id FROM "${peer.schema}".sim_campaigns FOR UPDATE`);
+      assert.deepEqual(await certified(), { kind: "raw-ack-nowait-rolled-back-v1" });
+      await assert.rejects(certified("ROLLBACK"), refused("ack-rollback-unconfirmed"));
+      await assert.rejects(certified("release"), refused("ack-release-unconfirmed"));
+    });
+    await admin.begin(async tx => {
+      await tx.unsafe(`SELECT id FROM "${peer.schema}".sim_jobs FOR UPDATE`);
+      assert.deepEqual(await certified(), { kind: "raw-ack-nowait-rolled-back-v1" });
+    });
+    for (const code of ["55P03", "40001"]) {
+      const refusal = new postgres.PostgresError({ code, message: 'could not obtain lock on row in relation "sim_jobs"' });
+      await assert.rejects(certified(null, { verifyCurrentOwner: async () => { throw refusal; } }), error => error === refusal);
+    }
+    // Same SQLSTATE for an ordinary lock timeout. The real trigger's NOWAIT
+    // row lock is never reached and no certificate may be issued.
+    await admin.begin(async tx => {
+      await tx.unsafe(`LOCK TABLE "${peer.schema}".sim_jobs IN ACCESS EXCLUSIVE MODE`);
+      await assert.rejects(certified(), error => (error.cause ?? error).code === "55P03");
+    });
+    assert.equal((await peer.db.execute(sql`SELECT id FROM raw_interrupted_custody_acknowledgements`)).length, 0);
+    await assert.rejects(certified("COMMIT"), refused("ack-commit-unconfirmed"));
+    const rows = await peer.db.execute(sql`SELECT id FROM raw_interrupted_custody_acknowledgements`);
+    assert.equal(rows.length, 1);
+    const acknowledgement = await custody.readAcknowledgement(peer.db, rows[0].id, pin, deps);
     assert.deepEqual(await custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps), acknowledgement);
     assert.deepEqual(await custody.readAcknowledgement(peer.db, acknowledgement.id, pin, deps), acknowledgement);
     const altered = structuredClone(doc); altered.operator.reason = "different immutable request";

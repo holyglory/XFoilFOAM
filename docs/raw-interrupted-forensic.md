@@ -390,6 +390,29 @@ Google reads. Final rechecks use only the existing native locks, the HZ target
 row and bounded NOWAIT Hub target/owner rows, with five-second statement/idle
 limits; no SQL lock spans cloud or bulk file IO. No HZ file is written.
 
+For `acknowledge`, the existing private Hub bridge keeps the checked terminal
+in memory before the final native and HZ row locks. A fresh one-use handle
+binds those bytes to the independent acknowledgement hash, source, assignment,
+scope, owners and reader runtimes. Only the handle and reviewed metadata cross
+the final private handoff. The peer consumes the handle first, hashes the bytes
+and terminal components again, and runs both signed owner readers before an
+insert. Closing the peer discards the stage. Handles and terminal bodies never
+enter catalogue rows, receipts or diagnostic output.
+
+One invocation makes at most five Hub registration attempts within the original
+deadline. Only a PostgreSQL `55P03` row conflict at the Hub job NOWAIT lock or
+the 0267 owner trigger can qualify. The same backend must confirm rollback
+before any COMMIT attempt, and the session, HZ owner and native guards must all
+confirm release. After 100–350 ms of interruptible jitter the driver rechecks
+both historical and current owner pairs, the unchanged reviewed anchors and
+the complete original native inventory, with a new handle. The invocation's
+exact generation restore remains pinned throughout. Five confirmed conflicts
+end with `hub-ack / ack-nowait-exhausted` and no acknowledgement receipt.
+Generic busy, lock timeout, unknown or localized server diagnostics, changed
+ownership, and any uncertain commit, rollback, transport or release stop the
+command. Reconcile an uncertain outcome against the immutable Hub row before
+another manual operation. A new tool revision requires a fresh `ack-review`.
+
 Future registered restore requires the trusted Git objects plus current server
 and reader pins, the immutable row ID and its separately retained hash. It
 reconstructs scope/inventory only after authenticating the entire strictly
@@ -406,5 +429,6 @@ identities and obligations. Whole-unreported custody creates no synthetic result
 The existing governed `progressive-archive-reclaim` schema/native checks cover
 both selections with actual historical driver receipts, paired real PostgreSQL
 schemas and the current private bootstrap, fake generation-pinned Google objects,
-idempotent immutable insertion, and restore after the old workspaces disappear.
+a delayed multi-megabyte terminal, concurrent owner locks, rollback and lost
+reply handling, idempotent insertion, and restore after the old workspaces disappear.
 No live operation, deployment or retirement is exercised by these checks.
