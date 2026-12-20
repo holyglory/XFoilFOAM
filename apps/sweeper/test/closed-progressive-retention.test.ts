@@ -18,6 +18,7 @@ import {
   createClient,
   analysisContentHash,
   readProgressiveCancelledPartialAuthority,
+  syncApiSettings,
   signProgressiveEvidenceCustodyReceipt,
   sealProgressiveRemoteExecution,
   type DB,
@@ -1571,7 +1572,8 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
   }
 },180000);
 
-it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption verifies every survivor (%i complete RANS attempts)", async count => {
+it.each([{count:2,staleMirror:false},{count:8,staleMirror:false},{count:8,staleMirror:true}])(
+"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror)", async ({count,staleMirror}) => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
   const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
   const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
@@ -1612,7 +1614,7 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
       "progressive_cfd_evidence","result_media_repairs","result_interpretation_recovery_actions",
       "legacy_urans_archive_gap_recovery_actions","progressive_cfd_recovery_plans","progressive_cfd_units",
       "progressive_work","progressive_generations","calculation_epochs","sim_campaigns","progressive_cfd_execution_stops",
-      "progressive_remote_dispatches","registered_remote_solvers"])
+      "progressive_remote_dispatches","registered_remote_solvers","sync_sweep_promise_points"])
       await db.execute(sql`CREATE TABLE ${sql.identifier(table)} (LIKE public.${sql.identifier(table)} INCLUDING DEFAULTS)`);
     const [instance] = await db.execute(sql`SELECT instance_id FROM public.sync_api_settings WHERE id=1`);
     registerRetentionOwnerRead(app,db,async (req,reply) => {
@@ -1694,16 +1696,25 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
     await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
       VALUES(${job},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
     await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("r")},assignment_signature=${envelope.contentSignature}`);
-    const foil = randomUUID(), scale = randomUUID();
+    const foil = randomUUID(), scale = randomUUID(), bc = randomUUID();
     await db.execute(sql`INSERT INTO airfoils(id,slug) VALUES(${foil},'legacy-rans-adoption')`);
     await db.execute(sql`INSERT INTO field_color_scales(id,vmin,vmax,scale_policy,version,status) VALUES(${scale},-1,1,'linear',1,'active')`);
+    await db.execute(sql`UPDATE sim_jobs SET airfoil_id=${foil},simulation_preset_revision_id=${revision},
+      bc_ids=${JSON.stringify([bc])}::jsonb WHERE id=${job}`);
+    await db.execute(sql`UPDATE sync_sweep_promises SET airfoil_id=${foil},simulation_preset_revision_id=${revision},
+      "expiresAt"=clock_timestamp()-interval '1 hour',
+      request_payload=${JSON.stringify({remoteSolver:true,progressiveExecutionId:job})}::jsonb WHERE id=${promiseId}`);
     for (const [index,p] of points.entries()) {
       const result = p.signed.receipt.source.remoteResultId;
       await db.execute(sql`UPDATE result_attempts SET regime='rans',status='done',valid_for_polar=true,converged=true,
-        source='solved',method_key='openfoam.rans',stalled=false,unsteady=false,error=NULL,airfoil_id=${foil},
-        aoa_deg=${index},cl=0.43,cd=0.018,cm=-0.03,evidence_payload='{}'::jsonb WHERE id=${p.attempt}`);
-      await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug,status)
-        VALUES(${result},${job},${p.attempt},${job},'foil','done')`);
+        source='solved',method_key='openfoam.rans',stalled=false,unsteady=false,error=NULL,airfoil_id=${foil},bc_id=${bc},
+        simulation_preset_revision_id=${revision},aoa_deg=${index},cl=0.43,cd=0.018,cm=-0.03,
+        evidence_payload='{"fidelity":"rans"}'::jsonb WHERE id=${p.attempt}`);
+      await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug,status,
+        source,error,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,regime,fidelity,cl,cd,cm,
+        converged,stalled,unsteady,method_key)
+        VALUES(${result},${job},${p.attempt},${job},'foil','done','solved',NULL,${foil},${bc},${revision},${index},
+          'rans','rans',0.43,0.018,-0.03,true,false,false,'openfoam.rans')`);
       await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
         simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
         VALUES(${randomUUID()},${result},${count===8 ? null : p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
@@ -1816,6 +1827,111 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
       expect(await readFile(join(volume,"jobs",job,"result.json"))).toEqual(nativeResult);
       preview = provisional;
       if (!("plan" in preview)) throw Error("Missing provisional preview plan");
+      if (staleMirror) {
+        // The real release mirror changes only result status/source/error;
+        // the selected done attempt and its exact paired classification stay.
+        await db.execute(sql`UPDATE result_classifications SET classifier_version='v9',reasons=ARRAY['post-stall RANS needs URANS']`);
+        const immutable = () => db.execute(sql`SELECT
+          (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a) AS attempts,
+          (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM result_classifications c) AS classifications`);
+        const beforeRelease = await immutable();
+        await db.execute(sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${promiseId}`);
+        for (let index=0;index<count;index++) await db.execute(sql`INSERT INTO sync_sweep_promise_points
+          (promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+          VALUES(${promiseId},${foil},${revision},${index},'active')`);
+        const {releaseUnacceptedPromiseResults} = await import("../src/remote-solver");
+        const [settings] = await db.select().from(syncApiSettings);
+        await releaseUnacceptedPromiseResults(db,settings!);
+        expect(await db.execute(sql`SELECT status,source,error FROM results ORDER BY aoa_deg`))
+          .toEqual(Array.from({length:count},()=>({status:"stale",source:"queued",error:null})));
+        expect(await immutable()).toEqual(beforeRelease);
+        await db.execute(sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${promiseId}`);
+        await db.execute(sql`UPDATE sync_sweep_promise_points SET status='expired' WHERE promise_id=${promiseId}`);
+        const row = points[0]!.signed.receipt.source.remoteResultId, attempt = points[0]!.attempt;
+        for (const [bad,restore] of [
+          [sql`UPDATE results SET status='failed' WHERE id=${row}`,sql`UPDATE results SET status='stale' WHERE id=${row}`],
+          [sql`UPDATE results SET source='solved' WHERE id=${row}`,sql`UPDATE results SET source='queued' WHERE id=${row}`],
+          [sql`UPDATE results SET error='failure' WHERE id=${row}`,sql`UPDATE results SET error=NULL WHERE id=${row}`],
+          [sql`UPDATE results SET current_result_attempt_id=${randomUUID()} WHERE id=${row}`,sql`UPDATE results SET current_result_attempt_id=${attempt} WHERE id=${row}`],
+          [sql`UPDATE results SET sim_job_id=${randomUUID()} WHERE id=${row}`,sql`UPDATE results SET sim_job_id=${job} WHERE id=${row}`],
+          [sql`UPDATE results SET engine_job_id=${randomUUID()} WHERE id=${row}`,sql`UPDATE results SET engine_job_id=${job} WHERE id=${row}`],
+          [sql`UPDATE results SET engine_case_slug='other' WHERE id=${row}`,sql`UPDATE results SET engine_case_slug='foil' WHERE id=${row}`],
+          [sql`UPDATE results SET airfoil_id=${randomUUID()} WHERE id=${row}`,sql`UPDATE results SET airfoil_id=${foil} WHERE id=${row}`],
+          [sql`UPDATE results SET bc_id=${randomUUID()} WHERE id=${row}`,sql`UPDATE results SET bc_id=${bc} WHERE id=${row}`],
+          [sql`UPDATE results SET simulation_preset_revision_id=${randomUUID()} WHERE id=${row}`,sql`UPDATE results SET simulation_preset_revision_id=${revision} WHERE id=${row}`],
+          [sql`UPDATE results SET aoa_deg=41 WHERE id=${row}`,sql`UPDATE results SET aoa_deg=0 WHERE id=${row}`],
+          [sql`UPDATE results SET cl=0.44 WHERE id=${row}`,sql`UPDATE results SET cl=0.43 WHERE id=${row}`],
+          [sql`UPDATE results SET cd=0.02 WHERE id=${row}`,sql`UPDATE results SET cd=0.018 WHERE id=${row}`],
+          [sql`UPDATE results SET cm=-0.04 WHERE id=${row}`,sql`UPDATE results SET cm=-0.03 WHERE id=${row}`],
+          [sql`UPDATE results SET fidelity='urans_full' WHERE id=${row}`,sql`UPDATE results SET fidelity='rans' WHERE id=${row}`],
+          [sql`UPDATE results SET converged=false WHERE id=${row}`,sql`UPDATE results SET converged=true WHERE id=${row}`],
+          [sql`UPDATE results SET unsteady=true WHERE id=${row}`,sql`UPDATE results SET unsteady=false WHERE id=${row}`],
+          [sql`UPDATE results SET stalled=true WHERE id=${row}`,sql`UPDATE results SET stalled=false WHERE id=${row}`],
+          [sql`WITH changed AS (UPDATE result_attempts SET cl='NaN' WHERE id=${attempt} RETURNING result_id)
+            UPDATE results SET cl='NaN' WHERE id IN (SELECT result_id FROM changed)`,
+           sql`WITH changed AS (UPDATE result_attempts SET cl=0.43 WHERE id=${attempt} RETURNING result_id)
+            UPDATE results SET cl=0.43 WHERE id IN (SELECT result_id FROM changed)`],
+          [sql`UPDATE sim_jobs SET bc_ids='[]'::jsonb WHERE id=${job}`,sql`UPDATE sim_jobs SET bc_ids=${JSON.stringify([bc])}::jsonb WHERE id=${job}`],
+          [sql`UPDATE sim_jobs SET airfoil_id=${randomUUID()} WHERE id=${job}`,sql`UPDATE sim_jobs SET airfoil_id=${foil} WHERE id=${job}`],
+          [sql`UPDATE sim_jobs SET simulation_preset_revision_id=${randomUUID()} WHERE id=${job}`,sql`UPDATE sim_jobs SET simulation_preset_revision_id=${revision} WHERE id=${job}`],
+          [sql`UPDATE result_attempts SET evidence_payload='{}'::jsonb WHERE id=${attempt}`,sql`UPDATE result_attempts SET evidence_payload='{"fidelity":"rans"}'::jsonb WHERE id=${attempt}`],
+          [sql`UPDATE result_classifications SET reasons=ARRAY['different'] WHERE result_attempt_id=${attempt}`,sql`UPDATE result_classifications SET reasons=ARRAY['post-stall RANS needs URANS'] WHERE result_attempt_id=${attempt}`],
+          [sql`UPDATE result_classifications SET classifier_version='other' WHERE result_attempt_id=${attempt}`,sql`UPDATE result_classifications SET classifier_version='v9' WHERE result_attempt_id=${attempt}`],
+          [sql`UPDATE result_classifications SET state='accepted'`,sql`UPDATE result_classifications SET state='needs_urans'`],
+          [sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}`,sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${promiseId}`],
+          [sql`UPDATE sync_sweep_promises SET request_payload='{}'::jsonb WHERE id=${promiseId}`,sql`UPDATE sync_sweep_promises SET request_payload=${JSON.stringify({remoteSolver:true,progressiveExecutionId:job})}::jsonb WHERE id=${promiseId}`],
+          [sql`UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{storageOnly}','true') WHERE result_attempt_id=${attempt}`,sql`UPDATE progressive_worker_hub_receipts SET receipt=jsonb_set(receipt,'{storageOnly}','false') WHERE result_attempt_id=${attempt}`],
+          [sql`UPDATE result_media SET role='mean' WHERE result_attempt_id=${attempt}`,sql`UPDATE result_media SET role='instantaneous' WHERE result_attempt_id=${attempt}`],
+        ]) {
+          const reads = archiveReads;
+          await db.execute(bad!);
+          await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+          expect(archiveReads).toBe(reads);
+          await db.execute(restore!);
+        }
+        for (const continued of [
+          sql`INSERT INTO sim_jobs(id,status,parent_job_id) VALUES(${randomUUID()},'running',${job})`,
+          sql`INSERT INTO sim_jobs(id,status,request_payload) VALUES(${randomUUID()},'pending',${JSON.stringify({engineRequest:{continue_from:{engine_job_id:job}}})}::jsonb)`,
+          sql`INSERT INTO sim_urans_requests(continue_from_result_id,state) VALUES(${row},'pending')`,
+        ]) {
+          const reads = archiveReads;
+          await db.execute(continued);
+          await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+          expect(archiveReads).toBe(reads);
+          await db.execute(sql`DELETE FROM sim_jobs WHERE id<>${job}`);
+          await db.execute(sql`DELETE FROM sim_urans_requests`);
+        }
+        const active = randomUUID();
+        const claim = async () => {
+          await db.execute(sql`INSERT INTO sync_sweep_promises(id,status,source_base_url,registered_solver_id,airfoil_id,
+            simulation_preset_revision_id) VALUES(${active},'active',${base},${solver},${foil},${revision})`);
+          await db.execute(sql`INSERT INTO sync_sweep_promise_points(promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
+            VALUES(${active},${foil},${revision},0,'active')`);
+        };
+        const release = async () => {
+          await db.execute(sql`DELETE FROM sync_sweep_promise_points WHERE promise_id=${active}`);
+          await db.execute(sql`DELETE FROM sync_sweep_promises WHERE id=${active}`);
+        };
+        await claim();
+        const reads = archiveReads;
+        await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+        expect(archiveReads).toBe(reads);
+        await release();
+        await expect(retireClosedWorkerJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+        expect(await retireNextWorkerJob(db,opts.signal,volume)).toBeNull();
+        expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"prepare"})).toMatchObject({status:"prepared",originals:64});
+        archiveFault="generation";
+        await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
+        archiveFault=null;
+        afterArchive=async () => {afterArchive=undefined;await claim();};
+        await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow(/settled/);
+        expect(existsSync(join(volume,"jobs",job))).toBe(true);
+        await release();
+        const stale = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
+        expect(stale).toMatchObject({status:"planned",plan:preview.plan});
+        preview=stale;
+        if (!("plan" in preview)) throw Error("Missing stale mirror plan");
+      }
     }
     expect(await snapshot()).toEqual(original);
     expect(existsSync(join(volume,"jobs",job,".stripped.json"))).toBe(false);
@@ -1861,7 +1977,7 @@ it.each([2,8])("keeps closed stripped RANS evidence until explicit adoption veri
         const reads = archiveReads;
         await db.execute(sql`UPDATE result_classifications SET state='accepted'`);
         await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan}))
-          .rejects.toThrow(/authority changed/);
+          .rejects.toThrow(staleMirror ? /No settled legacy RANS adoption authority/ : /authority changed/);
         expect(archiveReads).toBe(reads);
         expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized"}});
         await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);

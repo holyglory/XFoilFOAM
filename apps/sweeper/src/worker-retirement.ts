@@ -433,6 +433,18 @@ async function readState(
       (SELECT id FROM result_attempts WHERE (sim_job_id=${job}::uuid OR engine_job_id=${job}) AND regime='rans')
       OR c.result_id IN (SELECT result_id FROM result_attempts
         WHERE (sim_job_id=${job}::uuid OR engine_job_id=${job}) AND regime='rans') ORDER BY c.id FOR UPDATE NOWAIT`);
+    if (legacy) {
+      await db.execute(sql`SELECT point.id FROM sync_sweep_promise_points point
+        JOIN result_attempts a ON a.airfoil_id=point.airfoil_id
+          AND a.simulation_preset_revision_id=point.simulation_preset_revision_id AND a.aoa_deg=point.aoa_deg
+        WHERE a.sim_job_id=${job}::uuid OR a.engine_job_id=${job}
+        ORDER BY point.id FOR UPDATE OF point NOWAIT`);
+      await db.execute(sql`SELECT p.id FROM sync_sweep_promises p WHERE p.id IN
+        (SELECT point.promise_id FROM sync_sweep_promise_points point JOIN result_attempts a
+          ON a.airfoil_id=point.airfoil_id AND a.simulation_preset_revision_id=point.simulation_preset_revision_id
+            AND a.aoa_deg=point.aoa_deg WHERE a.sim_job_id=${job}::uuid OR a.engine_job_id=${job})
+        ORDER BY p.id FOR UPDATE NOWAIT`);
+    }
   }
   const selectedMediaIds = registeredMediaIds(job, sql`(SELECT id FROM owned)`);
   const selectedMediaRows = sql`(selected_media selected_ids JOIN result_media m ON m.id=selected_ids.id)`;
@@ -447,7 +459,7 @@ async function readState(
       -- another owner or disagreement at either level must still prevent cleanup.
       -- Only explicit legacy adoption admits matching needs_urans pairs. The
       -- physical RANS, media and custody requirements below remain identical.
-      SELECT a.id FROM owned a
+      SELECT a.id,bool_and(c.state='needs_urans') AS provisional FROM owned a
       JOIN result_attempts raw ON raw.id=a.id
       JOIN result_classifications c ON c.result_attempt_id=a.id OR c.result_id=a.result_id
       WHERE a.regime='rans'
@@ -464,6 +476,47 @@ async function readState(
           AND to_jsonb(c)->>'superseded_by_result_id' IS NULL)=2
         AND count(DISTINCT to_jsonb(c)->>'classifier_version')=1
         AND count(to_jsonb(c)->>'classifier_version')=2
+        AND (NOT ${legacy} OR bool_and(c.state<>'needs_urans') OR
+          (bool_and(jsonb_typeof(to_jsonb(c)->'reasons')='array')
+            AND count(to_jsonb(c)->'reasons')=2 AND count(DISTINCT to_jsonb(c)->'reasons')=1))
+    ), legacy_stale_mirror AS MATERIALIZED (
+      -- releaseUnacceptedPromiseResults changes only status/source/error. An
+      -- expired provisional mirror is separate from ordinary admission and
+      -- never turns its immutable done attempt or classification into accepted.
+      SELECT a.id FROM owned a JOIN result_attempts raw ON raw.id=a.id
+      JOIN classified_pair pair ON pair.id=a.id AND pair.provisional
+      JOIN results r ON r.id=a.result_id AND r.current_result_attempt_id=a.id
+      JOIN sim_jobs owner ON owner.id=a.sim_job_id AND owner.engine_job_id=a.engine_job_id
+      JOIN sync_sweep_promises expired ON expired.id::text=owner.request_payload->>'syncPromiseId'
+      WHERE ${legacy} AND a.regime='rans' AND a.status='done'
+        AND to_jsonb(r)->>'status'='stale' AND to_jsonb(r)->>'source'='queued'
+        AND to_jsonb(r)->'error'='null'::jsonb AND expired.status='expired'
+        AND to_jsonb(expired)->>'airfoil_id'=to_jsonb(raw)->>'airfoil_id'
+        AND to_jsonb(expired)->>'simulation_preset_revision_id'=to_jsonb(raw)->>'simulation_preset_revision_id'
+        AND to_jsonb(expired)#>>'{request_payload,progressiveExecutionId}'=owner.id::text
+        AND to_jsonb(raw)->>'airfoil_id'=to_jsonb(owner)->>'airfoil_id'
+        AND to_jsonb(raw)->>'simulation_preset_revision_id'=to_jsonb(owner)->>'simulation_preset_revision_id'
+        AND (to_jsonb(owner)->'bc_ids') ? (to_jsonb(raw)->>'bc_id')
+        AND r.sim_job_id=a.sim_job_id AND r.engine_job_id=a.engine_job_id AND r.engine_case_slug=a.engine_case_slug
+        AND to_jsonb(r)->>'airfoil_id'=to_jsonb(raw)->>'airfoil_id'
+        AND to_jsonb(r)->>'bc_id'=to_jsonb(raw)->>'bc_id'
+        AND to_jsonb(r)->>'simulation_preset_revision_id'=to_jsonb(raw)->>'simulation_preset_revision_id'
+        AND to_jsonb(r)->'aoa_deg'=to_jsonb(raw)->'aoa_deg'
+        AND to_jsonb(r)->>'regime'='rans' AND to_jsonb(r)->>'fidelity'='rans'
+        AND raw.evidence_payload->>'fidelity'='rans'
+        AND to_jsonb(r)->'unsteady'='false'::jsonb AND to_jsonb(r)->'stalled'='false'::jsonb
+        AND to_jsonb(r)->'converged'='true'::jsonb AND to_jsonb(r)->>'method_key'='openfoam.rans'
+        AND to_jsonb(r)->'cl'=to_jsonb(raw)->'cl' AND to_jsonb(r)->'cd'=to_jsonb(raw)->'cd'
+        AND to_jsonb(r)->'cm'=to_jsonb(raw)->'cm'
+        AND a.cl>'-Infinity'::float8 AND a.cl<'Infinity'::float8
+        AND a.cd>'-Infinity'::float8 AND a.cd<'Infinity'::float8
+        AND a.cm>'-Infinity'::float8 AND a.cm<'Infinity'::float8
+        AND NOT EXISTS(SELECT FROM sync_sweep_promise_points point JOIN sync_sweep_promises active
+          ON active.id=point.promise_id AND active.status='active'
+          WHERE point.airfoil_id::text=to_jsonb(raw)->>'airfoil_id'
+            AND point.simulation_preset_revision_id::text=to_jsonb(raw)->>'simulation_preset_revision_id'
+            AND point.aoa_deg=raw.aoa_deg
+            AND point.status='active')
     ), original AS MATERIALIZED (
       SELECT ar.sim_job_id,ar.point_content_signature,ar.brokered_upload_id,h.result_attempt_id,ar.receipt,h.receipt AS hub,
         r.completed_at FROM progressive_worker_archive_receipts ar
@@ -491,7 +544,12 @@ async function readState(
               WHERE c.result_attempt_id=raw.id OR c.result_id=raw.result_id)) ELSE '[]'::jsonb END) ORDER BY raw.id)
           FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)),
         (SELECT jsonb_agg(jsonb_build_array(r.id,r.current_result_attempt_id,to_jsonb(r)->'status') ORDER BY r.id)
-          FROM results r WHERE r.id IN (SELECT result_id FROM owned))) ELSE '[]'::jsonb END)::text,'UTF8')),'hex') AS binding
+          FROM results r WHERE r.id IN (SELECT result_id FROM owned))) ELSE '[]'::jsonb END
+        || CASE WHEN EXISTS(SELECT FROM legacy_stale_mirror) THEN jsonb_build_array(
+          to_jsonb(j)->'airfoil_id',to_jsonb(j)->'simulation_preset_revision_id',to_jsonb(j)->'bc_ids',to_jsonb(p),
+          (SELECT jsonb_agg(to_jsonb(raw) ORDER BY raw.id) FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)),
+          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM results r WHERE r.id IN (SELECT result_id FROM owned)))
+          ELSE '[]'::jsonb END)::text,'UTF8')),'hex') AS binding
     FROM sim_jobs j
     JOIN sync_sweep_promises p ON p.id::text=j.request_payload->>'syncPromiseId'
     JOIN sync_api_settings s ON s.id=1 AND p.registered_solver_id=s.remote_solver_registered_id
@@ -523,7 +581,7 @@ async function readState(
             AND to_jsonb(raw)->'error'='null'::jsonb)
           AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
             AND r.sim_job_id=a.sim_job_id AND r.engine_job_id=a.engine_job_id AND r.engine_case_slug=a.engine_case_slug
-            AND to_jsonb(r)->>'status'='done')
+            AND (to_jsonb(r)->>'status'='done' OR EXISTS(SELECT FROM legacy_stale_mirror mirror WHERE mirror.id=a.id)))
           AND (EXISTS(SELECT FROM classified_pair p WHERE p.id=a.id)
             OR NOT EXISTS(SELECT FROM result_classifications c WHERE (c.result_attempt_id=a.id OR c.result_id=a.result_id)
               AND (c.state IS DISTINCT FROM 'accepted' OR c.result_id IS DISTINCT FROM a.result_id
@@ -531,7 +589,8 @@ async function readState(
         OR (a.status IS DISTINCT FROM 'failed' AND NOT (${hasMedia} AND a.status='done'
           AND EXISTS(SELECT FROM result_attempts raw WHERE raw.id=a.id AND to_jsonb(raw)->>'valid_for_polar'='true'
             AND to_jsonb(raw)->>'converged'='true' AND to_jsonb(raw)->>'source'='solved')
-          AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id AND to_jsonb(r)->>'status'='done'))))
+          AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
+            AND (to_jsonb(r)->>'status'='done' OR EXISTS(SELECT FROM legacy_stale_mirror mirror WHERE mirror.id=a.id))))))
       AND EXISTS(SELECT FROM owned)
       AND NOT EXISTS(SELECT FROM original WHERE hub IS NULL OR completed_at IS NULL)
       AND NOT EXISTS(SELECT FROM owned a FULL JOIN original b ON b.result_attempt_id=a.id
