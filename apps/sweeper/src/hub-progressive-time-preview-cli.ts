@@ -7,7 +7,7 @@ import { HUB_TIME_PREVIEW_JOB,HUB_TIME_PREVIEW_TIMEOUT_MS,HubTimePreviewRefused,
 const {values,positionals}=parseArgs({options:{job:{type:"string"},"worker-container":{type:"string"}}});
 if (positionals.length || values.job!==HUB_TIME_PREVIEW_JOB
     || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(values["worker-container"]??""))
-  throw Error("Expected --job 5754e2ff-fcfd-4e93-95df-f3346d90ddcb --worker-container EXISTING_HUB_WORKER; read-only preview only");
+  throw Error(`Expected --job ${HUB_TIME_PREVIEW_JOB} --worker-container EXISTING_HUB_WORKER; read-only preview only`);
 const client=createClient({max:1,connection:{application_name:"hub_time_duplicate_preview",
   default_transaction_read_only:"on",statement_timeout:"5s",lock_timeout:"500ms"}});
 const abort=new AbortController();
