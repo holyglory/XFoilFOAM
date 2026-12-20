@@ -2659,7 +2659,8 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
             code = code.replace("database.schema==='public'", "database.schema==='" + schema + "'")
             code = code.replace("} catch(error) {\n if(catalogue", r'''} catch(error) {
  process.stderr.write(JSON.stringify({kind:['Error','TypeError','ReferenceError','SyntaxError','HistoricalReaderRefusal','OwnerRefusal'].includes(error?.name)?error.name:'other',
- locations:[...String(error?.stack??'').matchAll(/<pinned-history>\/(packages\/[A-Za-z0-9_./-]+\.ts):(\d+):(\d+)/g)].slice(0,8).map(x=>x.slice(1))})+'\n');
+ locations:[...String(error?.stack??'').matchAll(/<pinned-history>\/(packages\/[A-Za-z0-9_./-]+\.ts):(\d+):(\d+)/g)].slice(0,8).map(x=>x.slice(1)),
+ calls:[...String(error?.stack??'').matchAll(/at (?:async )?([A-Za-z0-9_$.]+)/g)].map(x=>x[1]).filter(x=>['canonical','visit','string','take','send','PrivateFrames.send','historyRuntime','historicalProof','requireProof','need','hash','inspectOwner'].includes(x)).slice(0,8)})+'\n');
  if(catalogue''')
             command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
                 "AIRFOILFOAM_DEPLOYMENT_ROLE=" + ("remote-solver" if side == "hz" else "hub"), "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",

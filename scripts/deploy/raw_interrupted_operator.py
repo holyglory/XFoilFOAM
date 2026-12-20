@@ -64,7 +64,8 @@ REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency
     "owner-running-attempt", "owner-active-child", "owner-claims-query", "owner-delivery-claim", "owner-archive-claim",
     "owner-reclaim-claim", "owner-report-conflict", "owner-upload-claim", "owner-points", "owner-point-coverage",
     "owner-point-signatures", "owner-unpaired", "owner-pair", "owner-cloud-binding", "owner-lock-row", "owner-changed",
-    "reader-integrity", "reader-import-refused", "reader-dependency-mismatch", "reader-compile-failed"))
+    "reader-integrity", "reader-import-refused", "reader-dependency-mismatch", "reader-compile-failed",
+    "current-reader-failed", "historical-reader-failed", "owner-response-invalid"))
 
 
 class OperatorFailure(ValueError):
@@ -991,10 +992,12 @@ try {
    scopeSha256:request.scopeSha256,hubInstanceId:request.hubInstanceId,terminalReport:JSON.parse(report.toString('utf8')),nodeRuntimeSha256:runtime};
   if(request.op==='inspect-both'){
    need(historical&&historyOwner);
-   await frames.send(await db.transaction(async tx=>({
-    current:await owner.inspectOwner(tx,input,deps),
-    historical:await historicalProof(tx,input)
-   }),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
+   const paired=await db.transaction(async tx=>{
+    reason='current-reader-failed';const current=await owner.inspectOwner(tx,input,deps);
+    reason='historical-reader-failed';const previous=await historicalProof(tx,input);
+    return {current,historical:previous};
+   },{accessMode:'read only',isolationLevel:'repeatable read'});
+   reason='owner-response-invalid';await frames.send(paired,boot.maxFrame);
   }
   else if(request.op==='inspect')await frames.send(await db.transaction(tx=>owner.inspectOwner(tx,input,deps),{accessMode:'read only',isolationLevel:'repeatable read'}),boot.maxFrame);
   else {await owner.lockedOwner(db,input,request.expected,async value=>{
