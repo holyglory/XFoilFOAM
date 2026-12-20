@@ -210,18 +210,18 @@ export async function initializeProgressiveCfdWork(
     let inserted = 0;
     for (const scope of scopes) {
       const anchors =
-        scope.stage === 2 && scope.managed
-          ? initialEvenFastAnchors(scope.angles)
-          : scope.stage === 2
-          ? initialFastAnchors(
-              scope.angles,
-              scope.prediction?.alpha.map((alpha, index) => ({
-                alpha,
-                cl: scope.prediction!.coefficients[index][0],
-                cd: scope.prediction!.coefficients[index][1],
-              })) ?? null,
-            )
-          : { angles: scope.angles, reason: "precise_requested_grid" };
+        scope.stage === 3
+          ? { angles: scope.angles, reason: "precise_requested_grid" }
+          : scope.managed
+            ? initialEvenFastAnchors(scope.angles)
+            : initialFastAnchors(
+                scope.angles,
+                scope.prediction?.alpha.map((alpha, index) => ({
+                  alpha,
+                  cl: scope.prediction!.coefficients[index][0],
+                  cd: scope.prediction!.coefficients[index][1],
+                })) ?? null,
+              );
       const critical =
         scope.prediction?.compressibility_diagnostics?.critical_mach;
       const minimumCriticalMach =

@@ -102,11 +102,12 @@ async function projectMissing(db: DB, epochId: string) {
     INSERT INTO progressive_fast_pass_targets
       (work_id, campaign_id, generation_id, target_id, high, required)
     SELECT work.id, campaign.id, generation.id, work.target_id,
-      (target.mach >= 0 AND target.mach < 1) IS NOT TRUE, cardinality(scope.angles)
+      target.mach >= 1, cardinality(scope.angles)
     ${current(epochId)}
     ${scoped}
     JOIN polar_analysis_targets target ON target.id = work.target_id
-    WHERE NOT EXISTS (SELECT FROM progressive_fast_pass_targets seen WHERE seen.work_id = work.id)
+    WHERE target.mach BETWEEN 0 AND ${PROGRESSIVE_COMPUTE_POLICY.maximumMach}
+      AND NOT EXISTS (SELECT FROM progressive_fast_pass_targets seen WHERE seen.work_id = work.id)
     LIMIT ${PROJECT_PAGE} FOR UPDATE OF campaign, generation, work SKIP LOCKED
     ON CONFLICT (work_id) DO NOTHING RETURNING work_id
   `);
@@ -392,15 +393,14 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
 }
 
 async function refreshPage(db: DB, epochId: string): Promise<number> {
-  const projectedCount = await projectMissing(db, epochId);
   const selected = await targetsToCheck(db, epochId);
-  if (!selected.length) return projectedCount;
+  if (!selected.length) return 0;
   const grids = new Map((await readGrids(db, selected)).map(row => [row.work_id, row]));
   const page = selected.filter(pass => {
     const grid = grids.get(pass.work_id);
     return grid && grid.unit_count === grid.positions.length;
   });
-  if (!page.length) return projectedCount;
+  if (!page.length) return 0;
   const additions: Addition[] = [];
   const plans = page.map(pass => planTarget(pass, grids.get(pass.work_id)!, additions));
   if (additions.length) {
@@ -433,7 +433,7 @@ async function refreshPage(db: DB, epochId: string): Promise<number> {
   `);
   if (updated.length !== plans.length) throw new Error("Missing FAST pass projection");
   // A stale check with no change must not wake the service again.
-  return projectedCount + additions.length + plans.filter((plan, index) => {
+  return additions.length + plans.filter((plan, index) => {
     const prior = page[index];
     return prior.dirty || prior.credited !== plan.credited ||
       prior.ready_ids.length !== plan.ready_ids.length ||
@@ -463,12 +463,16 @@ export async function refreshFastPassTargets(db: DB, epochId: string): Promise<n
       await connection.execute(sql`SELECT set_config('jit','off',true),
         set_config('lock_timeout',${cap("lock_timeout", 50)},true),
         set_config('statement_timeout',${cap("statement_timeout", 2000)},true)`);
-      const count = await refreshPage(connection, epochId);
+      const refreshed = await refreshPage(connection, epochId);
+      // Other transactions cannot invalidate a projection that is still
+      // invisible to them. Commit new rows dirty, then lock and verify them
+      // on a later turn in a fresh READ COMMITTED statement.
+      const projectedCount = await projectMissing(connection, epochId);
       // A caller may already be inside a transaction. Restore successful
       // savepoints too. Failed transactions restore their own settings.
       await connection.execute(sql`SELECT ${sql.join(settings.map(row =>
         sql`set_config(${row.name},${row.value},true)`), sql`,`)}`);
-      return count;
+      return refreshed + projectedCount;
     });
   } catch (error) {
     const failure = error as { code?: string; cause?: { code?: string } };

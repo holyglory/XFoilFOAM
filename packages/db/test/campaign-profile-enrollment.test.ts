@@ -20219,6 +20219,10 @@ describe("subsonic through precise priority", () => {
         expect(await refreshFastPassTargets(db, fixture.epochId)).toBe(0);
       });
       expect(await refreshFastPassTargets(db, randomUUID())).toBe(0);
+      expect(await refreshFastPassTargets(db, fixture.epochId)).toBe(3);
+      expect(await db.execute(sql`SELECT dirty, credited, checked_at, cardinality(ready_ids) AS ready
+        FROM progressive_fast_pass_targets WHERE campaign_id = ${fixture.campaignId}::uuid`))
+        .toEqual(Array(3).fill({ dirty: true, credited: 0, checked_at: null, ready: 0 }));
       await refresh();
       expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(2);
       await refresh();
