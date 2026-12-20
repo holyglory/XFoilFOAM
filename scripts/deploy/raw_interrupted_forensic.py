@@ -215,8 +215,10 @@ def opened(root, path, *, flags=os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK):
 def snapshot(root, scope):
     rows, stamps = [], {"": base._identity(os.fstat(root))}
     device = os.fstat(root).st_dev
+    total_bytes = 0
 
     def visit(parent, name, path):
+        nonlocal total_bytes
         relative(path)
         st = os.stat(name, dir_fd=parent, follow_symlinks=False)
         require(st.st_dev == device and st.st_uid == os.geteuid(), "foreign source ownership/device")
@@ -236,6 +238,8 @@ def snapshot(root, scope):
             rows.append({"path": path, "kind": "symlink", "target": os.readlink(name, dir_fd=parent)})
         else:
             require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "special/shared source file")
+            total_bytes += st.st_size
+            require(0 <= st.st_size <= total_bytes <= MAX_BYTES, "raw bytes exceed bounds")
             with opened(root, path) as (fd, before):
                 require(base._identity(before) == stamps[path], "file identity changed")
                 size, digest, _ = base._file_digests(fd, st.st_size)
@@ -365,6 +369,7 @@ def restore(archive, scope_bytes, inventory_bytes, destination, *, pins, invento
         require(all(p.name != scope["binding"]["engineJobId"] for p in (destination, *destination.parents)), "restore is inside solver job")
         with directory(archive.parent, private=True) as parent, base._regular(parent, archive.name, envelope_bytes) as (fd, before):
             require(base._file_digests(fd, envelope_bytes)[:2] == (envelope_bytes, envelope_sha256), "envelope digest differs")
+            os.lseek(fd, 0, os.SEEK_SET)
             with directory(destination.parent, private=True) as parent:
                 os.mkdir(destination.name, mode=0o700, dir_fd=parent)
             expected = [(SCOPE, scope_bytes), (INVENTORY, inventory_bytes)] + [

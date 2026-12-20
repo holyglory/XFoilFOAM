@@ -1880,6 +1880,16 @@ def test_raw_forensic_rejects_inventory_and_directory_identity_drift(tmp_path, m
         p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
 
 
+def test_raw_forensic_checks_byte_budget_before_reading_any_source_file(tmp_path, monkeypatch):
+    p = _raw_forensic(tmp_path, monkeypatch)
+    monkeypatch.setattr(p.module, "MAX_BYTES", 0)
+    def forbidden(*args):
+        pytest.fail("over-budget source must not be read")
+    monkeypatch.setattr(p.module.base, "_file_digests", forbidden)
+    with pytest.raises(ValueError, match="raw bytes exceed bounds"):
+        p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+
+
 @pytest.mark.parametrize("fault", ["data", "generation", "metadata", "etag", "receipt pin", "source pin", "existing destination", "destination link"])
 def test_raw_forensic_cloud_restore_refuses_corruption_wrong_provenance_and_pin_drift(tmp_path, monkeypatch, fault):
     p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True), tmp_path)

@@ -23,7 +23,7 @@ Scope has exactly `schemaVersion: 1`, `purpose: raw-interrupted-forensic-copy-v1
 
 - `sourceInstanceId`, `registeredSolverId`, `engineJobId`, `engineSourceSha256`;
 - `assignmentSignature`, `epochId`, `generationId`, `promiseId`;
-- ordered `units`, each with `unitId`, `token`, `alpha`, and `completedCases`;
+- ordered `units`, each with `unitId`, `token`, `alpha`; and `completedCases`;
 - `stop`: `simJobId`, `assignmentSignature`, `sequence`, `contentSignature`,
   `stoppedEngineJobId`. Both job IDs must name the exact source job.
 
