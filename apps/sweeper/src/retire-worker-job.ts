@@ -7,6 +7,17 @@ import { FileRetentionHold } from "./retention-files";
 import { channel } from "node:diagnostics_channel";
 import { ArchiveAdmissionBusy } from "./registered-retention-owner";
 
+function databaseSqlState(error: unknown): string | undefined {
+  let current = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
+    const value = current as { code?: unknown; sqlState?: unknown; cause?: unknown };
+    for (const candidate of [value.code, value.sqlState])
+      if (typeof candidate === "string" && /^[0-9A-Z]{5}$/.test(candidate)) return candidate;
+    current = value.cause;
+  }
+  return undefined;
+}
+
 const [mode, job, plan, ...other] = process.argv.slice(2);
 const legacyAction = /^--legacy-rans-(preview|prepare|apply|recover)$/.exec(mode ?? "")?.[1] as
   "preview" | "prepare" | "apply" | "recover" | undefined;
@@ -24,9 +35,9 @@ if (empty) {
       { preview, limit: 32, ...(job === "batch" ? {} : { job }) });
     console.log(JSON.stringify({ job, receipts }));
   } catch (error) {
-    const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
+    const database = databaseSqlState(error);
     console.error(JSON.stringify({ job, status:"held", reason:"Cancellation verification failed",
-      ...(cause?.code && /^[0-9A-Z]{5}$/.test(cause.code) ? { database: cause.code } : {}) }));
+      ...(database ? { database } : {}) }));
     process.exitCode = 1;
   } finally { await client.sql.end(); }
 } else {
@@ -76,12 +87,12 @@ try {
   const reason = error instanceof ArchiveAdmissionBusy ? "Archive admission busy" :
     error instanceof FileRetentionHold ? error.message :
     error instanceof Error && /^[a-zA-Z0-9 ,.-]{1,140}$/.test(error.message) ? error.message : "custody check failed";
-  const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
+  const database = databaseSqlState(error);
   console.error(JSON.stringify({ job, status: "held", reason,
     elapsedMs: Math.round(performance.now() - started), route, requests, responses, busy, lastStatus,
     failure: error instanceof ArchiveAdmissionBusy ? "busy" : error instanceof FileRetentionHold ? "native" :
       error instanceof Error && ["TimeoutError","AbortError","TypeError"].includes(error.name) ? error.name : "verification",
-    ...(cause?.code && /^[0-9A-Z]{5}$/.test(cause.code) ? { database: cause.code } : {}) }));
+    ...(database ? { database } : {}) }));
   process.exitCode = 1;
 } finally {
   requestChannel.unsubscribe(onRequest);

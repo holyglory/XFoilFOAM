@@ -3649,6 +3649,102 @@ export async function lockClosedWorkingFileReverification(tx: DB) {
   await tx.execute(sql`LOCK TABLE ${sql.join(tables.map(table => sql.identifier(table)),sql`, `)} IN SHARE MODE NOWAIT`);
 }
 
+const RETENTION_FENCE_ACQUISITION_DEADLINE_MS = 24_000;
+
+function nestedSqlState(error: unknown): string | undefined {
+  let current = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
+    const value = current as { code?: unknown; sqlState?: unknown; cause?: unknown };
+    for (const candidate of [value.code, value.sqlState])
+      if (typeof candidate === "string" && /^[0-9A-Z]{5}$/.test(candidate)) return candidate;
+    current = value.cause;
+  }
+  return undefined;
+}
+
+class InitialRetentionFenceLockConflict extends Error {
+  constructor(cause: unknown) {
+    super("Initial retention fence lock conflict", { cause });
+  }
+}
+
+class InitialRetentionFenceDeadlineExceeded extends Error {
+  constructor(cause?: unknown) {
+    super("Initial retention fence acquisition deadline exceeded",
+      cause === undefined ? undefined : { cause });
+  }
+}
+
+function initialRetentionFenceDeadlineCause(error: unknown): unknown | undefined {
+  let current = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
+    if (current instanceof InitialRetentionFenceDeadlineExceeded)
+      return current.cause ?? current;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+function initialRetentionFenceCause(error: unknown): unknown | undefined {
+  let current = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth += 1) {
+    if (current instanceof InitialRetentionFenceLockConflict) return current.cause;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/** Retry only the initial table-fence acquisition. Each pass gets a fresh
+ * transaction; the lock coverage, owner compare and mutation remain one
+ * transaction once the fence is acquired. */
+export async function withInitialRetentionFenceRetry<T>(
+  db: DB,
+  signal: AbortSignal,
+  timeoutMs: number,
+  acquire: (tx: DB) => Promise<void>,
+  body: (tx: DB) => Promise<T>,
+  configure?: (tx: DB) => Promise<void>,
+): Promise<T> {
+  const deadline = Date.now() + RETENTION_FENCE_ACQUISITION_DEADLINE_MS;
+  let lastConflict: unknown;
+  while (true) {
+    signal.throwIfAborted();
+    if (Date.now() >= deadline)
+      throw lastConflict ?? new InitialRetentionFenceDeadlineExceeded();
+    try {
+      return await db.transaction(async (raw) => {
+        signal.throwIfAborted();
+        if (Date.now() >= deadline)
+          throw new InitialRetentionFenceDeadlineExceeded(lastConflict);
+        const tx = raw as unknown as DB;
+        await tx.execute(sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),
+          set_config('lock_timeout','500ms',true),set_config('jit','off',true)`);
+        await configure?.(tx);
+        signal.throwIfAborted();
+        if (Date.now() >= deadline)
+          throw new InitialRetentionFenceDeadlineExceeded(lastConflict);
+        try {
+          await acquire(tx);
+        } catch (error) {
+          if (nestedSqlState(error) !== "55P03") throw error;
+          throw new InitialRetentionFenceLockConflict(error);
+        }
+        return body(tx);
+      });
+    } catch (error) {
+      const deadlineCause = initialRetentionFenceDeadlineCause(error);
+      if (deadlineCause !== undefined) throw deadlineCause;
+      const cause = initialRetentionFenceCause(error);
+      if (cause === undefined) throw error;
+      lastConflict = cause;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw cause;
+      const waitMs = 250 + Math.floor(Math.random() * 251);
+      await delay(Math.min(waitMs, remaining), undefined, { signal });
+    }
+  }
+}
+
 /** Historical manual removal is never relabelled automatic. Reopen every exact
  * remote generation, then atomically register only a separate read receipt.
  * This operation grants no unlink, retirement, continuation or CFD acceptance. */
@@ -3776,9 +3872,11 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
     files:initial.saved.files,bytes:initial.saved.bytes,verifiedArchives:initial.saved.verifiedArchives,
     owner:replay.plan.nativeOwner,restoreSha256:hash(restored),workingReadSha256:hash(read),
     hub:afterHub,verifiedAt:new Date().toISOString()};
-  return db.transaction(async raw => {
-    const tx = raw as unknown as DB;
-    const fresh = await readState(tx,!preview);
+  const finalize = async (tx: DB) => {
+    // Preview keeps its historical read-only transaction and does not acquire
+    // the registration fence. Registration retries only this initial lock
+    // acquisition; the authority compare and optional write stay one pass.
+    const fresh = await readState(tx,false);
     if (!same(fresh,initial)) throw Error("Historical working-file custody changed during re-verification");
     await assertWorkingPathsUnreferenced(tx,job,replay.plan.workingPaths ?? []);
     if (fresh.indexed !== null && !same(fresh.indexed,read)) throw Error("Existing working-file read changed");
@@ -3802,7 +3900,17 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
       if (changed.length !== 1) throw Error("Historical working-file registration lost its authority");
     }
     return {read,receipt,registered:!preview};
-  });
+  };
+  if (preview)
+    return db.transaction(raw => finalize(raw as unknown as DB));
+  return withInitialRetentionFenceRetry(
+    db,
+    signal,
+    timeoutMs,
+    (tx) => lockClosedWorkingFileReverification(tx),
+    finalize,
+    (tx) => setClosedRetentionPlanningLimits(tx,timeoutMs),
+  );
 }
 
 function holdReason(error: unknown) {

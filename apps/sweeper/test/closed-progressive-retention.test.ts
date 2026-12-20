@@ -862,21 +862,67 @@ it("runs the default sweeper past eight held jobs, restores every member, and re
     // database session can write before and after the atomic rename, even
     // when the process has not finished deleting the detached directory.
     const observer = open();
+    const blocker = open();
+    const finalBlocker = open();
+    let releaseBlocker: (() => void) | undefined;
+    let blocked: Promise<unknown> | undefined;
+    let releaseFinalBlocker: (() => void) | undefined;
+    let finalBlocked: Promise<unknown> | undefined;
+    let applied: Promise<Awaited<ReturnType<typeof finish>>> | undefined;
+    let ended: Promise<never> | undefined;
+    const phases = ["verified","detaching","unlinking"];
     const beforePython = process.env.AIRFOILFOAM_RETENTION_PYTHON;
     const observerScript = join(rootPath,"apps/sweeper/test-support/observe-retirement-fence.py");
     const wrapper = join(volume,"observe-peer");
+    const peerCount = join(volume,"worker-peer-count");
     const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
-    await writeFile(wrapper, `#!/bin/sh
+    const archiveHitsBeforeRetirement = original.get(late!.upload)?.hits;
+    try {
+      await writeFile(wrapper, `#!/bin/sh
 case "$3" in
-  *airfoilfoam.worker_retirement*) exec ${quote(python)} -IB ${quote(observerScript)} "$@" ;;
+  *airfoilfoam.worker_retirement*) printf x >> ${quote(peerCount)}; exec ${quote(python)} -IB ${quote(observerScript)} "$@" ;;
   *) exec ${quote(python)} "$@" ;;
 esac
 `, {mode:0o700});
-    process.env.AIRFOILFOAM_RETENTION_PYTHON = wrapper;
-    const applied = finish(planned.plan);
-    const ended = applied.then(() => { throw Error("peer finished before lock probe"); });
-    const phases = ["verified","detaching","unlinking"];
-    try {
+      process.env.AIRFOILFOAM_RETENTION_PYTHON = wrapper;
+      let readyResolve!: () => void;
+      let readyReject!: (error: unknown) => void;
+      const ready = new Promise<void>((resolve, reject) => {
+        readyResolve = resolve;
+        readyReject = reject;
+      });
+      let releaseResolve!: () => void;
+      const release = new Promise<void>(resolve => { releaseResolve = resolve; });
+      releaseBlocker = () => releaseResolve();
+      blocked = blocker.db.transaction(async raw => {
+        try {
+          const tx = raw as unknown as DB;
+          await tx.execute(sql`LOCK TABLE ${sql.identifier("progressive_worker_evidence_delivery_claims")} IN ROW EXCLUSIVE MODE`);
+          readyResolve();
+          await release;
+        } catch (error) {
+          readyReject(error);
+          throw error;
+        }
+      });
+      await ready;
+      applied = finish(planned.plan);
+      let settled = false;
+      void applied.then(() => { settled = true; }, () => { settled = true; });
+      const expectedArchiveHits = archiveHitsBeforeRetirement! + 1;
+      const archiveReadDeadline = Date.now() + 15_000;
+      while ((original.get(late!.upload)?.hits ?? 0) < expectedArchiveHits) {
+        if (Date.now() > archiveReadDeadline) throw Error("retirement peer did not perform its bounded archive read");
+        await new Promise(resolve => setTimeout(resolve,25));
+      }
+      await new Promise(resolve => setTimeout(resolve,100));
+      expect(settled).toBe(false);
+      expect(existsSync(directory)).toBe(true);
+      expect((await observer.db.execute(sql`SELECT strip_report ? 'workerRetirement' AS retired
+        FROM sim_jobs WHERE id=${future}::uuid`))[0]?.retired).toBe(false);
+      releaseBlocker();
+      await blocked;
+      ended = applied.then(() => { throw Error("peer finished before lock probe"); });
       for (const phase of phases) {
         const marker = join(volume,phase);
         const until = Date.now()+60_000;
@@ -889,15 +935,56 @@ esac
         expect(witness.length,phase).toBe(phase === "detaching" ? 0 : 1);
         expect(existsSync(directory)).toBe(phase !== "unlinking");
         expect(existsSync(join(registration,".retiring"))).toBe(phase === "unlinking");
+        let finalReady: Promise<void> | undefined;
+        if (phase === "unlinking") {
+          let finalReadyResolve!: () => void;
+          let finalReadyReject!: (error: unknown) => void;
+          finalReady = new Promise<void>((resolve, reject) => {
+            finalReadyResolve = resolve;
+            finalReadyReject = reject;
+          });
+          let finalReleaseResolve!: () => void;
+          const finalRelease = new Promise<void>(resolve => { finalReleaseResolve = resolve; });
+          releaseFinalBlocker = () => finalReleaseResolve();
+          finalBlocked = finalBlocker.db.transaction(async raw => {
+            try {
+              const tx = raw as unknown as DB;
+              await tx.execute(sql`LOCK TABLE ${sql.identifier("progressive_worker_evidence_delivery_claims")} IN ROW EXCLUSIVE MODE`);
+              finalReadyResolve();
+              await finalRelease;
+            } catch (error) {
+              finalReadyReject(error);
+              throw error;
+            }
+          });
+        }
         await writeFile(marker+".continue","");
+        if (phase === "unlinking") {
+          await finalReady;
+          expect(existsSync(directory)).toBe(false);
+          expect((await observer.db.execute(sql`SELECT strip_report#>>'{workerRetirement,state}' AS state
+            FROM sim_jobs WHERE id=${future}::uuid`))[0]?.state).toBe("authorized");
+          await new Promise(resolve => setTimeout(resolve,650));
+          expect(settled).toBe(false);
+          releaseFinalBlocker?.();
+          await finalBlocked;
+        }
       }
       expect(await applied).toEqual({...planned,status:"removed"});
+      expect(await readFile(peerCount,"utf8")).toBe("xx");
     } finally {
       if (beforePython === undefined) delete process.env.AIRFOILFOAM_RETENTION_PYTHON;
       else process.env.AIRFOILFOAM_RETENTION_PYTHON = beforePython;
       for (const phase of phases) await writeFile(join(volume,phase+".continue"),"");
-      await ended.catch(() => {});
+      releaseFinalBlocker?.();
+      await finalBlocked?.catch(() => {});
+      releaseBlocker?.();
+      await blocked?.catch(() => {});
+      await ended?.catch(() => {});
+      await applied?.catch(() => {});
       await observer.sql.end();
+      await finalBlocker.sql.end();
+      await blocker.sql.end();
     }
     expect(existsSync(directory)).toBe(false);
     expect(existsSync(join(registration,".retiring"))).toBe(false);
@@ -905,6 +992,7 @@ esac
     expect(await readFile(antiReplay)).toEqual(fence);
     expect(await saved()).toEqual(recorded);
     expect(createHash("sha256").update(await readFile(join(volume,future+".tar.zst"))).digest("hex")).toBe(remote.storedSha256);
+    expect(original.get(late!.upload)?.hits).toBe(archiveHitsBeforeRetirement! + 1);
     expect(existsSync(join(jobs,good))).toBe(true);
     expect((await connection.db.execute(sql`SELECT strip_report#>>'{workerRetirement,state}' AS state,
       strip_report#>>'{closedProgressiveFiles,complete}' AS earlier FROM sim_jobs WHERE id=${future}`))[0])
