@@ -386,6 +386,9 @@ export function nextFastPassAngle(
       if (!options.length) continue;
       const separated = options.filter(angle => !neighbors.has(angle));
       const candidate = nearest(separated.length ? separated : options, low + span * percent / 100);
+      // Fill the initial pair in low, center, then upper priority even on
+      // adopted grids. Only later passes maximize distance between thirds.
+      if (anchors.size < 2) return candidate;
       if (best === null || distance(candidate) > distance(best)) best = candidate;
     }
     if (best !== null) return best;
