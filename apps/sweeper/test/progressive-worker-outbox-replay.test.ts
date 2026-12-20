@@ -1,6 +1,6 @@
 import { installDeliveryIndexFixture } from "../../../packages/db/test-support/progressive-worker-delivery-index";
 import { periodicPoint } from "../../../packages/db/test-support/periodic-urans-point";
-import {verifyHzAttemptTransition} from "../test-support/hz-attempt-transition";
+import { ownerLeaseJourneys, verifyHzAttemptTransition } from "../test-support/hz-attempt-transition";
 import {
   analysisContentHash,
   createClient,
@@ -3798,10 +3798,11 @@ it("runs CLI help and refuses ambiguous flags before connecting to a database", 
   }
 }, 30000);
 
-it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tiny undelivered", "canonical result", "canonical frames"])(
+it.each(["steady", "periodic", "contended", ...ownerLeaseJourneys, "tiny received", "tiny undelivered", "canonical result", "canonical frames"])(
   "reads and migrates the %s attempt through its actual worker report and rejects stale custody",
   async (kind) => {
-    const periodic = kind === "periodic" || kind === "canonical frames" || kind === "owner lease";
+    const ownerLease = ownerLeaseJourneys.find(journey => journey === kind);
+    const periodic = kind === "periodic" || kind === "canonical frames" || ownerLease !== undefined;
     const tiny = kind.startsWith("tiny");
     const root = await mkdtemp(join(tmpdir(), "hz-attempt-report-"));
     vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", root);
@@ -3833,7 +3834,7 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           if (kind !== "tiny undelivered") await db.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES(${input.executionId}::uuid,${p.sequence},
         ${id}::uuid,${p.pointContentSignature},${JSON.stringify(ack)}::jsonb)`);
           const source = await readStoredAttemptEvidenceText(db, id);
-          if (kind === "owner lease") {
+          if (ownerLease) {
             // The owner race archives the large attempt through the real
             // original-copy helper. Keep its signed report inline: private
             // archive rows cannot establish the public reader's member custody.
@@ -3850,9 +3851,10 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
               [10, 60 * 80, 60 * 24],
             ]);
             expect(Buffer.byteLength(source)).toBeGreaterThan(262144);
-            expect(JSON.parse(source).force_history.t).toHaveLength(60 * 80);
-            expect(JSON.parse(source).frame_track.frames).toHaveLength(60 * 24);
-            await verifyHzAttemptTransition(db,id,input,source,root,full,true,undefined,false,undefined,undefined,true);
+            const selected = JSON.parse(source);
+            expect(selected.force_history.t).toHaveLength(60 * 80);
+            expect(selected.frame_track.frames).toHaveLength(60 * 24);
+            await verifyHzAttemptTransition(db,id,input,source,root,full,true,undefined,false,undefined,undefined,ownerLease);
             expect(network).not.toHaveBeenCalled();
             return;
           }
@@ -3942,8 +3944,8 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           includeHistory: true,
           pendingCount: kind === "contended" ? 2 : 1,
           periodicHistory: periodic,
-          periodicCycles: kind === "owner lease" ? 60 : 6,
-          anchorPeriodicCycles: kind === "owner lease" ? 6 : undefined,
+          periodicCycles: ownerLease ? 60 : 6,
+          anchorPeriodicCycles: ownerLease ? 6 : undefined,
           tinyHistory: tiny,
           steadySamples: kind === "canonical result" ? 36 : 1100,
           singleUncertifiedPeriod: kind === "canonical frames",
