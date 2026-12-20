@@ -2583,6 +2583,11 @@ tier="development"
 requires=["dependencies","types","fixture-ownership"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","durable progressive CFD units|subsonic through precise priority"]
 [[test.progressive.check]]
+name="steady-vacancy"
+tier="development"
+requires=["dependencies","types","fixture-ownership"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","steady spare|R75 steady vacancy|prioritizes a pending bounded continuation|admits one exact rhoPimpleFoam fallback"]
+[[test.progressive.check]]
 name="history-startup"
 tier="development"
 requires=["dependencies","types"]

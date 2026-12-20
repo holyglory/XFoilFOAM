@@ -24,6 +24,7 @@ import {
 import type { DB } from "./client";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { FIRST_COMPLETION_RETRY_ADMITTED } from "./progressive-completion-retry";
+import { firstOrdinaryRecoveryDiversion, type SteadyVacancyPressure, type SteadyVacancyDiversion } from "./progressive-steady-vacancy";
 import {
   currentLocalStepPolicySql,
   localStepRecipeSql,
@@ -86,6 +87,8 @@ export interface ProgressiveCfdLease {
   recoveryPlanId?: string | null;
   recoveryParentJobId?: string | null;
   localStepPolicyId?: string | null;
+  /** Private scheduling receipt input; never part of a solver request. */
+  steadyVacancyDiversion?: SteadyVacancyDiversion;
   budgetExtension?: {
     id: string;
     sourceResultAttemptId: string;
@@ -280,6 +283,7 @@ export async function claimProgressiveCfdUnit(
     preferredWorkId?: string;
     /** Fresh registered-worker headroom; ordinary callers leave this absent. */
     remoteSpareSlots?: number;
+    remoteSteadyVacancyPressure?: SteadyVacancyPressure;
     /** Actual first-batch capacity; a standalone unit claim has capacity one. */
     maximumUnits?: number;
     sameTarget?: {
@@ -815,6 +819,7 @@ export async function claimProgressiveCfdUnit(
     // a completion opportunity. Checkpoint/material and measured turns never
     // consume this cursor, nor do pinned claims or same-target batch fills.
     const completionTurn = alternateLowPrecise && unit.precise_turn_measured === false;
+    let steadyVacancyDiversion: SteadyVacancyDiversion | undefined;
     let nextCompletionCursor: PreciseCompletionCursor | null = null;
     if (completionTurn) {
       const saved = turn?.precise_completion_cursor as Partial<PreciseCompletionCursor> | undefined;
@@ -831,14 +836,22 @@ export async function claimProgressiveCfdUnit(
       if (completionOpportunity) {
         const winner = unit;
         const family = (winner.recipe.selection as { solver?: unknown } | undefined)?.solver;
-        const spareSlots = spareHint && winner.spare_scope === true && winner.attempts === 0 && winner.active_seconds === 0
-          && winner.recovery_plan_id === null && winner.recovery_parent_job_id === null
+        const pressure = input.remoteSteadyVacancyPressure;
+        const freshWinner = winner.attempts === 0 && winner.active_seconds === 0
+          && winner.recovery_plan_id === null && winner.recovery_parent_job_id === null;
+        const spareWinner = spareHint && pressure?.solverId===input.remoteSolverId
+          && pressure.free===input.remoteSpareSlots && pressure.steady<8 && winner.spare_scope === true
           && winner.publication_recovery !== true
           && winner.retry_after === null && winner.source_snapshot?.engine != null && winner.source_snapshot.scheduling != null
           && winner.source_snapshot.scheduling.solverProcesses == null
           && ["pimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"].includes(String(family))
-          && (winner.recipe.timeCoordinate === undefined || winner.recipe.timeCoordinate === "physical_time_seconds")
-          ? input.remoteSpareSlots! : null;
+          && (winner.recipe.timeCoordinate === undefined || winner.recipe.timeCoordinate === "physical_time_seconds");
+        const diversion = spareWinner && !freshWinner && winner.recovery_plan_id !== null
+          && ["pimpleFoam","rhoPimpleFoam"].includes(String(family))
+          ? await firstOrdinaryRecoveryDiversion(connection, { unitId: String(winner.id),
+              campaignId: String(campaign.id),generationId: String(winner.generation_id),pressure: pressure! }) : undefined;
+        const spareSlots = spareWinner && (freshWinner || diversion)
+          ? Math.min(input.remoteSpareSlots!, 8-pressure!.steady) : null;
         const capacity = Math.min(input.maximumUnits ?? 1, MAX_PRECISE_CFD_BATCH_UNITS);
         const cursor = current?.generationId === winner.generation_id ? current.targetId : null;
         // Two disjoint index ranges implement wrap, with at most 64 work
@@ -958,9 +971,14 @@ export async function claimProgressiveCfdUnit(
             // Only the chosen target is leased by the unchanged batch filler.
             const [replacement] = await readSelectedUnit(sql`selected AS MATERIALIZED (
               SELECT ${qualified.get(String(chosen.id))!}::uuid AS id)`, undefined, false);
-            if (replacement) unit = replacement as typeof winner;
+            if (replacement) {
+              unit = replacement as typeof winner;
+              if (spareCandidates.has(String(chosen.id))) steadyVacancyDiversion=diversion;
+            }
           }
         }
+        // A recovery miss must not spend its diversion or completion turn.
+        if (diversion && !steadyVacancyDiversion) nextCompletionCursor=null;
       }
     }
     const token = randomUUID();
@@ -1042,6 +1060,7 @@ export async function claimProgressiveCfdUnit(
       recoveryPlanId: unit.recovery_plan_id,
       recoveryParentJobId: unit.recovery_parent_job_id,
       localStepPolicyId: unit.local_step_policy_id,
+      ...(steadyVacancyDiversion ? { steadyVacancyDiversion } : {}),
       budgetExtension: unit.budget_extension_id
         ? {
             id: unit.budget_extension_id,
@@ -1073,6 +1092,7 @@ export async function claimProgressiveCfdBatch(
     acquireAdmissionAfterCampaign?: boolean;
     preferredWorkId?: string;
     remoteSpareSlots?: number;
+    remoteSteadyVacancyPressure?: SteadyVacancyPressure;
   },
 ): Promise<ProgressiveCfdLease[]> {
   return db.transaction(async (transaction) => {
