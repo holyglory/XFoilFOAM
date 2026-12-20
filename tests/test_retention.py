@@ -13161,7 +13161,7 @@ def test_cancelled_historical_aliases_embedded_interrupted_verifier_pins_current
     repo = Path(__file__).parents[1]
     current_source = repo / 'src/airfoilfoam/evidence_store.py'
     assert hashlib.sha256(current_source.read_bytes()).hexdigest() == \
-        '6a8d73f28e699579f80f368cd7457f2af71852cd3c00025d7c4909d093047a58'
+        'f0faa9c24a0577671ddfed8fd489ac70e6d557abbf1c4418b379611472efd5ab'
     volume = tmp_path / 'volume'
     job = p['job']
     point = p['hub'][3][0]

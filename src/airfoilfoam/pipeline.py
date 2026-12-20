@@ -46,6 +46,7 @@ from .evidence_runtime import (
 )
 from .evidence_store import (
     ARCHIVE_MIME_TYPE,
+    EvidenceArchiveError,
     EvidenceCapacityError,
     EvidenceIntegrityError,
     EvidenceStoreError,
@@ -8003,11 +8004,13 @@ def _run_transient(
     return refined
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, *, on_hashed_bytes: Callable[[int], None] | None = None) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
+            if on_hashed_bytes is not None:
+                on_hashed_bytes(fh.tell())
     return h.hexdigest()
 
 
@@ -8292,6 +8295,7 @@ def _archive_case_evidence(
     requested_fields: list[str] | None = None,
     cpu_tokens_held: int | None = None,
     optimize_large_urans: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> None:
     """Copy immutable raw evidence for this AoA and write manifest + bundle."""
     evidence_rel = Path(image_subdir) / "evidence" if image_subdir else Path("evidence")
@@ -8538,11 +8542,30 @@ def _archive_case_evidence(
         cpu_tokens_held=cpu_tokens_held,
         first_write=optimize_large_urans and not existing_archive,
     )
-    publication = create_local_evidence_archive(
-        evidence_dir,
-        settings,
-        zstd_threads=zstd_threads,
-    )
+    # Synchronous callbacks from this attempt's writer and final SHA-256 pass.
+    # A heartbeat, a touched archive or a blocked write cannot advance either.
+    last_report = time.monotonic()
+
+    def report_bytes(stage: str, count: int) -> None:
+        nonlocal last_report
+        now = time.monotonic()
+        if progress is not None and now - last_report >= 30.0:
+            last_report = now
+            progress(f"postprocessing: {stage} {count} evidence archive bytes")
+
+    try:
+        publication = create_local_evidence_archive(
+            evidence_dir,
+            settings,
+            zstd_threads=zstd_threads,
+            on_stored_bytes=partial(report_bytes, "wrote") if progress else None,
+        )
+    except EvidenceArchiveError as exc:
+        # A status update also checks cancellation. Preserve the typed stop
+        # after the standalone codec has cleaned up the partial archive.
+        if isinstance(exc.__cause__, JobCancelled):
+            raise exc.__cause__ from None
+        raise
     try:
         publication = publish_evidence_archive(publication, settings)
     except EvidenceStoreError as exc:
@@ -8583,7 +8606,11 @@ def _archive_case_evidence(
                 kind=kind,
                 path=str(path.relative_to(case_dir)),
                 mime_type=mime,
-                sha256=_sha256_file(path),
+                sha256=_sha256_file(
+                    path,
+                    on_hashed_bytes=partial(report_bytes, "hashed")
+                    if progress and kind == "engine_bundle" else None,
+                ),
                 byte_size=path.stat().st_size,
                 role="evidence",
                 metadata={
@@ -8699,7 +8726,7 @@ def _finalize_outcome(
     ``image_subdir`` namespaces the output under the case dir (used to keep each
     marched AoA's artefacts separate within one polar directory).
 
-    ``phase_progress(phase, aoa, slug, solver, message=None)`` (optional) makes
+    ``phase_progress(phase, aoa, slug, solver, message=None, archive_progress=False)`` makes
     the post-solve stage TRUTHFUL: the y+/VTK/render/frame block reports
     ``JobPhase.postprocessing`` (2026-07-07 incident: the phase stayed
     ``solving_urans`` through a 3+ hour render grind, so node-side zombie
@@ -8710,6 +8737,9 @@ def _finalize_outcome(
     ``MEDIA_BUDGET_FRACTION_DEFAULT * solver_timeout``); on breach the job
     completes with partial media and a loud quality warning.
     """
+    def archive_progress(message: str) -> None:
+        phase_progress(JobPhase.postprocessing, spec.aoa_deg, case_slug, None, message, True)
+
     if resume is not None:
         transient_subdir = resume.transient_subdir
         outcome.continuation_transient_subdir = transient_subdir
@@ -8872,7 +8902,10 @@ def _finalize_outcome(
                         outcome,
                         image_subdir=image_subdir,
                         requested_fields=[],
+                        progress=archive_progress if phase_progress else None,
                     )
+                except JobCancelled:
+                    raise
                 except Exception as archive_exc:  # noqa: BLE001 - retain live bytes
                     logger.exception(
                         "failed to archive URANS failure evidence for %s",
@@ -9508,6 +9541,7 @@ def _finalize_outcome(
         requested_fields=requested_fields if render_images else [],
         cpu_tokens_held=cpu_tokens_held,
         optimize_large_urans=resume is None,
+        progress=archive_progress if phase_progress else None,
     )
     if urans_rejection is not None:
         # Raise only after archiving the rejected attempt.  ``run_case`` turns

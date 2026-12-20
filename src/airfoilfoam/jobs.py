@@ -306,13 +306,16 @@ def execute_job(
         cpu_tokens_held: Optional[int] = None,
         failure_disposition: Optional[FailureDisposition] = None,
         continuation_failure_kind: Optional[ContinuationFailureKind] = None,
+        archive_progress: bool = False,
     ) -> None:
         with status_lock:
             if state == JobState.running:
                 ensure_not_cancelled()
             if phase is not None:
                 phase_ctx["phase"] = phase
-            if message is not None:
+            # Byte counts describe this I/O event only. A case-count bump or
+            # terminal status must not replay it as an ongoing archive write.
+            if message is not None and not archive_progress:
                 phase_ctx["message"] = message
             if active_solver is not None or phase is not None:
                 phase_ctx["active_solver"] = active_solver
@@ -347,6 +350,10 @@ def execute_job(
                 failure_disposition=failure_disposition,
                 continuation_failure_kind=continuation_failure_kind,
             )
+            # Explicit archive I/O also advances runtime.last_progress_at for
+            # this case. Same-phase status refreshes alone are not progress.
+            if archive_progress and phase == JobPhase.postprocessing:
+                st.last_progress_at = st.updated_at
             store.write_status(st)
             if progress:
                 progress(st)
@@ -699,10 +706,12 @@ def execute_job(
             slug: Optional[str],
             solver: Optional[str],
             message: Optional[str] = None,
+            archive_progress: bool = False,
         ) -> None:
             set_status(
                 JobState.running,
                 message or f"{phase.value.replace('_', ' ')} AoA {spec.aoa_deg:g} (continuation)",
+                archive_progress=archive_progress,
                 phase=phase,
                 active_solver=solver,
                 active_case_slug=slug,
@@ -777,10 +786,12 @@ def execute_job(
                 slug: Optional[str],
                 solver: Optional[str],
                 message: Optional[str] = None,
+                archive_progress: bool = False,
             ) -> None:
                 set_status(
                     JobState.running,
                     message or f"{phase.value.replace('_', ' ')}",
+                    archive_progress=archive_progress,
                     phase=phase,
                     active_solver=solver,
                     active_case_slug=slug,
@@ -878,6 +889,7 @@ def execute_job(
                 slug: Optional[str],
                 solver: Optional[str],
                 message: Optional[str] = None,
+                archive_progress: bool = False,
             ) -> None:
                 # Truthful per-case stage reporting for the default (cold,
                 # case-parallel) path too: postprocessing must never masquerade
@@ -885,6 +897,7 @@ def execute_job(
                 set_status(
                     JobState.running,
                     message or f"{phase.value.replace('_', ' ')} AoA {spec.aoa_deg:g}",
+                    archive_progress=archive_progress,
                     phase=phase,
                     active_solver=solver,
                     active_case_slug=slug,

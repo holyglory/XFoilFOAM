@@ -481,7 +481,8 @@ def _fake_transient(tmp_path):
     )
 
 
-def _finalize(tmp_path, monkeypatch, *, media_budget_s, phase_progress=None, render_images=True):
+def _finalize(tmp_path, monkeypatch, *, media_budget_s, phase_progress=None, render_images=True,
+              case_slug="unit/case", cpu_tokens_held=None):
     monkeypatch.setattr(pipeline, "_run_transient", lambda case_dir, *a, **k: _fake_transient(tmp_path))
     outcome = CaseOutcome(spec=CaseSpec(chord=1.0, speed=10.0, aoa_deg=12.0), reynolds=666_666)
     _finalize_outcome(
@@ -502,7 +503,8 @@ def _finalize(tmp_path, monkeypatch, *, media_budget_s, phase_progress=None, ren
         render_images=render_images,
         solver_timeout=7200,
         phase_progress=phase_progress,
-        case_slug="unit/case",
+        case_slug=case_slug,
+        cpu_tokens_held=cpu_tokens_held,
         media_budget_s=media_budget_s,
     )
     return outcome
@@ -576,7 +578,7 @@ def test_generous_budget_renders_without_budget_warning(tmp_path, monkeypatch):
 def test_postprocessing_phase_emitted_with_progress_messages(tmp_path, monkeypatch):
     events = []
 
-    def spy(phase, aoa, slug, solver, message=None):
+    def spy(phase, aoa, slug, solver, message=None, archive_progress=False):
         events.append((phase, aoa, slug, solver, message))
 
     monkeypatch.setattr(pipeline, "render_contours", lambda *a, **k: {})
@@ -1026,6 +1028,157 @@ def test_check_and_condemn_spares_fresh_status(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tasks.os, "_exit", bomb_exit)
     tasks._check_and_condemn_stall(store, "jfresh", settings)  # must return quietly
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_slow_evidence_writer_keeps_its_running_case_alive(
+    tmp_path, monkeypatch, naca0012_selig_text, tokens,
+):
+    """Run the actual job status path, serial/threaded codec and stall guard.
+
+    Only the OpenFOAM work and elapsed time are simulated. No live child,
+    task heartbeat or newly rendered frame can spare this case.
+    """
+    from airfoilfoam import evidence_store, jobs, models, storage
+
+    settings = Settings(
+        data_dir=tmp_path / "data", cpu_token_state_path=tmp_path / "tokens",
+        worker_cpu_budget=tokens, solver_processes=tokens, case_concurrency=1,
+        stall_no_progress_minutes=20, evidence_bucket=None,
+    )
+    store = JobStore(settings)
+    job = "archive-progress"
+    request = models.PolarRequest(
+        airfoil=models.AirfoilInput(name="naca0012", coordinates=naca0012_selig_text),
+        chord_lengths=[1.0], speeds=[10.0], aoa=models.AoASpec(angles=[12.0]),
+        solver=SolverParams(force_transient=True, warm_start=False, write_images=[]),
+        resources=models.ResourceParams(cpu_budget=tokens, solver_processes=tokens),
+    )
+    slug = request.cases()[0].slug
+    case_dir = store.case_dir(job, slug)
+    case_dir.mkdir(parents=True)
+    (case_dir / "log.pimpleFoam").write_bytes(np.random.default_rng(42).bytes(3 * 1024**2))
+    start = datetime.now(timezone.utc)
+    elapsed = 0
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (start + timedelta(seconds=elapsed)).astimezone(tz)
+
+    monkeypatch.setattr(models, "datetime", Clock)
+    monkeypatch.setattr(storage, "datetime", Clock)
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(tasks, "time", SimpleNamespace(time=lambda: start.timestamp() + elapsed))
+    monkeypatch.setattr(tasks.os, "_exit", lambda code: pytest.fail(f"unexpected stall exit {code}"))
+    monkeypatch.setattr(store, "job_process_details", lambda _: [])
+    monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
+    monkeypatch.setattr(pipeline, "_LARGE_URANS_ARCHIVE_INPUT_BYTES", 1)
+    monkeypatch.setattr(jobs, "prepare_mesh_with_recovery",
+                        lambda _dir, _airfoil, mesh, *_a, **_kw: (SimpleNamespace(n_cells=100), mesh, False))
+
+    def solve(directory, *_args, **kwargs):
+        assert kwargs["cpu_tokens_held"] == tokens
+        return _finalize(
+            directory, monkeypatch, media_budget_s=3600, render_images=False,
+            phase_progress=kwargs["phase_progress"], case_slug=kwargs["case_slug"],
+            cpu_tokens_held=kwargs["cpu_tokens_held"],
+        )
+
+    monkeypatch.setattr(jobs, "run_case", solve)
+    write = evidence_store._DigestWriter.write
+    observed = []
+    sizes = []
+
+    def slow_write(writer, data):
+        nonlocal elapsed
+        if not hasattr(writer.raw, "name") or not data:
+            return write(writer, data)
+        # Alternate slow writes and bursts to exercise throttling too.
+        elapsed += 180 if len(sizes) % 2 == 0 else 1
+        written = write(writer, data)
+        sizes.append(writer.raw.tell())
+        status = store.read_status(job)
+        assert status.phase == JobPhase.postprocessing and status.completed_cases == 0
+        assert (status.active_case_slug, status.active_aoa_deg, status.active_solver) == (slug, 12, None)
+        if len(sizes) % 2:
+            assert status.message == f"postprocessing: wrote {sizes[-1]} evidence archive bytes"
+            assert tasks._runtime_last_progress_at(None, status, None) == Clock.now(timezone.utc)
+        tasks._check_and_condemn_stall(store, job, settings)
+        return written
+
+    monkeypatch.setattr(evidence_store._DigestWriter, "write", slow_write)
+    sha256 = pipeline._sha256_file
+
+    def slow_hash(path, **kwargs):
+        nonlocal elapsed
+        if path.name == "engine_evidence.tar.zst":
+            elapsed += 180
+        return sha256(path, **kwargs)
+
+    monkeypatch.setattr(pipeline, "_sha256_file", slow_hash)
+    result = jobs.execute_job(job, request, store=store, settings=settings, progress=observed.append)
+    reports = [s for s in observed if "wrote " in (s.message or "")]
+    assert elapsed > 1200 and len(reports) == (len(sizes) + 1) // 2
+    hashes = [s for s in observed if "hashed " in (s.message or "")]
+    assert len(hashes) == 1 and hashes[0].last_progress_at == Clock.now(timezone.utc)
+    assert hashes[0].phase == JobPhase.postprocessing and hashes[0].completed_cases == 0
+    assert store.read_status(job).phase == JobPhase.completed
+    assert sizes == sorted(set(sizes))
+    assert result.state == JobState.completed
+    evidence = case_dir / "evidence"
+    record, count = evidence_store.verify_local_archive_manifest_members(
+        evidence / "engine_evidence.tar.zst",
+        expected_manifest=(evidence / "evidence_manifest.json").read_bytes(),
+    )
+    assert count > 0 and record.stored_size == sizes[-1]
+    bundle = next(a for a in result.polars[0].points[0].evidence_artifacts if a.kind == "engine_bundle")
+    assert (bundle.byte_size, bundle.sha256) == (record.stored_size, record.stored_sha256)
+
+
+def test_archive_progress_cancellation_leaves_no_partial_or_final_bundle(tmp_path, monkeypatch):
+    from itertools import count
+
+    from airfoilfoam.cancellation import JobCancelled
+
+    clock = count(step=60)
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+
+    def cancel(_phase, _aoa, _slug, _solver, message=None, archive_progress=False):
+        if archive_progress:
+            raise JobCancelled("cancelled")
+
+    with pytest.raises(JobCancelled):
+        _finalize(tmp_path, monkeypatch, media_budget_s=3600, render_images=False, phase_progress=cancel)
+    evidence = tmp_path / "evidence"
+    assert (evidence / "evidence_manifest.json").is_file()
+    assert not list(evidence.glob("*engine_evidence.tar.zst*"))
+
+
+def test_hung_or_abandoned_archive_files_cannot_refresh_a_stalled_case(tmp_path, monkeypatch):
+    settings = Settings(data_dir=tmp_path / "data", stall_no_progress_minutes=20)
+    store = JobStore(settings)
+    job = "hung-archive"
+    _write_stale_running_job(store, job, JobPhase.postprocessing)
+    evidence = store.case_dir(job, "c1_u10/a0") / "evidence"
+    evidence.mkdir(parents=True)
+    archive = evidence / "engine_evidence.tar.zst"
+    archive.write_bytes(b"old final")
+    partial = evidence / f".{archive.name}.{'a' * 32}.tmp"
+    partial.write_bytes(b"abandoned output")
+    unrelated = tmp_path / "outside"
+    unrelated.write_bytes(b"external")
+    (evidence / f".{archive.name}.{'b' * 32}.tmp").symlink_to(unrelated)
+    for path in (partial, archive, unrelated, evidence / "junk.zst", evidence):
+        path.touch()
+        assert tasks.newest_progress_file_mtime(store.job_dir(job)) is None
+    monkeypatch.setattr(store, "job_process_details", lambda _: [])
+    exits = []
+    monkeypatch.setattr(tasks.os, "_exit", exits.append)
+    tasks._check_and_condemn_stall(store, job, settings)
+    assert exits == [tasks.STALLED_TASK_EXIT_CODE]
+    assert store.read_result(job).state == JobState.failed
+    assert store.read_status(job).message.startswith("stalled in postprocessing")
 
 
 def test_run_polar_redelivery_discards_terminal_results(tmp_path, monkeypatch):
