@@ -21162,6 +21162,11 @@ describe("subsonic through precise priority", () => {
       const grid = Array.from({ length: 26 }, (_, i) => i - 5);
       const initial = initialEvenFastAnchors(grid).angles;
       expect(initial).toEqual([0, 7]);
+      expect(nextFastPassAngle(grid, [], new Set())).toBe(0);
+      expect(nextFastPassAngle(grid, [0], new Set([0]))).toBe(7);
+      expect(nextFastPassAngle(grid, [0], new Set([0, 7]))).toBe(9);
+      expect(nextFastPassAngle(grid, [7], new Set([0, 7]))).toBe(-2);
+      expect(nextFastPassAngle(grid, [0], new Set([0, 4, 5, 6, 7, 8, 9, 10, 11]))).toBe(15);
       expect(nextFastPassAngle(grid, initial, new Set(initial))).toBe(15);
       expect(nextFastPassAngle(grid, [-5, 20], new Set([-5, 20]))).toBe(7);
       expect(nextFastPassAngle(grid, [5, 6], new Set([5, 6]))).toBe(15);
@@ -21216,7 +21221,7 @@ describe("subsonic through precise priority", () => {
         WHERE id = ${sibling.id}::uuid`);
       await refresh();
       const replacements = await ready();
-      expect(replacements).toHaveLength(2);
+      expect(replacements.map(row => row.aoa_deg)).toEqual([-2, 9]);
       for (const row of replacements) {
         expect(row).toMatchObject({ purpose: "adaptive", credited: 0, high: false, active_budget_seconds: 900 });
         expect([0, 7]).not.toContain(row.aoa_deg);
@@ -21225,6 +21230,28 @@ describe("subsonic through precise priority", () => {
       expect(await db.execute(sql`SELECT recipe FROM progressive_cfd_units WHERE work_id = ${lease.workId}::uuid
         AND purpose = 'adaptive'`)).toEqual([{ recipe: prior.recipe }, { recipe: prior.recipe }]);
       expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(0);
+    }, 120_000);
+
+    it("fills the center beside a legacy low lease and its later credit after a failed anchor", async () => {
+      const fixture = await scope(true, Array.from({ length: 26 }, (_, i) => i - 5));
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(6);
+      const low = (await claimCfd())!;
+      const other = (await claimCfd())!;
+      expect(low.alpha).toBe(0);
+      expect(other.workId).toBe(low.workId);
+      expect((await finish(other, false, true)).settlement).toMatchObject({ retry: 1 });
+      const { refresh, ready } = await adoptPasses(fixture);
+      await refresh();
+      const center = await ready();
+      expect(center).toMatchObject([{ aoa_deg: 7, purpose: "adaptive", credited: 0 }]);
+
+      const accepted = await finish(low, true);
+      expect(accepted.settlement).toMatchObject({ complete: 1 });
+      await archiveFastPoint(accepted.evidenceId);
+      await db.execute(sql`UPDATE progressive_cfd_units SET retry_after = clock_timestamp() + interval '1 hour'
+        WHERE id = ${center[0].id}::uuid AND state = 'pending'`);
+      await refresh();
+      expect(await ready()).toMatchObject([{ aoa_deg: 9, purpose: "adaptive", credited: 1 }]);
     }, 120_000);
 
     it("bounds late FAST proof pages, restores join settings and publishes only whole grids", async () => {
