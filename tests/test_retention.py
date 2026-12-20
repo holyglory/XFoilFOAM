@@ -9098,7 +9098,7 @@ def test_cancelled_v1_multiple_catalogs_keep_copy_authority_guards(cancelled_mul
 
 
 @pytest.mark.parametrize("fault", ["missing-member", "unverified", "completed-count"])
-def test_cancelled_v1_multiple_catalogs_hub_holds_report_bounded_counts(cancelled_multiple_catalog_contract, fault):
+def test_cancelled_v1_multiple_catalogs_hub_holds_report_bounded_counts(cancelled_multiple_catalog_contract, monkeypatch, fault):
     peer = cancelled_multiple_catalog_contract
     m, job = peer["module"], peer["data"]["job"]
     seq = peer["data"]["reports"][-1]["sequence"]
@@ -9113,11 +9113,20 @@ def test_cancelled_v1_multiple_catalogs_hub_holds_report_bounded_counts(cancelle
         change = f"ALTER TABLE progressive_report_archive_bundles ALTER COLUMN verified_at DROP NOT NULL; UPDATE progressive_report_archive_bundles SET verified_at=NULL WHERE last_sequence={seq}"
     else:
         change = "UPDATE sim_jobs SET completed_cases=9"
+    def unexpected_cloud(*_args):
+        pytest.fail("Held Hub scope must not reach cloud or worker transport")
+    monkeypatch.setitem(m["inspect_group"].__globals__, "cloud_check", unexpected_cloud)
     with _cancelled_diagnostic_transaction(peer, True, change) as query:
+        # A counter mismatch loses job authority before archive discovery.
+        # Inspect counts explicitly without changing that earlier refusal.
+        if fault == "completed-count":
+            detail = m["hub_scope_diagnostic"](query, job, peer["pairs"][0][1])
         # No worker transport can run when the Hub's own inventory is held.
         result = m["inspect_group"](query, peer["pairs"], None, "# no worker transport")
-    assert result["ok"] == {} and result["held"] == {job: "hub-archives"}
-    detail = result["diagnostics"][job]
+    assert result["ok"] == {}
+    assert result["held"] == {job: "hub-owner" if fault == "completed-count" else "hub-archives"}
+    if fault != "completed-count":
+        detail = result["diagnostics"][job]
     assert detail["kind"] == "hub-readback"
     if fault == "completed-count":
         assert detail["counts"]["completedCases"] == 9 and detail["counts"]["qualifiedDiagnostics"] == 0
