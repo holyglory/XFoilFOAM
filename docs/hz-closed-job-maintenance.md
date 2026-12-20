@@ -79,6 +79,32 @@ operator never retries a refusal through whole-job deletion or generic strip.
 No migration, remote helper installation, new listener, or engine maintenance
 window is needed for the matched HZ runtime.
 
+### Automatic first attempts and backlog fairness (0268)
+
+The automatic lane alternates one first attempt with its existing bounded UUID
+backfill page. A boolean in the same `sweeper_state` row commits the next turn
+before planning or archive I/O, so restart, query timeout and proof rollback
+cannot repeatedly displace backfill. A first attempt leaves the UUID cursor
+unchanged. If no first-attempt candidate exists, or its indexes are unavailable,
+the same call falls back to backfill. There is no additional worker or lane.
+
+First attempts use the newest ingestion chronology among aged terminal jobs
+with an exact engine ID, no previous closed-files/scan entry, no active ingestion
+lease and at least one completed point reclaim. These are selection hints:
+every selected job still needs the entire existing proof, including all point
+receipts, immutable archives, original media, continuation/checkpoint ownership,
+native locks and post-removal verification. A partly reclaimed job can hold;
+that durable hold removes it from first-attempt selection. Jobs with no ingestion
+timestamp and all retries continue through the unchanged UUID backfill.
+
+Migration `0268_closed_progressive_first_attempt` adds the turn and two partial
+indexes. The normal migration runner prepares those indexes concurrently before
+transactional DDL on populated databases; the explicit preparation mode is
+`pnpm --filter @aerodb/db migrate --prepare-closed-first-attempt-indexes`.
+Preparation and migration may be rerun. Selection requires usable indexes on
+the actual resolved tables, including copied-schema installations. Deploying
+this selector changes neither evidence authority nor native cleanup limits.
+
 ## Single restartable inventory run
 
 After verified canaries, use a controller service with a fixed, committed

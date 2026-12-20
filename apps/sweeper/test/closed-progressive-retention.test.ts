@@ -41,6 +41,8 @@ import {
   type ClosedProgressiveReclaimResponse,
   ClosedWorkerRetentionBusy,
   closedProgressiveJob,
+  closedProgressiveFirstAttemptIndexesReady,
+  closedProgressiveFirstAttemptQuery,
   registerClosedWorkingFileRead,
   registeredMediaIds,
   reverifyClosedWorkingFileRead,
@@ -71,6 +73,7 @@ import {
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
 import { databaseUrl } from "../../../packages/db/src/env";
+import { prepareClosedProgressiveFirstAttemptIndexes } from "@aerodb/db/online-partial-indexes";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
 import { findNextClosedWorkingFileReverification } from "../src/closed-working-file-reverification-lane";
 
@@ -191,7 +194,7 @@ const tableDefinitions = [
   "field_color_scales(id uuid,vmin float8,vmax float8,scale_policy text,version int,status text)",
   "field_render_cache(storage_key text)",
   "result_media_storage_uploads(result_media_id uuid)",
-  "sweeper_state(id int primary key,closed_progressive_retention_after_id uuid,disk_admission_blocked boolean)",
+  "sweeper_state(id int primary key,closed_progressive_retention_after_id uuid,disk_admission_blocked boolean,closed_progressive_retention_prefer_first_attempt boolean NOT NULL DEFAULT true)",
   "sync_api_settings(id int,remote_solver_registered_id uuid,remote_solver_auth_token text,upstream_base_url text,instance_id uuid NOT NULL)",
   "sync_sweep_promises(id uuid,source_base_url text,registered_solver_id uuid)",
 ];
@@ -446,6 +449,70 @@ it("uses prepared 0261 indexes and classifies only exact public foreign-key tupl
     ]) expect(knownTerminalRankForeignOwner(changed),JSON.stringify(changed)).toBe(false);
   }
 });
+
+it("migrates 0268 fresh and copied schemas twice and selects ready first attempts without reading backlog JSON", async () => {
+  for (let pass=0;pass<2;pass++)
+    expect((await prepareClosedProgressiveFirstAttemptIndexes(client.sql)).indexes.map(i=>i.action)).toEqual(["existing","existing"]);
+  const migration=await readFile(new URL("../../../packages/db/migrations/0268_closed_progressive_first_attempt.sql",import.meta.url),"utf8");
+  for (const copied of [false,true]) await client.db.transaction(async transaction => {
+    const db=transaction as unknown as DB;
+    for (const table of ["sim_jobs","progressive_worker_archive_reclaims","sweeper_state"]) {
+      const definition=tableDefinitions.find(def=>def.startsWith(table+"("))!;
+      await db.execute(sql.raw(copied ? `CREATE TEMP TABLE ${table} (LIKE public.${table} INCLUDING DEFAULTS) ON COMMIT DROP`
+        : "CREATE TEMP TABLE "+definition+" ON COMMIT DROP"));
+    }
+    // Both paths start with the pre-0268 state, including a durable UUID cursor.
+    await db.execute(sql`ALTER TABLE sweeper_state DROP COLUMN closed_progressive_retention_prefer_first_attempt`);
+    const cursor=randomUUID();
+    await db.execute(sql`INSERT INTO sweeper_state(id,closed_progressive_retention_after_id) VALUES(1,${cursor}::uuid)`);
+    expect(await closedProgressiveFirstAttemptIndexesReady(db)).toBe(false); // public indexes cannot authorize a copy.
+    for (let pass=0;pass<2;pass++) {
+      for (const statement of migration.split("--> statement-breakpoint"))
+        if(statement.trim())await db.execute(sql.raw(statement));
+      expect(await closedProgressiveFirstAttemptIndexesReady(db)).toBe(true);
+      expect((await db.execute(sql`SELECT closed_progressive_retention_after_id AS cursor,
+        closed_progressive_retention_prefer_first_attempt AS fresh FROM sweeper_state WHERE id=1`))[0])
+        .toEqual({cursor,fresh:pass===0});
+      await db.execute(sql`UPDATE sweeper_state SET closed_progressive_retention_prefer_first_attempt=false WHERE id=1`);
+    }
+    if(copied)return;
+    // 28,012 old holds, 2,048 newer never-ready owners and one older ready job.
+    // The logical 32 KiB request is intentionally toasted: eligibility must use
+    // the partial-index membership, not detoast it again during the scan.
+    await db.execute(sql`WITH payload AS (SELECT string_agg(md5(n::text),'') AS body FROM generate_series(1,1024) n)
+      INSERT INTO sim_jobs(id,status,engine_job_id,request_payload,strip_report,"finishedAt","ingestedAt",ingest_lease_token,ingest_lease_expires_at)
+      SELECT md5('first-attempt:'||n)::uuid,'cancelled',md5('first-attempt:'||n)::uuid::text,
+        jsonb_build_object('remoteProgressiveExecution',jsonb_build_object('body',CASE WHEN n>28012 THEN payload.body ELSE '' END)),
+        CASE WHEN n<=28012 THEN '{"closedProgressiveScan":{"reason":"held"}}'::jsonb END,
+        ${clock.toISOString()}::timestamptz-interval '2 hours',
+        ${clock.toISOString()}::timestamptz-CASE WHEN n<=28012 THEN interval '30 days' WHEN n=30061 THEN interval '121 minutes' ELSE interval '40 minutes' END,
+        CASE WHEN n>28012 AND n<30061 AND n%2=0 THEN md5('lease:'||n)::uuid END,
+        CASE WHEN n>28012 AND n<30061 AND n%2=0 THEN clock_timestamp()+interval '1 hour' END
+      FROM generate_series(1,30061) n CROSS JOIN payload`);
+    await db.execute(sql`INSERT INTO progressive_worker_archive_reclaims(sim_job_id,point_content_signature,completed_at)
+      SELECT id,'point',CASE WHEN id IN (SELECT md5('first-attempt:'||n)::uuid FROM generate_series(28013,30060) n WHERE n%2=1)
+        THEN NULL ELSE clock_timestamp() END FROM sim_jobs`);
+    await db.execute(sql`ANALYZE sim_jobs`);await db.execute(sql`ANALYZE progressive_worker_archive_reclaims`);
+    const query=closedProgressiveFirstAttemptQuery(clock,30*60_000);
+    const ready=(await db.execute(query)).map(row=>String(row.id));
+    const expected=(await db.execute(sql`SELECT md5('first-attempt:30061')::uuid AS id`))[0]!.id;
+    expect(ready).toEqual([expected]);
+    const [explain]=await db.execute(sql`EXPLAIN (ANALYZE,BUFFERS,VERBOSE,FORMAT JSON) ${query}`);
+    const report=explain!["QUERY PLAN"] as unknown as {Plan:Record<string,unknown>;"Execution Time":number;"Planning Time":number}[];
+    const nodes:Record<string,unknown>[]=[];
+    const visit=(node:Record<string,unknown>)=>{nodes.push(node);for(const child of (node.Plans??[]) as Record<string,unknown>[])visit(child);};
+    visit(report[0]!.Plan);
+    expect(nodes.some(node=>node["Index Name"]==="sim_jobs_closed_progressive_first_attempt_idx")).toBe(true);
+    expect(nodes.some(node=>node["Index Name"]==="progressive_worker_archive_reclaims_completed_owner_idx")).toBe(true);
+    expect(nodes.some(node=>node["Node Type"]==="Sort" || node["Node Type"]==="Seq Scan")).toBe(false);
+    expect(nodes.map(node=>String(node.Filter??"")).join(" ")).not.toMatch(/request_payload|strip_report/);
+    expect(Number(report[0]!.Plan["Actual Rows"])).toBe(1);
+    console.info("R75 first-attempt plan",JSON.stringify({owners:30061,held:28012,unready:2048,logicalRequestBytes:32768,
+      executionMs:report[0]!["Execution Time"],planningMs:report[0]!["Planning Time"],
+      sharedHits:report[0]!.Plan["Shared Hit Blocks"],sharedReads:report[0]!.Plan["Shared Read Blocks"],
+      localHits:report[0]!.Plan["Local Hit Blocks"],localReads:report[0]!.Plan["Local Read Blocks"]}));
+  });
+},60000);
 
 it("selects registered media by exact attempt or job-path identity, deduplicates the sources, and keeps the 257-row cap indexed", async () => {
   await client.db.transaction(async transaction => {
@@ -1095,6 +1162,81 @@ esac
       strip_report#>>'{closedProgressiveFiles,complete}' AS earlier FROM sim_jobs WHERE id=${future}`))[0])
       .toEqual({state:"removed",earlier:"true"});
     await expect(finish(planned.plan)).rejects.toThrow(/settled/);
+
+    // R75: new closed jobs can sort behind a long-lived UUID cursor. Use the
+    // same registered hub, actual native files and full archive restore path.
+    const migration = await readFile(new URL("../../../packages/db/migrations/0268_closed_progressive_first_attempt.sql",import.meta.url),"utf8");
+    for (let pass=0;pass<2;pass++) for (const statement of migration.split("--> statement-breakpoint"))
+      if (statement.trim()) await connection.db.execute(sql.raw(statement));
+    const fresh = (n:number) => "00000000-0000-4000-9000-"+String(n).padStart(12,"0");
+    const rollbackJob=fresh(1),freshGood=fresh(2),freshBad=fresh(3);
+    const freshObjects = new Map<string,{attempt:string;upload:string}>();
+    for (const [id,minutes] of [[rollbackJob,110],[freshGood,100],[freshBad,120]] as const) {
+      const archive=generate(id,id===freshBad?"bad-member":"good") as ProgressiveEvidenceCustodyReceipt["remote"];
+      const [point]=await fixture(connection.db,id,1,{remote:archive,base:upstream});
+      assignments.set(id,point!.assignment!.contentSignature);generate(id,"bind",point!.signed);
+      freshObjects.set(id,point!);
+      original.set(point!.upload,{path:join(volume,id+".tar.zst"),remote:archive,hits:0,failPost:false});
+      await connection.db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state=${id===freshGood?"completed":"failed"},
+        "finishedAt"=${new Date(clock.getTime()-(minutes+10)*60_000).toISOString()}::timestamptz,
+        "ingestedAt"=${new Date(clock.getTime()-minutes*60_000).toISOString()}::timestamptz WHERE id=${id}::uuid`);
+      await connection.db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',valid_for_polar=false,aoa_deg=0,
+        converged=false,cl=0.43,cd=0.018,cm=-0.03,evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE id=${point!.attempt}::uuid`);
+    }
+    const unready:string[]=[];
+    for (let n=0;n<12;n++) {
+      const id=fresh(100+n);unready.push(id);
+      await fixture(connection.db,id,1,{base:upstream});
+      await connection.db.execute(sql`UPDATE sim_jobs SET "finishedAt"=${new Date(clock.getTime()-70*60_000).toISOString()}::timestamptz,
+        "ingestedAt"=${new Date(clock.getTime()-60*60_000).toISOString()}::timestamptz,
+        ingest_lease_token=${n%3===0?randomUUID():null}::uuid,
+        ingest_lease_expires_at=${n%3===0?new Date(Date.now()+3600_000).toISOString():null}::timestamptz WHERE id=${id}::uuid`);
+      if(n%3===1)await connection.db.execute(sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL WHERE sim_job_id=${id}::uuid`);
+      if(n%3===2)await connection.db.execute(sql`UPDATE sim_jobs SET "finishedAt"=${new Date(clock.getTime()+15*3600_000).toISOString()}::timestamptz WHERE id=${id}::uuid`);
+    }
+    await connection.db.execute(sql`UPDATE sweeper_state SET closed_progressive_retention_after_id=${owned(8)}::uuid,
+      closed_progressive_retention_prefer_first_attempt=true WHERE id=1`);
+    const turn=async()=> (await connection.db.execute(sql`SELECT closed_progressive_retention_after_id AS cursor,
+      closed_progressive_retention_prefer_first_attempt AS fresh FROM sweeper_state WHERE id=1`))[0]!;
+    const freshScience=()=>connection.db.execute(sql`SELECT id,result_id,status,valid_for_polar,cl,cd,cm,evidence_payload::text AS original
+      FROM result_attempts WHERE sim_job_id IN (${rollbackJob}::uuid,${freshGood}::uuid,${freshBad}::uuid) ORDER BY id`);
+    const beforeFresh=await freshScience();
+    await tick(9,1);
+    expect(await turn()).toEqual({cursor:owned(8),fresh:false});
+    expect(original.get(freshObjects.get(freshGood)!.upload)?.hits).toBe(2);
+    expect(existsSync(sourceFile(freshGood))).toBe(false);
+    expect((await connection.db.execute(sql`SELECT strip_report#>>'{closedProgressiveFiles,complete}' AS complete FROM sim_jobs WHERE id=${freshGood}::uuid`))[0])
+      .toEqual({complete:"true"});
+    expect((await connection.db.execute(sql`SELECT count(*)::int AS n FROM sim_jobs WHERE id IN (${sql.join(unready.map(id=>sql`${id}::uuid`),sql`,`)}) AND strip_report IS NOT NULL`))[0]).toEqual({n:0});
+    await connection.sql.end();connection=open();resetRetentionMemory();
+    await tick(10,1);
+    expect(await turn()).toEqual({cursor:oldHub,fresh:true});
+    expect(original.get(freshObjects.get(rollbackJob)!.upload)?.hits).toBe(0);
+
+    // Fail the SQL receipt after native unlink. The durable turn must survive
+    // that rollback; recovery still restores/authenticates every archive.
+    await connection.db.execute(sql`CREATE SEQUENCE first_attempt_rollback`);
+    await connection.db.execute(sql.raw(`CREATE FUNCTION fail_first_attempt_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.id='${rollbackJob}'::uuid AND NEW.strip_report ? 'closedProgressiveFiles'
+        AND nextval('first_attempt_rollback')=1 THEN RAISE EXCEPTION 'fixture receipt rollback'; END IF; RETURN NEW; END $$`));
+    await connection.db.execute(sql`CREATE TRIGGER first_attempt_rollback BEFORE UPDATE ON sim_jobs FOR EACH ROW EXECUTE FUNCTION fail_first_attempt_receipt()`);
+    await tick(11,1);
+    expect(await turn()).toEqual({cursor:oldHub,fresh:false});
+    expect(existsSync(sourceFile(rollbackJob))).toBe(false);
+    expect((await connection.db.execute(sql`SELECT strip_report ? 'closedProgressiveFiles' AS recorded FROM sim_jobs WHERE id=${rollbackJob}::uuid`))[0]).toEqual({recorded:false});
+    await connection.sql.end();connection=open();resetRetentionMemory();
+    await tick(12,1);
+    expect(await turn()).toEqual({cursor:null,fresh:true});
+    await tick(13,1);
+    expect(existsSync(sourceFile(freshBad))).toBe(true);
+    expect((await connection.db.execute(sql`SELECT strip_report#>>'{closedProgressiveScan,reason}' AS reason FROM sim_jobs WHERE id=${freshBad}::uuid`))[0]).toEqual({reason:"archive-restore"});
+    await connection.db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveScan,retryAfter}',to_jsonb((clock_timestamp()-interval '1 second')::text)) WHERE id=${rollbackJob}::uuid`);
+    await tick(14,1);
+    expect(original.get(freshObjects.get(rollbackJob)!.upload)?.hits).toBeGreaterThanOrEqual(3);
+    expect((await connection.db.execute(sql`SELECT strip_report#>>'{closedProgressiveFiles,complete}' AS complete,
+      strip_report#>>'{closedProgressiveFiles,automaticVerification,state}' AS verified FROM sim_jobs WHERE id=${rollbackJob}::uuid`))[0])
+      .toEqual({complete:"true",verified:"verified"});
+    expect(await freshScience()).toEqual(beforeFresh);
     expect(engine.deleteJob).not.toHaveBeenCalled();expect(engine.stripJob).not.toHaveBeenCalled();
     expect(captureErrors.mock.calls.flat().map(String).filter(v=>v.includes("Failed query")||v.includes("strip reaper failed"))).toEqual([]);
   } finally {
