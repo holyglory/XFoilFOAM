@@ -23,6 +23,21 @@ Default Credentials select its configured evidence bucket; no credential is
 accepted on the command line or included in results. Keep the output private:
 it contains native relative paths and archive/result identities.
 
+The HUB worker at `fa203eb3` predates the native path mapper. The CLI reads
+`scripts/deploy/preview-hub-progressive-time-duplicates.py` and the exact
+`_full_strip_manifest_members` function from `src/airfoilfoam/retention.py`
+in the same reviewed checkout. Both files must be present in any private
+operator runtime. The CLI verifies a fixed SHA-256 over the program, a NUL
+separator and the function before dispatch. The worker verifies the function
+again before compiling it in a private module. No Python source is installed
+and no module or search path is replaced.
+
+The worker accepts only the complete reviewed reader file sets at `fa203eb3`
+or `852182f7` (`__init__`, `config`, `evidence_runtime`, `evidence_store` and
+`retention`, in that order). A changed program, mapper or reader set refuses
+the preview before any archive download. Keep a refusal for review. Do not
+recompute pins from a running worker to make a mismatch pass.
+
 ## Proof and bounds
 
 The database connection defaults to read-only. Each short repeatable-read
@@ -101,6 +116,8 @@ read-only preview supplies no release token for that future operation.
 
 The nearest governed regression is `closed-progressive-retention`, selecting
 `types` and `retention`. Its existing migrated-PostgreSQL/native journey covers
-the new preview with a local authenticated GCS transport fixture. Live bucket
+both reader revisions with the local GCS transport fixture. It also checks
+reader and mapper drift, a changed generation between metadata and download,
+and corruption or missing members. Live bucket
 performance, actual field-file allocation and operator reader observations
 remain production-owner verification.

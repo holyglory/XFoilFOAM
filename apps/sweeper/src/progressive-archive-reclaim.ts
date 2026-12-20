@@ -316,29 +316,36 @@ async function reclaimClaim(
       !receipt.source.engineCaseSlug
     )
       throw new Error("Progressive archive reclaim changed source ownership");
-    // A longer clock is reserved for an already repeated timeout whose
-    // current sealed member is a large local worker JSONL page. The fresh
-    // catalog query keeps the exception tied to the exact point and archive;
-    // ordinary, remote, and small pages retain the 30-second extension.
+    // A point can recur in many acknowledged reports. Only the exact report
+    // recordProgressiveWorkerArchiveCustody will read can earn the longer clock.
+    const evidence = receipt.source.progressiveEvidence;
     const largeLocalJsonl = claim.attemptCount >= 2 &&
       claim.lastError === ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT &&
+      Number.isSafeInteger(evidence.sequence) && evidence.sequence > 0 &&
+      /^[a-f0-9]{64}$/.test(evidence.reportContentSignature) &&
       (await db.execute(sql`
         SELECT bundle.id
         FROM progressive_worker_hub_receipts retained
         JOIN progressive_worker_evidence_attempts association
           ON association.sim_job_id=retained.sim_job_id
+          AND association.sequence=retained.sequence
           AND association.result_attempt_id=retained.result_attempt_id
           AND association.point_content_signature=retained.point_content_signature
         JOIN progressive_worker_reports report
           ON report.sim_job_id=association.sim_job_id AND report.sequence=association.sequence
+          AND report.content_signature=${evidence.reportContentSignature}
         JOIN public.progressive_report_archive_bundles bundle
           ON bundle.id=report.archive_bundle_id AND bundle.source_kind='worker'
+          AND bundle.sim_job_id=report.sim_job_id
+          AND report.sequence BETWEEN bundle.first_sequence AND bundle.last_sequence
         JOIN public.progressive_report_archive_members member
           ON member.bundle_id=bundle.id AND member.source_kind='worker'
           AND member.member_kind='report' AND member.sim_job_id=report.sim_job_id
           AND member.sequence=report.sequence AND member.content_signature=report.content_signature
         WHERE retained.sim_job_id=${claim.executionId}::uuid
           AND retained.point_content_signature=${claim.signature}
+          AND retained.result_attempt_id=${receipt.source.remoteResultAttemptId}::uuid
+          AND retained.sequence=${evidence.sequence}
           AND report.acknowledged_at IS NOT NULL AND report.archived_at IS NOT NULL
           AND bundle.verified_at IS NOT NULL AND bundle.archive_format='jsonl'
           AND bundle.object_key LIKE ${`%/worker/${claim.executionId}/`} || bundle.stored_sha256 || '.jsonl.gz'

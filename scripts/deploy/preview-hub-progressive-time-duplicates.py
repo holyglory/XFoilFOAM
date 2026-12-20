@@ -20,14 +20,17 @@ import stat
 import sys
 import tempfile
 import time
+import types
+from typing import Iterator
 
+import airfoilfoam
+from airfoilfoam import config, evidence_runtime, evidence_store, retention
 from airfoilfoam.config import Settings
 from airfoilfoam.evidence_runtime import evidence_pointer_path
 from airfoilfoam.evidence_store import (
     EvidenceObjectStore, RemoteEvidencePointer, MAX_EVIDENCE_MANIFEST_BYTES,
     _manifest_expected_files_payload, _manifest_bundle_excludes_payload,
 )
-from airfoilfoam.retention import _full_strip_manifest_members
 
 JOB = "5754e2ff-fcfd-4e93-95df-f3346d90ddcb"
 MAX_INPUT = 1024 * 1024
@@ -48,6 +51,28 @@ def require(value, reason):
 
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def reviewed_mapper(source):
+    # Pin complete reader sets, including generation checks, decompression,
+    # EOF, manifest exclusions and pointer resolution. Never mix revisions.
+    modules = (airfoilfoam, config, evidence_runtime, evidence_store, retention)
+    require(sha(b"\0".join(Path(m.__file__).read_bytes() for m in modules)) in {
+        "cdea1c394293177fec40d7c2d4d0792f012daacc7a96ac06ac5c97a5e3cfa26d",  # fa203eb3
+        "b9950ce64431ca9c43fcd8db9a74cdacf094832f176a65c8bac87e1522b92b98",  # 852182f7
+    }, "worker-reader-drift")
+    # The older worker lacks this one pure function. Bind its reviewed bytes
+    # privately, without replacing an installed module or sending strip code.
+    require(sha(source.encode()) == "27b64f971d4010e0c1452f93b91bf0a4d4b54447dd2da8824d77fa9f229407c5",
+            "manifest-mapper-drift")
+    module = types.ModuleType("_hub_time_preview_mapping")
+    module.__dict__.update(
+        Path=Path, Iterator=Iterator, json=json, re=re, JobRetentionRefused=retention.JobRetentionRefused,
+        _manifest_bundle_excludes_payload=_manifest_bundle_excludes_payload,
+        _manifest_expected_files_payload=_manifest_expected_files_payload,
+    )
+    exec(compile(source, "<reviewed-time-mapping>", "exec"), module.__dict__)
+    return module._full_strip_manifest_members
 
 
 def canonical(value):
@@ -157,7 +182,8 @@ def scope_checked(scope):
 
 
 @contextmanager
-def prepare_preview(scope, settings, *, store=None):
+def prepare_preview(scope, settings, mapper_source, *, store=None):
+    map_members = reviewed_mapper(mapper_source)
     archives = scope_checked(scope)
     root = settings.job_dir(JOB)
     require(root.name == JOB and not root.is_symlink() and root.is_dir(), "native-job-root")
@@ -210,7 +236,7 @@ def prepare_preview(scope, settings, *, store=None):
                 count = resolved.verify_all_manifest_members(pointer, expected_manifest=raw, fresh_download=True)
                 require(type(count) is int and count + 1 == archive["memberCount"], "full-member-restore-count")
                 mapped = {}
-                for path, value in _full_strip_manifest_members(root, evidence_dir, raw):
+                for path, value in map_members(root, evidence_dir, raw):
                     require(path not in mapped or mapped[path] == value, "ambiguous-native-mapping")
                     mapped[path] = value
                 case = Path(manifest.get("casePath", ""))
@@ -269,7 +295,7 @@ def message(value):
     print(json.dumps(value, separators=(",", ":")), flush=True)
 
 
-def serve(*, settings=None, store=None):
+def serve(mapper_source, *, settings=None, store=None):
     def interrupted(signum, frame):
         raise PreviewRefused("deadline-or-abort")
     signal.signal(signal.SIGTERM, interrupted)
@@ -279,7 +305,7 @@ def serve(*, settings=None, store=None):
         line = sys.stdin.buffer.readline(MAX_INPUT + 1)
         require(len(line) <= MAX_INPUT and line.endswith(b"\n"), "input-limit")
         scope = json.loads(line)
-        with prepare_preview(scope, settings or Settings(), store=store) as preview:
+        with prepare_preview(scope, settings or Settings(), mapper_source, store=store) as preview:
             message({"kind": "prepared", "scopeSha256": scope["scopeSha256"]})
             line = sys.stdin.buffer.readline(4097)
             require(len(line) <= 4096 and line.endswith(b"\n"), "confirmation-missing")
@@ -299,4 +325,4 @@ def serve(*, settings=None, store=None):
 
 
 if __name__ == "__main__":
-    sys.exit(serve())
+    sys.exit(serve(sys.argv[1] if len(sys.argv) == 2 else ""))

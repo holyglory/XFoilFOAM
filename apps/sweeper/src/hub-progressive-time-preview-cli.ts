@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import { readFile } from "node:fs/promises";
 import { createClient } from "@aerodb/db/client";
 import { HUB_TIME_PREVIEW_JOB,HUB_TIME_PREVIEW_TIMEOUT_MS,HubTimePreviewRefused,
-  previewHubProgressiveTimeDuplicates } from "./hub-progressive-time-preview";
+  hubTimePreviewCommand,previewHubProgressiveTimeDuplicates } from "./hub-progressive-time-preview";
 
 const {values,positionals}=parseArgs({options:{job:{type:"string"},"worker-container":{type:"string"}}});
 if (positionals.length || values.job!==HUB_TIME_PREVIEW_JOB
@@ -15,9 +15,12 @@ const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(HUB_TIME_PREVIEW_
 const stop=()=>abort.abort();
 process.once("SIGINT",stop);process.once("SIGTERM",stop);
 try {
-  const source=await readFile(new URL("../../../scripts/deploy/preview-hub-progressive-time-duplicates.py",import.meta.url),"utf8");
+  const [source,retention]=await Promise.all([
+    readFile(new URL("../../../scripts/deploy/preview-hub-progressive-time-duplicates.py",import.meta.url),"utf8"),
+    readFile(new URL("../../../src/airfoilfoam/retention.py",import.meta.url),"utf8"),
+  ]);
   const result=await previewHubProgressiveTimeDuplicates(client.db,{
-    nativeCommand:["docker","exec","-i",values["worker-container"]!,"python3","-B","-c",source],
+    nativeCommand:hubTimePreviewCommand(values["worker-container"]!,source,retention),
     signal,
   });
   console.log(JSON.stringify(result));

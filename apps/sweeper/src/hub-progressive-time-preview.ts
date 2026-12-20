@@ -26,6 +26,19 @@ export class HubTimePreviewRefused extends Error {
     super(`HUB time preview refused: ${operation}/${reason}`);
   }
 }
+
+/** Ship only the one read-only mapping function absent from the older worker.
+ * The SHA binds both exact Python arguments before Docker sees either one. */
+export function hubTimePreviewCommand(worker: string, program: string, retention: string) {
+  const start = retention.indexOf("def _full_strip_manifest_members(");
+  const end = retention.indexOf("\n\ndef _relative_retention_path(", start);
+  const mapper = retention.slice(start, end);
+  const signature = createHash("sha256").update(program).update("\0").update(mapper).digest("hex");
+  if (start < 0 || end <= start || signature !== "849945379dea8f9379cd6e9b8eb9f0b7d56758fee89a606fed1da9f79e0541d2")
+    throw new HubTimePreviewRefused("native", "preview-bundle-drift");
+  return ["docker", "exec", "-i", worker, "python3", "-B", "-c", program, mapper];
+}
+
 function requireProof(value: unknown, reason: string): asserts value {
   if (!value) throw new HubTimePreviewRefused("database-preflight", reason);
 }
