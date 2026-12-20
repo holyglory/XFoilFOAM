@@ -576,7 +576,8 @@ try:
  p=json.loads(line)
  reason='deadline'
  if type(p.get('deadlineAt')) is not int or not 0<p['deadlineAt']/1000-time.time()<=1800:raise ValueError()
- for name in ('host','base','raw','source','ack','driver'):
+ extras=('release',) if engine and p['package'].get('release') else ()
+ for name in ('host','base','raw','source','ack',*extras,'driver'):
   reason='integrity'
   body=base64.b64decode(p['package']['sources'][name],validate=True)
   if hashlib.sha256(body).hexdigest()!=p['package']['hashes'][name]:raise ValueError()
@@ -767,7 +768,12 @@ def source_engine(boot):
             yield recheck
             recheck()
         original = None
-        while True:
+        # A separate, explicitly packaged manual operator. Neither the
+        # capture driver nor acknowledgement restore ships this helper.
+        if "release" in M:
+            M["release"].source_session(sys.modules[__name__], first, root, source,
+                                        recheck, inspect_inventory, authority, deadline)
+        while "release" not in M:
             request = frame_read(sys.stdin.buffer, deadline)
             op = request["op"]
             if op == "inventory":
@@ -893,7 +899,7 @@ async function take(n){let out=[],size=0;while(size<n){
  const part=process.stdin.read(Math.min(65536,n-size,Math.max(1,process.stdin.readableLength)));
  if(part===null){if(process.stdin.readableEnded)throw Error();await once(process.stdin,'readable');continue;}
  out.push(part);size+=part.length;}return Buffer.concat(out,size);}
-let timer=setTimeout(()=>process.exit(1),1800000), client, frames, owner, catalogue, historyOwner, historical, compiler, staged;
+let timer=setTimeout(()=>process.exit(1),1800000), client, frames, owner, catalogue, historyOwner, historical, compiler, staged, release;
 let phase='owner-runtime',reason='packet-invalid';
 try {
  const n=(await take(4)).readUInt32BE();need(n>0&&n<=2097152);const bytes=await take(n);
@@ -956,11 +962,20 @@ try {
  const [database]=await db.execute(deps.sql`SELECT current_database() AS database,current_schema() AS schema`);
  reason='database-mismatch';need(database.database===boot.databaseName);
  reason='schema-mismatch';need(database.schema==='public');
+ if(boot.release){
+  need(catalogue&&historyOwner&&sha(Buffer.from(boot.release.source,'base64'))===boot.release.sha256);
+  const module=await import('data:text/javascript;base64,'+boot.release.source);
+  release=module.session({db,deps,owner,catalogue,frames,boot,runtime,historicalProof,historyOwner,
+   historical:()=>historical,analysisContentHash:dbRequire('./src/analysis-target.ts').analysisContentHash});
+ }
  await frames.send({ready:true});
  while(true){
   const request=await frames.next(boot.maxFrame);
   phase=request.op==='lock'?'owner-recheck':request.op==='binding'?'cloud-binding':request.op==='owner-bridge'?'owner-bridge':
    ['ack-read','ack-register'].includes(request.op)?'hub-ack':'owner-check';reason='not-eligible';
+  if(release&&request.op.startsWith('raw-')){
+   await frames.send(await release(request),boot.maxFrame);continue;
+  }
   need(['inspect','lock','binding','close','reader-load','inspect-both','owner-bridge','ack-read','ack-register'].includes(request.op));
   if(request.op==='close'){await frames.send({closed:true});break;}
   if(request.op==='reader-load'){
@@ -1063,6 +1078,8 @@ def owner_channel(boot, side):
             if package.get("history"):
                 node_boot["custody"].update(historyOwner=package["history"]["sources"]["owner"],
                     historyOwnerSha256=package["history"]["hashes"]["owner"], historyNodeHashes=package["history"]["runtimes"][side]["nodeHashes"])
+        if package.get("release") and package.get("gates"):
+            node_boot["release"] = package["gates"][side]
         packet = host.canonical(node_boot) + b"\n"
         require(len(packet) <= BOOT_LIMIT)
     argv = ["docker", "exec", "-i", "-w", NODE_CWD, "-e", "TSX_DISABLE_CACHE=1", "-e", "NODE_DISABLE_COMPILE_CACHE=1",
@@ -1077,8 +1094,9 @@ def owner_channel(boot, side):
         closed = False
         def ask(request):
             nonlocal closed
-            require(not closed and request["op"] in {"inspect", "lock", "release", "binding", "close",
-                "reader-load", "inspect-both", "owner-bridge", "ack-read", "ack-register"})
+            require(not closed and (request["op"] in {"inspect", "lock", "release", "binding", "close",
+                "reader-load", "inspect-both", "owner-bridge", "ack-read", "ack-register"}
+                or ("release" in node_boot and request["op"] in {"raw-stage", "raw-lock", "raw-commit", "raw-receipt"})))
             with phase("owner-runtime", "protocol", deadline):
                 frame_send(process.stdin, request, deadline)
                 response = frame_read(process.stdout, deadline)
