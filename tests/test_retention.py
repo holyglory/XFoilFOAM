@@ -6093,6 +6093,52 @@ def test_worker_retirement_log_ownership_uses_exact_restored_angle_and_content(t
                                  else raw + b"x" if fault == "size" else raw)
 
 
+@pytest.mark.parametrize("fault", [None, "wrong-angle", "excluded", "changed", "missing", "unknown"])
+def test_worker_retirement_archived_material_domain_diagnostic_is_exact_and_required(tmp_path, fault):
+    import airfoilfoam.worker_retirement as retirement
+
+    job = "51a633fb-a503-4ead-a1ee-136963c4a59e"
+    root = tmp_path / "jobs" / job
+    case = root / "cases/foil"
+    post = case / "transient_a13"
+    stdout = "Time = 0.01\nattempt to use janafThermo<EquationOfState> out of temperature range 100 -> 2000; T = 92.4\n"
+    failure = material_domain_failure(post, RunResult("pimpleFoam", 1, stdout))
+    assert failure is not None
+    diagnostic = post / "material-domain-diagnostic.json"
+    log = post / json.loads(diagnostic.read_text())["solver_log"]
+    log_member = f"openfoam/logs/{post.name}/{log.name}"
+    diagnostic_member = f"openfoam/logs/{post.name}/{diagnostic.name}"
+    if fault == "wrong-angle":
+        diagnostic_member = diagnostic_member.replace("transient_a13", "transient_a12")
+    elif fault == "unknown":
+        diagnostic_member = diagnostic_member.replace(diagnostic.name, "material-domain-extra.json")
+    manifest = {"methodKey": "openfoam.urans", "unsteady": True,
+                "casePath": str(case), "postPath": str(post),
+                "files": [{"path": log_member, "byteSize": log.stat().st_size,
+                           "sha256": hashlib.sha256(log.read_bytes()).hexdigest()},
+                          {"path": diagnostic_member, "byteSize": diagnostic.stat().st_size,
+                           "sha256": hashlib.sha256(diagnostic.read_bytes()).hexdigest()}]}
+    if fault == "excluded":
+        manifest["bundleExcludes"] = ["openfoam"]
+    if fault == "changed":
+        diagnostic.write_bytes(b"changed diagnostic")
+    elif fault == "missing":
+        diagnostic.unlink()
+    before = _retention_snapshot(root)
+
+    def scan():
+        copies = retirement._archived_working_logs(job, "cases/foil/a13/evidence", manifest)
+        return retirement._entries(root, copies=copies)
+
+    if fault is None:
+        _, files, allocated = scan()
+        assert files == 2 and allocated > 0
+    else:
+        with pytest.raises(JobRetentionRefused):
+            scan()
+    assert _retention_snapshot(root) == before
+
+
 def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_format="16g", time_kind="Float32", series_format=None,
                                    index_order=None, neighbour_format=None):
     """A complete seven-file export backed by real archive members, not suffixes."""
