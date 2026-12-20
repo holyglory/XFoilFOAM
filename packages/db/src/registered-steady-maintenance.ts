@@ -3,8 +3,8 @@ import { sql } from "drizzle-orm";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import {
-  effectiveProgressiveStageSql, progressiveCfdAdmissionSql, progressiveCohortInitializedSql,
-  progressiveCohortReadinessSql, progressiveFastTargetSettledSql,
+  effectiveProgressiveStageSql, progressiveSpeedAdmissionSql, progressiveCohortInitializedSql,
+  progressiveCohortReadinessSql, progressiveIssuedFastTargetSettledSql,
 } from "./progressive-execution-policy";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
@@ -128,8 +128,8 @@ export async function matchesSteadyMaintenanceDispatch(
       AND NOT EXISTS (SELECT FROM progressive_cfd_local_step_claims claim WHERE claim.attempt_token=attempt.token)
       AND generation.id=${scope.generationId}::uuid AND generation.epoch_id=${scope.epochId}::uuid
       AND work.target_id=${scope.targetId} AND work.stage=${scope.stage} AND work.stage=${effectiveProgressiveStageSql()}
-      AND ${progressiveCfdAdmissionSql()}
-      AND ${scope.stage === 2 ? progressiveCohortInitializedSql() : progressiveFastTargetSettledSql()}
+      AND ${progressiveSpeedAdmissionSql()}
+      AND ${scope.stage === 2 ? progressiveCohortInitializedSql() : progressiveIssuedFastTargetSettledSql()}
       AND target.mach>=0 AND target.mach<1 AND ${ordinarySteadySql()}
       AND job.parent_job_id IS NULL AND job.method_key='openfoam.rans' AND job.wave=1
       AND execution.id=${scope.recipeId} AND execution.source_revision_id=source.revision_id

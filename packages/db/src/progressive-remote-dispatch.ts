@@ -1,5 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
-import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
+import { effectiveProgressiveStageSql, progressiveFastBindingSql } from "./progressive-execution-policy";
 import type { PolarRequest } from "../../engine-client/src/types";
 import type { DB } from "./client";
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
@@ -296,6 +296,10 @@ export async function bindProgressiveRemoteDispatch(
       throw new Error(
         "Remote dispatch promise changes the exact owned angle list",
       );
+    const solverRequest = envelope.request.solver;
+    const steady = solverRequest?.force_transient === false && solverRequest.transient_fallback === false
+      && solverRequest.urans_fidelity === undefined && solverRequest.urans_quality_recovery === undefined
+      && !envelope.scope.continuation && !envelope.request.continue_from;
     const current = await connection.execute(sql`
       SELECT attempt.token, unit.id AS unit_id, unit.aoa_deg,
         CASE WHEN EXISTS (
@@ -323,6 +327,7 @@ export async function bindProgressiveRemoteDispatch(
         AND unit.state = 'leased' AND unit.lease_until > clock_timestamp()
         AND generation.id = ${envelope.scope.generationId}::uuid AND epoch.id = ${envelope.scope.epochId}::uuid
         AND generation.status = 'active' AND ${effectiveProgressiveStageSql()} = work.stage AND work.stage = ${envelope.scope.stage}
+        AND ${progressiveFastBindingSql(sql`${steady} AND unit.recipe#>>'{selection,solver}' = ${solverRequest?.flow_solver_family ?? null}`)}
         AND work.target_id = ${envelope.scope.targetId} AND work.state = 'pending'
         AND generation.plan_revision_id = campaign.current_plan_revision_id AND campaign.status IN ('active', 'attention')
       ORDER BY attempt.token FOR UPDATE OF generation, work, unit, attempt

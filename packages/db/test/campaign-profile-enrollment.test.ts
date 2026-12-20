@@ -2,7 +2,12 @@ import { verifySpentMaterialPages } from "../test-support/spent-material-pages";
 import { createHash, randomUUID } from "node:crypto";
 import {
   adoptProgressiveSubsonicPriority,
+  advanceProgressiveGenerationCohorts,
+  initializeProgressiveGenerationCohorts,
   progressiveAdmissionFrontierSql,
+  progressiveCampaignActiveStageSql,
+  progressiveCfdAdmissionSql,
+  progressiveFastPassCompleteSql,
   progressiveTargetCohortSql,
 } from "../src/progressive-execution-policy";
 import { authorizeProgressiveRemoteStart } from "../src/progressive-remote-start";
@@ -22513,13 +22518,103 @@ describe("subsonic through precise priority", () => {
     expect(await claimCfd()).toMatchObject({ targetId: first.targetId, alpha: -2, stage: 2 });
   }, 120_000);
 
-  it.each(["low precise", "existing high"] as const)("uses the effective stage for remote %s start, continuation, reports and runtime evidence", async (mode) => {
-    const fixture = await scope();
+  async function activatePasses(fixture: Awaited<ReturnType<typeof scope>>) {
+    await db.execute(sql`INSERT INTO campaign_fast_pass_policies(campaign_id, policy, activated_at)
+      VALUES (${fixture.campaignId}::uuid, 'steady-fast-passes-v1', clock_timestamp())`);
+    await initializeProgressiveGenerationCohorts(db, fixture.generationId);
+    await advanceProgressiveGenerationCohorts(db, fixture.generationId);
+  }
+
+  it("holds dirty FAST obligations, then admits low precise independently of high FAST and rechecks enrollment", async () => {
+    const fixture = await scope(true);
+    await initializeProgressiveCfdWork(db);
+    const fast = (await claimCfd())!;
+    expect(fast.physical.derived.mach).toBeCloseTo(0.5);
+    expect((await finish(fast, true)).settlement).toMatchObject({ complete: 1 });
+    await advanceProgressiveCfdStages(db);
+    await initializeProgressiveCfdWork(db);
+    await activatePasses(fixture);
+
+    async function readGate() {
+      const [gate] = await db.execute(sql`
+        WITH ${progressiveAdmissionFrontierSql(fixture.epochId)}
+        SELECT ${progressiveCampaignActiveStageSql(sql`generation.campaign_id`, sql`generation.stage`)} AS stage,
+          ${progressiveFastPassCompleteSql()} AS initialized,
+          ${progressiveCfdAdmissionSql("generation", sql`work.target_id`, true)} AS admitted
+        FROM progressive_work work JOIN progressive_generations generation ON generation.id=work.generation_id
+        WHERE generation.id=${fixture.generationId}::uuid AND work.target_id=${fast.targetId} AND work.stage=3
+      `);
+      return gate;
+    }
+
+    const blocked = { stage: 2, initialized: false, admitted: false };
+    expect(await readGate()).toEqual(blocked);
+    expect(await claimCfd()).toBeNull();
+    // The test supplies the projector's contract for a single stopped, accepted
+    // angle. All higher-speed targets stay dirty throughout low precise.
+    await db.execute(sql`
+      INSERT INTO progressive_fast_pass_targets(work_id,campaign_id,generation_id,target_id,high,required)
+      SELECT work.id,${fixture.campaignId}::uuid,work.generation_id,work.target_id,member.cohort='high',cardinality(scope.angles)
+      FROM progressive_work work JOIN progressive_generation_targets scope
+        ON scope.generation_id=work.generation_id AND scope.target_id=work.target_id
+      JOIN progressive_generation_cohort_targets member
+        ON member.generation_id=work.generation_id AND member.target_id=work.target_id
+      WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=2
+      ON CONFLICT (work_id) DO NOTHING
+    `);
+    expect(await readGate()).toEqual(blocked);
+    await db.execute(sql`UPDATE progressive_fast_pass_targets SET credited=1,dirty=false,checked_at=clock_timestamp()
+      WHERE work_id=${fast.workId}::uuid AND required=1 AND NOT high`);
+    await advanceProgressiveGenerationCohorts(db, fixture.generationId);
+    expect(await readGate()).toEqual({ stage: 3, initialized: true, admitted: true });
+    const low = (await claimCfd())!;
+    expect(low).toMatchObject({ stage: 3, targetId: fast.targetId });
+    expect(await claimCfd()).toBeNull();
+    expect((await finish(low, true)).settlement).toMatchObject({ complete: 1 });
+    await advanceProgressiveCfdStages(db);
+    expect(await readGate()).toEqual(blocked);
+    expect(await db.execute(sql`WITH ${progressiveAdmissionFrontierSql(fixture.epochId)}
+      SELECT high_allowed FROM progressive_admission_frontier WHERE campaign_id=${fixture.campaignId}::uuid`))
+      .toEqual([{ high_allowed: true }]);
+    await newProfile();
+    await reconcileCampaignProfileEnrollment(db);
+    expect(await claimCfd()).toBeNull();
+    const enrollment = await reconcileProgressiveGenerationRequest(db);
+    expect(enrollment).toMatchObject({ campaignId: fixture.campaignId, error: null });
+    expect(enrollment?.generationId).not.toBe(fixture.generationId);
+    expect(await db.execute(sql`WITH ${progressiveAdmissionFrontierSql(fixture.epochId)}
+      SELECT high_allowed FROM progressive_admission_frontier WHERE campaign_id=${fixture.campaignId}::uuid`))
+      .toEqual([{ high_allowed: false }]);
+    expect(await readGate()).toEqual(blocked);
+  }, 120_000);
+
+  it.each(["low precise", "existing high", "leased high at FAST adoption", "bound precise at FAST adoption",
+    "new steady FAST"] as const)("uses the effective stage for remote %s start, continuation, reports and runtime evidence", async (mode) => {
+    const fixture = await scope(mode === "new steady FAST");
     let lease: ProgressiveCfdLease;
-    if (mode === "low precise") lease = await precise(fixture);
+    if (mode === "low precise" || mode === "bound precise at FAST adoption") lease = await precise(fixture);
+    else if (mode === "new steady FAST") {
+      await initializeProgressiveCfdWork(db);
+      await activatePasses(fixture);
+      await db.execute(sql`
+        INSERT INTO progressive_fast_pass_targets(work_id,campaign_id,generation_id,target_id,high,required,dirty,checked_at,ready_ids)
+        SELECT work.id,${fixture.campaignId}::uuid,work.generation_id,work.target_id,false,1,false,clock_timestamp(),ARRAY[unit.id]
+        FROM progressive_work work JOIN progressive_cfd_units unit ON unit.work_id=work.id
+        JOIN progressive_generation_cohort_targets member
+          ON member.generation_id=work.generation_id AND member.target_id=work.target_id
+        WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=2 AND member.cohort='low'
+          AND unit.purpose='initial' AND unit.state='pending'
+        ON CONFLICT (work_id) DO UPDATE SET dirty=false,checked_at=clock_timestamp(),ready_ids=excluded.ready_ids
+      `);
+      lease = (await claimCfd())!;
+      expect(lease).toMatchObject({ stage: 2, alpha: 0 });
+      expect(await db.execute(sql`SELECT dirty,cardinality(ready_ids) AS ready FROM progressive_fast_pass_targets
+        WHERE work_id=${lease.workId}::uuid`)).toEqual([{ dirty: true, ready: 0 }]);
+    }
     else {
       await initializeProgressiveCfdWork(db);
       lease = (await claimProgressiveCfdUnit(db, { owner: "pre-policy-remote-high", leaseSeconds: 120, localTimeStepVersion: 1, allowedSolverFamilies: ["rhoPimpleFoam"] }))!;
+      if (mode === "leased high at FAST adoption") await activatePasses(fixture);
     }
     const active = await cfdEvidenceFixture(undefined, 2, [], [0], false, { campaignId: fixture.campaignId, leases: [lease] });
     const [job] = await db.select().from(simJobs).where(eq(simJobs.id, active.composed.jobId));
@@ -22540,8 +22635,22 @@ describe("subsonic through precise priority", () => {
         VALUES (${promiseId}::uuid, ${solverId}::uuid, ${job.airfoilId}::uuid, ${job.simulationPresetRevisionId}::uuid, 1, clock_timestamp() + interval '1 hour')`);
       await db.execute(sql`INSERT INTO sync_sweep_promise_points(promise_id, airfoil_id, simulation_preset_revision_id, aoa_deg)
         VALUES (${promiseId}::uuid, ${job.airfoilId}::uuid, ${job.simulationPresetRevisionId}::uuid, ${lease.alpha})`);
+      if (mode === "new steady FAST") {
+        await expect(db.transaction(async tx => {
+          await tx.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
+            '{engineRequest,solver,transient_fallback}', 'true'::jsonb) WHERE id=${job.id}::uuid`);
+          await bindProgressiveRemoteDispatch(tx as unknown as DB, { simJobId: job.id, solverId, promiseId });
+        })).rejects.toThrow("Remote dispatch no longer owns the current campaign execution attempts");
+        expect(await db.execute(sql`SELECT FROM progressive_remote_dispatches WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+      }
       const bound = await bindProgressiveRemoteDispatch(db, { simJobId: job.id, solverId, promiseId });
       const input = { executionId: job.id, solverId, contentSignature: bound.envelope.contentSignature };
+      if (mode === "bound precise at FAST adoption") await activatePasses(fixture);
+      if (mode.endsWith("at FAST adoption")) {
+        expect(await bindProgressiveRemoteDispatch(db, { simJobId: job.id, solverId, promiseId }))
+          .toMatchObject({ replayed: true, envelope: { contentSignature: bound.envelope.contentSignature } });
+        expect(await claimCfd()).toBeNull();
+      }
       expect(await authorizeProgressiveRemoteStart(db, input)).toMatchObject({ kind: "authorized" });
       if (mode === "existing high") {
         await adoptProgressiveSubsonicPriority(db, fixture.campaignId);
