@@ -51,7 +51,7 @@ REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency
     "runtime-mismatch", "not-eligible", "busy", "deadline", "child-start", "child-exited", "transport-closed",
     "protocol", "access-refused", "io-failed", "operation-failed", "working-directory-mismatch", "helper-mismatch",
     "source-mismatch", "loader-mismatch", "fingerprint-mismatch", "deployment-role-mismatch", "database-unavailable",
-    "database-mismatch", "schema-mismatch"))
+    "database-mismatch", "schema-mismatch", "deployment-mismatch", "container-mismatch"))
 
 
 class OperatorFailure(ValueError):
@@ -822,7 +822,8 @@ import { createRequire } from 'node:module';
 import { once } from 'node:events';
 const need=x=>{if(!x)throw Error('Raw owner refused')};
 const sha=x=>createHash('sha256').update(x).digest('hex');
-async function take(n){let out=[],size=0;while(size<n){const part=process.stdin.read(Math.min(65536,n-size));
+async function take(n){let out=[],size=0;while(size<n){
+ const part=process.stdin.read(Math.min(65536,n-size,Math.max(1,process.stdin.readableLength)));
  if(part===null){if(process.stdin.readableEnded)throw Error();await once(process.stdin,'readable');continue;}
  out.push(part);size+=part.length;}return Buffer.concat(out,size);}
 let timer=setTimeout(()=>process.exit(1),1800000), client, frames;
@@ -904,37 +905,48 @@ finally {clearTimeout(timer);frames?.close();if(client)await client.end({timeout
 def owner_channel(boot, side):
     server, package = boot["servers"][side], boot["package"]
     deadline = host.Deadline(boot["deadlineAt"])
-    topology = host.containers(server["project"], ("sweeper",), deadline)
-    deployed = marker(server)
-    node_boot = {"sources": {key: package["sources"][key] for key in ("frames", "owner")},
-                 "hashes": {key: package["hashes"][key] for key in ("frames", "owner")},
-                 "nodeHashes": package["runtimes"][side]["nodeHashes"], "role": side,
-                 "databaseName": server["databaseName"], "deadlineAt": boot["deadlineAt"], "maxFrame": MAX_FRAME}
-    packet = host.canonical(node_boot) + b"\n"
-    require(len(packet) <= BOOT_LIMIT)
+    with phase("owner-runtime", "container-mismatch", deadline):
+        topology = host.containers(server["project"], ("sweeper",), deadline)
+    with phase("owner-runtime", "deployment-mismatch", deadline):
+        deployed = marker(server)
+    with phase("owner-runtime", "packet-invalid", deadline):
+        node_boot = {"sources": {key: package["sources"][key] for key in ("frames", "owner")},
+                     "hashes": {key: package["hashes"][key] for key in ("frames", "owner")},
+                     "nodeHashes": package["runtimes"][side]["nodeHashes"], "role": side,
+                     "databaseName": server["databaseName"], "deadlineAt": boot["deadlineAt"], "maxFrame": MAX_FRAME}
+        packet = host.canonical(node_boot) + b"\n"
+        require(len(packet) <= BOOT_LIMIT)
     argv = ["docker", "exec", "-i", "-w", NODE_CWD, "-e", "TSX_DISABLE_CACHE=1", "-e", "NODE_DISABLE_COMPILE_CACHE=1",
             "-e", "TSX_TSCONFIG_PATH=/app/apps/sweeper/tsconfig.json",
             topology["sweeper"]["id"], "node", "--import", "tsx", "--input-type=module", "-e", NODE_BOOT, digest(packet)]
-    with host.child(argv) as process:
-        host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
-        require(frame_read(process.stdout, deadline) == {"ready": True})
+    with ExitStack() as children:
+        with phase("owner-runtime", "child-start", deadline):
+            process = children.enter_context(host.child(argv))
+        with phase("owner-runtime", "protocol", deadline):
+            host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
+            require(frame_read(process.stdout, deadline) == {"ready": True})
         closed = False
         def ask(request):
             nonlocal closed
             require(not closed and request["op"] in {"inspect", "lock", "release", "binding", "close"})
-            frame_send(process.stdin, request, deadline)
-            response = frame_read(process.stdout, deadline)
-            require(marker(server) == deployed and host.containers(server["project"], ("sweeper",), deadline) == topology)
+            with phase("owner-runtime", "protocol", deadline):
+                frame_send(process.stdin, request, deadline)
+                response = frame_read(process.stdout, deadline)
+            with phase("owner-runtime", "deployment-mismatch", deadline):
+                require(marker(server) == deployed)
+            with phase("owner-runtime", "container-mismatch", deadline):
+                require(host.containers(server["project"], ("sweeper",), deadline) == topology)
             if request["op"] == "close":
                 closed = True
             return response
         yield ask
         if not closed:
             require(ask({"op": "close"}) == {"closed": True})
-        host.finish(process, deadline)
+        with phase("owner-runtime", "protocol", deadline):
+            host.finish(process, deadline)
 
 
-@classified("owner-runtime", "runtime-mismatch")
+@classified("owner-runtime", "protocol")
 def owner_host(role, boot):
     deadline = host.Deadline(boot["deadlineAt"])
     with owner_channel(boot, "hz" if role == "owner-hz" else "hub") as ask:

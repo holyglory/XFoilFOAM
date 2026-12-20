@@ -2029,6 +2029,8 @@ def source_engine(boot):
 '''
     if fault == "runtime":
         shim += b'\ndef owner_host(role, boot):\n    raise RuntimeError("synthetic-private-exception-token")\n'
+    elif fault == "owner-code":
+        shim += b'\ndef owner_host(role, boot):\n    raise OperatorFailure("owner-runtime", "schema-mismatch")\n'
     sources["driver"] += shim
     engine = {name: _sha(Path(importlib.util.find_spec("airfoilfoam." + name).origin).read_bytes()) for name in driver.ENGINE}
     package = {"sources": {key: base64.b64encode(body).decode() for key, body in sources.items()},
@@ -2092,7 +2094,8 @@ def test_raw_bootstrap_uses_isolated_real_engine_imports_and_reports_missing_sdk
     assert not (tmp_path / "unused-native").exists()
 
 
-@pytest.mark.parametrize("fault,expected", [("runtime", "runtime-unavailable"), ("integrity", "integrity")])
+@pytest.mark.parametrize("fault,expected", [("runtime", "runtime-unavailable"), ("integrity", "integrity"),
+                                            ("owner-code", "schema-mismatch")])
 def test_raw_bootstrap_reports_only_whitelisted_failure_codes(tmp_path, monkeypatch, fault, expected):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     boot, package = _raw_boot_package(p.driver, fault=fault)
@@ -2100,7 +2103,8 @@ def test_raw_bootstrap_reports_only_whitelisted_failure_codes(tmp_path, monkeypa
     assert result.returncode == 1 and result.stderr == b""
     values = [json.loads(line) for line in result.stdout.splitlines()]
     assert values[-1] == {"error": p.driver.ERROR_KIND,
-        "phase": "host-runtime" if fault == "runtime" else "host-bootstrap", "reason": expected}
+        "phase": {"runtime": "host-runtime", "integrity": "host-bootstrap", "owner-code": "owner-runtime"}[fault],
+        "reason": expected}
     assert b"synthetic-private-exception-token" not in result.stdout
 
 
@@ -2135,8 +2139,8 @@ def test_raw_node_preload_resolves_only_in_deployed_workspace_and_driver_pins_cw
     assert "entries.tsxVersion=loaderVersion" in p.driver.NODE_BOOT
 
 
-@pytest.mark.parametrize("drift", [False, True])
-def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_private_frames(tmp_path, monkeypatch, drift):
+@pytest.mark.parametrize("fault", [None, "source", "role", "database"])
+def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_private_frames(tmp_path, monkeypatch, fault):
     assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
     from urllib.parse import unquote, urlsplit
     p = _raw_driver_fixture(tmp_path, monkeypatch)
@@ -2149,7 +2153,7 @@ def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_priva
                   "packages/engine-client/package.json"))
     sources = {key: (root / driver.FILES[key]).read_bytes() for key in ("frames", "owner")}
     pins = {path: _sha((root / path).read_bytes()) for path in sorted(paths)}
-    if drift:
+    if fault == "source":
         pins["apps/sweeper/tsconfig.json"] = "0" * 64
     deadline = driver.host.Deadline(int((time.time() + 30) * 1000))
     boot = {"sources": {key: base64.b64encode(body).decode() for key, body in sources.items()},
@@ -2157,60 +2161,64 @@ def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_priva
             "role": "hz", "databaseName": unquote(urlsplit(os.environ["DATABASE_URL"]).path[1:]),
             "deadlineAt": deadline.end_at, "maxFrame": driver.MAX_FRAME}
     packet = driver.host.canonical(boot) + b"\n"
+    if fault == "database":
+        boot["databaseName"] = "synthetic_wrong_database"
+        packet = driver.host.canonical(boot) + b"\n"
+    assert 65536 < len(packet) <= driver.BOOT_LIMIT
     # Relocate only the fixed image root to this governed checkout. Execute the
     # actual program, installed tsx, verifiers and protocol against disposable
     # PostgreSQL; no Docker, remote endpoint or owner tables are needed to close.
     code = driver.NODE_BOOT.replace("'/app/", "'" + root.as_posix() + "/")
-    # Static, test-only checkpoints make a pre-readiness stall diagnosable
-    # without collecting child stderr, exception text or any input value.
-    checkpoints = (("const n=(await take(4))", "packet-size"),
-        ("need(sha(bytes)===process.argv[1])", "packet-read"),
-        ("const protocol=await import", "protocol-import"),
-        ("const owner=await import", "owner-import"),
-        ("frames=new protocol.PrivateFrames", "protocol-ready"),
-        ("const dbRequire=createRequire", "sources-ready"),
-        ("const deps={", "dependencies"),
-        ("const entries={}", "dependencies-ready"),
-        ("const runtime=sha", "fingerprint"),
-        ("client=dbRequire('postgres')", "database"),
-        ("await frames.send({ready:true})", "runtime-ready"))
-    for token, label in checkpoints:
-        assert code.count(token) == 1
-        code = code.replace(token, "process.stdout.write('" + json.dumps({"checkpoint": label}, separators=(",", ":")) + "\\n');" + token)
     command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
-        "AIRFOILFOAM_DEPLOYMENT_ROLE=remote-solver", "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
+        "AIRFOILFOAM_DEPLOYMENT_ROLE=" + ("hub" if fault == "role" else "remote-solver"),
+        "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
         "TSX_TSCONFIG_PATH=" + str(root / "apps/sweeper/tsconfig.json"),
         shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", code, _sha(packet)]
     with driver.host.child(command) as process:
         assert process.stderr is None
         driver.host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
-        checkpoint = "child-start"
-        def response():
-            nonlocal checkpoint
-            while True:
-                try:
-                    value = driver.frame_read(process.stdout, deadline)
-                except driver.OperatorFailure:
-                    raise
-                except Exception:
-                    pytest.fail("fixed bootstrap checkpoint: " + checkpoint, pytrace=False)
-                if type(value) is not dict or set(value) != {"checkpoint"}:
-                    return value
-                assert value["checkpoint"] in {label for _, label in checkpoints}
-                checkpoint = value["checkpoint"]
-        if drift:
+        if fault:
             with pytest.raises(driver.OperatorFailure) as refused:
-                response()
-            assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "source-mismatch"}
+                driver.frame_read(process.stdout, deadline)
+            assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime",
+                "reason": {"source": "source-mismatch", "role": "deployment-role-mismatch", "database": "database-mismatch"}[fault]}
             process.stdin.close()
             assert process.wait(timeout=deadline.remaining()) == 1
         else:
-            assert response() == {"ready": True}
+            assert driver.frame_read(process.stdout, deadline) == {"ready": True}
             driver.frame_send(process.stdin, {"op": "close"}, deadline)
             assert driver.frame_read(process.stdout, deadline) == {"closed": True}
             driver.host.finish(process, deadline)
         assert not driver.READ_AHEAD.get(process.stdout)
         assert os.read(process.stdout.fileno(), 1) == b""
+
+
+@pytest.mark.parametrize("fault,reason", [("containers", "container-mismatch"), ("deployment", "deployment-mismatch"),
+    ("launch", "child-start"), ("readiness", "protocol"), ("node", "schema-mismatch")])
+def test_raw_actual_owner_wrapper_keeps_specific_safe_bootstrap_failures(tmp_path, monkeypatch, fault, reason):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    driver = p.driver
+    _, package = _raw_boot_package(driver)
+    def refuse():
+        raise ValueError("synthetic-private-exception-token")
+    monkeypatch.setattr(driver.host, "containers", lambda *a: refuse() if fault == "containers" else {"sweeper": {"id": "e" * 64}})
+    monkeypatch.setattr(driver, "marker", lambda *a: refuse() if fault == "deployment" else "d" * 64)
+    @contextmanager
+    def child(command):
+        if fault == "launch":
+            raise RuntimeError("synthetic-private-exception-token")
+        yield SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+    monkeypatch.setattr(driver.host, "child", child)
+    monkeypatch.setattr(driver.host, "write_bytes", lambda *a: None)
+    def read(*a):
+        if fault == "node":
+            return driver.check_error({"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "schema-mismatch"})
+        return {"unexpected": True}
+    monkeypatch.setattr(driver, "frame_read", read)
+    with pytest.raises(driver.OperatorFailure) as refused:
+        driver.owner_host("owner-hz", {"servers": p.servers, "package": package, "deadlineAt": driver.host.Deadline().end_at})
+    assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": reason}
+    assert str(refused.value) == driver.REFUSED
 
 
 def test_raw_driver_cli_diagnostics_never_include_caller_paths_or_exception_details(tmp_path, monkeypatch, capsys):
