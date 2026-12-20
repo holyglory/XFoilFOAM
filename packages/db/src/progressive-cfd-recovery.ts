@@ -404,7 +404,9 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
     if (!(await tryProgressiveAdmissionLock(connection))) return 0;
-    // Campaign control owns the outer mutex, before any unit or job lock.
+    // Discover eligible campaign keys without holding their row locks. The
+    // bounded candidate page below rechecks the mutable facts and locks only
+    // campaigns which actually contribute selected rows.
     const campaigns = await connection.execute(sql`
       SELECT campaign.id FROM sim_campaigns campaign
       WHERE campaign.status IN ('active', 'attention', 'paused') AND EXISTS (
@@ -414,7 +416,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
         WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
           AND generation.status = 'active' AND generation.plan_revision_id = campaign.current_plan_revision_id
           AND work.state IN ('pending', 'gap') AND unit.state IN ('leased', 'gap', 'pending')
-      ) ORDER BY campaign.id FOR UPDATE SKIP LOCKED
+      ) ORDER BY campaign.id
     `);
     if (!campaigns.length) return 0;
     const campaignIds = sql.join(campaigns.map((campaign) => sql`${campaign.id}::uuid`), sql`, `);
@@ -564,21 +566,26 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
       AND ((unit.attempts = 3 AND (${ordinaryRetryHistory} OR ${verifiedMaterialGap})) OR ${attemptAvailable})`;
     const claimEligible = sql`${materialPlanAllowsAttempt} AND ${attemptAvailable}
       AND unit.active_seconds < ${progressiveCfdEffectiveBudgetSql(sql`unit`)}`;
+    // Keep the exact eligibility scan and row locks in one transaction. The
+    // materialized page orders and limits before locking, so only campaigns and
+    // rows which survived the exact predicate are locked; its evidence
+    // projection then performs at most one indexed probe per selected attempt
+    // instead of participating in the broad candidate plan.
     const units = await connection.execute(sql`
-      SELECT unit.id, unit.work_id, attempt.token,
-        EXISTS (SELECT 1 FROM progressive_cfd_evidence evidence WHERE evidence.attempt_token = attempt.token) AS has_evidence
-      FROM progressive_cfd_units unit
-      JOIN progressive_work work ON work.id = unit.work_id
-      JOIN progressive_generations generation ON generation.id = work.generation_id
-      JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
-      JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id
-      JOIN sim_jobs attempt_job
-        ON attempt_job.id = attempt.sim_job_id
-        AND attempt_job.campaign_id = campaign.id
-      LEFT JOIN progressive_cfd_execution_stops stopped
-        ON stopped.sim_job_id = attempt_job.id
-        AND stopped.engine_job_id = attempt_job.engine_job_id
-      WHERE generation.epoch_id = ${epoch.id}
+      WITH candidates AS MATERIALIZED (
+        SELECT unit.id, unit.work_id, attempt.token
+        FROM progressive_cfd_units unit
+        JOIN progressive_work work ON work.id = unit.work_id
+        JOIN progressive_generations generation ON generation.id = work.generation_id
+        JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
+        JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id
+        JOIN sim_jobs attempt_job
+          ON attempt_job.id = attempt.sim_job_id
+          AND attempt_job.campaign_id = campaign.id
+        LEFT JOIN progressive_cfd_execution_stops stopped
+          ON stopped.sim_job_id = attempt_job.id
+          AND stopped.engine_job_id = attempt_job.engine_job_id
+        WHERE generation.epoch_id = ${epoch.id}
           AND generation.campaign_id IN (${campaignIds})
         AND generation.status = 'active'
         AND generation.plan_revision_id = campaign.current_plan_revision_id
@@ -661,9 +668,16 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
           )
           OR ${progressiveCfdMaterialGapRecoveryAvailableSql()}
         )
-      ORDER BY unit.attempts, unit.id
-      LIMIT ${PROGRESSIVE_TERMINAL_RECOVERY_UNITS_PER_PASS}
-      FOR UPDATE OF work, unit, attempt, attempt_job SKIP LOCKED
+        ORDER BY unit.attempts, unit.id
+        LIMIT ${PROGRESSIVE_TERMINAL_RECOVERY_UNITS_PER_PASS}
+        FOR UPDATE OF campaign, work, unit, attempt, attempt_job SKIP LOCKED
+      )
+      SELECT candidates.id, candidates.work_id, candidates.token,
+        EXISTS (
+          SELECT 1 FROM progressive_cfd_evidence evidence
+          WHERE evidence.attempt_token = candidates.token
+        ) AS has_evidence
+      FROM candidates
     `);
     let recovered = 0;
     for (const unit of units) {
