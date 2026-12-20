@@ -14,6 +14,11 @@ contours through the quality-gated Cartesian mesher instead of pinching them.
 # repair for obligations that were terminal under the previous version.
 MESH_RECOVERY_VERSION = 3
 
+# Independent opt-in contract. Advertising this must never reopen a default
+# mesh-recovery obligation or select the new topology for ordinary requests.
+FAST_WAKE_VERSION = 1
+FAST_WAKE_MESHER = f"blockmesh-cgrid-fast-wake-v{FAST_WAKE_VERSION}"
+
 # Version 1 records the exact mesh that produced every new result as a stable
 # content fingerprint plus a separate resolved-recipe fingerprint.  The mesh
 # recovery ladder remains version 2: this is provenance/compatibility

@@ -4,10 +4,11 @@ import json
 
 from celery.worker.control import control_command
 
-from .capabilities import LOCAL_TIME_STEP_VERSION
+from .capabilities import FAST_WAKE_VERSION, LOCAL_TIME_STEP_VERSION
 from .config import get_settings
 from .execution_stop import _namespace_identity, execution_stop_proof
 from .models import EngineIdentity
+from .openfoam.dialects import OPENCFD_2606_IDENTITY
 from .storage import JobStore
 from .submission import submission_cancellation_engine
 
@@ -44,7 +45,9 @@ def register_worker_controls() -> None:
     @control_command(name="airfoilfoam_numerical_capabilities", visible=False)
     def numerical_capabilities(_state, **_kwargs):
         settings = get_settings()
-        return {"engine": settings.engine_identity().model_dump(mode="json"),
+        identity = settings.engine_identity()
+        return {"engine": identity.model_dump(mode="json"),
+                "fast_wake_version": FAST_WAKE_VERSION if identity == OPENCFD_2606_IDENTITY else None,
                 "execution_pool": settings.celery_queue, "local_time_step_version": LOCAL_TIME_STEP_VERSION}
 
     @control_command(name="airfoilfoam_inspect_execution", visible=False)
@@ -100,6 +103,17 @@ def request_worker_control(action: str, job_id: str, execution_pool: str, expect
 
 
 def require_local_time_step_workers(execution_pool: str, expected_engine: EngineIdentity) -> None:
+    _require_numerical_workers(execution_pool, expected_engine, "local_time_step_version",
+                               LOCAL_TIME_STEP_VERSION, "local time-step")
+
+
+def require_fast_wake_workers(execution_pool: str, expected_engine: EngineIdentity) -> None:
+    _require_numerical_workers(execution_pool, expected_engine, "fast_wake_version",
+                               FAST_WAKE_VERSION, "FAST wake")
+
+
+def _require_numerical_workers(execution_pool: str, expected_engine: EngineIdentity,
+                               key: str, version: int, contract: str) -> None:
     from .celery_app import celery_app
 
     queues = celery_app.control.inspect(timeout=1).active_queues()
@@ -114,7 +128,7 @@ def require_local_time_step_workers(execution_pool: str, expected_engine: Engine
                      if isinstance(worker, str) and isinstance(bindings, list)
                      and any(isinstance(binding, dict) and binding.get("name") == execution_pool for binding in bindings))
     if not workers:
-        raise RuntimeError("No live worker serves the requested local time-step pool")
+        raise RuntimeError(f"No live worker serves the requested {contract} pool")
     replies = celery_app.control.broadcast("airfoilfoam_numerical_capabilities", destination=workers,
                                           reply=True, timeout=3, limit=len(workers))
     confirmed = set()
@@ -125,10 +139,10 @@ def require_local_time_step_workers(execution_pool: str, expected_engine: Engine
         if worker not in workers or worker in confirmed or not isinstance(value, dict):
             raise RuntimeError("Unmatched or duplicate worker numerical capability reply")
         if (value.get("execution_pool") != execution_pool
-                or type(value.get("local_time_step_version")) is not int
-                or value["local_time_step_version"] != LOCAL_TIME_STEP_VERSION
+                or type(value.get(key)) is not int
+                or value[key] != version
                 or value.get("engine") != expected_engine.model_dump(mode="json")):
-            raise RuntimeError("A serving worker has not confirmed the requested local time-step contract")
+            raise RuntimeError(f"A serving worker has not confirmed the requested {contract} contract")
         confirmed.add(worker)
     if confirmed != set(workers):
-        raise RuntimeError("Not every serving worker confirmed local time-step support")
+        raise RuntimeError(f"Not every serving worker confirmed {contract} support")

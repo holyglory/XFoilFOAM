@@ -29,6 +29,7 @@ from . import physics
 from .airfoil import Airfoil, max_concave_curvature
 from .cache import EngineCache, SeedHit
 from .capabilities import (
+    FAST_WAKE_MESHER,
     MESH_IDENTITY_VERSION,
     MESH_RECOVERY_VERSION,
     URANS_RECOVERY_VERSION,
@@ -10488,6 +10489,11 @@ def prepare_mesh_with_recovery(
         )
         return result, resolved, False
     except DeterministicMeshError as exc:
+        if resolved.mesher == FAST_WAKE_MESHER:
+            # One explicit attempt, with the same bounded diagnostic as the
+            # native recovery ladder. No alternate topology or height.
+            diagnostic = capture_mesh_attempt_diagnostic(mesh_dir, 1, resolved, mesher, exc)
+            raise DeterministicMeshError(format_mesh_attempt_diagnostic(diagnostic)) from exc
         if resolved.mesher != MESH_RECOVERY_PUBLIC_MESHER:
             raise
         deterministic_failures.append(
@@ -10672,7 +10678,9 @@ def _try_seed_initial_field(
     is rewritten for this angle exactly like the warm-start march does, and only
     then do they replace the CaseBuilder's ``0/`` files — any earlier failure
     leaves the case pristine for the normal potentialFoam path."""
-    if cache is None:
+    # A single-angle FAST wake march has no predecessor. It must remain a
+    # cold potentialFoam start even when an exact mesh was cached previously.
+    if cache is None or resolved.mesher == FAST_WAKE_MESHER:
         return False
     stage = case_dir / "_seed_stage"
     try:

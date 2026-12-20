@@ -147,6 +147,31 @@ def test_commands_are_registered_in_worker_main_control_panel():
     assert "airfoilfoam_numerical_capabilities" in Panel.data
 
 
+@pytest.mark.parametrize("second_version", [1, None, False, True, 0, 2, "1"])
+def test_fast_wake_requires_exact_numerical_reply_from_every_worker(monkeypatch, second_version):
+    from celery.worker.control import Panel
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606
+
+    settings = Settings(celery_queue=OPENCFD_2606.queue_name)
+    monkeypatch.setattr(worker_control, "get_settings", lambda: settings)
+    worker_control.register_worker_controls()
+    capability = Panel.data["airfoilfoam_numerical_capabilities"](None)
+    assert capability["fast_wake_version"] == 1
+    second = {**capability, "fast_wake_version": second_version}
+    if second_version is None:
+        del second["fast_wake_version"]
+    calls = install_control(monkeypatch, [{"one": capability}, {"two": second}], bindings={
+        "one": [{"name": OPENCFD_2606.queue_name}], "two": [{"name": OPENCFD_2606.queue_name}],
+        "unrelated": [{"name": "other"}],
+    })
+    if type(second_version) is int and second_version == 1:
+        worker_control.require_fast_wake_workers(OPENCFD_2606.queue_name, OPENCFD_2606.identity)
+    else:
+        with pytest.raises(RuntimeError, match="FAST wake"):
+            worker_control.require_fast_wake_workers(OPENCFD_2606.queue_name, OPENCFD_2606.identity)
+    assert calls[0][1]["destination"] == ["one", "two"]
+
+
 def numerical_response(**changes):
     return {"engine": EngineIdentity().model_dump(mode="json"), "execution_pool": "selected-pool",
             "local_time_step_version": 1, **changes}

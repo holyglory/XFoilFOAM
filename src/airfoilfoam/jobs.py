@@ -16,7 +16,9 @@ from .capabilities import LOCAL_TIME_STEP_VERSION, MESH_RECOVERY_VERSION, SOLVER
 from .config import Settings, get_settings
 from .evidence_runtime import staged_continuation_input
 from .evidence_store import EvidenceIntegrityError
+from .fast_wake_admission import validate_fast_wake_request
 from .meshing.base import Mesher, get_mesher
+from .meshing.fast_wake import verify_wake_boundary
 from .models import (
     CaseSpec,
     ContinuationFailureKind,
@@ -31,7 +33,7 @@ from .models import (
     PolarPoint,
     PolarRequest,
 )
-from .openfoam.runner import EngineIdentityMismatch, OpenFOAMError, get_runner
+from .openfoam.runner import EngineIdentityMismatch, InfrastructureError, OpenFOAMError, get_runner
 from .openfoam.dialects import OPENCFD_2606_IDENTITY, get_openfoam_dialect
 from .pipeline import (
     CaseOutcome,
@@ -234,6 +236,14 @@ def execute_job(
         request.airfoil.name, request.airfoil.coordinates, request.airfoil.points,
         request.airfoil.format,
     )
+    fast_wake = validate_fast_wake_request(request, airfoil)
+    if fast_wake:
+        # A broker redelivery can find a nonterminal job with prior fields.
+        # Never clear or resume its local work. Verified cross-job mesh cache
+        # entries remain eligible through the normal prepare_mesh path.
+        root = store.job_dir(job_id)
+        if any(path.is_symlink() or path.exists() for path in (root / "cases", root / "meshes", root / "result.json")):
+            raise InfrastructureError("FAST wake requires a fresh job without previous mesh, case or result files")
     mesher = get_mesher(request.mesh.mesher)
     runner = get_runner(settings)
     from .openfoam.execution import configure_flow_execution
@@ -256,6 +266,8 @@ def execute_job(
         warm_start=request.solver.warm_start,
     )
     plan = resolve_resources(request.resources, settings, executable_units)
+    if fast_wake and plan.solver_processes != 1:
+        raise ValueError("FAST wake requires a single resolved solver process")
     cpu_tokens = CpuTokenPool(
         settings.cpu_token_state_path,
         plan.worker_cpu_budget,
@@ -473,7 +485,11 @@ def execute_job(
                     ):
 
                         def validate(candidate_dir, candidate_resolved, *, _qa_spec=qa_spec):
-                            return validate_shared_mesh(
+                            if fast_wake:
+                                # A cache hit skips run_mesh. Recheck the actual
+                                # materialized boundary before admitting the case.
+                                verify_wake_boundary(candidate_dir)
+                            verified = validate_shared_mesh(
                                 candidate_dir,
                                 airfoil,
                                 candidate_resolved,
@@ -485,6 +501,9 @@ def execute_job(
                                 plan.solver_processes,
                                 mesh_quality_warnings,
                             )
+                            if fast_wake and not verified:
+                                raise InfrastructureError("FAST wake requires a verified shared checkMesh result")
+                            return verified
 
                         mr, actual_resolved, _recovered = prepare_mesh_with_recovery(
                             mesh_dir,
@@ -613,7 +632,10 @@ def execute_job(
     # execution and bypass the low-AoA early-abort contract. The internal
     # direct engine API retains its established cold/case-parallel default;
     # the Node production builders explicitly set warm_start for polar work.
-    use_warm_start = request.solver.warm_start
+    # The single FAST wake point uses the marcher's first (cold) step. That
+    # path carries the measured blockMesh cell count for a finite edge, which
+    # cannot be inferred from MeshParams alone. No predecessor or donor exists.
+    use_march = request.solver.warm_start or fast_wake
 
     if request.continue_from is not None:
         # 2c. CROSS-JOB CONTINUATION: resume the saved (budget-stopped) URANS
@@ -767,7 +789,7 @@ def execute_job(
         # cold case-parallel path, so partial-ingest polling cannot observe a
         # new counter with no corresponding immutable point.
         bump()
-    elif use_warm_start:
+    elif use_march:
         # 2a. WARM-START: one polar per (chord, speed), marched serially over AoA,
         #     polars run concurrently. Image URLs are namespaced under the polar dir.
         def run_polar(chord: float, speed: float) -> tuple[float, float, PolarMarchResult]:

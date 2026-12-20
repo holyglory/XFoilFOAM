@@ -12,7 +12,7 @@ from airfoilfoam.capabilities import LOCAL_TIME_STEP_VERSION, SOLVER_BUDGET_VERS
 from airfoilfoam.celery_app import celery_app
 from airfoilfoam.api.main import app
 from airfoilfoam.storage import JobStore
-from airfoilfoam.openfoam.dialects import OPENCFD_2606_IDENTITY
+from airfoilfoam.openfoam.dialects import OPENCFD_2606, OPENCFD_2606_IDENTITY
 from airfoilfoam.pipeline import CaseOutcome
 from airfoilfoam.models import (
     AirfoilInput,
@@ -84,9 +84,233 @@ def test_health_and_capabilities(client):
     assert health["evidence_storage"]["bucket"] is None
     caps = client.get("/capabilities").json()
     assert caps["solver_budget_version"] == SOLVER_BUDGET_VERSION
+    assert health["fast_wake_version"] == caps["fast_wake_version"] == 1
+    assert "blockmesh-cgrid-fast-wake-v1" not in caps["meshers"]
     assert "blockmesh-cgrid" in caps["meshers"]
     assert "kOmegaSST" in caps["turbulence_models"]
     assert "kOmegaSSTLM" in caps["turbulence_models"]  # transition model exposed
+
+
+@pytest.fixture
+def fast_wake_request(naca0012_selig_text):
+    from uuid import uuid4
+
+    mesh = dict(mesher="blockmesh-cgrid-fast-wake-v1", n_surface=84, n_radial=52, n_wake=40,
+                target_y_plus=40, span_chords=0.1, farfield_radius_chords=15, wake_length_chords=12)
+    return {
+        "execution_id": str(uuid4()), "expected_engine": OPENCFD_2606_IDENTITY.model_dump(mode="json"),
+        "expected_execution_pool": OPENCFD_2606.queue_name, "expected_mesh_recovery_version": 3,
+        "expected_solver_budget_version": 2, "airfoil": {"name": "n12", "coordinates": naca0012_selig_text},
+        "chord_lengths": [0.05], "speeds": [30], "aoa": {"angles": [-5]},
+        "fluid": {"density": 1.225, "kinematic_viscosity": 1.5e-5},
+        "mesh": mesh, "urans_mesh": mesh.copy(), "urans_precalc_mesh": mesh.copy(),
+        "solver": {"flow_solver_family": "simpleFoam", "turbulence": {"model": "kOmegaSST"},
+                   "n_iterations": 1500, "convergence_tolerance": 1e-4, "momentum_scheme": "linearUpwind",
+                   "warm_start": True, "rans_failure_policy": "continue", "force_transient": False,
+                   "transient_fallback": False, "write_images": []},
+        "resources": {"case_solver_budget_seconds": 680, "case_concurrency": 1, "solver_processes": 1},
+    }
+
+
+@pytest.mark.parametrize("change", [
+    {"execution_id": None}, {"expected_engine": None}, {"expected_execution_pool": None},
+    {"expected_mesh_recovery_version": None}, {"expected_solver_budget_version": None},
+    {"aoa": {"angles": [-5, -5]}}, {"aoa": {"angles": [0, 5]}},
+    {"speeds": [30, 90]}, {"chord_lengths": [0.05, 0.1]},
+    {"mesh": {"mesher": "blockmesh-cgrid-fast-wake-v2"}}, {"mesh": {"mesher": "blockmesh-cgrid"}},
+    {"mesh": {"first_cell_height_chords": 0.006}}, {"mesh": {"n_surface": 130}},
+    {"mesh": {"n_radial": 80}}, {"mesh": {"n_wake": 60}}, {"mesh": {"target_y_plus": 2}},
+    {"urans_mesh": {"n_wake": 60}}, {"urans_precalc_mesh": {"mesher": "blockmesh-cgrid"}},
+    {"solver": {"force_transient": True, "flow_solver_family": "pimpleFoam"}},
+    {"solver": {"force_transient": True, "flow_solver_family": "pimpleFoam"},
+     "expected_urans_recovery_version": URANS_RECOVERY_VERSION,
+     "continue_from": {"engine_job_id": "deadbeef", "case_slug": "c0p05_u30/transient_a0"}},
+    {"solver": {"transient_fallback": True}}, {"solver": {"n_iterations": 3000}},
+    {"solver": {"urans_fidelity": "precalc"}}, {"solver": {"steady_oscillation_window": 300}},
+    {"solver": {"momentum_scheme": "upwind"}}, {"solver": {"convergence_tolerance": 1e-5}},
+    {"solver": {"turbulence": {"model": "kOmegaSSTLM"}}}, {"solver": {"rans_failure_policy": "abort_for_precalc"}},
+    {"resources": {"case_solver_budget_seconds": 901}}, {"resources": {"solver_processes": 2}},
+    {"roughness": {"sand_grain_height": 0.001}}, {"expected_urans_recovery_version": URANS_RECOVERY_VERSION},
+])
+def test_fast_wake_refuses_incompatible_request_at_both_boundaries(
+    client, fast_wake_request, change, monkeypatch,
+):
+    from airfoilfoam import tasks
+
+    payload = fast_wake_request
+    for key, value in change.items():
+        payload[key] = {**payload.get(key, {}), **value} if isinstance(value, dict) else value
+    if "mesh" in change and "mesher" not in change["mesh"]:
+        payload["urans_mesh"] = payload["urans_precalc_mesh"] = payload["mesh"].copy()
+    monkeypatch.setattr(tasks.run_polar, "apply_async", lambda **kw: pytest.fail("unexpected enqueue"))
+    monkeypatch.setattr(jobs, "get_runner", lambda *_: pytest.fail("unexpected CFD"))
+    response = client.post("/polars", json=payload)
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "invalid_fast_wake_request"
+    with pytest.raises(ValueError, match="FAST wake"):
+        jobs.execute_job("refused", PolarRequest.model_validate(payload))
+
+
+@pytest.mark.parametrize("target", [1, 40])
+def test_fast_wake_preserves_native_first_height_and_roughness(fast_wake_request, target):
+    import math
+    from airfoilfoam.airfoil import load_airfoil
+    from airfoilfoam.fast_wake_admission import validate_fast_wake_request
+    from airfoilfoam.pipeline import resolve_mesh_params
+
+    for key in ("mesh", "urans_mesh", "urans_precalc_mesh"):
+        fast_wake_request[key]["target_y_plus"] = target
+    request = PolarRequest.model_validate(fast_wake_request)
+    foil = load_airfoil(request.airfoil.name, request.airfoil.coordinates, None, request.airfoil.format)
+    spec = request.cases()[0]
+    height = resolve_mesh_params(request.mesh, spec, request.fluid).first_cell_height_chords * spec.chord
+    request.roughness.sand_grain_height = height
+    with pytest.raises(ValueError, match="sand-grain height"):
+        validate_fast_wake_request(request, foil)
+    request.roughness.sand_grain_height = math.nextafter(height, 0)
+    original = request.model_dump_json()
+    assert validate_fast_wake_request(request, foil)
+    assert request.model_dump_json() == original
+
+
+def test_fast_wake_preserves_submission_fence_and_checks_workers_before_enqueue(
+    client, fast_wake_request, sharp_naca0012_selig_text, monkeypatch,
+):
+    from types import SimpleNamespace
+    from airfoilfoam import tasks, worker_control
+
+    request = fast_wake_request
+    job = request["execution_id"]
+    calls = []
+
+    def unsupported(pool, engine):
+        assert pool == OPENCFD_2606.queue_name and engine == OPENCFD_2606_IDENTITY
+        calls.append("preflight")
+        raise RuntimeError("legacy worker")
+
+    def enqueue(**kwargs):
+        calls.append("dispatch")
+        assert kwargs["task_id"] == job and kwargs["queue"] == OPENCFD_2606.queue_name
+        assert PolarRequest.model_validate_json(kwargs["args"][1]) == PolarRequest.model_validate(request)
+        return SimpleNamespace(id=job)
+
+    monkeypatch.setattr(worker_control, "require_fast_wake_workers", unsupported)
+    monkeypatch.setattr(tasks.run_polar, "apply_async", enqueue)
+    sharp = {**request, "airfoil": {"coordinates": sharp_naca0012_selig_text}}
+    assert client.post("/polars", json=sharp).status_code == 422
+    with pytest.raises(ValueError, match="finite trailing edge"):
+        jobs.execute_job(job, PolarRequest.model_validate(sharp))
+    refused = client.post("/polars", json=request)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "fast_wake_version_mismatch"
+    assert calls == ["preflight"] and not JobStore().exists(job)
+    monkeypatch.setattr(worker_control, "require_fast_wake_workers", lambda *_: calls.append("ready"))
+    assert client.post("/polars", json=request).status_code == 202
+    monkeypatch.setattr(worker_control, "require_fast_wake_workers", unsupported)
+    assert client.post("/polars", json=request).status_code == 202
+    assert calls == ["preflight", "ready", "dispatch"]
+    assert JobStore().read_request(job) == PolarRequest.model_validate(request)
+
+
+@pytest.mark.parametrize("existing", ["cases/c0p05_u30/1/U", "meshes/recipe-old/log.blockMesh", "result.json"])
+def test_fast_wake_refuses_to_restart_over_existing_work(
+    tmp_path, fast_wake_request, existing, monkeypatch,
+):
+    from airfoilfoam.config import Settings
+    from airfoilfoam.openfoam.runner import InfrastructureError
+
+    settings = Settings(data_dir=tmp_path)
+    store = JobStore(settings)
+    request = PolarRequest.model_validate(fast_wake_request)
+    job = str(request.execution_id)
+    store.create(job, request)
+    prior = store.job_dir(job) / existing
+    prior.parent.mkdir(parents=True, exist_ok=True)
+    prior.write_bytes(b"retained")
+    monkeypatch.setattr(jobs, "get_runner", lambda *_: pytest.fail("unexpected CFD"))
+    with pytest.raises(InfrastructureError, match="fresh job"):
+        jobs.execute_job(job, request, store=store, settings=settings)
+    assert prior.read_bytes() == b"retained"
+
+
+def test_fast_wake_worker_cold_start_cache_and_qa(tmp_path, fast_wake_request, monkeypatch):
+    """Run the real request, generator, case writer and marcher to a controlled
+    initialization refusal. Only the OpenFOAM subprocesses are stand-ins."""
+    from uuid import uuid4
+    from airfoilfoam import pipeline
+    from airfoilfoam.cache import EngineCache
+    from airfoilfoam.config import Settings
+    from airfoilfoam.openfoam.runner import DeterministicMeshError, InfrastructureError, Runner, RunResult
+
+    settings = Settings(data_dir=tmp_path / "jobs-data", cache_dir=tmp_path / "cache",
+                        cpu_token_state_path=tmp_path / "tokens.json", worker_cpu_budget=1)
+    store = JobStore(settings)
+    calls = []
+    qa = "Mesh non-orthogonality Max: 36 average: 8\nMesh OK.\n"
+    extra_patch = ""
+
+    class MeshRunner(Runner):
+        def run(self, case_dir, command, timeout=7200, monitor=None):
+            app = command.split()[0]
+            calls.append(app)
+            if app == "blockMesh":
+                assert " // CW39" in (case_dir / "system/blockMeshDict").read_text()
+                poly = case_dir / "constant/polyMesh"
+                poly.mkdir(parents=True, exist_ok=True)
+                for name in ("points", "faces", "owner", "neighbour"):
+                    (poly / name).write_text(f"{name} fixture\n")
+                (poly / "boundary").write_text(
+                    "airfoil { type wall; nFaces 169; }\ninlet { type patch; nFaces 248; }\n"
+                    "outlet { type patch; nFaces 105; }\nfrontAndBack { type empty; nFaces 26000; }\n"
+                    + extra_patch
+                )
+                return RunResult(command, 0, "nCells: 13000\n")
+            if app == "checkMesh":
+                return RunResult(command, 0, qa)
+            if app == "foamDictionary":
+                return RunResult(command, 0, "")
+            if app == "potentialFoam":
+                assert "simpleFoam" in (case_dir / "system/controlDict").read_text()
+                return RunResult(command, 1, "controlled cold-start failure")
+            pytest.fail(f"unexpected application {app}")
+
+    monkeypatch.setattr(jobs, "get_runner", MeshRunner)
+    monkeypatch.setattr(EngineCache, "find_seed", lambda *a, **k: pytest.fail("warm donor lookup"))
+    monkeypatch.setattr(pipeline, "_solve_warm", lambda *a, **k: pytest.fail("warm march"))
+
+    def run(warm_start):
+        job = str(uuid4())
+        payload = {**fast_wake_request, "execution_id": job,
+                   "solver": {**fast_wake_request["solver"], "warm_start": warm_start}}
+        request = PolarRequest.model_validate(payload)
+        store.create(job, request)
+        result = jobs.execute_job(job, request, store=store, settings=settings)
+        attempt, = result.polars[0].attempts
+        assert result.state == JobState.failed and not attempt.converged
+        assert attempt.n_cells == 13000 and attempt.failure_disposition.value == "infrastructure"
+        assert "potentialFoam initialization failed" in attempt.error
+        directory, = (store.job_dir(job) / "meshes").glob("*/recipe-*")
+        assert pipeline.shared_mesh_qa_verified(directory) and pipeline.shared_mesh_evidence_verified(directory)
+        evidence = directory / pipeline.SHARED_MESH_EVIDENCE_DIR / pipeline.SHARED_MESH_EVIDENCE_MANIFEST
+        manifest = json.loads(evidence.read_text())
+        actual = manifest["actualMesh"]
+        assert actual["mesher"] == {"name": request.mesh.mesher, "cacheVersion": "finite-edge-fast-wake-compact-v1"}
+        expected = pipeline.resolve_mesh_params(request.mesh, request.cases()[0], request.fluid)
+        assert actual["params"] == expected.model_dump(mode="json")
+        return manifest["resolvedMeshIdentity"]
+
+    assert run(True) == run(False)
+    assert calls.count("blockMesh") == 1 and calls.count("checkMesh") == calls.count("potentialFoam") == 2
+    qa = "no readable verdict\n"
+    with pytest.raises(InfrastructureError, match="verified shared checkMesh"):
+        run(True)
+    qa = "Mesh non-orthogonality Max: 94 average: 30\n*** negative volume cells\nFailed 1 mesh checks.\n"
+    with pytest.raises(DeterministicMeshError):
+        run(True)
+    assert calls.count("blockMesh") == 1 and calls.count("checkMesh") == 4
+    extra_patch = "wakeFine12 { type patch; nFaces 1; }"
+    with pytest.raises(DeterministicMeshError, match="mesher=blockmesh-cgrid-fast-wake-v1.*unresolved join"):
+        run(True)
+    assert calls.count("blockMesh") == 2 and calls.count("potentialFoam") == 2
 
 
 def test_settings_treat_empty_optional_compose_values_as_unset(monkeypatch):
