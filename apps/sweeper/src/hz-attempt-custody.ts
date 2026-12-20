@@ -4,6 +4,7 @@ import { exactId } from "./hz-attempt-wire";
 export { exactId, ZERO_ID, packedBytes } from "./hz-attempt-wire";
 import { limitSettledReportCandidates } from "./hz-settled-report-bounds";
 import { HistoryOperationError } from "@aerodb/core/point-history-protocol";
+import type { ConfirmTrace } from "./hz-attempt-confirmation";
 import {
   checkHzTransferFence,
   withActiveHzTransfer,
@@ -279,6 +280,20 @@ export async function settledOwnerRetry(
   proof: AttemptEvidenceFreshVerification,
   requireFreshProof = true,
 ) {
+  return settledOwnerWitness(db, id, archiveId, proof, requireFreshProof);
+}
+
+/** Reuse the pre-commit identity checks for a suspended 0224 readback.
+ * The pending branch runs only under the confirmation transaction's locks.
+ * It proves contention, never reconstructs an eligible scope for a write. */
+async function settledOwnerWitness(
+  db: DB,
+  id: string,
+  archiveId: string,
+  proof: AttemptEvidenceFreshVerification,
+  requireFreshProof: boolean,
+  pending?: { eventId: string; compact: string },
+) {
   const dependencies = proof?.dependencies as Record<string, any> | undefined;
   const scope = dependencies?.workerScope;
   if (dependencies?.contractVersion !== 1 || dependencies.verifier !== "server-consumers/hz-settled-receipt-v3" ||
@@ -300,7 +315,7 @@ export async function settledOwnerRetry(
       return !Number.isFinite(age) || age < -5000 || age > 120000;
     })) return null;
   }
-  const [row] = await db.execute(sql`SELECT
+  const rows = await db.execute(sql`SELECT
     j.ingest_lease_token IS NOT NULL AND j.ingest_lease_expires_at>statement_timestamp() AS ingest,
     EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id
       AND c.claim_expires_at>statement_timestamp()) AS delivery
@@ -345,7 +360,37 @@ export async function settledOwnerRetry(
       FROM progressive_worker_reports z WHERE z.sim_job_id=j.id ORDER BY z.sequence DESC LIMIT 1) head
       ON head.sequence=${scope.stopSequence} AND head.content_signature=${scope.stopReport}
       AND head.assignment_signature=w.assignment_signature AND head.acknowledged_at IS NOT NULL AND head.stopped_engine_job_id=j.id::text
-    WHERE a.id=${id}::uuid AND a.evidence_archive_id IS NULL
+    WHERE a.id=${id}::uuid AND ${pending ? sql`a.evidence_archive_id=ar.id
+      AND a.evidence_storage_event_id=${pending.eventId}::uuid
+      AND a.evidence_payload::text=${pending.compact}
+      AND ar.source_byte_size BETWEEN 1 AND 8388608
+      AND NOT EXISTS(SELECT FROM progressive_worker_hub_receipts sibling
+        WHERE sibling.sim_job_id=j.id AND sibling.result_attempt_id=a.id
+          AND sibling.point_content_signature<>h.point_content_signature)
+      AND jsonb_build_object('contract','settled-receipt-v3','instance',cfg.instance_id,
+        'solver',worker.id,'promise',p.id,'job',j.id,'attempt',a.id,'result',r.id,
+        'hubAttempt',h.receipt->>'resultAttemptId','hubResult',h.receipt->>'resultId','storageOnly',h.receipt->'storageOnly',
+        'assignment',intent.assignment_signature,'sequence',w.sequence,'report',w.content_signature,
+        'point',h.point_content_signature,'stopSequence',head.sequence,'stopReport',head.content_signature,
+        'archive',ar.id,'selectionSha256',attempt_evidence_hz_selection_sha256(a.id))=${JSON.stringify(scope)}::jsonb
+      AND (
+        (j.status='ingesting' AND j.ingest_lease_token IS NOT NULL
+         AND isfinite(j.ingest_lease_claimed_at) AND j.ingest_lease_claimed_at<=statement_timestamp()
+         AND isfinite(j.ingest_lease_expires_at) AND j.ingest_lease_expires_at>statement_timestamp()
+         AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id))
+        OR
+        (j.status IN ('done','failed','cancelled') AND j.ingest_lease_token IS NULL
+         AND j.ingest_lease_previous_status IS NULL AND j.ingest_lease_claimed_at IS NULL AND j.ingest_lease_expires_at IS NULL
+         AND (SELECT count(*) FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id)=1
+         AND EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c WHERE c.sim_job_id=j.id
+           AND c.result_attempt_id=a.id AND c.sequence=h.sequence AND c.point_content_signature=h.point_content_signature
+           AND c.claim_token IS NOT NULL AND isfinite(c.claim_expires_at) AND c.claim_expires_at>statement_timestamp()
+           FOR SHARE NOWAIT))
+      )` : sql`a.evidence_archive_id IS NULL
+      AND ar.source_byte_size BETWEEN 262145 AND 8388608
+      AND ar.source_byte_size=octet_length(a.evidence_payload::text)
+      AND ar.source_sha256=encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex')
+      AND attempt_evidence_hz_supported_limiter(a.id,ar.id)='worker-shortening-source-byte-limit'`}
       AND ((a.status='done' AND a.source='solved') OR (a.status='failed' AND a.source='queued'))
       AND j.engine_job_id=j.id::text AND a.engine_job_id=j.engine_job_id
       AND j.airfoil_id=a.airfoil_id AND j.simulation_preset_revision_id=a.simulation_preset_revision_id AND j.bc_ids ? a.bc_id::text
@@ -357,17 +402,14 @@ export async function settledOwnerRetry(
       AND j.request_payload#>>'{remoteProgressiveExecution,promiseId}'=p.id::text
       AND j.request_payload#>>'{remoteProgressiveExecution,solverId}'=worker.id::text
       AND j.request_payload->'engineRequest'=j.request_payload#>'{remoteProgressiveExecution,request}'
-      AND ar.source_byte_size BETWEEN 262145 AND 8388608 AND ar.stored_byte_size BETWEEN 1 AND 1048576
+      AND ar.stored_byte_size BETWEEN 1 AND 1048576
       AND ar.source_sha256=${proof.direct.sourceSha256} AND ar.source_byte_size=${proof.direct.sourceByteSize}
       AND ar.generation=${proof.direct.generation} AND ar.stored_sha256=${proof.direct.storedSha256}
       AND ar.stored_byte_size=${proof.direct.storedByteSize} AND ar.bucket=${proof.direct.bucket}
       AND ar.object_key=${proof.direct.objectKey} AND ar.crc32c=${proof.direct.crc32c}
       AND ar.object_key=concat('attempt-evidence/v1/',ar.source_instance,'/',a.id,'/',ar.source_sha256,'/',ar.stored_sha256,'.json.gz')
-      AND ar.source_byte_size=octet_length(a.evidence_payload::text)
-      AND ar.source_sha256=encode(sha256(convert_to(a.evidence_payload::text,'UTF8')),'hex')
       AND attempt_evidence_hz_selection_sha256(a.id)=${scope.selectionSha256}
       AND attempt_evidence_hz_settled_scope(a.id,ar.id) IS NULL
-      AND attempt_evidence_hz_supported_limiter(a.id,ar.id)='worker-shortening-source-byte-limit'
       AND NOT EXISTS(SELECT FROM progressive_worker_report_conflicts q WHERE q.sim_job_id=j.id AND q.sequence IN(w.sequence,head.sequence))
       AND NOT EXISTS(SELECT FROM progressive_worker_delivery_failures q WHERE q.sim_job_id=j.id AND q.point_content_signature=h.point_content_signature)
       AND NOT EXISTS(SELECT FROM sync_remote_result_deliveries q WHERE (q.result_attempt_id=a.id OR q.sim_job_id=j.id) AND q.state NOT IN ('delivered','superseded','conflict'))
@@ -381,8 +423,9 @@ export async function settledOwnerRetry(
       AND NOT EXISTS(SELECT FROM sim_urans_verify_queue q WHERE q.precalc_result_attempt_id=a.id OR q.latest_result_attempt_id=a.id)
       AND NOT EXISTS(SELECT FROM sim_precalc_obligation_attempts q WHERE q.result_attempt_id=a.id)
       AND NOT EXISTS(SELECT FROM sim_rans_polar_promotions q WHERE q.trigger_result_attempt_id=a.id)`);
-  if (!row || (row.ingest !== true && row.delivery !== true)) return null;
-  if (dependencies.jobDecisionsSha256 !== await storedJobDecisionSha256(db, id, true)) return null;
+  const [row] = rows;
+  if (!row || (pending && rows.length !== 1) || (row.ingest !== true && row.delivery !== true)) return null;
+  if (!pending && dependencies.jobDecisionsSha256 !== await storedJobDecisionSha256(db, id, true)) return null;
   return row.ingest === true ? "live_ingestion_lease" as const : "live_delivery_claim" as const;
 }
 export async function verifyHzOutboxReplay(db: DB, id: string) {
@@ -441,9 +484,12 @@ export async function confirmHzAttempt(
   db: DB,
   id: string,
   eventId: string,
-  app: Omit<AttemptEvidenceAppReadback, "payloadText">,
+  app: Omit<AttemptEvidenceAppReadback, "payloadText"> & { forceArchive?: boolean; verifiedAt?: string },
   expected?: HzWorkerOwner,
+  trace: ConfirmTrace = { phase: "request" },
+  supportsOwnerRetry = false,
 ) {
+  trace.phase = "owner";
   const stored = await getAttemptEvidenceStorage(db, id);
   if (
     stored?.state !== "archived" ||
@@ -453,6 +499,7 @@ export async function confirmHzAttempt(
     app.archiveId !== stored.archive.id
   )
     throw Error("Changed HZ readback owner");
+  trace.phase = "archive";
   const text = await readAttemptEvidenceText(
     db,
     sweeperAttemptArchiveReader(),
@@ -471,6 +518,7 @@ export async function confirmHzAttempt(
     throw Error("Sweeper and API originals differ");
   // Exercise the receipt-bearing 0211 restart/fitting preparation and the
   // canonical repair SQL. Both must return the native HZ original.
+  trace.phase = "pins";
   const pins = await loadAttemptSourcePins(db, [id]);
   const prepared = await prepareAttemptSources(
     db,
@@ -480,12 +528,14 @@ export async function confirmHzAttempt(
   );
   if (prepared.get(id)?.payloadText !== text)
     throw Error("Pinned replay source differs");
+  trace.phase = "publication";
   const docs = await preparePublicationHistories(db, sql`a.id=${id}::uuid`);
   const [published] =
     await db.execute(sql`SELECT (${publicationHistoryPayload(sql`a`)})::text AS original FROM result_attempts a
     ${publicationHistoryJoin(sql`a`, docs)} WHERE a.id=${id}::uuid`);
   if (published?.original !== text)
     throw Error("Canonical repair projection differs");
+  trace.phase = "receipt";
   const deps = await readAttemptEventDependencies(db,eventId,id,app.archiveId) as
     | {
         verifier?: string;
@@ -500,32 +550,67 @@ export async function confirmHzAttempt(
       const source = deps.workerScope;
       if (!source || !("contract" in source) || source.contract !== (failedSource ? "closed-undelivered-v1" : "settled-receipt-v3"))
         throw Error("Missing sealed worker receipt");
+      trace.phase = "signed_point";
       const signed = await readSettledWorkerPoint(db, source, AbortSignal.timeout(30_000));
       if (signed.payloadText !== text) throw Error("Stored attempt differs from the acknowledged signed point");
     }
+    trace.phase = "fence";
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as DB;
       await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`);
       await tx.execute(sql`SET LOCAL statement_timeout='8s'`);
       await tx.execute(sql`SET LOCAL lock_timeout='1s'`);
       await checkHzTransferFence(tx, expected, true);
+      trace.phase = "lock";
       await tx.execute(sql`SELECT attempt_evidence_lock_source(${id}::uuid)`);
+      let missingScope = false;
       if (signedSource) {
+        trace.phase = "scope";
         const scopeFunction = failedSource ? sql`attempt_evidence_hz_closed_failure_scope` : sql`attempt_evidence_hz_settled_scope`;
         const [unchanged] = await tx.execute(sql`SELECT ${scopeFunction}(${id}::uuid,${app.archiveId}::uuid)
           = ${JSON.stringify(deps.workerScope)}::jsonb AS verified`);
-        if (unchanged?.verified !== true) throw Error("Worker receipt, assignment or selected evidence changed");
+        missingScope = unchanged?.verified === null;
+        if (unchanged?.verified !== true) {
+          trace.phase = missingScope ? "scope_missing" : "scope_changed";
+          if (!missingScope || failedSource || !supportsOwnerRetry || !expected)
+            throw Error("Worker receipt, assignment or selected evidence changed");
+        }
       }
+      trace.phase = "selection";
       const [selection] = await tx.execute(
         sql`SELECT attempt_evidence_hz_selection_sha256(${id}::uuid) AS sha`,
       );
-      if (
-        selection?.sha !== deps.workerScope?.selectionSha256 ||
-        (await storedJobDecisionSha256(tx, id, signedSource)) !== deps.jobDecisionsSha256
-      )
-        throw Error(
-          "Stored worker classification, selection, interpretation or fit changed",
-        );
+      if (selection?.sha !== deps.workerScope?.selectionSha256)
+        throw Error("Stored worker selection changed");
+      trace.phase = "decisions";
+      if ((await storedJobDecisionSha256(tx, id, signedSource)) !== deps.jobDecisionsSha256)
+        throw Error("Stored worker classification, interpretation or fit changed");
+      if (missingScope) {
+        // A NULL scope alone proves nothing. Lock the exact still-pending
+        // event and compare its expanded before-proof with this post-read.
+        // Never allow this branch to reach the confirmation UPDATE.
+        trace.phase = "pending_event";
+        const [event] = await tx.execute(sql`SELECT d.verification FROM attempt_evidence_storage_events e
+          JOIN attempt_evidence_read_events d ON d.id=e.id
+          WHERE e.id=${eventId}::uuid AND e.result_attempt_id=${id}::uuid AND e.archive_id=${app.archiveId}::uuid
+            AND e.completed AND e.action='shorten' AND e.app_readback_at IS NULL
+            AND d.verification->'dependencies'=${JSON.stringify(deps)}::jsonb FOR UPDATE OF e`);
+        const proof = event?.verification as AttemptEvidenceFreshVerification | undefined;
+        const age = Date.now() - Date.parse(app.verifiedAt ?? "");
+        if (!proof || app.forceArchive !== false || !Number.isFinite(age) || age < -5000 || age > 120000 ||
+            proof.direct?.sourceSha256 !== actual.sha256 || proof.direct.sourceByteSize !== actual.byteSize ||
+            proof.dependencies.applicationSha256 !== prepared.get(id)?.pin.applicationSha256)
+          throw Error("Pending worker proof differs from the original");
+        trace.phase = "owner_proof";
+        const owner = await settledOwnerWitness(tx, id, app.archiveId, proof, false,
+          { eventId, compact: stored.compactPayloadText });
+        if (owner)
+          throw new HistoryOperationError(owner === "live_ingestion_lease" ?
+            "attempt_confirm_ingest_active" : "attempt_confirm_delivery_active", "database_busy", true);
+        trace.phase = "scope_missing";
+        throw Error("Missing settled worker scope without a proven owner");
+      }
+      trace.phase = "readback";
       await tx.execute(
         sql`SELECT set_config('airfoilfoam.hz_retained_post_readback',${JSON.stringify({ event: eventId, source: app.sourceSha256, decisions: deps.jobDecisionsSha256, selection: selection.sha })},true)`,
       );
@@ -536,6 +621,7 @@ export async function confirmHzAttempt(
     });
     return;
   }
+  trace.phase = "readback";
   await withActiveHzTransfer(db, expected, (tx) =>
     confirmAttemptEvidenceReadback(tx, eventId, {
       ...app,
@@ -550,7 +636,7 @@ export async function restoreHzAttempt(
   eventId: string,
   identity: AttemptEvidenceArchiveIdentity,
   packed: Buffer,
-  pending: boolean,
+  mode: "manual" | "automatic" | "legacy",
 ) {
   const archive = await getAttemptEvidenceArchive(db, archiveId);
   sameArchive(archive, identity);
@@ -562,20 +648,29 @@ export async function restoreHzAttempt(
     await tx.execute(sql`SET LOCAL lock_timeout='1s'`);
     await tx.execute(sql`SELECT attempt_evidence_lock_source(${id}::uuid)`);
     const [stored] = await tx.execute(
-      sql`SELECT evidence_archive_id,evidence_storage_event_id FROM result_attempts WHERE id=${id}::uuid`,
+      sql`SELECT a.evidence_archive_id,a.evidence_storage_event_id,e.app_readback_at
+        FROM result_attempts a JOIN attempt_evidence_storage_events e ON e.id=a.evidence_storage_event_id
+          AND e.archive_id=a.evidence_archive_id AND e.result_attempt_id=a.id
+        WHERE a.id=${id}::uuid AND e.action='shorten' AND e.completed FOR UPDATE OF e`,
     );
     if (
       stored?.evidence_archive_id !== archiveId ||
       stored.evidence_storage_event_id !== eventId
     )
       throw Error("Restore event changed");
+    // Older clients used pending:false for both cold recovery and operator
+    // restore. Only explicit manual intent can supersede a confirmed event.
+    if (stored.app_readback_at !== null && mode !== "manual") {
+      if (mode === "automatic") return { alreadyConfirmed: true };
+      throw Error("Confirmed attempt requires explicit manual restore");
+    }
     return restoreAttemptEvidence(
       tx as unknown as DB,
       id,
       archiveId,
       original.payloadText,
       "HZ operator restored verified original",
-      pending ? eventId : undefined,
+      mode === "manual" ? undefined : eventId,
     );
   });
 }

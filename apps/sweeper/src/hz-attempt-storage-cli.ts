@@ -359,7 +359,7 @@ export async function hzAttemptStorage(
     async function transfer(id: string, observed?: { id: string; event?: string }, retryOwner?: HzAttemptOwnerRetry) {
       return retry(async () => {
         try {
-          return await migrateHzAttempt(relay, id, instance, false, undefined, retryOwner);
+          return await migrateHzAttempt(relay, id, instance, false, undefined, retryOwner, observed?.event);
         } catch (error) {
           if (!watching || !(error instanceof HistoryOperationError) || error.category !== "database_busy" || !error.retryable) throw error;
           const durable = observed ??
@@ -400,7 +400,7 @@ export async function hzAttemptStorage(
           if (!pending.length) break;
           for (const row of pending)
             await retry(() =>
-              migrateHzAttempt(relay, exactId(row.id), instance),
+              migrateHzAttempt(relay, exactId(row.id), instance, false, undefined, undefined, row.event),
             );
         }
       }

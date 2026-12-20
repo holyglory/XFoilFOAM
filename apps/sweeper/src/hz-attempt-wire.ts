@@ -10,6 +10,7 @@ import {
   HistoryOperationError,
 } from "@aerodb/core/point-history-protocol";
 import { hzAttemptRpcFailure } from "./hz-attempt-transfer-fence";
+import { confirmDiagnostic, isConfirmOwnerBusy, type ConfirmTrace } from "./hz-attempt-confirmation";
 
 export const ZERO_ID = "00000000-0000-0000-0000-000000000000";
 export function exactId(id: unknown): string {
@@ -29,8 +30,17 @@ export function packedBytes(value: unknown) {
   return bytes;
 }
 
+export function attemptWireFailure(operation: string, error: unknown) {
+  const failure = hzAttemptRpcFailure(operation, error);
+  if (operation === "attempt_confirm" && failure.operation === operation &&
+      error instanceof HistoryOperationError && error.category === "database_busy" &&
+      error.retryable && isConfirmOwnerBusy(error.operation))
+    return { ...failure, operation: error.operation };
+  return failure;
+}
+
 export async function attemptRpc(
-  handler: (r: Record<string, any>) => Promise<unknown>,
+  handler: (r: Record<string, any>, trace: ConfirmTrace) => Promise<unknown>,
   readRole?: AttemptReadRole,
 ) {
   const wire = new HistoryMessages(process.stdin, process.stdout);
@@ -56,9 +66,10 @@ export async function attemptRpc(
         });
         return;
       }
+      const trace: ConfirmTrace = { phase: "request" };
       try {
         // The role handler opens and closes its own DB client for every request.
-        const result = await handler(request);
+        const result = await handler(request, trace);
         const more =
           role !== undefined &&
           count < MAX_ATTEMPT_READ_MESSAGES &&
@@ -75,9 +86,13 @@ export async function attemptRpc(
           String(request.operation)
             .replace(/[^a-z_]/g, "")
             .slice(0, 20);
+        const pg = error as { code?: unknown; cause?: { code?: unknown } } | null;
         await wire.send({
           id: request.id,
-          error: hzAttemptRpcFailure(operation, error),
+          error: attemptWireFailure(operation, error),
+          ...(request.operation === "confirm" ? {
+            confirm: confirmDiagnostic(trace.phase, pg?.cause?.code ?? pg?.code),
+          } : {}),
         });
         return;
       }
