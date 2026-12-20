@@ -13485,6 +13485,7 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
     import re
     import runpy
     import subprocess
+    import time
     import uuid
 
     sql = obsolete_attempt_database
@@ -13707,24 +13708,50 @@ def fast_v2_two_host_peer(obsolete_attempt_database, monkeypatch, tmp_path):
         # transaction state, or any of the old-snapshot assertions.
         adopted = op["_adopt_fence"]
 
+        def adoption_activity(query):
+            query("SELECT pg_stat_clear_snapshot()")
+            return query("""SELECT a.pid::text||'|'||coalesce(a.backend_type,'')||'|'||
+                  coalesce(a.state,'')||'|'||coalesce(a.xact_start::text,'')||'|'||
+                  coalesce(a.backend_xid::text,'')||'|'||coalesce(a.backend_xmin::text,'')||'|'||
+                  coalesce(age(a.backend_xmin)::text,'')||'|'||age(f.publication_xid)::text||'|'||
+                  (a.backend_xid IS NOT NULL OR (a.backend_xmin IS NOT NULL
+                    AND age(a.backend_xmin)>=age(f.publication_xid)))::text
+                FROM pg_stat_activity a CROSS JOIN retired_fast_v2_scratch_fence f
+                WHERE a.datname=current_database() AND a.pid<>pg_backend_pid()
+                  AND (a.backend_type LIKE 'autovacuum%'
+                    OR a.backend_xid IS NOT NULL
+                    OR (a.backend_xmin IS NOT NULL AND age(a.backend_xmin)>=age(f.publication_xid)))
+                ORDER BY a.pid LIMIT 32""")
+
+        def wait_for_transient_autovacuum(query, role):
+            started = time.monotonic()
+            last = []
+            while True:
+                last = adoption_activity(query)
+                vacuum = [row for row in last
+                          if len(row.split('|')) == 9
+                          and row.split('|')[1].startswith('autovacuum')
+                          and row.split('|')[-1] == 'true']
+                if not vacuum or time.monotonic() - started >= 3:
+                    break
+                time.sleep(0.05)
+            waited = time.monotonic() - started
+            if waited >= 0.05:
+                print("fast-v2-adoption-autovacuum-wait " + json.dumps({
+                    "role": role, "resolved": not bool(vacuum),
+                    "waitedMs": round(waited * 1000),
+                    "remaining": vacuum,
+                }, sort_keys=True), flush=True)
+
         @contextlib.contextmanager
         def adoption_diagnostic(query, role, plan, ids):
+            wait_for_transient_autovacuum(query, role)
             try:
                 with adopted(query, role, plan, ids):
                     yield
             except BaseException:
                 try:
-                    query("SELECT pg_stat_clear_snapshot()")
-                    blockers = query("""SELECT a.pid::text||'|'||coalesce(a.backend_type,'')||'|'||
-                          coalesce(a.state,'')||'|'||coalesce(a.xact_start::text,'')||'|'||
-                          coalesce(a.backend_xid::text,'')||'|'||coalesce(a.backend_xmin::text,'')||'|'||
-                          coalesce(age(a.backend_xmin)::text,'')||'|'||age(f.publication_xid)::text
-                        FROM pg_stat_activity a CROSS JOIN retired_fast_v2_scratch_fence f
-                        WHERE a.datname=current_database() AND a.pid<>pg_backend_pid()
-                          AND (a.backend_type LIKE 'autovacuum%'
-                            OR a.backend_xid IS NOT NULL
-                            OR (a.backend_xmin IS NOT NULL AND age(a.backend_xmin)>=age(f.publication_xid)))
-                        ORDER BY a.pid LIMIT 32""")
+                    blockers = adoption_activity(query)
                     print("fast-v2-adoption-diagnostic " + json.dumps({
                         "role": role, "blockers": blockers,
                     }, sort_keys=True), flush=True)
