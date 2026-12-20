@@ -15855,7 +15855,11 @@ describe("persistent progressive polar cache", () => {
     await db.execute(
       sql`UPDATE result_classifications SET "updatedAt" = clock_timestamp() WHERE id = ${classification.id}`,
     );
-    await storeProgressivePolarFit(db, lease, request, response);
+    const model = await storeProgressivePolarFit(db, lease, request, response);
+    expect(await db.execute(sql`SELECT member.result_attempt_id, classification.state
+      FROM progressive_polar_model_evidence member JOIN result_classifications classification USING (result_attempt_id)
+      WHERE member.model_id=${model}`)).toEqual([{ result_attempt_id: evidence, state: "needs_urans" }]);
+    expect(response.estimate.contributors).toEqual([]);
     expect(await fixture.acquire()).toBeNull();
     await invalidateProgressiveFitPolicy(
       db,
@@ -15967,7 +15971,8 @@ describe("persistent progressive polar cache", () => {
     const oldLease = (await fixture.acquire())!;
     const oldRequest = fittingRequest(oldLease);
     const oldResponse = await fitUsingPython(oldRequest);
-    await fixture.record([await fixture.save(50)]);
+    const excluded = await fixture.save(50);
+    await fixture.record([excluded]);
     await expect(
       storeProgressivePolarFit(db, oldLease, oldRequest, oldResponse),
     ).rejects.toThrow("Obsolete or expired");
@@ -15975,14 +15980,108 @@ describe("persistent progressive polar cache", () => {
     const request = fittingRequest(lease);
     expect(request.observations[0].coefficients).toBeNull();
     const response = await fitUsingPython(request);
-    await storeProgressivePolarFit(db, lease, request, response);
+    const oldModel = await storeProgressivePolarFit(db, lease, request, response);
     expect(response.estimate.contributors).toEqual([]);
     expect(response.estimate.excluded).toHaveLength(1);
     const [work] = await db.execute(
       sql`SELECT state, model_id FROM progressive_polar_fit_work WHERE prediction_id = ${fixture.predictionId}`,
     );
     expect(work.state).toBe("ready");
-    expect(work.model_id).toBeTruthy();
+    expect(work.model_id).toBe(oldModel);
+
+    // Keep an actual NeuralFoil-only display model during a policy refresh.
+    // A second FAST angle arrives while that replacement is being calculated.
+    const policy = "isolated-refit-on-new-angle";
+    await invalidateProgressiveFitPolicy(db, policy);
+    const refreshing = (await fixture.acquire())!;
+    const [baseline] = await db.execute(sql`
+      SELECT w.id, w.attempts, a.token, a.owner, scope.angles, scope.recipes
+      FROM progressive_prediction_links link JOIN progressive_work w ON w.id=link.work_id
+      JOIN progressive_work_attempts a ON a.work_id=w.id AND a.outcome='complete'
+      JOIN progressive_generation_targets scope ON scope.target_id=w.target_id AND scope.generation_id=w.generation_id
+      WHERE link.prediction_id=${fixture.predictionId} AND w.generation_id=${fixture.leases[0].generationId} AND w.stage=1`);
+    const replay: ProgressiveLease = {
+      ...fixture.leases[0], stage: 1, id: String(baseline.id), attempts: Number(baseline.attempts),
+      owner: String(baseline.owner), token: String(baseline.token), angles: baseline.angles as number[],
+      recipes: baseline.recipes as ProgressiveLease["recipes"],
+    };
+    expect(replay.recipes.fast.publication).toBeUndefined();
+    const second = fixture.leases[1];
+    const added = await fixture.save(40, "rans", second.alpha);
+    const coefficients = { cl: 0.7, cd: 0.025, cm: -0.035 };
+    await db.update(resultAttempts).set({
+      ...coefficients, status: "done", source: "solved", methodKey: "openfoam.rans", validForPolar: true,
+      converged: true, stalled: false, unsteady: false, error: null, solvedAt: new Date(),
+      solverImplementationId: fixture.execution.revision.solverImplementationId,
+      evidencePayload: { ...coefficients, aoa_deg: second.alpha, solver_active_seconds: 40,
+        converged: true, unsteady: false, mesh_recovery_version: 3, failure_disposition: "none", error: null },
+    }).where(eq(resultAttempts.id, added));
+    await db.execute(sql`INSERT INTO result_classifications
+      (result_attempt_id, airfoil_id, simulation_preset_revision_id, aoa_deg, classifier_version, regime, state)
+      SELECT id, airfoil_id, simulation_preset_revision_id, aoa_deg, 'isolated-progressive-test', regime, 'accepted'
+      FROM result_attempts WHERE id=${added}`);
+    const pointer = async (connection: DB) => (await connection.execute(sql`SELECT state, model_id,
+      policy_refresh_model_id, source_version FROM progressive_polar_fit_work WHERE prediction_id=${fixture.predictionId}`))[0];
+    const peer = createClient({ url: targetUrl.toString(), max: 1 });
+    try {
+      await db.transaction(async transaction => {
+        expect(await recordProgressiveCfdEvidence(transaction as unknown as DB, {
+          simJobId: fixture.composed.jobId, engineJobId: fixture.engineJobId, resultAttemptIds: [added],
+        })).toMatchObject({ linked: 1 });
+        await peer.db.transaction(async other => {
+          const connection = other as unknown as DB;
+          await connection.execute(sql`SET LOCAL lock_timeout='2s'`);
+          expect(await storeNeuralFoilPrediction(connection, replay, lease.source.prediction)).toBe(fixture.predictionId);
+          await invalidateProgressiveFitPolicy(connection, policy);
+          expect(await pointer(connection)).toMatchObject({
+            state: "leased", policy_refresh_model_id: oldModel, source_version: refreshing.sourceVersion,
+          });
+        });
+      });
+    } finally { await peer.sql.end(); }
+    const pending = { state: "pending", model_id: null, policy_refresh_model_id: null };
+    expect(await pointer(db)).toMatchObject(pending);
+    expect(await failProgressivePolarFit(db, refreshing, "superseded policy lease")).toBe(false);
+
+    // Reproduce a legacy pointer with its original, still-valid geometry
+    // proof. Neither a policy change nor exact redelivery may reuse it.
+    const restorePointer = async () => {
+      expect(await db.execute(sql`UPDATE progressive_polar_fit_work
+        SET state='ready', model_id=${oldModel} WHERE prediction_id=${fixture.predictionId} AND state='pending'
+        RETURNING prediction_id`)).toHaveLength(1);
+    };
+    await restorePointer();
+    await invalidateProgressiveFitPolicy(db, policy);
+    expect(await pointer(db)).toMatchObject(pending);
+    await restorePointer();
+    await expect(storeProgressivePolarFit(db, lease, request, response)).rejects.toThrow("obsolete CFD membership");
+    expect(await pointer(db)).toMatchObject(pending);
+
+    const fresh = (await fixture.acquire())!;
+    expect(fresh.source.signature).not.toBe(lease.source.signature);
+    expect(fresh.source.prediction).toEqual(lease.source.prediction);
+    const next = buildProgressiveFitRequest(fresh);
+    const fitted = await fitUsingPython(next);
+    const model = await storeProgressivePolarFit(db, fresh, next, fitted);
+    expect(fitted.estimate.contributors.map(item => item.attempt_id)).toEqual([added]);
+    expect(fitted.estimate.excluded).toHaveLength(1);
+    const members = await db.execute(sql`SELECT result_attempt_id FROM progressive_polar_model_evidence
+      WHERE model_id=${model} ORDER BY result_attempt_id`);
+    expect(members.map(item => item.result_attempt_id)).toEqual([excluded, added].sort());
+    const curve = (await publicProgressivePolars(db, originalId, replay.revisionId))
+      .find(row => row.targetId === replay.targetId)!;
+    expect(curve.modelId).toBe(model);
+    expect(curve.explanation.sourceSignature).toBe(fresh.source.signature);
+    expect(curve.explanation.contributors).toMatchObject([{ attemptId: added, alpha: second.alpha }]);
+    const combined = curve.curves.find(row => row.method === "composite")!;
+    expect(combined.samples.map(row => row.alpha)).toEqual(replay.angles);
+    expect(combined.samples.map(row => [row.cl, row.cd, row.cm])).not.toEqual(lease.source.prediction.coefficients);
+    const ready = await pointer(db);
+    await fixture.record([excluded, added]);
+    await storeNeuralFoilPrediction(db, replay, fresh.source.prediction);
+    await invalidateProgressiveFitPolicy(db, next.policy.policy_id);
+    expect(await pointer(db)).toEqual(ready);
+    expect(await fixture.acquire()).toBeNull();
   }, 120_000);
 
   it("invalidates selected models on receipt removal and does not suppress deletion of raw attempts", async () => {

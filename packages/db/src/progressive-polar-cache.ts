@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hasAmbiguousRansForceGeneration } from "@aerodb/core";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type {
   ProgressiveCoefficientVector,
   ProgressivePolarFitRequest,
@@ -384,6 +384,37 @@ export async function readHistoricalProgressiveFit(
   return { request, response, sourceSignature };
 }
 
+/** Independent of the request builder and the cached geometry proof. Repeating
+ * the same source filter at claim and commit cannot detect a dropped receipt.
+ * Include excluded attempts. A reuse refers to its original receipt. Both
+ * sides are unique on the key pair. One extra row makes overflow fail closed. */
+function exactFitMembership(predictionId: SQL, modelId: SQL): SQL<boolean> {
+  return sql<boolean>`(
+    WITH expected AS (
+      SELECT receipt.attempt_token, receipt.result_attempt_id
+      FROM neuralfoil_predictions prior
+      JOIN progressive_generation_targets scope ON scope.target_id=prior.target_id
+      JOIN progressive_generations generation ON generation.id=scope.generation_id
+        AND generation.epoch_id=prior.epoch_id AND NOT generation.benchmark_only
+      JOIN progressive_work source_work ON source_work.generation_id=scope.generation_id
+        AND source_work.target_id=scope.target_id
+      JOIN progressive_cfd_units unit ON unit.work_id=source_work.id
+      JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+      JOIN progressive_cfd_evidence receipt ON receipt.attempt_token=attempt.token
+      WHERE prior.id=${predictionId}
+        AND (source_work.stage<>2 OR scope.recipes->'fast'->>'publication' IS DISTINCT FROM ${PROGRESSIVE_BENCHMARK_PUBLICATION})
+      LIMIT 257
+    ), recorded AS (
+      SELECT attempt_token, result_attempt_id FROM progressive_polar_model_evidence
+      WHERE model_id=${modelId} LIMIT 257
+    )
+    SELECT count(*) <= 256
+      AND count(expected.attempt_token) = count(*)
+      AND count(recorded.attempt_token) = count(*)
+    FROM expected FULL JOIN recorded USING (attempt_token, result_attempt_id)
+  )`;
+}
+
 export async function invalidateProgressiveFitPolicy(
   db: DB,
   policyId: string,
@@ -391,11 +422,17 @@ export async function invalidateProgressiveFitPolicy(
 ): Promise<number> {
   if (!policyId.trim())
     throw new Error("A fit policy must have a stable identity");
+  // Only test a model that would actually be retained for display. Ordinary
+  // startup (preserveCurrent=false) and the idle claim path do no such scan.
+  const fallback = options.preserveCurrent === false
+    ? sql`(NULL, NULL)`
+    : sql`(SELECT model.id, ${policyId}::text
+        WHERE verification.source_geometry_compatible AND model.prediction_id=prediction.id
+          AND ${exactFitMembership(sql`prediction.id`, sql`model.id`)})`;
   const updated = await db.execute(sql`
     UPDATE progressive_polar_fit_work work SET source_version = work.source_version + 1,
       state = 'pending', lease_token = NULL, lease_owner = NULL, lease_until = NULL,
-      policy_refresh_model_id = CASE WHEN ${options.preserveCurrent ?? true} AND verification.source_geometry_compatible THEN model.id ELSE NULL END,
-      policy_refresh_policy_id = CASE WHEN ${options.preserveCurrent ?? true} AND verification.source_geometry_compatible THEN ${policyId} ELSE NULL END,
+      (policy_refresh_model_id, policy_refresh_policy_id) = ${fallback},
       model_id = NULL,
       attempts = 0, error = NULL, updated_at = clock_timestamp()
     FROM progressive_polar_models model
@@ -1023,7 +1060,8 @@ export async function storeProgressivePolarFit(
     request,
     response,
   });
-  return db.transaction(async (transaction) => {
+  const membership = exactFitMembership(sql`${lease.predictionId}`, sql`${id}`);
+  const stored = await db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
     const [epoch] = await connection.execute(
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
@@ -1033,7 +1071,19 @@ export async function storeProgressivePolarFit(
     const [work] = await connection.execute(sql`
       SELECT *, lease_until > clock_timestamp() AS lease_live FROM progressive_polar_fit_work WHERE prediction_id = ${lease.predictionId} FOR UPDATE
     `);
-    if (work?.state === "ready" && work.model_id === id) return id;
+    if (work?.state === "ready" && work.model_id === id) {
+      const [proof] = await connection.execute(sql`SELECT ${membership} AS complete`);
+      if (proof.complete === true) return id;
+      // Old writers could omit ordinary FAST rows whose publication flag
+      // was absent. Retire only this locked pointer, preserving its history.
+      await connection.execute(sql`
+        UPDATE progressive_polar_fit_work SET state='pending', source_version=source_version+1,
+          model_id=NULL, policy_refresh_model_id=NULL, policy_refresh_policy_id=NULL,
+          lease_token=NULL, lease_owner=NULL, lease_until=NULL, attempts=0, error=NULL, updated_at=clock_timestamp()
+        WHERE prediction_id=${lease.predictionId} AND model_id=${id} AND state='ready'
+      `);
+      return null;
+    }
     if (
       !work ||
       work.state !== "leased" ||
@@ -1093,14 +1143,21 @@ export async function storeProgressivePolarFit(
         VALUES (${id}, ${evidence.attemptToken}, ${evidence.resultAttemptId}) ON CONFLICT DO NOTHING
       `);
     }
-    await connection.execute(sql`
+    const [published] = await connection.execute(sql`
       UPDATE progressive_polar_fit_work SET state = 'ready', model_id = ${id},
         policy_refresh_model_id = NULL, policy_refresh_policy_id = NULL, error = NULL,
         lease_token = NULL, lease_owner = NULL, lease_until = NULL, updated_at = clock_timestamp()
-      WHERE prediction_id = ${lease.predictionId}
+      WHERE prediction_id = ${lease.predictionId} AND ${membership}
+      RETURNING prediction_id
     `);
+    if (!published)
+      throw new Error("Fitted polar membership differs from current CFD receipts");
     return id;
   });
+  // Report the replay failure after committing the withdrawal.
+  if (!stored)
+    throw new Error("Requeued a fitted polar with obsolete CFD membership");
+  return stored;
 }
 
 export async function failProgressivePolarFit(
