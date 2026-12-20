@@ -578,6 +578,10 @@ def _restored_extra(entry, path, st, copies):
     return _matches_archived_bytes(entry.path, st, identities)
 
 
+def _file_identity(device, st, link):
+    return device, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, link
+
+
 def _entries(root, *, detached=False, copies=None, content=False, snapshot=None):
     """Pin each inode. Directory times change during the removal of its children."""
     required_files = (copies or {}).get("requiredFiles", {})
@@ -594,21 +598,27 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                 _matches_archived_bytes(candidate, st, identities),
                 "required archived diagnostic changed")
     device = root.lstat().st_dev
-    stack = [(root, "")]
+    stack = [(root, "", snapshot)]
     fingerprints = set()
     files = 0
     allocated = 0
     while stack:
-        directory, prefix = stack.pop()
+        directory, prefix, members = stack.pop()
         with os.scandir(directory) as children:
             for child in children:
                 path = prefix + child.name
                 st = child.stat(follow_symlinks=False)
                 require(st.st_dev == device, "foreign mount in working tree")
                 key = [path, st.st_dev, st.st_ino, st.st_mode]
+                if members is not None:
+                    require(child.name not in members, "duplicate retirement entry")
                 if stat.S_ISDIR(st.st_mode):
-                    stack.append((Path(child.path), path + "/"))
+                    nested = {} if members is not None else None
+                    if members is not None:
+                        members[child.name] = (device, st.st_ino, st.st_mode, nested)
+                    stack.append((Path(child.path), path + "/", nested))
                 else:
+                    link = None
                     require(st.st_nlink == 1, "another execution shares a file")
                     if stat.S_ISLNK(st.st_mode):
                         # The ordinary replay has already authenticated both kinds of link.
@@ -617,7 +627,8 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                         if not detached:
                             target = Path(child.path).resolve(strict=True)
                             require(target.is_relative_to(root) and target.is_dir(), "external solver link")
-                        key.append(os.readlink(child.path))
+                        link = os.readlink(child.path)
+                        key.append(link)
                     else:
                         require(stat.S_ISREG(st.st_mode), "unexpected special file")
                         if not detached and copies is not None and "legacyFiles" in copies:
@@ -631,9 +642,9 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                                     _restored_extra(child, path, st, copies),
                                     "unidentified job output")
                     key.extend([st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+                    if members is not None:
+                        members[child.name] = _file_identity(device, st, link)
                     if content and stat.S_ISREG(st.st_mode):
-                        if snapshot is not None:
-                            snapshot.add(hashlib.sha256(_encode(key)).digest())
                         with os.fdopen(os.open(child.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
                             held = os.fstat(stream.fileno())
                             require(os.path.samestat(held, st) and held.st_size == st.st_size, "sealed file changed")
@@ -647,10 +658,54 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                 require(len(fingerprints) < _MAX_ENTRIES, "working tree exceeds retirement limit")
                 fingerprint = hashlib.sha256(_encode(key)).digest()
                 fingerprints.add(fingerprint)
-                if snapshot is not None and not (content and stat.S_ISREG(st.st_mode)):
-                    snapshot.add(fingerprint)
                 allocated += st.st_blocks * 512
     return fingerprints, files, allocated + root.lstat().st_blocks * 512
+
+
+def _verify_inventory(root, owner, snapshot, files, allocated):
+    """Consume the exact preflight stat keys once, inside the SQL fence.
+
+    The directory maps retain one basename per entry (bounded by _MAX_ENTRIES)
+    and encode the full path by ancestry. No second inventory, JSON, content
+    reads or journal hashes here. _finish still verifies the sealed records.
+    """
+    changed = "working files changed while waiting for retirement"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def visit(parent, name, members, expected):
+        nonlocal files, allocated
+        fd = os.open(name, flags, dir_fd=parent)
+        try:
+            held = os.fstat(fd)
+            if expected is None:
+                require([str(held.st_dev), str(held.st_ino)] == owner["job"], changed)
+            else:
+                require((held.st_dev, held.st_ino, held.st_mode) == expected[:3], changed)
+            allocated -= held.st_blocks * 512
+            with os.scandir(fd) as children:
+                for child in children:
+                    pin = members.pop(child.name, None)
+                    require(pin is not None, changed)
+                    if stat.S_ISDIR(pin[2]):
+                        visit(fd, child.name, pin[3], pin)
+                        continue
+                    st = child.stat(follow_symlinks=False)
+                    require(st.st_nlink == 1, "another execution shares a file")
+                    link = os.readlink(child.name, dir_fd=fd) if stat.S_ISLNK(st.st_mode) else None
+                    require(_file_identity(st.st_dev, st, link) == pin, changed)
+                    allocated -= st.st_blocks * 512
+                    files -= 1
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(not members and os.path.samestat(held, current) and
+                    held.st_ctime_ns == current.st_ctime_ns, changed)
+        finally:
+            os.close(fd)
+
+    try:
+        visit(None, root, snapshot, None)
+    except RecursionError:
+        raise JobRetentionRefused("retirement directory nesting exceeds native traversal limit") from None
+    require(files == 0 and allocated == 0, changed)
 
 
 def _seal(job, owner, ordinary, fence, files, allocated, records, *, content=False):
@@ -826,11 +881,12 @@ def retire(volume, packet, *, gate=None):
         with named_owner(root, owner, True), _lock(root / ".publication.lock"):
             copies = _scientific(root, packet)
             content = bool(copies and copies.get("vtkContentSealed"))
-            snapshot = set() if gate else None
+            snapshot = {} if gate and action == "apply" else None
             records, files, size = _entries(root, copies=copies, content=content, snapshot=snapshot)
             if copies and "mediaAuthority" in copies:
                 records.add(copies["mediaAuthority"])
             result, body = _seal(job, owner, authority, fence, files, size, records, content=content)
+            del records
             require(inode(root) == owner["job"] and inode(root / ".execute.lock") == owner["lock"] and
                     inode(root.parent) == owner["jobs"] and _fence(submission, job, allowed) == fence,
                     "retirement owner changed")
@@ -847,9 +903,9 @@ def retire(volume, packet, *, gate=None):
                     # database locks. _finish repeats the full sealed proof.
                     require(inode(root) == owner["job"] and inode(root.parent) == owner["jobs"]
                             and inode(root / ".execute.lock") == owner["lock"]
-                            and _fence(submission, job, allowed) == fence
-                            and _entries(root, detached=True) == (snapshot, files, size),
+                            and _fence(submission, job, allowed) == fence,
                             "working files changed while waiting for retirement")
+                    _verify_inventory(root, owner, snapshot, files, size)
                     if published:
                         _read_journal(journal, plan, job, owner, authority, fence)
                     confirm()
