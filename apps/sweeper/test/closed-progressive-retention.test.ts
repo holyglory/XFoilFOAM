@@ -702,20 +702,48 @@ it("migrates 0268 fresh and copied schemas twice and selects ready first attempt
     const ready=(await db.execute(query)).map(row=>String(row.id));
     const expected=(await db.execute(sql`SELECT md5('first-attempt:30061')::uuid AS id`))[0]!.id;
     expect(ready).toEqual([expected]);
-    const [explain]=await db.execute(sql`EXPLAIN (ANALYZE,BUFFERS,VERBOSE,FORMAT JSON) ${query}`);
-    const report=explain!["QUERY PLAN"] as unknown as {Plan:Record<string,unknown>;"Execution Time":number;"Planning Time":number}[];
-    const nodes:Record<string,unknown>[]=[];
-    const visit=(node:Record<string,unknown>)=>{nodes.push(node);for(const child of (node.Plans??[]) as Record<string,unknown>[])visit(child);};
-    visit(report[0]!.Plan);
-    expect(nodes.some(node=>node["Index Name"]==="sim_jobs_closed_progressive_first_attempt_idx")).toBe(true);
-    expect(nodes.some(node=>node["Index Name"]==="progressive_worker_archive_reclaims_completed_owner_idx")).toBe(true);
-    expect(nodes.some(node=>node["Node Type"]==="Sort" || node["Node Type"]==="Seq Scan")).toBe(false);
-    expect(nodes.map(node=>String(node.Filter??"")).join(" ")).not.toMatch(/request_payload|strip_report/);
-    expect(Number(report[0]!.Plan["Actual Rows"])).toBe(1);
-    console.info("R75 first-attempt plan",JSON.stringify({owners:30061,held:28012,unready:2048,logicalRequestBytes:32768,
-      executionMs:report[0]!["Execution Time"],planningMs:report[0]!["Planning Time"],
-      sharedHits:report[0]!.Plan["Shared Hit Blocks"],sharedReads:report[0]!.Plan["Shared Read Blocks"],
-      localHits:report[0]!.Plan["Local Hit Blocks"],localReads:report[0]!.Plan["Local Read Blocks"]}));
+    const checkPlan = async (label: string, selection: typeof query, count: number) => {
+      const [explain]=await db.execute(sql`EXPLAIN (ANALYZE,BUFFERS,VERBOSE,FORMAT JSON) ${selection}`);
+      const report=explain!["QUERY PLAN"] as unknown as {Plan:Record<string,unknown>;"Execution Time":number;"Planning Time":number}[];
+      const nodes:Record<string,unknown>[]=[];
+      const visit=(node:Record<string,unknown>)=>{nodes.push(node);for(const child of (node.Plans??[]) as Record<string,unknown>[])visit(child);};
+      visit(report[0]!.Plan);
+      const jobs=nodes.find(node=>node["Index Name"]==="sim_jobs_closed_progressive_first_attempt_idx");
+      expect(jobs).toBeDefined();
+      expect(Number(jobs!["Actual Rows"])).toBeLessThanOrEqual(4096);
+      expect(nodes.some(node=>node["Index Name"]==="progressive_worker_archive_reclaims_completed_owner_idx")).toBe(true);
+      expect(nodes.some(node=>node["Node Type"]==="Sort" || node["Node Type"]==="Seq Scan")).toBe(false);
+      expect(nodes.map(node=>String(node.Filter??"")).join(" ")).not.toMatch(/request_payload|strip_report/);
+      expect(Number(report[0]!.Plan["Actual Rows"])).toBe(count);
+      console.info("Closed first-attempt plan",JSON.stringify({label,owners:30061,unready:2048,logicalRequestBytes:32768,
+        scanned:jobs!["Actual Rows"],selected:count,executionMs:report[0]!["Execution Time"],planningMs:report[0]!["Planning Time"],
+        sharedHits:report[0]!.Plan["Shared Hit Blocks"],sharedReads:report[0]!.Plan["Shared Read Blocks"],
+        localHits:report[0]!.Plan["Local Hit Blocks"],localReads:report[0]!.Plan["Local Read Blocks"]}));
+    };
+    await checkPlan("single behind 2048 exclusions",query,1);
+    // Both ends can contain a mix of NULL and unrelated reports. Oldest
+    // and newest ties use the same UUID index key in opposite directions.
+    await db.execute(sql`UPDATE sim_jobs j SET strip_report=CASE WHEN n%2=0 THEN '{"other":true}'::jsonb END,
+      "ingestedAt"=${clock.toISOString()}::timestamptz-interval '42 hours'+(n/2)*interval '1 minute'
+      FROM generate_series(1,623) n WHERE j.id=md5('first-attempt:'||n)::uuid`);
+    await db.execute(sql`ANALYZE sim_jobs`);
+    const eligible=await db.execute(sql`SELECT id FROM sim_jobs WHERE "ingestedAt"<=${clock.toISOString()}::timestamptz-interval '121 minutes'
+      AND (strip_report IS NULL OR strip_report ? 'other') ORDER BY "ingestedAt",id`);
+    expect(eligible).toHaveLength(624);
+    await checkPlan("single on mixed backlog",query,1);
+    for (const end of ["oldest","newest"] as const) {
+      const slice=closedProgressiveFirstAttemptQuery(clock,30*60_000,end,4);
+      expect((await db.execute(slice)).map(r=>r.id)).toEqual(
+        (end==="oldest" ? eligible.slice(0,4) : eligible.slice(-4).reverse()).map(r=>r.id));
+      await checkPlan(end,slice,4);
+    }
+    // A long prefix of excluded jobs must stop the walk even if more
+    // eligible owners exist beyond the window. UUID backfill remains intact.
+    await db.execute(sql`UPDATE sim_jobs j SET strip_report=NULL,ingest_lease_token=j.id,
+      ingest_lease_expires_at=clock_timestamp()+interval '1 hour'
+      FROM generate_series(624,4720) n WHERE j.id=md5('first-attempt:'||n)::uuid`);
+    await db.execute(sql`ANALYZE sim_jobs`);
+    await checkPlan("oldest bounded behind 4097 leases",closedProgressiveFirstAttemptQuery(clock,30*60_000,"oldest",4),0);
   });
 },60000);
 
@@ -1376,18 +1404,23 @@ esac
     const fresh = (n:number) => "00000000-0000-4000-9000-"+String(n).padStart(12,"0");
     const rollbackJob=fresh(1),freshGood=fresh(2),freshBad=fresh(3);
     const freshObjects = new Map<string,{attempt:string;upload:string}>();
-    for (const [id,minutes] of [[rollbackJob,110],[freshGood,100],[freshBad,120]] as const) {
-      const archive=generate(id,id===freshBad?"bad-member":"good") as ProgressiveEvidenceCustodyReceipt["remote"];
+    const seedFresh = async (id:string, minutes:number, kind:"good"|"bad-member"|"protected") => {
+      const archive=kind==="protected" ? undefined : generate(id,kind) as ProgressiveEvidenceCustodyReceipt["remote"];
       const [point]=await fixture(connection.db,id,1,{remote:archive,base:upstream});
-      assignments.set(id,point!.assignment!.contentSignature);generate(id,"bind",point!.signed);
+      assignments.set(id,point!.assignment!.contentSignature);
       freshObjects.set(id,point!);
-      original.set(point!.upload,{path:join(volume,id+".tar.zst"),remote:archive,hits:0,failPost:false});
+      if (archive) {
+        generate(id,"bind",point!.signed);
+        original.set(point!.upload,{path:join(volume,id+".tar.zst"),remote:archive,hits:0,failPost:false});
+      } else protectedJobs.add(id);
       await connection.db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state=${id===freshGood?"completed":"failed"},
         "finishedAt"=${new Date(clock.getTime()-(minutes+10)*60_000).toISOString()}::timestamptz,
         "ingestedAt"=${new Date(clock.getTime()-minutes*60_000).toISOString()}::timestamptz WHERE id=${id}::uuid`);
       await connection.db.execute(sql`UPDATE result_attempts SET regime='urans',status='failed',valid_for_polar=false,aoa_deg=0,
         converged=false,cl=0.43,cd=0.018,cm=-0.03,evidence_payload='{"force_history":{"t":[0.01,0.02],"cl":[0.42,0.43],"cd":[0.02,0.018]}}'::jsonb WHERE id=${point!.attempt}::uuid`);
-    }
+    };
+    for (const [id,minutes] of [[rollbackJob,110],[freshGood,100],[freshBad,120]] as const)
+      await seedFresh(id,minutes,id===freshBad?"bad-member":"good");
     const unready:string[]=[];
     for (let n=0;n<12;n++) {
       const id=fresh(100+n);unready.push(id);
@@ -1406,7 +1439,9 @@ esac
     const freshScience=()=>connection.db.execute(sql`SELECT id,result_id,status,valid_for_polar,cl,cd,cm,evidence_payload::text AS original
       FROM result_attempts WHERE sim_job_id IN (${rollbackJob}::uuid,${freshGood}::uuid,${freshBad}::uuid) ORDER BY id`);
     const beforeFresh=await freshScience();
+    const singleStart=performance.now();
     await tick(9,1);
+    const singleMs=performance.now()-singleStart;
     expect(await turn()).toEqual({cursor:owned(8),fresh:false});
     expect(original.get(freshObjects.get(freshGood)!.upload)?.hits).toBe(2);
     expect(existsSync(sourceFile(freshGood))).toBe(false);
@@ -1442,6 +1477,70 @@ esac
       strip_report#>>'{closedProgressiveFiles,automaticVerification,state}' AS verified FROM sim_jobs WHERE id=${rollbackJob}::uuid`))[0])
       .toEqual({complete:"true",verified:"verified"});
     expect(await freshScience()).toEqual(beforeFresh);
+
+    // R76: heavy native reads, a corrupt archive and protected owners share
+    // one bounded first turn. Existing leased, too-young and unreclaimed
+    // jobs still cannot enter, even with a NULL report and capacity to spare.
+    const batch=(n:number)=>fresh(200+n);
+    for (let n=0;n<12;n++)
+      await seedFresh(batch(n),600-n,n===0 || n===4 || n===10 ? "good" : n===11 ? "bad-member" : "protected");
+    const skipToEnd=async()=>connection.db.execute(sql`UPDATE sweeper_state
+      SET closed_progressive_retention_after_id=${oldHub}::uuid WHERE id=1`);
+    await skipToEnd();
+    const observed=()=>[...ownerProbes.keys()].filter(id=>id>=batch(0) && id<=batch(12));
+    const pageStart=performance.now();
+    await tick(14.25,64);
+    const pageMs=performance.now()-pageStart;
+    expect(await turn()).toEqual({cursor:oldHub,fresh:false});
+    expect(observed()).toEqual([0,11,1,10,2,9,3,8].map(batch));
+    const firstResults=await connection.db.execute(sql`SELECT id,strip_report#>>'{closedProgressiveFiles,complete}' AS done,
+      strip_report#>>'{closedProgressiveScan,reason}' AS hold,strip_report IS NULL AS untouched FROM sim_jobs
+      WHERE id BETWEEN ${batch(0)}::uuid AND ${batch(11)}::uuid ORDER BY id`);
+    for (const n of [0,10]) {
+      expect(firstResults[n]!.done).toBe("true");
+      expect(original.get(freshObjects.get(batch(n))!.upload)?.hits).toBe(2);
+      expect(existsSync(sourceFile(batch(n)))).toBe(false);
+    }
+    expect(firstResults[11]!.hold).toBe("archive-restore");
+    expect(firstResults.filter(row=>row.hold==="historical-raw-owner")).toHaveLength(5);
+    expect(firstResults.filter(row=>row.untouched).map(row=>row.id)).toEqual([4,5,6,7].map(batch));
+    expect(existsSync(sourceFile(batch(11)))).toBe(true);
+    expect((await connection.db.execute(sql`SELECT count(*)::int AS n FROM sim_jobs WHERE id IN
+      (${sql.join(unready.map(id=>sql`${id}::uuid`),sql`,`)}) AND strip_report IS NOT NULL`))[0]).toEqual({n:0});
+    console.info("Closed first-attempt turns",JSON.stringify({singleMs,pageMs,singleOwners:1,pageOwners:observed().length,
+      pageVerified:2,pageHeld:6}));
+
+    const {RetentionFiles} = await import("../src/retention-files");
+    const sweep=(limit:number,windowMs?:number)=>stripClosedProgressiveJobs(connection.db,
+      new RetentionFiles(volume,AbortSignal.timeout(120_000)),clock,1,limit,10_000,undefined,undefined,client.sql,windowMs);
+    await connection.sql.end();connection=open();resetRetentionMemory();
+    expect(await sweep(64)).toBe(0);
+    expect(await turn()).toEqual({cursor:null,fresh:true});
+    // An exhausted additional-start window cannot interrupt the oldest
+    // owner's native operation, post-read or the next durable UUID turn.
+    expect(await sweep(3,0)).toBe(1);
+    expect(observed().slice(8)).toEqual([batch(4)]);
+    expect(original.get(freshObjects.get(batch(4))!.upload)?.hits).toBe(2);
+    expect(await turn()).toEqual({cursor:null,fresh:false});
+    await skipToEnd();
+    expect(await sweep(64)).toBe(0);
+    // During the oldest proof another owner defers both newest jobs. One
+    // stays leased and one is free. Neither stale copy can spend the hold.
+    await seedFresh(batch(12),588,"protected");
+    await connection.db.execute(sql.raw(`CREATE FUNCTION defer_next_first_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN UPDATE sim_jobs SET strip_report='{"closedProgressiveScan":{"reason":"other","retryAfter":"2099-01-01","progressFiles":3}}'
+        WHERE id IN ('${batch(7)}'::uuid,'${batch(12)}'::uuid); RETURN NEW; END $$`));
+    await connection.db.execute(sql.raw(`CREATE TRIGGER defer_other AFTER UPDATE OF strip_report ON sim_jobs
+      FOR EACH ROW WHEN (NEW.id='${batch(5)}'::uuid) EXECUTE FUNCTION defer_next_first_attempt()`));
+    const peer=open();
+    try {
+      expect(await withClosedWorkerRetentionLease(peer.sql,batch(12),AbortSignal.timeout(30_000),()=>sweep(6))).toBe(0);
+    } finally { await peer.sql.end(); }
+    expect(observed().slice(9)).toEqual([batch(5),batch(6)]);
+    expect(await connection.db.execute(sql`SELECT strip_report#>>'{closedProgressiveScan,reason}' AS reason,
+      strip_report#>>'{closedProgressiveScan,progressFiles}' AS progress FROM sim_jobs
+      WHERE id IN (${batch(7)}::uuid,${batch(12)}::uuid)`)).toEqual(Array(2).fill({reason:"other",progress:"3"}));
+    expect(ownerProbes.get(batch(6))).toBe(1);
     expect(engine.deleteJob).not.toHaveBeenCalled();expect(engine.stripJob).not.toHaveBeenCalled();
     expect(captureErrors.mock.calls.flat().map(String).filter(v=>v.includes("Failed query")||v.includes("strip reaper failed"))).toEqual([]);
   } finally {
