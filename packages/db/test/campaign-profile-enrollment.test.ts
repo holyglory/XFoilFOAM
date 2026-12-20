@@ -4518,6 +4518,78 @@ describe("progressive durable stage transitions", () => {
     });
   }, 120_000);
 
+  it("reconciles a stranded terminal retry before normal admission under a competing campaign lock", async () => {
+    const fixture = await fitFixture(3, false, [0], 1);
+    const lease = fixture.leases[0]!;
+    const failure = "terminal execution has no measured case evidence";
+    await acknowledgeProgressiveCfdExecutionStop(db, {
+      simJobId: fixture.composed.jobId,
+      proof: executionStopProof(fixture.engineJobId),
+    });
+    // Leave the exact stranded shape: current generation/work, leased unit,
+    // running attempt, persisted stop, terminal job, and an old job timestamp.
+    await db.execute(sql`UPDATE sim_jobs SET status='failed',engine_state='failed',
+      "updatedAt"=clock_timestamp()-interval '20 minutes'
+      WHERE id=${fixture.composed.jobId}::uuid`);
+
+    const owner = createClient({ url: targetUrl.toString(), max: 1 });
+    const signal = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((ready) => { resolve = ready; });
+      return { promise, resolve };
+    };
+    const campaignLocked = signal();
+    const releaseCampaign = signal();
+    const holding = owner.db.transaction(async (transaction) => {
+      await transaction.execute(sql`SELECT id FROM sim_campaigns
+        WHERE id=${fixture.campaignId}::uuid FOR UPDATE`);
+      campaignLocked.resolve();
+      await releaseCampaign.promise;
+    });
+    let recovery: Promise<unknown> | undefined;
+    try {
+      await campaignLocked.promise;
+      recovery = db.transaction(async (transaction) => {
+        const connection = transaction as unknown as DB;
+        // The competing campaign lock must skip the stranded CTE. No stranded
+        // mutation means the later candidate page also has no transition.
+        expect(await recoverTerminalProgressiveNoEvidenceGaps(connection)).toBe(0);
+        expect(await connection.execute(sql`SELECT unit.state,attempt.outcome
+          FROM progressive_cfd_units unit
+          JOIN progressive_cfd_attempts attempt ON attempt.token=unit.lease_token
+          WHERE unit.id=${lease.id}::uuid`)).toEqual([
+          { state: "leased", outcome: "running" },
+        ]);
+      });
+      await recovery;
+      expect(await db.execute(sql`SELECT unit.state,attempt.outcome
+        FROM progressive_cfd_units unit
+        JOIN progressive_cfd_attempts attempt ON attempt.token=unit.lease_token
+        WHERE unit.id=${lease.id}::uuid`)).toEqual([
+        { state: "leased", outcome: "running" },
+      ]);
+
+      releaseCampaign.resolve();
+      await holding;
+      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(1);
+      expect(await db.execute(sql`SELECT unit.state,unit.error,attempt.outcome,attempt.error AS attempt_error
+        FROM progressive_cfd_units unit
+        JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+        WHERE unit.id=${lease.id}::uuid`)).toEqual([
+        {
+          state: "pending",
+          error: "Retrying after terminal execution without measurable case evidence",
+          outcome: "failed",
+          attempt_error: failure,
+        },
+      ]);
+    } finally {
+      releaseCampaign.resolve();
+      await Promise.allSettled([recovery, holding]);
+      await owner.sql.end();
+    }
+  }, 120_000);
+
   it("reopens one bounded stale-HZ retry at the attempt ceiling", async () => {
     const fixture = await fitFixture(2, false, [0]);
     const lease = fixture.leases[0];
@@ -11666,6 +11738,118 @@ describe("bounded progressive numerical recovery", () => {
     },
     120_000,
   );
+
+  it("keeps late precise rhoPimple recovery SKIP LOCKED across campaign and unit owners", async () => {
+    const failure = "terminal execution has no measured case evidence";
+    const eligible = [
+      await fitFixture(3, false, [0], 1),
+      await fitFixture(3, false, [0], 1),
+    ];
+    const nonCandidate = await fitFixture(3, false, [1], 1);
+    const emptyCampaign = await campaign("active", [166.1963], [2]);
+    for (const fixture of eligible) {
+      await acknowledgeProgressiveCfdExecutionStop(db, {
+        simJobId: fixture.composed.jobId,
+        proof: executionStopProof(fixture.engineJobId),
+      });
+      await db.execute(sql`UPDATE sim_jobs SET status='ingesting',engine_state='completed',
+        "updatedAt"=clock_timestamp()-interval '20 minutes'
+        WHERE id=${fixture.composed.jobId}::uuid`);
+      await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='failed',error=${failure},
+        finished_at=clock_timestamp() WHERE sim_job_id=${fixture.composed.jobId}::uuid`);
+      await db.execute(sql`UPDATE progressive_cfd_units SET state='gap',error=${failure},
+        lease_token=NULL,lease_owner=NULL,lease_until=NULL
+        WHERE id=${fixture.leases[0].id}::uuid`);
+      await db.execute(sql`UPDATE progressive_work SET state='gap',error=${failure}
+        WHERE id=${fixture.leases[0].workId}::uuid`);
+      expect(await db.execute(sql`SELECT state,error FROM progressive_cfd_units
+        WHERE id=${fixture.leases[0].id}::uuid`)).toEqual([
+        { state: "gap", error: failure },
+      ]);
+    }
+
+    const unitOwner = createClient({ url: targetUrl.toString(), max: 1 });
+    const contender = createClient({ url: targetUrl.toString(), max: 1 });
+    const signal = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((ready) => { resolve = ready; });
+      return { promise, resolve };
+    };
+    const unitLocked = signal();
+    const recoveryFinished = signal();
+    const releaseUnit = signal();
+    const releaseRecovery = signal();
+    const unitContended = eligible[0]!;
+    const positive = eligible[1]!;
+    const unitHolding = unitOwner.db.transaction(async (transaction) => {
+      await transaction.execute(sql`SELECT id FROM progressive_cfd_units
+        WHERE id=${unitContended.leases[0].id}::uuid FOR UPDATE`);
+      unitLocked.resolve();
+      await releaseUnit.promise;
+    });
+    let recoveryHolding: Promise<unknown> | undefined;
+    try {
+      await unitLocked.promise;
+      recoveryHolding = db.transaction(async (transaction) => {
+        // The unit-row owner is an eligible competing campaign. SKIP LOCKED
+        // must pass it without waiting and select the available positive row.
+        expect(await recoverTerminalProgressiveNoEvidenceGaps(transaction as unknown as DB)).toBe(1);
+        recoveryFinished.resolve();
+        await releaseRecovery.promise;
+      });
+      void recoveryHolding.catch(() => undefined);
+      await Promise.race([
+        recoveryFinished.promise,
+        recoveryHolding.then(() => { throw new Error("Recovery exited before lock observation"); }),
+      ]);
+
+      // The active campaign has a leased/running unit and is therefore a
+      // discovery match but not a recovery candidate. The empty active
+      // campaign is a separate completely ineligible control. Both rows stay
+      // available while the outer recovery transaction holds the positive
+      // candidate.
+      await contender.db.transaction(async (transaction) => {
+        for (const id of [nonCandidate.campaignId, emptyCampaign]) {
+          const [row] = await transaction.execute(sql`SELECT id FROM sim_campaigns
+            WHERE id=${id}::uuid FOR UPDATE NOWAIT`);
+          expect(row.id).toBe(id);
+          expect(await transaction.execute(sql`UPDATE sim_campaigns
+            SET "updatedAt"=clock_timestamp() WHERE id=${id}::uuid
+            RETURNING id`)).toEqual([{ id }]);
+        }
+      });
+
+      // The available positive campaign is held by the recovery transaction.
+      await expect(contender.db.transaction(async (transaction) => {
+        await transaction.execute(sql`SELECT id FROM sim_campaigns
+          WHERE id=${positive.campaignId}::uuid FOR UPDATE NOWAIT`);
+      })).rejects.toMatchObject({ code: "55P03" });
+      // Do not classify unitContended as an unrelated campaign: its unit is
+      // an eligible row owner and PostgreSQL may retain an earlier campaign
+      // row mark while SKIP LOCKED rejects the later unit lock.
+
+      releaseRecovery.resolve();
+      await recoveryHolding;
+      releaseUnit.resolve();
+      await unitHolding;
+
+      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(1);
+      const states = await db.execute(sql`SELECT unit.id,unit.state,unit.error
+        FROM progressive_cfd_units unit WHERE unit.id IN (
+          ${eligible[0]!.leases[0].id}::uuid,${eligible[1]!.leases[0].id}::uuid
+        ) ORDER BY unit.id`);
+      expect(states).toEqual(eligible.map((fixture) => ({
+        id: fixture.leases[0].id,
+        state: "pending",
+        error: "Retrying after terminal execution without measurable case evidence",
+      })).sort((left, right) => left.id.localeCompare(right.id)));
+    } finally {
+      releaseRecovery.resolve();
+      releaseUnit.resolve();
+      await Promise.allSettled([recoveryHolding, unitHolding]);
+      await Promise.all([unitOwner.sql.end(), contender.sql.end()]);
+    }
+  }, 120_000);
 
   async function completeAcceptedDiagnosticFixture(fixture: Awaited<ReturnType<typeof cfdEvidenceFixture>>) {
     const evidence: string[] = [];
