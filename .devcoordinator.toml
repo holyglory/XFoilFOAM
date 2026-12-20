@@ -160,7 +160,7 @@ user="aerodb"
 [[test.hz-publication-selector.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.hz-publication-selector.check]]
 name="publication-jumbo-backlog"
 tier="development"
@@ -1014,7 +1014,7 @@ env={CI="true"}
 name="schema"
 tier="development"
 requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.fresh-staging.check]]
 name="fresh-and-backlog-selection"
 tier="development"
@@ -1281,7 +1281,7 @@ command=["/usr/bin/corepack","pnpm","-r","typecheck"]
 [[test.cfd-selection.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.cfd-selection.check]]
 name="attempt-accounting"
 tier="development"
@@ -1319,7 +1319,7 @@ command=["/usr/bin/corepack","pnpm","-r","typecheck"]
 name="schema"
 tier="development"
 requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.staging-selection.check]]
 name="selection-equivalence"
 tier="development"
@@ -1417,7 +1417,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest"
 [[test.progressive-claim-deferral.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-claim-deferral.check]]
 name="seed"
 tier="development"
@@ -1447,7 +1447,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 [[test.promise-count-query.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.promise-count-query.check]]
 name="seed"
 tier="development"
@@ -1490,7 +1490,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest"
 [[test.queued-disk-exposure.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.queued-disk-exposure.check]]
 name="seed"
 tier="development"
@@ -1517,7 +1517,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run
 [[test.reservation-accounting.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.reservation-accounting.check]]
 name="seed"
 tier="development"
@@ -1560,7 +1560,7 @@ command=["/usr/bin/corepack","pnpm","-r","typecheck"]
 name="schema"
 tier="development"
 requires=["workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.precise-admission.check]]
 name="seed"
 tier="development"
@@ -1600,7 +1600,7 @@ user="aerodb"
 [[test.progressive-archive-reclaim.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-archive-reclaim.check]]
 name="types"
 tier="development"
@@ -1906,7 +1906,7 @@ image="postgres:16-alpine"
 [[test.progressive-delivery-ownership.check]]
 name="migrations"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-delivery-ownership.check]]
 name="seed"
 tier="development"
@@ -2159,7 +2159,7 @@ user="aerodb"
 [[test.progressive-urans-live.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-urans-live.check]]
 name="seed"
 tier="development"
@@ -2188,7 +2188,7 @@ user="aerodb"
 [[test.progressive-urans-wall-live.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-urans-wall-live.check]]
 name="seed"
 tier="development"
@@ -2214,7 +2214,7 @@ user="aerodb"
 [[test.progressive-hold-live.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-hold-live.check]]
 name="seed"
 tier="development"
@@ -2260,7 +2260,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","typecheck"]
 [[test.progressive-reset-preparation.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-reset-preparation.check]]
 name="seed"
 tier="development"
@@ -2686,7 +2686,7 @@ user="aerodb"
 [[test.progressive-missing-baseline.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-missing-baseline.check]]
 name="stage-transition"
 tier="development"
@@ -2804,7 +2804,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
 [[test.progressive-density-live.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-density-live.check]]
 name="seed"
 tier="development"
@@ -2842,7 +2842,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","typecheck"]
 [[test.progressive-pressure-candidate.check]]
 name="schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-pressure-candidate.check]]
 name="seed"
 tier="development"
@@ -2863,7 +2863,7 @@ command=["/home/holyglory/.local/bin/uv","sync","--frozen","--extra","dev","--py
 [[test.progressive-live.check]]
 name="ingest-schema"
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-live.check]]
 name="ingest-seed"
 tier="development"
@@ -2920,7 +2920,7 @@ command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/
 name="ingest-schema"
 requires=["workspace"]
 tier="development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive.check]]
 name="ingest-seed"
 tier="development"
@@ -4117,7 +4117,7 @@ user = "aerodb"
 [[test.progressive-preview-recovery.check]]
 name = "native-schema"
 tier = "development"
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","node","--import","tsx","src/migrate.ts"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","migrate"]
 [[test.progressive-preview-recovery.check]]
 name = "native-seed"
 tier = "development"
