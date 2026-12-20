@@ -165,7 +165,7 @@ The preference reuses the completion selector's 64-scope discovery and at most
 three exact probes, after either the bounded-prefix or full ordinary selector.
 Steady opportunities may contain one angle; the existing 512-angle discovery
 limit remains. Publication-recovery grants keep ordinary recovery selection.
-There is no new full scan, mutex, migration or numerical setting. The next ordinary
+The R74 path adds no full scan, mutex, migration or numerical setting. The next ordinary
 precise turn retains ordinary selection, so a steady backlog cannot consume
 every transient opportunity. A bounded miss keeps ordinary completion/fallback
 behavior. Missing/stale headroom, three or more free slots, another effective

@@ -839,7 +839,7 @@ export async function claimProgressiveCfdUnit(
         const pressure = input.remoteSteadyVacancyPressure;
         const freshWinner = winner.attempts === 0 && winner.active_seconds === 0
           && winner.recovery_plan_id === null && winner.recovery_parent_job_id === null;
-        const spareWinner = spareHint && pressure?.solverId===input.remoteSolverId
+        const spareWinner = spareHint && pressure!==undefined && pressure.solverId===input.remoteSolverId
           && pressure.free===input.remoteSpareSlots && pressure.steady<8 && winner.spare_scope === true
           && winner.publication_recovery !== true
           && winner.retry_after === null && winner.source_snapshot?.engine != null && winner.source_snapshot.scheduling != null

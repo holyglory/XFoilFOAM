@@ -94,8 +94,10 @@ export async function firstOrdinaryRecoveryDiversion(db: DB, input: {
           AND campaign.status IN ('active','attention','paused'))`);
   const [row] = await db.execute(sql`SELECT plan.id,unit.attempts,unit.active_seconds
     FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+    JOIN progressive_generations generation ON generation.id=work.generation_id
     JOIN progressive_cfd_recovery_plans plan ON plan.unit_id=unit.id
     WHERE unit.id=${input.unitId}::uuid AND work.generation_id=${input.generationId}::uuid
+      AND generation.campaign_id=${input.campaignId}::uuid
       AND work.stage=3 AND unit.purpose='precise' AND unit.state='pending' AND unit.retry_after IS NULL
       AND plan.ordinal=1 AND plan.reason IN ('hard_solver','needs_urans')
       AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans newer WHERE newer.unit_id=unit.id AND newer.ordinal>1)

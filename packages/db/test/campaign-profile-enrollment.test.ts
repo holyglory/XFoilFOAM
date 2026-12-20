@@ -20859,6 +20859,32 @@ describe("subsonic through precise priority", () => {
       })).rejects.toBe(refuse);
       expect(await completionCursor(fixture.campaignId,connection)).toEqual(cursor);
       expect(await connection.execute(sql`SELECT * FROM progressive_steady_vacancy_diversions WHERE solver_id=${solverId}::uuid`)).toEqual([]);
+      const dispatches=await connection.execute(sql`SELECT sim_job_id FROM progressive_remote_dispatches
+        WHERE solver_id=${solverId}::uuid ORDER BY sim_job_id`);
+      let changed=false;
+      const changeAfterBinding=(c:DB):DB=>new Proxy(c,{
+        get(target,key) {
+          if (key==='execute') return async (statement:SQL) => {
+            const rows=await target.execute(statement);
+            if (!changed && new PgDialect().sqlToQuery(statement).sql.includes('INSERT INTO progressive_remote_dispatches')) {
+              changed=true;
+              await target.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,
+                '{health,execution,reservedCpuSlots}','93') WHERE id=${solverId}::uuid`);
+            }
+            return rows;
+          };
+          if (key==='transaction') return (run:(tx:DB)=>Promise<unknown>)=>target.transaction(tx=>run(changeAfterBinding(tx as unknown as DB)));
+          const value=Reflect.get(target,key);
+          return typeof value==='function' ? value.bind(target) : value;
+        },
+      });
+      await expect(connection.transaction(tx=>prepareProgressiveRemoteDispatch(changeAfterBinding(tx as unknown as DB),solverId)))
+        .rejects.toThrow('Steady vacancy reservation proof changed before binding');
+      expect(changed).toBe(true);
+      expect(await completionCursor(fixture.campaignId,connection)).toEqual(cursor);
+      expect(await connection.execute(sql`SELECT sim_job_id FROM progressive_remote_dispatches
+        WHERE solver_id=${solverId}::uuid ORDER BY sim_job_id`)).toEqual(dispatches);
+      expect(await connection.execute(sql`SELECT * FROM progressive_steady_vacancy_diversions WHERE solver_id=${solverId}::uuid`)).toEqual([]);
       const prepared=await prepareProgressiveRemoteDispatch(connection,solverId);
       expect(prepared.kind).toBe('prepared');
       if (prepared.kind!=='prepared') throw new Error(prepared.reason);
