@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { chmod, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import * as closed from "../../sweeper/src/closed-progressive-retention";
@@ -14,6 +15,83 @@ import { retireClosedWorkerJob } from "../../sweeper/src/worker-retirement";
 
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
+
+/** PostgreSQL autoanalyze takes a SHARE UPDATE EXCLUSIVE relation lock. That
+ * lock is incompatible with the worker-retirement SHARE NOWAIT fence, so a
+ * large preceding fixture can make a later custody assertion observe an
+ * unrelated 55P03. Acquire the compatible SHARE lock in this fixture's outer
+ * transaction first. The wait is bounded and retries only when PostgreSQL
+ * identifies an autovacuum ANALYZE blocker; production NOWAIT remains in the
+ * operation below. Restore the caller's lock_timeout before returning so the
+ * fixture does not change later request behavior. */
+export async function withResultMediaAnalyzeFence<T>(
+  db: DB,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + 30_000;
+  let last: unknown;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      await db.transaction(async (raw) => {
+        const tx = raw as unknown as DB;
+        const [previous] = await tx.execute<{ value: string }>(
+          sql`SELECT current_setting('lock_timeout') AS value`,
+        );
+        if (!previous?.value) throw new Error("lock_timeout setting unavailable");
+        await tx.execute(sql`SET LOCAL lock_timeout='250ms'`);
+        await tx.execute(sql`LOCK TABLE result_media IN SHARE MODE`);
+        await tx.execute(
+          sql`SELECT set_config('lock_timeout',${previous.value},true)`,
+        );
+      });
+      acquired = true;
+      break;
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      if (code !== "55P03") throw error;
+      const blockers = await db.execute<{
+        mode: string;
+        backend_type: string | null;
+        application_name: string | null;
+        query: string | null;
+      }>(sql`SELECT l.mode,a.backend_type,a.application_name,a.query
+        FROM pg_locks l
+        JOIN pg_class c ON c.oid=l.relation
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        LEFT JOIN pg_stat_activity a ON a.pid=l.pid
+        WHERE n.nspname='public' AND c.relname='result_media'
+          AND l.granted AND l.pid<>pg_backend_pid()
+          AND l.mode IN ('RowExclusiveLock','ShareUpdateExclusiveLock',
+            'ShareRowExclusiveLock','ExclusiveLock','AccessExclusiveLock')`);
+      const autoanalyze = blockers.length > 0 && blockers.every((blocker) =>
+        blocker.mode === "ShareUpdateExclusiveLock" &&
+        blocker.backend_type === "autovacuum worker" &&
+        /analy[sz]e/i.test(blocker.query ?? ""),
+      );
+      if (!autoanalyze) {
+        const detail = blockers.length
+          ? blockers.map((blocker) => `${blocker.mode}/${blocker.backend_type ?? "unknown"}`).join(",")
+          : "no identifiable blocker";
+        throw new Error(
+          `result_media contention was not attributable to autoanalyze (${detail})`,
+          { cause: error },
+        );
+      }
+      last = error;
+      await delay(100);
+    }
+  }
+  if (!acquired)
+    throw new Error(
+      "Timed out waiting for PostgreSQL autoanalyze on result_media",
+      { cause: last },
+    );
+  return operation();
+}
 
 /** Real PostgreSQL, registered HTTP media reads and the actual retirement stdin
  * consumer and native original-media verifier. The scientific peer is isolated
@@ -369,7 +447,9 @@ export async function verifyRetirementMediaConsumer(
           originalBytes = await readFile(originalPath);
         await writeFile(originalPath, Buffer.alloc(originalBytes.length));
         try {
-          await expect(run()).rejects.toThrow(/Original media proof refused/);
+          await withResultMediaAnalyzeFence(db, () =>
+            expect(run()).rejects.toThrow(/Original media proof refused/),
+          );
         } finally {
           await writeFile(originalPath, originalBytes);
         }
