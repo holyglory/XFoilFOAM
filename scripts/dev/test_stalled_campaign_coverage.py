@@ -1367,6 +1367,35 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
         {"id": f"native-{index}", "args": [str(index)]} for index in range(3)
     ]
 
+    # A local 3.12 test environment cannot produce the sealed 3.13 modules.
+    # All native retention entry points share the same approved fallback.
+    interpreter = DRIVER.with_name('retention-python.sh')
+    assert closed_driver.count('. ./scripts/dev/retention-python.sh') == 2
+    assert '. ./scripts/dev/retention-python.sh' in DRIVER.with_name('check-cancelled-v1.sh').read_text()
+    for local, fallback in ((None, 13), (12, 13), (13, 12), (12, 12)):
+        fixture = tmp_path / f'interpreter-{local}-{fallback}'
+        local_bin, common_bin, fake_bin = [fixture / part for part in
+            ('.venv/bin', 'common/.venv/bin', 'bin')]
+        for directory in (local_bin, common_bin, fake_bin):
+            directory.mkdir(parents=True)
+        for directory, version in ((local_bin, local), (common_bin, fallback)):
+            if version is not None:
+                candidate = directory / 'python'
+                candidate.write_text(f'#!/bin/sh\nexit {0 if version == 13 else 1}\n')
+                candidate.chmod(0o700)
+        git = fake_bin / 'git'
+        git.write_text('#!/bin/sh\nprintf "%s\\n" ' + shlex.quote(str(fixture / 'common/.git')) + '\n')
+        git.chmod(0o700)
+        selected = subprocess.run(['/bin/sh', '-euc',
+            '. ' + shlex.quote(str(interpreter)) + '; printf "%s\\n" "$python"'],
+            cwd=fixture, env={**os.environ, 'PATH': str(fake_bin) + os.pathsep + os.environ['PATH']},
+            capture_output=True, text=True, timeout=15)
+        if local == fallback == 12:
+            assert selected.returncode != 0
+        else:
+            assert selected.returncode == 0, selected.stderr
+            assert selected.stdout.strip() == str((local_bin if local == 13 else common_bin) / 'python')
+
     spec = importlib.util.spec_from_file_location("isolated_retention_runner", DRIVER.with_name("isolated-retirement.py"))
     retirement_runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(retirement_runner)

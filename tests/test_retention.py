@@ -7576,6 +7576,16 @@ def _cancelled_delivered_preservation(module, job, result, assignment, *, count=
                 receipts=[receipt], projections=[dict(sourceKind='remote')]))
 
 
+def _assert_workspace_preservation_hold(module, root, invoke, paths):
+    before = _retention_snapshot(root)
+    with pytest.raises(module['WorkspacePreservationError']) as refused:
+        invoke()
+    diagnostics = refused.value.diagnostics
+    assert diagnostics['kind'] == 'workspace-preservation' and diagnostics['complete'] is True
+    assert set(paths) <= {item['path'] for item in diagnostics['examples']}
+    assert _retention_snapshot(root) == before
+
+
 def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_archives(tmp_path, monkeypatch):
     import runpy
     m = runpy.run_path(str(Path(__file__).parents[1] / "scripts/deploy/retire-cancelled-delivered-hz.py"))
@@ -7645,7 +7655,9 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
     constant.mkdir(parents=True)
     (constant / "polyMesh").symlink_to(f"/data/airfoilfoam/jobs/{job}/" + mesh.relative_to(root).as_posix())
     evidence = case / "a0/evidence"
-    mesh_member = _write(evidence / "openfoam/constant/polyMesh/faces", b"mesh faces")
+    # Native reclaim already removed the unpacked copy; its exact mesh member
+    # remains declared in the archived manifest and present in the shared mesh.
+    mesh_member = mesh / "faces"
     manifest = _write_json(evidence / "evidence_manifest.json", {
         "casePath": f"/data/airfoilfoam/jobs/{job}/cases/c1", "postPath": f"/data/airfoilfoam/jobs/{job}/cases/c1",
         "aoaDeg": -2, "methodKey": "openfoam.urans", "files": [
@@ -7718,23 +7730,28 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
             raise ValueError("unverified interrupted archive") from exc
         return data.stored_sha256, data.stored_size, data.tar_sha256, data.tar_size, count
 
-    def interrupted_check(expected=None):
-        return m["retire"](trial, *args[1:], expected is not None, expected, allow_interrupted=True, preservation=preservation)
+    def interrupted_check():
+        return m['interrupted_angle'](interrupted_root, {interrupted_root / 'cases/c1/a0/evidence'},
+                                      args[3], json.loads((interrupted_root / 'status.json').read_text()))
 
     with monkeypatch.context() as native:
         native.setitem(m["interrupted_angle"].__globals__, "verify_aborted_bundle", authenticated)
-        with pytest.raises(ValueError, match="local archive"):
-            m["retire"](trial, *args[1:], False, None, preservation=preservation)
+        # A complete local archive authenticates its bytes, but does not grant
+        # permission to delete the unpublished evidence without retained custody.
+        for allow in (False, True):
+            _assert_workspace_preservation_hold(m, interrupted_root,
+                lambda: m['retire'](trial, *args[1:], False, None, allow_interrupted=allow,
+                                     preservation=preservation), ['cases/c1/a1/evidence/engine_evidence.tar.zst'])
         allowed = interrupted_check()
-        assert allowed["unpublishedCancelledAngle"]["archive"] == record.stored_sha256
+        assert allowed['archive'] == record.stored_sha256
         valid = archive.read_bytes()
         archive.write_bytes(valid[:-12])
         with pytest.raises(ValueError, match="unverified interrupted"):
-            interrupted_check(allowed["plan"])
+            interrupted_check()
         archive.write_bytes(valid)
         member.write_bytes(b"tampered")
         with pytest.raises(ValueError, match="interrupted member bytes"):
-            interrupted_check(allowed["plan"])
+            interrupted_check()
         member.write_bytes(b"pressure")
         extra_field = _write(last / "openfoam/unlisted", b"extra")
         with pytest.raises(ValueError, match="unlisted interrupted member"):
@@ -7745,12 +7762,12 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
             interrupted_check()
         next_angle.unlink()
         assert archive.exists() and member.exists()
-        with pytest.raises(ValueError, match="workspace changed"):
-            interrupted_check(allowed["plan"])
-        approved = interrupted_check()
-        assert interrupted_check(approved["plan"]) == approved
-        assert not interrupted_root.exists()
-        m["confirm_retirement"](trial, job, approved)
+        assert interrupted_check() == allowed
+        _assert_workspace_preservation_hold(m, interrupted_root,
+            lambda: m['retire'](trial, *args[1:], False, None, allow_interrupted=True,
+                                 preservation=preservation), ['cases/c1/a1/evidence/engine_evidence.tar.zst'])
+        assert archive.read_bytes() == valid and member.read_bytes() == b'pressure'
+        assert not (trial / 'submissions' / job / m['JOURNAL']).exists()
     plan = check()
     assert not (root / ".publication.lock").exists()
     original = manifest.read_bytes()
@@ -7759,8 +7776,8 @@ def test_cancelled_discard_binds_all_reported_attempts_and_refuses_extra_local_a
         check(True, plan["plan"])
     manifest.write_bytes(original)
     extra = _write(case / "a1/evidence/engine_evidence.tar.zst", b"unpublished")
-    with pytest.raises(ValueError, match="local archive"):
-        check(True, plan["plan"])
+    _assert_workspace_preservation_hold(m, root, lambda: check(True, plan['plan']),
+                                        ['cases/c1/a1/evidence/engine_evidence.tar.zst'])
     assert extra.is_file() and manifest.is_file()
     extra.unlink()
     with pytest.raises(ValueError, match="workspace changed"):
@@ -9254,8 +9271,9 @@ def test_cancelled_v1_overlap_proves_real_reports_attempts_and_journal(cancelled
     # Any unreported raw evidence or different local signed point still holds
     # the whole job; the v1 proof cannot broaden the filesystem remover.
     artifact = _write(root / "cases/condition/a0/evidence/engine_evidence.tar.zst", b"unpublished")
-    with pytest.raises(ValueError, match="local archive"):
-        m["retire"](*args, True, plan["plan"], preservation=preservation)
+    _assert_workspace_preservation_hold(m, root,
+        lambda: m['retire'](*args, True, plan['plan'], preservation=preservation),
+        ['cases/condition/a0/evidence/engine_evidence.tar.zst'])
     assert artifact.is_file()
     shutil.rmtree(root / "cases")
     plan = m["retire"](*args, False, None, preservation=preservation)
@@ -9506,8 +9524,13 @@ def test_cancelled_v1_v2_native_producer_files_keep_independent_guards(cancelled
     elif fault == "partial-publication": _write(state.root / ".result.json.interrupted.tmp", b"{}")
     elif fault == "raw-file": _write(state.root / "cases/condition/a0/evidence/engine_evidence.tar.zst", b"retained raw")
     elif fault == "publication-marker": _write(state.root / ".publication.lock", b"not an empty lock")
-    with pytest.raises(ValueError, match=reason):
-        peer.module["retire"](*state.args, False, None, preservation=state.preservation)
+    if fault == 'raw-file':
+        _assert_workspace_preservation_hold(peer.module, state.root,
+            lambda: peer.module['retire'](*state.args, False, None, preservation=state.preservation),
+            ['cases/condition/a0/evidence/engine_evidence.tar.zst'])
+    else:
+        with pytest.raises(ValueError, match=reason):
+            peer.module['retire'](*state.args, False, None, preservation=state.preservation)
     assert state.root.is_dir() and not (state.fence / peer.module["JOURNAL"]).exists()
 
 
@@ -13952,7 +13975,8 @@ def _terminal_failed_workspace(tmp_path, module, point, job):
                                      "completed_cases": 0, "total_cases": 8})
     evidence = p / "cases" / point["case"] / "a0" / "evidence"
     manifest = _write_json(evidence / "evidence_manifest.json", {
-        "casePath": str(evidence.parent.parent), "postPath": str(evidence.parent.parent),
+        "casePath": f"/data/airfoilfoam/jobs/{job}/cases/{point['case']}",
+        "postPath": f"/data/airfoilfoam/jobs/{job}/cases/{point['case']}",
         "aoaDeg": point["alpha"], "methodKey": point["method"], "files": [],
         "media": {"instantaneous": {}, "mean": {}, "video": {}},
     })
@@ -14598,6 +14622,10 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         assert (peer["root"] / "status.json").read_bytes() == before
         with pytest.raises(ValueError, match="workspace changed since preview"):
             m["retire"](*args, True, "0" * 64, **kwargs)
+        fresh_volume = tmp_path / 'fresh-retirement'
+        fresh_root, fresh_sub = fresh_volume / 'jobs' / job, fresh_volume / 'submissions' / job
+        shutil.copytree(peer['root'], fresh_root)
+        shutil.copytree(peer['sub'], fresh_sub)
         def interrupted_unlink(path):
             raise OSError("isolated unlink interruption")
         interrupted_unlink.avoids_symlink_attacks = m["shutil"].rmtree.avoids_symlink_attacks
@@ -14606,6 +14634,17 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
             with pytest.raises(OSError, match="isolated unlink interruption"):
                 m["retire"](*args, True, preview["plan"], **kwargs)
         assert not peer["root"].exists() and (peer["sub"] / m["STAGE"]).is_dir()
+        held_stage = peer['sub'] / m['STAGE']
+        held_snapshot = _retention_snapshot(held_stage)
+        with pytest.raises(ValueError, match='staged retirement requires preserved-file reconciliation'):
+            m['retire'](*args, True, preview['plan'], **kwargs)
+        assert _retention_snapshot(held_stage) == held_snapshot
+        assert (peer['sub'] / m['JOURNAL']).is_file()
+        # Verify the uninterrupted DB acknowledgement/confirmation journey on
+        # a separate fresh fixture; never turn the held stage into deletion authority.
+        peer['root'], peer['sub'] = fresh_root, fresh_sub
+        args = (fresh_volume, *args[1:])
+        preview = m['retire'](*args, False, None, **kwargs)
         assert m["retire"](*args, True, preview["plan"], **kwargs) == preview
         assert not peer["root"].exists() and not (peer["sub"] / m["STAGE"]).exists()
         sql, hz = peer["sql"], peer["schemas"][1]
@@ -14622,12 +14661,14 @@ def test_cancelled_v1_terminal_failed_point_zero_count_sql_through_replay_and_co
         namespace = m["confirm_committed"].__globals__
         with monkeypatch.context() as patch:
             patch.setitem(namespace, "database", database)
-            patch.setitem(namespace, "VOLUME", tmp_path)
+            patch.setitem(namespace, "VOLUME", fresh_volume)
             patch.setitem(namespace, "check_volume", lambda: None)
             m["confirm_committed"](peer["pairs"], {job: preview["plan"]})
             m["confirm_committed"](peer["pairs"], {job: preview["plan"]})
         assert not (peer["sub"] / m["JOURNAL"]).exists()
         assert (peer["sub"] / ".submission-cancelled.json").is_file()
+        assert _retention_snapshot(held_stage) == held_snapshot
+        assert (held_stage.parent / m['JOURNAL']).is_file()
         assert '"confirmed":1' in capsys.readouterr().out
         with _terminal_failed_transaction(peer, False) as query:
             ready, held = m["snapshot"](query, peer["pairs"], False, terminal_failed=True)
