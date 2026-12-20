@@ -95,6 +95,19 @@ if (input.op === "fixture") {
     memberCount: reports.length, firstSequence: reports[0].sequence, lastSequence: reports.at(-1).sequence };
   const workerArchiveIdentity = { ...archiveIdentity, objectKey: "fixture/worker-reports.jsonl.gz",
     storedSha256: hash(workerBytes), storedByteSize: workerBytes.length, crc32c: crc32c(workerBytes) };
+  const catalogs = input.bundleCount ? Array.from({length:input.bundleCount},(_,index)=>{
+    const first=Math.floor(index*reports.length/input.bundleCount), last=Math.floor((index+1)*reports.length/input.bundleCount);
+    const members=lines.slice(first,last), selected=reports.slice(first,last);
+    if(!members.length) throw Error("empty fixture catalog");
+    const packed=gzipSync(members.join("\n")+"\n");
+    const workerPacked=gzipSync(members.map(line=>JSON.stringify({...JSON.parse(line),sourceKind:"worker"})).join("\n")+"\n");
+    const remote={...archiveIdentity,objectKey:`fixture/reports-${index}.jsonl.gz`,storedSha256:hash(packed),
+      storedByteSize:packed.length,crc32c:crc32c(packed),memberCount:members.length,
+      firstSequence:selected[0].sequence,lastSequence:selected.at(-1).sequence};
+    return {archiveIdentity:remote,workerArchiveIdentity:{...remote,objectKey:`fixture/worker-reports-${index}.jsonl.gz`,
+      storedSha256:hash(workerPacked),storedByteSize:workerPacked.length,crc32c:crc32c(workerPacked)},
+      bundle:packed.toString("base64"),workerBundle:workerPacked.toString("base64"),sequences:selected.map(r=>r.sequence)};
+  }) : undefined;
   const points = failures.map((point, index) => {
     const report = input.receiptSequences ? reports.find(report=>report.sequence===input.receiptSequences[index]) :
       input.reportPointCounts ? reports.find(report=>report.result.polars[0].attempts.some(
@@ -124,7 +137,7 @@ if (input.op === "fixture") {
   }));
   const reportMembers=reports.map(report=>({sequence:report.sequence,reportSignature:analysisContentHash(report),
     member:reportTextIdentity(JSON.stringify(report)).sha256,memberSize:reportTextIdentity(JSON.stringify(report)).byteSize}));
-  console.log(JSON.stringify({ job, envelope, reports, points, archiveIdentity, workerArchiveIdentity,
+  console.log(JSON.stringify({ job, envelope, reports, points, archiveIdentity, workerArchiveIdentity,catalogs,
     diagnosticProofs,reportMembers,
     bundle: bytes.toString("base64"), workerBundle: workerBytes.toString("base64"),
     localResult: { ...reports.at(-1).result, state: input.terminalState ?? "failed",

@@ -5606,6 +5606,12 @@ tier="development"
 timeout_seconds=2400
 command=["/bin/sh","scripts/dev/check-cancelled-v1.sh"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
+[[test.cancelled-v1.check]]
+name="diagnostic-copies"
+tier="development"
+timeout_seconds=1800
+command=["/bin/sh","scripts/dev/check-cancelled-v1.sh","diagnostic-copies"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
 
 [test.closed-progressive-retention]
 timeout_seconds=28800

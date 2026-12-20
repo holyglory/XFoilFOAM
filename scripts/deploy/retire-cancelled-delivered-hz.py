@@ -1113,6 +1113,12 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
         LEFT JOIN LATERAL (SELECT count(*) n,coalesce(jsonb_agg(jsonb_build_object(
                 'seq',reported.sequence,'report',reported.content_signature,
                 'member',copy_member.report_sha256,'memberSize',copy_member.report_byte_size,
+                'archiveIdentity',jsonb_build_object('bucket',copy_bundle.bucket,'objectKey',copy_bundle.object_key,
+                    'generation',copy_bundle.generation,'mimeType',copy_bundle.mime_type,
+                    'compression',copy_bundle.compression,'archiveFormat',copy_bundle.archive_format,
+                    'storedSha256',copy_bundle.stored_sha256,'storedByteSize',copy_bundle.stored_byte_size,
+                    'crc32c',copy_bundle.crc32c,'memberCount',copy_bundle.member_count,
+                    'firstSequence',copy_bundle.first_sequence,'lastSequence',copy_bundle.last_sequence),
                 'reportBody',resolve_progressive_report(to_jsonb(reported))
             ) ORDER BY reported.sequence),'[]'::jsonb) items
             FROM progressive_remote_report_sources source
@@ -1152,13 +1158,33 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
             AND link.sequence=w.sequence AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature)"""
     raw_copies, raw_fields, raw_count = "", "", ""
     raw_guard, report_inventory = "", ""
-    repeated_version = "h.receipt->'version'='1'::jsonb"
+    infrastructure_receipt = "(h.receipt->'version'='2'::jsonb AND h.receipt->>'failureKind'='infrastructure')"
+    repeated_version = f"(h.receipt->'version'='1'::jsonb OR {infrastructure_receipt})"
     hard_receipt = "(h.receipt->'version'='2'::jsonb AND h.receipt->>'failureKind'='hard_solver')"
     hard_worker_guard, hard_fields = "", ""
     linked_count = "copies.n"
+    result_sequences = """(SELECT coalesce(jsonb_agg(expected.sequence
+            ORDER BY expected.sequence),'[]'::jsonb) FROM progressive_worker_reports expected
+            WHERE expected.sim_job_id=c.id AND (expected.result_payload_hash IS NOT NULL
+                OR expected.report->'result' IS DISTINCT FROM 'null'::jsonb))"""
+    infrastructure_inventory = (f" || CASE WHEN {infrastructure_receipt} THEN "
+                                f"jsonb_build_object('reportSequences',{result_sequences}) ELSE '{{}}'::jsonb END")
     reported_association = """(h.sequence=w.sequence OR h.sequence=(SELECT max(link.sequence)
             FROM progressive_worker_evidence_attempts link WHERE link.sim_job_id=c.id
               AND link.result_attempt_id=a.id AND link.point_content_signature=h.point_content_signature))"""
+    # A fully staged infrastructure receipt may name a middle association.
+    # Keep a linked, staged, archived terminal anchor here; compare separately
+    # proves the entire disjoint job and signed result-bearing report inventory.
+    infrastructure_anchor = f"""{infrastructure_receipt} AND h.sequence>w.sequence
+        AND EXISTS (SELECT FROM progressive_worker_reports final
+            WHERE final.sim_job_id=c.id AND final.sequence>=h.sequence
+                AND final.sequence=(SELECT max(latest.sequence) FROM progressive_worker_reports latest
+                    WHERE latest.sim_job_id=c.id)
+                AND final.stopped_engine_job_id=c.id::text
+                AND final.report#>>'{{status,state}}'='failed' AND final.report#>>'{{result,state}}'='failed'
+                AND EXISTS (SELECT FROM jsonb_array_elements(copies.items) proof
+                    WHERE proof->'seq'=to_jsonb(final.sequence) AND proof->>'staged'=proof->>'report'))"""
+    reported_association = f"({reported_association} OR ({infrastructure_anchor}))"
     if allow_unstaged_diagnostics:
         raw_copies = (" UNION ALL SELECT * FROM (" + unstaged_diagnostic_copy_sql() + ") raw"
                       " UNION ALL SELECT * FROM (" + archived_unlinked_diagnostic_copy_sql() + ") archived")
@@ -1167,10 +1193,8 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
         repeated_version = f"({repeated_version} OR {hard_receipt})"
         hard_fields = f",'unstagedHardSolver',{hard_receipt}"
         linked_count = "(copies.n-copies.raw_n)"
-        report_inventory = """,'reportSequences',(SELECT coalesce(jsonb_agg(expected.sequence
-            ORDER BY expected.sequence),'[]'::jsonb) FROM progressive_worker_reports expected
-            WHERE expected.sim_job_id=c.id AND (expected.result_payload_hash IS NOT NULL
-                OR expected.report->'result' IS DISTINCT FROM 'null'::jsonb))"""
+        report_inventory = f",'reportSequences',{result_sequences}"
+        infrastructure_inventory = ""
         # The receipt may name a proved middle association. Independently keep
         # the latest report as a terminal, linked, staged and archived copy of
         # this exact diagnostic. Every other link still needs its whole proof.
@@ -1236,7 +1260,7 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
             'releasedCell',{released_cell_quarantine_json('a')},
             'diagnostic',h.receipt,'point',h.point_content_signature,'case',a.engine_case_slug,
             'alpha',a.aoa_deg,'method',a.method_key,'failure',a.evidence_payload->>'failure_disposition',
-            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)){report_inventory}{hard_fields})
+            'attempt',{diagnostic_attempt_json('a')},'reportBody',resolve_progressive_report(to_jsonb(w)){report_inventory}{hard_fields}){infrastructure_inventory}
         FROM chosen c JOIN result_attempts a ON a.sim_job_id=c.id
         JOIN progressive_worker_hub_receipts h ON h.sim_job_id=c.id AND h.result_attempt_id=a.id
         JOIN progressive_worker_reports w ON w.sim_job_id=c.id AND w.sequence::text=h.receipt->>'sequence'
@@ -1270,8 +1294,8 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
           -- A v1 diagnostic receipt keeps its immutable report sequence in
           -- receipt.sequence (the joined w row). The local Hub receipt may be
           -- stored on a later repeated association. copies_complete proves
-          -- both exact association ends and every intervening copy; v2 keeps
-          -- the old same-sequence rule.
+          -- both exact association ends and every intervening copy. A staged
+          -- v2 infrastructure replay also needs independent whole-job proof.
           AND (h.sequence=w.sequence OR
                (({repeated_version}) AND ({copies_complete})))
           AND (h.receipt->'version'='2'::jsonb OR (h.receipt->'version'='1'::jsonb
@@ -1369,7 +1393,7 @@ import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-po
 import {analysisContentHash} from "@aerodb/db/analysis-target";
 
 const diagnosticPointFields=new Set(__DIAGNOSTIC_POINT_FIELDS__);
-export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagnostics=null) {
+export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagnostics=null,openArchive=null) {
   const check=(ok)=>{if(!ok) throw Error("diagnostic");};
   const r=x.diagnostic, envelope=x.envelope;
   const hard=x.unstagedHardSolver===true;
@@ -1400,12 +1424,41 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
     expectedDiagnostics.every(p=>p.diagnosticOnly===true && p.attempt===null &&
       (hard ? p.diagnostic?.version===2 && p.diagnostic.failureKind==="hard_solver" :
         p.diagnostic?.version===1 || (p.diagnostic?.version===2 && p.diagnostic.failureKind==="infrastructure"))));
-  let original=null;
-  const copies=[];
-  await visitVerifiedSignedReportArchive("remote",stream,x.archiveIdentity,{
+  const blobFields=["bucket","objectKey","generation","mimeType","compression","archiveFormat",
+    "storedSha256","storedByteSize","crc32c","memberCount","firstSequence","lastSequence"];
+  const blobKey=a=>JSON.stringify([a.bucket,a.objectKey,a.generation]);
+  const catalogs=new Map(), expectedCopies=new Map(), seenCopies=new Set();
+  const addCatalog=a=>{
+    check(a && a.bucket===x.bucket && typeof a.objectKey==="string" && a.objectKey.length>0);
+    const key=blobKey(a), prior=catalogs.get(key);
+    if(prior) check(blobFields.every(k=>prior[k]===a[k]));
+    else catalogs.set(key,a);
+  };
+  addCatalog(x.archiveIdentity);
+  if(x.copies!==undefined) {
+    check(Array.isArray(x.copies) && x.copies.length>0 && x.copies.length<=128);
+    for(const copy of x.copies) {
+      check(Number.isSafeInteger(copy.seq) && copy.seq>0 && !expectedCopies.has(copy.seq) &&
+        /^[a-f0-9]{64}$/.test(copy.report) && /^[a-f0-9]{64}$/.test(copy.member) &&
+        Number.isSafeInteger(copy.memberSize) && copy.memberSize>0);
+      addCatalog(copy.archiveIdentity);
+      expectedCopies.set(copy.seq,copy);
+    }
+  }
+  check(catalogs.size<=128 && [...catalogs.values()].every(a=>Number.isSafeInteger(a.storedByteSize) && a.storedByteSize>0) &&
+    [...catalogs.values()].reduce((n,a)=>n+a.storedByteSize,0)<=32*1024*1024);
+  let original=null, decodedMembers=0, decodedBytes=0;
+  const copies=new Map();
+  for(const [catalogKey,catalog] of catalogs) {
+    const sourceStream=catalogKey===blobKey(x.archiveIdentity) ? stream :
+      (check(typeof openArchive==="function"),await openArchive(catalog));
+    try { await visitVerifiedSignedReportArchive("remote",sourceStream,catalog,{
     executionId:job,solverId:envelope.solverId,promiseId:envelope.promiseId,
     assignmentSignature:envelope.contentSignature,
   },entry=>{
+    decodedMembers++;
+    decodedBytes+=Buffer.byteLength(entry.reportText,"utf8");
+    check(decodedMembers<=128 && decodedBytes<=64*1024*1024);
     const report=JSON.parse(entry.reportText);
     const validated=validateProgressiveRemoteReport(report,envelope);
     check(validated.contentSignature===entry.contentSignature);
@@ -1419,20 +1472,34 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
           diagnostic(source.point,proofs[0].diagnostic.version===1 ? "material_domain" : proofs[0].diagnostic.failureKind));
       } else check(r.version!==1 || diagnostic(source.point,"material_domain"));
     }
-    if(entry.kind==="report" && (r.version===1 || disjoint) && all.some(s=>s.contentSignature===x.point)) {
+    if(entry.kind==="report" && (r.version===1 || disjoint || x.copies!==undefined) && all.some(s=>s.contentSignature===x.point)) {
       const sources=all.filter(s=>s.point.case_slug===x.sourceCase && s.point.aoa_deg===x.sourceAlpha);
       check(sources.length===1 && sources[0].contentSignature===x.point);
       const member=reportTextIdentity(entry.reportText);
-      copies.push({seq:entry.sequence,report:entry.contentSignature,member:member.sha256,
+      const expected=expectedCopies.get(entry.sequence);
+      if(x.copies!==undefined) {
+        check(expected && expected.report===entry.contentSignature && expected.member===member.sha256 &&
+          expected.memberSize===member.byteSize);
+        if(blobKey(expected.archiveIdentity)===catalogKey) seenCopies.add(entry.sequence);
+      }
+      const copy={seq:entry.sequence,report:entry.contentSignature,member:member.sha256,
         memberSize:member.byteSize,reportBody:report,
-        projection:progressiveRemotePointProjection({...sources[0],envelope,report})});
+        projection:progressiveRemotePointProjection({...sources[0],envelope,report})};
+      const previous=copies.get(entry.sequence);
+      if(previous) check(previous.report===copy.report && previous.member===copy.member && previous.memberSize===copy.memberSize);
+      else copies.set(entry.sequence,copy);
     }
-    if(entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
+    if(catalogKey===blobKey(x.archiveIdentity) && entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
       const member=reportTextIdentity(entry.reportText);
       check(original===null && member.sha256===x.member && member.byteSize===x.memberSize);
       original=report;
     }
-  },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
+  // Divide the existing wire-decompression budget across catalogs, including
+  // JSONL wrappers/deltas, rather than multiplying that budget per stream.
+  },{maxMembers:128,maxDecodedBytes:Math.floor(64*1024*1024/catalogs.size),maxReportBytes:16*1024*1024});
+    } finally { sourceStream.destroy?.(); }
+  }
+  if(x.copies!==undefined) check(seenCopies.size===expectedCopies.size && copies.size===expectedCopies.size);
   // No result leaves the verifier before gzip EOF, CRC, byte size, SHA and
   // every signed member have passed the production archive reader.
   check(original?.result);
@@ -1448,13 +1515,13 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
   // The production projection has an explicit undefined forceHistory when no
   // history exists. Compare that absence as well as every finite JSON field;
   // never turn a missing history into a value or discard a projection field.
-  for(const copy of copies) check(Object.keys(copy.projection).sort().join(",")===Object.keys(projection).sort().join(",") &&
+  for(const copy of copies.values()) check(Object.keys(copy.projection).sort().join(",")===Object.keys(projection).sort().join(",") &&
     Object.entries(projection).every(([k,v])=>v===undefined ? copy.projection[k]===undefined :
       copy.projection[k]!==undefined && analysisContentHash(v)===analysisContentHash(copy.projection[k])));
   return {report:original,point:source.point,polar:{chord:source.polar.chord,speed:source.polar.speed,
     reynolds:source.polar.reynolds,mach:source.polar.mach??null},
     ...((r.version===1 || disjoint) ? {projection:disjoint ? projection : x.attempt.projection,
-      copies:copies.map(({projection,...copy})=>copy)} : {})};
+      copies:[...copies.values()].sort((a,b)=>a.seq-b.seq).map(({projection,...copy})=>copy)} : {})};
 }
 export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
   if(x.diagnostic?.version!==1) throw Error("diagnostic");
@@ -1492,8 +1559,17 @@ async function verify([id,x,history]) {
     if(history) {
       check(x.size<=32*1024*1024,"history-limit");
       if(x.diagnostic) {
-        const verified=await verifyDiagnostic(id,x,f.createReadStream({validation:"crc32c",decompress:false}),
-          groups[id].map(p=>p.point),groups[id]);
+        const primary=f.createReadStream({validation:"crc32c",decompress:false});
+        let verified;
+        try { verified=await verifyDiagnostic(id,x,primary,
+          groups[id].map(p=>p.point),groups[id],async a=>{
+            check(a.bucket===bucket,"identity");
+            const copy=client.bucket(bucket).file(a.objectKey,{generation:String(a.generation)});
+            const [meta]=await copy.getMetadata();
+            check(meta.bucket===bucket && meta.name===a.objectKey && meta.generation===String(a.generation) &&
+              meta.crc32c===a.crc32c && meta.size===String(a.storedByteSize) && !meta.timeDeleted,"generation");
+            return copy.createReadStream({validation:"crc32c",decompress:false});
+          }); } finally { primary.destroy?.(); }
         (count.diagnostics??={})[x.point]=verified;
       } else {
         const [b]=await f.download({validation:"crc32c",decompress:false});
@@ -2256,7 +2332,7 @@ def diagnostic_field_differences(*values):
         :DIAGNOSTIC_MAX_FIELDS]
 
 
-def diagnostic_point_mismatch(job, hub_point, worker_point, query):
+def diagnostic_point_mismatch(job, hub_point, worker_point, query, *, disjoint_scope=False):
     signed = hub_point
     verified = signed.get("verified") if type(signed.get("verified")) is dict else {}
     signed_point = verified.get("point") if type(verified.get("point")) is dict else {}
@@ -2371,9 +2447,19 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
             projections.append(signed_projection)
             signed_differs = not same_json(signed_projection, verified_projection)
         projections.append(verified_projection)
-        if (signed_differs or not same_diagnostic_projection(
+        # Match compare's existing disjoint rule: HZ stores only the persisted
+        # attempt projection, while the signed reader also returns physical
+        # context fields. Diagnostics must not mistake those extra signed keys
+        # for mismatches, or hide a differing persisted field.
+        disjoint_matches = (disjoint_scope and signed.get("diagnosticOnly") is True
+                            and signed.get("attempt") is None and all(
+                                key in verified_projection and same_json(value, verified_projection[key])
+                                for key, value in local_projection.items()))
+        if not disjoint_matches and (signed_differs or not same_diagnostic_projection(
                 local_projection, verified_projection, worker_point.get("releasedCell"))):
             projection_differences = diagnostic_field_differences(*projections)
+            if disjoint_scope:
+                projection_differences = [field for field in projection_differences if field in local_projection]
     if projection_differences:
         categories.append("projection-fields")
     copy_membership = {
@@ -2408,6 +2494,7 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
 
 def compare_diagnostic(job, hub, worker, query):
     signed = {point["point"]: point for point in hub[3] if "diagnostic" in point}
+    disjoint_scope = bool(hub[3]) and all(p.get("diagnosticOnly") is True and p.get("attempt") is None for p in hub[3])
     mismatches = []
     for local in worker[3]:
         if "diagnostic" not in local:
@@ -2417,11 +2504,50 @@ def compare_diagnostic(job, hub, worker, query):
             mismatches.append({"point": diagnostic_short(local.get("point")),
                                "categories": ["point-membership"]})
             continue
-        detail = diagnostic_point_mismatch(job, point, local, query)
+        detail = diagnostic_point_mismatch(job, point, local, query, disjoint_scope=disjoint_scope)
         if detail["categories"]:
             mismatches.append(detail)
     return {"kind": "diagnostic-compare", "angles": len([p for p in worker[3] if "diagnostic" in p]),
             "mismatchCount": len(mismatches), "mismatches": mismatches[:DIAGNOSTIC_MAX_ANGLES]}
+
+
+def hub_scope_diagnostic(query, job, signature, *, allow_unstaged_diagnostics=False):
+    # Counts and existing authority predicates only. Never return report bodies,
+    # payloads, errors, object paths, or credentials in operator diagnostics.
+    qualified = diagnostics_sql([[job, signature]], True,
+                                allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+    sql = f"""WITH chosen(id,signature) AS {selection([[job, signature]])}
+        SELECT jsonb_build_object('kind','hub-readback','counts',jsonb_build_object(
+          'completedCases',j.completed_cases,
+          'resultAttempts',(SELECT count(*) FROM result_attempts a WHERE a.sim_job_id=c.id OR a.engine_job_id=c.id::text),
+          'results',(SELECT count(*) FROM results r WHERE r.sim_job_id=c.id OR r.engine_job_id=c.id::text),
+          'diagnosticReceipts',(SELECT count(*) FROM progressive_remote_diagnostic_receipts d WHERE d.sim_job_id=c.id),
+          'evidenceReceipts',(SELECT count(*) FROM progressive_remote_evidence_receipts e WHERE e.sim_job_id=c.id),
+          'reports',(SELECT count(*) FROM progressive_remote_reports r WHERE r.sim_job_id=c.id),
+          'sourceCopies',(SELECT count(*) FROM progressive_remote_report_sources s WHERE s.sim_job_id=c.id),
+          'verifiedCopyMembers',(SELECT count(*) FROM progressive_remote_report_sources s
+            JOIN progressive_remote_reports r ON (r.sim_job_id,r.sequence)=(s.sim_job_id,s.sequence)
+            JOIN progressive_report_archive_bundles b ON b.id=r.archive_bundle_id AND b.sim_job_id=c.id
+              AND b.source_kind='remote' AND b.verified_at IS NOT NULL AND b.compression='gzip' AND b.archive_format='jsonl'
+            JOIN progressive_report_archive_members m ON m.bundle_id=b.id AND m.sim_job_id=c.id
+              AND m.sequence=r.sequence AND m.content_signature=r.content_signature
+              AND m.source_kind='remote' AND m.member_kind='report'
+            WHERE s.sim_job_id=c.id AND r.archived_at IS NOT NULL
+              AND r.report->>'executionId'=c.id::text AND r.report->>'assignmentSignature'=c.signature)),
+          'scope',jsonb_build_object('v1Overlap',({v1_overlap_sql()}) IS TRUE,
+                                    'disjoint',({disjoint_diagnostics_sql()}) IS TRUE))::text
+        FROM chosen c JOIN sim_jobs j ON j.id=c.id"""
+    try:
+        rows = query(sql)
+        if not rows:
+            return {"kind": "hub-readback", "missingJob": True}
+        detail = json.loads(rows[0])
+        # Reuse the authoritative query instead of maintaining an approximate
+        # second definition of an admissible diagnostic copy or receipt.
+        detail["counts"]["qualifiedDiagnostics"] = int(query("SELECT count(*) FROM (" + qualified + ") proof")[0])
+        return detail
+    except (ValueError, KeyError, TypeError, IndexError):
+        return {"kind": "hub-readback", "queryError": "bounded-read-failed"}
 
 
 def worker_scope_diagnostic(query, job, signature, expected=None):
@@ -2483,7 +2609,17 @@ def worker_scope_diagnostic(query, job, signature, expected=None):
     return detail
 
 
-def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_diagnostics=False):
+def infrastructure_middle_copy(point):
+    receipt = point.get("diagnostic", {})
+    copies = diagnostic_copy_map(point.get("copies"))
+    sequence, reported = point.get("seq"), point.get("reportedSeq")
+    return (receipt.get("version") == 2 and receipt.get("failureKind") == "infrastructure"
+            and bool(copies) and type(sequence) is int and type(reported) is int
+            and reported > sequence and reported != max(copies))
+
+
+def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_diagnostics=False,
+                           staged_infrastructure=False):
     worker_copies = diagnostic_copy_map(local.get("copies"))
     hub_copies = diagnostic_copy_map(hub.get("copies"))
     signed_copies = diagnostic_copy_map(verified.get("copies"))
@@ -2496,24 +2632,27 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
     raw_sequences = {sequence for sequence, copy in worker_copies.items()
                      if copy.get("rawUnstaged") is True or copy.get("archivedUnlinked") is True}
     middle_copy = allow_unstaged_diagnostics and (local["diagnostic"]["version"] == 1 or hard) and (bool(raw_sequences) or hard)
+    staged_middle = staged_infrastructure and infrastructure_middle_copy(local) and not raw_sequences
     if (set(worker_copies) != set(hub_copies) or set(hub_copies) != set(signed_copies)
             or local["seq"] not in worker_copies or local.get("reportedSeq") not in worker_copies
             or type(local.get("reportedSeq")) is not int or local["reportedSeq"] < local["seq"]
-            or (reported_sequence != local["seq"] and reported_sequence != terminal_sequence and not middle_copy)
+            or (reported_sequence != local["seq"] and reported_sequence != terminal_sequence
+                and not (middle_copy or staged_middle))
             or local["metadataOnly"] is not True):
         return False
-    if middle_copy:
+    if middle_copy or staged_middle:
         inventory = local.get("reportSequences")
         terminal = worker_copies[terminal_sequence]
         body = signed_copies[terminal_sequence].get("reportBody")
         stop = body.get("stopProof") if type(body) is dict else None
         if (type(inventory) is not list or not inventory
                 or any(type(sequence) is not int or sequence <= 0 for sequence in inventory)
-                or max(inventory) != terminal_sequence or terminal.get("rawUnstaged") is not False
-                or terminal.get("archivedUnlinked") is not False
+                or max(inventory) != terminal_sequence
+                or terminal.get("rawUnstaged", False if staged_middle else None) is not False
+                or terminal.get("archivedUnlinked", False if staged_middle else None) is not False
                 or terminal.get("staged") != terminal["report"]
-                or worker_copies[reported_sequence].get("rawUnstaged") is not False
-                or worker_copies[reported_sequence].get("archivedUnlinked") is not False
+                or worker_copies[reported_sequence].get("rawUnstaged", False if staged_middle else None) is not False
+                or worker_copies[reported_sequence].get("archivedUnlinked", False if staged_middle else None) is not False
                 or type(body) is not dict or type(body.get("status")) is not dict
                 or body["status"].get("state") not in ("completed", "failed", "cancelled")
                 or type(stop) is not dict or stop.get("job_id") != job
@@ -2550,9 +2689,24 @@ def same_diagnostic_copies(job, local, hub, verified, query, *, allow_unstaged_d
 
 def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
     require(hub[:3] == worker[:3], "installation identity")
-    if allow_unstaged_diagnostics and (any(point.get("unstagedHardSolver") is True for point in worker[3]) or any(
+    staged_infrastructure = any(infrastructure_middle_copy(point) for point in worker[3])
+    if staged_infrastructure:
+        # A middle association is not independent removal authority. This
+        # extension owns only an entirely metadata-only infrastructure failure
+        # whose Hub has no result attempts. Raw/unlinked modes stay separate.
+        require(worker[0] == "failed" and all(point.get("metadataOnly") is True
+                and point.get("diagnostic", {}).get("version") == 2
+                and point["diagnostic"].get("failureKind") == "infrastructure"
+                and all(copy.get("rawUnstaged", False) is False
+                        and copy.get("archivedUnlinked", False) is False for copy in point.get("copies", []))
+                for point in worker[3])
+                and all(point.get("diagnosticOnly") is True and point.get("attempt") is None
+                    and point.get("diagnostic", {}).get("version") == 2
+                    and point["diagnostic"].get("failureKind") == "infrastructure" for point in hub[3]),
+                "unproved staged infrastructure ownership")
+    if staged_infrastructure or (allow_unstaged_diagnostics and (any(point.get("unstagedHardSolver") is True for point in worker[3]) or any(
             copy.get("rawUnstaged") is True or copy.get("archivedUnlinked") is True
-            for point in worker[3] for copy in point.get("copies", []))):
+            for point in worker[3] for copy in point.get("copies", [])))):
         # Per-point discovery must not hide an extra raw report with different
         # case coordinates, an empty polar, or otherwise unavailable sources.
         inventories = [point.get("reportSequences") for point in worker[3]]
@@ -2563,6 +2717,22 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
                 and len(expected) == len(set(expected))
                 and all(same_json(expected, inventory) for inventory in inventories)
                 and set(expected) == covered, "unproved worker report copy")
+        if staged_infrastructure:
+            final = max(expected)
+            for point in hub[3]:
+                copies = diagnostic_copy_map(point.get("verified", {}).get("copies")) or {}
+                body = copies.get(final, {}).get("reportBody")
+                status = body.get("status") if type(body) is dict else None
+                result = body.get("result") if type(body) is dict else None
+                stop = body.get("stopProof") if type(body) is dict else None
+                require(type(status) is dict and type(result) is dict and type(stop) is dict
+                        and status.get("state") == result.get("state") == "failed"
+                        and status.get("completed_cases") == status.get("total_cases") == worker[1]
+                        and stop.get("job_id") == job and stop.get("version") == 1
+                        and stop.get("remaining") == [] and stop.get("error") is None
+                        and all(stop.get(field) is True for field in
+                            ("execution_stopped", "producer_stopped", "namespace_verified")),
+                        "unproved staged infrastructure terminal stop")
     points = {}
     diagnostic = {}
     for p in hub[3]:
@@ -2616,7 +2786,8 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
                         and local.get("attempt", {}).get("id") == local["remote"]
                         and same_diagnostic_report(job, local, verified["report"], query)
                         and same_diagnostic_copies(job, local, signed, verified, query,
-                                                   allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+                                                   allow_unstaged_diagnostics=allow_unstaged_diagnostics,
+                                                   staged_infrastructure=staged_infrastructure)
                         and projection_matches
                         and (verified["point"]["case_slug"], verified["point"]["aoa_deg"]) == key,
                         "v1 diagnostic source or attempt differs")
@@ -4287,6 +4458,9 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False,
     try:
         tx, = query("SELECT txid_current()::text")
         ready, held = snapshot(query, pairs, True, allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+        diagnostics = {job: hub_scope_diagnostic(query, job, signature,
+            allow_unstaged_diagnostics=allow_unstaged_diagnostics)
+            for job, signature in pairs if held.get(job) == "hub-archives"}
         cloud = cloud_check(ready) if ready else {}
         terminal_cloud = {}
         for job, checked in cloud.items():
@@ -4305,7 +4479,7 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False,
                 del ready[job]
         selected = [p for p in pairs if p[0] in ready]
         if not selected:
-            return {"ok": {}, "held": held}
+            return {"ok": {}, "held": held, **({"diagnostics": diagnostics} if diagnostics else {})}
         require(query("SELECT txid_current_if_assigned()::text") == [tx], "lost hub ownership")
         args = [selected, ready, cloud, terminal_cloud, plans, allow_interrupted, terminal_failed,
                 None, allow_unstaged_diagnostics]
@@ -4317,6 +4491,8 @@ def inspect_group(query, pairs, plans, source, allow_interrupted=False,
         require(set(out["ok"]).isdisjoint(out["held"]) and
                 set(out["ok"]) | set(out["held"]) == set(ready), "incomplete confirmation")
         out["held"].update(held)
+        if diagnostics:
+            out.setdefault("diagnostics", {}).update(diagnostics)
         out["objects"] = sum(cloud[j]["checked"] for j in out["ok"])
         if terminal_failed:
             out["terminalReportObjects"] = sum(terminal_cloud[j]["checked"] for j in out["ok"])
