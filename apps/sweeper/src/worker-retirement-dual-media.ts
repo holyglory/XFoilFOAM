@@ -125,6 +125,7 @@ export async function prepareWorkerRetirementDualMedia(
   const nativeEntries = entries.filter(entry => entry.kind === "native");
   const proofs = await prepareWorkerRetirementMediaSources(db, entries, {
     prior: prior && [...prior, ...selectedPrior!], transfer: Boolean(transfer), signal,
+    allowSelectedSmallPngWaves: Boolean(legacyNativeAuthority && input.allowSmallPngWaves === true),
     allowSmallPngWaves: input.allowSmallPngWaves ?? Boolean(
       transfer && !prior && !selectedPrior && nativeEntries.length &&
         nativeEntries.every(entry => entry.source.mimeType === "image/png" && entry.source.byteSize <= 256 * 1024),
