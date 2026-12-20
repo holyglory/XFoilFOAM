@@ -271,7 +271,33 @@ try {
       await assert.rejects(cloudBinding(db, request, deps));
       await db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=NULL`);
     }
-    peers.push({ request, proof, db, schema });
+    if (process.env.XFOIL_TEST_RAW_RELEASE === "1") {
+      assert.ok(input.persistent && !b.completedCases);
+      await client.unsafe(readFileSync(root + "/tests/fixtures/raw-interrupted-release.sql", "utf8"));
+      if (role === "hz") {
+        await client.unsafe("DELETE FROM progressive_remote_reports; DELETE FROM progressive_remote_dispatches");
+        await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload ||
+          jsonb_build_object('engineRequest',${JSON.stringify(engineRequest)}::jsonb)`);
+        await db.execute(sql`UPDATE progressive_worker_reports SET stopped_engine_job_id=${b.engineJobId},
+          report=${JSON.stringify(terminal)}::jsonb
+          WHERE sequence=${b.stop.sequence}`);
+      } else {
+        await client.unsafe("ALTER TABLE progressive_generations ADD COLUMN benchmark_only boolean DEFAULT false, ADD COLUMN retained_benchmark_campaign_id uuid");
+        await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload ||
+          jsonb_build_object('progressive',${JSON.stringify(envelope.scope)}::jsonb)`);
+        await db.execute(sql`UPDATE progressive_remote_reports SET report=${JSON.stringify(terminal)}::jsonb
+          WHERE sequence=${b.stop.sequence}`);
+        for (const unit of b.units) {
+          await db.execute(sql`INSERT INTO progressive_cfd_units(id,aoa_deg) VALUES (${unit.unitId}::uuid,${unit.alpha})`);
+          await db.execute(sql`INSERT INTO progressive_cfd_attempts(sim_job_id,token,unit_id,finished_at,outcome)
+            VALUES (${b.engineJobId}::uuid,${unit.token}::uuid,${unit.unitId}::uuid,now(),${jobStatus})`);
+        }
+        await db.execute(sql`INSERT INTO progressive_cfd_execution_stops VALUES
+          (${b.engineJobId}::uuid,${b.engineJobId},${b.epochId}::uuid,${JSON.stringify(stopProof)}::jsonb,
+           ${analysisContentHash(stopProof)},${stopProof.observed_at}::timestamptz,clock_timestamp())`);
+      }
+      peers.push({ request, proof: await inspectOwner(db, request, deps), db, schema });
+    } else peers.push({ request, proof, db, schema });
   }
   assert.equal(peers[0].proof.envelopeSha256, peers[1].proof.envelopeSha256);
   assert.deepEqual(peers[0].proof.points, peers[1].proof.points);

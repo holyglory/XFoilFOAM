@@ -246,11 +246,15 @@ def verify_objects(d, request, package, server, work, destination=None):
             result = codec.restore(work / "archive", scope_bytes, inventory, target, pins=pins,
                 inventory_sha256=inventory_sha, authority=authority, **parameters)
             d.require(result == verification)
+            if package.get("release"):
+                d.require(request["op"] == "ack-restore" and destination is None)
+                d.M["release"].restored_census(d, target, scope_bytes, inventory)
             results.append({"reader": name, "rawSha256": package["history"]["hashes"]["raw"] if name == "historical" else package["hashes"]["raw"],
                 "verificationSha256": sha_json(result)})
         for blob, ref, etag in checks:
             d.raw.check_blob(store, blob, ref, metadata, etag)
-    return {"scope": base64.b64encode(scope_bytes).decode(), "binding": base64.b64encode(d.raw.canonical(scope["binding"])).decode(),
+    return {**({"inventory": base64.b64encode(inventory).decode()} if package.get("release") else {}),
+        "scope": base64.b64encode(scope_bytes).decode(), "binding": base64.b64encode(d.raw.canonical(scope["binding"])).decode(),
         "inventorySha256": inventory_sha, "capture": capture, "objects": objects, "verification": verification,
         "rawReceiptSha256": sha_json({**proof, "proofObject": objects["proof"]}), "dualReaderSha256": sha_json(results)}
 
@@ -262,7 +266,8 @@ def cloud_execute(d, boot, request, runtime):
     with d.raw.directory(d.HUB_PRIVATE, private=True):
         if request["op"] == "ack-restore":
             d.require(sha_json(request["anchors"]) == request["acknowledgementSha256"])
-            destination = d.HUB_PRIVATE / ("registered-restore-" + os.urandom(16).hex())
+            if not boot["package"].get("release"):
+                destination = d.HUB_PRIVATE / ("registered-restore-" + os.urandom(16).hex())
         with tempfile.TemporaryDirectory(prefix="ack-verification-", dir=d.HUB_PRIVATE) as temporary:
             work = Path(temporary)
             result = verify_objects(d, request, boot["package"], boot["servers"]["hub"], work, destination)
