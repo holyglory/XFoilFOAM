@@ -7858,26 +7858,30 @@ def _cancelled_diagnostic_node(module, value):
 def _cancelled_diagnostic_cloud(module, data, points, mode="present", *, script_name="CLOUD"):
     import subprocess
 
-    fixture = json.dumps({"mode": mode, "bytes": data["bundle"], **data["archiveIdentity"]})
+    catalogs = data.get("catalogs") or [data]
+    fixture = json.dumps({"mode": mode, "faultKey": catalogs[-1]["archiveIdentity"]["objectKey"],
+                         "catalogs": [{"bytes": c["bundle"], **c["archiveIdentity"]} for c in catalogs]})
     transport = """
 import {Readable as FixtureReadable} from 'node:stream';
 const fixture=FIXTURE;
-process.env.AIRFOILFOAM_EVIDENCE_BUCKET=fixture.bucket;
+process.env.AIRFOILFOAM_EVIDENCE_BUCKET=fixture.catalogs[0].bucket;
 process.env.AIRFOILFOAM_DEPLOYMENT_ROLE='hub';
 class Storage {
   bucket(bucket) {
-    if(bucket!==fixture.bucket) throw Error('foreign bucket');
+    if(bucket!==fixture.catalogs[0].bucket) throw Error('foreign bucket');
     return {file(key,options) {
-      if(key!==fixture.objectKey || options.generation!==fixture.generation) throw Error('foreign object');
+      const catalog=fixture.catalogs.find(c=>c.objectKey===key);
+      if(!catalog || options.generation!==catalog.generation) throw Error('foreign object');
+      const fault=key===fixture.faultKey ? fixture.mode : 'present';
       return {
         async getMetadata() {
-          if(fixture.mode==='missing') throw Object.assign(Error('missing'),{code:404});
-          return [{bucket:fixture.bucket,name:fixture.objectKey,generation:fixture.mode==='generation'?'2':fixture.generation,
-            crc32c:fixture.crc32c,size:String(fixture.storedByteSize)}];
+          if(fault==='missing') throw Object.assign(Error('missing'),{code:404});
+          return [{bucket:catalog.bucket,name:catalog.objectKey,generation:fault==='generation'?'2':catalog.generation,
+            crc32c:catalog.crc32c,size:String(catalog.storedByteSize)}];
         },
         createReadStream() {
-          const bytes=Buffer.from(fixture.bytes,'base64');
-          return FixtureReadable.from(fixture.mode==='truncated'?bytes.subarray(0,bytes.length-4):bytes);
+          const bytes=Buffer.from(catalog.bytes,'base64');
+          return FixtureReadable.from(fault==='truncated'?bytes.subarray(0,bytes.length-4):bytes);
         },
         async download() { throw Error('diagnostics must authenticate the complete signed stream'); },
       };
@@ -7905,7 +7909,6 @@ def _cancelled_diagnostic_peer(sql, **options):
     job, envelope = data["job"], data["envelope"]
     signature, promise = envelope["contentSignature"], envelope["promiseId"]
     schemas = ["cancelled_diagnostic_" + uuid.uuid4().hex for _ in range(2)]
-    bundle_id = str(uuid.uuid4())
     airfoil, bc, revision = sql("""SELECT a.id,b.id,r.id FROM airfoils a CROSS JOIN boundary_conditions b
       CROSS JOIN simulation_preset_revisions r ORDER BY a.id,b.id,r.id LIMIT 1""").split("|")
     # Real migrated column types, checks and indexes; isolated schemas represent
@@ -7948,9 +7951,14 @@ def _cancelled_diagnostic_peer(sql, **options):
               INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
                 VALUES('{job}','{uuid.uuid4()}','{signature}',{literal({'kind':'authorized','executionId':job,'contentSignature':signature})});
               """)
-            archive = data["archiveIdentity" if hub else "workerArchiveIdentity"]
             source_kind = "remote" if hub else "worker"
-            sql(f"""SET search_path={schema},public;
+            bundle_ids = {}
+            for catalog in data.get("catalogs") or [data]:
+                archive = catalog["archiveIdentity" if hub else "workerArchiveIdentity"]
+                bundle_id = str(uuid.uuid4())
+                for sequence in catalog.get("sequences", [r["sequence"] for r in data["reports"]]):
+                    bundle_ids[sequence] = bundle_id
+                sql(f"""SET search_path={schema},public;
               INSERT INTO progressive_report_archive_bundles(id,source_kind,sim_job_id,bucket,object_key,generation,
                 stored_sha256,stored_byte_size,crc32c,member_count,first_sequence,last_sequence,verified_at)
               VALUES('{bundle_id}','{source_kind}','{job}','{archive['bucket']}','{archive['objectKey']}','{archive['generation']}',
@@ -7958,6 +7966,7 @@ def _cancelled_diagnostic_peer(sql, **options):
                       {archive['memberCount']},{archive['firstSequence']},{archive['lastSequence']},now());""")
             for report in data["reports"]:
                 seq = report["sequence"]
+                bundle_id = bundle_ids[seq]
                 anchor = next(p for p in data["reportMembers"] if p["sequence"] == seq)
                 if hub:
                     stored_report = (f"progressive_report_compact_header({literal(report)})"
@@ -8068,7 +8077,9 @@ def _cancelled_diagnostic_peer(sql, **options):
               (sim_job_id,sequence,point_content_signature);""")
         compact = """UPDATE progressive_worker_reports w SET report=progressive_report_compact_header(w.report),
           result_payload_hash=NULL,archive_bundle_id=b.id,archived_at=now()
-          FROM progressive_report_archive_bundles b WHERE b.source_kind='worker' AND b.sim_job_id=w.sim_job_id"""
+          FROM progressive_report_archive_bundles b JOIN progressive_report_archive_members member ON member.bundle_id=b.id
+          WHERE b.source_kind='worker' AND b.sim_job_id=w.sim_job_id AND member.sequence=w.sequence
+            AND member.content_signature=w.content_signature AND member.source_kind='worker' AND member.member_kind='report'"""
         yield dict(module=module, data=data, sql=sql, schemas=schemas, pairs=[[job, signature]], compact=compact)
     finally:
         for schema in schemas:
@@ -8156,6 +8167,14 @@ def cancelled_replay_contract(obsolete_attempt_database, request):
     with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
                                     firstSequence=first, repeatCount=repeats, receiptAtFirst=True,
                                     cumulativeCopies=True) as peer:
+        yield _cancelled_checked_pattern(peer)
+
+
+@pytest.fixture(scope="module", params=[2, 3], ids=["two-catalogs", "three-catalogs"])
+def cancelled_multiple_catalog_contract(obsolete_attempt_database, request):
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
+            firstSequence=3, repeatCount=2, receiptAtFirst=True, cumulativeCopies=True,
+            bundleCount=request.param) as peer:
         yield _cancelled_checked_pattern(peer)
 
 
@@ -9002,6 +9021,81 @@ def test_cancelled_v1_repeated_sequence_keeps_every_proof(cancelled_replay_contr
     for hub, schema in zip((True, False), peer["schemas"]):
         assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == "8"
         assert peer["sql"](f"SELECT count(*) FROM {schema}.progressive_remote_diagnostic_receipts") == ("8" if hub else "0")
+
+
+@pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])
+def test_cancelled_v1_multiple_catalogs_preserve_every_signed_copy(cancelled_multiple_catalog_contract, tmp_path, compacted):
+    from types import SimpleNamespace
+
+    peer = cancelled_multiple_catalog_contract
+    job = peer["data"]["job"]
+    worker, points = _cancelled_pattern_points(peer, compacted)
+    assert len(peer["data"]["catalogs"]) in (2, 3)
+    for point in peer["hub"][job][3]:
+        assert {c["seq"] for c in point["verified"]["copies"]} == {c["seq"] for c in point["copies"]}
+        assert all(c["archiveIdentity"]["generation"] for c in point["copies"])
+    state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=peer["module"], data=peer["data"], points=points, count=8))
+    plan = peer["module"]["retire"](*state.args, False, None, preservation=state.preservation)
+    assert state.root.exists()
+    assert peer["module"]["retire"](*state.args, True, plan["plan"], preservation=state.preservation) == plan
+    peer["module"]["confirm_retirement"](tmp_path, job, plan)
+    assert not state.root.exists()
+    for schema in peer["schemas"]:
+        assert peer["sql"](f"SELECT completed_cases FROM {schema}.sim_jobs WHERE id='{job}'") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE status='failed' AND valid_for_polar=false AND converged=false") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE evidence_payload->>'failure_disposition'='material_domain' AND error IS NOT NULL") == "8"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE status='done' OR valid_for_polar=true OR cl IS NOT NULL OR cd IS NOT NULL OR cm IS NOT NULL") == "0"
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.results WHERE status='done'") == "0"
+
+
+@pytest.mark.parametrize("fault", ["missing", "generation", "truncated"])
+def test_cancelled_v1_multiple_catalogs_refuse_unverified_later_stream(cancelled_multiple_catalog_contract, fault):
+    peer = cancelled_multiple_catalog_contract
+    job = peer["data"]["job"]
+    result = _cancelled_diagnostic_cloud(peer["module"], peer["data"], peer["hub"][job][3], fault)
+    assert result.get("error")
+    # This point is repeated through the final catalog. No first-catalog proof
+    # may escape when a later generation/member/tail cannot be authenticated.
+    first = peer["data"]["points"][0]["signature"]
+    assert first not in result.get("diagnostics", {})
+
+
+@pytest.mark.parametrize("hub,fault", [(True,"missing-member"),(False,"missing-member"),
+    (True,"unverified"),(False,"unverified"),(False,"missing-stage")])
+def test_cancelled_v1_multiple_catalogs_keep_copy_authority_guards(cancelled_multiple_catalog_contract, hub, fault):
+    peer = cancelled_multiple_catalog_contract
+    seq = peer["data"]["reports"][-1]["sequence"]
+    if fault == "missing-member":
+        change = f"DELETE FROM progressive_report_archive_members WHERE sequence={seq}"
+    elif fault == "unverified":
+        change = f"ALTER TABLE progressive_report_archive_bundles ALTER COLUMN verified_at DROP NOT NULL; UPDATE progressive_report_archive_bundles SET verified_at=NULL WHERE last_sequence={seq}"
+    else:
+        change = f"DELETE FROM progressive_worker_evidence_receipts WHERE sequence={seq}"
+    ready, held = _cancelled_diagnostic_snapshot(peer, hub, change)
+    assert ready == {} and set(held) == {peer["data"]["job"]}
+
+
+def test_cancelled_v1_single_catalog_still_holds_unstaged_infrastructure_copies(obsolete_attempt_database):
+    with _cancelled_diagnostic_peer(obsolete_attempt_database, **_cancelled_producer_defaults(),
+            version=2, failureKind="infrastructure", noHubAttempts=True,
+            fullInitialReport=True, repeatCount=2, receiptAtFirst=True, cumulativeCopies=True) as raw:
+        peer = _cancelled_checked_pattern(raw)
+        job = peer["data"]["job"]
+        worker, _ = _cancelled_pattern_points(peer)
+        with _cancelled_diagnostic_transaction(peer, False) as query:
+            assert peer["module"]["compare_diagnostic"](job, peer["hub"][job], worker, query)["mismatchCount"] == 0
+            import copy
+            different = copy.deepcopy(worker)
+            different[3][0]["attempt"]["projection"]["error"] = "private-diagnostic-payload-must-not-leak"
+            detail = peer["module"]["compare_diagnostic"](job, peer["hub"][job], different, query)
+            assert detail["mismatchCount"] == 1 and detail["mismatches"][0]["projectionFields"] == ["error"]
+            assert "private-diagnostic-payload-must-not-leak" not in json.dumps(detail)
+            with pytest.raises(ValueError, match="source or attempt differs"):
+                peer["module"]["compare"](job, peer["hub"][job], different, query)
+        first = peer["data"]["reports"][0]["sequence"]
+        ready, held = _cancelled_diagnostic_snapshot(peer, False,
+            f"DELETE FROM progressive_worker_evidence_receipts WHERE sequence>{first}")
+        assert ready == {} and held == {job: "worker-archives"}
 
 
 @pytest.mark.parametrize("compacted", [False, True], ids=["inline", "compacted"])

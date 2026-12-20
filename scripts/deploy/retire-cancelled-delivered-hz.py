@@ -1113,6 +1113,12 @@ def diagnostics_sql(pairs, hub, *, allow_unstaged_diagnostics=False, authenticat
         LEFT JOIN LATERAL (SELECT count(*) n,coalesce(jsonb_agg(jsonb_build_object(
                 'seq',reported.sequence,'report',reported.content_signature,
                 'member',copy_member.report_sha256,'memberSize',copy_member.report_byte_size,
+                'archiveIdentity',jsonb_build_object('bucket',copy_bundle.bucket,'objectKey',copy_bundle.object_key,
+                    'generation',copy_bundle.generation,'mimeType',copy_bundle.mime_type,
+                    'compression',copy_bundle.compression,'archiveFormat',copy_bundle.archive_format,
+                    'storedSha256',copy_bundle.stored_sha256,'storedByteSize',copy_bundle.stored_byte_size,
+                    'crc32c',copy_bundle.crc32c,'memberCount',copy_bundle.member_count,
+                    'firstSequence',copy_bundle.first_sequence,'lastSequence',copy_bundle.last_sequence),
                 'reportBody',resolve_progressive_report(to_jsonb(reported))
             ) ORDER BY reported.sequence),'[]'::jsonb) items
             FROM progressive_remote_report_sources source
@@ -1369,7 +1375,7 @@ import {progressiveRemotePointProjection} from "@aerodb/db/progressive-remote-po
 import {analysisContentHash} from "@aerodb/db/analysis-target";
 
 const diagnosticPointFields=new Set(__DIAGNOSTIC_POINT_FIELDS__);
-export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagnostics=null) {
+export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagnostics=null,openArchive=null) {
   const check=(ok)=>{if(!ok) throw Error("diagnostic");};
   const r=x.diagnostic, envelope=x.envelope;
   const hard=x.unstagedHardSolver===true;
@@ -1400,12 +1406,41 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
     expectedDiagnostics.every(p=>p.diagnosticOnly===true && p.attempt===null &&
       (hard ? p.diagnostic?.version===2 && p.diagnostic.failureKind==="hard_solver" :
         p.diagnostic?.version===1 || (p.diagnostic?.version===2 && p.diagnostic.failureKind==="infrastructure"))));
-  let original=null;
-  const copies=[];
-  await visitVerifiedSignedReportArchive("remote",stream,x.archiveIdentity,{
+  const blobFields=["bucket","objectKey","generation","mimeType","compression","archiveFormat",
+    "storedSha256","storedByteSize","crc32c","memberCount","firstSequence","lastSequence"];
+  const blobKey=a=>JSON.stringify([a.bucket,a.objectKey,a.generation]);
+  const catalogs=new Map(), expectedCopies=new Map(), seenCopies=new Set();
+  const addCatalog=a=>{
+    check(a && a.bucket===x.bucket && typeof a.objectKey==="string" && a.objectKey.length>0);
+    const key=blobKey(a), prior=catalogs.get(key);
+    if(prior) check(blobFields.every(k=>prior[k]===a[k]));
+    else catalogs.set(key,a);
+  };
+  addCatalog(x.archiveIdentity);
+  if(x.copies!==undefined) {
+    check(Array.isArray(x.copies) && x.copies.length>0 && x.copies.length<=128);
+    for(const copy of x.copies) {
+      check(Number.isSafeInteger(copy.seq) && copy.seq>0 && !expectedCopies.has(copy.seq) &&
+        /^[a-f0-9]{64}$/.test(copy.report) && /^[a-f0-9]{64}$/.test(copy.member) &&
+        Number.isSafeInteger(copy.memberSize) && copy.memberSize>0);
+      addCatalog(copy.archiveIdentity);
+      expectedCopies.set(copy.seq,copy);
+    }
+  }
+  check(catalogs.size<=128 && [...catalogs.values()].every(a=>Number.isSafeInteger(a.storedByteSize) && a.storedByteSize>0) &&
+    [...catalogs.values()].reduce((n,a)=>n+a.storedByteSize,0)<=32*1024*1024);
+  let original=null, decodedMembers=0, decodedBytes=0;
+  const copies=new Map();
+  for(const [catalogKey,catalog] of catalogs) {
+    const sourceStream=catalogKey===blobKey(x.archiveIdentity) ? stream :
+      (check(typeof openArchive==="function"),await openArchive(catalog));
+    try { await visitVerifiedSignedReportArchive("remote",sourceStream,catalog,{
     executionId:job,solverId:envelope.solverId,promiseId:envelope.promiseId,
     assignmentSignature:envelope.contentSignature,
   },entry=>{
+    decodedMembers++;
+    decodedBytes+=Buffer.byteLength(entry.reportText,"utf8");
+    check(decodedMembers<=128 && decodedBytes<=64*1024*1024);
     const report=JSON.parse(entry.reportText);
     const validated=validateProgressiveRemoteReport(report,envelope);
     check(validated.contentSignature===entry.contentSignature);
@@ -1419,20 +1454,32 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
           diagnostic(source.point,proofs[0].diagnostic.version===1 ? "material_domain" : proofs[0].diagnostic.failureKind));
       } else check(r.version!==1 || diagnostic(source.point,"material_domain"));
     }
-    if(entry.kind==="report" && (r.version===1 || disjoint) && all.some(s=>s.contentSignature===x.point)) {
+    if(entry.kind==="report" && (r.version===1 || disjoint || x.copies!==undefined) && all.some(s=>s.contentSignature===x.point)) {
       const sources=all.filter(s=>s.point.case_slug===x.sourceCase && s.point.aoa_deg===x.sourceAlpha);
       check(sources.length===1 && sources[0].contentSignature===x.point);
       const member=reportTextIdentity(entry.reportText);
-      copies.push({seq:entry.sequence,report:entry.contentSignature,member:member.sha256,
+      const expected=expectedCopies.get(entry.sequence);
+      if(x.copies!==undefined) {
+        check(expected && expected.report===entry.contentSignature && expected.member===member.sha256 &&
+          expected.memberSize===member.byteSize);
+        if(blobKey(expected.archiveIdentity)===catalogKey) seenCopies.add(entry.sequence);
+      }
+      const copy={seq:entry.sequence,report:entry.contentSignature,member:member.sha256,
         memberSize:member.byteSize,reportBody:report,
-        projection:progressiveRemotePointProjection({...sources[0],envelope,report})});
+        projection:progressiveRemotePointProjection({...sources[0],envelope,report})};
+      const previous=copies.get(entry.sequence);
+      if(previous) check(previous.report===copy.report && previous.member===copy.member && previous.memberSize===copy.memberSize);
+      else copies.set(entry.sequence,copy);
     }
-    if(entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
+    if(catalogKey===blobKey(x.archiveIdentity) && entry.kind==="report" && entry.sequence===x.seq && entry.contentSignature===x.report) {
       const member=reportTextIdentity(entry.reportText);
       check(original===null && member.sha256===x.member && member.byteSize===x.memberSize);
       original=report;
     }
   },{maxMembers:128,maxDecodedBytes:64*1024*1024,maxReportBytes:16*1024*1024});
+    } finally { sourceStream.destroy?.(); }
+  }
+  if(x.copies!==undefined) check(seenCopies.size===expectedCopies.size && copies.size===expectedCopies.size);
   // No result leaves the verifier before gzip EOF, CRC, byte size, SHA and
   // every signed member have passed the production archive reader.
   check(original?.result);
@@ -1448,13 +1495,13 @@ export async function verifyDiagnostic(job,x,stream,expectedPoints,expectedDiagn
   // The production projection has an explicit undefined forceHistory when no
   // history exists. Compare that absence as well as every finite JSON field;
   // never turn a missing history into a value or discard a projection field.
-  for(const copy of copies) check(Object.keys(copy.projection).sort().join(",")===Object.keys(projection).sort().join(",") &&
+  for(const copy of copies.values()) check(Object.keys(copy.projection).sort().join(",")===Object.keys(projection).sort().join(",") &&
     Object.entries(projection).every(([k,v])=>v===undefined ? copy.projection[k]===undefined :
       copy.projection[k]!==undefined && analysisContentHash(v)===analysisContentHash(copy.projection[k])));
   return {report:original,point:source.point,polar:{chord:source.polar.chord,speed:source.polar.speed,
     reynolds:source.polar.reynolds,mach:source.polar.mach??null},
     ...((r.version===1 || disjoint) ? {projection:disjoint ? projection : x.attempt.projection,
-      copies:copies.map(({projection,...copy})=>copy)} : {})};
+      copies:[...copies.values()].sort((a,b)=>a.seq-b.seq).map(({projection,...copy})=>copy)} : {})};
 }
 export async function verifyV1Diagnostic(job,x,stream,expectedPoints) {
   if(x.diagnostic?.version!==1) throw Error("diagnostic");
@@ -1492,8 +1539,17 @@ async function verify([id,x,history]) {
     if(history) {
       check(x.size<=32*1024*1024,"history-limit");
       if(x.diagnostic) {
-        const verified=await verifyDiagnostic(id,x,f.createReadStream({validation:"crc32c",decompress:false}),
-          groups[id].map(p=>p.point),groups[id]);
+        const primary=f.createReadStream({validation:"crc32c",decompress:false});
+        let verified;
+        try { verified=await verifyDiagnostic(id,x,primary,
+          groups[id].map(p=>p.point),groups[id],async a=>{
+            check(a.bucket===bucket,"identity");
+            const copy=client.bucket(bucket).file(a.objectKey,{generation:String(a.generation)});
+            const [meta]=await copy.getMetadata();
+            check(meta.bucket===bucket && meta.name===a.objectKey && meta.generation===String(a.generation) &&
+              meta.crc32c===a.crc32c && meta.size===String(a.storedByteSize) && !meta.timeDeleted,"generation");
+            return copy.createReadStream({validation:"crc32c",decompress:false});
+          }); } finally { primary.destroy?.(); }
         (count.diagnostics??={})[x.point]=verified;
       } else {
         const [b]=await f.download({validation:"crc32c",decompress:false});
@@ -2256,7 +2312,7 @@ def diagnostic_field_differences(*values):
         :DIAGNOSTIC_MAX_FIELDS]
 
 
-def diagnostic_point_mismatch(job, hub_point, worker_point, query):
+def diagnostic_point_mismatch(job, hub_point, worker_point, query, *, disjoint_scope=False):
     signed = hub_point
     verified = signed.get("verified") if type(signed.get("verified")) is dict else {}
     signed_point = verified.get("point") if type(verified.get("point")) is dict else {}
@@ -2371,9 +2427,19 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
             projections.append(signed_projection)
             signed_differs = not same_json(signed_projection, verified_projection)
         projections.append(verified_projection)
-        if (signed_differs or not same_diagnostic_projection(
+        # Match compare's existing disjoint rule: HZ stores only the persisted
+        # attempt projection, while the signed reader also returns physical
+        # context fields. Diagnostics must not mistake those extra signed keys
+        # for mismatches, or hide a differing persisted field.
+        disjoint_matches = (disjoint_scope and signed.get("diagnosticOnly") is True
+                            and signed.get("attempt") is None and all(
+                                key in verified_projection and same_json(value, verified_projection[key])
+                                for key, value in local_projection.items()))
+        if not disjoint_matches and (signed_differs or not same_diagnostic_projection(
                 local_projection, verified_projection, worker_point.get("releasedCell"))):
             projection_differences = diagnostic_field_differences(*projections)
+            if disjoint_scope:
+                projection_differences = [field for field in projection_differences if field in local_projection]
     if projection_differences:
         categories.append("projection-fields")
     copy_membership = {
@@ -2408,6 +2474,7 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query):
 
 def compare_diagnostic(job, hub, worker, query):
     signed = {point["point"]: point for point in hub[3] if "diagnostic" in point}
+    disjoint_scope = bool(hub[3]) and all(p.get("diagnosticOnly") is True and p.get("attempt") is None for p in hub[3])
     mismatches = []
     for local in worker[3]:
         if "diagnostic" not in local:
@@ -2417,7 +2484,7 @@ def compare_diagnostic(job, hub, worker, query):
             mismatches.append({"point": diagnostic_short(local.get("point")),
                                "categories": ["point-membership"]})
             continue
-        detail = diagnostic_point_mismatch(job, point, local, query)
+        detail = diagnostic_point_mismatch(job, point, local, query, disjoint_scope=disjoint_scope)
         if detail["categories"]:
             mismatches.append(detail)
     return {"kind": "diagnostic-compare", "angles": len([p for p in worker[3] if "diagnostic" in p]),
