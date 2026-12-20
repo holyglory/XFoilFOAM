@@ -325,7 +325,12 @@ export async function prepareTargetedDiagnosticSources(
       // A later cumulative progress sample may charge more than the retained
       // point. It may never charge less: recovery cannot spend unaccounted time.
       const anchor = await resolveProgressiveRemoteEvidence(db,{ ...input,progressiveEvidence:receipt });
-      const first = await resolveProgressiveRemoteEvidence(db,{ ...input,progressiveEvidence:source });
+      // When the receipt and source point are the same immutable report member,
+      // the anchor already authenticated the exact first source. Avoid a second
+      // dispatch/report verification round trip while retaining the distinct
+      // read for cumulative later receipts.
+      const first = source.sequence===receipt.sequence && source.pointContentSignature===receipt.pointContentSignature
+        ? anchor : await resolveProgressiveRemoteEvidence(db,{ ...input,progressiveEvidence:source });
       requireProof(anchor && first && source.sequence<=receipt.sequence &&
         anchor.contentSignature===receipt.pointContentSignature &&
         progressiveReportedDiagnosticFailureKind(anchor.point)===source.failureKind &&

@@ -60,6 +60,9 @@ export interface DiagnosticRetryReviewIdentity extends Record<string,unknown> {
   last_attempt_token: string;
   point_content_signature: string;
   unit_version: string;
+  review_attempts: number;
+  reason: string | null;
+  due_parent_count: number;
 }
 interface AutomaticReview { reviews: readonly DiagnosticRetryReviewIdentity[] }
 interface ReviewLease { token: string; signal: AbortSignal }
