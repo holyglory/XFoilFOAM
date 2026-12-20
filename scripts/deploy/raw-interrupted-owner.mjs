@@ -92,13 +92,26 @@ export async function inspectOwner(db, input, deps) {
     const owner = await registeredWorkerArchiveOwner(db, id);
     requireProof(owner.workerInstance === b.sourceInstanceId && row.instance_id === b.sourceInstanceId
       && row.upstream === row.promise_upstream && row.upstream === job.request_payload.upstreamBaseUrl
-      && owner.envelope.contentSignature === b.assignmentSignature);
+      && owner.baseUrl === row.upstream && same(owner.envelope, envelope));
   } else requireProof(row.instance_id === hubInstanceId && row.instance_id !== b.sourceInstanceId
     && row.worker_instance === b.sourceInstanceId && same(job.request_payload.engineRequest, envelope.request));
-  const [generation] = await db.execute(sql`SELECT g.id FROM progressive_generations g
-    JOIN calculation_epochs e ON e.id=g.epoch_id WHERE g.id=${b.generationId}::uuid
-      AND e.id=${b.epochId}::uuid AND g.campaign_id=${job.campaign_id}::uuid`);
-  requireProof(generation);
+  // Campaign/epoch rows belong to the hub. A registered worker normally has
+  // no mirrored campaign_id, generation or epoch; its authority is the exact
+  // authenticated upstream and immutable signed assignment verified above.
+  // The controller must pair BOTH independent proofs before reading files.
+  let campaignOwner = null;
+  if (role === "hub") {
+    [campaignOwner] = await db.execute(sql`SELECT c.id::text AS "campaignId",
+        g.id::text AS "generationId",e.id::text AS "epochId",g.plan_revision_id::text AS "planRevisionId",
+        c.status AS "campaignStatus",g.status AS "generationStatus"
+      FROM progressive_generations g JOIN calculation_epochs e ON e.id=g.epoch_id AND e.current
+      JOIN sim_campaigns c ON c.id=g.campaign_id AND c.id=${job.campaign_id}::uuid
+        AND c.current_plan_revision_id=g.plan_revision_id AND c.status IN ('active','attention','paused')
+      WHERE g.id=${b.generationId}::uuid AND e.id=${b.epochId}::uuid AND g.status IN ('active','attention')`);
+    requireProof(campaignOwner);
+  }
+  const assignmentOwner = { executionId: id, solverId: b.registeredSolverId, promiseId: b.promiseId,
+    epochId: envelope.scope.epochId, generationId: envelope.scope.generationId };
   // The full terminal bytes are independently supplied; archived/normalized
   // row headers alone cannot manufacture a stop proof or unreported history.
   const validated = validateProgressiveRemoteReport(terminalReport, envelope);
@@ -188,16 +201,22 @@ export async function inspectOwner(db, input, deps) {
   return { role, scopeSha256: input.scopeSha256, workerInstanceId: b.sourceInstanceId, hubInstanceId,
     nodeRuntimeSha256: input.nodeRuntimeSha256,
     authorizationSha256: hash(authorization),
+    localCampaignId: job.campaign_id, campaignOwner, assignmentOwner,
     engineRequest: envelope.request, stopProof: stop,
     envelopeSha256: hash(envelope), reportsSha256: hash(reports), points,
-    ownerSha256: hash({ job: identityJob, authorization, nodeRuntimeSha256: input.nodeRuntimeSha256, promise: [row.promise_id,row.promise_status],
+    ownerSha256: hash({ job: identityJob, campaignOwner, assignmentOwner, authorization, nodeRuntimeSha256: input.nodeRuntimeSha256, promise: [row.promise_id,row.promise_status],
       instance: row.instance_id, envelope, reports, points }) };
 }
 
 export function compareOwners(hz, hub) {
-  requireProof(hz.role === "hz" && hub.role === "hub" && hz.scopeSha256 === hub.scopeSha256
-    && hz.workerInstanceId === hub.workerInstanceId && hz.hubInstanceId === hub.hubInstanceId
-    && hz.envelopeSha256 === hub.envelopeSha256 && hz.reportsSha256 === hub.reportsSha256 && same(hz.points, hub.points));
+  requireProof(hz.role === "hz" && hub.role === "hub");
+  for (const key of ["scopeSha256", "workerInstanceId", "hubInstanceId", "authorizationSha256", "assignmentOwner",
+    "envelopeSha256", "reportsSha256", "points", "engineRequest", "stopProof"]) requireProof(same(hz[key], hub[key]));
+  requireProof(hz.campaignOwner === null && hub.campaignOwner
+    && hub.localCampaignId === hub.campaignOwner.campaignId
+    && (hz.localCampaignId === null || hz.localCampaignId === hub.localCampaignId)
+    && hub.campaignOwner.generationId === hz.assignmentOwner.generationId
+    && hub.campaignOwner.epochId === hz.assignmentOwner.epochId);
 }
 
 export async function cloudBinding(db, input, deps) {

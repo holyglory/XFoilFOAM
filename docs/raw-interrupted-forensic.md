@@ -35,7 +35,9 @@ Selection has exactly `kind`, `roots`, `unitId`. `whole-unreported-job` requires
 zero completed cases, roots exactly `cases`, `meshes`, and a null unit ID.
 `next-unreported-angle` requires the exact next ordered unit; its first root is
 `cases/<case-slug>/transient_a<completedCases>`, followed only by explicitly
-owned `meshes/<mesh-id>` roots. No published sibling case is included. The source
+owned `meshes/<mesh-id>` roots or exact
+`meshes/<mesh-id>/recipe-<64 lowercase hex>/constant/polyMesh` roots. The latter
+select only the exact mesh dependency of an absolute native link. No published sibling case is included. The source
 directory's basename must equal the exact engine job UUID. Only selected case
 and mesh trees are read; links cannot add directories to the scope.
 
@@ -81,6 +83,13 @@ directories are restored. Every original internal symlink is authenticated in
 the inventory and checked against the selected closure, but remains metadata:
 restore never creates a symlink or writes through one. Unsafe/dangling links,
 hardlinks, special files, traversal and private configuration names are refused.
+An original absolute `constant/polyMesh` link is permitted only as unchanged
+metadata: its prefix must be `/data/airfoilfoam/jobs/<this exact job UUID>/`,
+its remainder must match `meshes/<id>/recipe-<64 lowercase hex>/constant/polyMesh`,
+and the complete inventory must contain that target as a real selected directory.
+The source must itself end in `/constant/polyMesh` inside `cases/`. No other
+absolute, dot segment, sibling job/case, missing mesh or symlink target is allowed.
+Neither capture nor restore dereferences it; restore still creates no symlinks.
 
 ## Manual operator contract
 
@@ -136,7 +145,18 @@ No mount, symlink, ownership, runtime or scientific record is repaired.
 Both actual databases independently verify the registered source, signed
 dispatch/authorization, ordered units, complete acknowledged report sequence and
 the independently supplied full terminal report/stop signature. A normalized
-header with missing report bytes cannot replace that report. Existing prior
+header with missing report bytes cannot replace that report.
+Hub alone proves the current epoch, the signed generation's exact campaign,
+active/attention generation, active/attention/paused campaign and current plan
+revision. HZ has no local campaign/generation/epoch requirement. Its proof uses
+the installed `registeredWorkerArchiveOwner`, current authenticated upstream,
+registered solver, closed promise, immutable authorized submission intent and
+the same complete verified envelope. The controller explicitly pairs the
+assignment identities and Hub owner; an optional non-null worker campaign ID
+must match Hub. Divergent partial identities refuse. Both proofs and Hub owner
+facts are pinned into the review and final NOWAIT recheck.
+
+Existing prior
 attempt IDs and point signatures must match across both instances; selected
 unreported angles may have no result, attempt or evidence artifact. Active
 leases, producers, deliveries, reclamation, conflicts or continuations refuse.
@@ -168,3 +188,23 @@ live calls. Run the existing `progressive-archive-reclaim/native-reclaim`
 Coordinator check from the assigned worktree. Live use and any later DB
 acknowledgement/retirement remain separately authorized owner operations. Keep
 source custody until that separate workflow proves it can safely release it.
+
+The native adapter imports `get_settings`, `PolarRequest`, `JobStore` and
+`_namespace_identity` from the exact per-server engine revision. The worker
+image installs them in `/opt/airfoilfoam-venv`; the API image uses its own Python
+installation. `importlib` locates their actual installed source files before
+hashing; `/app/src` is not assumed to be the executing package. The fixed data
+namespace remains `/data/airfoilfoam/jobs/<job>` and `submissions/<job>`. Native
+owner boot/PID namespace/UID, request normalization/dispatch digest and runtime
+process fields are read and rechecked, not reconstructed from a build label.
+The bundle's `engineSourceSha256` is distinct from a stored solver runtime's
+`application_source_sha256`, package/binary fingerprints and `source_revision`;
+those scientific provenance fields remain unchanged.
+
+Node runs the actual `/app/packages/{db,core,engine-client}/src` exports in the
+installed sweeper through tsx. Sources, manifests and lockfile are hash-pinned
+to the Node revision; Node binary/runtime and database-driver entry hashes enter
+the owner proof. The limited `/opt/airfoilfoam-retention` Python environment in
+the Node image is not used for raw capture or GCS. Actual Python SDK/package
+versions enter the source/cloud runtime proof; API and worker versions need not
+be equal, but each reviewed identity must remain exact throughout its command.

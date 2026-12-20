@@ -1707,7 +1707,7 @@ def test_verified_archive_extractor_bounds_local_tar_and_manifest(
     assert not (tmp_path / "manifest-limit").exists()
 
 
-def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
+def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False, real_links=False):
     path = Path(__file__).resolve().parents[1] / "scripts/deploy/raw_interrupted_forensic.py"
     spec = importlib.util.spec_from_file_location("raw_forensic_operator", path)
     module = importlib.util.module_from_spec(spec)
@@ -1717,11 +1717,13 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
     source.mkdir(mode=0o700)
     ordinal = 3 if partial else 0
     transient = f"cases/c12_u34/transient_a{ordinal}"
+    mesh = "meshes/c12/recipe-" + "6" * 64 + "/constant/polyMesh" if real_links else "meshes/shared/polyMesh"
+    link = "/data/airfoilfoam/jobs/" + job + "/" + mesh if real_links else "../../../../meshes/shared/polyMesh"
     files = {
         transient + "/postProcessing/forceCoeffs/0/coefficient.dat": b"# Time Cd Cl\n0.25 0.02 0.1\n",
         transient + "/log.solver": b"original interrupted solver log\n",
         transient + "/0.25/U": b"original field bytes\n",
-        "meshes/shared/polyMesh/faces": b"original mesh faces\n",
+        mesh + "/faces": b"original mesh faces\n",
     }
     for name, raw in files.items():
         target = source / name
@@ -1736,7 +1738,7 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
         files[target.relative_to(source).as_posix()] = None
     (source / transient / "empty").mkdir()
     (source / transient / "constant").mkdir()
-    (source / transient / "constant/polyMesh").symlink_to("../../../../meshes/shared/polyMesh")
+    (source / transient / "constant/polyMesh").symlink_to(link)
     if partial:
         # Published siblings are excluded, byte-for-byte, from this scope.
         for n in range(3):
@@ -1745,16 +1747,16 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
             (prior / "engine_evidence.tar.zst").write_bytes(b"existing attempt must remain outside copy")
     else:
         (source / "cases/c12_u34/constant").mkdir()
-        (source / "cases/c12_u34/constant/polyMesh").symlink_to("../../../meshes/shared/polyMesh")
+        (source / "cases/c12_u34/constant/polyMesh").symlink_to(link if real_links else "../../../meshes/shared/polyMesh")
     units = [{"unitId": f"{n:08d}-3333-4333-8333-333333333333", "token": f"{n:08d}-4444-4444-8444-444444444444", "alpha": n - 2}
              for n in range(1, 5)]
-    binding = {"sourceInstanceId": "synthetic-worker", "registeredSolverId": "20000000-2222-4222-8222-222222222222",
+    binding = {"sourceInstanceId": "80000000-2222-4222-8222-222222222222" if real_links else "synthetic-worker", "registeredSolverId": "20000000-2222-4222-8222-222222222222",
                "engineJobId": job, "engineSourceSha256": "d" * 64, "assignmentSignature": "a" * 64,
                "epochId": "30000000-2222-4222-8222-222222222222", "generationId": "40000000-2222-4222-8222-222222222222",
                "promiseId": "50000000-2222-4222-8222-222222222222", "units": units, "completedCases": ordinal,
                "stop": {"simJobId": job, "assignmentSignature": "a" * 64, "sequence": 9,
                         "contentSignature": "b" * 64, "stoppedEngineJobId": job}}
-    selection = {"kind": "next-unreported-angle", "roots": [transient, "meshes/shared"], "unitId": units[ordinal]["unitId"]} if partial else {
+    selection = {"kind": "next-unreported-angle", "roots": [transient, mesh if real_links else "meshes/shared"], "unitId": units[ordinal]["unitId"]} if partial else {
         "kind": "whole-unreported-job", "roots": ["cases", "meshes"], "unitId": None}
     scope = {"schemaVersion": 1, "purpose": module.PURPOSE, "binding": binding, "selection": selection}
     raw = module.canonical(scope)
@@ -1792,7 +1794,7 @@ def _raw_copy(p):
 
 
 def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False):
-    p = _raw_forensic(tmp_path, monkeypatch, partial=partial)
+    p = _raw_forensic(tmp_path, monkeypatch, partial=partial, real_links=database)
     spec = importlib.util.spec_from_file_location("raw_driver", Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_operator.py")
     driver = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(driver)
@@ -1827,9 +1829,14 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False)
     if owners is None:
         common = {"scopeSha256": p.pins["scopeSha256"], "workerInstanceId": b["sourceInstanceId"],
                   "authorizationSha256": "5" * 64,
+                  "assignmentOwner": {"executionId": b["engineJobId"], "solverId": b["registeredSolverId"], "promiseId": b["promiseId"],
+                                      "generationId": b["generationId"], "epochId": b["epochId"]},
                   "hubInstanceId": hub, "envelopeSha256": "1" * 64, "reportsSha256": "2" * 64,
                   "points": [], "engineRequest": request, "stopProof": stop}
         owners = [{**common, "role": role, "ownerSha256": ("3" if role == "hz" else "4") * 64} for role in ("hz", "hub")]
+        owners[0].update(localCampaignId=None, campaignOwner=None)
+        owners[1].update(localCampaignId="70000000-2222-4222-8222-222222222222", campaignOwner={
+            "campaignId": "70000000-2222-4222-8222-222222222222", "generationId": b["generationId"], "epochId": b["epochId"]})
     for owner in owners:
         owner["scopeSha256"] = p.pins["scopeSha256"]
     from airfoilfoam.models import PolarRequest
@@ -2028,7 +2035,7 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
         assert target == after[name][1]
 
 
-@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "authorization mismatch", "owner race", "producer race", "identity race", "record inode race"])
+@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "authorization mismatch", "worker campaign mismatch", "hub campaign missing", "hub generation mismatch", "signed owner mismatch", "owner race", "producer race", "identity race", "record inode race"])
 def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tmp_path, monkeypatch, fault):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
@@ -2052,6 +2059,14 @@ def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tm
         p.owner_peers[1].changed = True
     elif fault == "authorization mismatch":
         p.owner_peers[1].value["authorizationSha256"] = "0" * 64
+    elif fault == "worker campaign mismatch":
+        p.owner_peers[0].value["localCampaignId"] = "90000000-2222-4222-8222-222222222222"
+    elif fault == "hub campaign missing":
+        p.owner_peers[1].value["campaignOwner"] = None
+    elif fault == "hub generation mismatch":
+        p.owner_peers[1].value["campaignOwner"]["generationId"] = "90000000-2222-4222-8222-222222222222"
+    elif fault == "signed owner mismatch":
+        p.owner_peers[1].value["assignmentOwner"] = {**p.owner_peers[1].value["assignmentOwner"], "epochId": "90000000-2222-4222-8222-222222222222"}
     else:
         capture = p.source_peer.capture
         def race(*args):
@@ -2117,6 +2132,85 @@ def test_raw_manual_driver_will_not_wait_for_busy_native_execution_or_create_mis
         p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
     assert not (p.source / "cancelled").exists()
     assert not (p.submission / ".submission-cancelled.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["other job", "sibling case", "dot escape", "missing mesh", "other absolute", "wrong target suffix", "wrong source suffix", "special", "uppercase recipe"])
+def test_raw_absolute_mesh_metadata_refuses_foreign_or_missing_links_at_every_boundary(tmp_path, monkeypatch, fault):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True, real_links=True), tmp_path)
+    inventory = json.loads(p.inventory)
+    row = next(r for r in inventory["entries"] if r["kind"] == "symlink")
+    original_path, original_target = row["path"], row["target"]
+    prefix = "/data/airfoilfoam/jobs/" + p.source.name + "/"
+    if fault == "other job":
+        row["target"] = row["target"].replace(p.source.name, "90000000-2222-4222-8222-222222222222")
+    elif fault == "sibling case":
+        row["target"] = prefix + "cases/c12_u34/transient_a2/constant/polyMesh"
+    elif fault == "dot escape":
+        row["target"] = row["target"].replace("/constant/", "/constant/../constant/")
+    elif fault == "missing mesh":
+        row["target"] = row["target"].replace("6" * 64, "7" * 64)
+    elif fault == "other absolute":
+        row["target"] = "/etc/hosts"
+    elif fault == "wrong target suffix":
+        row["target"] += "/faces"
+    elif fault == "wrong source suffix":
+        row["path"] += "Wrong"
+    elif fault == "special":
+        row["target"] = row["target"].replace("/meshes/", "//meshes/")
+    else:
+        row["target"] = row["target"].replace("6" * 64, "A" * 64)
+    bad = p.module.canonical(inventory)
+    pin = p.module.sha(bad)
+    source_link = p.source / original_path
+    source_link.unlink()
+    (p.source / row["path"]).symlink_to(row["target"])
+    with pytest.raises(ValueError):
+        p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+    (p.source / row["path"]).unlink()
+    source_link.symlink_to(original_target)
+    with pytest.raises(ValueError):
+        p.module.encode(p.source, p.raw, bad, tmp_path / "must-not-encode", pins=p.pins,
+                        inventory_sha256=pin, authority=p.authority)
+    with pytest.raises(ValueError):
+        p.module.restore(p.archive, p.raw, bad, tmp_path / "must-not-restore", pins=p.pins,
+            inventory_sha256=pin, envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority)
+    with pytest.raises(ValueError):
+        p.module.copy_to_google(p.archive, p.raw, bad, pins=p.pins, inventory_sha256=pin,
+            envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority, cloud=p.cloud)
+    assert not p.client.objects
+
+    # Even an internally checksummed, independently pinned private cloud object
+    # may contain unsafe link metadata. Rebuild only this synthetic outer tar;
+    # original source bytes are unchanged and no canonical evidence is made.
+    forged = tmp_path / "forged.raw-forensic.tar"
+    with tarfile.open(p.archive, "r:") as source, tarfile.open(forged, "w", format=tarfile.USTAR_FORMAT) as destination:
+        for member in source:
+            body = bad if member.name == p.module.INVENTORY else source.extractfile(member).read()
+            member.size = len(body)
+            destination.addfile(member, io.BytesIO(body))
+    forged.chmod(0o400)
+    forged_proof = {**p.proof, "inventorySha256": pin,
+                    "envelopeSha256": p.module.sha(forged.read_bytes()), "envelopeBytes": forged.stat().st_size}
+    metadata = {"scope-sha256": p.pins["scopeSha256"], "inventory-sha256": pin}
+    with p.cloud(p.scope) as store:
+        key = f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{forged_proof["envelopeSha256"]}.tar'
+        remote = p.module._remote(store, forged, key, metadata)
+        verification = {**forged_proof, "restoredFiles": len(p.files), "verifiedLinks": 1}
+        receipt = {"schemaVersion": 1, "purpose": p.module.PURPOSE, "pins": p.pins,
+                   "inventorySha256": pin, "object": remote, "verification": verification,
+                   "authorizesRegistration": False, "authorizesCleanup": False}
+        proof_bytes = p.module.canonical(receipt)
+        proof_file = tmp_path / "forged-proof.json"
+        proof_file.write_bytes(proof_bytes)
+        proof_file.chmod(0o400)
+        ref = p.module._remote(store, proof_file,
+            f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{p.module.sha(proof_bytes)}.json', metadata)
+        receipt_bytes = p.module.canonical({**receipt, "proofObject": ref})
+    with pytest.raises(ValueError):
+        p.module.restore_from_google(receipt_bytes, receipt_sha256=p.module.sha(receipt_bytes), scope_bytes=p.raw,
+            inventory_bytes=bad, pins=p.pins, inventory_sha256=pin, destination=tmp_path / "must-not-cloud-restore",
+            authority=p.authority, cloud=p.cloud)
+    assert not (tmp_path / "must-not-cloud-restore").exists()
 
 
 @pytest.mark.parametrize("fault", [None, "metadata account", "sdk account", "key credentials", "configured bucket", "credential override"])

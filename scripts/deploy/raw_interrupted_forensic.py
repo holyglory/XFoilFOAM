@@ -49,6 +49,7 @@ MAX_BYTES = 16 * 1024**3
 SCOPE = "forensic_scope.json"
 INVENTORY = "forensic_inventory.json"
 REFUSED = "Raw forensic operation refused; original custody remains required"
+MESH_LINK = r"meshes/[A-Za-z0-9][A-Za-z0-9_-]*/recipe-[a-f0-9]{64}/constant/polyMesh"
 _AUTHORITY = ContextVar("raw_forensic_authority", default=None)
 _CLOUD = ContextVar("raw_forensic_cloud", default=None)
 
@@ -127,7 +128,8 @@ def scope_input(raw, pins):
     else:
         require(s["kind"] == "next-unreported-angle" and s["unitId"] == b["units"][b["completedCases"]]["unitId"]
                 and re.fullmatch(r"cases/[A-Za-z0-9_.-]+/transient_a" + str(b["completedCases"]), roots[0])
-                and all(re.fullmatch(r"meshes/[A-Za-z0-9_.-]+", p) for p in roots[1:]), "unpublished angle scope differs")
+                and all(re.fullmatch(r"meshes/[A-Za-z0-9_.-]+", p) or re.fullmatch(MESH_LINK, p)
+                        for p in roots[1:]), "unpublished angle scope differs")
     return scope
 
 
@@ -270,6 +272,21 @@ def snapshot(root, scope):
     return rows, stamps
 
 
+def link_target(row, scope):
+    """Resolve metadata only. Never open, dereference or rewrite this target."""
+    target = row["target"]
+    require(type(target) is str and target and "\\" not in target
+            and all(32 <= ord(c) < 127 for c in target), "unsafe link metadata")
+    if target.startswith("/"):
+        prefix = "/data/airfoilfoam/jobs/" + scope["binding"]["engineJobId"] + "/"
+        require(target.startswith(prefix) and row["path"].startswith("cases/")
+                and row["path"].endswith("/constant/polyMesh"), "absolute link source or job differs")
+        target = target[len(prefix):]
+        require(re.fullmatch(MESH_LINK, target), "absolute link is not an exact job mesh recipe")
+        return target
+    return posixpath.normpath(posixpath.join(posixpath.dirname(row["path"]), target))
+
+
 def validate_rows(rows, scope):
     require(type(rows) is list and 0 < len(rows) <= MAX_ENTRIES, "invalid inventory size")
     mapped = {}
@@ -296,11 +313,10 @@ def validate_rows(rows, scope):
         if row["kind"] == "symlink":
             seen = {path}
             while row["kind"] == "symlink":
-                target = row["target"]
-                require(type(target) is str and target and not target.startswith("/") and "\\" not in target
-                        and all(32 <= ord(c) < 127 for c in target), "unsafe link metadata")
-                target = posixpath.normpath(posixpath.join(posixpath.dirname(row["path"]), target))
+                target = link_target(row, scope)
                 require(target in mapped and target not in seen, "link escapes selected closure or cycles")
+                require(not row["target"].startswith("/") or mapped[target]["kind"] == "directory",
+                        "absolute mesh target is not an inventoried real directory")
                 seen.add(target)
                 row = mapped[target]
     require([r["path"] for r in rows] == sorted(mapped), "inventory order differs")

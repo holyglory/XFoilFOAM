@@ -17,7 +17,6 @@ import io
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import select
 import shlex
@@ -179,7 +178,7 @@ def review_inventory(scope, inventory):
         reached = set()
         while pending:
             row = pending.pop()
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(row["path"]), row["target"]))
+            target = raw.link_target(row, scope)
             require(target in mapped)
             mesh = next((root for root in scope["selection"]["roots"][1:]
                          if target == root or target.startswith(root + "/")), None)
@@ -236,9 +235,13 @@ def source_package(repo, revision, servers):
 
 def compare_owners(hz, hub, pins):
     require(hz["role"] == "hz" and hub["role"] == "hub")
-    for key in ("scopeSha256", "workerInstanceId", "hubInstanceId", "authorizationSha256", "envelopeSha256", "reportsSha256", "points", "engineRequest", "stopProof"):
+    for key in ("scopeSha256", "workerInstanceId", "hubInstanceId", "authorizationSha256", "assignmentOwner", "envelopeSha256", "reportsSha256", "points", "engineRequest", "stopProof"):
         require(hz[key] == hub[key])
-    require(hz["scopeSha256"] == pins["scopeSha256"])
+    require(hz["scopeSha256"] == pins["scopeSha256"] and hz["campaignOwner"] is None
+            and hub["campaignOwner"] is not None and hub["localCampaignId"] == hub["campaignOwner"]["campaignId"]
+            and hz["localCampaignId"] in (None, hub["localCampaignId"])
+            and hub["campaignOwner"]["generationId"] == hz["assignmentOwner"]["generationId"]
+            and hub["campaignOwner"]["epochId"] == hz["assignmentOwner"]["epochId"])
 
 
 def snapshot_authority(directory, capture_sha, review_sha, package_sha, *, require_envelope=True):

@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { inspectOwner, lockedOwner, cloudBinding } from "../../scripts/deploy/raw-interrupted-owner.mjs";
+import { inspectOwner, lockedOwner, cloudBinding, compareOwners } from "../../scripts/deploy/raw-interrupted-owner.mjs";
 const root = resolve(import.meta.dirname, "../..");
 const require = createRequire(root + "/packages/db/package.json");
 const postgres = require("postgres"), { drizzle } = require("drizzle-orm/postgres-js"), { sql } = require("drizzle-orm");
@@ -17,7 +17,7 @@ const { OPENCFD_2606_ENGINE } = require("../engine-client/src/engine-identity.ts
 const { REMOTE_HUB_SYNC_PATH } = require("@aerodb/core");
 const hubBase = "https://hub.example.org" + REMOTE_HUB_SYNC_PATH;
 const input = JSON.parse(readFileSync(0, "utf8"));
-const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = randomUUID();
+const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = randomUUID(), plan = randomUUID(), other = randomUUID();
 const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
 const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
   expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
@@ -57,13 +57,12 @@ try {
         "finishedAt" timestamptz,"ingestedAt" timestamptz,"polledAt" timestamptz,"updatedAt" timestamptz,
         ingest_lease_token text,ingest_lease_expires_at timestamptz,completed_cases int,total_cases int,
         campaign_id uuid,parent_job_id uuid,request_payload jsonb);
-      CREATE TABLE sync_api_settings (id int,instance_id text,remote_solver_registered_id uuid,
+      CREATE TABLE sync_api_settings (id int,instance_id uuid,remote_solver_registered_id uuid,
         remote_solver_enabled bool,upstream_base_url text,remote_solver_auth_token text);
       CREATE TABLE sync_sweep_promises (id uuid,status text,registered_solver_id uuid,source_instance_id text,source_base_url text);
       CREATE TABLE registered_remote_solvers (id uuid,instance_id text,revoked_at timestamptz);
       CREATE TABLE progressive_worker_submission_intents (sim_job_id uuid,assignment_signature text,"authorization" jsonb);
       CREATE TABLE progressive_remote_dispatches (sim_job_id uuid,promise_id uuid,solver_id uuid,content_signature text,envelope jsonb);
-      CREATE TABLE calculation_epochs (id uuid); CREATE TABLE progressive_generations (id uuid,epoch_id uuid,campaign_id uuid);
       CREATE TABLE progressive_worker_reports (sim_job_id uuid,sequence bigint,content_signature text,assignment_signature text,acknowledged_at timestamptz);
       CREATE TABLE progressive_remote_reports (sim_job_id uuid,sequence bigint,content_signature text);
       CREATE TABLE progressive_remote_report_obligations (sim_job_id uuid);
@@ -81,13 +80,22 @@ try {
       CREATE TABLE progressive_remote_evidence_receipts (sim_job_id uuid,result_attempt_id uuid,remote_result_attempt_id uuid,point_content_signature text);
       CREATE TABLE progressive_remote_report_sources (sim_job_id uuid,point_content_signature text);
     `);
+    if (role === "hub") {
+      await client.unsafe(`CREATE TABLE calculation_epochs (id uuid,"current" boolean);
+        CREATE TABLE sim_campaigns (id uuid,status text,current_plan_revision_id uuid);
+        CREATE TABLE progressive_generations (id uuid,epoch_id uuid,campaign_id uuid,plan_revision_id uuid,status text)`);
+      await db.execute(sql`INSERT INTO calculation_epochs VALUES (${b.epochId}::uuid,true)`);
+      await db.execute(sql`INSERT INTO sim_campaigns VALUES (${campaign}::uuid,'active',${plan}::uuid)`);
+      await db.execute(sql`INSERT INTO progressive_generations VALUES (${b.generationId}::uuid,${b.epochId}::uuid,
+        ${campaign}::uuid,${plan}::uuid,'active')`);
+    }
     const authorization = { kind: "authorized", executionId: b.engineJobId, contentSignature: b.assignmentSignature,
       authorizedAt: "2026-01-01T00:00:00Z", expiresAt: "2026-01-01T00:15:00Z" };
     const payload = role === "hz" ? { remoteSolver: true, syncPromiseId: b.promiseId,
       upstreamBaseUrl: hubBase, remoteProgressiveExecution: envelope }
       : { engineRequest, remoteStartAuthorization: authorization };
     await db.execute(sql`INSERT INTO sim_jobs VALUES (${b.engineJobId}::uuid,${b.engineJobId},'cancelled','cancelled',
-      now(),now(),now(),now(),NULL,NULL,${b.completedCases},${units.length},${campaign}::uuid,NULL,${JSON.stringify(payload)}::jsonb)`);
+      now(),now(),now(),now(),NULL,NULL,${b.completedCases},${units.length},${role === "hub" ? campaign : null}::uuid,NULL,${JSON.stringify(payload)}::jsonb)`);
     await db.execute(sql`INSERT INTO sync_api_settings VALUES (1,${role === "hz" ? b.sourceInstanceId : hub},
       ${b.registeredSolverId}::uuid,${role === "hz"},${hubBase},'synthetic-private-worker-token')`);
     await db.execute(sql`INSERT INTO sync_sweep_promises VALUES (${b.promiseId}::uuid,'cancelled',${b.registeredSolverId}::uuid,
@@ -97,8 +105,6 @@ try {
       ${b.assignmentSignature},${JSON.stringify(authorization)}::jsonb)`);
     await db.execute(sql`INSERT INTO progressive_remote_dispatches VALUES (${b.engineJobId}::uuid,${b.promiseId}::uuid,
       ${b.registeredSolverId}::uuid,${b.assignmentSignature},${JSON.stringify(envelope)}::jsonb)`);
-    await db.execute(sql`INSERT INTO calculation_epochs VALUES (${b.epochId}::uuid)`);
-    await db.execute(sql`INSERT INTO progressive_generations VALUES (${b.generationId}::uuid,${b.epochId}::uuid,${campaign}::uuid)`);
     for (let sequence = 1; sequence <= b.stop.sequence; sequence++) {
       const signature = sequence === b.stop.sequence ? b.stop.contentSignature : analysisContentHash({ sequence });
       await db.execute(sql`INSERT INTO progressive_worker_reports VALUES (${b.engineJobId}::uuid,${sequence},${signature},${b.assignmentSignature},now())`);
@@ -120,6 +126,14 @@ try {
     const request = { role, scope, scopeSha256: input.scopeSha256, terminalReport: terminal, hubInstanceId: hub,
       nodeRuntimeSha256: (role === "hz" ? "7" : "8").repeat(64) };
     const proof = await db.transaction(tx => inspectOwner(tx, request, deps), { accessMode: "read only" });
+    if (role === "hz") {
+      assert.equal(proof.localCampaignId, null);
+      assert.equal(proof.campaignOwner, null);
+      const [absent] = await db.execute(sql`SELECT to_regclass('progressive_generations') IS NULL
+        AND to_regclass('calculation_epochs') IS NULL AND to_regclass('sim_campaigns') IS NULL AS absent`);
+      assert.equal(absent.absent, true); // No invented local owner facts exist.
+    } else assert.deepEqual(proof.campaignOwner, { campaignId: campaign, generationId: b.generationId,
+      epochId: b.epochId, planRevisionId: plan, campaignStatus: "active", generationStatus: "active" });
     let handshake = 0;
     await lockedOwner(db, request, proof, async () => {
       handshake++;
@@ -140,6 +154,8 @@ try {
        [sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${b.assignmentSignature}`,
         sql`UPDATE progressive_remote_dispatches SET content_signature=${b.assignmentSignature}`]],
       [sql`INSERT INTO results VALUES (${b.engineJobId}::uuid,${b.engineJobId},${units[b.completedCases].alpha})`, sql`DELETE FROM results`],
+      [sql`UPDATE sync_api_settings SET instance_id=${other}`, sql`UPDATE sync_api_settings SET instance_id=${role === "hz" ? b.sourceInstanceId : hub}`],
+      [sql`UPDATE sync_sweep_promises SET registered_solver_id=${other}::uuid`, sql`UPDATE sync_sweep_promises SET registered_solver_id=${b.registeredSolverId}::uuid`],
     ]) {
       for (const statement of Array.isArray(bad) ? bad : [bad]) await db.execute(statement);
       await refuse();
@@ -147,6 +163,32 @@ try {
     }
     await assert.rejects(inspectOwner(db, { ...request, terminalReport: { ...terminal, stopProof: { ...stopProof, producer_stopped: false } } }, deps));
     await assert.rejects(inspectOwner(db, { ...request, scope: { ...scope, binding: { ...b, units: [...b.units].reverse() } } }, deps));
+    for (const field of ["epochId", "generationId", "promiseId", "registeredSolverId", "engineJobId"])
+      await assert.rejects(inspectOwner(db, { ...request, scope: { ...scope, binding: { ...b, [field]: other } } }, deps));
+    if (role === "hz") {
+      for (const [bad, repair] of [
+        [sql`UPDATE sync_api_settings SET remote_solver_auth_token=''`, sql`UPDATE sync_api_settings SET remote_solver_auth_token='synthetic-private-worker-token'`],
+        [sql`UPDATE sync_sweep_promises SET source_base_url='https://other.example.org/api/sync/v1'`, sql`UPDATE sync_sweep_promises SET source_base_url=${hubBase}`],
+        [sql`UPDATE progressive_worker_submission_intents SET "authorization"='{}'::jsonb`, sql`UPDATE progressive_worker_submission_intents SET "authorization"=${JSON.stringify(authorization)}::jsonb`],
+        [sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{remoteProgressiveExecution,scope,epochId}',${JSON.stringify(other)}::jsonb)`,
+         sql`UPDATE sim_jobs SET request_payload=${JSON.stringify(payload)}::jsonb`],
+      ]) { await db.execute(bad); await refuse(); await db.execute(repair); }
+    } else {
+      for (const [bad, repair] of [
+        [sql`UPDATE sim_jobs SET campaign_id=NULL`, sql`UPDATE sim_jobs SET campaign_id=${campaign}::uuid`],
+        [sql`UPDATE sim_jobs SET campaign_id=${other}::uuid`, sql`UPDATE sim_jobs SET campaign_id=${campaign}::uuid`],
+        [sql`UPDATE sim_campaigns SET status='cancelled'`, sql`UPDATE sim_campaigns SET status='active'`],
+        [sql`UPDATE sim_campaigns SET current_plan_revision_id=${other}::uuid`, sql`UPDATE sim_campaigns SET current_plan_revision_id=${plan}::uuid`],
+        [sql`UPDATE calculation_epochs SET "current"=false`, sql`UPDATE calculation_epochs SET "current"=true`],
+        [sql`UPDATE progressive_generations SET status='cancelled'`, sql`UPDATE progressive_generations SET status='active'`],
+        [sql`UPDATE progressive_generations SET campaign_id=${other}::uuid`, sql`UPDATE progressive_generations SET campaign_id=${campaign}::uuid`],
+        [sql`UPDATE progressive_generations SET epoch_id=${other}::uuid`, sql`UPDATE progressive_generations SET epoch_id=${b.epochId}::uuid`],
+        [sql`UPDATE progressive_generations SET id=${other}::uuid`, sql`UPDATE progressive_generations SET id=${b.generationId}::uuid`],
+        [sql`UPDATE progressive_generations SET plan_revision_id=${other}::uuid`, sql`UPDATE progressive_generations SET plan_revision_id=${plan}::uuid`],
+        [sql`UPDATE progressive_remote_dispatches SET envelope=jsonb_set(envelope,'{scope,generationId}',${JSON.stringify(other)}::jsonb)`,
+         sql`UPDATE progressive_remote_dispatches SET envelope=${JSON.stringify(envelope)}::jsonb`],
+      ]) { await db.execute(bad); await refuse(); await db.execute(repair); }
+    }
     const after = await inspectOwner(db, request, deps); assert.deepEqual(after, proof);
     // A changed identity between dry review and final row locking must refuse.
     await db.execute(sql`UPDATE sim_jobs SET engine_state='failed'`);
@@ -162,6 +204,15 @@ try {
   }
   assert.equal(peers[0].proof.envelopeSha256, peers[1].proof.envelopeSha256);
   assert.deepEqual(peers[0].proof.points, peers[1].proof.points);
+  compareOwners(peers[0].proof, peers[1].proof);
+  for (const field of ["generationId", "epochId", "executionId", "solverId", "promiseId"]) {
+    const divergent = structuredClone(peers[0].proof);
+    divergent.assignmentOwner[field] = other;
+    assert.throws(() => compareOwners(divergent, peers[1].proof));
+  }
+  const foreignCampaign = { ...peers[0].proof, localCampaignId: other };
+  assert.throws(() => compareOwners(foreignCampaign, peers[1].proof));
+  assert.throws(() => compareOwners({ ...peers[0].proof, campaignOwner: peers[1].proof.campaignOwner }, peers[1].proof));
   process.stdout.write(JSON.stringify({ scope, engineRequest, terminal, hub, owners: peers.map(peer => peer.proof) }));
 } finally {
   await Promise.all(clients.map(client => client.end({ timeout: 2 })));
