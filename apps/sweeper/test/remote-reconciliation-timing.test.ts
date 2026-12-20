@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { WorkerReportReadPhase } from "@aerodb/db/progressive-report-reader";
-import { measureRemoteReconciliationStep } from "../src/remote-reconciliation-timing";
+import { measureRemoteReconciliationStep, RemoteStartTiming } from "../src/remote-reconciliation-timing";
 
 const workerReportReadPhases = [
   "worker_report_catalog", "worker_report_owner", "worker_report_restore",
@@ -11,6 +11,31 @@ const workerReportReadPhases = [
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it("reports a timed out intent queue once even when the abandoned turn drains later", () => {
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const timing = new RemoteStartTiming();
+  timing.enter("authorization");
+  now += 90;
+  timing.remainingMs = 45_000;
+  const enter = timing.permit("intent");
+  now += 20_000;
+  timing.permitResult = "check_failed";
+  timing.finish("observe");
+  enter("connection");
+  timing.finish("error");
+  expect(log).toHaveBeenCalledOnce();
+  expect(JSON.parse(log.mock.calls[0][0])).toEqual({
+    component: "progressive-remote-start", phase: "intent_queue", outcome: "observe",
+    lastPermit: "intent", permitResult: "check_failed",
+    durationMs: 20_090, remainingMs: 45_000, checkedAt: expect.any(String),
+    phasesMs: { owner: 0, authorization: 90, intent_queue: 20_000 },
+  });
+  log.mockImplementation(() => { throw new Error("unavailable"); });
+  expect(() => new RemoteStartTiming().finish("submitted")).not.toThrow();
 });
 
 it("measures a real completed step without including its payload", async () => {

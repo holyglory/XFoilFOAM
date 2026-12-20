@@ -7860,6 +7860,8 @@ async function admitRemoteSolverTickRun(
       let admitted = false;
       let assignedCount = 0;
       let submittedCount = 0;
+      const outcomes = { submitted: 0, waiting: 0, observe: 0, stop_required: 0, identity_conflict: 0, error: 0, skipped: 0 };
+      let batches = 0;
       let lastOutcome: string | null = null;
       const attemptedAssignments = new Set<string>();
       for (
@@ -7921,6 +7923,7 @@ async function admitRemoteSolverTickRun(
           ORDER BY job."createdAt" ASC, job.id ASC LIMIT ${concurrency}
         `);
         if (assigned.length) {
+          batches++;
           assignedCount += assigned.length;
           for (const job of assigned) attemptedAssignments.add(String(job.id));
           // Shape the whole parallel batch before any authorization request.
@@ -7937,6 +7940,7 @@ async function admitRemoteSolverTickRun(
             availableSlots -= slots;
             return true;
           });
+          outcomes.skipped += assigned.length - affordable.length;
           await runWithConcurrency(affordable, concurrency, async (job) => {
             const jobId = String(job.id);
             try {
@@ -7945,10 +7949,11 @@ async function admitRemoteSolverTickRun(
                 engine,
                 jobId,
               );
+              outcomes[submitted.kind]++;
               if (submitted.kind === "submitted") {
                 admitted = true;
                 submittedCount += 1;
-              } else lastOutcome = `${submitted.kind}: ${submitted.reason}`;
+              } else lastOutcome = submitted.kind;
               if (submitted.kind === "stop_required") {
                 await db
                   .update(simJobs)
@@ -7960,6 +7965,7 @@ async function admitRemoteSolverTickRun(
                   .where(eq(simJobs.id, jobId));
               }
             } catch (error) {
+              outcomes.error++;
               await db
                 .update(simJobs)
                 .set({
@@ -8049,8 +8055,7 @@ async function admitRemoteSolverTickRun(
           admitted = true;
           break;
         }
-        if (outcome && "reason" in outcome)
-          lastOutcome = `${outcome.kind}: ${outcome.reason}`;
+        if (outcome && "reason" in outcome) lastOutcome = outcome.kind;
         break;
       }
       if (admitted) await setStatus(db, "solving", null);
@@ -8060,6 +8065,8 @@ async function admitRemoteSolverTickRun(
             component: "progressive-remote-admission",
             assigned: assignedCount,
             submitted: submittedCount,
+            batches,
+            outcomes,
             lastOutcome,
           }),
         );

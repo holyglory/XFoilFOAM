@@ -396,6 +396,7 @@ export async function verifyProgressiveWorkerSubmission(
         });
       process.env.ENGINE_CONTROL_PLANE_TOKEN =
         "isolated-progressive-control-plane-token";
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
       try {
         // The production tick calls this before it may request the exact start.
         // A capacity refusal for a sibling neither renews it nor holds admission.
@@ -419,7 +420,21 @@ export async function verifyProgressiveWorkerSubmission(
           }),
         ]);
         expect(admissions).toContain(true);
+        const starts = log.mock.calls.map(([line]) => String(line))
+          .filter(line => line.includes('"progressive-remote-start"'));
+        expect(starts).toHaveLength(1);
+        expect(JSON.parse(starts[0])).toMatchObject({
+          outcome: "submitted", phase: "persist", permitResult: "accepted", remainingMs: expect.any(Number),
+          phasesMs: {
+            ready_queue: expect.any(Number), authorization: expect.any(Number),
+            intent_queue: expect.any(Number), intent_operation: expect.any(Number), intent_commit: expect.any(Number),
+            submit_queue: expect.any(Number), submit_disk: expect.any(Number), submit_operation: expect.any(Number),
+          },
+        });
+        for (const sensitive of [executionId, envelope.contentSignature, envelope.promiseId, envelope.solverId])
+          expect(starts[0]).not.toContain(sensitive);
       } finally {
+        log.mockRestore();
         upstream.mockRestore();
         await db.execute(
           sql`DELETE FROM sync_sweep_promises WHERE id=${busyPromise}::uuid`,

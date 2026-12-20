@@ -45,6 +45,7 @@ import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { effectiveMaxConcurrentJobs } from "./solver-capacity";
 import { performance } from "node:perf_hooks";
 import { refreshSubmissionDiskAdmission } from "./disk-admission";
+import type { PermitPhase } from "./remote-reconciliation-timing";
 
 export const GLOBAL_ADMISSION_WAIT_MS = 20_000;
 
@@ -808,6 +809,7 @@ export async function withGlobalAdmissionPermit<Value>(
   options: {
     engine?: EngineClient;
     beforeSubmit?: (connection: DB) => Promise<string | null>;
+    phase?: (phase: PermitPhase) => void;
   } = {},
 ): Promise<GlobalAdmissionResult<Value>> {
   let acceptedValue: Value | undefined;
@@ -817,12 +819,16 @@ export async function withGlobalAdmissionPermit<Value>(
   let waitExpired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = performance.now() + GLOBAL_ADMISSION_WAIT_MS;
+  const phase = (name: PermitPhase) => {
+    try { options.phase?.(name); } catch { /* diagnostics cannot affect ownership */ }
+  };
   const turn = queueGlobalAdmissionTurn();
   try {
     const transact = () => db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as DB;
       if (waitExpired || performance.now() >= deadline)
         return { kind: "check_failed" as const, error: "global admission wait timed out" };
+      phase("lock");
       await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
       await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
       const [scheduler] = (await tx.execute(sql`
@@ -842,6 +848,7 @@ export async function withGlobalAdmissionPermit<Value>(
           error: "global scheduler admission state is unavailable",
         };
       }
+      phase("capacity");
       let jobLane: { remote_solver: string | null } | undefined;
       if (!admissionLane) {
         [jobLane] = (await tx.execute(sql`
@@ -1041,6 +1048,7 @@ export async function withGlobalAdmissionPermit<Value>(
           };
         }
       }
+      phase("fence");
       const fence = await enforceSweeperAdmissionFence(tx, {
         policy: configuredAdmissionFencePolicy(),
       });
@@ -1058,6 +1066,7 @@ export async function withGlobalAdmissionPermit<Value>(
         effectiveAdmissionLane === "remote" ||
         jobCapacity?.remote_solver_claim === true;
       if (options.engine && needsDiskProof) {
+        phase("disk");
         const disk = await refreshSubmissionDiskAdmission(
           tx,
           options.engine,
@@ -1068,9 +1077,11 @@ export async function withGlobalAdmissionPermit<Value>(
           return { kind: "denied" as const, error: disk.reason ?? "Storage admission stopped" };
       }
       if (options.beforeSubmit) {
+        phase("recheck");
         const reason = await options.beforeSubmit(tx);
         if (reason) return { kind: "denied" as const, error: reason };
       }
+      phase("operation");
       if (waitExpired || performance.now() >= deadline)
         return { kind: "check_failed" as const, error: "global admission wait timed out before the admitted operation" };
       try {
@@ -1078,6 +1089,7 @@ export async function withGlobalAdmissionPermit<Value>(
         if (timer) clearTimeout(timer);
         acceptedValue = await operation(tx);
         operationCompleted = true;
+        phase("commit");
         return { kind: "accepted" as const, value: acceptedValue };
       } catch (error) {
         operationError = error;
@@ -1090,6 +1102,7 @@ export async function withGlobalAdmissionPermit<Value>(
       try {
         if (waitExpired || performance.now() >= deadline)
           return { kind: "check_failed" as const, error: "global admission wait timed out" };
+        phase("connection");
         return await transact();
       } finally {
         // A caller can time out while its transaction still awaits a pooled

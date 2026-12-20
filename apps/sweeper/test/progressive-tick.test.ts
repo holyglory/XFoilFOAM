@@ -163,7 +163,15 @@ describe("progressive controller tick", () => {
     hooks.remoteReconcile.mockResolvedValue(true);
     hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: true });
     const scope = fixture();
-    await tick(scope.db, scope.engine);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await tick(scope.db, scope.engine);
+      const steps = log.mock.calls.map(([line]) => String(line))
+        .filter(line => line.includes('"remote-reconciliation-step"')).map(line => JSON.parse(line).step);
+      expect(steps).toEqual(["main_reconcile", "admission_prepare", "admission_refill"]);
+    } finally {
+      log.mockRestore();
+    }
     expect(hooks.reconcile).toHaveBeenCalledTimes(1);
     expect(hooks.remoteReconcile).toHaveBeenCalledTimes(1);
     expect(hooks.transfer).toHaveBeenCalledTimes(1);
