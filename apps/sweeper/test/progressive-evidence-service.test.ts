@@ -1,5 +1,6 @@
 import type { DB, Sql } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   drainProgressiveWorkerEvidencePass,
@@ -119,18 +120,26 @@ it("keeps prior verification backed off when the selected owner or report change
     upstreamBaseUrl: "https://registered.invalid", assignmentSignature: "a".repeat(64),
   }, progressed);
   for (let turn=0;turn<3;turn++) expect(priority.next(false)).toBeUndefined();
-  const execute = vi.fn().mockResolvedValueOnce([{}]).mockResolvedValueOnce([{
+  const execute = vi.fn().mockResolvedValueOnce([{}]);
+  // The selector has its own transaction so its JIT setting never reaches
+  // the claim, where another owner can have changed the binding.
+  const selected = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([{
     sim_job_id: executionId, sequence: 15, closed_history: false, cold_history: false,
   }]);
   const claimed = vi.fn().mockResolvedValueOnce([{ sequence: 15 }]).mockResolvedValueOnce([]);
-  const db = {
-    execute,
-    transaction: async (run: (connection: DB) => Promise<unknown>) => run({ execute: claimed } as unknown as DB),
-  } as unknown as DB;
+  const transaction = vi.fn()
+    .mockImplementationOnce(run => run({ execute: selected }))
+    .mockImplementationOnce(run => run({ execute: claimed }));
+  const db = { execute, transaction } as unknown as DB;
   expect(await stageNextProgressiveWorkerEvidence(db,{} as EngineClient,{
     priorStaging: priority,afterEvidenceClaimed:staged,
   })).toBe(false);
-  expect(execute).toHaveBeenCalledTimes(2);
+  expect(execute).toHaveBeenCalledOnce();
+  expect(transaction).toHaveBeenCalledTimes(2);
+  expect(selected).toHaveBeenCalledTimes(2);
+  const dialect = new PgDialect();
+  expect(dialect.sqlToQuery(selected.mock.calls[0]![0]).sql).toBe("SET LOCAL jit = off");
+  expect(dialect.sqlToQuery(selected.mock.calls[1]![0]).sql).toContain("SELECT pick.*");
   expect(claimed).toHaveBeenCalledTimes(2);
   expect(staged).not.toHaveBeenCalled();
   expect(progressed).not.toHaveBeenCalled();
