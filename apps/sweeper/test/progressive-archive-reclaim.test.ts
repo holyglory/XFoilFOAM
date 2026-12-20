@@ -122,6 +122,11 @@ it("gives the repeated large local JSONL delivery only its dedicated 90-second b
     `progressive-reports/v1/worker/${executionId}/5555555555555555555555555555555555555555555555555555555555555555.jsonl.gz`,
   );
   expect(evidenceReadTimeoutForPending(local, executionId, 1)).toBe(90_000);
+  expect(evidenceReadTimeoutForPending(local, executionId, 2)).toBeUndefined();
+  expect(evidenceReadTimeoutForPending({ ...local, report_signature: "6".repeat(64) }, executionId, 1)).toBeUndefined();
+  expect(evidenceReadTimeoutForPending({
+    ...local, archive_report_byte_size: local.archive_report_byte_size + 301,
+  }, executionId, 1)).toBeUndefined();
   const small = automaticTimeoutPending(local.archive_object_key, 7 * 1024 ** 2);
   expect(evidenceReadTimeoutForPending(small, executionId, 1)).toBe(30_000);
   const remote = automaticTimeoutPending(

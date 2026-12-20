@@ -1,9 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import { gzipSync } from "node:zlib";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
+import { crc32c } from "@aerodb/core/result-history-storage";
+import { analysisContentHash } from "../src/analysis-target";
+import { readProgressiveReportArchiveText, reportTextIdentity } from "../src/progressive-report-archive";
 import type { EngineClient } from "../../engine-client/src";
 import type { DB } from "../src/client";
 import { solverEvidenceArtifacts } from "../src/schema";
@@ -64,6 +69,108 @@ function fetchMockDiagnostic(
     `progressive-worker-archive-delivery-fixture ${assertion} failed at ${sanitizedRequestPath(input)}: ${detail}`,
     { cause: new Error(detail) },
   );
+}
+
+// The same immutable point can appear in several signed reports. Exercise the
+// automatic claim, custody lookup and reader together, including the inverse
+// case where only the unrelated sibling is large.
+async function verifyRepeatedReportReclaim(
+  db: DB,
+  settings: Parameters<typeof reclaimProgressiveArchives>[1],
+  executionId: string,
+  originalText: string,
+  point: string,
+) {
+  const rollback = new Error("Rollback repeated report associations");
+  await expect(db.transaction(async (tx) => {
+    const connection = tx as unknown as DB;
+    const [row] = await connection.execute(sql`
+      SELECT receipt FROM progressive_worker_archive_receipts
+      WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${point}`);
+    const { receipt } = row.receipt as { receipt: ProgressiveEvidenceCustodyReceipt };
+    // Only the private copies can vary between cases. The public signed rows
+    // and immutable catalog guards remain in force.
+    for (const name of ["progressive_worker_evidence_attempts", "progressive_worker_hub_receipts",
+      "progressive_worker_archive_receipts"]) {
+      await connection.execute(sql`CREATE TEMP TABLE ${sql.identifier(name)}
+        (LIKE public.${sql.identifier(name)} INCLUDING ALL) ON COMMIT DROP`);
+    }
+    const original = JSON.parse(originalText);
+    const members = [5400, 5401, 5402].map((sequence, index) => {
+      const report = { ...original, sequence };
+      // JSON whitespace changes measured bytes without altering any evidence.
+      const text = JSON.stringify(report).replace("{", "{" + " ".repeat(index === 2 ? 0 : 8 * 1024 ** 2 + index * 301));
+      const proof = reportTextIdentity(text);
+      const metadata = { sourceKind: "worker", kind: "report", executionId, sequence,
+        contentSignature: analysisContentHash(report), reportSha256: proof.sha256, reportByteSize: proof.byteSize };
+      return { ...metadata, report, line: JSON.stringify(metadata).slice(0, -1) + ',"report":' + text + '}' };
+    });
+    const page = gzipSync(members.map(m => m.line + "\n").join(""));
+    const hash = createHash("sha256").update(page).digest("hex");
+    const id = randomUUID();
+    await connection.execute(sql`INSERT INTO public.progressive_report_archive_bundles
+      (id,source_kind,sim_job_id,bucket,object_key,generation,stored_sha256,stored_byte_size,crc32c,
+       member_count,first_sequence,last_sequence,verified_at)
+      VALUES (${id}::uuid,'worker',${executionId}::uuid,'report-reader-test',
+        ${`progressive-reports/v1/worker/${executionId}/${hash}.jsonl.gz`},'7',${hash},${page.length},
+        ${crc32c(page)},3,5400,5402,clock_timestamp())`);
+    for (const m of members) {
+      await connection.execute(sql`INSERT INTO public.progressive_report_archive_members
+        (bundle_id,source_kind,sim_job_id,sequence,member_kind,content_signature,report_sha256,report_byte_size)
+        VALUES (${id}::uuid,'worker',${executionId}::uuid,${m.sequence},'report',${m.contentSignature},
+          ${m.reportSha256},${m.reportByteSize})`);
+      await connection.execute(sql`INSERT INTO pg_temp.progressive_worker_reports
+        (sim_job_id,sequence,report,content_signature,acknowledged_at,archived_at,archive_bundle_id)
+        VALUES (${executionId}::uuid,${m.sequence},public.progressive_report_compact_header(${JSON.stringify(m.report)}::jsonb),
+          ${m.contentSignature},clock_timestamp(),clock_timestamp(),${id}::uuid)`);
+    }
+    const observed: Array<[number,number]> = [];
+    installProgressiveReportArchiveReader({ read: async (identity) => {
+      observed.push([identity.sequence, currentProgressiveReportReadTimeoutMs()]);
+      return readProgressiveReportArchiveText(Readable.from([page]), identity, identity.signal);
+    } });
+    const [large, other, small] = members;
+    for (const { target, sibling, timeout, prior, wrongPin, wrongRetained } of [
+      { target: large!, timeout: 90_000 },
+      { target: large!, sibling: other!, timeout: 90_000 },
+      { target: small!, sibling: large!, timeout: 30_000 },
+      { target: large!, sibling: other!, timeout: 30_000, wrongPin: true },
+      { target: large!, sibling: other!, timeout: 30_000, wrongRetained: true },
+      { target: large!, sibling: other!, timeout: 15_000, prior: "Progressive archive readback returned HTTP 503" },
+    ]) {
+      await connection.execute(sql`DELETE FROM pg_temp.progressive_worker_evidence_attempts`);
+      await connection.execute(sql`DELETE FROM pg_temp.progressive_worker_hub_receipts`);
+      await connection.execute(sql`DELETE FROM pg_temp.progressive_worker_archive_receipts`);
+      for (const member of [target, sibling]) if (member) {
+        await connection.execute(sql`INSERT INTO pg_temp.progressive_worker_evidence_attempts
+          (sim_job_id,sequence,result_attempt_id,point_content_signature)
+          VALUES (${executionId}::uuid,${member.sequence},${receipt.source.remoteResultAttemptId}::uuid,${point})`);
+      }
+      const retained = wrongRetained ? sibling! : target;
+      await connection.execute(sql`INSERT INTO pg_temp.progressive_worker_hub_receipts
+        (sim_job_id,sequence,result_attempt_id,point_content_signature,receipt)
+        SELECT sim_job_id,${retained.sequence},result_attempt_id,point_content_signature,
+          jsonb_set(receipt,'{sequence}',to_jsonb(${retained.sequence}::bigint))
+        FROM public.progressive_worker_hub_receipts WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${point}`);
+      const signed = signProgressiveEvidenceCustodyReceipt({ ...receipt, source: { ...receipt.source,
+        progressiveEvidence: { pointContentSignature: point, sequence: target.sequence,
+          reportContentSignature: wrongPin ? sibling!.contentSignature : target.contentSignature } } },
+        settings.remoteSolverAuthToken);
+      await connection.execute(sql`INSERT INTO pg_temp.progressive_worker_archive_receipts
+        (sim_job_id,point_content_signature,brokered_upload_id,receipt)
+        VALUES (${executionId}::uuid,${point},${receipt.brokeredUploadId}::uuid,${JSON.stringify(signed)}::jsonb)`);
+      await connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET attempt_count=133,
+        retry_after=clock_timestamp()-interval '1 second',last_error=${prior ?? ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT}
+        WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${point}`);
+      expect(await reclaimProgressiveArchives(connection, settings, 1)).toBe(0);
+      expect(observed.splice(0)).toEqual([[target.sequence,timeout]]);
+      const [held] = await connection.execute(sql`SELECT completed_at,last_error,attempt_count
+        FROM progressive_worker_archive_reclaims WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${point}`);
+      expect(held).toMatchObject({ completed_at: null, attempt_count: 134,
+        last_error: expect.stringContaining(wrongPin ? "acknowledged source report" : "readback") });
+    }
+    throw rollback;
+  })).rejects.toBe(rollback);
 }
 
 export async function verifyProgressiveWorkerArchiveDelivery(
@@ -825,6 +932,13 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         expect(await reclaimProgressiveArchives(connection,reclaimSettings,1)).toBe(0);
         expect(ordinaryReadTimeouts).toHaveLength(beforeExtendedRead + 1);
         expect(ordinaryReadTimeouts.at(-1)).toBe(30_000);
+        try {
+          await verifyRepeatedReportReclaim(connection, reclaimSettings, executionId, archived.text,
+            String(source.point_content_signature));
+        } finally {
+          installProgressiveReportArchiveReader({ read });
+        }
+        expect(engineReclaims).toBe(0);
         let priorReads = fetcher.mock.calls.length;
         expect(
           await reclaimProgressiveArchives(connection, reclaimSettings, 1),
