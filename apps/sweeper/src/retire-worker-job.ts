@@ -1,7 +1,16 @@
 /** Manual entry point. Production uses the same safety checks as the remote sweeper. */
 import { createClient } from "@aerodb/db";
+import { readFile, stat } from "node:fs/promises";
 import { retireClosedWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
 import { retireLegacyClosedRansJob } from "./legacy-closed-rans-retirement";
+import {
+  applyLegacyClosedRansList,
+  legacyRansScopeSha256,
+  prepareLegacyClosedRansList,
+  LegacyRansListOperationFailed,
+  type LegacyRansExactListScope,
+  type LegacyRansListTiming,
+} from "./legacy-closed-rans-list-retirement";
 import { retireCancelledPartialJob } from "./cancelled-partial-retirement";
 import { ClosedWorkerRetentionBusy } from "./closed-progressive-retention";
 import { FileRetentionHold } from "./retention-files";
@@ -20,6 +29,8 @@ function databaseSqlState(error: unknown): string | undefined {
 }
 
 const [mode, job, plan, ...other] = process.argv.slice(2);
+const legacyListPrepare = mode === "--legacy-rans-list-prepare";
+const legacyListApply = mode === "--legacy-rans-list-apply";
 const legacyAction = /^--legacy-rans-(preview|prepare|prepare-preview|apply|recover)$/.exec(mode ?? "")?.[1] as
   "preview" | "prepare" | "prepare-preview" | "apply" | "recover" | undefined;
 const partialAction = /^--cancelled-partial-(preview|prepare|apply|recover)$/.exec(mode ?? "")?.[1] as
@@ -41,6 +52,85 @@ if (empty) {
       ...(database ? { database } : {}) }));
     process.exitCode = 1;
   } finally { await client.sql.end(); }
+} else {
+if (legacyListPrepare || legacyListApply) {
+  if (!job || !plan || (legacyListPrepare ? other.length !== 0 : other.length !== 1))
+    throw Error("Usage: retire-worker-job --legacy-rans-list-prepare SCOPE_FILE SCOPE_SHA256 | --legacy-rans-list-apply PREPARED_FILE SCOPE_SHA256 REVIEW_SHA256");
+  const maxInputBytes = 256 * 1024 * 1024;
+  const readJson = async (path: string) => {
+    const before = await stat(path);
+    if (!before.isFile() || before.size > maxInputBytes) throw Error("Legacy RANS list input is too large or is not a file");
+    const text = await readFile(path,"utf8");
+    const after = await stat(path);
+    if (after.size !== before.size) throw Error("Legacy RANS list input changed during read");
+    try { return JSON.parse(text) as unknown; }
+    catch { throw Error("Legacy RANS list input is not valid JSON"); }
+  };
+  const input = await readJson(job);
+  const scopeSha256 = plan;
+  const reviewSha256 = legacyListApply ? other[0]! : undefined;
+  const readOnly = legacyListPrepare;
+  const client = createClient({max:2,connection:{application_name:"closed-worker-retirement-list",
+    ...(readOnly ? {default_transaction_read_only:"on"} : {})}});
+  const leaseClient = readOnly ? createClient({max:1,connection:{application_name:"closed-worker-retention-lease-list",
+    default_transaction_read_only:"on"}}) : null;
+  const routeCounts: LegacyRansListTiming["routes"] = {owner:0,"original-media":0,evidence:0,other:0};
+  let requests=0, responses=0, busy=0;
+  const classify = (path: string): keyof typeof routeCounts => path.includes("/retention-owner") ? "owner" :
+    path.includes("/original-media/") ? "original-media" : path.includes("/evidence-uploads/") ? "evidence" : "other";
+  const onRequest = (value: unknown) => {
+    const request = (value as {request:{path:string}}).request;
+    ++requests; ++routeCounts[classify(request.path)];
+  };
+  const onResponse = (value: unknown) => {
+    ++responses;
+    if ((value as {response:{statusCode:number}}).response.statusCode === 503) ++busy;
+  };
+  const requestChannel = channel("undici:request:create"), headerChannel = channel("undici:request:headers");
+  requestChannel.subscribe(onRequest); headerChannel.subscribe(onResponse);
+  const run = async (target: string, action: "prepare-preview" | "apply", requestedPlan?: string) => {
+    const before = {requests,responses,busy,routes:{...routeCounts}};
+    const started = performance.now();
+    try {
+      const receipt = await retireLegacyClosedRansJob(client.db,target,{action,plan:requestedPlan,
+        volume:process.env.MEDIA_DIR ?? "/data/airfoilfoam",timeoutMs:60_000,
+        signal:AbortSignal.timeout(30 * 60_000),retentionSql:leaseClient?.sql});
+      return {receipt,timing:{elapsedMs:Math.round(performance.now()-started),requests:requests-before.requests,
+      responses:responses-before.responses,busy:busy-before.busy,routes:{owner:routeCounts.owner-before.routes.owner,
+        "original-media":routeCounts["original-media"]-before.routes["original-media"],
+        evidence:routeCounts.evidence-before.routes.evidence,other:routeCounts.other-before.routes.other}}} satisfies {
+            receipt:unknown;timing:LegacyRansListTiming};
+    } catch (error) {
+      const timing = {elapsedMs:Math.round(performance.now()-started),requests:requests-before.requests,
+        responses:responses-before.responses,busy:busy-before.busy,routes:{owner:routeCounts.owner-before.routes.owner,
+          "original-media":routeCounts["original-media"]-before.routes["original-media"],
+          evidence:routeCounts.evidence-before.routes.evidence,other:routeCounts.other-before.routes.other}} satisfies LegacyRansListTiming;
+      throw new LegacyRansListOperationFailed("Legacy RANS list operation failed",timing,{cause:error});
+    }
+  };
+  try {
+    if (legacyListPrepare) {
+      const scope = input as LegacyRansExactListScope;
+      if (legacyRansScopeSha256(scope) !== scopeSha256) throw Error("Legacy RANS scope hash does not match the reviewed file");
+      const prepared = await prepareLegacyClosedRansList(scope, target => run(target,"prepare-preview"));
+      console.log(JSON.stringify(prepared));
+    } else {
+      const applied = await applyLegacyClosedRansList(input,scopeSha256,reviewSha256!,
+        (target,requestedPlan) => run(target,"apply",requestedPlan));
+      console.log(JSON.stringify(applied));
+    }
+  } catch (error) {
+    const { workerRetirementFailureFields } = await import("./worker-retirement-diagnostics");
+    const stopped = error as {failedJob?:unknown;completedJobs?:unknown;failedTiming?:unknown};
+    console.error(JSON.stringify({job,status:"held",...(typeof stopped.failedJob === "string" ? {failedJob:stopped.failedJob} : {}),
+      ...(Array.isArray(stopped.completedJobs) ? {completedJobs:stopped.completedJobs} : {}),
+      ...(stopped.failedTiming && typeof stopped.failedTiming === "object" ? {failedTiming:stopped.failedTiming} : {}),
+      ...workerRetirementFailureFields(error)}));
+    process.exitCode = 1;
+  } finally {
+    requestChannel.unsubscribe(onRequest); headerChannel.unsubscribe(onResponse);
+    await leaseClient?.sql.end(); await client.sql.end();
+  }
 } else {
 if (!job || (!legacyAction && !partialAction && !["--preview", "--apply", "--recover", "--release"].includes(mode ?? "")) ||
     other.length || (mode === "--preview" || legacyAction === "preview" || legacyAction === "prepare"
@@ -104,5 +194,6 @@ try {
   headerChannel.unsubscribe(onResponse);
   await leaseClient?.sql.end();
   await client.sql.end();
+}
 }
 }

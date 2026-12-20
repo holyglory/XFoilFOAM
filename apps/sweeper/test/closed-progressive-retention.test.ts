@@ -72,6 +72,11 @@ import {
 } from "@aerodb/db/progressive-report-reader";
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
+import {
+  applyLegacyClosedRansList,
+  legacyRansScopeSha256,
+  prepareLegacyClosedRansList,
+} from "../src/legacy-closed-rans-list-retirement";
 import { databaseUrl } from "../../../packages/db/src/env";
 import { prepareClosedProgressiveFirstAttemptIndexes } from "@aerodb/db/online-partial-indexes";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
@@ -2081,6 +2086,62 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
   }
 },180000);
 
+it("keeps exact-list legacy RANS review identities ordered, sequential and fail-closed", async () => {
+  const jobs = [randomUUID(),randomUUID()];
+  const scope = {version:1 as const,kind:"legacy-rans-exact-list-scope" as const,jobs};
+  const timing = {elapsedMs:1,requests:2,responses:2,busy:0,
+    routes:{owner:1,"original-media":0,evidence:1,other:0} as const};
+  const preview = (job:string) => ({version:1 as const,kind:"legacy-closed-rans-retirement",job,status:"planned" as const,
+    plan:"1".repeat(64),files:2,allocatedBytes:20,inventorySha256:"2".repeat(64)});
+  const prepareCalls:string[] = [];
+  let active=0,maxActive=0;
+  const prepared = await prepareLegacyClosedRansList(scope,async job => {
+    prepareCalls.push(job); ++active; maxActive=Math.max(maxActive,active);
+    await Promise.resolve(); --active;
+    return {receipt:preview(job),timing};
+  });
+  expect(prepareCalls).toEqual(jobs);
+  expect(maxActive).toBe(1);
+  expect(prepared.jobs.map(item=>item.job)).toEqual(jobs);
+  expect(prepared.reviewSha256).toMatch(/^[a-f0-9]{64}$/);
+
+  const applyCalls:string[] = [];
+  const applied = await applyLegacyClosedRansList(prepared,prepared.scope.scopeSha256,prepared.reviewSha256,
+    async (job,plan) => {
+      applyCalls.push(`${job}:${plan}`);
+      return {receipt:{version:1,kind:"legacy-closed-rans-retirement",job,status:"removed",plan,files:2,allocatedBytes:20,
+        inventorySha256:"2".repeat(64)},timing};
+    });
+  expect(applyCalls).toEqual(jobs.map(job=>`${job}:${"1".repeat(64)}`));
+  expect(applied.jobs).toHaveLength(2);
+
+  const changed = JSON.parse(JSON.stringify(prepared));
+  changed.jobs[0].preview.plan = "3".repeat(64);
+  await expect(applyLegacyClosedRansList(changed,prepared.scope.scopeSha256,prepared.reviewSha256,
+    async () => { throw Error("must not run"); })).rejects.toThrow(/prepared job identity changed/);
+  await expect(prepareLegacyClosedRansList({ ...scope,jobs:[jobs[0],jobs[0]] },async () => {
+    throw Error("must not run");
+  })).rejects.toThrow(/exact-list scope/);
+
+  const heldPrepare:string[] = [];
+  await expect(prepareLegacyClosedRansList(scope,async job => {
+    heldPrepare.push(job);
+    if (job===jobs[1]) throw Error("held by current owner");
+    return {receipt:preview(job),timing};
+  })).rejects.toMatchObject({failedJob:jobs[1]});
+  expect(heldPrepare).toEqual(jobs);
+
+  const heldApply:string[] = [];
+  await expect(applyLegacyClosedRansList(prepared,prepared.scope.scopeSha256,prepared.reviewSha256,
+    async (job,plan) => {
+      heldApply.push(job);
+      if (job===jobs[1]) throw Error("ambiguous fence");
+      return {receipt:{version:1,job,status:"removed",plan,files:2,allocatedBytes:20,inventorySha256:"2".repeat(64),
+        kind:"legacy-closed-rans-retirement"},timing};
+    })).rejects.toMatchObject({failedJob:jobs[1],completedJobs:[{job:jobs[0]}]});
+  expect(heldApply).toEqual(jobs);
+});
+
 it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:true,dual:false,selectedMissing:false},
@@ -2414,12 +2475,19 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
       const url = new URL(databaseUrl());
       url.searchParams.set("search_path",schema+",public");
       const beforeCli = archiveReads;
+      const scopeFile = join(volume,"legacy-rans-scope.json");
+      const scope = {version:1 as const,kind:"legacy-rans-exact-list-scope" as const,jobs:[job]};
+      await writeFile(scopeFile,JSON.stringify(scope));
+      const scopeSha256 = legacyRansScopeSha256(scope);
       const result = await promisify(execFile)(process.execPath,["--import","tsx",
-        fileURLToPath(new URL("../src/retire-worker-job.ts",import.meta.url)),"--legacy-rans-prepare-preview",job],{
+        fileURLToPath(new URL("../src/retire-worker-job.ts",import.meta.url)),"--legacy-rans-list-prepare",scopeFile,scopeSha256],{
         cwd:rootPath,env:{...process.env,DATABASE_URL:url.toString(),MEDIA_DIR:volume,
           AIRFOILFOAM_RETENTION_PYTHON:python},timeout:180000,
       });
-      expect(JSON.parse(result.stdout.trim().split("\n").at(-1)!)).toEqual(preview);
+      const prepared = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+      expect(prepared.scope.scopeSha256).toBe(scopeSha256);
+      expect(prepared.jobs).toHaveLength(1);
+      expect(prepared.jobs[0].preview).toEqual(preview);
       expect(archiveReads-beforeCli).toBe(count);
       expect(await snapshot()).toEqual(original);
       const peer = await import("../src/worker-retirement");
