@@ -12,6 +12,7 @@ import { retentionTick, resetRetentionMemory } from "../src/retention";
 import { createRequire } from "node:module";
 import { preflightProgressiveArchive } from "../src/progressive-archive-reclaim";
 import { recheckDeferredProgressiveArchive } from "../src/progressive-archive-readback-retry";
+import { archiveReportFixture } from "../../../packages/db/test-support/progressive-report-archive-fixture";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import {
   canonicalAnalysisJson,
@@ -57,6 +58,7 @@ import {
 } from "../src/held-unpacked-custody";
 import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
+import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
@@ -5240,6 +5242,112 @@ it("reschedules only one deferred point after an exact registered read, preservi
       const [scheduled]=await db.execute(sql`SELECT retry_after<=clock_timestamp() AS due,attempt_count,completed_at,claim_token,reclaimed_bytes FROM progressive_worker_archive_reclaims`);
       expect(scheduled).toMatchObject({due:true,attempt_count:11,completed_at:null,claim_token:null,reclaimed_bytes:null});
     } finally { spy.mockRestore(); }
+  });
+}, 30000);
+
+it("requires a fresh exact archived report before advancing a report-read timeout", async () => {
+  await client.db.transaction(async (tx) => {
+    const db = tx as unknown as DB;
+    for (const definition of tableDefinitions)
+      await db.execute(sql.raw("CREATE TEMP TABLE " + definition + " ON COMMIT DROP"));
+    await db.execute(sql`ALTER TABLE sync_api_settings ADD remote_solver_transfer_paused boolean DEFAULT false`);
+    await db.execute(sql`ALTER TABLE progressive_worker_archive_reclaims ADD claim_token uuid,ADD claim_expires_at timestamptz,
+      ADD attempt_count int,ADD retry_after timestamptz,ADD last_error text,ADD reclaimed_bytes bigint`);
+    await db.execute(sql`CREATE TEMP TABLE progressive_worker_submission_intents(
+      sim_job_id uuid,assignment_signature text) ON COMMIT DROP`);
+    await insertWorkerSettings(db);
+    await db.execute(sql`INSERT INTO sync_sweep_promises VALUES(${promiseId},${root},${solver})`);
+
+    const job = randomUUID();
+    const engine = { ...OPENCFD_2606_ENGINE, build_id: "archive-timeout-fixture", application_source_sha256: sha("archive-timeout-fixture") };
+    const point: PolarPoint = { aoa_deg: 0, cl: 0.1, cd: 0.02, cm: 0, converged: true,
+      unsteady: false, solver_active_seconds: 1, engine, case_slug: "foil", first_order_fallback: false, images: {} };
+    const reportedResult: JobResult = { job_id: job, state: "completed", engine,
+      polars: [{ chord: 1, speed: 30, reynolds: 2000000, mach: null, points: [point] }] };
+    const [storedPoint] = await fixture(db, job, 1, { base: root, reportedResult });
+    const assignment = storedPoint!.assignment!;
+    const pointSignature = progressiveReportedPointSignature(reportedResult, reportedResult.polars[0]!, point);
+    const report = { version: 1 as const, solverId: solver, promiseId, executionId: job,
+      assignmentSignature: assignment.contentSignature, sequence: 1,
+      status: { job_id: job, state: "completed", total_cases: 1, completed_cases: 1 },
+      result: reportedResult, stopProof: null };
+    const reportSignature = analysisContentHash(report);
+
+    await db.execute(sql`ALTER TABLE progressive_worker_reports
+      ADD sequence bigint,ADD content_signature text,ADD assignment_signature text,ADD report jsonb`);
+    await db.execute(sql`ALTER TABLE progressive_worker_evidence_attempts ADD sequence bigint`);
+    await db.execute(sql`ALTER TABLE progressive_worker_hub_receipts ADD sequence bigint`);
+    await db.execute(sql`UPDATE sim_jobs SET request_payload=request_payload ||
+      ${JSON.stringify({ engineRequest: assignment.request })}::jsonb WHERE id=${job}`);
+    await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${reportSignature},
+      assignment_signature=${assignment.contentSignature},report=${JSON.stringify(report)}::jsonb WHERE sim_job_id=${job}`);
+    await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE sim_job_id=${job}`);
+    await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1 WHERE sim_job_id=${job}`);
+    await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,assignment_signature)
+      VALUES(${job},${assignment.contentSignature})`);
+    const signedReceipt = signProgressiveEvidenceCustodyReceipt({
+      ...storedPoint!.signed.receipt,
+      source: { ...storedPoint!.signed.receipt.source,
+        progressiveEvidence: { ...storedPoint!.signed.receipt.source.progressiveEvidence,
+          reportContentSignature: reportSignature } },
+    }, token);
+    await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=${JSON.stringify(signedReceipt)}::jsonb
+      WHERE sim_job_id=${job} AND point_content_signature=${pointSignature}`);
+    const archived = await archiveReportFixture(db, "worker", job, 1);
+    const reportReader = vi.fn(async (identity: { sourceKind: string; executionId: string; sequence: number; signature: string }) => {
+      expect(identity).toMatchObject({ sourceKind: "worker", executionId: job, sequence: 1, signature: reportSignature });
+      return archived.text;
+    });
+    installProgressiveReportArchiveReader({ read: reportReader });
+
+    const target = { jobId: job, pointSignature, uploadId: storedPoint!.upload, attemptCount: 11 };
+    await db.execute(sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL,reclaimed_bytes=NULL,
+      attempt_count=11,retry_after=clock_timestamp()+interval '4 hours',last_error='Archived progressive full report read timed out'`);
+    let takeClaim = false;
+    const download = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, opts) => {
+      expect(String(url)).toBe(root + "/evidence-uploads/" + storedPoint!.upload + "/download");
+      expect(new Headers(opts?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+      if (takeClaim) await db.execute(sql`UPDATE progressive_worker_archive_reclaims SET claim_token=${randomUUID()},
+        claim_expires_at=clock_timestamp()+interval '30 minutes'`);
+      return new Response(storedPoint!.upload, { headers: {
+        "content-type": "application/zstd", "content-length": String(storedPoint!.upload.length),
+        "x-content-sha256": storedPoint!.remote.storedSha256, "x-gcs-generation": storedPoint!.remote.generation,
+      } });
+    });
+    const defer = () => db.execute(sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL,
+      reclaimed_bytes=NULL,claim_token=NULL,claim_expires_at=NULL,attempt_count=11,
+      retry_after=clock_timestamp()+interval '4 hours',last_error='Archived progressive full report read timed out'`);
+    try {
+      await expect(recheckDeferredProgressiveArchive(db, target, AbortSignal.timeout(6000))).resolves.toMatchObject({
+        status: "rescheduled", generation: storedPoint!.remote.generation, storedSha256: storedPoint!.remote.storedSha256,
+      });
+      expect(reportReader).toHaveBeenCalledOnce();
+
+      await defer();
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL WHERE sim_job_id=${job}`);
+      await expect(recheckDeferredProgressiveArchive(db, target, AbortSignal.timeout(6000))).rejects.toThrow(/exact acknowledged point report/);
+      await db.execute(sql`UPDATE progressive_worker_reports SET acknowledged_at=clock_timestamp() WHERE sim_job_id=${job}`);
+
+      await defer();
+      await db.execute(sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${sha("foreign assignment")} WHERE sim_job_id=${job}`);
+      await expect(recheckDeferredProgressiveArchive(db, target, AbortSignal.timeout(6000))).rejects.toThrow(/assignment/);
+      await db.execute(sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${assignment.contentSignature} WHERE sim_job_id=${job}`);
+
+      await defer();
+      await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET point_content_signature=${sha("foreign point")} WHERE sim_job_id=${job}`);
+      await expect(recheckDeferredProgressiveArchive(db, target, AbortSignal.timeout(6000))).rejects.toThrow(/exact acknowledged point report/);
+      await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET point_content_signature=${pointSignature} WHERE sim_job_id=${job}`);
+
+      await defer();
+      takeClaim = true;
+      await expect(recheckDeferredProgressiveArchive(db, target, AbortSignal.timeout(6000))).resolves.toMatchObject({ status: "unchanged" });
+      const [held] = await db.execute(sql`SELECT claim_token IS NOT NULL AS held,completed_at,reclaimed_bytes
+        FROM progressive_worker_archive_reclaims WHERE sim_job_id=${job}`);
+      expect(held).toMatchObject({ held: true, completed_at: null, reclaimed_bytes: null });
+    } finally {
+      download.mockRestore();
+      installProgressiveReportArchiveReader(null);
+    }
   });
 }, 30000);
 
