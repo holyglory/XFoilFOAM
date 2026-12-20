@@ -2664,12 +2664,20 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
             command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
                 "AIRFOILFOAM_DEPLOYMENT_ROLE=" + ("remote-solver" if side == "hz" else "hub"), "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
                 "TSX_TSCONFIG_PATH=" + str(root / "apps/sweeper/tsconfig.json"), shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", code, _sha(packet)]
-            with d.host.child(command) as process:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
+            os.set_blocking(process.stdin.fileno(), False)
+            os.set_blocking(process.stdout.fileno(), False)
+            try:
                 d.host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
                 assert d.frame_read(process.stdout, deadline) == {"ready": True}
                 peer = NodePeer(process, deadline)
                 yield peer
                 if not peer.completed: assert peer.ask({"op": "close"}) == {"closed": True}
+            finally:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
+                d.host._stop(process)
         monkeypatch.setattr(d, "endpoint", current_endpoint)
         inputs = {}
         for name, body in (("servers", p.module.canonical(p.servers)), ("historical-servers", p.module.canonical(old_servers)), ("terminal-report", p.terminal)):
