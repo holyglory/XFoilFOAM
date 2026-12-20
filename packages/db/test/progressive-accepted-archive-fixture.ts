@@ -14,6 +14,18 @@ export async function verifyProgressiveAcceptedArchiveReplay(
   reported: ProgressiveRemoteReport,
   advisorySql: Sql,
 ) {
+  for (const samples of [undefined, 32_722, 72_633]) {
+    await replay(db, envelope, reported, advisorySql, samples);
+  }
+}
+
+async function replay(
+  db: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  reported: ProgressiveRemoteReport,
+  advisorySql: Sql,
+  samples?: number,
+) {
   const rollback = new Error(
     "Rollback isolated accepted-archive replay fixture",
   );
@@ -38,6 +50,13 @@ export async function verifyProgressiveAcceptedArchiveReplay(
       point.error = null;
       point.cm = 0;
       delete point.failure_disposition;
+      if (samples) {
+        const values = (base: number) => Array.from({ length: samples }, (_, i) => (base + i % 101) / 100_000);
+        point.force_history = {
+          t: Array.from({ length: samples }, (_, i) => i / 100_000),
+          cl: values(40_000), cd: values(3_000), cm: values(-50), samples,
+        };
+      }
       const stored = await storeProgressiveRemoteReport(connection, {
         solverId: envelope.solverId,
         promiseId: envelope.promiseId,
@@ -67,6 +86,7 @@ export async function verifyProgressiveAcceptedArchiveReplay(
           },
         },
         advisorySql,
+        samples,
       );
       throw rollback;
     });
