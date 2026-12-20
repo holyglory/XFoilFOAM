@@ -276,6 +276,7 @@ export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
   requireExhausted(!parent.noStart && parent.job.status==="done" && parent.job.engine_state==="completed",
     "failed attempt does not belong to the exact completed parent job");
   const sources: unknown[] = [];
+  const sweepSources = new Map<string,Awaited<ReturnType<typeof readProgressiveDiagnosticRecoverySources>>>();
   for (const value of executions.values()) if (value.noStart)
     sources.push({ jobId:value.job.id,noStartSignature:await prepareNoStart(db,value) });
   for (const candidateRow of group.candidates) {
@@ -344,6 +345,14 @@ export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
           parent.envelope.scope.units.length>1 && parent.envelope.request.solver?.rans_failure_policy==="abort_for_precalc"),
       "raw diagnostic differs from the exact authorized parent, failure or original sweep");
       sources.push({ unitId:candidate.id,rawSignature:analysisContentHash(raw) });
+      if (plan.scope==="original_sweep") {
+        const angles = parent.envelope.request.aoa!.angles!;
+        const sorted = [...angles].sort((a,b) => a-b);
+        const ordered = sorted.includes(0) ? [0,...sorted.filter(a => a>0),...sorted.filter(a => a<0).reverse()] : sorted;
+        const attempted = ordered.slice(0,ordered.indexOf(raw.aoa_deg)+1);
+        requireExhausted(same([...new Set(group.raw.map(row => row.aoa_deg))].sort((a,b) => a-b),[...attempted].sort((a,b) => a-b)),
+          "raw original-sweep history changed its exact attempted and omitted members");
+      }
     } else {
       requireExhausted(plan.reason==="hard_solver" && typeof plan.diagnostic_point_content_signature==="string",
         "missing exclusive hard-solver diagnostic receipt");
@@ -353,7 +362,10 @@ export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
         const receipt = state.diagnostics.find(row => row.sim_job_id===state.simJobId &&
           row.point_content_signature===plan.diagnostic_point_content_signature);
         const reference = receipt?.receipt;
-        const trigger = reference && await readProgressiveDiagnosticRecoverySources(db,state.simJobId,reference);
+        const key = `${plan.diagnostic_point_content_signature}:${plan.diagnostic_signature}`;
+        if (!sweepSources.has(key)) sweepSources.set(key,reference
+          ? await readProgressiveDiagnosticRecoverySources(db,state.simJobId,reference) : null);
+        const trigger = sweepSources.get(key);
         requireExhausted(trigger && analysisContentHash(trigger.reference)===plan.diagnostic_signature,
           "original-sweep diagnostic or complete retained source history changed");
         sources.push({ unitId:candidate.id,reference:trigger.reference });
