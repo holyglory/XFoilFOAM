@@ -5,6 +5,8 @@ import { canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { advanceGeneration } from "./progressive-campaigns";
+import { fastPassFrontierSql } from "./progressive-fast-pass-admission";
+import { FAST_PASS_POLICY } from "./progressive-fast-pass-policy";
 import { SOURCE_GEOMETRY_POLICY_VERSION } from "./progressive-evidence-geometry";
 import {
   effectiveProgressiveStageSql,
@@ -13,6 +15,8 @@ import {
   progressiveExecutionPolicySql,
   progressiveFastTargetSettledSql,
   progressiveInitialCoverageCompleteSql,
+  progressiveLowPreciseOutstandingSql,
+  progressiveTargetCohortSql,
 } from "./progressive-execution-policy";
 
 export const ADAPTIVE_FAST_REFINEMENT_DEFERRED_ERROR =
@@ -77,6 +81,107 @@ function stageUnsettledWorkInputs(benchmarkCampaigns?: SQL) {
       )`;
 }
 
+// An adopted FAST target is never a candidate for legacy adaptive
+// refinement or gap closure. Stage 3 settlement remains independent of new
+// admissions so earlier signed work can finish under its original lease.
+const legacyStageWork = sql`(work.stage <> 2 OR generation.benchmark_only OR NOT EXISTS (
+  SELECT FROM campaign_fast_pass_policies passes WHERE passes.campaign_id = generation.campaign_id
+))`;
+
+/** Run before the old open-unit shortcut, fit waits and 128-work probe.
+ * A covered straggler behind any number of ineligible rows must remain visible.
+ * Page credits are supplied only by the verified steady planner. A live or
+ * physically unstopped attempt is an independent veto, including legacy work. */
+async function closeFastPassWork(db: DB, epochId: string) {
+  const [present] = await db.execute(sql`SELECT 1 FROM campaign_fast_pass_policies LIMIT 1`);
+  if (!present) return 0;
+  const [campaign] = await db.execute(sql`
+    WITH ${fastPassFrontierSql(epochId)}
+    SELECT c.id,c.current_plan_revision_id,f.high FROM sim_campaigns c
+    JOIN campaign_fast_pass_policies policy ON policy.campaign_id=c.id AND policy.policy=${FAST_PASS_POLICY}
+    JOIN fast_pass_frontier f ON f.campaign_id=c.id AND f.fast_complete
+    CROSS JOIN LATERAL (SELECT c.id AS campaign_id,${epochId}::uuid AS epoch_id) owner
+    WHERE c.status IN ('active','attention','paused') AND f.high IS NOT NULL
+      AND (NOT f.high OR NOT ${progressiveLowPreciseOutstandingSql("owner")})
+      AND NOT EXISTS (SELECT FROM progressive_scope_requests r WHERE r.campaign_id=c.id
+        AND (r.requested_version<>r.processed_version OR r.error IS NOT NULL))
+      AND EXISTS (
+        SELECT FROM progressive_generations g JOIN progressive_work w ON w.generation_id=g.id
+        JOIN progressive_fast_pass_targets p ON p.work_id=w.id AND p.high=f.high
+        WHERE g.campaign_id=c.id AND g.epoch_id=${epochId}::uuid AND g.plan_revision_id=c.current_plan_revision_id
+          AND g.status='active' AND NOT g.benchmark_only AND g.retained_benchmark_campaign_id IS NULL
+          AND w.stage=2 AND w.state='pending'
+      )
+    ORDER BY c.priority DESC,c."createdAt",c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
+  `);
+  if (!campaign) return 0;
+  // Determine membership from the sealed physical targets, not the page
+  // cache. A missing low-speed page must hold low. An open high-speed page
+  // never holds low. Recheck new scope and the low precise barrier under lock.
+  const cohort = campaign.high ? "high" : "low";
+  const closed = await db.execute(sql`
+    WITH ${fastPassFrontierSql(epochId)}, fast_scope AS MATERIALIZED (
+      SELECT g.id AS generation_id,t.target_id,w.id AS work_id,w.state,cardinality(t.angles) AS required,
+        p.credited,p.required AS recorded,p.dirty,p.checked_at,p.ready_ids,
+        g.stage,member.cohort,cursor.stage AS cohort_stage,cursor.status AS cohort_status,
+        w.lease_token,w.lease_owner,w.lease_until
+      FROM progressive_generations g JOIN progressive_generation_targets t ON t.generation_id=g.id
+      JOIN polar_analysis_targets physical ON physical.id=t.target_id
+      LEFT JOIN progressive_generation_cohort_targets member ON member.generation_id=g.id AND member.target_id=t.target_id
+      LEFT JOIN progressive_generation_cohorts cursor ON cursor.generation_id=g.id AND cursor.cohort=member.cohort
+      LEFT JOIN progressive_work w ON w.generation_id=g.id AND w.target_id=t.target_id AND w.stage=2
+      LEFT JOIN progressive_fast_pass_targets p ON p.work_id=w.id AND p.campaign_id=g.campaign_id
+        AND p.generation_id=g.id AND p.target_id=t.target_id AND p.high=${campaign.high}
+      WHERE g.campaign_id=${campaign.id}::uuid AND g.epoch_id=${epochId}::uuid
+        AND g.plan_revision_id=${campaign.current_plan_revision_id}::uuid
+        AND g.status<>'cancelled' AND NOT g.benchmark_only AND g.retained_benchmark_campaign_id IS NULL
+        AND ${progressiveTargetCohortSql(sql`physical.physical`)}=${cohort}
+    ), selected AS MATERIALIZED (
+      SELECT w.id,w.generation_id,s.required FROM fast_scope s
+      JOIN progressive_work w ON w.id=s.work_id
+      JOIN progressive_generations g ON g.id=s.generation_id
+      JOIN progressive_fast_pass_targets p ON p.work_id=w.id
+      WHERE w.state='pending' AND g.status='active' AND ${progressiveExecutionPolicySql("g")}
+        AND EXISTS (SELECT FROM fast_pass_frontier f WHERE f.campaign_id=${campaign.id}::uuid
+          AND f.fast_complete AND f.high=${campaign.high})
+        AND p.dirty=false AND p.credited=p.required AND p.required=s.required AND p.high=${campaign.high}
+        AND (${!campaign.high} OR NOT ${progressiveLowPreciseOutstandingSql("g")})
+        AND NOT EXISTS (SELECT FROM fast_scope check_page WHERE check_page.dirty IS DISTINCT FROM false
+          OR check_page.cohort IS DISTINCT FROM ${cohort}::text OR check_page.stage=1
+          OR check_page.cohort_stage IS NULL OR (check_page.state='pending' AND
+            (check_page.cohort_stage<>2 OR check_page.cohort_status<>'active'))
+          OR check_page.checked_at IS NULL OR check_page.recorded IS DISTINCT FROM check_page.required
+          OR check_page.credited IS DISTINCT FROM check_page.required OR check_page.ready_ids IS DISTINCT FROM '{}'::uuid[]
+          OR check_page.state NOT IN ('pending','complete')
+          OR check_page.lease_token IS NOT NULL OR check_page.lease_owner IS NOT NULL OR check_page.lease_until IS NOT NULL)
+        AND NOT EXISTS (
+          SELECT FROM fast_scope current_work
+          JOIN progressive_cfd_units u ON u.work_id=current_work.work_id
+          LEFT JOIN progressive_cfd_attempts a ON a.unit_id=u.id
+          LEFT JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id=a.sim_job_id
+            AND stopped.epoch_id=${epochId}::uuid
+          WHERE u.state='leased' OR a.outcome='running'
+            OR (a.sim_job_id IS NOT NULL AND stopped.sim_job_id IS NULL)
+        )
+        AND NOT EXISTS (SELECT FROM progressive_scope_requests r WHERE r.campaign_id=${campaign.id}::uuid
+          AND (r.requested_version<>r.processed_version OR r.error IS NOT NULL))
+      ORDER BY g.created_at,g.id,w.target_id
+      LIMIT 512 FOR UPDATE OF g,w,p SKIP LOCKED
+    ), decisions AS (
+      INSERT INTO progressive_cfd_stage_decisions(work_id,ordinal,kind,reason,summary)
+      SELECT s.id, 1 + greatest(coalesce((SELECT max(d.ordinal) FROM progressive_cfd_stage_decisions d
+          WHERE d.work_id=s.id),-1),coalesce((SELECT max(u.ordinal) FROM progressive_cfd_units u WHERE u.work_id=s.id),-1)),
+        'close_fast','verified_steady_fast_grid',
+        jsonb_build_object('policy',${FAST_PASS_POLICY}::text,'cohort',${cohort}::text,'required',s.required,'credited',s.required)
+      FROM selected s RETURNING work_id
+    ) UPDATE progressive_work w SET state='complete',error=NULL,completed_at=clock_timestamp()
+      FROM decisions d WHERE w.id=d.work_id RETURNING w.generation_id
+  `);
+  for (const id of new Set(closed.map(row => String(row.generation_id))))
+    await advanceGeneration(db, id);
+  return closed.length;
+}
+
 export async function advanceProgressiveCfdStages(db: DB) {
   // Preserve epoch-wide target evidence across plans and campaigns. Direct
   // evidence includes cancelled sources; reuse excludes cancelled successors.
@@ -128,6 +233,7 @@ export async function advanceProgressiveCfdStages(db: DB) {
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
+    receipt.closed = await closeFastPassWork(connection, String(epoch.id));
     await connection.execute(sql`
       UPDATE progressive_cfd_units unit
       SET state = 'gap', lease_token = NULL, lease_owner = NULL,
@@ -142,6 +248,7 @@ export async function advanceProgressiveCfdStages(db: DB) {
         AND generation.plan_revision_id = campaign.current_plan_revision_id
         AND campaign.status IN ('active', 'attention', 'paused')
         AND work.stage IN (2, 3)
+        AND ${legacyStageWork}
         AND unit.state = 'blocked'
         AND unit.lease_token IS NULL
         AND unit.lease_until IS NULL
@@ -161,6 +268,7 @@ export async function advanceProgressiveCfdStages(db: DB) {
         AND campaign.status IN ('active', 'attention', 'paused')
         AND work.stage = ${effectiveProgressiveStageSql()}
         AND work.state = 'pending'
+        AND ${legacyStageWork}
         AND (
           NOT EXISTS (
             SELECT 1 FROM campaign_progressive_execution_policies policy
@@ -191,6 +299,7 @@ export async function advanceProgressiveCfdStages(db: DB) {
         AND campaign.status IN ('active', 'attention', 'paused')
         AND work.stage = ${effectiveProgressiveStageSql()}
         AND work.state = 'pending'
+        AND ${legacyStageWork}
         AND unit.state NOT IN ('complete', 'gap')
       OFFSET ${PROGRESSIVE_STAGE_OPEN_UNIT_THRESHOLD} LIMIT 1
     `);
@@ -237,7 +346,7 @@ export async function advanceProgressiveCfdStages(db: DB) {
             AND generation.plan_revision_id = campaign.current_plan_revision_id
             AND generation.status = 'active'
             AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()}
-            AND work.state = 'pending' ${withinBenchmark}
+            AND work.state = 'pending' AND ${legacyStageWork} ${withinBenchmark}
             AND EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id)
             AND NOT EXISTS (
               SELECT 1 FROM progressive_cfd_units unit
@@ -266,7 +375,8 @@ export async function advanceProgressiveCfdStages(db: DB) {
         SELECT 1 FROM progressive_generations generation JOIN progressive_work work ON work.generation_id = generation.id
         WHERE generation.campaign_id = campaign.id AND generation.epoch_id = ${epoch.id}
           AND generation.plan_revision_id = campaign.current_plan_revision_id AND generation.status = 'active'
-          AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending' ${withinBenchmark}
+          AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
+          AND ${legacyStageWork} ${withinBenchmark}
           AND EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id)
           AND NOT EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id AND unit.state NOT IN ('complete', 'gap'))
           AND ${ready}
@@ -317,7 +427,8 @@ export async function advanceProgressiveCfdStages(db: DB) {
       LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND fit.state = 'ready'
       WHERE generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
         AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
-        AND generation.status = 'active' AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending' ${withinBenchmark}
+        AND generation.status = 'active' AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
+        AND ${legacyStageWork} ${withinBenchmark}
         AND EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id)
         AND NOT EXISTS (SELECT 1 FROM progressive_cfd_units unit WHERE unit.work_id = work.id AND unit.state NOT IN ('complete', 'gap'))
         AND ${ready}
