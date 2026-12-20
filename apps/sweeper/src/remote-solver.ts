@@ -141,7 +141,7 @@ import { createSingleFlightBackgroundRunner } from "./single-flight";
 import { parsedMeshRecoveryVersion } from "./engine-capabilities";
 import { retryScopeForRequestedPolar } from "./retry-plan";
 import { submitPendingJobWithLifecycleGuard } from "./submit-lifecycle";
-import { submitRemotePromisePrecalcRecoveries } from "./urans-ladder";
+import { remotePromisePrecalcRecoveryDue, submitRemotePromisePrecalcRecoveries } from "./urans-ladder";
 import { parseEvidenceManifest } from "./evidence-manifest";
 
 installProgressiveRetentionReader(sweeperAttemptArchiveReader());
@@ -1367,18 +1367,27 @@ async function activeRemoteJobs(db: DB, settings: Settings) {
   return jobs.map((job) => ({ totalCases: Number(job.totalCases) }));
 }
 
-async function remoteReservedCpuSlots(
+export async function remoteReservedCpuSlots(
   db: DB,
   settings: Settings,
+  starting: ReadonlyArray<{ id: string; slots: number }> = [],
 ): Promise<number> {
+  const owned = sql`SELECT job.id, job.admission_cpu_slots FROM reserved_jobs job
+    WHERE ${remoteJobOwnerSql(settings, "job")}`;
+  // An outstanding start may cross the intent boundary during this read.
+  // Charge the greater weight once per id whether or not its intent is visible.
+  const weighted = starting.length ? sql`
+    SELECT id, max(admission_cpu_slots) AS admission_cpu_slots
+    FROM (${owned} UNION ALL VALUES ${sql.join(starting.map(({ id, slots }) =>
+      sql`(${id}::uuid, ${slots}::integer)`), sql`, `)}) pending GROUP BY id
+  ` : owned;
   const [row] = (await db.execute(sql`
     WITH reserved_jobs AS MATERIALIZED (
-      SELECT job.request_payload, job.admission_cpu_slots FROM sim_jobs job
+      SELECT job.id, job.request_payload, job.admission_cpu_slots FROM sim_jobs job
       WHERE job.id IN (${solverCpuReservedJobIdsSql()})
     )
     SELECT COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS slots
-    FROM reserved_jobs job
-    WHERE ${remoteJobOwnerSql(settings, "job")}
+    FROM (${weighted}) job
   `)) as unknown as Array<{ slots: number }>;
   return Number(row?.slots ?? 0);
 }
@@ -7864,200 +7873,224 @@ async function admitRemoteSolverTickRun(
       let batches = 0;
       let lastOutcome: string | null = null;
       const attemptedAssignments = new Set<string>();
-      for (
-        let attempt = 0;
-        attempt < MAX_ASSIGNMENT_INSPECTIONS_PER_TICK;
-        attempt++
-      ) {
-        let availableSlots =
-          remoteCap - (await remoteReservedCpuSlots(db, settings));
-        if (availableSlots <= 0) break;
-        if (submittedCount >= maxAdmissionsPerTick) break;
-        if (engineBackoffActive()) {
-          await setStatus(
-            db,
-            "error",
-            "remote solver is waiting for the shared engine connection backoff",
-          );
-          break;
+      const rolling = remoteOnly && !singleCandidate;
+      const width = Math.min(activeReconcileConcurrency(), MAX_PROGRESSIVE_START_CONCURRENCY);
+      const starting = new Map<string, { id: string; slots: number; done: Promise<void> }>();
+      let writeFailure: { error: unknown } | undefined;
+
+      const submit = async (jobId: string) => {
+        let submitted = false;
+        try {
+          const outcome = await submitProgressiveRemoteJob(db, engine, jobId);
+          submitted = outcome.kind === "submitted";
+          if (!submitted) lastOutcome = outcome.kind;
+          if (outcome.kind === "stop_required") {
+            await db.update(simJobs).set({
+              status: "cancelled",
+              engineState: "cancel_pending",
+              error: outcome.reason,
+            }).where(eq(simJobs.id, jobId));
+          }
+          outcomes[outcome.kind]++;
+        } catch (error) {
+          outcomes.error++;
+          await db.update(simJobs).set({
+            error: error instanceof Error ? error.message : String(error),
+          }).where(eq(simJobs.id, jobId));
         }
-        if (
-          await submitRemotePromisePrecalcRecoveries(
-            db,
-            engine,
-            meshRecoveryVersion,
-            decision.uransRecoveryVersion,
-          )
-        ) {
-          admitted = true;
-          submittedCount += 1;
-          await setStatus(db, "solving", null, {
-            remoteSolverLastPromiseAt: new Date(),
-          });
-          break;
-        }
-        if (remoteDiskCandidateAttempted()) break;
-        const concurrency = Math.min(
-          activeReconcileConcurrency(),
-          MAX_PROGRESSIVE_START_CONCURRENCY,
-          maxAdmissionsPerTick - submittedCount,
-          MAX_ASSIGNMENT_INSPECTIONS_PER_TICK - attempt,
-          availableSlots,
-        );
-        const assigned = await db.execute(sql`
-          SELECT job.id, job.admission_cpu_slots FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
-          WHERE job.status = 'pending' AND job.engine_state IS NULL AND job.engine_job_id IS NULL
-            AND job.request_payload->>'remoteSolver' = 'true' AND job.request_payload ? 'remoteProgressiveExecution'
-            AND promise.registered_solver_id = ${settings.remoteSolverRegisteredId}::uuid
-            AND promise.source_base_url = ${syncBase(settings)} AND job.request_payload->>'upstreamBaseUrl' = ${syncBase(settings)}
-            AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp()
-            AND NOT EXISTS (SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id)
-            ${
-              attemptedAssignments.size
-                ? sql`AND job.id NOT IN (${sql.join(
-                    [...attemptedAssignments].map((id) => sql`${id}::uuid`),
-                    sql`, `,
-                  )})`
-                : sql``
+        await db.update(simJobs).set({ updatedAt: new Date() }).where(eq(simJobs.id, jobId));
+        return submitted;
+      };
+      const launch = (id: string, slots: number) => {
+        const done = submit(id).then((submitted) => {
+          if (submitted) {
+            admitted = true;
+            submittedCount++;
+          }
+          starting.delete(id);
+        }, (error) => {
+          writeFailure ??= { error };
+          starting.delete(id);
+        });
+        starting.set(id, { id, slots, done });
+      };
+      const drain = () => Promise.all([...starting.values()].map(start => start.done));
+
+      try {
+        for (let attempt = 0; attempt < MAX_ASSIGNMENT_INSPECTIONS_PER_TICK;) {
+          // Snapshot both budgets together. A completion during any await can
+          // only make this turn conservative, never create an extra permit.
+          const pending = [...starting.values()];
+          const remaining = maxAdmissionsPerTick - submittedCount - pending.length;
+          let availableSlots = remoteCap - (await remoteReservedCpuSlots(db, settings, pending));
+          if (writeFailure) break;
+          if (availableSlots <= 0 || remaining <= 0) {
+            if (!pending.length) break;
+            // A wait/refusal can return capacity while a sibling is still
+            // authorizing. Recount after the first such opportunity.
+            await Promise.race(pending.map(start => start.done));
+            continue;
+          }
+          if (engineBackoffActive()) {
+            await setStatus(
+              db,
+              "error",
+              "remote solver is waiting for the shared engine connection backoff",
+            );
+            break;
+          }
+          if (pending.length) {
+            if (await remotePromisePrecalcRecoveryDue(db, decision.uransRecoveryVersion)) {
+              await drain();
+              continue;
             }
-          ORDER BY job."createdAt" ASC, job.id ASC LIMIT ${concurrency}
-        `);
-        if (assigned.length) {
-          batches++;
-          assignedCount += assigned.length;
-          for (const job of assigned) attemptedAssignments.add(String(job.id));
-          // Shape the whole parallel batch before any authorization request.
-          // Oversized/invalid rows consume only this bounded inspection; later
-          // affordable siblings can still fill the exact remaining headroom.
-          const affordable = assigned.filter((job) => {
-            const slots = Number(job.admission_cpu_slots);
-            if (
-              !Number.isSafeInteger(slots) ||
-              slots < 1 ||
-              slots > availableSlots
-            )
-              return false;
-            availableSlots -= slots;
-            return true;
-          });
-          outcomes.skipped += assigned.length - affordable.length;
-          await runWithConcurrency(affordable, concurrency, async (job) => {
-            const jobId = String(job.id);
-            try {
-              const submitted = await submitProgressiveRemoteJob(
-                db,
-                engine,
-                jobId,
-              );
-              outcomes[submitted.kind]++;
-              if (submitted.kind === "submitted") {
-                admitted = true;
-                submittedCount += 1;
-              } else lastOutcome = submitted.kind;
-              if (submitted.kind === "stop_required") {
-                await db
-                  .update(simJobs)
-                  .set({
-                    status: "cancelled",
-                    engineState: "cancel_pending",
-                    error: submitted.reason,
-                  })
-                  .where(eq(simJobs.id, jobId));
+          } else if (await submitRemotePromisePrecalcRecoveries(
+            db, engine, meshRecoveryVersion, decision.uransRecoveryVersion,
+          )) {
+            admitted = true;
+            submittedCount++;
+            await setStatus(db, "solving", null, { remoteSolverLastPromiseAt: new Date() });
+            break;
+          }
+          if (remoteDiskCandidateAttempted()) break;
+          const concurrency = Math.min(
+            width - pending.length, remaining, MAX_ASSIGNMENT_INSPECTIONS_PER_TICK - attempt, availableSlots,
+          );
+          const assigned = await db.execute(sql`
+            SELECT job.id, job.admission_cpu_slots FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
+            WHERE job.status = 'pending' AND job.engine_state IS NULL AND job.engine_job_id IS NULL
+              AND job.request_payload->>'remoteSolver' = 'true' AND job.request_payload ? 'remoteProgressiveExecution'
+              AND promise.registered_solver_id = ${settings.remoteSolverRegisteredId}::uuid
+              AND promise.source_base_url = ${syncBase(settings)} AND job.request_payload->>'upstreamBaseUrl' = ${syncBase(settings)}
+              AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp()
+              AND NOT EXISTS (SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id)
+              ${
+                attemptedAssignments.size
+                  ? sql`AND job.id NOT IN (${sql.join(
+                      [...attemptedAssignments].map((id) => sql`${id}::uuid`),
+                      sql`, `,
+                    )})`
+                  : sql``
               }
-            } catch (error) {
-              outcomes.error++;
-              await db
-                .update(simJobs)
-                .set({
-                  error: error instanceof Error ? error.message : String(error),
-                })
-                .where(eq(simJobs.id, jobId));
+            ORDER BY job."createdAt" ASC, job.id ASC LIMIT ${concurrency}
+          `);
+          if (writeFailure || engineBackoffActive()) break;
+          if (assigned.length) {
+            batches++;
+            assignedCount += assigned.length;
+            for (const job of assigned) attemptedAssignments.add(String(job.id));
+            // Shape the whole parallel batch before any authorization request.
+            // Oversized/invalid rows consume only this bounded inspection; later
+            // affordable siblings can still fill the exact remaining headroom.
+            const affordable = assigned.filter((job) => {
+              const slots = Number(job.admission_cpu_slots);
+              if (
+                !Number.isSafeInteger(slots) ||
+                slots < 1 ||
+                slots > availableSlots
+              )
+                return false;
+              availableSlots -= slots;
+              return true;
+            });
+            outcomes.skipped += assigned.length - affordable.length;
+            attempt += assigned.length;
+            for (const job of affordable) launch(String(job.id), Number(job.admission_cpu_slots));
+            if (singleCandidate) break;
+            if (!rolling) await drain();
+            else if (starting.size === width || (affordable.length > 0 &&
+              (availableSlots === 0 || remaining === affordable.length)))
+              await Promise.race([...starting.values()].map(start => start.done));
+            continue;
+          }
+          // No legacy claim or serial recovery may race an unresolved start.
+          if (pending.length) {
+            await drain();
+            continue;
+          }
+          attempt++;
+          const mirrored = await mirroredRemotePromiseIds(db, settings);
+          let outcome: RemotePromiseSubmitResult | null = null;
+          let occupiedOutcome: RemotePromiseSubmitResult | null = null;
+          // A running polar is intentionally serial, but it must not become a
+          // node-wide head-of-line block. Walk every already-mirrored promise and
+          // admit the first independently runnable polar before asking the hub for
+          // another lease. Busy/waiting work still owns this admission cycle when
+          // no sibling is runnable; it must not cause an unnecessary upstream
+          // claim or bypass a pending corrective PRECALC owner.
+          for (const promiseId of mirrored) {
+            const candidate = await submitMirroredRemotePromise(
+              db,
+              engine,
+              settings,
+              promiseId,
+              meshRecoveryVersion,
+            );
+            if (candidate.kind === "submitted") {
+              outcome = candidate;
+              break;
             }
-            await db
-              .update(simJobs)
-              .set({ updatedAt: new Date() })
-              .where(eq(simJobs.id, jobId));
-          });
-          attempt += assigned.length - 1;
-          if (singleCandidate) break;
-          continue;
-        }
-        const mirrored = await mirroredRemotePromiseIds(db, settings);
-        let outcome: RemotePromiseSubmitResult | null = null;
-        let occupiedOutcome: RemotePromiseSubmitResult | null = null;
-        // A running polar is intentionally serial, but it must not become a
-        // node-wide head-of-line block. Walk every already-mirrored promise and
-        // admit the first independently runnable polar before asking the hub for
-        // another lease. Busy/waiting work still owns this admission cycle when
-        // no sibling is runnable; it must not cause an unnecessary upstream
-        // claim or bypass a pending corrective PRECALC owner.
-        for (const promiseId of mirrored) {
-          const candidate = await submitMirroredRemotePromise(
-            db,
-            engine,
-            settings,
-            promiseId,
-            meshRecoveryVersion,
-          );
-          if (candidate.kind === "submitted") {
-            outcome = candidate;
-            break;
+            if (singleCandidate && remoteDiskCandidateAttempted()) {
+              outcome = candidate;
+              break;
+            }
+            if (candidate.kind === "busy") {
+              occupiedOutcome = candidate;
+            } else if (
+              candidate.kind === "waiting" &&
+              occupiedOutcome?.kind !== "busy"
+            ) {
+              occupiedOutcome = candidate;
+            } else if (!occupiedOutcome) {
+              outcome = candidate;
+            }
           }
-          if (singleCandidate && remoteDiskCandidateAttempted()) {
-            outcome = candidate;
-            break;
-          }
-          if (candidate.kind === "busy") {
-            occupiedOutcome = candidate;
-          } else if (
-            candidate.kind === "waiting" &&
-            occupiedOutcome?.kind !== "busy"
+          // A previously busy serial polar is useful only when no independent
+          // promise was submitted. Never let that stale observation overwrite a
+          // real admission and prematurely stop the multi-slot refill loop.
+          outcome =
+            outcome?.kind === "submitted" ? outcome : (occupiedOutcome ?? outcome);
+          if (
+            outcome?.kind !== "submitted" &&
+            !remoteDiskCandidateAttempted() &&
+            !engineBackoffActive() &&
+            outcome?.kind !== "waiting" &&
+            (await remoteReservedCpuSlots(db, settings)) < remoteCap
           ) {
-            occupiedOutcome = candidate;
-          } else if (!occupiedOutcome) {
-            outcome = candidate;
+            // Busy mirrored polars are serial only within their own promise. They
+            // must not stop a node-wide refill while the hub can lease another
+            // independent polar. The authoritative per-solver promise cap still
+            // decides whether another lease is available.
+            const claimed = await claimRemoteWork(
+              db,
+              engine,
+              settings,
+              meshRecoveryVersion,
+            );
+            if (claimed && (claimed.kind === "submitted" || !outcome))
+              outcome = claimed;
           }
-        }
-        // A previously busy serial polar is useful only when no independent
-        // promise was submitted. Never let that stale observation overwrite a
-        // real admission and prematurely stop the multi-slot refill loop.
-        outcome =
-          outcome?.kind === "submitted" ? outcome : (occupiedOutcome ?? outcome);
-        if (
-          outcome?.kind !== "submitted" &&
-          !remoteDiskCandidateAttempted() &&
-          !engineBackoffActive() &&
-          outcome?.kind !== "waiting" &&
-          (await remoteReservedCpuSlots(db, settings)) < remoteCap
-        ) {
-          // Busy mirrored polars are serial only within their own promise. They
-          // must not stop a node-wide refill while the hub can lease another
-          // independent polar. The authoritative per-solver promise cap still
-          // decides whether another lease is available.
-          const claimed = await claimRemoteWork(
-            db,
-            engine,
-            settings,
-            meshRecoveryVersion,
-          );
-          if (claimed && (claimed.kind === "submitted" || !outcome))
-            outcome = claimed;
-        }
-        if (outcome?.kind === "submitted") {
-          admitted = true;
-          submittedCount += 1;
-          continue;
-        }
-        // `busy` is an idempotent race on an already-composed promise. It does
-        // not justify admitting a second job for that same promise, but another
-        // tick can safely retry it once the owner advances.
-        if (outcome?.kind === "busy") {
-          admitted = true;
+          if (outcome?.kind === "submitted") {
+            admitted = true;
+            submittedCount += 1;
+            continue;
+          }
+          // `busy` is an idempotent race on an already-composed promise. It does
+          // not justify admitting a second job for that same promise, but another
+          // tick can safely retry it once the owner advances.
+          if (outcome?.kind === "busy") {
+            admitted = true;
+            break;
+          }
+          if (outcome && "reason" in outcome) lastOutcome = outcome.kind;
           break;
         }
-        if (outcome && "reason" in outcome) lastOutcome = outcome.kind;
-        break;
+      } finally {
+        // Keep the existing single-flight owner through every launched write,
+        // including an early exit, selection failure or exhausted inspection cap.
+        await drain();
       }
+      if (writeFailure) throw writeFailure.error;
       if (admitted) await setStatus(db, "solving", null);
       if (assignedCount || submittedCount || lastOutcome)
         console.log(

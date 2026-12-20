@@ -946,6 +946,7 @@ export async function withGlobalAdmissionPermit<Value>(
         return true;
       };
       const activeReservationPredicate = sql`(job.id IN (${solverCpuReservedJobIdsSql()}) AND ${solverLocalExecutionSql("job")})`;
+      let sharedSlots: number | undefined;
       if (effectiveAdmissionLane === "remote") {
         const [remotePolicy] = (await tx.execute(sql`
           SELECT remote_solver_cpu_budget::integer AS cap,
@@ -991,17 +992,26 @@ export async function withGlobalAdmissionPermit<Value>(
               )
             )`
           : sql`job.request_payload ->> 'upstreamBaseUrl' = ${remotePolicy?.upstream_base_url ?? ""}`;
+        // Signed starts cannot be resized between capacity checks. Take both
+        // sums over one fresh reservation set under this permit's scheduler
+        // lock. Never reuse that snapshot for the intent or engine permit.
+        const grouped = scheduler.enabled && request.execution_id === jobId;
+        const remote = sql`job.request_payload ->> 'remoteSolver' = 'true' AND ${remoteOwnerPredicate}`;
         const [remotePressure] = (await tx.execute(sql`
           WITH reserved_jobs AS MATERIALIZED (
             SELECT job.id, job.request_payload, job.admission_cpu_slots FROM sim_jobs job
             WHERE job.id <> ${jobId} AND ${activeReservationPredicate}
           )
-          SELECT COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS slots
+          SELECT COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1))
+            ${grouped ? sql`FILTER (WHERE ${remote})` : sql``}, 0)::integer AS slots
+            ${grouped ? sql`, COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS shared` : sql``}
           FROM reserved_jobs job
-          WHERE job.request_payload ->> 'remoteSolver' = 'true'
-            AND ${remoteOwnerPredicate}
-        `)) as unknown as Array<{ slots: number }>;
-        const remoteReservedSlots = Number(remotePressure?.slots ?? 0);
+          ${grouped ? sql`` : sql`WHERE ${remote}`}
+        `)) as unknown as Array<{ slots: number; shared?: number }>;
+        if (grouped) sharedSlots = remotePressure.shared;
+        const remoteReservedSlots = Number(remotePressure.slots);
+        if (!Number.isSafeInteger(remoteReservedSlots) || remoteReservedSlots < 0)
+          throw new Error("Remote admission pressure is unavailable");
         const attemptedSlots = requestedSlots;
         if (
           remoteReservedSlots + requestedSlots > remoteCap &&
@@ -1028,15 +1038,17 @@ export async function withGlobalAdmissionPermit<Value>(
           cpuSlots,
           workerBudget,
         );
-        const [pressure] = (await tx.execute(sql`
-          SELECT COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS slots
-          FROM sim_jobs job
-          WHERE job.id <> ${jobId}
-            AND ${activeReservationPredicate}
-      `)) as unknown as Array<{ slots: number }>;
-        const reservedSlots = Number(
-          (pressure as unknown as { slots: number } | undefined)?.slots ?? 0,
-        );
+        if (sharedSlots === undefined) {
+          const [pressure] = await tx.execute(sql`
+            SELECT COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS slots
+            FROM sim_jobs job
+            WHERE job.id <> ${jobId} AND ${activeReservationPredicate}
+          `);
+          sharedSlots = Number(pressure.slots);
+        }
+        const reservedSlots = sharedSlots;
+        if (!Number.isSafeInteger(reservedSlots) || reservedSlots < 0)
+          throw new Error("Shared admission pressure is unavailable");
         const attemptedSlots = requestedSlots;
         if (
           reservedSlots + requestedSlots > sharedCapacity &&
