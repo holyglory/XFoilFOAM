@@ -5621,6 +5621,11 @@ check=[
 {name="cancelled-historical-release",tier="development",requires=["workspace","driver-contract"],env={NODE_ENV="test"},timeout_seconds=1500,command=["/bin/sh","scripts/dev/check-closed-retention.sh","historical"],diagnostic_sources=[{format="junit",path="report.xml"}]}
 ]
 
+[test.cancelled-zero-output-protection]
+timeout_seconds=900
+postgres={image="postgres:16-alpine",database="aerodb",user="aerodb"}
+check=[{name="cancellation",tier="development",timeout_seconds=900,command=["/bin/sh","scripts/dev/check-cancelled-zero-output.sh"],diagnostic_sources=[{format="junit",path="native.xml"},{format="junit",path="report.xml"}]}]
+
 [test.hz-cache-parking]
 timeout_seconds = 900
 [[test.hz-cache-parking.check]]

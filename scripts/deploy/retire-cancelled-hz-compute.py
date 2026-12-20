@@ -19,10 +19,11 @@ import sys
 
 HELPER = "retire-obsolete-hz-generation.py"
 HELPER_SHA = "d9c2bbc3f4a9b0620a736e30e26cb9b466a187506d68e902064f6d34d2966bf7"
+ZERO_OUTPUT_SHA = "a573915e9581f3dc2f8401165c899ecb186a734dc9b53c157b2315647b2b8b77"
 GENERATION_ID = "3c2d2e3e-3926-464e-b91f-ac14d638da5a"
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 STAGE = ".retiring-explicit-cancellation-v1"
-SCOPE = "discard-unfinished-hz-compute-v1"
+SCOPE = "discard-unfinished-hz-compute-v2"
 
 
 def helper_source():
@@ -43,6 +44,21 @@ require = N["require"]
 VOLUME = N["VOLUME"]
 
 
+def zero_output_source():
+    raw = (Path(__file__).resolve().parents[2] / "src/airfoilfoam/cancelled_zero_output.py").read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == ZERO_OUTPUT_SHA, "review the zero-output preservation guard")
+    return raw.decode("utf-8")
+
+
+def zero_output_common():
+    namespace = {"__name__": "hz_zero_output_guard"}
+    exec(compile(zero_output_source(), "cancelled_zero_output.py", "exec"), namespace)
+    return namespace
+
+
+Z = zero_output_common()
+
+
 def roster(pairs):
     require(isinstance(pairs, list) and 1 <= len(pairs) <= 256, "batch size")
     for item in pairs:
@@ -53,7 +69,7 @@ def roster(pairs):
 
 
 def binding(pairs):
-    return N["digest"](json.dumps([SCOPE, HELPER_SHA, N["CURRENT"], GENERATION_ID,
+    return N["digest"](json.dumps([SCOPE, HELPER_SHA, ZERO_OUTPUT_SHA, N["CURRENT"], GENERATION_ID,
                                   N["CAMPAIGN"], N["SOLVER"], roster(pairs)], separators=(",", ":")))
 
 
@@ -138,6 +154,23 @@ def locked_rows(pairs, hub):
             db.wait(timeout=12)
 
 
+def zero_output_contents(directory, job):
+    read = N["stable_read"]
+    require(not set(os.listdir(directory)) - {
+        ".execute.lock", ".execution-owner.json", ".publication.lock", ".stripped.json", "cancelled",
+        "cases", "meshes", "request.json", "result.json", "runtime.json", "status.json",
+    }, "unexpected retained workspace")
+    status = read(directory / "status.json", job)
+    require(status.get("state") == "cancelled" and status.get("active_pids") == []
+            and status.get("completed_cases") == 0, "unfinished or productive engine")
+    require(read(directory / "request.json", job).get("execution_id") == job, "wrong assignment")
+    if os.path.lexists(directory / "result.json"):
+        result = read(directory / "result.json", job)
+        require(result.get("state") == "cancelled" and result.get("polars") == []
+                and not result.get("points") and not result.get("attempts"), "has results")
+    Z["workspace"](directory, job)
+
+
 def retire(volume, job, apply, live, lease):
     require(UUID.fullmatch(job) and job not in live, "active execution")
     jobs = volume / "jobs"
@@ -150,7 +183,8 @@ def retire(volume, job, apply, live, lease):
         read = N["stable_read"]
         for state in ("accepted", "cancelled"):
             require(read(sub / f".submission-{state}.json", job).get("state") == state, "missing fence")
-        if os.path.lexists(root):
+        fresh = os.path.lexists(root)
+        if fresh:
             require(root.resolve(strict=True) == root and root.is_dir()
                     and root.stat().st_dev == jobs.stat().st_dev and not os.path.lexists(stage),
                     "unsafe execution root")
@@ -163,19 +197,7 @@ def retire(volume, job, apply, live, lease):
                 os.close(os.open(publication, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
             if apply or os.path.lexists(publication):
                 locks.enter_context(N["locked"](publication))
-            require(not set(os.listdir(root)) - {
-                ".execute.lock", ".execution-owner.json", ".publication.lock",
-                ".stripped.json", "cancelled", "cases", "meshes", "request.json",
-                "result.json", "runtime.json", "status.json",
-            }, "unexpected retained workspace")
-            status = read(root / "status.json", job)
-            require(status.get("state") == "cancelled" and status.get("active_pids") == []
-                    and status.get("completed_cases") == 0, "unfinished or productive engine")
-            require(read(root / "request.json", job).get("execution_id") == job, "wrong assignment")
-            if os.path.lexists(root / "result.json"):
-                result = read(root / "result.json", job)
-                require(result.get("state") == "cancelled" and result.get("polars") == []
-                        and not result.get("points") and not result.get("attempts"), "has results")
+            zero_output_contents(root, job)
             require(os.path.samestat(owner, root.lstat()) and lease(), "lost ownership")
             if not apply:
                 return "planned"
@@ -186,9 +208,18 @@ def retire(volume, job, apply, live, lease):
         require(stage.resolve(strict=True) == stage and stage.is_dir() and
                 stage.stat().st_dev == jobs.stat().st_dev and not os.path.lexists(root) and
                 shutil.rmtree.avoids_symlink_attacks, "unverified staged directory")
+        if not fresh:
+            locks.enter_context(N["locked"](stage / ".execute.lock"))
+            if apply and not os.path.lexists(stage / ".publication.lock"):
+                os.close(os.open(stage / ".publication.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+            if os.path.lexists(stage / ".publication.lock"):
+                locks.enter_context(N["locked"](stage / ".publication.lock"))
+        staged_owner = stage.lstat()
+        zero_output_contents(stage, job)
         if not apply:
             return "interrupted"
-        require(lease(), "lost database transaction")
+        require(lease() and not os.path.lexists(root) and os.path.samestat(staged_owner, stage.lstat()),
+                "lost database transaction")
         shutil.rmtree(stage)
         N["sync_directory"](sub)
         require(not os.path.lexists(stage) and not os.path.lexists(root), "job still present")
@@ -234,6 +265,8 @@ def controller():
     source = Path(__file__).read_text().split("# operator entry point\n")[0]
     source = source.replace("N = common()\n", "N = {'__name__': 'hz_native_locks'}\n"
                             + "exec(" + repr(helper_source()) + ", N)\n", 1)
+    source = source.replace("Z = zero_output_common()\n", "Z = {'__name__': 'hz_zero_output_guard'}\n"
+                            + "exec(" + repr(zero_output_source()) + ", Z)\n", 1)
     command = N["ssh"]("hz-solver2") + ["ionice -c3 nice -n19 python3 -IB -"]
     # Hold the main-server rows until the entire bounded HZ group is finished.
     for offset in range(0, len(pairs), 24):

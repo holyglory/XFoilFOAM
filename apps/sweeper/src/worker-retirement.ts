@@ -1432,7 +1432,8 @@ function startedCancellationOwner(row: CancelledRow) {
     proof.error !== null
   )
     throw Error("Missing final started zero-output cancellation");
-  return { job: row.id, engine: envelope.request.expected_engine, assignmentSignature: envelope.contentSignature };
+  return { job: row.id, engine: envelope.request.expected_engine, assignmentSignature: envelope.contentSignature,
+    published: { status: report.status, result: report.result } };
 }
 
 /** Retire only registered HZ executions that started, stopped, and produced no
