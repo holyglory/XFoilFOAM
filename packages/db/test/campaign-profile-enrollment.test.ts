@@ -6219,7 +6219,7 @@ describe("progressive CPU admission", () => {
     120_000,
   );
 
-  it.each(["ingesting", "cancelled"])("numerical revision transition hands off only stopped remote archives (%s) and retains evidence through settlement", async (status) => {
+  it.each(["ingesting", "cancelled"] as const)("numerical revision transition hands off only stopped remote archives (%s) and retains evidence through settlement", cfdDbCase, isolatedCfdCase(async (status: "ingesting" | "cancelled") => {
     await ready(async (scope) => {
       const leases = await claimProgressiveCfdBatch(db, {
         owner: "numerics-archive-handoff-fixture",
@@ -6381,7 +6381,7 @@ describe("progressive CPU admission", () => {
         );
       }
     });
-  });
+  }));
 
   it("delivers an exact physical case beside a retained terminal material diagnostic", async () => {
     await ready(async () => {
@@ -8075,7 +8075,7 @@ describe("progressive submission recovery", () => {
     return { ...scope, proof, engine, options };
   }
 
-  it("keeps obsolete bound submissions recoverable and fences the replacement target until they stop", async () => {
+  it("keeps obsolete bound submissions recoverable and fences the replacement target until they stop", cfdDbCase, isolatedCfdCase(async () => {
     const scope = await fixture();
     await db
       .update(simJobs)
@@ -8265,7 +8265,7 @@ describe("progressive submission recovery", () => {
       await db.update(sweeperState).set({ enabled: state.enabled, cpuSlots: state.cpuSlots,
         maxConcurrentJobs: state.maxConcurrentJobs }).where(eq(sweeperState.id, 1));
     }
-  });
+  }));
 
   it("preserves ambiguous ownership across restart, then retries only after an exact no-start proof", async () => {
     const scope = await fixture();
