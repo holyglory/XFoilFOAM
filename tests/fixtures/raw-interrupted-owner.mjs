@@ -1,0 +1,166 @@
+// Governed private PostgreSQL journey. Production verifier functions are used
+// unchanged; every schema, assignment, account and byte is synthetic.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { inspectOwner, lockedOwner, cloudBinding } from "../../scripts/deploy/raw-interrupted-owner.mjs";
+const root = resolve(import.meta.dirname, "../..");
+const require = createRequire(root + "/packages/db/package.json");
+const postgres = require("postgres"), { drizzle } = require("drizzle-orm/postgres-js"), { sql } = require("drizzle-orm");
+const execution = require("./src/progressive-remote-execution.ts");
+const reports = require("./src/progressive-remote-report.ts");
+const { analysisContentHash } = require("./src/analysis-target.ts");
+const { registeredWorkerArchiveOwner } = require("./src/registered-worker-archive-owner.ts");
+const { OPENCFD_2606_ENGINE } = require("../engine-client/src/engine-identity.ts");
+const input = JSON.parse(readFileSync(0, "utf8"));
+const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = randomUUID();
+const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
+const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
+  expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
+  airfoil: { name: "synthetic-forensic-source" }, chord_lengths: [12], speeds: [34],
+  aoa: { angles: units.map(unit => unit.alpha) }, solver: { warm_start: true },
+  resources: { case_concurrency: 1, case_solver_allocations: units.map(unit =>
+    ({ chord: 12, speed: 34, aoa_deg: unit.alpha, limit_seconds: unit.activeBudgetSeconds })) } };
+const envelope = execution.sealProgressiveRemoteExecution({ solverId: b.registeredSolverId, promiseId: b.promiseId,
+  request: engineRequest, scope: { executionContract: "progressive-cfd-v1", executionId: b.engineJobId,
+    epochId: b.epochId, generationId: b.generationId, targetId: "e".repeat(64), recipeId: "f".repeat(64),
+    stage: 3, units, tokens: units.map(unit => unit.token) } });
+b.assignmentSignature = b.stop.assignmentSignature = envelope.contentSignature;
+const stopProof = { version: 1, job_id: b.engineJobId, execution_stopped: true, producer_stopped: true,
+  namespace_verified: true, ownership_basis: "recorded_execution_namespace", fence: "cancel_marker",
+  remaining: [], observed_at: "2026-01-01T00:00:00Z", error: null };
+const runtime = { ...OPENCFD_2606_ENGINE, build_id: "synthetic-only", application_source_sha256: "9".repeat(64) };
+const terminal = { version: 1, solverId: b.registeredSolverId, promiseId: b.promiseId, executionId: b.engineJobId,
+  assignmentSignature: b.assignmentSignature, sequence: b.stop.sequence,
+  status: { job_id: b.engineJobId, state: "cancelled", total_cases: units.length, completed_cases: b.completedCases },
+  result: { job_id: b.engineJobId, state: "cancelled", engine: runtime, polars: b.completedCases ? [{ chord: 12, speed: 34,
+    points: units.slice(0, b.completedCases).map(unit => ({ aoa_deg: unit.alpha, case_slug: "c12_u34",
+      converged: false, unsteady: true, solver_active_seconds: 900, engine: runtime })) }] : [] }, stopProof };
+b.stop.contentSignature = reports.validateProgressiveRemoteReport(terminal, envelope).contentSignature;
+const admin = postgres(process.env.DATABASE_URL, { max: 1 });
+const clients = [], schemas = [];
+const deps = { sql, ...execution, ...reports, registeredWorkerArchiveOwner };
+const peers = [];
+try {
+  for (const role of ["hz", "hub"]) {
+    const schema = "raw_owner_" + randomUUID().replaceAll("-", ""); schemas.push(schema);
+    await admin.unsafe(`CREATE SCHEMA ${schema}`);
+    const client = postgres(process.env.DATABASE_URL, { max: 1, connection: { search_path: schema } });
+    clients.push(client); const db = drizzle(client);
+    await client.unsafe(`
+      CREATE TABLE sim_jobs (id uuid PRIMARY KEY,engine_job_id text,status text,engine_state text,
+        "finishedAt" timestamptz,"ingestedAt" timestamptz,"polledAt" timestamptz,"updatedAt" timestamptz,
+        ingest_lease_token text,ingest_lease_expires_at timestamptz,completed_cases int,total_cases int,
+        campaign_id uuid,parent_job_id uuid,request_payload jsonb);
+      CREATE TABLE sync_api_settings (id int,instance_id text,remote_solver_registered_id uuid,
+        remote_solver_enabled bool,upstream_base_url text,remote_solver_auth_token text);
+      CREATE TABLE sync_sweep_promises (id uuid,status text,registered_solver_id uuid,source_instance_id text,source_base_url text);
+      CREATE TABLE registered_remote_solvers (id uuid,instance_id text,revoked_at timestamptz);
+      CREATE TABLE progressive_worker_submission_intents (sim_job_id uuid,assignment_signature text,authorization jsonb);
+      CREATE TABLE progressive_remote_dispatches (sim_job_id uuid,promise_id uuid,solver_id uuid,content_signature text,envelope jsonb);
+      CREATE TABLE calculation_epochs (id uuid); CREATE TABLE progressive_generations (id uuid,epoch_id uuid,campaign_id uuid);
+      CREATE TABLE progressive_worker_reports (sim_job_id uuid,sequence bigint,content_signature text,assignment_signature text,acknowledged_at timestamptz);
+      CREATE TABLE progressive_remote_reports (sim_job_id uuid,sequence bigint,content_signature text);
+      CREATE TABLE progressive_remote_report_obligations (sim_job_id uuid);
+      CREATE TABLE result_attempts (id uuid PRIMARY KEY,sim_job_id uuid,engine_job_id text,aoa_deg float8,engine_case_slug text);
+      CREATE TABLE results (sim_job_id uuid,engine_job_id text,aoa_deg float8);
+      CREATE TABLE solver_evidence_artifacts (sim_job_id uuid,engine_job_id text,aoa_deg float8);
+      CREATE TABLE progressive_cfd_attempts (sim_job_id uuid,outcome text);
+      CREATE TABLE progressive_worker_evidence_delivery_claims (sim_job_id uuid);
+      CREATE TABLE progressive_worker_archive_deliveries (sim_job_id uuid,claim_token uuid);
+      CREATE TABLE progressive_worker_archive_reclaims (sim_job_id uuid,claim_token uuid,completed_at timestamptz);
+      CREATE TABLE progressive_worker_report_conflicts (sim_job_id uuid);
+      CREATE TABLE sync_brokered_evidence_uploads (engine_job_id text,claim_expires_at timestamptz,state text,revoked_at timestamptz);
+      CREATE TABLE progressive_worker_evidence_attempts (sim_job_id uuid,result_attempt_id uuid,point_content_signature text);
+      CREATE TABLE progressive_worker_hub_receipts (sim_job_id uuid,result_attempt_id uuid,point_content_signature text,receipt jsonb);
+      CREATE TABLE progressive_remote_evidence_receipts (sim_job_id uuid,result_attempt_id uuid,remote_result_attempt_id uuid,point_content_signature text);
+      CREATE TABLE progressive_remote_report_sources (sim_job_id uuid,point_content_signature text);
+    `);
+    const authorization = { kind: "authorized", executionId: b.engineJobId, contentSignature: b.assignmentSignature };
+    const payload = role === "hz" ? { remoteSolver: true, syncPromiseId: b.promiseId,
+      upstreamBaseUrl: "https://hub.example.org/api/sync", remoteProgressiveExecution: envelope }
+      : { engineRequest, remoteStartAuthorization: authorization };
+    await db.execute(sql`INSERT INTO sim_jobs VALUES (${b.engineJobId}::uuid,${b.engineJobId},'cancelled','cancelled',
+      now(),now(),now(),now(),NULL,NULL,${b.completedCases},${units.length},${campaign}::uuid,NULL,${JSON.stringify(payload)}::jsonb)`);
+    await db.execute(sql`INSERT INTO sync_api_settings VALUES (1,${role === "hz" ? b.sourceInstanceId : hub},
+      ${b.registeredSolverId}::uuid,${role === "hz"},'https://hub.example.org/api/sync','synthetic-private-worker-token')`);
+    await db.execute(sql`INSERT INTO sync_sweep_promises VALUES (${b.promiseId}::uuid,'cancelled',${b.registeredSolverId}::uuid,
+      ${b.sourceInstanceId},'https://hub.example.org/api/sync')`);
+    await db.execute(sql`INSERT INTO registered_remote_solvers VALUES (${b.registeredSolverId}::uuid,${b.sourceInstanceId},NULL)`);
+    await db.execute(sql`INSERT INTO progressive_worker_submission_intents VALUES (${b.engineJobId}::uuid,
+      ${b.assignmentSignature},${JSON.stringify(authorization)}::jsonb)`);
+    await db.execute(sql`INSERT INTO progressive_remote_dispatches VALUES (${b.engineJobId}::uuid,${b.promiseId}::uuid,
+      ${b.registeredSolverId}::uuid,${b.assignmentSignature},${JSON.stringify(envelope)}::jsonb)`);
+    await db.execute(sql`INSERT INTO calculation_epochs VALUES (${b.epochId}::uuid)`);
+    await db.execute(sql`INSERT INTO progressive_generations VALUES (${b.generationId}::uuid,${b.epochId}::uuid,${campaign}::uuid)`);
+    for (let sequence = 1; sequence <= b.stop.sequence; sequence++) {
+      const signature = sequence === b.stop.sequence ? b.stop.contentSignature : analysisContentHash({ sequence });
+      await db.execute(sql`INSERT INTO progressive_worker_reports VALUES (${b.engineJobId}::uuid,${sequence},${signature},${b.assignmentSignature},now())`);
+      await db.execute(sql`INSERT INTO progressive_remote_reports VALUES (${b.engineJobId}::uuid,${sequence},${signature})`);
+    }
+    // Both sides independently name the actual immutable prior attempt IDs.
+    for (let index = 0; index < b.completedCases; index++) {
+      const worker = `61000000-2222-4222-8222-${String(index).padStart(12, "0")}`;
+      const hubAttempt = `62000000-2222-4222-8222-${String(index).padStart(12, "0")}`;
+      const signature = reports.progressiveReportedPointSources(terminal.result)[index].contentSignature;
+      await db.execute(sql`INSERT INTO result_attempts VALUES (${role === "hz" ? worker : hubAttempt}::uuid,
+        ${b.engineJobId}::uuid,${b.engineJobId},${units[index].alpha},'c12_u34')`);
+      await db.execute(sql`INSERT INTO progressive_worker_evidence_attempts VALUES (${b.engineJobId}::uuid,${worker}::uuid,${signature})`);
+      await db.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES (${b.engineJobId}::uuid,${worker}::uuid,${signature},
+        ${JSON.stringify({ resultAttemptId: hubAttempt })}::jsonb)`);
+      await db.execute(sql`INSERT INTO progressive_remote_evidence_receipts VALUES (${b.engineJobId}::uuid,${hubAttempt}::uuid,${worker}::uuid,${signature})`);
+      await db.execute(sql`INSERT INTO progressive_remote_report_sources VALUES (${b.engineJobId}::uuid,${signature})`);
+    }
+    const request = { role, scope, scopeSha256: input.scopeSha256, terminalReport: terminal, hubInstanceId: hub,
+      nodeRuntimeSha256: (role === "hz" ? "7" : "8").repeat(64) };
+    const proof = await db.transaction(tx => inspectOwner(tx, request, deps), { accessMode: "read only" });
+    let handshake = 0;
+    await lockedOwner(db, request, proof, async () => {
+      handshake++;
+      const observer = postgres(process.env.DATABASE_URL, { max: 1, connection: { search_path: schema } });
+      try {
+        await assert.rejects(observer.begin(tx => tx.unsafe(`SELECT id FROM sim_jobs FOR UPDATE NOWAIT`)), error => error.code === "55P03");
+      } finally { await observer.end(); }
+    }, deps);
+    assert.equal(handshake, 1);
+    const refuse = () => assert.rejects(inspectOwner(db, request, deps));
+    for (const [bad, repair] of [
+      [sql`UPDATE sim_jobs SET status='running'`, sql`UPDATE sim_jobs SET status='cancelled'`],
+      [sql`UPDATE sim_jobs SET ingest_lease_token='active'`, sql`UPDATE sim_jobs SET ingest_lease_token=NULL`],
+      [sql`INSERT INTO progressive_cfd_attempts VALUES (${b.engineJobId}::uuid,'running')`, sql`DELETE FROM progressive_cfd_attempts`],
+      [sql`UPDATE sync_sweep_promises SET status='active'`, sql`UPDATE sync_sweep_promises SET status='cancelled'`],
+      [[sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${"0".repeat(64)}`,
+        sql`UPDATE progressive_remote_dispatches SET content_signature=${"0".repeat(64)}`],
+       [sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${b.assignmentSignature}`,
+        sql`UPDATE progressive_remote_dispatches SET content_signature=${b.assignmentSignature}`]],
+      [sql`INSERT INTO results VALUES (${b.engineJobId}::uuid,${b.engineJobId},${units[b.completedCases].alpha})`, sql`DELETE FROM results`],
+    ]) {
+      for (const statement of Array.isArray(bad) ? bad : [bad]) await db.execute(statement);
+      await refuse();
+      for (const statement of Array.isArray(repair) ? repair : [repair]) await db.execute(statement);
+    }
+    await assert.rejects(inspectOwner(db, { ...request, terminalReport: { ...terminal, stopProof: { ...stopProof, producer_stopped: false } } }, deps));
+    await assert.rejects(inspectOwner(db, { ...request, scope: { ...scope, binding: { ...b, units: [...b.units].reverse() } } }, deps));
+    const after = await inspectOwner(db, request, deps); assert.deepEqual(after, proof);
+    // A changed identity between dry review and final row locking must refuse.
+    await db.execute(sql`UPDATE sim_jobs SET engine_state='failed'`);
+    await assert.rejects(lockedOwner(db, request, proof, () => assert.fail("changed owner entered handoff"), deps));
+    await db.execute(sql`UPDATE sim_jobs SET engine_state='cancelled'`);
+    if (role === "hub") {
+      await cloudBinding(db, request, deps);
+      await db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=now()`);
+      await assert.rejects(cloudBinding(db, request, deps));
+      await db.execute(sql`UPDATE registered_remote_solvers SET revoked_at=NULL`);
+    }
+    peers.push({ request, proof });
+  }
+  assert.equal(peers[0].proof.envelopeSha256, peers[1].proof.envelopeSha256);
+  assert.deepEqual(peers[0].proof.points, peers[1].proof.points);
+  process.stdout.write(JSON.stringify({ scope, engineRequest, terminal, hub, owners: peers.map(peer => peer.proof) }));
+} finally {
+  await Promise.all(clients.map(client => client.end({ timeout: 2 })));
+  for (const schema of schemas) await admin.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+  await admin.end({ timeout: 2 });
+}

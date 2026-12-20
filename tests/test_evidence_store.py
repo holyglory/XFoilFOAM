@@ -1791,6 +1791,367 @@ def _raw_copy(p):
         envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority, cloud=p.cloud)
 
 
+def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False):
+    p = _raw_forensic(tmp_path, monkeypatch, partial=partial)
+    spec = importlib.util.spec_from_file_location("raw_driver", Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_operator.py")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    monkeypatch.setattr(driver, "raw", p.module)
+    engine_hashes = {"synthetic-native-source": "0" * 64}
+    p.scope["binding"]["engineSourceSha256"] = p.module.sha(p.module.canonical(engine_hashes))
+    request = {"execution_id": p.scope["binding"]["engineJobId"], "airfoil": {"name": "synthetic-forensic-source"},
+               "chord_lengths": [12], "speeds": [34], "aoa": {"angles": [u["alpha"] for u in p.scope["binding"]["units"]]}}
+    stop = {"job_id": p.scope["binding"]["engineJobId"], "ownership_basis": "recorded_execution_namespace",
+            "execution_stopped": True, "producer_stopped": True, "namespace_verified": True,
+            "remaining": [], "error": None, "fence": "cancel_marker"}
+    terminal = {"synthetic": "only local native-guard fixture"}
+    owners = None
+    hub = "60000000-2222-4222-8222-222222222222"
+    if database:
+        # This is the closest existing governed integration graph's ephemeral
+        # PostgreSQL, never a developer/production database or a second run.
+        assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
+        result = subprocess.run([shutil.which("node"), "--import", "tsx", "tests/fixtures/raw-interrupted-owner.mjs"],
+            cwd=Path(__file__).parents[1], input=json.dumps({"scope": p.scope, "scopeSha256": "0" * 64}),
+            text=True, capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr
+        verified = json.loads(result.stdout)
+        p.scope.clear()
+        p.scope.update(verified["scope"])
+        request, terminal, hub, owners = (verified[k] for k in ("engineRequest", "terminal", "hub", "owners"))
+        stop = terminal["stopProof"]
+    p.raw = p.module.canonical(p.scope)
+    p.pins = {"scopeSha256": p.module.sha(p.raw), "bindingSha256": p.module.sha(p.module.canonical(p.scope["binding"]))}
+    b = p.scope["binding"]
+    if owners is None:
+        common = {"scopeSha256": p.pins["scopeSha256"], "workerInstanceId": b["sourceInstanceId"],
+                  "hubInstanceId": hub, "envelopeSha256": "1" * 64, "reportsSha256": "2" * 64,
+                  "points": [], "engineRequest": request, "stopProof": stop}
+        owners = [{**common, "role": role, "ownerSha256": ("3" if role == "hz" else "4") * 64} for role in ("hz", "hub")]
+    for owner in owners:
+        owner["scopeSha256"] = p.pins["scopeSha256"]
+    from airfoilfoam.models import PolarRequest
+    from airfoilfoam.storage import JobStore
+    from airfoilfoam.execution_stop import _namespace_identity
+    data = tmp_path / "native-data"
+    (data / "jobs").mkdir(parents=True)
+    source = data / "jobs" / p.source.name
+    p.source.rename(source)
+    p.source = source
+    settings = Settings(_env_file=None, data_dir=data)
+    store = JobStore(settings)
+    process_ids = []
+    monkeypatch.setattr(store, "job_processes", lambda job_id, strict: list(process_ids))
+    namespace = _namespace_identity()
+    request_model = PolarRequest.model_validate(request)
+    records = {"request.json": request_model.model_dump(mode="json"), ".execution-owner.json": namespace,
+               "status.json": {"job_id": b["engineJobId"], "state": "cancelled", "completed_cases": b["completedCases"], "active_pids": []},
+               "runtime.json": {"job_id": b["engineJobId"], "phase": "cancelled", "process_count": 0, "processes": []}}
+    for name, value in records.items():
+        (source / name).write_text(json.dumps(value))
+    (source / "cancelled").write_text("synthetic closed source")
+    for name in (".execute.lock", ".publication.lock"):
+        (source / name).touch()
+    submission = data / "submissions" / b["engineJobId"]
+    submission.mkdir(parents=True)
+    (submission / ".submission.lock").touch()
+    for state, extra in (("dispatching", {"request_sha256": hashlib.sha256(request_model.model_dump_json().encode()).hexdigest()}), ("accepted", {}),
+                         ("cancelled", {"requested_engine": request_model.model_dump(mode="json")["expected_engine"]})):
+        (submission / f".submission-{state}.json").write_text(json.dumps({"version": 1, "state": state, "job_id": b["engineJobId"], **extra}))
+    runtime = lambda: (settings, store, PolarRequest, lambda: dict(namespace))
+    servers = {"schemaVersion": 1, "hz": {"alias": "hz-solver2", "project": "hz-solver2", "instanceId": b["sourceInstanceId"],
+               "databaseName": "synthetic", "deploymentRevision": "1" * 40, "engineRevision": "2" * 40},
+               "hub": {"alias": "airfoils.pro", "project": "app", "instanceId": hub, "databaseName": "synthetic",
+                       "deploymentRevision": "3" * 40, "engineRevision": "4" * 40, "bucket": "test-bucket",
+                       "account": "fixture@synthetic-project.iam.gserviceaccount.com"}}
+    package = {"synthetic": "reviewed transport fixture"}
+    events, locked = [], set()
+
+    class Owner:
+        def __init__(self, value):
+            self.value, self.changed = value, False
+        def ask(self, message):
+            if message["op"] == "inspect":
+                return deepcopy(self.value)
+            if message["op"] == "lock":
+                events.append("row-lock:" + self.value["role"])
+                assert not self.changed, "owner identity changed before handoff"
+                assert message["expected"] == self.value
+                locked.add(self.value["role"])
+                return deepcopy(self.value)
+            assert message["op"] == "release"
+            locked.remove(self.value["role"])
+            events.append("row-release:" + self.value["role"])
+            return {"released": True}
+
+    class Source:
+        def __init__(self):
+            self.guard = None
+            self.held = False
+        def ask(self, message):
+            assert not locked  # No file/process scan under target-row locks.
+            op = message["op"]
+            events.append("source:" + op)
+            if op == "open":
+                assert message["scope"] == base64.b64encode(p.raw).decode() and message["pins"] == p.pins
+                self.guard = driver.native.source_guard(p.module, p.raw, p.pins, request, stop, runtime=runtime)
+                self.root, native_identity, self.recheck = self.guard.__enter__()
+                self.held = True
+                self.identity = {"native": native_identity, "runtime": {"sourceSha256": b["engineSourceSha256"]}}
+                return deepcopy(self.identity)
+            self.recheck()
+            if op == "inventory":
+                self.inventory = p.module.inspect_source(self.root, p.raw, pins=p.pins, authority=self.authority)
+                return {"inventory": base64.b64encode(self.inventory).decode(), "inventorySha256": p.module.sha(self.inventory)}
+            if op == "finish":
+                assert p.module.inspect_source(self.root, p.raw, pins=p.pins, authority=self.authority) == self.inventory
+                self.guard.__exit__(None, None, None)
+                self.held = False
+                return {"released": True, "source": deepcopy(self.identity)}
+            assert op == "check"
+            return deepcopy(self.identity)
+        @contextmanager
+        def authority(self, scope):
+            assert self.held and scope == p.scope
+            self.recheck()
+            yield self.recheck
+            self.recheck()
+        def capture(self, inventory, pin, output):
+            assert not locked and self.held
+            events.append("source:stream")
+            return p.module.stream_capture(self.root, p.raw, base64.b64decode(inventory), output,
+                                           pins=p.pins, inventory_sha256=pin, authority=self.authority)
+        def close(self):
+            if self.held:
+                self.guard.__exit__(None, None, None)
+                self.held = False
+    Source.engine_hashes = engine_hashes
+    source_peer = Source()
+    owner_peers = [Owner(owner) for owner in owners]
+    @contextmanager
+    def endpoints(role, selected_package, selected_servers, deadline):
+        assert selected_package == package and selected_servers == servers
+        peer = source_peer if role == "source" else owner_peers[0 if role == "owner-hz" else 1]
+        try:
+            yield peer
+        finally:
+            if role == "source":
+                peer.close()
+    monkeypatch.setattr(driver, "endpoint", endpoints)
+    operation = tmp_path / "operation"
+    operation.mkdir(mode=0o700)
+    return SimpleNamespace(**vars(p), driver=driver, servers=servers, package=package, terminal=p.module.canonical(terminal),
+        events=events, locked=locked, source_peer=source_peer, owner_peers=owner_peers, runtime=runtime,
+        namespace=namespace, process_ids=process_ids, request=request, stop=stop, submission=submission, operation=operation)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tmp_path, monkeypatch, partial):
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=partial, database=True)
+    before = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
+              for path in p.source.rglob("*")}
+    review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    assert not p.source_peer.held and not p.locked
+    review_sha = p.driver.write_private(p.operation / "review.json", p.module.canonical(review))
+    capture = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+    capture_sha = p.driver.write_private(p.operation / "capture.json", p.module.canonical(capture))
+    package_sha = p.module.sha(p.module.canonical(p.package))
+    sealed, _, scope, inventory, authority = p.driver.snapshot_authority(p.operation, capture_sha, review_sha, package_sha)
+    assert sealed == capture and scope == p.raw
+    assert p.events.index("source:stream") < p.events.index("row-lock:hz", p.events.index("source:stream"))
+    assert not p.source_peer.held and not p.locked
+    proof = capture["envelope"]
+    hub_private = tmp_path / "hub-private"
+    monkeypatch.setattr(p.driver, "HUB_PRIVATE", hub_private)
+    monkeypatch.setattr(p.driver, "engine_runtime", lambda *a: {"synthetic-installed-hub": "1" * 64})
+    @contextmanager
+    def private_sdk(server, work):
+        assert not p.source_peer.held and not p.locked
+        assert server == p.servers["hub"]
+        yield p.client_store
+    # Keep the existing fake native SDK; run the ACTUAL cloud adapter and its
+    # receipt association, create-only readback, and fresh-restore caller path.
+    with p.cloud(p.scope) as store:
+        p.client_store = store
+    monkeypatch.setattr(p.driver, "cloud_binding", private_sdk)
+    class Cloud:
+        def execute(self, message, archive=None):
+            assert not p.source_peer.held and not p.locked
+            responses = []
+            original_transfer = p.driver.transfer
+            def receive(source, destination, size, deadline):
+                assert archive is not None
+                with Path(archive).open("rb") as incoming:
+                    return original_transfer(incoming, destination, size, deadline)
+            with monkeypatch.context() as adapter:
+                adapter.chdir("/")
+                adapter.setattr(p.driver, "frame_read", lambda *a: message)
+                adapter.setattr(p.driver, "frame_send", lambda pipe, value, deadline: responses.append(value))
+                adapter.setattr(p.driver, "transfer", receive)
+                p.driver.cloud_engine({"package": p.package, "servers": p.servers,
+                                       "deadlineAt": p.driver.host.Deadline().end_at})
+            assert len(responses) == (2 if archive else 1)
+            if archive:
+                assert responses[0] == {"ready": True}
+            return responses[-1]
+        def send_archive(self, message, path, size):
+            assert size == proof["envelopeBytes"]
+            return self.execute(message, path)
+        def ask(self, message):
+            return self.execute(message)
+    @contextmanager
+    def cloud_endpoint(role, package, servers, deadline):
+        assert role == "cloud" and package == p.package and servers == p.servers
+        yield Cloud()
+    monkeypatch.setattr(p.driver, "endpoint", cloud_endpoint)
+    cloud_result = p.driver.cloud_operation("copy", p.operation, capture_sha, review_sha, p.package, p.servers)
+    cloud_sha = p.driver.write_private(p.operation / "cloud.json", p.module.canonical(cloud_result))
+    assert len(p.client.objects) == 3  # Envelope, full-restore proof, capture seal.
+    cloud_reads = p.client.downloads
+    (p.operation / "snapshot.raw-forensic.tar").unlink()
+    (hub_private / capture_sha / "snapshot.raw-forensic.tar").unlink()
+    with pytest.raises(FileNotFoundError):
+        p.driver.snapshot_authority(p.operation, capture_sha, review_sha, package_sha)
+    restored = p.driver.cloud_operation("restore", p.operation, capture_sha, review_sha, p.package, p.servers, cloud_sha=cloud_sha)
+    verified = restored["verified"]
+    assert p.client.downloads > cloud_reads
+    assert Path(restored["restoreDirectory"]).is_dir()
+    assert verified["restoredFiles"] == len(p.files) and verified["verifiedLinks"] == (1 if partial else 2)
+    assert verified["authorizesRegistration"] is verified["authorizesCleanup"] is False
+    after = {path.relative_to(p.source).as_posix(): (path.lstat(), os.readlink(path) if path.is_symlink() else None)
+             for path in p.source.rglob("*")}
+    assert before.keys() == after.keys()
+    for name, (st, target) in before.items():
+        assert p.module.base._identity(st) == p.module.base._identity(after[name][0])
+        assert target == after[name][1]
+
+
+@pytest.mark.parametrize("fault", ["active", "missing lock", "missing submission", "wrong dispatch", "wrong namespace", "wrong request", "mounted", "owner race", "producer race", "identity race"])
+def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    review = p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    if fault == "active":
+        p.process_ids.append(1234)
+    elif fault == "missing lock":
+        (p.source / ".execute.lock").unlink()
+    elif fault == "missing submission":
+        (p.submission / ".submission-accepted.json").unlink()
+    elif fault == "wrong dispatch":
+        (p.submission / ".submission-dispatching.json").write_text(json.dumps({"version": 1, "state": "dispatching", "job_id": p.source.name, "request_sha256": "0" * 64}))
+    elif fault == "wrong namespace":
+        p.namespace["boot_id"] = "different-producer"
+    elif fault == "wrong request":
+        value = json.loads((p.source / "request.json").read_text())
+        value["chord_lengths"] = [13]
+        (p.source / "request.json").write_text(json.dumps(value))
+    elif fault == "mounted":
+        monkeypatch.setattr(p.driver.native, "reject_mounts", lambda *a: (_ for _ in ()).throw(ValueError("same-device bind mount")))
+    elif fault == "owner race":
+        p.owner_peers[1].changed = True
+    else:
+        capture = p.source_peer.capture
+        def race(*args):
+            result = capture(*args)
+            if fault == "producer race":
+                p.process_ids.append(1234)
+            else:
+                (p.source / ".publication.lock").unlink()
+                (p.source / ".publication.lock").touch()
+            return result
+        monkeypatch.setattr(p.source_peer, "capture", race)
+    with pytest.raises((ValueError, AssertionError, FileNotFoundError)):
+        p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation, reviewed=review)
+    assert not (p.operation / "capture.json").exists()
+    assert p.client.objects == {} and not p.locked
+
+
+def test_raw_manual_driver_refuses_same_device_bind_mount_and_unknown_mesh_closure(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch, partial=True)
+    original = Path.read_text
+    def mounts(path, *args, **kwargs):
+        if str(path) == "/proc/self/mountinfo":
+            return f"123 1 0:40 / {p.source}/cases rw - ext4 /dev/fixture rw\n"
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", mounts)
+    with pytest.raises(ValueError, match="mounted native source"):
+        p.driver.native.reject_mounts(p.source.parent.parent, p.source)
+    monkeypatch.setattr(Path, "read_text", original)
+    inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+    changed = deepcopy(p.scope)
+    changed["selection"]["roots"].append("meshes/unrelated")
+    with pytest.raises(ValueError):
+        p.driver.review_inventory(changed, inventory)
+
+
+def test_raw_manual_stream_protocol_keeps_coalesced_tar_and_next_frame(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as source, os.fdopen(write_fd, "wb", buffering=0) as output:
+        output.write(b'{"envelopeBytes":10}\n0123456789{"done":true}\n')
+        deadline = p.driver.host.Deadline()
+        assert p.driver.frame_read(source, deadline) == {"envelopeBytes": 10}
+        destination = io.BytesIO()
+        got = p.driver.transfer(source, destination, 10, deadline)
+        assert destination.getvalue() == b"0123456789" and got["envelopeBytes"] == 10
+        assert p.driver.frame_read(source, deadline) == {"done": True}
+
+
+def test_raw_manual_driver_will_not_wait_for_busy_native_execution_or_create_missing_fences(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    with (p.source / ".execute.lock").open("rb") as producer:
+        fcntl.flock(producer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    (p.source / "cancelled").unlink()
+    (p.submission / ".submission-cancelled.json").unlink()
+    with pytest.raises(ValueError):
+        p.driver.collect(p.package, p.servers, p.raw, p.pins, p.terminal, p.operation)
+    assert not (p.source / "cancelled").exists()
+    assert not (p.submission / ".submission-cancelled.json").exists()
+
+
+@pytest.mark.parametrize("fault", [None, "metadata account", "sdk account", "key credentials", "configured bucket", "credential override"])
+def test_raw_manual_cloud_checks_actual_sdk_workload_account_and_deployment_bucket(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    from google.auth.compute_engine.credentials import Credentials
+    import urllib.request
+    account = p.servers["hub"]["account"]
+    credentials = Credentials(service_account_email=account if fault != "sdk account" else "other@synthetic-project.iam.gserviceaccount.com")
+    monkeypatch.setattr(Credentials, "refresh", lambda *a, **k: None)
+    p.client._credentials = object() if fault == "key credentials" else credentials
+    with p.cloud(p.scope) as store:
+        monkeypatch.setattr(p.module.base, "_configured_store", lambda work: store)
+    class Response:
+        status = 200
+        headers = {"Metadata-Flavor": "Google"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self, size):
+            return (account if fault != "metadata account" else "other@synthetic-project.iam.gserviceaccount.com").encode()
+    class Metadata:
+        def open(self, request, timeout):
+            assert request.full_url == "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email"
+            assert request.get_header("Metadata-flavor") == "Google" and timeout == 5
+            return Response()
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: Metadata())
+    for key in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT", "CLOUDSDK_AUTH_ACCESS_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    if fault == "configured bucket":
+        monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_BUCKET", "unapproved-bucket")
+    if fault == "credential override":
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/synthetic/never-read-key.json")
+    if fault is None:
+        with p.driver.cloud_binding(p.servers["hub"], tmp_path) as bound:
+            assert bound is store
+    else:
+        with pytest.raises(ValueError):
+            with p.driver.cloud_binding(p.servers["hub"], tmp_path):
+                pytest.fail("unapproved cloud identity was admitted")
+    assert p.client.objects == {}
+
+
 def test_raw_forensic_stream_matches_offline_envelope_without_source_writes(tmp_path, monkeypatch):
     p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True), tmp_path)
     original = p.archive.read_bytes()
