@@ -34,9 +34,14 @@ attempt. Ordinary no-start gaps have no recovery plan. Material, precise
 verification, budget-extension, publication, diagnostic-review, reuse,
 ambiguous-RANS and other protected records are refused.
 
-This v1 scope admits exactly two no-start cancellations and at most one failed
-historical parent stopped under `recorded_execution_namespace`. Three no-start
-cancellations remain outside this authorization. Every job's immutable
+This v1 scope admits exactly two no-start cancellations and one failed unit
+from an authenticated terminal parent stopped under
+`recorded_execution_namespace`. The parent may remain `failed/failed`, or may
+be `done/completed` only when its completion proof is also present: the job has
+a finished timestamp, a positive bounded completed-case count, a `total_cases`
+value equal to the signed unit count, a persisted completed result, and
+retained member evidence or runtime. Three no-start cancellations remain
+outside this authorization. Every job's immutable
 `progressive.targetId` must equal the work target, with matching epoch,
 generation, stage, execution identity and exact unit/token authorization.
 Each no-start must remain cancelled with zero charged work, no positive or
