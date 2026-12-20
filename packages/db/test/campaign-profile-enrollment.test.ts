@@ -18389,11 +18389,12 @@ describe("progressive CFD evidence accounting", () => {
     );
     // A real angle with the campaign preset instead of the immutable
     // execution revision reaches the separate numerical identity check.
-    const wrongRevision = await fixture.save(55);
-    expect(fixture.leases[0].revisionId).not.toBe(fixture.execution.revision.id);
+    const other = fixture.leases[1];
+    const wrongRevision = await fixture.save(55, "rans", other.alpha);
+    expect(other.revisionId).not.toBe(fixture.execution.revision.id);
     await db
       .update(resultAttempts)
-      .set({ simulationPresetRevisionId: fixture.leases[0].revisionId })
+      .set({ simulationPresetRevisionId: other.revisionId })
       .where(eq(resultAttempts.id, wrongRevision));
     await expect(fixture.record([wrongRevision])).rejects.toThrow(
       "CFD evidence differs from the immutable physical/numerical scope",
@@ -18413,14 +18414,16 @@ describe("progressive CFD evidence accounting", () => {
         ],
       ),
     ).rejects.toThrow("physical scope");
-    const [count] = await db.execute(
-      sql`SELECT count(*)::integer AS count FROM progressive_cfd_evidence WHERE attempt_token = ${fixture.leases[0].token}`,
-    );
-    expect(count.count).toBe(0);
-    const [unit] = await db.execute(
-      sql`SELECT active_seconds FROM progressive_cfd_units WHERE id = ${fixture.leases[0].id}`,
-    );
-    expect(unit.active_seconds).toBe(0);
+    for (const lease of fixture.leases) {
+      const [count] = await db.execute(
+        sql`SELECT count(*)::integer AS count FROM progressive_cfd_evidence WHERE attempt_token = ${lease.token}`,
+      );
+      expect(count.count).toBe(0);
+      const [unit] = await db.execute(
+        sql`SELECT active_seconds FROM progressive_cfd_units WHERE id = ${lease.id}`,
+      );
+      expect(unit.active_seconds).toBe(0);
+    }
   });
 
   it("rolls back a batch containing evidence from outside the exact job", async () => {
