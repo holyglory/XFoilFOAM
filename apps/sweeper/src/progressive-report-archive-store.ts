@@ -17,7 +17,12 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readSharedReport, SHARED_REPORT_FORMAT } from "./shared-report-archive";
+import {
+  readSharedReport,
+  visitSharedReport,
+  SHARED_REPORT_FORMAT,
+  type SharedReportMemberExpectation,
+} from "./shared-report-archive";
 import { HubReportObjects, putImmutableReportObject } from "./shared-report-objects";
 
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -225,6 +230,27 @@ export class ProgressiveReportArchiveStore {
       maxMembers: root.memberCount,
       maxReportBytes: 512 * 1024 * 1024,
     }, signal);
+  }
+
+  async visitRemoteSharedResult(
+    root: ProgressiveReportArchiveReadIdentity,
+    owner: { executionId: string; solverId: string; promiseId: string; assignmentSignature: string },
+    expected: readonly SharedReportMemberExpectation[],
+    visit: (entry: ProgressiveReportArchiveEntry) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (root.sourceKind !== "remote" || root.archiveFormat !== SHARED_REPORT_FORMAT ||
+        root.bucket !== this.bucketName || root.executionId !== owner.executionId)
+      throw new Error("Promotion history has a foreign shared archive root");
+    assertProgressiveReportArchiveIdentity(root, SHARED_REPORT_FORMAT);
+    await visitSharedReport(
+      new HubReportObjects(this.bucketName, this.prefix, this.storage),
+      root,
+      owner,
+      expected,
+      visit,
+      signal,
+    );
   }
 
   private pinnedFile(identity: {

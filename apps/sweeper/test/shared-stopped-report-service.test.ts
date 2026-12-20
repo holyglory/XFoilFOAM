@@ -1,5 +1,5 @@
 import { CancelledReportCopyPriority, nextCancelledReportCopies, selectCancelledReportCopyPage } from "../src/cancelled-report-copies";
-import { verifyColdPromotionHistory } from "./closed-promotion-history-fixture";
+import { verifyColdPromotionHistory, verifySharedColdPromotionHistory } from "./closed-promotion-history-fixture";
 import { preparePromotionHistory, promotionForSettlement } from "../src/progressive-promotion-history";
 import { verifyProgressiveRemoteExecution } from "@aerodb/db";
 import { archiveProgressiveReportBatch } from "../src/progressive-report-archive-service";
@@ -491,3 +491,6 @@ it(
 
 it("verifies sparse cold promotion roots outside the campaign lock and reuses intact roots across archive conversion",
   verifyColdPromotionHistory, 120000);
+
+it("visits shared cold promotion roots with one bounded member catalog and result cache",
+  verifySharedColdPromotionHistory, 120000);

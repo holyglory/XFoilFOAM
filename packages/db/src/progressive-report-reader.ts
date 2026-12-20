@@ -137,6 +137,18 @@ export interface ProgressiveReportArchiveReader {
     visit: (entry: ProgressiveReportArchiveEntry) => void,
     signal: AbortSignal,
   ): Promise<void>;
+  visitRemoteSharedResult?(
+    root: ProgressiveReportArchiveReadIdentity,
+    owner: { executionId: string; solverId: string; promiseId: string; assignmentSignature: string },
+    expected: readonly {
+      sequence: number;
+      signature: string;
+      reportSha256: string;
+      reportByteSize: number;
+    }[],
+    visit: (entry: ProgressiveReportArchiveEntry) => void,
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 /** The callback is provisional until the entire pinned root has passed its EOF checks. */
@@ -151,6 +163,27 @@ export async function visitInstalledRemoteJsonl(
   const outer = reportReadSignal.getStore();
   const signal = outer ? AbortSignal.any([timeout,outer]) : timeout;
   await abortableReportRead(outer,() => adapter.visitRemoteJsonl!(root, owner, visit, signal));
+  signal.throwIfAborted();
+  return true;
+}
+
+export async function visitInstalledRemoteSharedResult(
+  root: ProgressiveReportArchiveReadIdentity,
+  owner: { executionId: string; solverId: string; promiseId: string; assignmentSignature: string },
+  expected: readonly {
+    sequence: number;
+    signature: string;
+    reportSha256: string;
+    reportByteSize: number;
+  }[],
+  visit: (entry: ProgressiveReportArchiveEntry) => void,
+): Promise<boolean> {
+  const adapter = installed?.reader;
+  if (!adapter?.visitRemoteSharedResult || root.archiveFormat !== "shared-result-v1") return false;
+  const timeout = AbortSignal.timeout(installed!.timeoutMs);
+  const outer = reportReadSignal.getStore();
+  const signal = outer ? AbortSignal.any([timeout, outer]) : timeout;
+  await abortableReportRead(outer, () => adapter.visitRemoteSharedResult!(root, owner, expected, visit, signal));
   signal.throwIfAborted();
   return true;
 }
