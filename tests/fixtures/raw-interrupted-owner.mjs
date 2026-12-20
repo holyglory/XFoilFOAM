@@ -18,6 +18,9 @@ const { REMOTE_HUB_SYNC_PATH } = require("@aerodb/core");
 const hubBase = "https://hub.example.org" + REMOTE_HUB_SYNC_PATH;
 const input = JSON.parse(readFileSync(0, "utf8"));
 const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = randomUUID(), plan = randomUUID(), other = randomUUID();
+// Cross both decimal boundaries in the real PostgreSQL reader: an unqualified
+// ORDER BY sequence can bind the text projection and sort 1,10,100,...,2.
+b.stop.sequence = 111;
 const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
 const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
   expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
@@ -128,6 +131,12 @@ try {
     const request = { role, scope, scopeSha256: input.scopeSha256, terminalReport: terminal, hubInstanceId: hub,
       nodeRuntimeSha256: (role === "hz" ? "7" : "8").repeat(64) };
     const proof = await db.transaction(tx => inspectOwner(tx, request, deps), { accessMode: "read only" });
+    const expectedReports = Array.from({ length: b.stop.sequence }, (_, index) => {
+      const sequence = index + 1;
+      return { sequence: String(sequence), content_signature: sequence === b.stop.sequence
+        ? b.stop.contentSignature : analysisContentHash({ sequence }) };
+    });
+    assert.equal(proof.reportsSha256, analysisContentHash(expectedReports));
     if (role === "hz") {
       assert.equal(proof.localCampaignId, null);
       assert.equal(proof.campaignOwner, null);
@@ -157,6 +166,10 @@ try {
       [sql`UPDATE sim_jobs SET total_cases=1000`, sql`UPDATE sim_jobs SET total_cases=${units.length}`, "owner-job-counts"],
       [sql`INSERT INTO progressive_cfd_attempts VALUES (${b.engineJobId}::uuid,'running')`, sql`DELETE FROM progressive_cfd_attempts`, "owner-running-attempt"],
       [sql`UPDATE sync_sweep_promises SET status='active'`, sql`UPDATE sync_sweep_promises SET status='cancelled'`, "owner-promise"],
+      [[sql`UPDATE progressive_worker_reports SET sequence=1001 WHERE sequence=10`,
+        sql`UPDATE progressive_remote_reports SET sequence=1001 WHERE sequence=10`],
+       [sql`UPDATE progressive_worker_reports SET sequence=10 WHERE sequence=1001`,
+        sql`UPDATE progressive_remote_reports SET sequence=10 WHERE sequence=1001`], "owner-report-history"],
       [[sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${"0".repeat(64)}`,
         sql`UPDATE progressive_remote_dispatches SET content_signature=${"0".repeat(64)}`],
        [sql`UPDATE progressive_worker_submission_intents SET assignment_signature=${b.assignmentSignature}`,

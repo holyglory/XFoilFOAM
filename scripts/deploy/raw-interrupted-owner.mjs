@@ -159,8 +159,8 @@ export async function inspectOwner(db, input, deps) {
       && new Set(reported.map(point => point.aoa_deg)).size === b.completedCases, "owner-selection");
   const signedPoints = report.result ? progressiveReportedPointSources(report.result) : [];
   const reportTable = role === "hz" ? sql`progressive_worker_reports` : sql`progressive_remote_reports`;
-  const reports = await db.execute(sql`SELECT sequence::text,content_signature
-    FROM ${reportTable} WHERE sim_job_id=${id}::uuid ORDER BY sequence LIMIT 100001`);
+  const reports = await db.execute(sql`SELECT report.sequence::text AS sequence,report.content_signature
+    FROM ${reportTable} AS report WHERE report.sim_job_id=${id}::uuid ORDER BY report.sequence LIMIT 100001`);
   requireProof(reports.length > 0 && reports.length <= 100000
     && reports.every((entry, index) => Number(entry.sequence) === index + 1)
     && Number(reports.at(-1).sequence) === b.stop.sequence
