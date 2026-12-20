@@ -10,16 +10,51 @@ import {
 } from "@aerodb/db";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import { readRegisteredArchive, registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
+import {
+  withProgressiveReportReadSignal,
+  withProgressiveReportReadTimeout,
+} from "@aerodb/db/progressive-report-reader";
 import { and, eq, sql } from "drizzle-orm";
 import { configuredControlPlaneToken } from "./config";
 import { recordProgressiveWorkerArchiveCustody } from "./progressive-worker-archive-custody";
+import {
+  EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS,
+  progressiveReportReadTimeoutRetryEligible,
+} from "./progressive-worker-read-timeout";
 
 type Settings = {
   upstreamBaseUrl: string | null;
   remoteSolverAuthToken: string;
   remoteSolverRegisteredId: string | null;
 };
-type Claim = { executionId: string; signature: string; token: string };
+type Claim = {
+  executionId: string;
+  signature: string;
+  token: string;
+  attemptCount: number;
+  lastError: string | null;
+};
+
+export function progressiveArchiveReclaimReadTimeout(
+  claim: Pick<Claim, "attemptCount" | "lastError">,
+) {
+  return progressiveReportReadTimeoutRetryEligible(
+    claim.attemptCount,
+    claim.lastError,
+  )
+    ? EXTENDED_PROGRESSIVE_REPORT_READ_TIMEOUT_MS
+    : undefined;
+}
+
+export function withProgressiveArchiveReclaimReportRead<T>(
+  claim: Pick<Claim, "attemptCount" | "lastError">,
+  action: () => Promise<T>,
+) {
+  const timeoutMs = progressiveArchiveReclaimReadTimeout(claim);
+  return timeoutMs === undefined
+    ? action()
+    : withProgressiveReportReadTimeout(timeoutMs, action);
+}
 
 export async function runArchiveReclaimPass(
   legacy: (limit: number) => Promise<number>,
@@ -145,7 +180,8 @@ function progressiveArchiveReclaimSeedSql() {
 
 function progressiveArchiveReclaimCandidateSql(lock: boolean) {
   return sql`
-    SELECT reclaim.sim_job_id,reclaim.point_content_signature
+    SELECT reclaim.sim_job_id,reclaim.point_content_signature,
+      reclaim.last_error AS previous_last_error
     FROM progressive_worker_archive_reclaims reclaim JOIN sim_jobs job ON job.id=reclaim.sim_job_id
     WHERE reclaim.completed_at IS NULL AND reclaim.retry_after<=clock_timestamp()
       AND EXISTS (SELECT 1 FROM sync_api_settings settings WHERE settings.id=1
@@ -190,12 +226,17 @@ async function claimArchive(db: DB): Promise<Claim | null> {
         SET claim_token=${token}::uuid,claim_expires_at=clock_timestamp()+interval '30 minutes',
           attempt_count=attempt_count+1,last_error=NULL
         FROM candidate WHERE reclaim.sim_job_id=candidate.sim_job_id AND reclaim.point_content_signature=candidate.point_content_signature
-        RETURNING reclaim.sim_job_id,reclaim.point_content_signature`);
+        RETURNING reclaim.sim_job_id,reclaim.point_content_signature,
+          reclaim.attempt_count,candidate.previous_last_error AS previous_last_error`);
     return claimed
       ? {
           executionId: String(claimed.sim_job_id),
           signature: String(claimed.point_content_signature),
           token,
+          attemptCount: Number(claimed.attempt_count),
+          lastError: claimed.previous_last_error == null
+            ? null
+            : String(claimed.previous_last_error),
         }
       : null;
   });
@@ -266,7 +307,11 @@ async function reclaimClaim(
       !receipt.source.engineCaseSlug
     )
       throw new Error("Progressive archive reclaim changed source ownership");
-    await recordProgressiveWorkerArchiveCustody(db, signed, receipt);
+    await withProgressiveReportReadSignal(signal, () =>
+      withProgressiveArchiveReclaimReportRead(claim, () =>
+        recordProgressiveWorkerArchiveCustody(db, signed, receipt, { signal }),
+      ),
+    );
     const bundles = await db
       .select()
       .from(solverEvidenceArtifacts)
