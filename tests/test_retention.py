@@ -1643,7 +1643,7 @@ def test_api_running_guard_and_delete_status_codes(tmp_path):
 
 @pytest.mark.parametrize("first_import", [
     "automatic_retention", "closed_progressive_retention", "working_file_recovery", "working_file_restore",
-    "worker_retirement", "legacy_closed_rans",
+    "worker_retirement", "legacy_closed_rans", "cancelled_zero_output",
 ])
 def test_worker_retirement_sweeper_retention_imports_only_docker_copy_sources(tmp_path, first_import):
     import shlex

@@ -20,6 +20,7 @@ import {
   readProgressiveCancelledPartialAuthority,
   signProgressiveEvidenceCustodyReceipt,
   sealProgressiveRemoteExecution,
+  validateProgressiveRemoteReport,
   type DB,
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
@@ -5966,7 +5967,14 @@ it("retires a started zero-output cancellation after current hub affirmation and
         if (previous === null) await rm(path);
         else await writeFile(path, previous);
       }
-      const nestedReport = { ...report, result: { job_id: id, state: "cancelled", polars: [], metadata: { forces: [1] } } };
+      const runtimeEngine = { ...envelope.request.expected_engine!, build_id: "cancelled-zero-output-fixture",
+        application_source_sha256: sha("cancelled-zero-output-runtime") };
+      const nestedReport = { ...report, status: { ...report.status, engine: runtimeEngine, execution_pool: "test-pool" },
+        result: { job_id: id, state: "cancelled", polars: [], engine: runtimeEngine,
+          execution_pool: "test-pool", metadata: { forces: [1] } } };
+      // The ownership and runtime proof are valid. The new zero-output guard
+      // must refuse the nested scientific payload, rather than a malformed report.
+      expect(() => validateProgressiveRemoteReport(nestedReport, envelope)).not.toThrow();
       await db.execute(sql`UPDATE sim_jobs SET strip_report='{}'::jsonb WHERE id=${id}`);
       await db.execute(sql`UPDATE progressive_worker_reports SET report=${JSON.stringify(nestedReport)}::jsonb,
         content_signature=${analysisContentHash(nestedReport)} WHERE sim_job_id=${id}`);
