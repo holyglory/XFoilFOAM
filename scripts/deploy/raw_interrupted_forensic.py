@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -31,6 +32,7 @@ import re
 import stat
 import tarfile
 import tempfile
+import zlib
 
 # The private, hash-pinned SSH bootstrap can supply this already verified module
 # in memory. HZ must not need a helper file, bytecode cache or temporary tree.
@@ -42,10 +44,15 @@ else:
     _spec.loader.exec_module(base)
 require = base.require
 PURPOSE = "raw-interrupted-forensic-copy-v1"
-PREFIX = base.FORENSIC_PREFIX + "/raw-interrupted/v1"
+PREFIX = base.FORENSIC_PREFIX + "/raw-interrupted/v2"
+FORMAT = "raw-interrupted-ustar-gzip-v2"
+SUFFIX = ".raw-forensic.tar.gz"
 MAX_JSON = 16 * 1024**2
 MAX_ENTRIES = 100_000
 MAX_BYTES = 16 * 1024**3
+MAX_STREAM = MAX_BYTES + 2 * MAX_JSON + MAX_ENTRIES * 1024
+MAX_ENVELOPE = MAX_STREAM + (MAX_STREAM + 999) // 1000 + 65536
+GZIP_HEADER = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
 SCOPE = "forensic_scope.json"
 INVENTORY = "forensic_inventory.json"
 REFUSED = "Raw forensic operation refused; original custody remains required"
@@ -339,8 +346,43 @@ def inventory_input(raw, pin, scope, scope_sha):
     return inv["entries"]
 
 
+def stream_size(scope_bytes, inventory_bytes):
+    """Exact USTAR record length, derived only from approved metadata/files."""
+    rows = json.loads(inventory_bytes, object_pairs_hook=base._unique_pairs)["entries"]
+    sizes = [len(scope_bytes), len(inventory_bytes), *[row["byteSize"] for row in rows if row["kind"] == "file"]]
+    size = sum(512 + ((n + 511) // 512) * 512 for n in sizes) + 1024
+    result = ((size + 10239) // 10240) * 10240
+    require(0 < result <= MAX_STREAM, "approved stream exceeds bounds")
+    return result
+
+
+def envelope_limit(stream_bytes):
+    base._integer(stream_bytes)
+    require(stream_bytes <= MAX_STREAM, "approved stream exceeds bounds")
+    return stream_bytes + (stream_bytes + 999) // 1000 + 65536
+
+
+def envelope_proof(proof, scope_bytes, inventory_bytes, pins, inventory_sha256):
+    base._keys(proof, "scopeSha256 inventorySha256 envelopeFormat envelopeSha256 envelopeBytes streamSha256 streamBytes authorizesRegistration authorizesCleanup")
+    for key in ("envelopeSha256", "streamSha256"):
+        base._digest(proof[key])
+    base._integer(proof["envelopeBytes"])
+    require(proof["scopeSha256"] == pins["scopeSha256"] and proof["inventorySha256"] == inventory_sha256
+            and proof["envelopeFormat"] == FORMAT and type(proof["streamBytes"]) is int
+            and proof["streamBytes"] == stream_size(scope_bytes, inventory_bytes)
+            and 18 <= proof["envelopeBytes"] <= envelope_limit(proof["streamBytes"])
+            and proof["authorizesRegistration"] is False and proof["authorizesCleanup"] is False,
+            "compressed envelope pins differ from approved inventory")
+    return proof
+
+
+def cloud_metadata(pins, inventory_sha256, proof):
+    return {"scope-sha256": pins["scopeSha256"], "inventory-sha256": inventory_sha256,
+            "envelope-format": FORMAT, "stream-sha256": proof["streamSha256"], "stream-byte-size": str(proof["streamBytes"])}
+
+
 def stream_capture(job_root, scope_bytes, inventory_bytes, output, *, pins, inventory_sha256, authority):
-    """Read-only source encoder: bounded TAR bytes to an existing output stream.
+    """Read-only source encoder: deterministic gzip of the exact bounded TAR.
 
     No path is created or modified. A trusted controller must authenticate the
     stream, fully restore it, and obtain the final paired identity recheck before
@@ -351,36 +393,51 @@ def stream_capture(job_root, scope_bytes, inventory_bytes, output, *, pins, inve
         rows = inventory_input(inventory_bytes, inventory_sha256, scope, pins["scopeSha256"])
         actual, before = snapshot(root, scope)
         require(actual == rows, "independently reviewed inventory differs")
-        class Writer:
+        limit = stream_size(scope_bytes, inventory_bytes)
+        class Stored:
             size = 0
             digest = hashlib.sha256()
             def write(self, data):
                 self.size += len(data)
-                require(self.size <= MAX_BYTES + 2 * MAX_JSON + MAX_ENTRIES * 1024, "envelope exceeds bounds")
+                require(self.size <= envelope_limit(limit), "compressed envelope exceeds bounds")
                 written = output.write(data)
                 require(written == len(data), "incomplete envelope stream write")
                 self.digest.update(data)
                 return written
             def flush(self):
                 output.flush()
-        writer = Writer()
-        with tarfile.open(fileobj=writer, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
-            for name, raw in ((SCOPE, scope_bytes), (INVENTORY, inventory_bytes)):
-                info = tarfile.TarInfo(name)
-                info.size, info.mode = len(raw), 0o400
-                tar.addfile(info, io.BytesIO(raw))
-            for row in rows:
-                if row["kind"] == "file":
-                    info = tarfile.TarInfo("files/" + row["path"])
-                    info.size, info.mode = row["byteSize"], 0o400
-                    with opened(root, row["path"]) as (fd, st), os.fdopen(os.dup(fd), "rb") as source:
-                        require(base._identity(st) == before[row["path"]], "source file changed before encoding")
-                        tar.addfile(info, source)
-                        require(not source.read(1), "source grew during encoding")
-        writer.flush()
+        stored = Stored()
+        class Stream:
+            size = 0
+            digest = hashlib.sha256()
+            def write(self, data):
+                self.size += len(data)
+                require(self.size <= limit, "TAR exceeds approved inventory bound")
+                self.digest.update(data)
+                return compressed.write(data)
+            def flush(self):
+                pass  # No chunk-dependent Z_SYNC_FLUSH records in the envelope.
+        stream = Stream()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=stored, compresslevel=9, mtime=0) as compressed:
+            with tarfile.open(fileobj=stream, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
+                for name, raw in ((SCOPE, scope_bytes), (INVENTORY, inventory_bytes)):
+                    info = tarfile.TarInfo(name)
+                    info.size, info.mode = len(raw), 0o400
+                    tar.addfile(info, io.BytesIO(raw))
+                for row in rows:
+                    if row["kind"] == "file":
+                        info = tarfile.TarInfo("files/" + row["path"])
+                        info.size, info.mode = row["byteSize"], 0o400
+                        with opened(root, row["path"]) as (fd, st), os.fdopen(os.dup(fd), "rb") as source:
+                            require(base._identity(st) == before[row["path"]], "source file changed before encoding")
+                            tar.addfile(info, source)
+                            require(not source.read(1), "source grew during encoding")
+        stored.flush()
+        require(stream.size == limit, "TAR length differs from approved inventory")
         require(snapshot(root, scope) == (actual, before), "source changed during encoding")
         return {"scopeSha256": pins["scopeSha256"], "inventorySha256": inventory_sha256,
-                "envelopeSha256": writer.digest.hexdigest(), "envelopeBytes": writer.size,
+                "envelopeFormat": FORMAT, "envelopeSha256": stored.digest.hexdigest(), "envelopeBytes": stored.size,
+                "streamSha256": stream.digest.hexdigest(), "streamBytes": stream.size,
                 "authorizesRegistration": False, "authorizesCleanup": False}
 
 
@@ -392,9 +449,9 @@ def encode(job_root, scope_bytes, inventory_bytes, destination, *, pins, invento
         require(actual == rows, "independently reviewed inventory differs")
         destination = Path(destination)
         require(not destination.is_relative_to(Path(job_root)), "output is inside source job")
-        require(destination.name.endswith(".raw-forensic.tar"), "use an explicit raw forensic envelope name")
+        require(destination.name.endswith(SUFFIX), "use an explicit compressed raw forensic envelope name")
         with directory(destination.parent, private=True), tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
-            archive = Path(scratch) / "raw-forensic.tar"
+            archive = Path(scratch) / ("snapshot" + SUFFIX)
             with archive.open("xb") as output:
                 proof = stream_capture(job_root, scope_bytes, inventory_bytes, output,
                     pins=pins, inventory_sha256=inventory_sha256, authority=authority)
@@ -403,7 +460,8 @@ def encode(job_root, scope_bytes, inventory_bytes, destination, *, pins, invento
             archive.chmod(0o400)
             restore(archive, scope_bytes, inventory_bytes, Path(scratch) / "verify", pins=pins,
                     inventory_sha256=inventory_sha256, envelope_sha256=proof["envelopeSha256"],
-                    envelope_bytes=proof["envelopeBytes"], authority=authority)
+                    envelope_bytes=proof["envelopeBytes"], stream_sha256=proof["streamSha256"],
+                    stream_bytes=proof["streamBytes"], authority=authority)
             require(snapshot(root, scope) == (actual, before), "source changed during encoding")
             os.link(archive, destination, follow_symlinks=False)
             with directory(destination.parent, private=True) as parent:
@@ -411,61 +469,111 @@ def encode(job_root, scope_bytes, inventory_bytes, destination, *, pins, invento
             return proof
 
 
+def _inflate_verified(source_fd, output, *, stream_sha256, stream_bytes):
+    """One fixed-header gzip member, exact bounded output, CRC/ISIZE and EOF.
+
+    No gzip convenience reader (which accepts concatenation), unlimited flush,
+    auto-detection or extraction is used. Inventory authenticates the exact
+    expansion size before this function is entered.
+    """
+    decoder, digest, size = zlib.decompressobj(16 + zlib.MAX_WBITS), hashlib.sha256(), 0
+    os.lseek(source_fd, 0, os.SEEK_SET)
+    try:
+        with os.fdopen(os.dup(source_fd), "rb") as source:
+            header = source.read(10)
+            require(header == GZIP_HEADER, "gzip header is not deterministic forensic format")
+            pending = header
+            while True:
+                if not pending:
+                    pending = source.read(64 * 1024)
+                require(pending, "gzip is truncated")
+                block = decoder.decompress(pending, min(1024 * 1024, stream_bytes - size + 1))
+                size += len(block)
+                require(size <= stream_bytes, "gzip exceeds approved inventory expansion")
+                require(output.write(block) == len(block), "incomplete decompressed stream write")
+                digest.update(block)
+                require(not decoder.unused_data, "concatenated or trailing gzip bytes")
+                if decoder.eof:
+                    require(not decoder.unconsumed_tail and source.read(1) == b"", "trailing gzip bytes")
+                    break
+                tail = decoder.unconsumed_tail
+                require(block or len(tail) < len(pending), "gzip made no bounded progress")
+                pending = tail
+        require(size == stream_bytes and digest.hexdigest() == stream_sha256, "decompressed stream pins differ")
+        output.flush()
+        os.fsync(output.fileno())
+    except zlib.error:
+        raise ValueError(REFUSED) from None
+
+
 def restore(archive, scope_bytes, inventory_bytes, destination, *, pins, inventory_sha256,
-            envelope_sha256, envelope_bytes, authority):
+            envelope_sha256, envelope_bytes, stream_sha256, stream_bytes, authority):
     with authorized(scope_bytes, pins, authority) as (scope, _):
         rows = inventory_input(inventory_bytes, inventory_sha256, scope, pins["scopeSha256"])
-        base._integer(envelope_bytes)
-        require(envelope_bytes <= MAX_BYTES + 2 * MAX_JSON + MAX_ENTRIES * 1024, "envelope exceeds bounds")
-        base._digest(envelope_sha256)
+        proof = envelope_proof({"scopeSha256": pins["scopeSha256"], "inventorySha256": inventory_sha256,
+            "envelopeFormat": FORMAT, "envelopeSha256": envelope_sha256, "envelopeBytes": envelope_bytes,
+            "streamSha256": stream_sha256, "streamBytes": stream_bytes,
+            "authorizesRegistration": False, "authorizesCleanup": False}, scope_bytes, inventory_bytes, pins, inventory_sha256)
         archive, destination = Path(archive), Path(destination)
         require(all(p.name != scope["binding"]["engineJobId"] for p in (destination, *destination.parents)), "restore is inside solver job")
         with directory(archive.parent, private=True) as parent, base._regular(parent, archive.name, envelope_bytes) as (fd, before):
             require(base._file_digests(fd, envelope_bytes)[:2] == (envelope_bytes, envelope_sha256), "envelope digest differs")
-            os.lseek(fd, 0, os.SEEK_SET)
-            with directory(destination.parent, private=True) as parent:
-                os.mkdir(destination.name, mode=0o700, dir_fd=parent)
-            expected = [(SCOPE, scope_bytes), (INVENTORY, inventory_bytes)] + [
-                ("files/" + r["path"], r) for r in rows if r["kind"] == "file"]
-            with directory(destination, private=True) as restored, os.fdopen(os.dup(fd), "rb") as source, tarfile.open(fileobj=source, mode="r:") as tar:
-                for row in rows:
-                    if row["kind"] == "directory":
-                        os.close(make_dirs(restored, "files/" + row["path"]))
-                end = 0
-                for name, value in expected:
-                    member = tar.next()
-                    require(member is not None and member.name == name and member.type == tarfile.REGTYPE
-                            and not member.pax_headers and member.size == (len(value) if type(value) is bytes else value["byteSize"]), "envelope members differ")
-                    extracted = tar.extractfile(member)
-                    digest, size = hashlib.sha256(), 0
-                    parent = make_dirs(restored, posixpath.dirname(name))
-                    try:
-                        output_fd = os.open(posixpath.basename(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400, dir_fd=parent)
-                    finally:
-                        os.close(parent)
-                    with os.fdopen(output_fd, "wb") as output:
-                        while chunk := extracted.read(1024 * 1024):
-                            size += len(chunk)
-                            digest.update(chunk)
-                            output.write(chunk)
-                        output.flush()
-                        os.fsync(output.fileno())
-                    require(size == member.size and digest.hexdigest() == (sha(value) if type(value) is bytes else value["sha256"]), "restored member digest differs")
-                    end = ((member.offset_data + member.size + 511) // 512) * 512
-                require(tar.next() is None, "extra envelope member")
-                source.seek(end)
-                tail = source.read(10240 + 1024)
-                require(1024 <= len(tail) <= 10240 and not any(tail) and not source.read(1), "envelope EOF differs")
-                check_restored(restored, {name: (len(v), sha(v)) if type(v) is bytes else (v["byteSize"], v["sha256"])
-                                          for name, v in expected})
+            # Authenticate the entire exact expansion BEFORE creating the
+            # restore directory. This scratch is controller/Hub only, never HZ.
+            with tempfile.TemporaryDirectory(dir=archive.parent) as scratch:
+                tar_path = Path(scratch) / "verified.tar"
+                with tar_path.open("xb") as output:
+                    os.fchmod(output.fileno(), 0o400)
+                    _inflate_verified(fd, output, stream_sha256=stream_sha256, stream_bytes=stream_bytes)
+                with directory(Path(scratch), private=True) as unpacked, base._regular(unpacked, tar_path.name, stream_bytes) as (tar_fd, tar_before):
+                    require(base._file_digests(tar_fd, stream_bytes)[:2] == (stream_bytes, stream_sha256), "decompressed disk bytes differ")
+                    os.lseek(tar_fd, 0, os.SEEK_SET)
+                    _restore_tar(tar_fd, scope_bytes, inventory_bytes, rows, destination)
+                    require(base._identity(tar_before) == base._identity(os.fstat(tar_fd)), "decompressed stream identity changed")
             require(base._identity(before) == base._identity(os.fstat(fd)), "envelope identity changed")
             # Empty source directories and ALL link records survive in the exact
             # inventory. No link is ever made, traversed or used as a write path.
-            return {"scopeSha256": pins["scopeSha256"], "inventorySha256": inventory_sha256,
-                    "envelopeSha256": envelope_sha256, "envelopeBytes": envelope_bytes,
+            return {**proof,
                     "restoredFiles": sum(r["kind"] == "file" for r in rows),
-                    "verifiedLinks": sum(r["kind"] == "symlink" for r in rows),
-                    "authorizesRegistration": False, "authorizesCleanup": False}
+                    "verifiedLinks": sum(r["kind"] == "symlink" for r in rows)}
+
+
+def _restore_tar(fd, scope_bytes, inventory_bytes, rows, destination):
+    with directory(destination.parent, private=True) as parent:
+        os.mkdir(destination.name, mode=0o700, dir_fd=parent)
+    expected = [(SCOPE, scope_bytes), (INVENTORY, inventory_bytes)] + [
+        ("files/" + r["path"], r) for r in rows if r["kind"] == "file"]
+    with directory(destination, private=True) as restored, os.fdopen(os.dup(fd), "rb") as source, tarfile.open(fileobj=source, mode="r:") as tar:
+        for row in rows:
+            if row["kind"] == "directory":
+                os.close(make_dirs(restored, "files/" + row["path"]))
+        end = 0
+        for name, value in expected:
+            member = tar.next()
+            require(member is not None and member.name == name and member.type == tarfile.REGTYPE
+                    and not member.pax_headers and member.size == (len(value) if type(value) is bytes else value["byteSize"]), "envelope members differ")
+            extracted = tar.extractfile(member)
+            digest, size = hashlib.sha256(), 0
+            parent = make_dirs(restored, posixpath.dirname(name))
+            try:
+                output_fd = os.open(posixpath.basename(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400, dir_fd=parent)
+            finally:
+                os.close(parent)
+            with os.fdopen(output_fd, "wb") as output:
+                while chunk := extracted.read(1024 * 1024):
+                    size += len(chunk)
+                    digest.update(chunk)
+                    require(output.write(chunk) == len(chunk), "incomplete restored member write")
+                output.flush()
+                os.fsync(output.fileno())
+            require(size == member.size and digest.hexdigest() == (sha(value) if type(value) is bytes else value["sha256"]), "restored member digest differs")
+            end = ((member.offset_data + member.size + 511) // 512) * 512
+        require(tar.next() is None, "extra envelope member")
+        source.seek(end)
+        tail = source.read(10240 + 1024)
+        require(1024 <= len(tail) <= 10240 and not any(tail) and not source.read(1), "envelope EOF differs")
+        check_restored(restored, {name: (len(v), sha(v)) if type(v) is bytes else (v["byteSize"], v["sha256"])
+                                  for name, v in expected})
 
 
 def make_dirs(root, path):
@@ -536,7 +644,7 @@ def check_blob(store, blob, ref, metadata, etag=None):
 
 def fresh_download(store, ref, metadata, destination):
     require(type(ref["byteSize"]) is int and 0 < ref["byteSize"] <= (
-        MAX_JSON if ref["key"].endswith(".json") else MAX_BYTES + 2 * MAX_JSON + MAX_ENTRIES * 1024), "cloud object exceeds bounds")
+        MAX_JSON if ref["key"].endswith(".json") else MAX_ENVELOPE), "cloud object exceeds bounds")
     blob = store.client.bucket(store.bucket_name).blob(ref["key"], generation=int(ref["generation"]))
     etag = check_blob(store, blob, ref, metadata)
     with Path(destination).open("xb") as output:
@@ -599,7 +707,7 @@ def cloud_boundary(operation):
 
 @cloud_boundary
 def copy_to_google(archive, scope_bytes, inventory_bytes, *, pins, inventory_sha256,
-                   envelope_sha256, envelope_bytes, authority, cloud):
+                   envelope_sha256, envelope_bytes, stream_sha256, stream_bytes, authority, cloud):
     """Trusted driver's only write: two immutable private objects; no DB writes.
 
     cloud(scope) is mandatory, supplies the EXISTING configured SDK/account and
@@ -607,27 +715,30 @@ def copy_to_google(archive, scope_bytes, inventory_bytes, *, pins, inventory_sha
     saved returned canonical receipt and its SHA are the restore trust anchor.
     """
     with authorized(scope_bytes, pins, authority) as (scope, _):
-        with cloud_store(cloud, scope) as store, tempfile.TemporaryDirectory(prefix="raw-forensic-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="raw-forensic-") as temporary:
             work = Path(temporary)
             # Verify the ORIGINAL envelope completely before any cloud write.
             verification = restore(archive, scope_bytes, inventory_bytes, work / "local", pins=pins,
-                inventory_sha256=inventory_sha256, envelope_sha256=envelope_sha256, envelope_bytes=envelope_bytes, authority=authority)
-            metadata = {"scope-sha256": pins["scopeSha256"], "inventory-sha256": inventory_sha256}
-            key = f'{PREFIX}/{pins["scopeSha256"]}/{envelope_sha256}.tar'
-            def verify_download(download, scratch):
-                require(restore(download, scope_bytes, inventory_bytes, scratch / "restored", pins=pins,
-                    inventory_sha256=inventory_sha256, envelope_sha256=envelope_sha256,
-                    envelope_bytes=envelope_bytes, authority=authority) == verification, "cloud restoration differs")
-            remote = _remote(store, archive, key, metadata, verify_download)
-            receipt = {"schemaVersion": 1, "purpose": PURPOSE, "pins": pins,
-                       "inventorySha256": inventory_sha256, "object": remote, "verification": verification,
-                       "authorizesRegistration": False, "authorizesCleanup": False}
-            body = canonical(receipt)
-            proof = work / "receipt.json"
-            proof.write_bytes(body)
-            proof.chmod(0o400)
-            proof_ref = _remote(store, proof, f'{PREFIX}/{pins["scopeSha256"]}/{sha(body)}.json', metadata)
-            return canonical({**receipt, "proofObject": proof_ref})
+                inventory_sha256=inventory_sha256, envelope_sha256=envelope_sha256, envelope_bytes=envelope_bytes,
+                stream_sha256=stream_sha256, stream_bytes=stream_bytes, authority=authority)
+            with cloud_store(cloud, scope) as store:
+                metadata = cloud_metadata(pins, inventory_sha256, verification)
+                key = f'{PREFIX}/{pins["scopeSha256"]}/{envelope_sha256}.tar.gz'
+                def verify_download(download, scratch):
+                    require(restore(download, scope_bytes, inventory_bytes, scratch / "restored", pins=pins,
+                        inventory_sha256=inventory_sha256, envelope_sha256=envelope_sha256,
+                        envelope_bytes=envelope_bytes, stream_sha256=stream_sha256, stream_bytes=stream_bytes,
+                        authority=authority) == verification, "cloud restoration differs")
+                remote = _remote(store, archive, key, metadata, verify_download)
+                receipt = {"schemaVersion": 2, "purpose": PURPOSE, "pins": pins,
+                           "inventorySha256": inventory_sha256, "object": remote, "verification": verification,
+                           "authorizesRegistration": False, "authorizesCleanup": False}
+                body = canonical(receipt)
+                proof = work / "receipt.json"
+                proof.write_bytes(body)
+                proof.chmod(0o400)
+                proof_ref = _remote(store, proof, f'{PREFIX}/{pins["scopeSha256"]}/{sha(body)}.json', metadata)
+                return canonical({**receipt, "proofObject": proof_ref})
 
 
 @cloud_boundary
@@ -642,32 +753,42 @@ def restore_from_google(receipt_bytes, *, receipt_sha256, scope_bytes, inventory
         with authorized(scope_bytes, pins, authority) as (scope, _):
             receipt = parsed(receipt_bytes, receipt_sha256)
             base._keys(receipt, "schemaVersion purpose pins inventorySha256 object verification authorizesRegistration authorizesCleanup proofObject")
-            require(receipt["schemaVersion"] == 1 and receipt["purpose"] == PURPOSE and receipt["pins"] == pins
+            require(receipt["schemaVersion"] == 2 and receipt["purpose"] == PURPOSE and receipt["pins"] == pins
                     and receipt["inventorySha256"] == inventory_sha256 and receipt["authorizesRegistration"] is False
                     and receipt["authorizesCleanup"] is False, "receipt provenance differs")
+            rows = inventory_input(inventory_bytes, inventory_sha256, scope, pins["scopeSha256"])
+            verification = receipt["verification"]
+            envelope_proof({key: value for key, value in verification.items() if key not in {"restoredFiles", "verifiedLinks"}},
+                           scope_bytes, inventory_bytes, pins, inventory_sha256)
+            require(type(verification["restoredFiles"]) is int and verification["restoredFiles"] == sum(row["kind"] == "file" for row in rows)
+                    and type(verification["verifiedLinks"]) is int and verification["verifiedLinks"] == sum(row["kind"] == "symlink" for row in rows),
+                    "remote verification inventory counts differ")
+            require(receipt["object"]["sha256"] == verification["envelopeSha256"]
+                    and receipt["object"]["byteSize"] == verification["envelopeBytes"], "remote envelope pins differ")
             with cloud_store(cloud, scope) as store, tempfile.TemporaryDirectory(prefix="raw-forensic-restore-") as temporary:
                 work = Path(temporary)
-                refs = [("proofObject", ".json"), ("object", ".tar")]
+                refs = [("proofObject", ".json"), ("object", ".tar.gz")]
                 checks = []
                 for field, suffix in refs:
                     ref = receipt[field]
                     base._keys(ref, "bucket key generation sha256 byteSize crc32c")
                     base._digest(ref["sha256"])
                     base._integer(ref["byteSize"])
-                    require(ref["byteSize"] <= MAX_BYTES + 2 * MAX_JSON + MAX_ENTRIES * 1024
+                    require(ref["byteSize"] <= (MAX_JSON if field == "proofObject" else envelope_limit(verification["streamBytes"]))
                             and ref["bucket"] == store.bucket_name == os.environ.get("AIRFOILFOAM_EVIDENCE_BUCKET")
                             and store.object_prefix == base.FORENSIC_PREFIX
                             and ref["key"] == f'{PREFIX}/{pins["scopeSha256"]}/{ref["sha256"]}{suffix}'
                             and type(ref["generation"]) is str and re.fullmatch(r"[1-9][0-9]{0,19}", ref["generation"]), "cloud reference differs")
                     target = work / field
-                    metadata = {"scope-sha256": pins["scopeSha256"], "inventory-sha256": inventory_sha256}
+                    metadata = cloud_metadata(pins, inventory_sha256, verification)
                     blob, etag = fresh_download(store, ref, metadata, target)
                     checks.append((blob, ref, metadata, etag))
                 proof = {k: v for k, v in receipt.items() if k != "proofObject"}
                 require((work / "proofObject").read_bytes() == canonical(proof), "remote proof differs")
                 result = restore(work / "object", scope_bytes, inventory_bytes, destination, pins=pins,
                     inventory_sha256=inventory_sha256, envelope_sha256=receipt["object"]["sha256"],
-                    envelope_bytes=receipt["object"]["byteSize"], authority=authority)
+                    envelope_bytes=receipt["object"]["byteSize"], stream_sha256=verification["streamSha256"],
+                    stream_bytes=verification["streamBytes"], authority=authority)
                 require(result == receipt["verification"], "fresh restoration differs")
                 for blob, ref, metadata, etag in checks:
                     check_blob(store, blob, ref, metadata, etag)

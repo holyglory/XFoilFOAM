@@ -24,6 +24,7 @@ import signal
 import sys
 import time
 import weakref
+import zlib
 
 FILES = {
     "host": "scripts/deploy/hz-held-maintenance.py",
@@ -61,7 +62,11 @@ def load_modules():
 
 M = load_modules()
 host, raw, native = M["host"], M.get("raw"), M.get("source")
-MAX_ENVELOPE = 16 * 1024**3 + 32 * 1024**2 + 100_000 * 1024
+MAX_STREAM = 16 * 1024**3 + 32 * 1024**2 + 100_000 * 1024
+MAX_ENVELOPE = MAX_STREAM + (MAX_STREAM + 999) // 1000 + 65536
+FORMAT = "raw-interrupted-ustar-gzip-v2"
+SUFFIX = ".raw-forensic.tar.gz"
+CHUNK_BYTES = 64 * 1024
 READ_AHEAD = weakref.WeakKeyDictionary()
 
 
@@ -154,11 +159,77 @@ def transfer(source, destination, size, deadline):
     return {"envelopeBytes": counted, "envelopeSha256": sha.hexdigest()}
 
 
-def envelope_size(scope_bytes, inventory_bytes):
+def stream_size(scope_bytes, inventory_bytes):
     rows = decode(inventory_bytes)["entries"]
     sizes = [len(scope_bytes), len(inventory_bytes), *[row["byteSize"] for row in rows if row["kind"] == "file"]]
     size = sum(512 + ((n + 511) // 512) * 512 for n in sizes) + 1024
     return ((size + 10239) // 10240) * 10240
+
+
+def capture_header(stream_bytes):
+    require(type(stream_bytes) is int and 0 < stream_bytes <= MAX_STREAM)
+    return {"envelopeFormat": FORMAT, "streamBytes": stream_bytes,
+            "envelopeLimitBytes": stream_bytes + (stream_bytes + 999) // 1000 + 65536}
+
+
+def read_exact(pipe, size, deadline):
+    require(type(size) is int and 0 < size <= CHUNK_BYTES)
+    pending = READ_AHEAD.setdefault(pipe, bytearray())
+    result = bytearray()
+    while len(result) < size:
+        if pending:
+            block = pending[:size - len(result)]
+            del pending[:len(block)]
+        else:
+            ready, _, _ = select.select([pipe], [], [], deadline.remaining())
+            require(ready)
+            block = os.read(pipe.fileno(), size - len(result))
+            require(block)
+        result.extend(block)
+    return bytes(result)
+
+
+class CaptureOutput:
+    """Bounded one-way framing; no source file or staging directory exists."""
+    def __init__(self, pipe, deadline):
+        self.pipe, self.deadline, self.pending = pipe, deadline, bytearray()
+    def write(self, data):
+        length = len(data)
+        while data:
+            take = min(len(data), CHUNK_BYTES - len(self.pending))
+            self.pending.extend(data[:take])
+            data = data[take:]
+            if len(self.pending) == CHUNK_BYTES:
+                self.flush()
+        return length
+    def flush(self):
+        if self.pending:
+            frame_send(self.pipe, {"chunkBytes": len(self.pending)}, self.deadline)
+            host.write_bytes(self.pipe, self.pending, self.deadline)
+            self.pending.clear()
+
+
+def receive_capture(pipe, output, stream_bytes, deadline, *, relay=None):
+    header = frame_read(pipe, deadline)
+    require(header == capture_header(stream_bytes))
+    if relay is not None:
+        frame_send(relay, header, deadline)
+    size, sha = 0, hashlib.sha256()
+    while True:
+        frame = frame_read(pipe, deadline)
+        if set(frame) == {"complete"}:
+            proof = frame["complete"]
+            require(proof["envelopeFormat"] == FORMAT and proof["streamBytes"] == stream_bytes
+                    and proof["envelopeBytes"] == size and proof["envelopeSha256"] == sha.hexdigest())
+            output.flush()
+            return proof
+        require(set(frame) == {"chunkBytes"} and type(frame["chunkBytes"]) is int
+                and 0 < frame["chunkBytes"] <= CHUNK_BYTES)
+        size += frame["chunkBytes"]
+        require(size <= header["envelopeLimitBytes"])
+        block = read_exact(pipe, frame["chunkBytes"], deadline)
+        sha.update(block)
+        require(output.write(block) == len(block))
 
 
 def review_inventory(scope, inventory):
@@ -251,7 +322,8 @@ def snapshot_authority(directory, capture_sha, review_sha, package_sha, *, requi
     review_bytes = read_private(directory / "review.json", review_sha)
     review = decode(review_bytes)
     require(raw.canonical(capture) == capture_bytes and raw.canonical(review) == review_bytes)
-    require(capture["kind"] == "sealed-raw-capture-v1" and capture["reviewSha256"] == review_sha
+    require(capture["kind"] == "sealed-raw-capture-v2" and review["kind"] == "reviewed-raw-scope-v2"
+            and review["envelopeFormat"] == FORMAT and capture["reviewSha256"] == review_sha
             and capture["packageSha256"] == review["packageSha256"] == package_sha
             and capture["ownerBefore"] == capture["ownerAfter"] == review["owners"]
             and capture["source"] == review["source"] and capture["pins"] == review["pins"]
@@ -264,13 +336,8 @@ def snapshot_authority(directory, capture_sha, review_sha, package_sha, *, requi
     review_inventory(scope, inventory)
     compare_owners(*capture["ownerAfter"], capture["pins"])
     proof = capture["envelope"]
-    raw.base._keys(proof, "scopeSha256 inventorySha256 envelopeSha256 envelopeBytes authorizesRegistration authorizesCleanup")
-    require(proof["scopeSha256"] == capture["pins"]["scopeSha256"]
-            and proof["inventorySha256"] == review["inventorySha256"]
-            and proof["envelopeBytes"] == envelope_size(scope_bytes, inventory)
-            and proof["authorizesRegistration"] is False and proof["authorizesCleanup"] is False)
-    raw.base._digest(proof["envelopeSha256"])
-    path = directory / "snapshot.raw-forensic.tar"
+    raw.envelope_proof(proof, scope_bytes, inventory, capture["pins"], review["inventorySha256"])
+    path = directory / ("snapshot" + SUFFIX)
     def check():
         require(read_private(directory / "capture.json", capture_sha) == capture_bytes
                 and read_private(directory / "review.json", review_sha) == review_bytes)
@@ -304,7 +371,7 @@ def inspect(owner_hz, owner_hub, source, scope_bytes, pins, terminal_bytes, serv
     body = base64.b64decode(inventory["inventory"], validate=True)
     raw.inventory_input(body, inventory["inventorySha256"], scope, pins["scopeSha256"])
     review_inventory(scope, body)
-    return {"kind": "reviewed-raw-scope-v1", "scope": request["scope"], "pins": pins,
+    return {"kind": "reviewed-raw-scope-v2", "envelopeFormat": FORMAT, "scope": request["scope"], "pins": pins,
             "terminalSha256": request["terminalSha256"], "serversSha256": digest(raw.canonical(servers)),
             "packageSha256": package_sha, "owners": owners, "source": opened,
             "inventory": inventory["inventory"], "inventorySha256": inventory["inventorySha256"]}
@@ -332,12 +399,13 @@ def run_capture(peers, source, review, scope_bytes, pins, terminal_bytes, direct
     inventory = base64.b64decode(review["inventory"], validate=True)
     envelope = None
     if capture:
-        path = directory / "snapshot.raw-forensic.tar"
+        path = directory / ("snapshot" + SUFFIX)
         with private_output(path) as output:
-            envelope = source.capture(review["inventory"], review["inventorySha256"], output)
+            envelope = source.capture(review["inventory"], review["inventorySha256"], output,
+                                      stream_bytes=stream_size(scope_bytes, inventory))
             output.flush()
             os.fsync(output.fileno())
-        require(envelope["envelopeBytes"] == envelope_size(scope_bytes, inventory))
+        raw.envelope_proof(envelope, scope_bytes, inventory, pins, review["inventorySha256"])
         # Source authority is the verified, still-held native peer, not a JSON
         # assertion. Recheck it around the complete independent local restore.
         @contextmanager
@@ -346,7 +414,8 @@ def run_capture(peers, source, review, scope_bytes, pins, terminal_bytes, direct
             yield lambda: source.ask({"op": "check"}) == review["source"]
         raw.restore(path, scope_bytes, inventory, directory / "capture-restore", pins=pins,
             inventory_sha256=review["inventorySha256"], envelope_sha256=envelope["envelopeSha256"],
-            envelope_bytes=envelope["envelopeBytes"], authority=live_authority)
+            envelope_bytes=envelope["envelopeBytes"], stream_sha256=envelope["streamSha256"],
+            stream_bytes=envelope["streamBytes"], authority=live_authority)
     request = {"scope": base64.b64encode(scope_bytes).decode(), "scopeSha256": pins["scopeSha256"],
                "terminal": base64.b64encode(terminal_bytes).decode(), "terminalSha256": digest(terminal_bytes),
                "hubInstanceId": review["owners"][0]["hubInstanceId"]}
@@ -356,7 +425,7 @@ def run_capture(peers, source, review, scope_bytes, pins, terminal_bytes, direct
     require(source.ask({"op": "finish"}) == {"released": True, "source": review["source"]})
     if not capture:
         return review
-    return {"kind": "sealed-raw-capture-v1", "reviewSha256": digest(raw.canonical(review)),
+    return {"kind": "sealed-raw-capture-v2", "reviewSha256": digest(raw.canonical(review)),
             "packageSha256": review["packageSha256"], "pins": pins, "source": review["source"],
             "ownerBefore": review["owners"], "ownerAfter": current, "envelope": envelope,
             "authorizesRegistration": False, "authorizesCleanup": False}
@@ -411,18 +480,16 @@ class Remote:
         if value["op"] in {"finish", "close", "restore"}:
             self.finish()
         return result
-    def capture(self, inventory, pin, output):
+    def capture(self, inventory, pin, output, *, stream_bytes):
         frame_send(self.process.stdin, {"op": "stream", "inventory": inventory, "inventorySha256": pin}, self.deadline)
-        header = frame_read(self.process.stdout, self.deadline)
-        got = transfer(self.process.stdout, output, header["envelopeBytes"], self.deadline)
-        proof = frame_read(self.process.stdout, self.deadline)
-        require(all(proof[key] == value for key, value in got.items()))
-        return proof
+        return receive_capture(self.process.stdout, output, stream_bytes, self.deadline)
     def send_archive(self, request, path, size):
         frame_send(self.process.stdin, request, self.deadline)
         require(frame_read(self.process.stdout, self.deadline) == {"ready": True})
-        with Path(path).open("rb") as source:
-            transfer(source, self.process.stdin, size, self.deadline)
+        path = Path(path)
+        with raw.directory(path.parent, private=True) as parent, raw.base._regular(parent, path.name, size) as (fd, _):
+            with os.fdopen(os.dup(fd), "rb") as source:
+                transfer(source, self.process.stdin, size, self.deadline)
         result = frame_read(self.process.stdout, self.deadline)
         self.finish()
         return result
@@ -458,7 +525,8 @@ def engine_runtime(package, side):
         actual[name] = digest(host.read_regular(Path(spec.origin), BOOT_LIMIT))
     require(actual == expected)
     return {"sourceSha256": digest(raw.canonical(actual)), "pythonSha256": digest(Path(sys.executable).read_bytes()),
-            "pythonVersion": sys.version, "packages": {name: importlib.metadata.version(name)
+            "pythonVersion": sys.version, "envelopeFormat": FORMAT, "zlibRuntimeVersion": zlib.ZLIB_RUNTIME_VERSION,
+            "packages": {name: importlib.metadata.version(name)
                 for name in ("google-cloud-storage", "google-auth", "google-crc32c", "pydantic", "pydantic-settings")}}
 
 
@@ -503,10 +571,10 @@ def source_engine(boot):
             elif op == "stream":
                 inventory = base64.b64decode(request["inventory"], validate=True)
                 require(original == inventory and digest(inventory) == request["inventorySha256"])
-                frame_send(sys.stdout.buffer, {"envelopeBytes": envelope_size(scope_bytes, inventory)}, deadline)
-                result = raw.stream_capture(root, scope_bytes, inventory, sys.stdout.buffer, pins=pins,
+                frame_send(sys.stdout.buffer, capture_header(raw.stream_size(scope_bytes, inventory)), deadline)
+                result = raw.stream_capture(root, scope_bytes, inventory, CaptureOutput(sys.stdout.buffer, deadline), pins=pins,
                     inventory_sha256=digest(inventory), authority=authority)
-                frame_send(sys.stdout.buffer, result, deadline)
+                frame_send(sys.stdout.buffer, {"complete": result}, deadline)
             else:
                 require(op in {"check", "finish"} and original is not None)
                 recheck()
@@ -549,9 +617,12 @@ def source_host(boot):
                 request = frame_read(sys.stdin.buffer, deadline)
                 frame_send(process.stdin, request, deadline)
                 if request["op"] == "stream":
-                    header = frame_read(process.stdout, deadline)
-                    frame_send(sys.stdout.buffer, header, deadline)
-                    transfer(process.stdout, sys.stdout.buffer, header["envelopeBytes"], deadline)
+                    inventory = base64.b64decode(request["inventory"], validate=True)
+                    require(digest(inventory) == request["inventorySha256"])
+                    proof = receive_capture(process.stdout, CaptureOutput(sys.stdout.buffer, deadline),
+                        stream_size(scope_body, inventory), deadline, relay=sys.stdout.buffer)
+                    frame_send(sys.stdout.buffer, {"complete": proof}, deadline)
+                    continue
                 response = frame_read(process.stdout, deadline)
                 if request["op"] in {"check", "finish"}:
                     require(response == ({"released": True, "source": opened} if request["op"] == "finish" else opened)
@@ -759,8 +830,13 @@ def cloud_engine(boot):
                 require(read_private(target, digest(body)) == body)
             else:
                 write_private(target, body)
-        archive = work / "snapshot.raw-forensic.tar"
-        proof = capture["envelope"]
+        archive = work / ("snapshot" + SUFFIX)
+        # Refuse wrong format, scope, stream bounds or owner-chain pins BEFORE
+        # accepting bulk bytes into staging or opening the cloud SDK.
+        captured, reviewed, scope_bytes, inventory, authority = snapshot_authority(
+            work, request["captureSha256"], request["reviewSha256"], digest(raw.canonical(boot["package"])),
+            require_envelope=False)
+        proof = captured["envelope"]
         if request["op"] == "copy":
             # Only a caller-pinned exact envelope is accepted. An existing hit
             # is still authenticated after transfer; it is never overwritten.
@@ -785,12 +861,13 @@ def cloud_engine(boot):
         if request["op"] == "copy":
             receipt = raw.copy_to_google(archive, scope_bytes, inventory, pins=review["pins"],
                 inventory_sha256=review["inventorySha256"], envelope_sha256=proof["envelopeSha256"],
-                envelope_bytes=proof["envelopeBytes"], authority=authority, cloud=cloud)
+                envelope_bytes=proof["envelopeBytes"], stream_sha256=proof["streamSha256"],
+                stream_bytes=proof["streamBytes"], authority=authority, cloud=cloud)
             with cloud_binding(server, work) as store:
                 key = f'{raw.PREFIX}/{review["pins"]["scopeSha256"]}/{request["captureSha256"]}.capture.json'
                 association = raw._remote(store, work / "capture.json", key,
-                    {"scope-sha256": review["pins"]["scopeSha256"], "inventory-sha256": review["inventorySha256"]})
-            result = {"kind": "private-raw-cloud-v1", "captureSha256": request["captureSha256"],
+                    raw.cloud_metadata(review["pins"], review["inventorySha256"], proof))
+            result = {"kind": "private-raw-cloud-v2", "captureSha256": request["captureSha256"],
                       "reviewSha256": request["reviewSha256"], "rawReceipt": base64.b64encode(receipt).decode(),
                       "rawReceiptSha256": digest(receipt), "captureObject": association, "runtime": runtime,
                       "authorizesRegistration": False, "authorizesCleanup": False}
@@ -798,13 +875,13 @@ def cloud_engine(boot):
             cloud_bytes = base64.b64decode(request["cloud"], validate=True)
             require(digest(cloud_bytes) == request["cloudSha256"])
             original = decode(cloud_bytes)
-            require(original["kind"] == "private-raw-cloud-v1" and original["captureSha256"] == request["captureSha256"]
+            require(original["kind"] == "private-raw-cloud-v2" and original["captureSha256"] == request["captureSha256"]
                     and original["reviewSha256"] == request["reviewSha256"] and original["runtime"] == runtime)
             with tempfile.TemporaryDirectory(dir=work) as temporary, cloud_binding(server, work) as store:
                 ref = original["captureObject"]
                 require(ref["sha256"] == request["captureSha256"] and ref["key"]
                     == f'{raw.PREFIX}/{review["pins"]["scopeSha256"]}/{request["captureSha256"]}.capture.json')
-                metadata = {"scope-sha256": review["pins"]["scopeSha256"], "inventory-sha256": review["inventorySha256"]}
+                metadata = raw.cloud_metadata(review["pins"], review["inventorySha256"], proof)
                 blob, etag = raw.fresh_download(store, ref, metadata, Path(temporary) / "capture.json")
                 require((Path(temporary) / "capture.json").read_bytes() == capture_bytes)
                 raw.check_blob(store, blob, ref, metadata, etag)
@@ -815,7 +892,7 @@ def cloud_engine(boot):
             verified = raw.restore_from_google(receipt, receipt_sha256=original["rawReceiptSha256"],
                 scope_bytes=scope_bytes, inventory_bytes=inventory, pins=review["pins"],
                 inventory_sha256=review["inventorySha256"], destination=destination, authority=authority, cloud=cloud)
-            result = {"kind": "private-raw-restored-v1", "cloudSha256": request["cloudSha256"],
+            result = {"kind": "private-raw-restored-v2", "cloudSha256": request["cloudSha256"],
                       "captureSha256": request["captureSha256"], "restoreDirectory": str(destination), "verified": verified,
                       "authorizesRegistration": False, "authorizesCleanup": False}
         frame_send(sys.stdout.buffer, result, deadline)
@@ -884,13 +961,13 @@ def cloud_operation(operation, directory, capture_sha, review_sha, package, serv
         request.update(cloud=base64.b64encode(body).decode(), cloudSha256=cloud_sha)
     with authority(scope), endpoint("cloud", package, servers, host.Deadline()) as peer:
         if operation == "copy":
-            result = peer.send_archive(request, Path(directory) / "snapshot.raw-forensic.tar",
+            result = peer.send_archive(request, Path(directory) / ("snapshot" + SUFFIX),
                                        capture["envelope"]["envelopeBytes"])
-            require(result["kind"] == "private-raw-cloud-v1" and result["captureSha256"] == capture_sha
+            require(result["kind"] == "private-raw-cloud-v2" and result["captureSha256"] == capture_sha
                     and result["reviewSha256"] == review_sha)
         else:
             result = peer.ask(request)
-            require(result["kind"] == "private-raw-restored-v1" and result["captureSha256"] == capture_sha
+            require(result["kind"] == "private-raw-restored-v2" and result["captureSha256"] == capture_sha
                     and result["cloudSha256"] == cloud_sha)
         require(result["authorizesRegistration"] is False and result["authorizesCleanup"] is False)
     return result

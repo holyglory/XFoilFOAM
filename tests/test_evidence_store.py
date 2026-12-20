@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import errno
 import fcntl
 import gzip
@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -1782,7 +1783,7 @@ def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False, real_lin
 def _raw_encode(p, tmp_path):
     inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
     digest = p.module.sha(inventory)
-    archive = tmp_path / "snapshot.raw-forensic.tar"
+    archive = tmp_path / "snapshot.raw-forensic.tar.gz"
     proof = p.module.encode(p.source, p.raw, inventory, archive, pins=p.pins, inventory_sha256=digest, authority=p.authority)
     p.inventory, p.inventory_sha256, p.archive, p.proof = inventory, digest, archive, proof
     return p
@@ -1790,7 +1791,46 @@ def _raw_encode(p, tmp_path):
 
 def _raw_copy(p):
     return p.module.copy_to_google(p.archive, p.raw, p.inventory, pins=p.pins, inventory_sha256=p.inventory_sha256,
-        envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority, cloud=p.cloud)
+        envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"], authority=p.authority, cloud=p.cloud)
+
+
+def _raw_plain_stream(p):
+    with p.archive.open("rb") as source, tempfile.TemporaryFile(dir=p.archive.parent) as output:
+        p.module._inflate_verified(source.fileno(), output,
+            stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"])
+        output.seek(0)
+        return output.read(p.proof["streamBytes"] + 1)
+
+
+def _raw_gzip_bytes(body):
+    output = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=output, compresslevel=9, mtime=0) as compressed:
+        compressed.write(body)
+    return output.getvalue()
+
+
+def _raw_fake_cloud_envelope(p, path, proof):
+    """Independent fake-provider bytes, not a successful custody receipt.
+
+    The adversarial object has consistent outer hashes/metadata/generations;
+    only the real restore path can establish that its contents are safe.
+    """
+    metadata = p.module.cloud_metadata(p.pins, p.inventory_sha256, proof)
+    with p.cloud(p.scope) as store:
+        remote = p.module._remote(store, path,
+            f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{proof["envelopeSha256"]}.tar.gz', metadata)
+        verification = {**proof, "restoredFiles": len(p.files),
+                        "verifiedLinks": sum(row["kind"] == "symlink" for row in json.loads(p.inventory)["entries"])}
+        receipt = {"schemaVersion": 2, "purpose": p.module.PURPOSE, "pins": p.pins,
+                   "inventorySha256": p.inventory_sha256, "object": remote, "verification": verification,
+                   "authorizesRegistration": False, "authorizesCleanup": False}
+        body = p.module.canonical(receipt)
+        receipt_file = path.with_suffix(".json")
+        receipt_file.write_bytes(body)
+        receipt_file.chmod(0o400)
+        ref = p.module._remote(store, receipt_file,
+            f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{p.module.sha(body)}.json', metadata)
+        return p.module.canonical({**receipt, "proofObject": ref})
 
 
 def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False):
@@ -1925,9 +1965,10 @@ def _raw_driver_fixture(tmp_path, monkeypatch, *, partial=False, database=False)
             self.recheck()
             yield self.recheck
             self.recheck()
-        def capture(self, inventory, pin, output):
+        def capture(self, inventory, pin, output, *, stream_bytes):
             assert not locked and self.held
             events.append("source:stream")
+            assert stream_bytes == p.module.stream_size(p.raw, base64.b64decode(inventory))
             return p.module.stream_capture(self.root, p.raw, base64.b64decode(inventory), output,
                                            pins=p.pins, inventory_sha256=pin, authority=self.authority)
         def close(self):
@@ -2017,8 +2058,8 @@ def test_raw_manual_driver_actual_registered_owner_and_native_capture_journey(tm
     cloud_sha = p.driver.write_private(p.operation / "cloud.json", p.module.canonical(cloud_result))
     assert len(p.client.objects) == 3  # Envelope, full-restore proof, capture seal.
     cloud_reads = p.client.downloads
-    (p.operation / "snapshot.raw-forensic.tar").unlink()
-    (hub_private / capture_sha / "snapshot.raw-forensic.tar").unlink()
+    (p.operation / "snapshot.raw-forensic.tar.gz").unlink()
+    (hub_private / capture_sha / "snapshot.raw-forensic.tar.gz").unlink()
     with pytest.raises(FileNotFoundError):
         p.driver.snapshot_authority(p.operation, capture_sha, review_sha, package_sha)
     restored = p.driver.cloud_operation("restore", p.operation, capture_sha, review_sha, p.package, p.servers, cloud_sha=cloud_sha)
@@ -2069,8 +2110,8 @@ def test_raw_manual_driver_refuses_closed_owner_and_source_drift_without_seal(tm
         p.owner_peers[1].value["assignmentOwner"] = {**p.owner_peers[1].value["assignmentOwner"], "epochId": "90000000-2222-4222-8222-222222222222"}
     else:
         capture = p.source_peer.capture
-        def race(*args):
-            result = capture(*args)
+        def race(*args, **kwargs):
+            result = capture(*args, **kwargs)
             if fault == "producer race":
                 p.process_ids.append(1234)
             elif fault == "record inode race":
@@ -2118,6 +2159,95 @@ def test_raw_manual_stream_protocol_keeps_coalesced_tar_and_next_frame(tmp_path,
         got = p.driver.transfer(source, destination, 10, deadline)
         assert destination.getvalue() == b"0123456789" and got["envelopeBytes"] == 10
         assert p.driver.frame_read(source, deadline) == {"done": True}
+
+
+def test_raw_compressed_capture_uses_actual_controller_and_host_relay_without_source_files(tmp_path, monkeypatch):
+    import random
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    extra = p.source / "cases/c12_u34/transient_a0/0.25/binary-field"
+    body = random.Random(123).randbytes(180_000)
+    extra.write_bytes(body)
+    p.files[extra.relative_to(p.source).as_posix()] = body
+    p = _raw_encode(p, tmp_path)
+    before = {path.relative_to(p.source).as_posix(): p.module.base._identity(path.lstat()) for path in p.source.rglob("*")}
+    deadline = p.driver.host.Deadline()
+    errors = []
+    with ExitStack() as stack:
+        def pipe():
+            a, b = os.pipe()
+            return (stack.enter_context(os.fdopen(a, "rb", buffering=0)), stack.enter_context(os.fdopen(b, "wb", buffering=0)))
+        request_read, request_write = pipe()
+        engine_read, engine_write = pipe()
+        controller_read, controller_write = pipe()
+        def engine():
+            try:
+                message = p.driver.frame_read(request_read, deadline)
+                assert message["op"] == "stream" and message["inventorySha256"] == p.inventory_sha256
+                p.driver.frame_send(engine_write, p.driver.capture_header(p.proof["streamBytes"]), deadline)
+                proof = p.module.stream_capture(p.source, p.raw, p.inventory,
+                    p.driver.CaptureOutput(engine_write, deadline), pins=p.pins,
+                    inventory_sha256=p.inventory_sha256, authority=p.authority)
+                p.driver.frame_send(engine_write, {"complete": proof}, deadline)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                engine_write.close()
+        def relay():
+            try:
+                proof = p.driver.receive_capture(engine_read, p.driver.CaptureOutput(controller_write, deadline),
+                    p.proof["streamBytes"], deadline, relay=controller_write)
+                p.driver.frame_send(controller_write, {"complete": proof}, deadline)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                controller_write.close()
+        threads = [threading.Thread(target=engine), threading.Thread(target=relay)]
+        for thread in threads:
+            thread.start()
+        peer = object.__new__(p.driver.Remote)
+        peer.process = SimpleNamespace(stdin=request_write, stdout=controller_read)
+        peer.deadline = deadline
+        output = io.BytesIO()
+        result = peer.capture(base64.b64encode(p.inventory).decode(), p.inventory_sha256, output,
+                              stream_bytes=p.proof["streamBytes"])
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert not errors
+    assert result == p.proof and output.getvalue() == p.archive.read_bytes()
+    assert len(output.getvalue()) > p.driver.CHUNK_BYTES  # Crosses multiple compressed-frame boundaries.
+    assert before == {path.relative_to(p.source).as_posix(): p.module.base._identity(path.lstat()) for path in p.source.rglob("*")}
+
+
+@pytest.mark.parametrize("fault", ["header", "chunk zero", "chunk big", "proof digest", "proof size", "proof format", "truncated", "missing complete"])
+def test_raw_compressed_capture_frames_refuse_drift_without_a_seal(tmp_path, monkeypatch, fault):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    p = _raw_encode(p, tmp_path)
+    header = p.driver.capture_header(p.proof["streamBytes"])
+    payload, proof = p.archive.read_bytes(), dict(p.proof)
+    chunk = {"chunkBytes": len(payload)}
+    if fault == "header":
+        header["streamBytes"] += 1
+    elif fault == "chunk zero":
+        chunk["chunkBytes"] = 0
+    elif fault == "chunk big":
+        chunk["chunkBytes"] = p.driver.CHUNK_BYTES + 1
+    elif fault == "proof digest":
+        proof["envelopeSha256"] = "0" * 64
+    elif fault == "proof size":
+        proof["envelopeBytes"] += 1
+    elif fault == "proof format":
+        proof["envelopeFormat"] = "raw-interrupted-ustar-v1"
+    wire = p.driver.host.canonical(header) + b"\n" + p.driver.host.canonical(chunk) + b"\n" + payload
+    if fault == "truncated":
+        wire = wire[:-1]
+    elif fault != "missing complete":
+        wire += p.driver.host.canonical({"complete": proof}) + b"\n"
+    path = tmp_path / "private-wire"
+    path.write_bytes(wire)
+    with path.open("rb") as source, pytest.raises(ValueError):
+        p.driver.receive_capture(source, io.BytesIO(), p.proof["streamBytes"], p.driver.host.Deadline())
+    assert not p.client.objects and not (p.operation / "capture.json").exists()
 
 
 def test_raw_manual_driver_will_not_wait_for_busy_native_execution_or_create_missing_fences(tmp_path, monkeypatch):
@@ -2173,30 +2303,33 @@ def test_raw_absolute_mesh_metadata_refuses_foreign_or_missing_links_at_every_bo
                         inventory_sha256=pin, authority=p.authority)
     with pytest.raises(ValueError):
         p.module.restore(p.archive, p.raw, bad, tmp_path / "must-not-restore", pins=p.pins,
-            inventory_sha256=pin, envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority)
+            inventory_sha256=pin, envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"], authority=p.authority)
     with pytest.raises(ValueError):
         p.module.copy_to_google(p.archive, p.raw, bad, pins=p.pins, inventory_sha256=pin,
-            envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority, cloud=p.cloud)
+            envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], stream_sha256=p.proof["streamSha256"], stream_bytes=p.proof["streamBytes"], authority=p.authority, cloud=p.cloud)
     assert not p.client.objects
 
     # Even an internally checksummed, independently pinned private cloud object
     # may contain unsafe link metadata. Rebuild only this synthetic outer tar;
     # original source bytes are unchanged and no canonical evidence is made.
-    forged = tmp_path / "forged.raw-forensic.tar"
-    with tarfile.open(p.archive, "r:") as source, tarfile.open(forged, "w", format=tarfile.USTAR_FORMAT) as destination:
+    forged = tmp_path / "forged.raw-forensic.tar.gz"
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(_raw_plain_stream(p)), mode="r:") as source, tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as destination:
         for member in source:
             body = bad if member.name == p.module.INVENTORY else source.extractfile(member).read()
             member.size = len(body)
             destination.addfile(member, io.BytesIO(body))
+    forged.write_bytes(_raw_gzip_bytes(stream.getvalue()))
     forged.chmod(0o400)
     forged_proof = {**p.proof, "inventorySha256": pin,
+                    "streamSha256": p.module.sha(stream.getvalue()), "streamBytes": len(stream.getvalue()),
                     "envelopeSha256": p.module.sha(forged.read_bytes()), "envelopeBytes": forged.stat().st_size}
-    metadata = {"scope-sha256": p.pins["scopeSha256"], "inventory-sha256": pin}
+    metadata = p.module.cloud_metadata(p.pins, pin, forged_proof)
     with p.cloud(p.scope) as store:
-        key = f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{forged_proof["envelopeSha256"]}.tar'
+        key = f'{p.module.PREFIX}/{p.pins["scopeSha256"]}/{forged_proof["envelopeSha256"]}.tar.gz'
         remote = p.module._remote(store, forged, key, metadata)
         verification = {**forged_proof, "restoredFiles": len(p.files), "verifiedLinks": 1}
-        receipt = {"schemaVersion": 1, "purpose": p.module.PURPOSE, "pins": p.pins,
+        receipt = {"schemaVersion": 2, "purpose": p.module.PURPOSE, "pins": p.pins,
                    "inventorySha256": pin, "object": remote, "verification": verification,
                    "authorizesRegistration": False, "authorizesCleanup": False}
         proof_bytes = p.module.canonical(receipt)
@@ -2275,6 +2408,90 @@ def test_raw_forensic_stream_matches_offline_envelope_without_source_writes(tmp_
     assert namespace["stream_capture"](p.source, p.raw, p.inventory, second, pins=p.pins,
         inventory_sha256=p.inventory_sha256, authority=p.authority) == proof
     assert second.getvalue() == original
+
+
+def test_raw_forensic_compression_has_independent_deterministic_pins_and_preserves_every_original(tmp_path, monkeypatch):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, large=True, real_links=True), tmp_path)
+    original = p.archive.read_bytes()
+    assert original[:10] == p.module.GZIP_HEADER
+    assert p.proof["envelopeFormat"] == p.module.FORMAT
+    assert p.proof["envelopeSha256"] == _sha(original)
+    plain = _raw_plain_stream(p)
+    assert p.proof["streamSha256"] == _sha(plain)
+    assert p.proof["streamBytes"] == len(plain) == p.module.stream_size(p.raw, p.inventory)
+    assert p.proof["envelopeBytes"] < p.proof["streamBytes"] // 10  # Deliberately repetitive fixture, no real-data ratio gate.
+    assert p.module.PREFIX.endswith("/raw-interrupted/v2")
+    for path in p.source.rglob("*"):
+        if not path.is_symlink():
+            os.utime(path, (123456789, 123456789))
+    output = io.BytesIO()
+    assert p.module.stream_capture(p.source, p.raw, p.inventory, output, pins=p.pins,
+        inventory_sha256=p.inventory_sha256, authority=p.authority) == p.proof
+    assert output.getvalue() == original
+    with tarfile.open(fileobj=io.BytesIO(plain), mode="r:") as tar:
+        assert tar.extractfile(p.module.INVENTORY).read() == p.inventory
+        for name in p.files:
+            assert tar.extractfile("files/" + name).read() == (p.source / name).read_bytes()
+
+
+@pytest.mark.parametrize("fault", ["concatenated", "trailing", "zero trailer", "truncated", "checksum", "deflate", "plain TAR",
+                                   "mtime", "filename", "stream digest", "stream short", "stream long", "expansion"])
+def test_raw_compressed_envelope_refuses_corruption_before_cloud_and_on_fresh_readback(tmp_path, monkeypatch, fault):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True, real_links=True), tmp_path)
+    payload = p.archive.read_bytes()
+    proof = dict(p.proof)
+    if fault == "concatenated":
+        payload += _raw_gzip_bytes(b"")
+    elif fault == "trailing":
+        payload += b"trailing private bytes"
+    elif fault == "zero trailer":
+        payload += b"\0"
+    elif fault == "truncated":
+        payload = payload[:-1]
+    elif fault == "checksum":
+        payload = payload[:-8] + bytes([payload[-8] ^ 1]) + payload[-7:]
+    elif fault == "deflate":
+        index = len(payload) // 2
+        payload = payload[:index] + bytes([payload[index] ^ 255]) + payload[index + 1:]
+    elif fault == "plain TAR":
+        payload = _raw_plain_stream(p)
+    elif fault == "mtime":
+        payload = payload[:4] + b"\1" + payload[5:]
+    elif fault == "filename":
+        payload = payload[:3] + b"\x08" + payload[4:]
+    elif fault == "stream digest":
+        proof["streamSha256"] = "0" * 64
+    elif fault == "stream short":
+        proof["streamBytes"] -= 1
+    elif fault == "stream long":
+        proof["streamBytes"] += 1
+    else:
+        expanded = _raw_plain_stream(p) + b"x" * (2 * 1024**2)
+        payload = _raw_gzip_bytes(expanded)
+        proof["streamSha256"] = _sha(expanded)  # Cannot authorize a larger inventory-derived stream length.
+    proof.update(envelopeSha256=_sha(payload), envelopeBytes=len(payload))
+    bad = tmp_path / "bad.raw-forensic.tar.gz"
+    bad.write_bytes(payload)
+    bad.chmod(0o400)
+    arguments = dict(pins=p.pins, inventory_sha256=p.inventory_sha256,
+        envelope_sha256=proof["envelopeSha256"], envelope_bytes=proof["envelopeBytes"],
+        stream_sha256=proof["streamSha256"], stream_bytes=proof["streamBytes"], authority=p.authority)
+    with pytest.raises(ValueError):
+        p.module.restore(bad, p.raw, p.inventory, tmp_path / "bad-local-restore", **arguments)
+    assert not (tmp_path / "bad-local-restore").exists()
+    cloud_calls = []
+    @contextmanager
+    def cloud(scope):
+        cloud_calls.append("opened")
+        with p.cloud(scope) as store:
+            yield store
+    with pytest.raises(ValueError):
+        p.module.copy_to_google(bad, p.raw, p.inventory, cloud=cloud, **arguments)
+    assert not cloud_calls and not p.client.objects
+    receipt = _raw_fake_cloud_envelope(p, bad, proof)
+    with pytest.raises(ValueError):
+        _raw_restore(p, receipt, tmp_path / "bad-cloud-restore")
+    assert not (tmp_path / "bad-cloud-restore").exists()
 
 
 def test_raw_forensic_stream_refuses_producer_change_without_sealing(tmp_path, monkeypatch):
@@ -2358,7 +2575,7 @@ def test_raw_forensic_refuses_unsafe_or_unauthenticated_source_without_copy(tmp_
     with pytest.raises((ValueError, OSError)):
         _raw_encode(p, tmp_path)
     assert not p.client.objects
-    assert not (tmp_path / "snapshot.raw-forensic.tar").exists()
+    assert not (tmp_path / "snapshot.raw-forensic.tar.gz").exists()
 
 
 def test_raw_forensic_rejects_inventory_and_directory_identity_drift(tmp_path, monkeypatch):
@@ -2366,7 +2583,7 @@ def test_raw_forensic_rejects_inventory_and_directory_identity_drift(tmp_path, m
     inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
     (p.source / "meshes/shared/polyMesh/faces").write_bytes(b"changed after independent review")
     with pytest.raises(ValueError):
-        p.module.encode(p.source, p.raw, inventory, tmp_path / "drift.raw-forensic.tar", pins=p.pins,
+        p.module.encode(p.source, p.raw, inventory, tmp_path / "drift.raw-forensic.tar.gz", pins=p.pins,
                         inventory_sha256=p.module.sha(inventory), authority=p.authority)
     original = p.module.snapshot
     def replaced(root, scope):
@@ -2428,10 +2645,10 @@ def test_raw_forensic_cloud_restore_refuses_corruption_wrong_provenance_and_pin_
 def test_raw_forensic_local_restore_never_follows_archive_links_or_ignores_extra_bytes(tmp_path, monkeypatch, fault):
     p = _raw_encode(_raw_forensic(tmp_path, monkeypatch), tmp_path)
     if fault == "EOF":
-        payload = p.archive.read_bytes() + b"unread trailer"
+        stream = _raw_plain_stream(p) + b"unread trailer"
     else:
         output = io.BytesIO()
-        with tarfile.open(p.archive, "r:") as source, tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        with tarfile.open(fileobj=io.BytesIO(_raw_plain_stream(p)), mode="r:") as source, tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for index, member in enumerate(source):
                 if index == 2 and fault != "extra member":
                     member.name = "../../outside" if fault == "traversal" else member.name
@@ -2440,13 +2657,15 @@ def test_raw_forensic_local_restore_never_follows_archive_links_or_ignores_extra
                 tar.addfile(member, source.extractfile(member) if member.isfile() else None)
             if fault == "extra member":
                 tar.addfile(tarfile.TarInfo("unscoped"), io.BytesIO())
-        payload = output.getvalue()
-    bad = tmp_path / "bad.raw-forensic.tar"
+        stream = output.getvalue()
+    payload = _raw_gzip_bytes(stream)
+    bad = tmp_path / "bad.raw-forensic.tar.gz"
     bad.write_bytes(payload)
     bad.chmod(0o400)
     with pytest.raises(ValueError):
         p.module.restore(bad, p.raw, p.inventory, tmp_path / "bad-restore", pins=p.pins,
-            inventory_sha256=p.inventory_sha256, envelope_sha256=_sha(payload), envelope_bytes=len(payload), authority=p.authority)
+            inventory_sha256=p.inventory_sha256, envelope_sha256=_sha(payload), envelope_bytes=len(payload),
+            stream_sha256=_sha(stream), stream_bytes=len(stream), authority=p.authority)
     assert not (tmp_path / "outside").exists()
 
 

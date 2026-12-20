@@ -3,7 +3,7 @@
 `scripts/deploy/raw_interrupted_forensic.py` is an operator library.
 `scripts/deploy/raw_interrupted_operator.py` is its private manual trusted caller.
 Neither adds a source-discovery endpoint, database writer, automation or cleanup operation.
-It preserves original bytes in a separately named `.raw-forensic.tar` outer
+It preserves original bytes in a separately named `.raw-forensic.tar.gz` outer
 envelope. It does not produce a canonical solver archive or migration 0263
 package. Neither the envelope nor its receipt authorizes results, claims,
 registration, acceptance, publication or deletion.
@@ -68,7 +68,7 @@ There is deliberately no JSON `authenticated` flag or unauthenticated CLI mode.
    yielding the existing configured native `EvidenceObjectStore`. Reuse the
    existing SDK/configuration used by `backup-held-hz-evidence.py`; do not add
    credentials, roles or grants. The library checks that configured bucket and
-   forensic prefix, writes create-only under its distinct `raw-interrupted/v1`
+   forensic prefix, writes create-only under its distinct `raw-interrupted/v2`
    subprefix, reads exact generations, and restores/authenticates every file
    before publishing the private proof. Save the returned receipt bytes and
    their SHA independently and immutably using the driver's existing mechanism.
@@ -76,6 +76,57 @@ There is deliberately no JSON `authenticated` flag or unauthenticated CLI mode.
    inventory_bytes=..., pins=..., inventory_sha256=..., destination=...,
    authority=..., cloud=...)` restores freshly without local archive/cache use.
    No identity, generation or scope is discovered from a latest object.
+
+## Compressed envelope contract
+
+New envelopes use `envelopeFormat: raw-interrupted-ustar-gzip-v2`: deterministic
+USTAR inside one Python-standard-library gzip member, level 9, mtime 0, no
+filename, fixed header and no chunk-dependent compression flushes. No additional
+native library or pip installation is needed. Original file and link-target
+bytes are unchanged. Compression is outside the original members; an original
+gzip/Zstandard/blob member is not unpacked or rewritten.
+
+Independent capture pins contain `envelopeSha256`/`envelopeBytes` for the stored
+gzip and `streamSha256`/`streamBytes` for the exact decompressed USTAR, plus
+`envelopeFormat`, scope/inventory pins and the existing false authority flags.
+`restore` and `copy_to_google` require both digest/length pairs explicitly.
+The operator must review and independently pin the complete capture receipt,
+which authenticates both pairs, before explicit cloud copy. Cloud receipts
+have schemaVersion 2 and repeat all pins in their verification; Google metadata
+also binds format and decompressed stream digest/length.
+
+Before decoding, the approved inventory determines the exact TAR length,
+including metadata, every header/member padding and final TAR record padding.
+A claimed larger or smaller expansion refuses. Compressed input has a separate
+bounded size. Decoding uses bounded zlib output chunks, one fixed-header gzip
+member, verified CRC/ISIZE, exact SHA-256/64-bit length and end-of-file. It
+rejects concatenated members (even an empty second member), trailing bytes
+(including zeros), truncation, corrupt data/header/footer, uncompressed TAR,
+and any expansion beyond the approved inventory. No auto-detection, general
+decompression command or recovery bypass exists.
+
+The complete decoded stream is authenticated and read back from private
+controller/Hub scratch before the restore directory is created. The existing
+TAR member authentication, owner-only writes, all-file readback, directory
+identity and metadata-only link checks then run unchanged. Cloud copy completes
+local verification before opening the SDK; fresh generation-pinned cloud
+readback and each explicit restore repeat full gzip and TAR verification.
+
+HZ emits bounded compressed frames through the existing private SSH/STDIO
+channel; it creates no files and needs no advance compressed size. The host
+relay and controller independently check chunk bounds and the completed stored
+length/digest. Controller/Hub/archive sends open pinned files without following
+symlinks. Hub validates capture format and inventory expansion bounds before
+accepting bulk staging bytes. Every command retains its existing deadline and
+ownership, stop, namespace, scientific and publication gates.
+
+The v2 namespace and `.tar.gz` keys are separate from former v1 `.tar` keys.
+Scope and inventory schemas remain version 1 because source identity and
+selection have not changed. Review, capture, cloud and restore receipt kinds
+are explicitly v2; no older receipt/object is silently relabeled or reused.
+Generate fresh review/capture pins with the new committed driver. Runtime
+receipts record the gzip format and actual zlib version; readback authenticates
+stored bytes and never recompresses an existing object.
 
 Restore requires a new owner-only directory outside solver jobs. Every regular
 file is streamed, synced and read back with its size/hash checked. All empty
@@ -175,9 +226,10 @@ The capture seal is also create-only and generation-pinned in the distinct raw
 namespace, alongside the envelope and full-restore proof. Each explicit restore
 freshly reads all three objects; controller and Hub upload files may be absent.
 
-Allow controller space for the envelope plus full restore, and Hub space for
-the envelope plus local verification and complete cloud readback/restore (about
-four times raw bytes at peak), in addition to the unchanged archive capacity
+Allow controller space for the compressed envelope, a temporary verified TAR,
+and full restore. Hub copy also retains its local verification while checking
+fresh cloud bytes: allow about three times raw bytes plus two compressed
+envelopes at peak, in addition to the unchanged archive capacity
 reserve. Each command has the established 30-minute total deadline. A busy target
 or transient identity change refuses; it never pauses other worker jobs or waits
 under a database lock for a large cloud read.
