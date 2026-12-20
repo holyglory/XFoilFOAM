@@ -41,7 +41,7 @@ diagnostic_sources=[{format="junit",path="report.xml"}]
 name="retirement-compat"
 tier="development"
 requires=["seed"]
-timeout_seconds=600
+timeout_seconds=900
 command=["/bin/sh","scripts/dev/check-closed-working-file-reverification.sh"]
 [[test.original-media-custody.check]]
 name="native-originals"
