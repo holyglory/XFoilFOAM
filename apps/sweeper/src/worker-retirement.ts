@@ -39,8 +39,7 @@ import {
 import { prepareWorkerRetirementDualMedia } from "./worker-retirement-dual-media";
 import { inRetirementPhase, retirementFailure, workerRetirementDiagnostic } from "./worker-retirement-diagnostics";
 import {
-  workerOriginalMediaSource,
-  readWorkerOriginalMediaCustody,
+  readCurrentWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
 import { affirmClosedWorkingFileEpoch } from "./closed-working-file-epoch";
 import {
@@ -784,13 +783,8 @@ async function released(
   if (snapshot.media.length) {
     // The hub applies current/retained campaign and epoch authority to the
     // original source, independently of display assets or a worker cache.
-    const source = await workerOriginalMediaSource(
-      db,
-      job,
-      snapshot.media[0]!.id,
-    );
     try {
-      await readWorkerOriginalMediaCustody(db, source, signal);
+      await readCurrentWorkerOriginalMediaCustody(db, job, snapshot.media[0]!.id, signal);
     } catch (error) {
       // Only a new APPLY may reach the authoritative create-only upload gate.
       // Preview, replay and recovery still require existing acknowledgement.

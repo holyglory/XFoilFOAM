@@ -67,6 +67,14 @@ freshness checks. The complete-roster barrier, two small-image read lanes,
 exclusive large-image/video reads and serialized eight-file/1-GiB upload budget
 are unchanged. Receipt discovery never substitutes for a fresh readback.
 
+When a turn already discovers the complete roster before transfer (read-only
+proof or the existing explicit small-PNG turn), metadata lookups group by the
+complete signed-point binding before using the same four-item route. Original
+input order is restored before uploads and fresh challenges; ordinary bounded
+transfer turns keep their existing traversal. Uploads and fresh verification
+load their source and authenticated transport owner together, then independently
+reload the source after I/O. The late single-receipt authority check remains.
+
 ## Hub API and restoration
 
 All endpoints use the existing registered remote-solver authentication and

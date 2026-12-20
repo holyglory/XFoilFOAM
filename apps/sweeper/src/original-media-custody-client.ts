@@ -29,6 +29,12 @@ export async function workerOriginalMediaSource(
   executionId: string,
   mediaId: string,
 ): Promise<OriginalMediaSource> {
+  return (await workerOriginalMediaContext(db, executionId, mediaId)).source;
+}
+
+/** One source check and its authenticated transport owner, used only for that
+ * operation's request. The post-I/O source check still loads current state. */
+export async function workerOriginalMediaContext(db: DB, executionId: string, mediaId: string) {
   const owner = await registeredWorkerArchiveOwner(db, executionId);
   const rows =
     await db.execute(sql`SELECT media.id,media.result_id,media.result_attempt_id,media.storage_key,
@@ -59,7 +65,7 @@ export async function workerOriginalMediaSource(
     receipt.remoteResultAttemptId !== r.result_attempt_id
   )
     throw retirementFailure("source", "source-changed", "Original worker media differs from its retained hub receipt");
-  return originalMediaSource({
+  return { owner, source: originalMediaSource({
     version: 1,
     solverId: owner.envelope.solverId,
     sourceInstanceId: owner.workerInstance,
@@ -78,7 +84,7 @@ export async function workerOriginalMediaSource(
     sha256: r.sha256,
     byteSize: Number(r.byte_size),
     mimeType: r.mime_type,
-  });
+  }) };
 }
 function custodyUrl(base: string, s: OriginalMediaSource) {
   return `${base}/progressive-executions/${s.executionId}/original-media/${s.mediaId}`;
@@ -194,6 +200,25 @@ export async function readWorkerOriginalMediaCustody(
     );
   originalMediaSource(source);
   const owner = await registeredWorkerArchiveOwner(db, source.executionId);
+  return readOriginalMediaAcknowledgement(source, owner, signal);
+}
+
+/** Load the current registered source and transport owner together. The Hub
+ * still performs its full current authority check for this single receipt. */
+export async function readCurrentWorkerOriginalMediaCustody(
+  db: DB, executionId: string, mediaId: string, signal: AbortSignal,
+) {
+  if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
+    throw Error("Original media acknowledgement requires the registered worker");
+  const { source, owner } = await workerOriginalMediaContext(db, executionId, mediaId);
+  return readOriginalMediaAcknowledgement(source, owner, signal);
+}
+
+async function readOriginalMediaAcknowledgement(
+  source: OriginalMediaSource,
+  owner: Awaited<ReturnType<typeof registeredWorkerArchiveOwner>>,
+  signal?: AbortSignal,
+) {
   const response = await readOriginalMediaMetadata(
     custodyUrl(owner.baseUrl, source) + "/upload/receipt",
     {
@@ -273,8 +298,7 @@ export async function putWorkerOriginalMediaCustody(
 ): Promise<OriginalMediaCustodyReceipt> {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Original media upload requires the registered worker");
-  const source = await workerOriginalMediaSource(db, executionId, mediaId);
-  const owner = await registeredWorkerArchiveOwner(db, executionId);
+  const { source, owner } = await workerOriginalMediaContext(db, executionId, mediaId);
   const root = await realpath(mediaRoot),
     path = resolve(root, source.path);
   if (!path.startsWith(root + sep) || (await realpath(path)) !== path)
@@ -359,14 +383,13 @@ export async function verifyWorkerOriginalMediaCustody(
 ): Promise<OriginalMediaCustodyReceipt & { challengeId: string }> {
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver")
     throw Error("Original media verification requires the registered worker");
-  const source = await workerOriginalMediaSource(
+  const { source, owner } = await workerOriginalMediaContext(
     db,
     prior.source.executionId,
     prior.source.mediaId,
   );
   if (analysisContentHash(source) !== prior.sourceSha256)
     throw retirementFailure("fresh-verification", "source-changed", "Original media source differs from its acknowledgement");
-  const owner = await registeredWorkerArchiveOwner(db, source.executionId);
   const challengeId = randomUUID(),
     started = Date.now();
   const response = await readOriginalMediaMetadata(

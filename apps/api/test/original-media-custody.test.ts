@@ -16,12 +16,14 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { analysisContentHash, createClient, type DB } from "@aerodb/db";
 import {
   originalMediaSource,
   originalMediaSourceHeader,
   ORIGINAL_MEDIA_SOURCE_HEADER,
+  originalMediaPointBinding,
   type OriginalMediaSource,
   type OriginalMediaCustodyReceipt,
 } from "@aerodb/core/original-media-custody";
@@ -49,6 +51,7 @@ import {
   verifyWorkerOriginalMediaCustody,
   readWorkerOriginalMediaCustody,
   readWorkerOriginalMediaCustodies,
+  readCurrentWorkerOriginalMediaCustody,
 } from "../../sweeper/src/original-media-custody-client";
 import {
   putWorkerFrameImageCustody,
@@ -194,14 +197,16 @@ async function fixture(
   await db.execute(sql`INSERT INTO polar_analysis_targets(id,airfoil_id,physical)
     VALUES(${envelope.scope.targetId},${attempt!.airfoil_id}::uuid,'{}') ON CONFLICT DO NOTHING`);
   await db.execute(sql`INSERT INTO progressive_generation_targets(generation_id,target_id,revision_id,angles,recipes)
-    VALUES(${envelope.scope.generationId}::uuid,${envelope.scope.targetId},${attempt!.simulation_preset_revision_id}::uuid,ARRAY[0]::double precision[],'{}')`);
+    VALUES(${envelope.scope.generationId}::uuid,${envelope.scope.targetId},${attempt!.simulation_preset_revision_id}::uuid,
+      ARRAY[${sql.join(envelope.scope.units.map((unit: any) => sql`${unit.alpha}`),sql`, `)}]::double precision[],'{}')`);
   await db.execute(sql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
     VALUES(${work}::uuid,${envelope.scope.generationId}::uuid,${envelope.scope.targetId},2,'complete')`);
-  const unit = envelope.scope.units[0];
-  await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,state)
-    VALUES(${unit.unitId}::uuid,${work}::uuid,0,0,'initial','{}','fixture','fixture',900,'complete')`);
-  await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,sim_job_id)
-    VALUES(${unit.token}::uuid,${unit.unitId}::uuid,'fixture',clock_timestamp(),'complete',${job}::uuid)`);
+  for (const [ordinal, unit] of envelope.scope.units.entries()) {
+    await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds,state)
+      VALUES(${unit.unitId}::uuid,${work}::uuid,${unit.alpha},${ordinal},'initial','{}','fixture','fixture',900,'complete')`);
+    await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,sim_job_id)
+      VALUES(${unit.token}::uuid,${unit.unitId}::uuid,'fixture',clock_timestamp(),'complete',${job}::uuid)`);
+  }
   await db.execute(
     sql`UPDATE sim_jobs SET campaign_id=${campaign}::uuid WHERE id=${job}::uuid`,
   );
@@ -1240,6 +1245,105 @@ it.each([8, 64])("looks up %i originals in bounded signed-point groups and repla
   }, { metadataOnlyDiagnostic: true, reportCount: 2, historyRepeats: 1 });
 }, 180_000);
 
+function observeWorkerOwnerLoads(db: DB) {
+  const execute = db.execute.bind(db), dialect = new PgDialect();
+  let count = 0;
+  const observer = vi.spyOn(db, "execute").mockImplementation((...args) => {
+    if (dialect.sqlToQuery(args[0] as SQL).sql.includes(" AS worker_instance")) count++;
+    return execute(...args);
+  });
+  return { get count() { return count; }, reset() { count = 0; }, restore() { observer.mockRestore(); } };
+}
+
+it("groups interleaved eight-point receipt discovery without changing source order or fresh object reads", async () => {
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+  const angles = Array.from({length:8},(_,index) => index);
+  await withArchiveFixture(client,"remote",async f => {
+    const probe = mediaProbe(), x = await fixture(f,true,probe.setup);
+    const root = await mkdtemp(join(tmpdir(),"original-media-eight-point-"));
+    const byPoint: OriginalMediaSource[][] = [];
+    try {
+      await archivedCustodyReport(f);
+      for (const angle of angles) {
+        const report = f.reports[angle+1]!;
+        const [attempt] = await x.db.execute(sql`SELECT id,result_id,engine_case_slug FROM result_attempts
+          WHERE sim_job_id=${f.executionId}::uuid AND aoa_deg=${angle}`);
+        const [point] = await x.db.execute(sql`SELECT point_content_signature FROM progressive_remote_report_sources
+          WHERE sim_job_id=${f.executionId}::uuid AND sequence=${report.sequence}`);
+        const sources = x.sources.map(source => originalMediaSource({...source,
+          sequence:report.sequence,reportSignature:report.contentSignature,pointSignature:String(point!.point_content_signature),
+          remoteResultId:String(attempt!.result_id),remoteAttemptId:String(attempt!.id),aoaDeg:angle,
+          caseSlug:String(attempt!.engine_case_slug),mediaId:randomUUID(),
+          path:`jobs/${f.executionId}/cases/${attempt!.engine_case_slug}/a0/images/${source.path.split("/").at(-1)}`,
+        }));
+        if (angle) await x.db.execute(sql`INSERT INTO progressive_remote_evidence_receipts
+          (sim_job_id,sequence,point_content_signature,result_attempt_id,remote_result_id,remote_result_attempt_id)
+          VALUES(${f.executionId}::uuid,${report.sequence},${sources[0]!.pointSignature},${attempt!.id}::uuid,
+            ${attempt!.result_id}::uuid,${attempt!.id}::uuid)`);
+        await configureWorker({...x,report},sources);
+        for (const [index,source] of sources.entries()) {
+          await mkdir(dirname(join(root,source.path)),{recursive:true});
+          await writeFile(join(root,source.path),x.originals.bytes[index]!);
+          const response = await x.put(source,x.originals.bytes[index]!);
+          expect(response.status).toBe(200);
+          await response.json();
+        }
+        byPoint.push(sources);
+      }
+      workerHttp();
+      x.state.fetch = false;
+      const interleaved = Array.from({length:8},(_,field) => byPoint.map(point => point[field]!)).flat();
+      const checks = vi.spyOn(custody,"recheckOriginalMediaCustody");
+      // Same existing collection route, with the old mixed-point request order.
+      for (let index=0;index<interleaved.length;index+=4)
+        expect((await readWorkerOriginalMediaCustodies(x.db,interleaved.slice(index,index+4),AbortSignal.timeout(30_000)))!
+          .every(receipt => !(receipt instanceof Error))).toBe(true);
+      expect(checks).toHaveBeenCalledTimes(64);
+      const owners = observeWorkerOwnerLoads(x.db);
+      try {
+        for (const sources of [interleaved,[...interleaved].reverse(),[...interleaved.slice(13),...interleaved.slice(0,13)]]) {
+          checks.mockClear();owners.reset();probe.reset();
+          let lookups = 0;
+          probe.state.respond = async (req,_reply,payload) => {
+            if (originalMediaRequestKind(req.url) === "lookup") {
+              const inputs = (req.body as {sources:{source:OriginalMediaSource}[]}).sources;
+              expect(inputs).toHaveLength(4);
+              expect(new Set(inputs.map(input => originalMediaPointBinding(input.source))).size).toBe(1);
+              lookups++;
+            }
+            return payload;
+          };
+          const reads = x.cloud.state.reads;
+          const proofs = await prepareWorkerRetirementOriginalMedia(x.db,f.executionId,{
+            ...retirementInventory(sources),signal:AbortSignal.timeout(90_000),
+          });
+          await probe.idle();
+          expect(lookups).toBe(16);
+          expect(checks).toHaveBeenCalledTimes(16+64);
+          expect(owners.count).toBe(64+16+2*64);
+          expect(proofs.map(proof => proof.receipt.source)).toEqual(sources);
+          expect(new Set(proofs.map(proof => proof.challengeId)).size).toBe(64);
+          expect(x.cloud.state.reads-reads).toBe(64);
+          expect(probe.state.peak).toBeLessThanOrEqual(2);
+        }
+        owners.reset();
+        const source = interleaved[0]!;
+        expect((await readCurrentWorkerOriginalMediaCustody(x.db,source.executionId,source.mediaId,AbortSignal.timeout(30_000))).source)
+          .toEqual(source);
+        expect(owners.count).toBe(1);
+        owners.reset();
+        await putWorkerOriginalMediaCustody(x.db,root,source.executionId,source.mediaId);
+        expect(owners.count).toBe(2);
+        console.info("eight-point receipt discovery SQL",{images:64,ungroupedReceiptChecks:64,
+          groupedReceiptChecks:16,workerOwnerLoadsPerVerification:2,singleReceiptOwnerLoads:1});
+      } finally { owners.restore(); }
+    } finally {
+      vi.unstubAllGlobals();await x.app.close();await rm(root,{recursive:true,force:true});
+    }
+  },{metadataOnlyDiagnostic:true,reportCount:9,historyRepeats:1,angles,
+    scientificAngles:Object.fromEntries(angles.map(angle => [angle+2,angle]))});
+},240_000);
+
 it("prepares 64 missing native PNGs with 64 retained selected PNGs through registered custody", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
   await withArchiveFixture(client, "remote", async f => {
@@ -1380,6 +1484,13 @@ it("prepares 64 missing native PNGs with 64 retained selected PNGs through regis
       const binding = { aggregate, representativeMediaId: selected[0]!.mediaId,
         file: nativeFiles[0]!, source: natives[0]! };
       const prior = prepared.originalMedia.find(proof => proof.receipt.source.mediaId === binding.source.mediaId)!.receipt;
+      const owners = observeWorkerOwnerLoads(x.db);
+      try {
+        const reads = x.cloud.state.reads;
+        await verifyNativeOriginalMediaCustody(x.db,binding,prior,AbortSignal.timeout(30_000));
+        expect(owners.count).toBe(2);
+        expect(x.cloud.state.reads-reads).toBe(1);
+      } finally { owners.restore(); }
       for (const fault of ["verify", "auth"] as const) {
         nativeFault = fault;
         const before = nativeRequests.length;
