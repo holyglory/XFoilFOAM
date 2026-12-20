@@ -539,10 +539,13 @@ async function settleProgressiveRemoteJobWithLiveReportLane(
   if (!automatic || configuredDeploymentRole() !== "hub" || !signal)
     return settleProgressiveRemoteJob(db, executionId);
   let lane: Promise<unknown> | undefined;
+  let settlementFinished = false;
   // One timer and one pass only. The service signal and the finally join keep
   // both the timer and the report flight bounded across shutdown and errors.
   const timer = setTimeout(() => {
-    if (signal.aborted) return;
+    // clearTimeout cannot cancel a callback that is already queued. Keep the
+    // callback inert if settlement won that race before the timer ran.
+    if (settlementFinished || signal.aborted) return;
     lane = runLiveReportLane(db, executionId, signal)
       .then((result) => console.log(JSON.stringify({
         component: "progressive-live-report-lane",
@@ -560,6 +563,7 @@ async function settleProgressiveRemoteJobWithLiveReportLane(
   try {
     return await settleProgressiveRemoteJob(db, executionId);
   } finally {
+    settlementFinished = true;
     clearTimeout(timer);
     await lane;
   }
