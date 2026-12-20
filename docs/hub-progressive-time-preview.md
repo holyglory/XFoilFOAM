@@ -27,7 +27,9 @@ it contains native relative paths and archive/result identities.
 
 The database connection defaults to read-only. Each short repeatable-read
 preflight has a five-second statement deadline, 500 ms lock deadline and JIT
-disabled. The one job is located by primary key, then its eight attempts and
+disabled. Abort is checked before and after each query, so cancellation stops
+further selections after the in-flight bounded query. The one job is located
+by primary key, then its eight attempts and
 exact current archive owners are read through job/unit/attempt indexes. Each
 archive member uses a parameterized artifact primary-key lookup. The actual
 blob verification timestamp is `"verifiedAt"`.
@@ -79,6 +81,8 @@ The returned scope and inventory SHA-256 values bind exact database owners,
 archive generations, mapped file bytes, inodes, timestamps and measured blocks.
 They omit observation clocks and scratch paths so an unchanged second preview
 has the same digests. Both success and refusal remain non-authorizing.
+The recorded execution-stop signature is independently recomputed with the
+same canonical hash used by settlement.
 
 ## Operator review and later activation
 

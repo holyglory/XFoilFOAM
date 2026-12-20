@@ -11,13 +11,14 @@ if (positionals.length || values.job!==HUB_TIME_PREVIEW_JOB
 const client=createClient({max:1,connection:{application_name:"hub_time_duplicate_preview",
   default_transaction_read_only:"on",statement_timeout:"5s",lock_timeout:"500ms"}});
 const abort=new AbortController();
+const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(HUB_TIME_PREVIEW_TIMEOUT_MS)]);
 const stop=()=>abort.abort();
 process.once("SIGINT",stop);process.once("SIGTERM",stop);
 try {
   const source=await readFile(new URL("../../../scripts/deploy/preview-hub-progressive-time-duplicates.py",import.meta.url),"utf8");
   const result=await previewHubProgressiveTimeDuplicates(client.db,{
     nativeCommand:["docker","exec","-i",values["worker-container"]!,"python3","-B","-c",source],
-    signal:AbortSignal.any([abort.signal,AbortSignal.timeout(HUB_TIME_PREVIEW_TIMEOUT_MS)]),
+    signal,
   });
   console.log(JSON.stringify(result));
 } catch (error) {
@@ -25,7 +26,8 @@ try {
   const sqlstate=error && typeof error==="object" && "code" in error
     && /^[0-9A-Z]{5}$/.test(String(error.code)) ? String(error.code) : undefined;
   console.log(JSON.stringify({mode:"read-only",jobId:HUB_TIME_PREVIEW_JOB,activationAuthorized:false,
-    refused:true,operation:known?error.operation:"preview",reason:known?error.reason:"verification-failed",sqlstate}));
+    refused:true,operation:known?error.operation:"preview",reason:signal.aborted?"aborted":known?error.reason:"verification-failed",
+    ...(known?error.diagnostic:{}),sqlstate}));
   process.exitCode=1;
 } finally {
   process.removeListener("SIGINT",stop);process.removeListener("SIGTERM",stop);

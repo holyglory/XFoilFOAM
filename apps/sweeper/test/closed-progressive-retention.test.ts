@@ -73,7 +73,7 @@ import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement"
 import { databaseUrl } from "../../../packages/db/src/env";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
 import { findNextClosedWorkingFileReverification } from "../src/closed-working-file-reverification-lane";
-import { HUB_TIME_PREVIEW_JOB,readHubTimePreviewScope,previewHubProgressiveTimeDuplicates } from "../src/hub-progressive-time-preview";
+import { HUB_TIME_PREVIEW_JOB,HubTimePreviewRefused,readHubTimePreviewScope,previewHubProgressiveTimeDuplicates } from "../src/hub-progressive-time-preview";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -117,14 +117,14 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
     const stopped=(id:string)=>({version:1,job_id:id,execution_stopped:true,producer_stopped:true,namespace_verified:true,
       remaining:[],error:null,fence:"terminal_result",ownership_basis:"recorded_execution_namespace",observed_at:"2026-12-19T00:00:00Z"});
     await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature)
-      VALUES(${job}::uuid,${job},${epoch}::uuid,${JSON.stringify(stopped(job))}::jsonb,${"c".repeat(64)})`);
+      VALUES(${job}::uuid,${job},${epoch}::uuid,${JSON.stringify(stopped(job))}::jsonb,${analysisContentHash(stopped(job))})`);
     for (const a of generated.archives) {
       await db.execute(sql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,state,attempts,active_seconds,active_budget_seconds)
         VALUES(${a.unitId}::uuid,${work}::uuid,${a.alpha},'gap',2,900,900)`);
       await db.execute(sql`INSERT INTO sim_jobs(id,engine_job_id,status,engine_state)
         VALUES(${a.previousJob}::uuid,${a.previousJob},'failed','failed')`);
       await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature)
-        VALUES(${a.previousJob}::uuid,${a.previousJob},${epoch}::uuid,${JSON.stringify(stopped(a.previousJob))}::jsonb,${"c".repeat(64)})`);
+        VALUES(${a.previousJob}::uuid,${a.previousJob},${epoch}::uuid,${JSON.stringify(stopped(a.previousJob))}::jsonb,${analysisContentHash(stopped(a.previousJob))})`);
       await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,execution_recipe_id,sim_job_id,outcome,active_seconds,started_at,finished_at)
         VALUES(${a.previousToken}::uuid,${a.unitId}::uuid,${recipe},${a.previousJob}::uuid,'failed',100,now()-interval '2 hours',now()-interval '1 hour'),
           (${a.token}::uuid,${a.unitId}::uuid,${recipe},${job}::uuid,'failed',800,now()-interval '1 hour',now())`);
@@ -176,6 +176,10 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
     // verifier; no upload/cleanup path is involved in the product preview.
     await expect(preview("generation")).rejects.toThrow("native/verification-failed");
     await expect(preview("tail")).rejects.toThrow("native/verification-failed");
+    const privateError=await preview("private").catch(error=>error);
+    expect(privateError).toBeInstanceOf(HubTimePreviewRefused);
+    expect(privateError.diagnostic.errorClass).toMatch(/^[A-Za-z][A-Za-z0-9_]{0,79}$/);
+    expect(JSON.stringify(privateError)).not.toContain("fixture-private-value");
     expect(await inventory()).toEqual(original);
     await expect(preview("lock")).rejects.toThrow("execution-lock-held");
     const aborted=new AbortController();aborted.abort();
@@ -187,10 +191,30 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
     await expect(interrupted).rejects.toThrow();
     await expect(preview()).resolves.toMatchObject({activationAuthorized:false});
     const a=generated.archives[0];
+    await db.execute(sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${"0".repeat(64)} WHERE sim_job_id=${job}::uuid`);
+    await expect(readHubTimePreviewScope(db)).rejects.toThrow("recorded-stop-owner");
+    await db.execute(sql`UPDATE progressive_cfd_execution_stops SET proof_signature=${analysisContentHash(stopped(job))} WHERE sim_job_id=${job}::uuid`);
+    const extra=randomUUID();
+    await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,sim_job_id,outcome,finished_at)
+      VALUES(${extra}::uuid,${randomUUID()}::uuid,${job}::uuid,'failed',now())`);
+    await expect(readHubTimePreviewScope(db)).rejects.toThrow("exact-eight-attempts");
+    await db.execute(sql`DELETE FROM progressive_cfd_attempts WHERE token=${extra}::uuid`);
     const claimed=await db.execute(sql`DELETE FROM progressive_cfd_recovery_claims WHERE attempt_token=${a.token}::uuid RETURNING recovery_plan_id`);
     await expect(readHubTimePreviewScope(db)).rejects.toThrow("authority-unspent_recovery");
     await db.execute(sql`INSERT INTO progressive_cfd_recovery_claims(attempt_token,recovery_plan_id)
       VALUES(${a.token}::uuid,${claimed[0]!.recovery_plan_id}::uuid)`);
+    const transactionForAbort=db.transaction.bind(db),duringQuery=new AbortController();
+    let queries=0;
+    const abortSpy=vi.spyOn(db,"transaction").mockImplementation(async (callback,config)=>
+      transactionForAbort(async tx=>callback(new Proxy(tx,{get(target,key,receiver){
+        if (key==="execute") return async (query:Parameters<DB["execute"]>[0])=>{
+          const rows=await target.execute(query);queries++;duringQuery.abort();return rows;
+        };
+        return Reflect.get(target,key,receiver);
+      }})),config));
+    try {await expect(readHubTimePreviewScope(db,job,duringQuery.signal)).rejects.toThrow();}
+    finally {abortSpy.mockRestore();}
+    expect(queries).toBe(1);
     // A real independent writer can change the unit while the native child
     // holds the execution lock. The post-read snapshot must refuse that race.
     const transaction=db.transaction.bind(db);

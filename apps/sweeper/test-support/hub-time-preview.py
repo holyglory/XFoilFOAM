@@ -87,6 +87,10 @@ def preview():
     fault = sys.argv[3] if len(sys.argv)>3 else ""
     lock = None
     if fault:
+        if fault == "private":
+            def unavailable(self, *args, **kwargs):
+                raise RuntimeError("fixture-private-value")
+            _FakeBlob.download_to_filename=unavailable
         if fault == "wait":
             download=_FakeBlob.download_to_filename
             def slow(self, *args, **kwargs):

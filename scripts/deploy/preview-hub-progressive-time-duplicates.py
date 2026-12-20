@@ -289,7 +289,10 @@ def serve(*, settings=None, store=None):
     except Exception as exc:
         # Never echo GCS/ADC/transport diagnostics, absolute paths or payloads.
         reason = str(exc) if isinstance(exc, PreviewRefused) else "verification-failed"
-        message({"kind": "refused", "reason": reason})
+        error_class = type(exc).__name__
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", error_class):
+            error_class = "VerificationError"
+        message({"kind": "refused", "reason": reason, "errorClass": error_class})
         return 1
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
