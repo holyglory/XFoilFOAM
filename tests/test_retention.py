@@ -34,6 +34,15 @@ from test_hz_processor_custody import (  # noqa: F401
 )
 
 
+@pytest.fixture(autouse=True)
+def native_retention_wal_boundary(request):
+    yield
+    if (os.environ.get('XFOILFOAM_NATIVE_RETENTION_PREPARED')
+            and 'obsolete_attempt_database' in request.fixturenames):
+        from scripts.dev.retention_database import checkpoint_boundary
+        checkpoint_boundary(os.environ)
+
+
 @pytest.fixture(scope="module")
 def obsolete_attempt_database(request):
     """The governed engine check owns this disposable PostgreSQL instance.
@@ -64,10 +73,17 @@ def obsolete_attempt_database(request):
             raise ValueError(message)
         return run.stdout.strip()
 
-    for action in ("migrate", "seed"):
-        run = subprocess.run(["corepack", "pnpm", "--filter", "@aerodb/db", action], cwd=root,
-                             capture_output=True, text=True, timeout=300)
-        assert run.returncode == 0, f"disposable database {action} failed"
+    prepared = os.environ.get('XFOILFOAM_NATIVE_RETENTION_PREPARED')
+    if prepared:
+        assert prepared == 'native-retention-v1:' + os.environ['DEVCOORDINATOR_RUN_ID']
+        assert sql("SELECT current_database()||'|'||shobj_description(oid,'pg_database') "
+                   "FROM pg_database WHERE datname=current_database() AND pg_get_userbyid(datdba)=current_user") == \
+            os.environ['PGDATABASE'] + '|' + prepared, 'native fixture preparation receipt differs'
+    else:
+        for action in ("migrate", "seed"):
+            run = subprocess.run(["corepack", "pnpm", "--filter", "@aerodb/db", action], cwd=root,
+                                 capture_output=True, text=True, timeout=300)
+            assert run.returncode == 0, f"disposable database {action} failed"
     # Catalog seeding deliberately creates no immutable setup revisions.
     # Compose one explicit test-only revision from seeded reusable profiles.
     sql("""INSERT INTO boundary_conditions(slug,name,medium_id,reynolds,reference_chord_m,speed_mps,

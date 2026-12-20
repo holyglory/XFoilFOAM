@@ -7,10 +7,12 @@ Never grant capabilities or share the other checks' data.
 from pathlib import Path
 import os
 import re
-import secrets
 import subprocess
 import sys
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.dev.retention_database import prepared_database
 
 
 def test_cluster(env):
@@ -54,14 +56,16 @@ def main(argv=None):
         raise RuntimeError("This retention check does not accept shard arguments")
     report = Path(env["DEVCOORDINATOR_DIAGNOSTICS_DIR"]) / "report.xml"
     owner = sql(env, """SELECT current_database()='aerodb' AND current_user='aerodb'
-        AND (rolsuper OR (rolcreatedb AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')))
+        AND (rolsuper OR (rolcreatedb AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')
+          AND pg_has_role(current_user,'pg_checkpoint','MEMBER')
+          AND has_function_privilege(current_user,'pg_control_checkpoint()','EXECUTE')
+          AND has_function_privilege(current_user,'pg_ls_waldir()','EXECUTE')))
         FROM pg_roles WHERE rolname=current_user""")
     if owner != "t":
         raise RuntimeError("Retirement needs an isolated database and transaction visibility")
-    name = "retirement_" + secrets.token_hex(16)
-    sql(env, f'CREATE DATABASE "{name}" TEMPLATE template0;')
-    try:
-        private = dict(env, PGDATABASE=name, DATABASE_URL=urlunsplit(url._replace(path="/" + name)))
+    sql(env, Path('scripts/dev/postgres/pg16.sql').read_text())
+    with prepared_database(env, url, query=sql, run=subprocess.run) as private:
+        name = private['PGDATABASE']
         if sql(private, "SELECT current_database()") != name:
             raise RuntimeError("Retirement database identity changed")
         for preflight in ("pg16", "locks"):
@@ -70,10 +74,10 @@ def main(argv=None):
             sys.executable, "scripts/dev/run-test-scratch.py", "--tmpfs-fallback", "--",
             sys.executable, "-m", "pytest", "-q", "tests/test_retention.py", f"--junitxml={report}",
         ]
+        private["PYTHONPATH"] = os.pathsep.join(filter(None, (
+            str(Path(__file__).resolve().parents[2]), private.get("PYTHONPATH", ""),
+        )))
         if check in {"engine-retention", "closed-job-file-verification"}:
-            private["PYTHONPATH"] = os.pathsep.join(filter(None, (
-                str(Path(__file__).resolve().parents[2]), private.get("PYTHONPATH", ""),
-            )))
             command.extend([
                 "-p", "scripts.dev.retention_shard", "--closed-retention-shard", arguments[0], "-vv",
             ])
@@ -87,8 +91,6 @@ def main(argv=None):
         if check != "closed-job-file-verification":
             command.extend(["-o", "tmp_path_retention_policy=failed"])
         return subprocess.run(command, env=private).returncode
-    finally:
-        sql(env, f'DROP DATABASE "{name}";')
 
 
 if __name__ == "__main__":

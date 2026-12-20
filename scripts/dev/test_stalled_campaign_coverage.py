@@ -1399,6 +1399,7 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
     spec = importlib.util.spec_from_file_location("isolated_retention_runner", DRIVER.with_name("isolated-retirement.py"))
     retirement_runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(retirement_runner)
+    from scripts.dev import retention_database
     environment = {
         "DEVCOORDINATOR_RUN_ID": "t20260101T000000Z-abcdef",
         "DEVCOORDINATOR_CHECK_NAME": "engine-retention", "NODE_ENV": "test",
@@ -1407,21 +1408,40 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
         "PGHOST": "127.0.0.1", "PGPORT": "65432", "PGDATABASE": "aerodb",
         "PGUSER": "aerodb", "PGPASSWORD": "fixture",
     }
-    statements, commands = [], []
+    statements, commands, preparations, private_environments = [], [], [], []
+    template_ready = False
 
     def database(env, statement):
+        nonlocal template_ready
         statements.append((env["PGDATABASE"], statement))
         if statement.startswith("SELECT current_database()='aerodb'"):
             return "t"
         if statement == "SELECT current_database()":
             return env["PGDATABASE"]
+        if statement.startswith("SELECT (pg_get_userbyid(datdba)"):
+            return "true" if template_ready else ""
+        if statement.startswith('ALTER DATABASE "retention_seed_'):
+            template_ready = True
+        if statement.startswith("SELECT count(*) FROM pg_stat_activity"):
+            return "0"
+        if statement.startswith("SELECT json_build_object"):
+            return '{"databaseBytes":1,"clusterDatabaseBytes":8,"walBytes":16}'
         return ""
 
-    def pytest_command(command, *, env):
+    def pytest_command(command, *, env, **kwargs):
+        if command[:4] == ["corepack", "pnpm", "--filter", "@aerodb/db"]:
+            assert env['PGDATABASE'].startswith('retention_seed_')
+            assert env['DATABASE_URL'].endswith('/' + env['PGDATABASE'])
+            assert kwargs == {'cwd': ROOT, 'check': True, 'timeout': 300}
+            preparations.append(command[-1])
+            return SimpleNamespace(returncode=0)
+        assert template_ready and preparations == ['migrate', 'seed']
+        private_environments.append(dict(env))
         commands.append((env["PGDATABASE"], env["DATABASE_URL"], command))
         return SimpleNamespace(returncode=0)
 
     with monkeypatch.context() as patched:
+        patched.setattr(retention_database, 'LOCK_ROOT', tmp_path / 'native-retention-locks')
         patched.setattr(retirement_runner, "os", SimpleNamespace(environ=environment, pathsep=os.pathsep))
         patched.setattr(retirement_runner, "sql", database)
         patched.setattr(retirement_runner, "subprocess", SimpleNamespace(run=pytest_command))
@@ -1441,6 +1461,35 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
             with pytest.raises(RuntimeError, match="one declared shard"):
                 retirement_runner.main(arguments)
         assert len(statements) == before
+        # A receipt is not a new permission: housekeeping accepts only the
+        # same disposable run, role, loopback service and exact private DB.
+        for key, value in (("NODE_ENV", "production"), ("PGPORT", "5544"),
+                           ("PGDATABASE", "aerodb"), ("PGUSER", "other"),
+                           ("DEVCOORDINATOR_RUN_ID", "unregistered"),
+                           (retention_database.PREPARED, "different-run"),
+                           ("PGSERVICE", "live")):
+            with pytest.raises(RuntimeError, match="exact disposable fixture"):
+                retention_database.maintenance_environment({**private_environments[0], key: value})
+        checkpoint_queries = []
+        retention_database.checkpoint_boundary(private_environments[0],
+            query=lambda env, query: checkpoint_queries.append((env, query)) or '')
+        maintenance, checkpoint = checkpoint_queries[0]
+        assert maintenance['PGDATABASE'] == 'aerodb'
+        assert maintenance['DATABASE_URL'].endswith('/aerodb')
+        assert "SET statement_timeout='30s'" in checkpoint
+        assert 'pg_try_advisory_lock' in checkpoint
+        assert 'pg_wal_lsn_diff(pg_current_wal_lsn(),redo_lsn)>=33554432' in checkpoint
+        assert '\\if :due\n          CHECKPOINT;' in checkpoint
+        # Refuse an unproven template without cloning, seeding or dropping it.
+        before = len(statements), len(preparations)
+        with pytest.raises(RuntimeError, match="different owner or preparation receipt"):
+            with retention_database.prepared_database(environment,
+                    retirement_runner.test_cluster(environment), query=lambda *_: 'false', run=pytest_command):
+                pytest.fail('unowned template admitted')
+        assert (len(statements), len(preparations)) == before
+        lock = next(retention_database.LOCK_ROOT.iterdir())
+        assert retention_database.LOCK_ROOT.stat().st_mode & 0o777 == 0o700
+        assert lock.stat().st_mode & 0o777 == 0o600
     databases = [name for name, _, _ in commands]
     assert len(set(databases)) == 7 and "aerodb" not in databases
     for name, url, command in commands:
@@ -1457,8 +1506,17 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
         assert "tests/test_hz_processor_custody.py" not in command
         assert command[command.index("--closed-retention-shard") + 1] == str(index)
     assert commands[6][2][-4:] == ["-k", "cancelled_historical", "-o", "tmp_path_retention_policy=failed"]
-    assert len([query for _, query in statements if query.startswith("CREATE DATABASE ")]) == 7
+    creations = [query for _, query in statements if query.startswith("CREATE DATABASE ")]
+    assert len(creations) == 8
+    assert creations[0].startswith('CREATE DATABASE "retention_seed_')
+    assert creations[0].endswith('TEMPLATE template0;')
+    assert all('TEMPLATE "retention_seed_' in query and query.endswith('STRATEGY FILE_COPY;')
+               for query in creations[1:])
+    assert preparations == ['migrate', 'seed']
+    assert all(env[retention_database.PREPARED] == retention_database.receipt(environment)
+               for env in private_environments)
     assert len([query for _, query in statements if query.startswith("DROP DATABASE ")]) == 7
+    assert not any('ALTER SYSTEM' in query or 'GRANT ' in query for _, query in statements)
 
     spec = importlib.util.spec_from_file_location("retention_shard", DRIVER.with_name("retention_shard.py"))
     partition = importlib.util.module_from_spec(spec)
