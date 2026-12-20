@@ -26,10 +26,17 @@ const scope = input.scope, b = scope.binding, hub = randomUUID(), campaign = ran
 // ORDER BY sequence can bind the text projection and sort 1,10,100,...,2.
 b.stop.sequence = 111;
 const units = b.units.map(unit => ({ ...unit, activeBudgetSeconds: 900 }));
-const geometryRows = readFileSync(root + "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat", "utf8")
+// The end-to-end private protocol uses an existing compact trusted seed, like
+// actual submitted requests. Keep the 12k-point benchmark in the original DB
+// tests: duplicating it in paired/six-owner frames exceeds their unchanged
+// 65,536-node structural cap before any custody operation can run.
+const geometryPath = input.persistent ? "/packages/db/seed/selig-database/n0012.dat"
+  : "/tests/fixtures/naca0012/n0012points_superbig_clust_fix.dat";
+const dimensions = input.persistent ? 2 : 3;
+const geometryRows = readFileSync(root + geometryPath, "utf8")
   .trim().split(/\r?\n/).map(line => line.trim().split(/\s+/).map(Number))
-  .filter(row => row.length === 3 && row.every(Number.isFinite));
-assert.ok(geometryRows.length > 10 && geometryRows.every(row => row[2] === 0));
+  .filter(row => row.length === dimensions && row.every(Number.isFinite));
+assert.ok(geometryRows.length > 10 && (dimensions === 2 || geometryRows.every(row => row[2] === 0)));
 const geometry = geometryRows.map(row => row.slice(0, 2).map(value => Object.is(value, -0) ? 0 : value));
 const engineRequest = { execution_id: b.engineJobId, expected_engine: { ...OPENCFD_2606_ENGINE },
   expected_execution_pool: "raw-fixture-pool", expected_mesh_recovery_version: 1, expected_solver_budget_version: 2,
