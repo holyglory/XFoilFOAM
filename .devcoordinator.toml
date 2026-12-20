@@ -1613,7 +1613,7 @@ command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest"
 [[test.progressive-archive-reclaim.check]]
 name="native-reclaim"
 tier="development"
-command=[".venv/bin/python","-m","pytest","tests/test_evidence_store.py","tests/test_brokered_reclaim_running_job.py","tests/test_remote_solver_2606_deploy.py","tests/test_ubuntu_apt_https.py","-q"]
+command=[".venv/bin/python","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--",".venv/bin/python","-m","pytest","tests/test_evidence_store.py","tests/test_brokered_reclaim_running_job.py","tests/test_remote_solver_2606_deploy.py","tests/test_ubuntu_apt_https.py","-q"]
 [[test.progressive-archive-reclaim.check]]
 name="seed"
 tier="development"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
+from contextlib import contextmanager
 import errno
 import fcntl
 import gzip
@@ -1704,6 +1705,249 @@ def test_verified_archive_extractor_bounds_local_tar_and_manifest(
             compression="zstd",
         )
     assert not (tmp_path / "manifest-limit").exists()
+
+
+def _raw_forensic(tmp_path, monkeypatch, *, partial=False, large=False):
+    path = Path(__file__).resolve().parents[1] / "scripts/deploy/raw_interrupted_forensic.py"
+    spec = importlib.util.spec_from_file_location("raw_forensic_operator", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    job = "10000000-2222-4222-8222-222222222222"
+    source = tmp_path / job
+    source.mkdir(mode=0o700)
+    ordinal = 3 if partial else 0
+    transient = f"cases/c12_u34/transient_a{ordinal}"
+    files = {
+        transient + "/postProcessing/forceCoeffs/0/coefficient.dat": b"# Time Cd Cl\n0.25 0.02 0.1\n",
+        transient + "/log.solver": b"original interrupted solver log\n",
+        transient + "/0.25/U": b"original field bytes\n",
+        "meshes/shared/polyMesh/faces": b"original mesh faces\n",
+    }
+    for name, raw in files.items():
+        target = source / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    if large:
+        # Deliberately exceeds the attempt-original lane's 32-MiB limit.
+        target = source / (transient + "/0.25/p")
+        with target.open("wb") as output:
+            for _ in range(33):
+                output.write(b"field\n" * 174763)
+        files[target.relative_to(source).as_posix()] = None
+    (source / transient / "empty").mkdir()
+    (source / transient / "constant").mkdir()
+    (source / transient / "constant/polyMesh").symlink_to("../../../../meshes/shared/polyMesh")
+    if partial:
+        # Published siblings are excluded, byte-for-byte, from this scope.
+        for n in range(3):
+            prior = source / f"cases/c12_u34/a{n}/evidence"
+            prior.mkdir(parents=True)
+            (prior / "engine_evidence.tar.zst").write_bytes(b"existing attempt must remain outside copy")
+    else:
+        (source / "cases/c12_u34/constant").mkdir()
+        (source / "cases/c12_u34/constant/polyMesh").symlink_to("../../../meshes/shared/polyMesh")
+    units = [{"unitId": f"{n:08d}-3333-4333-8333-333333333333", "token": f"{n:08d}-4444-4444-8444-444444444444", "alpha": n - 2}
+             for n in range(1, 5)]
+    binding = {"sourceInstanceId": "synthetic-worker", "registeredSolverId": "20000000-2222-4222-8222-222222222222",
+               "engineJobId": job, "engineSourceSha256": "d" * 64, "assignmentSignature": "a" * 64,
+               "epochId": "30000000-2222-4222-8222-222222222222", "generationId": "40000000-2222-4222-8222-222222222222",
+               "promiseId": "50000000-2222-4222-8222-222222222222", "units": units, "completedCases": ordinal,
+               "stop": {"simJobId": job, "assignmentSignature": "a" * 64, "sequence": 9,
+                        "contentSignature": "b" * 64, "stoppedEngineJobId": job}}
+    selection = {"kind": "next-unreported-angle", "roots": [transient, "meshes/shared"], "unitId": units[ordinal]["unitId"]} if partial else {
+        "kind": "whole-unreported-job", "roots": ["cases", "meshes"], "unitId": None}
+    scope = {"schemaVersion": 1, "purpose": module.PURPOSE, "binding": binding, "selection": selection}
+    raw = module.canonical(scope)
+    pins = {"scopeSha256": module.sha(raw), "bindingSha256": module.sha(module.canonical(binding))}
+    authority_calls = []
+    @contextmanager
+    def authority(selected):
+        assert selected == scope  # Independent trusted-driver fixture, not a JSON trust flag.
+        authority_calls.append("lock")
+        yield lambda: True
+        authority_calls.append("unlock")
+    client = _FakeStorageClient()
+    store = EvidenceObjectStore("test-bucket", tmp_path / "unused-cache", client=client, object_prefix=module.base.FORENSIC_PREFIX)
+    monkeypatch.setenv("AIRFOILFOAM_EVIDENCE_BUCKET", "test-bucket")
+    @contextmanager
+    def cloud(selected):
+        assert selected == scope
+        yield store  # Existing SDK; no new credential loader or live contact.
+    return SimpleNamespace(module=module, source=source, scope=scope, raw=raw, pins=pins, authority=authority,
+                           cloud=cloud, client=client, files=files, authority_calls=authority_calls)
+
+
+def _raw_encode(p, tmp_path):
+    inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+    digest = p.module.sha(inventory)
+    archive = tmp_path / "snapshot.raw-forensic.tar"
+    proof = p.module.encode(p.source, p.raw, inventory, archive, pins=p.pins, inventory_sha256=digest, authority=p.authority)
+    p.inventory, p.inventory_sha256, p.archive, p.proof = inventory, digest, archive, proof
+    return p
+
+
+def _raw_copy(p):
+    return p.module.copy_to_google(p.archive, p.raw, p.inventory, pins=p.pins, inventory_sha256=p.inventory_sha256,
+        envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority, cloud=p.cloud)
+
+
+def _raw_restore(p, receipt, destination, **overrides):
+    kwargs = dict(receipt_sha256=p.module.sha(receipt), scope_bytes=p.raw, inventory_bytes=p.inventory,
+                  pins=p.pins, inventory_sha256=p.inventory_sha256, destination=destination, authority=p.authority, cloud=p.cloud)
+    kwargs.update(overrides)
+    return p.module.restore_from_google(receipt, **kwargs)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_raw_forensic_complete_operator_journey_keeps_unpublished_bytes_and_link_metadata_only(tmp_path, monkeypatch, partial):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=partial, large=not partial), tmp_path)
+    receipt = _raw_copy(p)
+    before = p.client.downloads
+    assert _raw_copy(p) == receipt  # Create-only replay still reads ALL remote bytes.
+    assert p.client.downloads > before
+    assert len(p.client.objects) == 2
+    p.archive.unlink()  # Fresh restore cannot use the upload file or local cache.
+    restored = _raw_restore(p, receipt, tmp_path / "restored")
+    assert restored["authorizesRegistration"] is restored["authorizesCleanup"] is False
+    assert restored["restoredFiles"] == len(p.files)
+    assert restored["verifiedLinks"] == (1 if partial else 2)
+    assert (tmp_path / "restored/forensic_inventory.json").read_bytes() == p.inventory
+    assert (tmp_path / "restored/forensic_scope.json").read_bytes() == p.raw
+    for name, raw in p.files.items():
+        copy = tmp_path / "restored/files" / name
+        assert copy.read_bytes() == (p.source / name).read_bytes()
+        if raw is not None:
+            assert copy.read_bytes() == raw
+    for entry in (tmp_path / "restored").rglob("*"):
+        assert not entry.is_symlink()
+        assert entry.stat().st_mode & 0o777 == (0o700 if entry.is_dir() else 0o400)
+    assert any(r["kind"] == "directory" and r["path"].endswith("/empty") for r in json.loads(p.inventory)["entries"])
+    assert list((tmp_path / "restored/files").rglob("empty"))
+    assert p.authority_calls.count("lock") == p.authority_calls.count("unlock")
+    if partial:
+        assert b"existing attempt" not in p.inventory
+        assert not (tmp_path / "restored/files/cases/c12_u34/a0").exists()
+        assert all((p.source / f"cases/c12_u34/a{n}/evidence/engine_evidence.tar.zst").read_bytes().startswith(b"existing attempt") for n in range(3))
+
+
+@pytest.mark.parametrize("fault", ["scope pin", "binding pin", "unauthenticated", "wrong purpose", "wrong stop", "arbitrary root", "credentials", "external link", "dangling link", "link cycle", "hardlink"])
+def test_raw_forensic_refuses_unsafe_or_unauthenticated_source_without_copy(tmp_path, monkeypatch, fault):
+    p = _raw_forensic(tmp_path, monkeypatch)
+    if fault == "scope pin":
+        p.pins["scopeSha256"] = "0" * 64
+    elif fault == "binding pin":
+        p.pins["bindingSha256"] = "0" * 64
+    elif fault == "unauthenticated":
+        p.authority = None
+    elif fault in {"wrong purpose", "wrong stop", "arbitrary root"}:
+        if fault == "wrong purpose":
+            p.scope["purpose"] = "complete-evidence"
+        elif fault == "wrong stop":
+            p.scope["binding"]["stop"]["stoppedEngineJobId"] = "60000000-2222-4222-8222-222222222222"
+        else:
+            p.scope["selection"]["roots"] = ["settings"]
+        p.raw = p.module.canonical(p.scope)
+        p.pins["scopeSha256"] = p.module.sha(p.raw)
+    elif fault == "credentials":
+        (p.source / "cases/.env").write_bytes(b"must never be copied")
+    elif fault in {"external link", "dangling link", "link cycle"}:
+        target = "/outside/private" if fault == "external link" else "missing" if fault == "dangling link" else "loop"
+        (p.source / "cases/loop").symlink_to(target)
+    else:
+        os.link(p.source / "meshes/shared/polyMesh/faces", p.source / "meshes/shared/polyMesh/copy")
+    with pytest.raises((ValueError, OSError)):
+        _raw_encode(p, tmp_path)
+    assert not p.client.objects
+    assert not (tmp_path / "snapshot.raw-forensic.tar").exists()
+
+
+def test_raw_forensic_rejects_inventory_and_directory_identity_drift(tmp_path, monkeypatch):
+    p = _raw_forensic(tmp_path, monkeypatch)
+    inventory = p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+    (p.source / "meshes/shared/polyMesh/faces").write_bytes(b"changed after independent review")
+    with pytest.raises(ValueError):
+        p.module.encode(p.source, p.raw, inventory, tmp_path / "drift.raw-forensic.tar", pins=p.pins,
+                        inventory_sha256=p.module.sha(inventory), authority=p.authority)
+    original = p.module.snapshot
+    def replaced(root, scope):
+        result = original(root, scope)
+        if not (tmp_path / "old-job").exists():
+            p.source.rename(tmp_path / "old-job")
+            p.source.mkdir(mode=0o700)
+        return result
+    monkeypatch.setattr(p.module, "snapshot", replaced)
+    with pytest.raises(ValueError):
+        p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+
+
+def test_raw_forensic_checks_byte_budget_before_reading_any_source_file(tmp_path, monkeypatch):
+    p = _raw_forensic(tmp_path, monkeypatch)
+    monkeypatch.setattr(p.module, "MAX_BYTES", 0)
+    def forbidden(*args):
+        pytest.fail("over-budget source must not be read")
+    monkeypatch.setattr(p.module.base, "_file_digests", forbidden)
+    with pytest.raises(ValueError, match="raw bytes exceed bounds"):
+        p.module.inspect_source(p.source, p.raw, pins=p.pins, authority=p.authority)
+
+
+@pytest.mark.parametrize("fault", ["data", "generation", "metadata", "etag", "receipt pin", "source pin", "existing destination", "destination link"])
+def test_raw_forensic_cloud_restore_refuses_corruption_wrong_provenance_and_pin_drift(tmp_path, monkeypatch, fault):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True), tmp_path)
+    receipt = _raw_copy(p)
+    ref = json.loads(receipt)["object"]
+    stored = p.client.objects[(ref["bucket"], ref["key"])]
+    destination = tmp_path / "restore"
+    overrides = {}
+    if fault == "data":
+        stored.data = stored.data[:-1] + bytes([stored.data[-1] ^ 1])
+    elif fault == "generation":
+        stored.generation += 1
+    elif fault == "metadata":
+        stored.metadata["purpose"] = "wrong-owner"
+    elif fault == "etag":
+        download = _FakeBlob.download_to_file
+        def changed(blob, file, **kwargs):
+            download(blob, file, **kwargs)
+            p.client.objects[blob._identity].etag = '"changed-after-download"'
+        monkeypatch.setattr(_FakeBlob, "download_to_file", changed)
+    elif fault == "receipt pin":
+        overrides["receipt_sha256"] = "0" * 64
+    elif fault == "source pin":
+        overrides["pins"] = {**p.pins, "bindingSha256": "0" * 64}
+    elif fault == "existing destination":
+        destination.mkdir(mode=0o700)
+    else:
+        destination.symlink_to(p.source, target_is_directory=True)
+    with pytest.raises(ValueError, match="Raw forensic operation refused"):
+        _raw_restore(p, receipt, destination, **overrides)
+    assert p.archive.exists()
+    assert (p.source / "meshes/shared/polyMesh/faces").read_bytes() == p.files["meshes/shared/polyMesh/faces"]
+
+
+@pytest.mark.parametrize("fault", ["traversal", "symlink", "extra member", "EOF"])
+def test_raw_forensic_local_restore_never_follows_archive_links_or_ignores_extra_bytes(tmp_path, monkeypatch, fault):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch), tmp_path)
+    if fault == "EOF":
+        payload = p.archive.read_bytes() + b"unread trailer"
+    else:
+        output = io.BytesIO()
+        with tarfile.open(p.archive, "r:") as source, tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for index, member in enumerate(source):
+                if index == 2 and fault != "extra member":
+                    member.name = "../../outside" if fault == "traversal" else member.name
+                    if fault == "symlink":
+                        member.type, member.linkname, member.size = tarfile.SYMTYPE, "../../outside", 0
+                tar.addfile(member, source.extractfile(member) if member.isfile() else None)
+            if fault == "extra member":
+                tar.addfile(tarfile.TarInfo("unscoped"), io.BytesIO())
+        payload = output.getvalue()
+    bad = tmp_path / "bad.raw-forensic.tar"
+    bad.write_bytes(payload)
+    bad.chmod(0o400)
+    with pytest.raises(ValueError):
+        p.module.restore(bad, p.raw, p.inventory, tmp_path / "bad-restore", pins=p.pins,
+            inventory_sha256=p.inventory_sha256, envelope_sha256=_sha(payload), envelope_bytes=len(payload), authority=p.authority)
+    assert not (tmp_path / "outside").exists()
 
 
 def _stage_held_hz_scope(pair, scope=None):
