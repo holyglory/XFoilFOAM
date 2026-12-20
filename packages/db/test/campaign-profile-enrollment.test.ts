@@ -13037,7 +13037,8 @@ describe("bounded progressive numerical recovery", () => {
       const jobs: string[] = [fixture.composed.jobId];
       for (let turn=0;turn<2;turn++) {
         const leases = await claimProgressiveCfdBatch(db,{ owner:"exhausted-claims-fixture",leaseSeconds:120,
-          solverBudgetVersion:2,maximumUnits:angles.length });
+          solverBudgetVersion:2,maximumUnits:angles.length,remoteSolverId:envelope.solverId,
+          preferredWorkId:fixture.leases[0].workId,localTimeStepVersion:1 });
         const held = leases.length===angles.length ? [] : await db.execute(sql`SELECT id,state,attempts,active_seconds,error,
           lease_token,retry_after FROM progressive_cfd_units WHERE work_id=${fixture.leases[0].workId}::uuid ORDER BY id`);
         expect(leases.map(row => row.id).sort(),JSON.stringify({turn,held})).toEqual(fixture.leases.map(row => row.id).sort());
