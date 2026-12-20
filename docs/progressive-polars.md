@@ -1381,6 +1381,14 @@ signed final reports (844 or 1188); obtain each execution's association from its
 retained records rather than guessing which final report belongs to it. Manifest
 fields are:
 
+For operator predictability, use one point per command when archive delivery is
+also progressing. The two-minute deadline is shared by the whole command, its
+report reads, revalidation and retained-storage sends; it is not a separate
+budget for each point. A long archive upload can therefore occupy that shared
+window while its durable claim remains active. Wait for that archive progress or
+retry deadline, then perform a fresh exact dry-run instead of starting another
+late-stop command against the same execution.
+
 ```json
 {
   "version": 1,
@@ -1458,23 +1466,30 @@ pnpm --filter @aerodb/sweeper exec tsx src/progressive-worker-late-stop-recovery
 The inspection expires after five minutes. Apply recomputes its exact state
 signature, then revalidates ownership, both report associations, original
 storage, failure timestamp/count, empty conflict IDs and authenticated hub stop
-before every send. The existing failure count must remain below five. Each send
-consumes one attempt while keeping the original failure sequence and conflict
-state; there is no generic requeue or promise/claim mutation. Only
+before every send. Active ingestion, delivery, archive and reclaim claims still
+refuse the operation. A refusal before the retained POST is invoked restores the
+exact original 409 failure row, including its count and timestamp, so it consumes
+no storage send attempt. Once the POST is invoked, or when its outcome is
+uncertain, the durable spent marker remains and must be resolved through receipt
+history. The existing failure count must remain below five. Each send consumes
+one attempt while keeping the original failure sequence and conflict state; there
+is no generic requeue or promise/claim mutation. Only
 `POST /api/sync/v1/retained-progressive-evidence` receives the pinned final source.
 The existing retained admission and worker receipt recorder remain responsible
 for accepting and storing it, and the response must contain the exact
 `storageOnly: true` receipt with no import conflicts. Ordinary `/polars` delivery,
 publication, selected CFD evidence and aerodynamic acceptance are unchanged.
 
-A fresh refusal, malformed receipt, cancellation or deadline stops the remaining
-points, leaves the attempted failure blocked, and produces no forced receipt.
-The entire operation has a two-minute deadline. Earlier authenticated receipts
-may already be stored when a later point is blocked; inspect the per-point
-outcomes and actual receipt history. An uncertain exchange may have stored
-evidence on the hub without returning a receipt, so never edit failure text or
-insert acknowledgements to force another replay. Resolve it through authenticated
-receipt history. These boundaries preserve the confirmed registered-owner,
+A malformed receipt, cancellation, deadline or POST uncertainty stops the
+remaining points and leaves the attempted failure durably spent without a forced
+receipt. A definite refusal before POST invocation restores only the in-process
+reservation's exact original row; a compare-and-swap mismatch leaves the spent
+marker unchanged. The entire operation has a two-minute deadline. Earlier
+authenticated receipts may already be stored when a later point is blocked;
+inspect the per-point outcomes and actual receipt history. An uncertain exchange
+may have stored evidence on the hub without returning a receipt, so never edit
+failure text or insert acknowledgements to force another replay. Resolve it
+through authenticated receipt history. These boundaries preserve the confirmed registered-owner,
 immutable-evidence and historical-storage assumptions in
 [security-assumptions.md](../security-assumptions.md).
 

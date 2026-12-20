@@ -129,6 +129,40 @@ interface ReservedFailure {
   signature: string;
 }
 
+/** Restore only the exact row this process reserved when the retained POST was
+ * never invoked. A changed row is a durable-spent/CAS failure and must remain
+ * untouched for receipt-history recovery. */
+async function restorePreSendFailure(
+  connection: DB,
+  executionId: string,
+  reservation: ReservedFailure,
+) {
+  const [current] = await connection.execute(sql`
+    SELECT sequence,result_attempt_id,state,attempt_count,retry_after,last_http_status,last_error,remote_conflict_ids,
+      to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+    FROM progressive_worker_delivery_failures
+    WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${reservation.pointContentSignature}
+    FOR UPDATE`);
+  if (!current || analysisContentHash(current) !== reservation.signature) return false;
+  const original = reservation.original;
+  const [restored] = await connection.execute(sql`
+    UPDATE progressive_worker_delivery_failures
+    SET sequence=${original.sequence},result_attempt_id=${original.result_attempt_id}::uuid,
+      state=${original.state},attempt_count=${Number(original.attempt_count)},
+      retry_after=${original.retry_after === null ? sql`NULL` : sql`${String(original.retry_after)}::timestamptz`},
+      last_http_status=${original.last_http_status === null ? sql`NULL` : sql`${Number(original.last_http_status)}::integer`},
+      last_error=${String(original.last_error)},remote_conflict_ids=${JSON.stringify(original.remote_conflict_ids)}::jsonb,
+      updated_at=${String(original.updated_at)}::timestamptz
+    WHERE sim_job_id=${executionId}::uuid AND point_content_signature=${reservation.pointContentSignature}
+      AND state='conflict' AND attempt_count=${Number(original.attempt_count)+1}
+      AND retry_after IS NULL AND last_http_status IS NULL
+      AND last_error=${SPENT_STORAGE_ATTEMPT} AND remote_conflict_ids='[]'::jsonb
+      AND updated_at=${String(original.updated_at)}::timestamptz
+    RETURNING sequence,result_attempt_id,state,attempt_count,retry_after,last_http_status,last_error,remote_conflict_ids,
+      to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at`);
+  return restored !== undefined && analysisContentHash(restored) === analysisContentHash(original);
+}
+
 async function inspectLocal(db: DB, input: ProgressiveWorkerLateStopRecoveryInput, prepared: Prepared, reservation?: ReservedFailure) {
   const [owner] = await db.execute(sql`
     SELECT settings.remote_solver_registered_id AS solver_id,settings.upstream_base_url,settings.remote_solver_auth_token,
@@ -381,6 +415,7 @@ export function recoverProgressiveWorkerLateStopStorage(
       const remaining = {...input,points:input.points.slice(index)};
       let reservation: ReservedFailure|undefined, responseStatus: number|null = null;
       let conflicts: string[] = [];
+      let retainedPostInvoked = false;
       const revalidate = async (connection: DB, reserved?: ReservedFailure) => {
         signal.throwIfAborted(); assertFresh(inspectedAt);
         const current = await inspectLocal(connection,remaining,prepared,reserved);
@@ -414,13 +449,17 @@ export function recoverProgressiveWorkerLateStopStorage(
         await transact(async connection => {
           const current = await revalidate(connection,reservation);
           const selected = current.points[0];
-          const response = await cancellable(signal,() => fetcher(`${current.owner.upstream_base_url}/retained-progressive-evidence`,{
-            method:"POST",headers:{"content-type":"application/json","x-xfoilfoam-solver-token":String(current.owner.remote_solver_auth_token)},
-            redirect:"error",signal,body:JSON.stringify({promiseId:input.promiseId,sourceInstanceId:current.owner.instance_id,
-              sourceInstanceName:current.owner.instance_name,results:[{aoaDeg:selected.source.point.aoa_deg,engineJobId:input.executionId,
-                engineCaseSlug:selected.source.point.case_slug ?? null,remoteResultId:point.resultId,remoteResultAttemptId:point.resultAttemptId,
-                progressiveEvidence:{...input.finalReport,pointContentSignature:point.pointContentSignature}}]}),
-          }));
+          const requestBody = JSON.stringify({promiseId:input.promiseId,sourceInstanceId:current.owner.instance_id,
+            sourceInstanceName:current.owner.instance_name,results:[{aoaDeg:selected.source.point.aoa_deg,engineJobId:input.executionId,
+              engineCaseSlug:selected.source.point.case_slug ?? null,remoteResultId:point.resultId,remoteResultAttemptId:point.resultAttemptId,
+              progressiveEvidence:{...input.finalReport,pointContentSignature:point.pointContentSignature}}]});
+          const response = await cancellable(signal,() => {
+            retainedPostInvoked = true;
+            return fetcher(`${current.owner.upstream_base_url}/retained-progressive-evidence`,{
+              method:"POST",headers:{"content-type":"application/json","x-xfoilfoam-solver-token":String(current.owner.remote_solver_auth_token)},
+              redirect:"error",signal,body:requestBody,
+            });
+          });
           responseStatus = response.status;
           const responseBody: unknown = await cancellable(signal,() => response.json());
           if (record(responseBody) && Array.isArray(responseBody.conflictIds) &&
@@ -441,18 +480,32 @@ export function recoverProgressiveWorkerLateStopStorage(
         });
         outcomes.push({pointContentSignature:point.pointContentSignature,outcome:"stored"});
       } catch (error) {
-        // Keep the durable marker even if the remote or local receipt outcome is
-        // uncertain. Never requeue, restore the original refusal or mint a receipt.
         const spent = reservation;
-        if (spent) await transact(async connection => connection.execute(sql`UPDATE progressive_worker_delivery_failures
-          SET state='conflict',retry_after=NULL,last_http_status=${responseStatus},last_error=${SPENT_STORAGE_ATTEMPT},
-            remote_conflict_ids=${JSON.stringify(conflicts)}::jsonb,updated_at=clock_timestamp()
-          WHERE sim_job_id=${input.executionId}::uuid AND point_content_signature=${point.pointContentSignature}
-            AND state='conflict' AND last_error=${SPENT_STORAGE_ATTEMPT}
-            AND sequence=${point.failedReport.sequence} AND result_attempt_id=${point.resultAttemptId}::uuid
-            AND retry_after IS NULL AND last_http_status IS NULL AND remote_conflict_ids='[]'::jsonb
-            AND updated_at=${String(spent.original.updated_at)}::timestamptz
-            AND attempt_count=${Number(spent.original.attempt_count)+1}`));
+        let restored = false;
+        if (spent && !retainedPostInvoked) {
+          // A revalidation/claim refusal before the actual retained POST must
+          // not consume a send attempt. Restore only the exact reserved row;
+          // a CAS miss or database error deliberately leaves it spent.
+          try {
+            restored = await transact(connection => restorePreSendFailure(connection,input.executionId,spent));
+          } catch {
+            restored = false;
+          }
+        }
+        if (spent && (retainedPostInvoked || !restored)) {
+          // POST invocation, timeout, uncertain response, crash recovery, and a
+          // failed CAS all retain the durable spent marker. Only enrich it when
+          // this process definitely invoked the retained endpoint.
+          if (retainedPostInvoked) await transact(async connection => connection.execute(sql`UPDATE progressive_worker_delivery_failures
+            SET state='conflict',retry_after=NULL,last_http_status=${responseStatus},last_error=${SPENT_STORAGE_ATTEMPT},
+              remote_conflict_ids=${JSON.stringify(conflicts)}::jsonb,updated_at=clock_timestamp()
+            WHERE sim_job_id=${input.executionId}::uuid AND point_content_signature=${point.pointContentSignature}
+              AND state='conflict' AND last_error=${SPENT_STORAGE_ATTEMPT}
+              AND sequence=${point.failedReport.sequence} AND result_attempt_id=${point.resultAttemptId}::uuid
+              AND retry_after IS NULL AND last_http_status IS NULL AND remote_conflict_ids='[]'::jsonb
+              AND updated_at=${String(spent.original.updated_at)}::timestamptz
+              AND attempt_count=${Number(spent.original.attempt_count)+1}`));
+        }
         const reason = error instanceof ProgressiveWorkerLateStopRecoveryRefused ? error.message
           : signal.aborted ? "Late-stop exchange was cancelled or exceeded its deadline"
           : "Late-stop exchange did not produce an authenticated exact storage-only receipt";
