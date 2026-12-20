@@ -22,6 +22,7 @@ const FAST_NO_START_GAP_ERRORS = new Set([
   "terminal execution has no measured case evidence",
   "fast pass has no informative accepted evidence",
 ]);
+type ParentTerminal = "failed" | "completed";
 
 type Candidate = {
   id: string;
@@ -56,6 +57,9 @@ type History = {
   job_status: string | null;
   engine_state: string | null;
   ingested_at: string | Date | null;
+  job_finished_at: string | Date | null;
+  job_total_cases: number | null;
+  job_completed_cases: number | null;
   engine_job_id: string | null;
   generation_id: string | null;
   epoch_id: string | null;
@@ -69,6 +73,7 @@ type History = {
   has_evidence: boolean;
   measured_evidence_seconds: number | null;
   has_result_attempt: boolean;
+  has_completed_result_attempt: boolean;
   has_artifact: boolean;
   has_runtime_work: boolean;
   runtime: {
@@ -156,7 +161,9 @@ async function readHistory(connection: DB, candidate: Candidate): Promise<Histor
   return (await connection.execute(sql`
     SELECT history.token, history.sim_job_id, history.outcome, history.active_seconds,
       history.finished_at, job.campaign_id, job.status AS job_status,
-      job.engine_state, job."ingestedAt" AS ingested_at, job.engine_job_id,
+      job.engine_state, job."ingestedAt" AS ingested_at, job."finishedAt" AS job_finished_at,
+      job.total_cases AS job_total_cases, job.completed_cases AS job_completed_cases,
+      job.engine_job_id,
       job.request_payload->'progressive'->>'generationId' AS generation_id,
       job.request_payload->'progressive'->>'epochId' AS epoch_id,
       job.request_payload->'progressive'->>'targetId' AS target_id,
@@ -170,6 +177,8 @@ async function readHistory(connection: DB, candidate: Candidate): Promise<Histor
         WHERE evidence.attempt_token = history.token) AS measured_evidence_seconds,
       EXISTS (SELECT 1 FROM result_attempts raw
         WHERE raw.sim_job_id = history.sim_job_id) AS has_result_attempt,
+      EXISTS (SELECT 1 FROM result_attempts raw
+        WHERE raw.sim_job_id = history.sim_job_id AND raw.status = 'done') AS has_completed_result_attempt,
       EXISTS (SELECT 1 FROM solver_evidence_artifacts artifact
         WHERE artifact.sim_job_id = history.sim_job_id) AS has_artifact,
       (EXISTS (SELECT 1 FROM progressive_cfd_attempts sibling
@@ -195,7 +204,49 @@ async function readHistory(connection: DB, candidate: Candidate): Promise<Histor
   `)) as unknown as History[];
 }
 
-function validateHistory(candidate: Candidate, history: History[], parentTerminal: "failed" | "completed" = "failed"): boolean {
+function isNeverStartedHistory(item: History): boolean {
+  const proof = item.proof;
+  return Boolean(
+    proof && typeof proof === "object" &&
+    (proof as { ownership_basis?: unknown }).ownership_basis === "never_started_cancellation_fence"
+  );
+}
+
+function parentTerminalForHistory(history: History[]): ParentTerminal | null {
+  const recorded = history.filter(item => {
+    return !isNeverStartedHistory(item);
+  });
+  if (recorded.length === 0 && history.length === 2 && history.every(isNeverStartedHistory)) return "failed";
+  if (recorded.length !== 1) return null;
+  const parent = recorded[0]!;
+  if (parent.job_status === "failed" && parent.engine_state === "failed") return "failed";
+  if (parent.job_status === "done" && parent.engine_state === "completed") return "completed";
+  return null;
+}
+
+function hasCompletedParentEvidence(
+  item: History,
+  authorization: { units: { token: string; unitId: string; alpha: number; activeBudgetSeconds: number }[] },
+  runtime: History["runtime"],
+): boolean {
+  const totalCases = Number(item.job_total_cases);
+  const completedCases = Number(item.job_completed_cases);
+  return (
+    item.job_finished_at !== null &&
+    Number.isSafeInteger(totalCases) && totalCases > 0 &&
+    totalCases === authorization.units.length &&
+    Number.isSafeInteger(completedCases) && completedCases > 0 && completedCases <= totalCases &&
+    item.has_completed_result_attempt &&
+    (item.has_evidence || item.measured_evidence_seconds !== null || runtime !== null)
+  );
+}
+
+function validateHistoryCore(
+  candidate: Candidate,
+  history: History[],
+  parentTerminal: ParentTerminal,
+  requireCompletedParentEvidence: boolean,
+): boolean {
   if (history.length !== candidate.attempts || history.length < 2 || history.length > 3) return false;
   const credited = history.reduce((sum, item) => sum + Number(item.active_seconds), 0);
   // Use the existing cancelled-runtime charge accounting bound; no new solver
@@ -261,12 +312,23 @@ function validateHistory(candidate: Candidate, history: History[], parentTermina
         noStarts += 1;
       } else if (proof.ownership_basis !== "recorded_execution_namespace" || item.outcome !== "failed" ||
           item.job_status !== (parentTerminal === "completed" ? "done" : "failed") ||
-          item.engine_state !== parentTerminal) return false;
+          item.engine_state !== parentTerminal ||
+          (requireCompletedParentEvidence && parentTerminal === "completed" &&
+            !hasCompletedParentEvidence(item, authorization, runtime))) return false;
     } catch {
       return false;
     }
   }
   return noStarts === 2;
+}
+
+/** V2 reuses this exact proof contract; V1 adds its own completed-parent gate. */
+function validateHistory(candidate: Candidate, history: History[], parentTerminal: "failed" | "completed" = "failed"): boolean {
+  return validateHistoryCore(candidate, history, parentTerminal, false);
+}
+
+function validateV1History(candidate: Candidate, history: History[], parentTerminal: ParentTerminal): boolean {
+  return validateHistoryCore(candidate, history, parentTerminal, true);
 }
 
 function validRecoveryPlans(
@@ -458,6 +520,7 @@ export async function recoverProgressiveFastNoStartGaps(
       const history = await readHistory(connection, candidate);
       const currentScope = hasCurrentScope(candidate, String(campaign.status));
       const protectedState = await hasProtectedState(connection, candidate);
+      const parentTerminal = parentTerminalForHistory(history);
       const valid =
         currentScope &&
         candidate.epoch_id.toLowerCase() === String(epoch.id).toLowerCase() &&
@@ -467,7 +530,8 @@ export async function recoverProgressiveFastNoStartGaps(
         candidate.ordinary_retry_history_available === false &&
         candidate.no_accepted_history_and_settled === true &&
         !protectedState &&
-        validateHistory(candidate, history) &&
+        parentTerminal !== null &&
+        validateV1History(candidate, history, parentTerminal) &&
         validRecoveryPlans(candidate, history, plansByUnit.get(candidate.id) ?? []);
       if (!valid) continue;
       eligible.push(candidate);

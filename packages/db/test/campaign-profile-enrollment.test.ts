@@ -3491,7 +3491,12 @@ describe("progressive durable stage transitions", () => {
     })).rejects.toBe(rollback);
   }, 120_000);
 
-  async function noStartGapFixture(runtimeSeconds: number | null, wrongTarget = false) {
+  async function noStartGapFixture(
+    runtimeSeconds: number | null,
+    wrongTarget = false,
+    parentTerminal: "failed" | "completed" = "failed",
+    recoveryKind: "needs_urans" | "ordinary" = "needs_urans",
+  ) {
     const fixture = await fitFixture(2, false, [0]);
     const lease = fixture.leases[0]!;
     const request = fixture.composed.request;
@@ -3528,10 +3533,15 @@ describe("progressive durable stage transitions", () => {
       simJobId: fixture.composed.jobId,
       proof: { ...executionStopProof(fixture.engineJobId), ownership_basis: "recorded_execution_namespace" },
     });
-    await db
-      .update(simJobs)
-      .set({ status: "failed", engineState: "failed", ingestedAt: new Date() })
-      .where(eq(simJobs.id, fixture.composed.jobId));
+    if (parentTerminal === "completed") {
+      await db.update(simJobs).set({
+        status: "done", engineState: "completed", ingestedAt: new Date(), finishedAt: new Date(),
+        totalCases: 1, completedCases: 1,
+      }).where(eq(simJobs.id, fixture.composed.jobId));
+    } else {
+      await db.update(simJobs).set({ status: "failed", engineState: "failed", ingestedAt: new Date() })
+        .where(eq(simJobs.id, fixture.composed.jobId));
+    }
     expect(await recordProgressiveCfdRecoveryPlans(db, fixture.composed.jobId)).toBe(1);
     const firstNoStart = await addNeverStartedAttemptHistory(fixture, lease,
       wrongTarget ? { targetId: "0".repeat(64) } : {});
@@ -3542,6 +3552,9 @@ describe("progressive durable stage transitions", () => {
       retry: 0,
       gaps: 1,
     });
+    if (recoveryKind === "ordinary") {
+      await db.execute(sql`DELETE FROM progressive_cfd_recovery_plans WHERE parent_job_id = ${fixture.composed.jobId}::uuid`);
+    }
     const [settled] = await db.execute(sql`
       SELECT state, error FROM progressive_cfd_units WHERE id = ${lease.id}::uuid
     `);
@@ -3550,9 +3563,12 @@ describe("progressive durable stage transitions", () => {
       error: "fast pass has no informative accepted evidence",
     });
 
+    const strandedError = recoveryKind === "ordinary"
+      ? "fast pass has no informative accepted evidence"
+      : "stored RANS diagnosis; bounded immutable URANS recovery admitted";
     // Reproduce the old pending marker without changing any immutable history.
     await db.execute(sql`UPDATE progressive_cfd_units SET state = 'pending',
-      error = 'stored RANS diagnosis; bounded immutable URANS recovery admitted'
+      error = ${strandedError}
       WHERE id = ${lease.id}::uuid`);
     return { fixture, lease, evidence, firstNoStart, secondNoStart, allocation };
   }
@@ -3610,6 +3626,57 @@ describe("progressive durable stage transitions", () => {
       expectedCount: 2,
       unitIds: [lease.id],
     })).rejects.toThrow("unique, exact, bounded reviewed unit list");
+  }, 120_000);
+
+  it.each(["needs_urans", "ordinary"] as const)("caps repeated never-started submissions with a failed unit under a done/completed parent (%s)", async recoveryKind => {
+    const { fixture, lease } = await noStartGapFixture(45, false, "completed", recoveryKind);
+    const preview = await recoverProgressiveFastNoStartGaps(db, {
+      campaignId: fixture.campaignId,
+      expectedCount: 1,
+      unitIds: [lease.id],
+    });
+    expect(preview).toMatchObject({
+      mode: "dry-run",
+      eligible: 1,
+      transitioned: 0,
+      recoveryKinds: [recoveryKind === "needs_urans" ? "needs_urans" : "ordinary_no_start"],
+    });
+    const applied = await recoverProgressiveFastNoStartGaps(db, {
+      campaignId: fixture.campaignId,
+      expectedCount: 1,
+      unitIds: [lease.id],
+      apply: true,
+    });
+    expect(applied).toMatchObject({ mode: "apply", eligible: 1, transitioned: 1 });
+    expect(await db.execute(sql`SELECT state, error FROM progressive_cfd_units WHERE id = ${lease.id}::uuid`))
+      .toEqual([{
+        state: "gap",
+        error: recoveryKind === "needs_urans"
+          ? "stored RANS diagnosis; bounded immutable URANS recovery admitted"
+          : "fast pass has no informative accepted evidence",
+      }]);
+  }, 120_000);
+
+  it("caps repeated never-started submissions when completed-parent evidence is incomplete", async () => {
+    const { fixture, lease } = await noStartGapFixture(45, false, "completed");
+    await db.execute(sql`UPDATE sim_jobs SET completed_cases = 0 WHERE id = ${fixture.composed.jobId}::uuid`);
+    const before = await db.execute(sql`
+      SELECT to_jsonb(unit) AS unit, to_jsonb(attempt) AS attempts
+      FROM progressive_cfd_units unit
+      JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id
+      WHERE unit.id = ${lease.id}::uuid ORDER BY attempt.started_at, attempt.token
+    `);
+    await expect(recoverProgressiveFastNoStartGaps(db, {
+      campaignId: fixture.campaignId,
+      expectedCount: 1,
+      unitIds: [lease.id],
+    })).rejects.toThrow("reviewed proof set failed closed");
+    expect(await db.execute(sql`
+      SELECT to_jsonb(unit) AS unit, to_jsonb(attempt) AS attempts
+      FROM progressive_cfd_units unit
+      JOIN progressive_cfd_attempts attempt ON attempt.unit_id = unit.id
+      WHERE unit.id = ${lease.id}::uuid ORDER BY attempt.started_at, attempt.token
+    `)).toEqual(before);
   }, 120_000);
 
   it.each(["target", "runtime-owner", "runtime-signature", "runtime-credit", "evidence-credit", "unit-credit",
