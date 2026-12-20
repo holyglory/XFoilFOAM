@@ -5211,7 +5211,7 @@ tier="development"
 timeout_seconds=300
 requires=["workspace"]
 env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
-case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/native-worker-report-sharing.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+case_command=["/bin/bash","scripts/dev/run-seeded-vitest.sh","@aerodb/sweeper","test/native-worker-report-sharing.test.ts"]
 cases=[{id="native-prefix-postgres",args=[],postgres="worker-custody"}]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
@@ -5232,7 +5232,7 @@ tier="development"
 timeout_seconds=600
 requires=["workspace"]
 env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
-case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/sweeper exec vitest run test/legacy-report-storage-custody-worker.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+case_command=["/bin/bash","scripts/dev/run-seeded-vitest.sh","@aerodb/sweeper","test/legacy-report-storage-custody-worker.test.ts"]
 cases=[{id="isolated-worker",args=[],postgres="worker-custody"}]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
@@ -5403,7 +5403,7 @@ timeout_seconds=300
 # This clone changes instance identity and normalization.
 requires=["workspace"]
 env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
-case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/legacy-report-custody.test.ts test/legacy-report-custody-page.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+case_command=["/bin/bash","scripts/dev/run-seeded-vitest.sh","@aerodb/db","test/legacy-report-custody.test.ts","test/legacy-report-custody-page.test.ts"]
 cases=[{id="isolated-custody",args=[],postgres="worker-custody"}]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
@@ -5413,7 +5413,7 @@ timeout_seconds=1200
 requires=["workspace"]
 after=["worker-replay","closed-job-custody"]
 env={PROGRESSIVE_REPORT_ARCHIVE_DISPOSABLE_DB="1"}
-case_command=["/bin/bash","-c","/usr/bin/corepack pnpm --filter @aerodb/db migrate && /usr/bin/corepack pnpm --filter @aerodb/db seed && exec /usr/bin/corepack pnpm --filter @aerodb/db exec vitest run test/progressive-worker-report-science-duplicates.test.ts --reporter=default --reporter=junit --outputFile.junit=\"$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml\""]
+case_command=["/bin/bash","scripts/dev/run-seeded-vitest.sh","@aerodb/db","test/progressive-worker-report-science-duplicates.test.ts"]
 cases=[{id="isolated-owner",args=[],postgres="science-reclamation"}]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
