@@ -1,4 +1,12 @@
-import { createVerifiedPolicyFixture, verifyMixedAttemptPolicy, verifyLateAttemptPolicy, verifyPendingAttemptPolicy, verifyPausedWorkerRole, verifyAttemptPolicyRole } from "../test-support/verified-attempt-policy";
+import {
+  createVerifiedPolicyFixture,
+  seedMixedAttemptPolicy,
+  verifyMixedAttemptPolicy,
+  verifyLateAttemptPolicy,
+  verifyPendingAttemptPolicy,
+  verifyPausedWorkerRole,
+  verifyAttemptPolicyRole,
+} from "../test-support/verified-attempt-policy";
 import {
   afterAll,
   afterEach,
@@ -703,33 +711,57 @@ describe("verified settled attempt history transition", () => {
 
 describe("verified automatic attempt cohorts", () => {
   let fixture: Awaited<ReturnType<typeof createVerifiedPolicyFixture>>;
+  // Vitest can time out a test without stopping its database calls. Drain that
+  // work before releasing the role, resetting the schema or starting a sibling.
+  let active: Promise<void> | undefined;
+  async function check(verify: (db: DB) => Promise<void>) {
+    active = verify(fixture.db);
+    try {
+      await active;
+    } finally {
+      active = undefined;
+    }
+  }
   beforeAll(async () => {
     fixture = await createVerifiedPolicyFixture();
   });
   beforeEach(async () => {
-    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","hub");
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
     await fixture.reset();
     await fixture.db.execute(sql`INSERT INTO sync_api_settings(id,remote_solver_enabled,remote_solver_registered_id,upstream_base_url)
       VALUES(1,false,${randomUUID()}::uuid,'https://upstream.invalid')`);
   });
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(async () => {
+    try {
+      await active;
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   afterAll(async () => {
     if (fixture) await fixture.close();
   });
 
-  it("picks the original verifier for local and receipt-bearing histories in one real worker pass", async () => {
-    await verifyMixedAttemptPolicy(fixture.db, fixture.namespace);
+  describe("mixed archived histories", () => {
+    let cohort: Awaited<ReturnType<typeof seedMixedAttemptPolicy>>;
+    beforeEach(async () => {
+      cohort = await seedMixedAttemptPolicy(fixture.db);
+    });
+    it("picks the original verifier for local and receipt-bearing histories in one real worker pass", async () => {
+      await check((db) => verifyMixedAttemptPolicy(db, fixture.namespace, cohort));
+      expect(process.env.AIRFOILFOAM_DEPLOYMENT_ROLE).toBe("hub");
+    });
   });
   it("retries a late archive read failure and picks up a new qualified cohort behind the cursor", async () => {
-    await verifyLateAttemptPolicy(fixture.db);
+    await check(verifyLateAttemptPolicy);
   });
   it("admits another cohort while retrying an unavailable pending readback", async () => {
-    await verifyPendingAttemptPolicy(fixture.db);
+    await check(verifyPendingAttemptPolicy);
   });
   it("refuses a valid hub proof on a paused remote-solver or an unconfigured writer", async () => {
-    await verifyPausedWorkerRole(fixture.db);
+    await check(verifyPausedWorkerRole);
   });
   it("keeps the automatic hub policy and its credentials off the worker and unsupported roles", async () => {
-    await verifyAttemptPolicyRole(fixture.db);
+    await check(verifyAttemptPolicyRole);
   });
 });
