@@ -167,7 +167,6 @@ export async function runWorkerVolumeCleanup(
         processed = true;
         if (signal.aborted) return;
         if (Date.now() - passStartedAt >= maxPassDurationMs) {
-          nextCursor = fileKey(file);
           break;
         }
         if (fetchDenied) {

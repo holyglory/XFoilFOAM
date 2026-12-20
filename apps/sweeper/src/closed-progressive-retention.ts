@@ -3644,9 +3644,28 @@ export async function lockClosedWorkingFileReverification(tx: DB) {
 /** Historical manual removal is never relabelled automatic. Reopen every exact
  * remote generation, then atomically register only a separate read receipt.
  * This operation grants no unlink, retirement, continuation or CFD acceptance. */
+export const CLOSED_WORKING_FILE_REVERIFICATION_OWNERS = [
+  "workerRetirement",
+  "closedWorkingFileRead",
+  "closedWorkingFileReverification",
+  "closedProgressiveSiblingFiles",
+  "closedProcessorFileRead",
+  "historicalRawFiles",
+  "terminalRanks",
+  "postCloseRanks",
+  "cancelledRetirement",
+  "cancelledPartialRetirement",
+  "processorRegistered",
+  "legacyClosedRansRetirement",
+  "closedPostCloseRankScratch",
+] as const;
+const closedWorkingFileReverificationOwnersSql = sql.raw(
+  CLOSED_WORKING_FILE_REVERIFICATION_OWNERS.map(key => `'${key}'`).join(", "),
+);
+
 export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgressiveBackend,
   job: string, expected: {plan:string;epochId:string;campaignId?:string}, signal: AbortSignal,
-  preview = false, timeoutMs = 4500,
+  preview = false, timeoutMs = 4500, strictCandidate = false,
 ) {
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE !== "remote-solver" || !uuid.test(job) ||
@@ -3680,7 +3699,9 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
         AND j.request_payload->>'remoteSolver'='true' AND p.status IN ('cancelled','expired')
         AND NOT s.remote_solver_transfer_paused
         AND NOT (j.strip_report ?| ARRAY['closedProgressiveSiblingFiles','closedProcessorFileRead',
-          'historicalRawFiles','terminalRanks','postCloseRanks','workerRetirement'])
+          'historicalRawFiles','terminalRanks','postCloseRanks','workerRetirement','processorRegistered'])
+        ${strictCandidate ? sql`AND NOT (j.strip_report ?| ARRAY[
+          ${closedWorkingFileReverificationOwnersSql}])` : sql``}
         AND NOT EXISTS(SELECT FROM progressive_worker_evidence_delivery_claims c
           WHERE c.sim_job_id=j.id AND c.claim_expires_at>clock_timestamp())
         AND NOT EXISTS(SELECT FROM progressive_historical_raw_archives h WHERE h.sim_job_id=j.id)
@@ -3767,6 +3788,8 @@ export async function reverifyClosedWorkingFileRead(db: DB, engine: ClosedProgre
           'closedWorkingFileReverification',${JSON.stringify(receipt)}::jsonb)
         WHERE id=${job}::uuid AND stripped_at IS NULL AND strip_report->'closedProgressiveFiles'=${JSON.stringify(initial.saved)}::jsonb
           AND NOT strip_report ? 'closedWorkingFileReverification'
+          ${strictCandidate ? sql`AND NOT (strip_report ?| ARRAY[
+            ${closedWorkingFileReverificationOwnersSql}])` : sql``}
         RETURNING id`);
       if (changed.length !== 1) throw Error("Historical working-file registration lost its authority");
     }

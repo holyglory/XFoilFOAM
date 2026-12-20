@@ -1,6 +1,7 @@
 import type { DB } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 import {
+  CLOSED_WORKING_FILE_REVERIFICATION_OWNERS,
   reverifyClosedWorkingFileRead,
   type ClosedWorkingFileReverification,
 } from "./closed-progressive-retention";
@@ -9,6 +10,8 @@ import { FileRetentionHold, RetentionFiles } from "./retention-files";
 
 const sha = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const ownershipFence = sql`NOT (j.strip_report ?| ARRAY[
+  ${sql.raw(CLOSED_WORKING_FILE_REVERIFICATION_OWNERS.map(key => `'${key}'`).join(", "))}])`;
 
 export type ClosedWorkingFileReverificationCandidate = {
   job: string;
@@ -68,7 +71,7 @@ export async function findNextClosedWorkingFileReverification(
         AND j.strip_report#>>'{closedProgressiveFiles,planSha256}' ~ '^[a-f0-9]{64}$'
         AND NOT (j.strip_report->'closedProgressiveFiles' ? 'automaticVerification')
         AND NOT (j.strip_report->'closedProgressiveFiles' ? 'mediaSha256')
-        AND NOT (j.strip_report ? 'closedWorkingFileReverification')
+        AND ${ownershipFence}
         AND coalesce((j.strip_report#>>'{closedWorkingFileReverificationRetry,after}')::timestamptz,
           '-infinity'::timestamptz)<=clock_timestamp()
       ORDER BY coalesce(j."finishedAt",j."ingestedAt",j."updatedAt",j."createdAt") NULLS FIRST,j.id
@@ -109,7 +112,8 @@ async function recordRetry(
       'reason',${reason}::text,'after',clock_timestamp()+interval '30 minutes'))
     WHERE id=${candidate.job}::uuid
       AND strip_report#>>'{closedProgressiveFiles,planSha256}'=${candidate.plan}
-      AND NOT (strip_report ? 'closedWorkingFileReverification')`);
+      AND NOT (strip_report ?| ARRAY[
+        ${sql.raw(CLOSED_WORKING_FILE_REVERIFICATION_OWNERS.map(key => `'${key}'`).join(", "))}])`);
 }
 
 /** Run one full legacy readback. A null result means this candidate was held. */
@@ -137,6 +141,7 @@ export async function reverifyClosedWorkingFileCandidate(
       deadline,
       false,
       30_000,
+      true,
     );
     if (
       !result.registered ||

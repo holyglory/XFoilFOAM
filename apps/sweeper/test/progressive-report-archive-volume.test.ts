@@ -367,6 +367,39 @@ it("does not rescan released files when the batch cursor disappears", async () =
   expect(released).toBe(3);
 });
 
+it("keeps the first failed file as the cursor when a pass times out before the next file", async () => {
+  const files = Array.from({ length: 3 }, (_, index) => ({
+    storedSha256: index.toString(16).padStart(64, "0"),
+    storedByteSize: index + 1,
+  }));
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const release = async (_db: unknown, file: (typeof files)[number]) => {
+    calls.push(file.storedSha256);
+    if (calls.length === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return false;
+    }
+    controller.abort();
+    return true;
+  };
+  await runWorkerVolumeCleanup(
+    {} as Parameters<typeof runWorkerVolumeCleanup>[0],
+    controller.signal,
+    {
+      files: async function* () {
+        yield* files;
+      },
+      release,
+      maxFilesPerPass: 3,
+      maxPassDurationMs: 5,
+      passDelayMs: 0,
+      releaseDelayMs: 0,
+    },
+  );
+  expect(calls).toEqual([files[0]!.storedSha256, files[1]!.storedSha256]);
+});
+
 async function fixture() {
   const root = await mkdtemp(
     join(tmpdir(), "worker-report-volume-regression-"),
