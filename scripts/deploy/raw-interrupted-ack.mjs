@@ -247,6 +247,7 @@ export async function insertAcknowledgement(db, doc, expectedSha, deps) {
   return db.transaction(async tx => {
     await tx.execute(deps.sql`SET LOCAL statement_timeout='5s'`);
     await tx.execute(deps.sql`SET LOCAL lock_timeout='50ms'`);
+    await tx.execute(deps.sql`SET LOCAL idle_in_transaction_session_timeout='5s'`);
     const [existing] = await tx.execute(deps.sql`SELECT id::text,anchors,acknowledgement_sha256
       FROM raw_interrupted_custody_acknowledgements WHERE sim_job_id=${b.engineJobId}::uuid AND scope_sha256=${doc.pins.scopeSha256}`);
     if (existing) {

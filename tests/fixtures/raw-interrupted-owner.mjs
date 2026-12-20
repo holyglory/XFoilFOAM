@@ -301,6 +301,22 @@ try {
     await peer.db.execute(sql`UPDATE calculation_epochs SET "current"=false`);
     await assert.rejects(custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps));
     await peer.db.execute(sql`UPDATE calculation_epochs SET "current"=true`);
+    // Exercise SQL itself, independently of the stricter private JS adapter.
+    // JSON null must never slip through a three-valued SQL regex predicate.
+    for (const path of [["owners", "historical", "hz", "ownerSha256"], ["readers", "current", "hzNodeRevision"],
+      ["verification", "streamSha256"], ["verification", "streamBytes"], ["operator", "operationId"],
+      ["objects", "capture", "bucket"]]) {
+      const bad = structuredClone(doc);
+      let target = bad;
+      for (const key of path.slice(0, -1)) target = target[key];
+      target[path.at(-1)] = null;
+      const body = custody.canonical(bad), b = scope.binding;
+      await assert.rejects(peer.db.execute(sql`INSERT INTO raw_interrupted_custody_acknowledgements
+        (sim_job_id,dispatch_epoch_id,dispatch_generation_id,promise_id,registered_solver_id,source_instance_id,
+          engine_job_id,scope_sha256,acknowledgement_sha256,anchors)
+        VALUES (${b.engineJobId}::uuid,${b.epochId}::uuid,${b.generationId}::uuid,${b.promiseId}::uuid,
+          ${b.registeredSolverId}::uuid,${b.sourceInstanceId},${b.engineJobId},${scopeSha},${digest(body)},${body})`));
+    }
     const acknowledgement = await custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps);
     assert.deepEqual(await custody.insertAcknowledgement(peer.db, doc, pin, registeredDeps), acknowledgement);
     assert.deepEqual(await custody.readAcknowledgement(peer.db, acknowledgement.id, pin, deps), acknowledgement);

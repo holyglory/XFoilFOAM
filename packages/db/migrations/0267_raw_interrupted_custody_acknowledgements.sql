@@ -41,7 +41,9 @@ BEGIN
     ARRAY['authorizesCleanup','authorizesPublication','authorizesReplay','binding','hubInstanceId','objects','operator','owners','pins','purpose','readers','schemaVersion','scope','verification']::text[]
     OR a->>'purpose' <> 'raw-interrupted-hub-custody-ack-v1' OR a->'schemaVersion' IS DISTINCT FROM '1'::jsonb
     OR a->'authorizesCleanup' IS DISTINCT FROM 'false'::jsonb OR a->'authorizesPublication' IS DISTINCT FROM 'false'::jsonb
-    OR a->'authorizesReplay' IS DISTINCT FROM 'false'::jsonb THEN
+    OR a->'authorizesReplay' IS DISTINCT FROM 'false'::jsonb
+    OR jsonb_typeof(a->'hubInstanceId') IS DISTINCT FROM 'string'
+    OR a->>'hubInstanceId' !~ '^[A-Za-z0-9._:-]{1,200}$' THEN
     RAISE EXCEPTION 'Invalid raw interrupted custody document';
   END IF;
   s := convert_from(decode(a->>'scope','base64'),'UTF8')::jsonb;
@@ -58,6 +60,26 @@ BEGIN
     OR b->>'promiseId' IS DISTINCT FROM NEW.promise_id::text
     OR b->>'registeredSolverId' IS DISTINCT FROM NEW.registered_solver_id::text THEN
     RAISE EXCEPTION 'Raw interrupted custody scope differs';
+  END IF;
+  IF jsonb_typeof(b->'engineSourceSha256') IS DISTINCT FROM 'string'
+    OR b->>'engineSourceSha256' !~ '^[a-f0-9]{64}$'
+    OR jsonb_typeof(b->'assignmentSignature') IS DISTINCT FROM 'string'
+    OR b->>'assignmentSignature' !~ '^[a-f0-9]{64}$'
+    OR jsonb_typeof(b->'completedCases') IS DISTINCT FROM 'number'
+    OR (b->>'completedCases')::integer NOT BETWEEN 0 AND 511
+    OR jsonb_typeof(b#>'{stop,sequence}') IS DISTINCT FROM 'number'
+    OR (b#>>'{stop,sequence}')::bigint NOT BETWEEN 1 AND 100000
+    OR jsonb_typeof(b#>'{stop,contentSignature}') IS DISTINCT FROM 'string'
+    OR b#>>'{stop,contentSignature}' !~ '^[a-f0-9]{64}$'
+    OR jsonb_typeof(s#>'{selection,roots}') IS DISTINCT FROM 'array'
+    OR jsonb_array_length(s#>'{selection,roots}') NOT BETWEEN 1 AND 64
+    OR EXISTS(SELECT FROM jsonb_array_elements(s#>'{selection,roots}') path
+      WHERE jsonb_typeof(path) IS DISTINCT FROM 'string' OR length(path#>>'{}') NOT BETWEEN 1 AND 240
+        OR path#>>'{}' !~ '^[A-Za-z0-9_./-]+$'
+        OR EXISTS(SELECT FROM unnest(string_to_array(path#>>'{}','/')) part WHERE part IN ('','.','..')))
+    OR (SELECT count(DISTINCT path) FROM jsonb_array_elements(s#>'{selection,roots}') path)
+       <> jsonb_array_length(s#>'{selection,roots}') THEN
+    RAISE EXCEPTION 'Invalid raw custody scope values';
   END IF;
   IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(a->'pins') k) IS DISTINCT FROM
     ARRAY['authorizationSha256','bindingSha256','captureSha256','cloudSha256','envelopeSha256',
@@ -82,7 +104,9 @@ BEGIN
     OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(a->'owners') k) IS DISTINCT FROM ARRAY['captured','current','historical']::text[]
     OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(a->'operator') k) IS DISTINCT FROM ARRAY['actor','operationId','reason']::text[]
     OR a#>>'{operator,operationId}' !~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
-    OR a#>>'{operator,actor}' IS NULL OR a#>>'{operator,reason}' IS NULL
+    OR jsonb_typeof(a#>'{operator,operationId}') IS DISTINCT FROM 'string'
+    OR jsonb_typeof(a#>'{operator,actor}') IS DISTINCT FROM 'string'
+    OR jsonb_typeof(a#>'{operator,reason}') IS DISTINCT FROM 'string'
     OR length(a#>>'{operator,actor}') NOT BETWEEN 1 AND 500
     OR length(a#>>'{operator,reason}') NOT BETWEEN 1 AND 500
     OR a#>>'{operator,actor}' !~ '^[ -~]+$' OR a#>>'{operator,reason}' !~ '^[ -~]+$'
@@ -92,6 +116,7 @@ BEGIN
   FOR item IN SELECT value FROM jsonb_each(a->'readers') LOOP
     IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(item) k) IS DISTINCT FROM
       ARRAY['baseSha256','hubEngineRevision','hubNodeRevision','hzEngineRevision','hzNodeRevision','ownerSha256','packageSha256','rawSha256','revision']::text[]
+      OR EXISTS(SELECT FROM jsonb_each(item) t(k,v) WHERE jsonb_typeof(v) IS DISTINCT FROM 'string')
       OR EXISTS(SELECT FROM jsonb_each_text(item) t(k,v)
         WHERE (k='revision' OR k LIKE '%Revision') AND v !~ '^[a-f0-9]{40}$'
           OR k<>'revision' AND k NOT LIKE '%Revision' AND v !~ '^[a-f0-9]{64}$') THEN
@@ -104,6 +129,7 @@ BEGIN
     END IF;
     FOR object IN SELECT value FROM jsonb_each(item) LOOP
       IF (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(object) k) IS DISTINCT FROM ARRAY['nodeRuntimeSha256','ownerSha256']::text[]
+        OR EXISTS(SELECT FROM jsonb_each(object) t(k,v) WHERE jsonb_typeof(v) IS DISTINCT FROM 'string')
         OR object->>'nodeRuntimeSha256' !~ '^[a-f0-9]{64}$' OR object->>'ownerSha256' !~ '^[a-f0-9]{64}$' THEN
         RAISE EXCEPTION 'Invalid raw custody owner pin';
       END IF;
@@ -123,7 +149,15 @@ BEGIN
     END IF;
   END LOOP;
   IF a#>>'{verification,envelopeFormat}' <> 'raw-interrupted-ustar-gzip-v2'
+    OR EXISTS(SELECT FROM jsonb_each(a->'verification') t(k,v) WHERE
+      (k IN ('envelopeFormat','envelopeSha256','streamSha256','dualReaderSha256') AND jsonb_typeof(v) IS DISTINCT FROM 'string')
+      OR (k NOT IN ('envelopeFormat','envelopeSha256','streamSha256','dualReaderSha256') AND jsonb_typeof(v) IS DISTINCT FROM 'number'))
+    OR a#>>'{verification,envelopeSha256}' !~ '^[a-f0-9]{64}$'
+    OR a#>>'{verification,streamSha256}' !~ '^[a-f0-9]{64}$'
+    OR a#>>'{verification,dualReaderSha256}' !~ '^[a-f0-9]{64}$'
     OR (a#>>'{verification,envelopeBytes}')::bigint < 18
+    OR (a#>>'{verification,envelopeBytes}')::bigint >
+      (a#>>'{verification,streamBytes}')::bigint + ceil((a#>>'{verification,streamBytes}')::numeric/1000) + 65536
     OR (a#>>'{verification,streamBytes}')::bigint NOT BETWEEN 10240 AND 17315823616
     OR (a#>>'{verification,restoredFiles}')::integer NOT BETWEEN 1 AND 100000
     OR (a#>>'{verification,verifiedLinks}')::integer NOT BETWEEN 0 AND 100000 THEN
@@ -133,6 +167,9 @@ BEGIN
     IF key NOT IN ('archive','proof','capture') OR jsonb_typeof(object) <> 'object'
       OR (SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(object) k) IS DISTINCT FROM
         ARRAY['bucket','byteSize','crc32c','generation','key','sha256']::text[]
+      OR EXISTS(SELECT FROM jsonb_each(object) t(k,v) WHERE
+        (k='byteSize' AND jsonb_typeof(v) IS DISTINCT FROM 'number')
+        OR (k<>'byteSize' AND jsonb_typeof(v) IS DISTINCT FROM 'string'))
       OR object->>'bucket' !~ '^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$'
       OR object->>'sha256' !~ '^[a-f0-9]{64}$' OR jsonb_typeof(object->'generation') <> 'string'
       OR object->>'generation' !~ '^[1-9][0-9]{0,19}$'
@@ -140,6 +177,7 @@ BEGIN
       OR object->>'crc32c' !~ '^[A-Za-z0-9+/]{6}==$'
       OR encode(decode(object->>'crc32c','base64'),'base64') <> object->>'crc32c'
       OR (object->>'byteSize')::bigint <= 0
+      OR (key<>'archive' AND (object->>'byteSize')::bigint > 16777216)
       OR object->>'key' <> prefix || NEW.scope_sha256 || '/' || (object->>'sha256') ||
         (CASE key WHEN 'archive' THEN '.tar.gz' WHEN 'proof' THEN '.json' ELSE '.capture.json' END)
       OR object->>'bucket' <> a#>>'{objects,archive,bucket}' THEN

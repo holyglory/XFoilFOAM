@@ -2610,7 +2610,14 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
                 self.process, self.deadline, self.completed = process, deadline, False
             def ask(self, message):
                 d.frame_send(self.process.stdin, message, self.deadline)
-                value = d.frame_read(self.process.stdout, self.deadline)
+                try:
+                    value = d.frame_read(self.process.stdout, self.deadline)
+                except d.OperatorFailure as error:
+                    self.process.wait(timeout=10)
+                    # The synthetic test child emits only exception class and
+                    # fixed code locations, never exception/request/SQL text.
+                    diagnostic = self.process.stderr.read(8192).decode()
+                    raise AssertionError((error.phase, error.reason, diagnostic)) from None
                 if message["op"] == "close":
                     d.host.finish(self.process, self.deadline); self.completed = True
                 return value
@@ -2650,6 +2657,10 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
             code = d.NODE_BOOT.replace("'/app/", "'" + root.as_posix() + "/")
             code = code.replace("connection:{application_name:", "connection:{search_path:'" + schema + "',application_name:")
             code = code.replace("database.schema==='public'", "database.schema==='" + schema + "'")
+            code = code.replace("} catch(error) {\n if(catalogue", r'''} catch(error) {
+ process.stderr.write(JSON.stringify({kind:['Error','TypeError','ReferenceError','SyntaxError','HistoricalReaderRefusal','OwnerRefusal'].includes(error?.name)?error.name:'other',
+ locations:[...String(error?.stack??'').matchAll(/<pinned-history>\/(packages\/[A-Za-z0-9_./-]+\.ts):(\d+):(\d+)/g)].slice(0,8).map(x=>x.slice(1))})+'\n');
+ if(catalogue''')
             command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
                 "AIRFOILFOAM_DEPLOYMENT_ROLE=" + ("remote-solver" if side == "hz" else "hub"), "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
                 "TSX_TSCONFIG_PATH=" + str(root / "apps/sweeper/tsconfig.json"), shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", code, _sha(packet)]
