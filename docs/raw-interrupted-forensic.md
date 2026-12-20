@@ -290,6 +290,17 @@ fixed reason code; no expected or observed identity value is returned.
 The host owner wrapper also distinguishes deployment-marker and container
 identity mismatches from child startup and private-protocol failures. A safe
 Node failure code survives that wrapper and the Python bootstrap unchanged.
+
+The host deployment pointer is the sole namespace-specific symlink exception:
+`/opt/airfoils-pro/app` must point directly to
+`/opt/airfoils-pro/releases/<deploymentRevision>-<tree hash first 16 hex>`
+(an exact `releases/<name>` relative target is also accepted). The marker's
+existing four-field deployment manifest must confirm both hashes. Canonical
+release paths, unchanged symlink/parent/release/file identities and the marker
+bytes enter the deployment fingerprint, rechecked after responses and capture.
+The shared regular-file reader still refuses symlink traversal, linked marker
+files and identity changes. No caller path or alternate deployment root is
+accepted. Existing reviews must be regenerated with this source identity.
 Unknown or extra diagnostic fields refuse as protocol errors. These are safe
 categories, not underlying exception messages or claims that a retry is safe.
 

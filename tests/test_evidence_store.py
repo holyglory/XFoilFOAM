@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import shlex
 import subprocess
@@ -2199,6 +2200,7 @@ def test_raw_actual_owner_wrapper_keeps_specific_safe_bootstrap_failures(tmp_pat
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     driver = p.driver
     _, package = _raw_boot_package(driver)
+    package["runtimes"]["hz"]["nodeHashes"] = {}
     def refuse():
         raise ValueError("synthetic-private-exception-token")
     monkeypatch.setattr(driver.host, "containers", lambda *a: refuse() if fault == "containers" else {"sweeper": {"id": "e" * 64}})
@@ -2219,6 +2221,131 @@ def test_raw_actual_owner_wrapper_keeps_specific_safe_bootstrap_failures(tmp_pat
         driver.owner_host("owner-hz", {"servers": p.servers, "package": package, "deadlineAt": driver.host.Deadline().end_at})
     assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": reason}
     assert str(refused.value) == driver.REFUSED
+
+
+def _raw_release_fixture(tmp_path, monkeypatch):
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    install = tmp_path.resolve() / "deployment"
+    revision, tree = "1" * 40, "2" * 64
+    name = revision + "-" + tree[:16]
+    release = install / "releases" / name
+    release.mkdir(parents=True)
+    marker = release / ".deployment-source.json"
+    body = p.driver.host.canonical({"schemaVersion": 1, "sourceRevision": revision, "sourceTreeSha256": tree, "fileCount": 3}) + b"\n"
+    marker.write_bytes(body)
+    marker.chmod(0o644)
+    app = install / "app"
+    app.symlink_to(release, target_is_directory=True)
+    monkeypatch.setattr(p.driver.host, "DEPLOY_MARKER", app / marker.name)
+    servers = deepcopy(p.servers)
+    for server in servers.values():
+        server["deploymentRevision"] = revision
+    return SimpleNamespace(**{**vars(p), "servers": servers}, install=install, app=app, release=release,
+                           marker=marker, marker_body=body, release_name=name)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_raw_deployment_marker_pins_exact_release_symlink_without_relaxing_file_reader(tmp_path, monkeypatch, relative):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    if relative:
+        p.app.unlink()
+        p.app.symlink_to("releases/" + p.release_name, target_is_directory=True)
+    # The shared helper must continue refusing a path through ANY symlink.
+    with pytest.raises(ValueError):
+        p.driver.host.read_regular(p.app / p.marker.name, 65536)
+    before = p.driver.marker(p.servers["hz"])
+    assert re.fullmatch(r"[a-f0-9]{64}", before)
+    assert p.driver.marker(p.servers["hz"]) == before
+    assert p.marker.read_bytes() == p.marker_body and p.marker.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize("fault", ["escape", "dot-segment", "revision", "suffix", "release-link", "releases-link",
+                                  "marker-link", "marker-hardlink", "manifest-revision", "unknown-field", "regular-app"])
+def test_raw_deployment_marker_refuses_unbound_namespaces_and_unsafe_regular_files(tmp_path, monkeypatch, fault):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    if fault in {"escape", "dot-segment", "revision", "suffix"}:
+        p.app.unlink()
+        target = {"escape": str(tmp_path / p.release_name),
+                  "dot-segment": "releases/../releases/" + p.release_name,
+                  "revision": str(p.release.parent / ("3" * 40 + "-" + "2" * 16)),
+                  "suffix": str(p.release.parent / ("1" * 40 + "-" + "3" * 16))}[fault]
+        p.app.symlink_to(target, target_is_directory=True)
+    elif fault in {"release-link", "releases-link"}:
+        path = p.release if fault == "release-link" else p.release.parent
+        moved = path.with_name(path.name + "-moved")
+        path.rename(moved)
+        path.symlink_to(moved, target_is_directory=True)
+    elif fault == "marker-link":
+        moved = p.marker.with_name("other-marker.json")
+        p.marker.rename(moved)
+        p.marker.symlink_to(moved)
+    elif fault == "marker-hardlink":
+        os.link(p.marker, p.install / "other-marker.json")
+    elif fault in {"manifest-revision", "unknown-field"}:
+        value = json.loads(p.marker_body)
+        value["sourceRevision" if fault == "manifest-revision" else "unknown"] = "3" * 40
+        p.marker.write_bytes(p.driver.host.canonical(value))
+    else:
+        p.app.unlink()
+        p.app.mkdir()
+        (p.app / p.marker.name).write_bytes(p.marker_body)
+    with pytest.raises((ValueError, OSError)):
+        p.driver.marker(p.servers["hz"])
+
+
+@pytest.mark.parametrize("fault", ["pointer", "marker", "release"])
+def test_raw_deployment_marker_refuses_identity_changes_during_read(tmp_path, monkeypatch, fault):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    original = p.driver.host.read_regular
+    def raced(path, limit):
+        body = original(path, limit)
+        if fault == "pointer":
+            p.app.unlink()
+            p.app.symlink_to("releases/" + p.release_name, target_is_directory=True)
+        elif fault == "marker":
+            replacement = p.marker.with_name("replacement.json")
+            replacement.write_bytes(body)
+            os.replace(replacement, p.marker)
+        else:
+            p.release.rename(p.release.with_name(p.release.name + "-old"))
+            p.release.mkdir()
+            p.marker.write_bytes(body)
+        return body
+    monkeypatch.setattr(p.driver.host, "read_regular", raced)
+    with pytest.raises((ValueError, OSError)):
+        p.driver.marker(p.servers["hz"])
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_raw_actual_owner_channel_pins_release_before_and_after_private_response(tmp_path, monkeypatch, changed):
+    p = _raw_release_fixture(tmp_path, monkeypatch)
+    driver = p.driver
+    _, package = _raw_boot_package(driver)
+    package["runtimes"]["hz"]["nodeHashes"] = {}
+    @contextmanager
+    def child(command):
+        yield SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO())
+    monkeypatch.setattr(driver.host, "child", child)
+    monkeypatch.setattr(driver.host, "containers", lambda *a: {"sweeper": {"id": "e" * 64}})
+    monkeypatch.setattr(driver.host, "write_bytes", lambda *a: None)
+    monkeypatch.setattr(driver.host, "finish", lambda *a: None)
+    responses = iter(({"ready": True}, {"closed": True}))
+    def read(*a):
+        response = next(responses)
+        if changed and "closed" in response:
+            p.app.unlink()
+            p.app.symlink_to("releases/" + p.release_name, target_is_directory=True)
+        return response
+    monkeypatch.setattr(driver, "frame_read", read)
+    def operation():
+        with driver.owner_channel({"servers": p.servers, "package": package, "deadlineAt": driver.host.Deadline().end_at}, "hz") as ask:
+            assert ask({"op": "close"}) == {"closed": True}
+    if changed:
+        with pytest.raises(driver.OperatorFailure) as refused:
+            operation()
+        assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "deployment-mismatch"}
+    else:
+        operation()
 
 
 def test_raw_driver_cli_diagnostics_never_include_caller_paths_or_exception_details(tmp_path, monkeypatch, capsys):

@@ -22,6 +22,7 @@ import re
 import select
 import shlex
 import signal
+import stat
 import sys
 import time
 import weakref
@@ -660,9 +661,44 @@ def engine_runtime(package, side):
 
 
 def marker(server):
-    body = host.read_regular(host.DEPLOY_MARKER, 64 * 1024)
-    require(decode(body).get("sourceRevision") == server["deploymentRevision"])
-    return digest(body)
+    # Only the deployment's fixed app pointer may be a symlink. Resolve its
+    # exact immutable release first; retain the shared regular-file reader's
+    # canonical-path, no-follow, single-link and stable-identity protections.
+    app = host.DEPLOY_MARKER.parent
+    parent, releases = app.parent, app.parent / "releases"
+    require(parent.resolve(strict=True) == parent and releases.resolve(strict=True) == releases)
+    def identity(value):
+        return [str(getattr(value, key)) for key in ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid",
+                "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns")]
+    namespace = [(path, path.lstat()) for path in (parent, releases)]
+    require(all(stat.S_ISDIR(value.st_mode) for _, value in namespace))
+    link = app.lstat()
+    require(stat.S_ISLNK(link.st_mode) and link.st_nlink == 1)
+    target = os.readlink(app)
+    name = target.removeprefix(str(releases) + "/") if target.startswith("/") else target.removeprefix("releases/")
+    require(re.fullmatch(re.escape(server["deploymentRevision"]) + r"-[a-f0-9]{16}", name))
+    release = releases / name
+    require(target in (str(release), "releases/" + name)
+            and app.resolve(strict=True) == release and release.resolve(strict=True) == release)
+    directory = release.lstat()
+    require(stat.S_ISDIR(directory.st_mode))
+    path = release / host.DEPLOY_MARKER.name
+    before = path.lstat()
+    body = host.read_regular(path, 64 * 1024)
+    value = decode(body)
+    require(type(value) is dict and set(value) == {"schemaVersion", "sourceRevision", "sourceTreeSha256", "fileCount"}
+            and type(value["schemaVersion"]) is int and value["schemaVersion"] == 1
+            and value["sourceRevision"] == server["deploymentRevision"]
+            and type(value["sourceTreeSha256"]) is str and re.fullmatch(r"[a-f0-9]{64}", value["sourceTreeSha256"])
+            and type(value["fileCount"]) is int and value["fileCount"] > 0
+            and name == value["sourceRevision"] + "-" + value["sourceTreeSha256"][:16])
+    require(identity(before) == identity(path.lstat()) and identity(directory) == identity(release.lstat())
+            and identity(link) == identity(app.lstat()) and os.readlink(app) == target
+            and all(identity(saved) == identity(path.lstat()) for path, saved in namespace)
+            and app.resolve(strict=True) == release)
+    return digest(host.canonical({"manifestSha256": digest(body), "manifestIdentity": identity(before),
+        "appIdentity": identity(link), "release": name, "releaseIdentity": identity(directory),
+        "namespaceIdentity": [identity(saved) for _, saved in namespace]}))
 
 
 def engine_argv(container, boot, role):
