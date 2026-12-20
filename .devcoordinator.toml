@@ -2279,10 +2279,16 @@ tier="development"
 requires=["dependencies","fixture-ownership"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","test/polar-compatibility-cache.test.ts"]
 [[test.progressive.check]]
+name="rejected-media-callback"
+tier="development"
+requires=["dependencies","fixture-ownership"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","rejected-media-callback"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+[[test.progressive.check]]
 name="never-started-settlement"
 tier="development"
 requires=["dependencies","workspace"]
-command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","keeps never-started retry accounting attempt-local|caps repeated never-started submissions|only retries diagnosed infrastructure|requires a persisted exact physical stop"]
+command=["/bin/bash","scripts/dev/narrow-check.sh","never-started-settlement"]
 [[test.progressive.check]]
 name="types"
 requires=["workspace"]

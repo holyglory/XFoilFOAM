@@ -25421,8 +25421,13 @@ describe("exact ambiguous RANS maintenance", () => {
     const media: Array<{ id: string; storageKey: string; sha256: string; byteSize: number; mimeType: string }> = [];
     for (const [index, field] of ALL_IMAGE_FIELDS.entries()) {
       const historicalScaleId = randomUUID(), activeScaleId = randomUUID();
-      const vmin = field === "velocity_magnitude" ? 0 : -(index + 1), vmax = index + 2;
-      const policy = field === "velocity_magnitude" ? "sequential_zero" : "diverging_zero";
+      const sequential = ["velocity_magnitude", "turbulent_kinetic_energy", "turbulent_viscosity"].includes(field);
+      const vmax = index + 2, vmin = sequential ? 0 : -vmax;
+      const policy = sequential ? "sequential_zero" : "diverging_zero";
+      // Same one-result extent list as ingestion and the selected-repair lineage verifier.
+      const scaleSignature = (min: number, max: number) => analysisContentHash([{
+        resultId: source.resultId, field, min, max, evidenceSha256: manifest.sha256,
+      }]).slice(0, 24);
       await db.execute(sql`INSERT INTO result_field_extents(result_id,result_attempt_id,airfoil_id,
         simulation_preset_revision_id,field,vmin,vmax,finite_count,evidence_sha256)
         VALUES(${source.resultId}::uuid,${source.id}::uuid,${raw.airfoilId}::uuid,
@@ -25430,12 +25435,12 @@ describe("exact ambiguous RANS maintenance", () => {
       await db.execute(sql`INSERT INTO field_color_scales(id,airfoil_id,simulation_preset_revision_id,field,
         scale_policy,vmin,vmax,evidence_signature,status,version,active)
         VALUES(${historicalScaleId}::uuid,${raw.airfoilId}::uuid,${raw.simulationPresetRevisionId}::uuid,
-          ${field},${policy},${vmin},${vmax},${analysisContentHash({ manifest: manifest.sha256, field, version: 1 })},
+          ${field},${policy},${vmin},${vmax},${scaleSignature(vmin, vmax)},
           'active',1,${index >= 6})`);
       if (index < 6) await db.execute(sql`INSERT INTO field_color_scales(id,airfoil_id,simulation_preset_revision_id,field,
         scale_policy,vmin,vmax,evidence_signature,status,version,active)
         VALUES(${activeScaleId}::uuid,${raw.airfoilId}::uuid,${raw.simulationPresetRevisionId}::uuid,
-          ${field},${policy},${field === "velocity_magnitude" ? 0 : vmin - 1},${vmax + 1},${analysisContentHash({ manifest: manifest.sha256, field, version: 2 })},
+          ${field},${policy},${sequential ? 0 : vmin - 1},${vmax + 1},${scaleSignature(sequential ? 0 : vmin - 1, vmax + 1)},
           'active',2,true)`);
       const id = randomUUID();
       const storageKey = `jobs/${raw.engineJobId}/scaled/${raw.engineCaseSlug}/${field}-instantaneous.png`;
@@ -25892,12 +25897,26 @@ describe("exact ambiguous RANS maintenance", () => {
       const preview = await settle(db, { ...target, mode: "dry-run", verifyBytes });
       expect(preview.proofHash).toMatch(/^[a-f0-9]{64}$/);
       expect(preview).toMatchObject({ mode: "dry-run", outcome: "eligible", changed: false, settledAt: null });
+      expect(preview.proof.fields).toHaveLength(8);
+      expect(preview.proof.fields.filter(({ scale }) => scale.active)).toHaveLength(2);
+      expect(preview.proof.fields.filter(({ scale }) => !scale.active)).toHaveLength(6);
+      for (const { scale, media, extent } of preview.proof.fields) {
+        expect(scale).toMatchObject({ id: media.color_scale_id, field: media.field, version: 1,
+          evidence_signature: expect.stringMatching(/^[a-f0-9]{24}$/) });
+        expect(scale.evidence_signature).toBe(createHash("sha256").update(JSON.stringify([{
+          evidenceSha256: source.manifest.sha256, field: extent.field, max: extent.vmax, min: extent.vmin, resultId: source.resultId,
+        }])).digest("hex").slice(0, 24));
+        expect(media.sha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(media.evidence_sha256).toBe(source.manifest.sha256);
+      }
       expect(JSON.parse(JSON.stringify(preview))).toEqual(preview);
       expect(verifyBytes).toHaveBeenCalledTimes(1);
       expect(verifyBytes.mock.calls[0][0]).toHaveLength(8);
       expect(await source.presentation()).toEqual(presentation);
       expect(await ransRetryOwnershipState(db, source)).toEqual(science);
       await expect(settle(db, { ...target, mode: "apply", verifyBytes })).rejects.toThrow();
+      await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash.slice(0, 24), verifyBytes }))
+        .rejects.toThrow("reviewed dry-run proof hash");
       await expect(settle(db, { ...target, mode: "apply", expectedProofHash: "0".repeat(64), verifyBytes }))
         .rejects.toThrow();
       expect(await source.presentation()).toEqual(presentation);
@@ -25942,6 +25961,9 @@ describe("exact ambiguous RANS maintenance", () => {
       const replay = await settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes });
       expect(replay).toMatchObject({ mode: "apply", outcome: "already-settled", changed: false });
       expect(replay.proofHash).toBe(preview.proofHash);
+      expect(replay.proof).toEqual(preview.proof);
+      await expect(settle(db, { ...target, mode: "apply", expectedProofHash: "0".repeat(64), verifyBytes }))
+        .rejects.toThrow("existing settlement receipt does not match");
       expect(await source.presentation()).toEqual(settled);
       expect(await ransRetryOwnershipState(db, source)).toEqual(science);
       // Settlement has granted no retry or publication authority. Reopening
@@ -26017,6 +26039,7 @@ describe("exact ambiguous RANS maintenance", () => {
         result_media: restoreRows("result_media", original.media,
           ["role", "evidence_sha256", "color_scale_id", "color_scale_version", "scale_vmax", "scale_policy", "sha256", "byte_size"]),
         result_field_extents: restoreRows("result_field_extents", original.extents, ["evidence_sha256"]),
+        field_color_scales: restoreRows("field_color_scales", original.scales, ["evidence_signature"]),
       };
       for (const key of ["repairId", "resultId", "resultAttemptId", "unitId", "jobId"] as const) {
         const wrongTarget = { ...target, [key]: randomUUID() };
@@ -26027,7 +26050,7 @@ describe("exact ambiguous RANS maintenance", () => {
         expect(await ransRetryOwnershipState(db, source), key).toEqual(ownership);
       }
       const mediaId = source.media[0].id;
-      const guards: Array<{ name: string; change: SQL }> = [
+      const guards: Array<{ name: string; change: SQL; refusal?: string }> = [
         { name: "accepted evidence", change: sql`UPDATE result_classifications SET state='accepted',reasons='{}'
           WHERE result_attempt_id=${source.id}::uuid` },
         { name: "provisional evidence", change: sql`UPDATE result_classifications SET state='needs_urans',reasons='{}'
@@ -26080,6 +26103,14 @@ describe("exact ambiguous RANS maintenance", () => {
         { name: "wrong historical scale policy", change: sql`UPDATE result_media SET scale_policy='different-policy'
           WHERE id=${mediaId}::uuid` },
         { name: "unowned historical scale", change: sql`UPDATE result_media SET color_scale_id=NULL WHERE id=${mediaId}::uuid` },
+        ...["a".repeat(23), "a".repeat(25), "A".repeat(24), "g".repeat(24), "a".repeat(63), "a".repeat(65)].map(signature => ({
+          name: `invalid velocity_y scale ID (${signature[0]}, length ${signature.length})`,
+          refusal: "velocity_y: historical color-scale",
+          change: sql`UPDATE field_color_scales SET evidence_signature=${signature} WHERE id=(
+            SELECT color_scale_id FROM result_media WHERE result_attempt_id=${source.id}::uuid AND field='velocity_y')`,
+        })),
+        { name: "scale-sized media digest", refusal: "field extent or media identity",
+          change: sql`UPDATE result_media SET sha256=left(sha256,24) WHERE id=${mediaId}::uuid` },
         { name: "unproven media bytes", change: sql`UPDATE result_media SET sha256=NULL,byte_size=NULL WHERE id=${mediaId}::uuid` },
         { name: "wrong field extent evidence", change: sql`UPDATE result_field_extents SET evidence_sha256=${"f".repeat(64)}
           WHERE result_attempt_id=${source.id}::uuid AND field=(SELECT field FROM result_media WHERE id=${mediaId}::uuid)` },
@@ -26092,9 +26123,9 @@ describe("exact ambiguous RANS maintenance", () => {
         await db.execute(guard.change);
         try {
           const before = await source.presentation(), science = await ransRetryOwnershipState(db, source);
-          await expect(settle(db, { ...target, mode: "dry-run", verifyBytes }), guard.name).rejects.toThrow();
+          await expect(settle(db, { ...target, mode: "dry-run", verifyBytes }), guard.name).rejects.toThrow(guard.refusal);
           await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes }), guard.name)
-            .rejects.toThrow();
+            .rejects.toThrow(guard.refusal);
           expect(await source.presentation(), guard.name).toEqual(before);
           expect(await ransRetryOwnershipState(db, source), guard.name).toEqual(science);
         } finally { await db.execute(restores[table!]); }
@@ -26147,6 +26178,8 @@ describe("exact ambiguous RANS maintenance", () => {
           rows.map((row, i) => i ? row : { ...row, id: randomUUID() }) },
         { name: "wrong measured digest", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) =>
           rows.map((row, i) => i ? row : { ...row, sha256: "f".repeat(64) }) },
+        { name: "scale-sized measured digest", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) =>
+          rows.map((row, i) => i ? row : { ...row, sha256: row.sha256.slice(0, 24) }) },
         { name: "wrong measured size", transform: (rows: Array<{ id: string; sha256: string; byteSize: number }>) =>
           rows.map((row, i) => i ? row : { ...row, byteSize: row.byteSize + 1 }) },
       ];
@@ -26171,17 +26204,31 @@ describe("exact ambiguous RANS maintenance", () => {
       const { target, verifyBytes } = source;
       const preview = await settle(db, { ...target, mode: "dry-run", verifyBytes });
       const before = await source.presentation(), science = await ransRetryOwnershipState(db, source);
-      const historicalScale = before.scales.find((scale: MaintenanceRow) => scale.id === before.media[0].color_scale_id);
+      const historicalScale = preview.proof.fields.find(({ media }) => media.field === "velocity_y")!.scale;
+      expect(historicalScale).toMatchObject({ active: false, evidence_signature: expect.stringMatching(/^[a-f0-9]{24}$/) });
+      const fullSignature = analysisContentHash("isolated concurrent scale revision");
+      // The former full signature remains readable but cannot inherit the prior review.
+      await db.execute(sql`UPDATE field_color_scales SET evidence_signature=${fullSignature} WHERE id=${historicalScale.id}::uuid`);
+      const fullPreview = await settle(db, { ...target, mode: "dry-run", verifyBytes });
+      expect(fullPreview.proofHash).not.toBe(preview.proofHash);
+      expect(fullPreview.proof.fields.find(({ scale }) => scale.id === historicalScale.id)?.scale.evidence_signature).toBe(fullSignature);
+      await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes }))
+        .rejects.toThrow("reviewed identities");
+      await db.execute(sql`UPDATE field_color_scales SET evidence_signature=${historicalScale.evidence_signature}
+        WHERE id=${historicalScale.id}::uuid`);
+      expect(await source.presentation()).toEqual(before);
       let changedDuringRead: MaintenanceRow | undefined;
       await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash,
         verifyBytes: async items => {
           const bytes = await verifyBytes(items);
-          await db.execute(sql`UPDATE field_color_scales SET evidence_signature=${analysisContentHash("isolated concurrent scale revision")}
+          await db.execute(sql`UPDATE field_color_scales SET evidence_signature=${fullSignature.slice(0, 24)}
             WHERE id=${historicalScale.id}::uuid`);
           changedDuringRead = await source.presentation();
           return bytes;
         } })).rejects.toThrow("complete immutable view changed");
       expect(changedDuringRead).toBeDefined();
+      await expect(settle(db, { ...target, mode: "apply", expectedProofHash: preview.proofHash, verifyBytes }))
+        .rejects.toThrow("reviewed identities");
       expect(await source.presentation()).toEqual(changedDuringRead);
       expect(await ransRetryOwnershipState(db, source)).toEqual(science);
       expect((await source.presentation()).callback_receipts).toBeNull();
