@@ -13061,13 +13061,11 @@ describe("bounded progressive numerical recovery", () => {
           promiseId,assignmentSignature:assignment.contentSignature,sequence:1,
           status:{ job_id:child.jobId,state:"cancelled",completed_cases:0,total_cases:angles.length },result:null,stopProof:proof };
         await storeProgressiveRemoteReport(db,{ solverId:envelope.solverId,promiseId,executionId:child.jobId,report });
-        await applyProgressiveRemoteProgress(db,child.jobId);
-        await db.update(simJobs).set({ status:"cancelled",engineState:"cancelled",engineJobId:child.jobId,
-          ingestedAt:new Date(),completedCases:0,totalCases:angles.length }).where(eq(simJobs.id,child.jobId));
-        await acknowledgeProgressiveCfdExecutionStop(db,{ simJobId:child.jobId,proof });
+        expect(await applyProgressiveRemoteProgress(db,child.jobId)).toMatchObject({ kind:"applied",stopped:true,
+          settled:turn===0 ? { retry:angles.length } : { gaps:angles.length,retry:0 } });
         await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${promiseId}::uuid`);
         await db.execute(sql`UPDATE sync_sweep_promises SET status='cancelled' WHERE id=${promiseId}::uuid`);
-        expect(await settleProgressiveCfdExecution(db,child.jobId)).toMatchObject(turn===0 ? { retry:angles.length } : { gaps:angles.length,retry:0 });
+        expect(await settleProgressiveCfdExecution(db,child.jobId)).toMatchObject({ retry:0,gaps:0 });
         await releaseResultClaimsForJob(db,child.jobId,["pending","queued","running","stale","failed"]);
       }
       await db.execute(sql`UPDATE sync_sweep_promise_points SET status='cancelled' WHERE promise_id=${envelope.promiseId}::uuid`);

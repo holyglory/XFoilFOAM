@@ -41,6 +41,7 @@ export interface ExhaustedGroup {
   raw: DiagnosticRow[];
   children: DiagnosticRow[];
   planClaims: DiagnosticRow[];
+  cells: DiagnosticRow[];
 }
 
 /** Reuse the bounded diagnostic snapshot, including every original member and
@@ -104,11 +105,21 @@ export async function readExhaustedGroup(db: DB, parentId: string, reviewed: rea
     WHERE claim.recovery_plan_id IN (${uuidList(planIds)}) ORDER BY claim.attempt_token LIMIT 2561
     ${lock ? sql`FOR SHARE OF claim` : sql``}`) : [];
   requireExhausted(planClaims.length<=2560, "unbounded or foreign recovery claims");
+  const revisions = [...new Set<string>([String(state.context!.scope.revision_id),
+    ...state.recipes.map(row => String(row.execution_revision_id))])];
+  const cells = await db.execute<DiagnosticRow>(sql`SELECT to_jsonb(cell) AS cell,
+      EXISTS (SELECT FROM result_classifications classification WHERE classification.state='accepted'
+        AND (classification.result_id=cell.id OR classification.result_attempt_id=cell.current_result_attempt_id)) AS accepted
+    FROM results cell WHERE cell.airfoil_id=${state.context!.target.airfoil_id}::uuid
+      AND cell.simulation_preset_revision_id IN (${uuidList(revisions)})
+      AND cell.aoa_deg IN (${sql.join(members.map(row => sql`${row.unit.aoa_deg}::double precision`),sql`, `)})
+    ORDER BY cell.id LIMIT 2049 ${lock ? sql`FOR UPDATE OF cell` : sql``}`);
+  requireExhausted(cells.length<=2048, "unbounded canonical cell inventory");
   const children = await db.execute<DiagnosticRow>(sql`SELECT id,parent_job_id FROM sim_jobs
     WHERE parent_job_id IN (${uuidList(state.jobs.map(row => String(row.id)))}) ORDER BY id LIMIT 513
     ${lock ? sql`FOR SHARE` : sql``}`);
   requireExhausted(children.length<=512, "unbounded child ownership");
-  return diagnosticJson({ state,members,candidates,histories,raw,children,planClaims });
+  return diagnosticJson({ state,members,candidates,histories,raw,children,planClaims,cells });
 }
 
 export function exhaustedGroupBlockers(group: ExhaustedGroup, reviewed: ReadonlySet<string>) {
@@ -315,6 +326,8 @@ export async function proveExhaustedGroup(db: DB, group: ExhaustedGroup) {
       candidate.active_seconds<candidate.active_budget_seconds && candidateRow.lease_token===null &&
       candidateRow.lease_owner===null && candidateRow.lease_until===null && position.retry_ready===true &&
       candidate.error==="unstarted submission retry budget exhausted or history incomplete" &&
+      !group.cells.some(row => row.cell.aoa_deg===candidate.aoa_deg &&
+        (row.accepted || ["queued","running"].includes(row.cell.status))) &&
       !position.extension && !position.publication_recovery && !position.reserved && !position.competing_owner &&
       context.scope.angles.includes(candidate.aoa_deg) && same(position.unit.recipe,parent.recipe.recipe) &&
       same(position.unit.recipe,{ ...context.scope.recipes.fast,
