@@ -2,7 +2,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 import { fileURLToPath } from "node:url";
 import { createClient } from "../src/client";
@@ -1349,33 +1350,50 @@ it.each([false, true])("paces only unchanged historical settlement at six hours,
     const overlap = new Promise<void>((resolve) => { releaseOverlap = resolve; });
     let overlapFailure: Error | undefined;
     const overlapTimeout = setTimeout(() => {
-      overlapFailure = new Error("Campaign transactions did not overlap within five seconds");
+      overlapFailure = new Error("Campaign preflight reads did not overlap within five seconds");
       releaseOverlap();
     }, 5_000);
-    let reviewsStarted = 0;
+    const dialect = new PgDialect();
+    const campaignByExecution = new Map(expectedProcessed.map((row) => [String(row.sim_job_id),String(row.campaign_id)]));
+    const reviewCampaigns = new Set<string>();
     const reviewBackends: number[] = [];
+    let writeTransactions = 0;
     const reviewDb = {
-      execute: transaction.execute.bind(transaction),
-      transaction: (run: Parameters<DB["transaction"]>[0], config?: Parameters<DB["transaction"]>[1]) =>
-        transaction.transaction(async (connection) => {
-          if (config?.accessMode !== "read only" && reviewsStarted < 2) {
-            reviewsStarted += 1;
+      execute: async (statement: SQL) => {
+        const query = dialect.sqlToQuery(statement);
+        const campaignId = query.params.length === 1 ? campaignByExecution.get(String(query.params[0])) : undefined;
+        // Invalid envelopes are rejected during preparation, before any write
+        // transaction. Observe each campaign's first real job-scoped SELECT;
+        // projection/whitespace changes must not turn this into a SQL-text mock.
+        if (campaignId && /^\s*SELECT\b/i.test(query.sql) && !reviewCampaigns.has(campaignId)) {
+          reviewCampaigns.add(campaignId);
+          return transaction.transaction(async (connection) => {
             const [backend] = await connection.execute(sql`SELECT pg_backend_pid() AS pid,
               current_setting('search_path') AS search_path,current_schema() AS fixture_schema,
-              pg_my_temp_schema() AS temp_schema`);
-            expect(backend).toMatchObject({ search_path: `${namespace},public`,fixture_schema: namespace,temp_schema: 0 });
+              pg_my_temp_schema() AS temp_schema,current_setting('transaction_read_only') AS read_only`);
+            expect(backend).toMatchObject({ search_path: `${namespace},public`,fixture_schema: namespace,temp_schema: 0,read_only: "on" });
             reviewBackends.push(Number(backend.pid));
-            // Hold both real transactions open before either rejected proof.
+            // Hold both real reads open before either rejected proof.
             // One shared fixture connection cannot satisfy this rendezvous.
             if (reviewBackends.length === 2) {
+              const [live] = await connection.execute(sql`SELECT count(*)::int AS count FROM pg_stat_activity
+                WHERE pid IN (${reviewBackends[0]},${reviewBackends[1]})
+                  AND datname=current_database() AND xact_start IS NOT NULL`);
+              expect(live.count).toBe(2);
               clearTimeout(overlapTimeout);
               releaseOverlap();
             }
             await overlap;
             if (overlapFailure) throw overlapFailure;
-          }
-          return run(connection);
-        }, config),
+            return connection.execute(statement);
+          }, { accessMode: "read only" });
+        }
+        return transaction.execute(statement);
+      },
+      transaction: (run: Parameters<DB["transaction"]>[0], config?: Parameters<DB["transaction"]>[1]) => {
+        if (config?.accessMode !== "read only") writeTransactions += 1;
+        return transaction.transaction(run, config);
+      },
     } as unknown as DB;
     let result: Awaited<ReturnType<typeof reconcileProgressiveRemoteProgress>>;
     try {
@@ -1386,6 +1404,8 @@ it.each([false, true])("paces only unchanged historical settlement at six hours,
       releaseOverlap();
     }
     expect(new Set(reviewBackends).size).toBe(2);
+    expect(reviewCampaigns).toEqual(new Set(expectedProcessed.map((row) => String(row.campaign_id))));
+    expect(writeTransactions).toBe(0);
     expect(result).toMatchObject({ applied: 0,indexed: 0,stopped: 0,settled: 0,historicalSettled: 0,waiting: 0 });
     expect([...result.errors].sort((left, right) => left.executionId.localeCompare(right.executionId)))
       .toEqual(expectedProcessed.map((row) => ({ executionId: String(row.sim_job_id),
