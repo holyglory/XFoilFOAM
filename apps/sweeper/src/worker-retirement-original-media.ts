@@ -140,10 +140,11 @@ export async function prepareWorkerRetirementOriginalMedia(
     points?: Point[];
     prior?: OriginalMediaCustodyReceipt[];
     transfer?: { mediaRoot: string };
+    allowSmallPngWaves?: boolean;
     signal: AbortSignal;
   },
 ): Promise<WorkerRetirementOriginalMedia[]> {
-  const { rows, files, points, prior, transfer, signal } = input;
+  const { rows, files, points, prior, transfer, allowSmallPngWaves, signal } = input;
   if (
     !rows.length ||
     rows.length > 256 ||
@@ -209,7 +210,7 @@ export async function prepareWorkerRetirementOriginalMedia(
     put: () => putWorkerOriginalMediaCustody(db, transfer!.mediaRoot, job, source.mediaId),
     verify: (receipt: OriginalMediaCustodyReceipt, requestSignal: AbortSignal) =>
       verifyWorkerOriginalMediaCustody(db, receipt, requestSignal),
-  })), { prior, transfer: Boolean(transfer), signal });
+  })), { prior, transfer: Boolean(transfer), allowSmallPngWaves, signal });
 }
 
 export type WorkerRetirementMediaSource = {
@@ -319,11 +320,13 @@ export async function prepareWorkerRetirementMediaSources(
   const missing = collected?.flatMap((wave) =>
     wave.filter(({ value }) => !value).map(({ item }) => item),
   );
+  // Legacy dual-media preparation may contain selected v8 renditions and
+  // native replay entries; apply the existing small-PNG gate to every missing
+  // transfer candidate before widening the bounded file/byte budget.
   const smallPngFastPath = Boolean(
     collected &&
       missing?.every(
         (item) =>
-          item.kind === "native" &&
           item.source.mimeType === "image/png" &&
           item.source.byteSize <= smallPngBytes,
       ),
