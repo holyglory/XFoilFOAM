@@ -17,6 +17,7 @@ import {
   ensurePrecalcObligations,
   forceHistory,
   laneTick,
+  materializeCampaignLaunch,
   mediums,
   meshProfiles,
   onResultIngested,
@@ -119,11 +120,11 @@ let uransPrecalcMeshProfileId = "";
 function planBody(overrides: Record<string, unknown> = {}) {
   return {
     mediumId,
-    ambients: [[288.15, 101325]],
+    ambients: [[288.15, 101325] as [number, number]],
     speedsMps: [BASE_SPEED_MPS],
     chordsM: [PRIMARY_CHORD_M, SECONDARY_CHORD_M],
     spanM: 1,
-    areaMode: "derived",
+    areaMode: "derived" as const,
     excludedConditions: [],
     baseSweep: { fromDeg: -2, toDeg: 2, stepDeg: 1, listDeg: null },
     objectives: {
@@ -289,6 +290,13 @@ afterAll(async () => {
 describe("campaign launch (§5)", () => {
   let campaignId = "";
   let conditionIds: string[] = [];
+  let activatedAt = "";
+  const schedulingPolicy = (id: string) => db.execute(sql`
+    SELECT passes.policy, passes.activated_at::text AS activated_at, priority.policy AS speed
+    FROM campaign_fast_pass_policies passes
+    JOIN campaign_progressive_execution_policies priority USING (campaign_id)
+    WHERE passes.campaign_id = ${id}::uuid
+  `);
 
   it("launches, materializes conditions/points/lanes, and bridges legacy bcId", async () => {
     const res = await app.inject({
@@ -300,6 +308,8 @@ describe("campaign launch (§5)", () => {
         idempotencyKey: `${PREFIX}-key-1`,
         airfoilIds: [asymId, symId],
         plan: planBody(),
+        // A caller cannot turn off the ordinary launch policy.
+        launchMode: "legacy-progressive-fixture",
       },
     });
     expect(res.statusCode).toBe(201);
@@ -307,6 +317,11 @@ describe("campaign launch (§5)", () => {
     campaignId = body.campaign.id;
     cleanupCampaignIds.push(campaignId);
     expect(body.replayed).toBe(false);
+    const [policy] = await schedulingPolicy(campaignId);
+    expect(policy).toMatchObject({
+      policy: "steady-fast-passes-v1", speed: "subsonic-through-precise-v1", activated_at: expect.any(String),
+    });
+    activatedAt = String(policy.activated_at);
     expect(body.conditionCount).toBe(2);
     // 5 angles × 2 airfoils × 2 conditions = 20 obligated points.
     expect(body.totals.requested).toBe(20);
@@ -403,11 +418,29 @@ describe("campaign launch (§5)", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().replayed).toBe(true);
     expect(res.json().campaign.id).toBe(campaignId);
+    expect(await schedulingPolicy(campaignId)).toEqual([{
+      policy: "steady-fast-passes-v1", speed: "subsonic-through-precise-v1", activated_at: activatedAt,
+    }]);
     const rows = await db
       .select({ id: simCampaigns.id })
       .from(simCampaigns)
       .where(eq(simCampaigns.idempotencyKey, `${PREFIX}-key-1`));
     expect(rows.length).toBe(1);
+  });
+
+  it("replays an older campaign through the current launch API without adopting it", async () => {
+    const payload = {
+      name: `${PREFIX} pre-policy`, priority: 5, idempotencyKey: `${PREFIX}-legacy-launch`,
+      airfoilIds: [asymId], plan: planBody(),
+    };
+    const old = await materializeCampaignLaunch(db, payload, "legacy-progressive-fixture");
+    cleanupCampaignIds.push(old.campaign.id);
+    const response = await app.inject({ method: "POST", url: "/api/admin/campaigns", payload });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ replayed: true, campaign: { id: old.campaign.id } });
+    expect(await db.execute(sql`SELECT campaign_id FROM campaign_fast_pass_policies WHERE campaign_id = ${old.campaign.id}
+      UNION ALL SELECT campaign_id FROM campaign_progressive_execution_policies WHERE campaign_id = ${old.campaign.id}`))
+      .toHaveLength(0);
   });
 
   it("reuses physics-hash revisions across campaigns (no duplicate presets)", async () => {
