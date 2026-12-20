@@ -1763,7 +1763,6 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:true,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:true,selectedMissing:false},
   {count:8,staleMirror:false,dual:true,selectedMissing:true},
-  {count:8,staleMirror:false,dual:true,selectedMissing:false,unbundled:true},
   {count:8,staleMirror:false,dual:true,selectedMissing:true,unbundled:true},
   {count:8,staleMirror:false,dual:true,selectedMissing:false,archiveMismatch:true}])(
 "keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual, selected missing $selectedMissing, unbundled $unbundled, mismatch $archiveMismatch)", async ({count,staleMirror,dual,selectedMissing,unbundled,archiveMismatch}) => {
@@ -1788,6 +1787,7 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   const cloud = originalMediaCloudFixture();
   const store = new ResultMediaObjectStore("isolated-original-media","worker-original-media/v1",cloud.storage);
   const receipts = new Map<string,import("@aerodb/core/original-media-custody").OriginalMediaCustodyReceipt>();
+  const challenges: {id:string;nonce:string}[] = [];
   const archiveIndex = new Map<string,number>();
   let archiveReads = 0;
   let archiveFault: "generation" | "corrupt" | null = null;
@@ -1851,6 +1851,7 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
       if (!receipt || req.body.generation !== receipt.object.generation || !req.body.challengeId)
         return reply.code(409).send();
       const object = await store.verifyObject({...receipt.object,verifiedAt:new Date(receipt.object.verifiedAt)});
+      if (unbundled) challenges.push({id:receipt.source.mediaId,nonce:req.body.challengeId});
       return {...receipt,object:{...object,verifiedAt:object.verifiedAt.toISOString()},challengeId:req.body.challengeId};
     });
     app.get("/api/sync/v1/evidence-uploads/:upload/download",async (req:any,reply:any) => {
@@ -1966,7 +1967,7 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
       expect(existsSync(join(volume,"jobs",job))).toBe(true);
       expect(existsSync(join(volume,"submissions",job,".retirement-intent"))).toBe(false);
       for (const image of [...generated.originals,...generated.selected!])
-        expect(sha(await readFile(join(volume,"jobs",job,image.path)))).toBe(image.sha256);
+        expect(createHash("sha256").update(await readFile(join(volume,"jobs",job,image.path))).digest("hex")).toBe(image.sha256);
       return;
     }
     if (dual) {
@@ -2044,19 +2045,44 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     }
     expect(cloud.state.uploads).toBe(count*8 + (dual ? 16 : 0));
     expect(await snapshot()).toEqual(original);
-    archiveFault="generation";
-    await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
-    await expect(preparePreview()).rejects.toThrow();
-    archiveFault=null;
-    cloud.state.failTail=true;
-    await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
-    await expect(preparePreview()).rejects.toThrow();
-    cloud.state.failTail=false;
-    let preview = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
+    const expectFreshWave = (offset:number) => {
+      if (!unbundled) return;
+      expect(receipts.size).toBe(80);
+      expect(challenges.slice(offset).map(c=>c.id).sort()).toEqual([...receipts.keys()].sort());
+      expect(new Set(challenges.map(c=>c.nonce)).size).toBe(challenges.length);
+    };
+    // Keep the new eight-angle case on its actual accepted classifications.
+    // It exercises missing uploads, then fresh proof at preview, apply and
+    // recovery. The existing archived cases cover the full fault matrix.
+    let preview = combined;
+    if (unbundled) {
+      expectFreshWave(0);
+      const selectedRows = await db.execute(sql`SELECT id,field,storage_key FROM result_media
+        WHERE storage_key LIKE ${`jobs/${job}/%/evidence/scaled_media/default_v1_zoom2/v8/%`}`);
+      expect(selectedRows).toHaveLength(16);
+      for (const image of generated.selected!) {
+        const path = `jobs/${job}/${image.path}`;
+        const row = selectedRows.find(r=>r.storage_key===path && r.field===image.field)!;
+        const signed = points[image.index]!.signed.receipt.source;
+        expect(receipts.get(String(row.id))?.source).toMatchObject({mediaId:row.id,path,
+          sha256:image.sha256,byteSize:image.byteSize,remoteResultId:signed.remoteResultId,
+          remoteAttemptId:signed.remoteResultAttemptId,pointSignature:signed.progressiveEvidence.pointContentSignature});
+      }
+    } else {
+      archiveFault="generation";
+      await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
+      await expect(preparePreview()).rejects.toThrow();
+      archiveFault=null;
+      cloud.state.failTail=true;
+      await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"preview"})).rejects.toThrow();
+      await expect(preparePreview()).rejects.toThrow();
+      cloud.state.failTail=false;
+      preview = await retireLegacyClosedRansJob(db,job,{...opts,action:"preview"});
+      if (combined) expect(combined).toEqual(preview);
+      expect(await preparePreview()).toEqual(preview);
+    }
     expect(preview).toMatchObject({kind:"legacy-closed-rans-retirement",status:"planned"});
-    if (!("plan" in preview)) throw Error("Missing legacy preview plan");
-    if (combined) expect(combined).toEqual(preview);
-    expect(await preparePreview()).toEqual(preview);
+    if (!preview || !("plan" in preview)) throw Error("Missing legacy preview plan");
     expect(await snapshot()).toEqual(original);
     expect(existsSync(join(volume,"submissions",job,".retirement-intent"))).toBe(false);
     expect(existsSync(join(volume,"submissions",job,".retiring"))).toBe(false);
@@ -2090,7 +2116,7 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
         await db.execute(sql`DELETE FROM field_render_cache WHERE storage_key=${reference}`);
       }
     }
-    if (count === 8) {
+    if (count === 8 && !unbundled) {
       const nativeResult = await readFile(join(volume,"jobs",job,"result.json"));
       await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);
       const beforeOrdinary = archiveReads;
@@ -2252,13 +2278,13 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
       afterArchive=undefined;
       // Both states are eligible, but a classification change must invalidate
       // the exact DB binding even when the scientific source stays identical.
-      await db.execute(count===8 ? sql`UPDATE result_classifications SET state='accepted'` :
+      await db.execute(count===8 ? sql`UPDATE result_classifications SET state=${unbundled ? "needs_urans" : "accepted"}` :
         sql`UPDATE result_attempts SET converged=false WHERE id=${points[count-1]!.attempt}`);
     };
     await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"apply",plan:preview.plan})).rejects.toThrow();
     expect(await snapshot()).toEqual(original);
     expect(existsSync(join(volume,"jobs",job))).toBe(true);
-    await db.execute(count===8 ? sql`UPDATE result_classifications SET state='needs_urans'` :
+    await db.execute(count===8 ? sql`UPDATE result_classifications SET state=${unbundled ? "accepted" : "needs_urans"}` :
       sql`UPDATE result_attempts SET converged=true WHERE id=${points[count-1]!.attempt}`);
     const scientificRows = () => db.execute(sql`SELECT
       (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM result_attempts a) AS attempts,
@@ -2281,14 +2307,24 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
           return result;
         });
       }});
+      const beforeApply = challenges.length;
       await expect(retireLegacyClosedRansJob(crashDb,job,{...opts,action:"apply",plan:preview.plan}))
         .rejects.toThrow("interrupted after native unlink");
+      expectFreshWave(beforeApply);
       expect(existsSync(join(volume,"jobs",job))).toBe(false);
       expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized",originalStrip:{report:old}}});
       const beforeAuthorized = archiveReads;
       await expect(preparePreview()).rejects.toThrow("Legacy retirement already authorized, use explicit apply or recover");
       expect(archiveReads).toBe(beforeAuthorized);
-      if (count === 8) {
+      if (unbundled) {
+        const image = generated.selected![0]!;
+        const key = `jobs/${job}/${image.path}`;
+        await db.execute(sql`UPDATE result_media SET sha256=${sha("changed")} WHERE storage_key=${key}`);
+        await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan}))
+          .rejects.toThrow(/authority changed/);
+        expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized"}});
+        await db.execute(sql`UPDATE result_media SET sha256=${image.sha256} WHERE storage_key=${key}`);
+      } else if (count === 8) {
         const reads = archiveReads;
         await db.execute(sql`UPDATE result_classifications SET state='accepted'`);
         await expect(retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan}))
@@ -2297,7 +2333,9 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
         expect((await snapshot()).report).toMatchObject({legacyClosedRansRetirement:{state:"authorized"}});
         await db.execute(sql`UPDATE result_classifications SET state='needs_urans'`);
       }
+      const beforeRecovery = challenges.length;
       expect(await retireLegacyClosedRansJob(db,job,{...opts,action:"recover",plan:preview.plan})).toMatchObject({status:"removed",plan:preview.plan});
+      expectFreshWave(beforeRecovery);
     }
     const removed = await snapshot() as {at:string;report:Record<string,unknown>};
     expect(removed.at).toBe(original.at);

@@ -6988,6 +6988,7 @@ def test_worker_retirement_explicit_legacy_rans_uses_actual_inventory_and_keeps_
 
 def _legacy_unbundled_selected_packet(state):
     from copy import deepcopy
+    from datetime import datetime, timezone
     import base64
     import hashlib
     import google_crc32c
@@ -7009,6 +7010,7 @@ def _legacy_unbundled_selected_packet(state):
             crc32c=base64.b64encode(google_crc32c.Checksum(raw).digest()).decode())
         row["challengeId"] = f"00000000-0000-4000-8000-{10000+index:012d}"
         row["readback"] = {**deepcopy(row["receipt"]), "challengeId": row["challengeId"]}
+        row["readback"]["object"]["verifiedAt"] = datetime.now(timezone.utc).isoformat()
         state.refresh_source(row)
         selected.append(row)
         proof = next(p for p in packet["manifests"] if path.startswith(p["directory"] + "/"))
