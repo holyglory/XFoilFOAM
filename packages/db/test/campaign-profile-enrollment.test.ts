@@ -20161,6 +20161,230 @@ describe("subsonic through precise priority", () => {
     return lease;
   }
 
+  describe("steady FAST pass planner", () => {
+    async function adoptPasses(fixture: Awaited<ReturnType<typeof scope>>) {
+      const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
+      await db.execute(sql`INSERT INTO campaign_fast_pass_policies(campaign_id, policy, activated_at)
+        VALUES (${fixture.campaignId}::uuid, 'steady-fast-passes-v1', clock_timestamp())`);
+      const refresh = async () => {
+        for (let turn = 0; turn < 4; turn++) {
+          if (await refreshFastPassTargets(db, fixture.epochId) === 0) return;
+        }
+        throw new Error("Unchanged FAST test scope did not become idle");
+      };
+      const ready = () => db.execute(sql`
+        SELECT unit.id, unit.aoa_deg, unit.purpose, unit.active_budget_seconds, pass.credited, pass.high
+        FROM progressive_fast_pass_targets pass JOIN progressive_cfd_units unit
+          ON unit.work_id = pass.work_id AND unit.id = ANY(pass.ready_ids)
+        WHERE pass.campaign_id = ${fixture.campaignId}::uuid AND NOT pass.dirty
+        ORDER BY unit.ordinal
+      `);
+      return { refresh, ready };
+    }
+
+    it("chooses interior thirds in degrees and exhausts sparse, uneven and failed grids", async () => {
+      const { initialEvenFastAnchors, nextFastPassAngle } = await import("../src/progressive-fast-pass-planner");
+      const grid = Array.from({ length: 26 }, (_, i) => i - 5);
+      const initial = initialEvenFastAnchors(grid).angles;
+      expect(initial).toEqual([0, 7]);
+      expect(nextFastPassAngle(grid, initial, new Set(initial))).toBe(15);
+      expect(nextFastPassAngle(grid, [-5, 20], new Set([-5, 20]))).toBe(7);
+      expect(nextFastPassAngle(grid, [5, 6], new Set([5, 6]))).toBe(15);
+      expect(nextFastPassAngle(grid, initial, new Set([0, 7, 15]))).toBe(13);
+      expect(nextFastPassAngle(grid, [-4, 6, 19], new Set([-4, 6, 19]))).toBe(12);
+      expect(initialEvenFastAnchors([3]).angles).toEqual([3]);
+      expect(initialEvenFastAnchors([-1, 1]).angles).toEqual([-1, 1]);
+      for (const angles of [grid, [-5, -4.5, 0.125, 0.25, 16, 17, 18, 19.75], [0], [1, 3]]) {
+        const picked = initialEvenFastAnchors(angles).angles;
+        const seen = new Set(picked);
+        while (picked.length < angles.length) {
+          const angle = nextFastPassAngle(angles, picked, seen);
+          expect(angle).not.toBeNull();
+          expect(angles).toContain(angle);
+          expect(seen.has(angle!)).toBe(false);
+          picked.push(angle!);
+          seen.add(angle!);
+        }
+        expect(nextFastPassAngle(angles, picked, seen)).toBeNull();
+        expect([...picked].sort((a, b) => a - b)).toEqual(angles);
+      }
+    });
+
+    it("initializes only low interior anchors, retains failed work and replaces held slots without replay", async () => {
+      const fixture = await scope(true, Array.from({ length: 26 }, (_, i) => i - 5));
+      const { refresh, ready } = await adoptPasses(fixture);
+      const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
+      await db.transaction(async tx => {
+        await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id = ${fixture.campaignId}::uuid FOR UPDATE`);
+        expect(await refreshFastPassTargets(db, fixture.epochId)).toBe(0);
+      });
+      expect(await refreshFastPassTargets(db, randomUUID())).toBe(0);
+      await refresh();
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(2);
+      await refresh();
+      const anchors = await ready();
+      expect(anchors.map(row => row.aoa_deg)).toEqual([0, 7]);
+      for (const row of anchors) expect(row).toMatchObject({
+        credited: 0, high: false, purpose: "initial", active_budget_seconds: 900,
+      });
+      const lease = (await claimCfd())!;
+      expect(anchors.map(row => row.id)).toContain(lease.id);
+      const failed = await finish(lease, false, true);
+      expect(failed.settlement).toMatchObject({ retry: 1 });
+      const [prior] = await db.execute(sql`SELECT * FROM progressive_cfd_units WHERE id = ${lease.id}::uuid`);
+      const sibling = anchors.find(row => row.id !== lease.id)!;
+      await db.execute(sql`UPDATE progressive_cfd_units SET retry_after = clock_timestamp() + interval '1 hour'
+        WHERE id = ${sibling.id}::uuid`);
+      await refresh();
+      const replacements = await ready();
+      expect(replacements).toHaveLength(2);
+      for (const row of replacements) {
+        expect(row).toMatchObject({ purpose: "adaptive", credited: 0, high: false, active_budget_seconds: 900 });
+        expect([0, 7]).not.toContain(row.aoa_deg);
+      }
+      expect(await db.execute(sql`SELECT * FROM progressive_cfd_units WHERE id = ${lease.id}::uuid`)).toEqual([prior]);
+      expect(await db.execute(sql`SELECT recipe FROM progressive_cfd_units WHERE work_id = ${lease.workId}::uuid
+        AND purpose = 'adaptive'`)).toEqual([{ recipe: prior.recipe }, { recipe: prior.recipe }]);
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(0);
+    }, 120_000);
+
+    it("preserves legacy anchors and fills the vacancy beside an actual held URANS recovery", async () => {
+      const fixture = await scope(true, [-5, 0, 7, 15, 20]);
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(6);
+      const lease = (await claimCfd())!;
+      const initial = () => db.execute(sql`SELECT id, aoa_deg, ordinal, recipe FROM progressive_cfd_units
+        WHERE work_id = ${lease.workId}::uuid AND purpose = 'initial' ORDER BY ordinal`);
+      const before = await initial();
+      const source = await cfdEvidenceFixture(undefined, 2, [], [lease.alpha], false,
+        { campaignId: fixture.campaignId, leases: [lease] });
+      const evidence = await source.save(25, "rans", lease.alpha, { failure_disposition: "hard_solver" });
+      await source.record([evidence]);
+      await acknowledgeProgressiveCfdExecutionStop(db, {
+        simJobId: source.composed.jobId, proof: executionStopProof(source.engineJobId),
+      });
+      await db.update(simJobs).set({ status: "done", engineState: "completed", ingestedAt: new Date(), completedCases: 1 })
+        .where(eq(simJobs.id, source.composed.jobId));
+      expect(await recordProgressiveCfdRecoveryPlans(db, source.composed.jobId)).toBe(1);
+      expect(await settleProgressiveCfdExecution(db, source.composed.jobId)).toMatchObject({ retry: 1 });
+      const recovery = () => db.execute(sql`SELECT * FROM progressive_cfd_recovery_plans WHERE unit_id = ${lease.id}::uuid`);
+      const originalPlan = await recovery();
+      expect(originalPlan).toMatchObject([{ recipe: { selection: { solver: "rhoPimpleFoam" } } }]);
+      const { refresh, ready } = await adoptPasses(fixture);
+      await refresh();
+      const candidates = await ready();
+      expect(candidates.map(row => row.purpose)).toEqual(["initial", "adaptive"]);
+      expect(candidates.every(row => row.id !== lease.id && !row.high && row.credited === 0)).toBe(true);
+      expect(await recovery()).toEqual(originalPlan);
+      expect(await initial()).toEqual(before);
+    }, 120_000);
+
+    it("releases only the due, bounded no-start retry on an otherwise exhausted grid", async () => {
+      const fixture = await scope(true);
+      const { refresh, ready } = await adoptPasses(fixture);
+      await refresh();
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(1);
+      await refresh();
+      const lease = (await claimCfd())!;
+      const expire = () => db.execute(sql`UPDATE progressive_cfd_units
+        SET lease_until = clock_timestamp() - interval '1 second' WHERE id = ${lease.id}::uuid`);
+      await expire();
+      expect(await recoverUnboundProgressiveCfdLeases(db)).toEqual({ retried: 1, gaps: 0 });
+      await db.execute(sql`UPDATE progressive_cfd_units SET retry_after = clock_timestamp() + interval '1 hour'
+        WHERE id = ${lease.id}::uuid`);
+      await refresh();
+      expect(await ready()).toHaveLength(0);
+      await db.execute(sql`UPDATE progressive_cfd_units SET retry_after = NULL WHERE id = ${lease.id}::uuid`);
+      await refresh();
+      expect(await ready()).toMatchObject([{ id: lease.id, credited: 0 }]);
+      const retry = (await claimCfd())!;
+      expect(retry.id).toBe(lease.id);
+      expect(retry.token).not.toBe(lease.token);
+      await expire();
+      expect(await recoverUnboundProgressiveCfdLeases(db)).toEqual({ retried: 0, gaps: 1 });
+      await refresh();
+      expect(await ready()).toHaveLength(0);
+      expect(await claimCfd()).toBeNull();
+    }, 120_000);
+
+    it("keeps the third turn behind two accepted stopped FAST points and exhausts a gap without spinning", async () => {
+      const fixture = await scope(true, [-5, 0, 7, 15, 20]);
+      const { refresh, ready } = await adoptPasses(fixture);
+      await refresh();
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(2);
+      await refresh();
+      const first = (await claimCfd())!;
+      await refresh();
+      expect((await ready()).map(row => row.aoa_deg)).toEqual([first.alpha === 0 ? 7 : 0]);
+      const second = (await claimCfd())!;
+      await refresh();
+      expect(await ready()).toHaveLength(0);
+      expect((await finish(first, true)).settlement).toMatchObject({ complete: 1 });
+      await refresh();
+      expect(await ready()).toHaveLength(0);
+      expect((await finish(second, true)).settlement).toMatchObject({ complete: 1 });
+      await refresh();
+      expect(await ready()).toMatchObject([{ aoa_deg: 15, credited: 2, high: false }]);
+      for (let n = 0; n < 3; n++) {
+        const [candidate] = await ready();
+        expect(candidate).toMatchObject({ purpose: "adaptive", credited: 2, high: false });
+        await db.execute(sql`UPDATE progressive_cfd_units SET state = 'gap', error = 'exhausted test position'
+          WHERE id = ${candidate.id}::uuid AND state = 'pending'`);
+        await refresh();
+      }
+      expect(await ready()).toHaveLength(0);
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(0);
+      expect(await db.execute(sql`SELECT credited, required, dirty FROM progressive_fast_pass_targets
+        WHERE work_id = ${first.workId}::uuid`)).toEqual([{ credited: 2, required: 5, dirty: false }]);
+      expect(await db.execute(sql`SELECT aoa_deg FROM progressive_cfd_units
+        WHERE work_id = ${first.workId}::uuid ORDER BY aoa_deg`))
+        .toEqual([-5, 0, 7, 15, 20].map(aoa_deg => ({ aoa_deg })));
+    }, 120_000);
+
+    it("finishes a single low FAST and precise point before Mach one and preserves a live high lease on expansion", async () => {
+      const fixture = await scope(true);
+      const { refresh, ready } = await adoptPasses(fixture);
+      await refresh();
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(1);
+      await refresh();
+      const low = (await claimCfd())!;
+      expect(low.stage).toBe(2);
+      expect(low.physical.derived.mach).toBeCloseTo(0.5);
+      expect((await finish(low, true)).settlement).toMatchObject({ complete: 1 });
+      await refresh();
+      await advanceProgressiveCfdStages(db);
+      await refresh();
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(1);
+      const preciseLow = (await claimCfd())!;
+      expect(preciseLow).toMatchObject({ stage: 3, targetId: low.targetId });
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(0);
+      expect((await finish(preciseLow, true)).settlement).toMatchObject({ complete: 1 });
+      await advanceProgressiveCfdStages(db);
+      await refresh();
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(1);
+      await refresh();
+      expect(await ready()).toMatchObject([{ high: true, aoa_deg: 0 }]);
+      const high = (await claimCfd())!;
+      expect(high.stage).toBe(2);
+      expect(high.physical.derived.mach).toBe(1);
+      const leased = () => db.execute(sql`SELECT unit.*, attempt.* FROM progressive_cfd_units unit
+        JOIN progressive_cfd_attempts attempt ON attempt.token = unit.lease_token
+        WHERE unit.id = ${high.id}::uuid AND unit.lease_token = ${high.token}::uuid`);
+      const before = await leased();
+      expect(before).toHaveLength(1);
+      const expansion = await materializeProgressiveCampaignScope(
+        db, fixture.campaignId, undefined, "new-target-before-high-pass",
+      );
+      expect(expansion!.id).not.toBe(fixture.generationId);
+      await refresh();
+      expect(await db.execute(sql`SELECT credited, dirty FROM progressive_fast_pass_targets
+        WHERE generation_id = ${expansion!.id}::uuid AND NOT high`))
+        .toEqual([{ credited: 0, dirty: false }]);
+      expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(0);
+      expect(await claimCfd()).toBeNull();
+      expect(await leased()).toEqual(before);
+    }, 120_000);
+  });
+
   it("prioritizes untouched initial fast anchors ahead of an eligible low precise claim", async () => {
     const fixture = await scope(true, [-2, 0, 2], 1);
     expect(await initializeProgressiveCfdWork(db)).toBeGreaterThanOrEqual(4);
