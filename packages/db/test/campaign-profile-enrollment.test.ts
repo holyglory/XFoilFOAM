@@ -6667,7 +6667,11 @@ describe("progressive CPU admission", () => {
   // This journey also clones the hub and worker databases and starts the
   // registered HTTP service to verify a genuine rejection and expiry fence.
   // Its case lease must outlast the test; promise expiry is forced below.
-  it("progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop", async () => {
+  it("progressive remote dispatch pins one exact request and holds CPU through promise expiry until physical stop", isolatedCfdCase(async () => {
+    const started = performance.now();
+    const milestone = (through: string) => console.info("remote dispatch fixture", {
+      through, elapsedMs: Math.round(performance.now() - started),
+    });
     await ready(async () => {
       const leases = await claimProgressiveCfdBatch(db, {
         owner: "remote-dispatch-fixture",
@@ -6798,6 +6802,7 @@ describe("progressive CPU admission", () => {
           }),
         ).rejects.toBe(forecastRollback);
         await verifyExpiredProgressiveIntake(db, bound.envelope);
+        milestone("expired intake");
         const report: ProgressiveRemoteReport = {
           version: 1,
           solverId,
@@ -6892,6 +6897,7 @@ describe("progressive CPU admission", () => {
           running,
           client.sql,
         );
+        milestone("remote evidence");
         const terminal = {
           ...running,
           sequence: 3,
@@ -6980,6 +6986,7 @@ describe("progressive CPU admission", () => {
           "success",
           true,
         );
+        milestone("worker replay");
         await verifyProgressiveWorkerJobMirror(
           db,
           bound.envelope,
@@ -6991,6 +6998,7 @@ describe("progressive CPU admission", () => {
           running,
           terminal,
         ]);
+        milestone("report delivery");
         expect(await bindProgressiveRemoteDispatch(db, assignment)).toEqual({
           ...bound,
           replayed: true,
@@ -7089,6 +7097,7 @@ describe("progressive CPU admission", () => {
           stopped: true,
         });
         await verifyProgressiveRemoteReportInventory(db, terminal);
+        milestone("report inventory");
         const [projected] = await db.execute(sql`SELECT job.status,
           (SELECT count(*)::integer FROM progressive_remote_progress_receipts receipt WHERE receipt.sim_job_id = job.id) AS receipts,
           (SELECT count(*)::integer FROM result_attempts attempt WHERE attempt.sim_job_id = job.id) AS evidence,
@@ -7127,7 +7136,7 @@ describe("progressive CPU admission", () => {
         );
       }
     });
-  }, remoteDispatchJourneyTimeoutMs);
+  }), remoteDispatchJourneyTimeoutMs);
 
   it("does not reserve remote CPU for an unstarted dispatch after its case lease expires", async () => {
     await ready(async () => {
@@ -8586,7 +8595,8 @@ describe("progressive submission recovery", () => {
 describe("progressive execution stop and settlement", () => {
   it.each(["2", "4", "invalid", undefined])(
     "keeps the v1 precise march at one lane and four default ranks under legacy concurrency %s",
-    async (concurrency) => {
+    cfdDbCase,
+    isolatedCfdCase(async (concurrency: string | undefined) => {
       const laneKey = "SWEEPER_PROGRESSIVE_PRECISE_CASE_CONCURRENCY";
       const rankKey = "SWEEPER_PROGRESSIVE_PRECISE_SOLVER_PROCESSES";
       const oldLane = process.env[laneKey];
@@ -8615,10 +8625,10 @@ describe("progressive execution stop and settlement", () => {
         if (oldRanks === undefined) delete process.env[rankKey];
         else process.env[rankKey] = oldRanks;
       }
-    },
+    }),
   );
 
-  it("admits one exact saved-case FAST continuation and binds it to a new attempt", async () => {
+  it("admits one exact saved-case FAST continuation and binds it to a new attempt", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture(2, false, [0]);
     const lease = fixture.leases[0];
     const resultAttemptId = await fixture.save(900, "urans", lease.alpha, {
@@ -8673,7 +8683,7 @@ describe("progressive execution stop and settlement", () => {
     ).toEqual([
       { state: "claimed", claim_attempt_token: claimed!.token },
     ]);
-  });
+  }));
 
   it.each([
     { minimumCriticalMach: undefined, overrunSeconds: 0 },
@@ -8914,7 +8924,7 @@ describe("progressive execution stop and settlement", () => {
     });
   }, 120_000);
 
-  it("reopens only settled FAST budget gaps with matching immutable URANS evidence", async () => {
+  it("reopens only settled FAST budget gaps with matching immutable URANS evidence", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture(2, false, [-1, 0, 1]);
     const eligible = fixture.leases[0];
     const noninformative = fixture.leases[1];
@@ -9019,9 +9029,9 @@ describe("progressive execution stop and settlement", () => {
         state: "pending",
       },
     ]);
-  });
+  }));
 
-  it("refuses FAST budget extension with three ordinary attempts", async () => {
+  it("refuses FAST budget extension with three ordinary attempts", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture(2, false, [0]);
     const lease = fixture.leases[0];
     const resultAttemptId = await fixture.save(900, "urans", lease.alpha, {
@@ -9069,9 +9079,9 @@ describe("progressive execution stop and settlement", () => {
     ).rejects.toThrow(
       "FAST budget recovery candidate count changed: expected 1, found 0",
     );
-  });
+  }));
 
-  it("quarantines conflicting execution identities without touching the foreign engine job", async () => {
+  it("quarantines conflicting execution identities without touching the foreign engine job", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const jobId = fixture.composed.jobId;
     const foreignId = randomUUID();
@@ -9105,9 +9115,9 @@ describe("progressive execution stop and settlement", () => {
     expect(cancel).not.toHaveBeenCalled();
     expect(proof).not.toHaveBeenCalled();
     expect(await solverQueuePressure(db, { jobIds: [jobId] })).toBe(1);
-  });
+  }));
 
-  it("rejects status and result payloads from another execution without inventing completion", async () => {
+  it("rejects status and result payloads from another execution without inventing completion", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const jobId = fixture.composed.jobId;
     const [job] = await db.select().from(simJobs).where(eq(simJobs.id, jobId));
@@ -9149,9 +9159,9 @@ describe("progressive execution stop and settlement", () => {
         sql`SELECT id FROM result_attempts WHERE sim_job_id = ${jobId}`,
       ),
     ).toHaveLength(0);
-  });
+  }));
 
-  it("reserves bound CPU slots across coarse terminal states until the exact execution stops", async () => {
+  it("reserves bound CPU slots across coarse terminal states until the exact execution stops", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const jobId = fixture.composed.jobId;
     await db
@@ -9205,9 +9215,9 @@ describe("progressive execution stop and settlement", () => {
       sql`SELECT ${jobId}::uuid IN (${solverCpuReservedJobIdsSql()}) AS reserved`,
     );
     expect(foreignSet.reserved).toBe(true);
-  });
+  }));
 
-  it("preserves legacy reservation semantics for jobs without progressive bindings", async () => {
+  it("preserves legacy reservation semantics for jobs without progressive bindings", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const [source] = await db
       .select()
@@ -9238,9 +9248,9 @@ describe("progressive execution stop and settlement", () => {
         .where(eq(simJobs.id, jobId));
       expect(await solverQueuePressure(db, { jobIds: [jobId] })).toBe(reserved);
     }
-  });
+  }));
 
-  it("keeps failed progressive jobs on exact reconciliation instead of legacy missing-job retries", async () => {
+  it("keeps failed progressive jobs on exact reconciliation instead of legacy missing-job retries", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const jobId = fixture.composed.jobId;
     await db
@@ -9285,9 +9295,9 @@ describe("progressive execution stop and settlement", () => {
     expect(
       await db.select().from(results).where(eq(results.simJobId, jobId)),
     ).toHaveLength(fixture.leases.length);
-  });
+  }));
 
-  it("ingests cancelled progressive work only after its exact physical stop and does not resurrect it", async () => {
+  it("ingests cancelled progressive work only after its exact physical stop and does not resurrect it", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const jobId = fixture.composed.jobId;
     await db
@@ -9350,9 +9360,9 @@ describe("progressive execution stop and settlement", () => {
         sql`SELECT id FROM result_attempts WHERE sim_job_id = ${jobId}`,
       ),
     ).toHaveLength(0);
-  });
+  }));
 
-  it("does not cancel sibling angles when the engine has exhausted an exact per-case guard", async () => {
+  it("does not cancel sibling angles when the engine has exhausted an exact per-case guard", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const limit =
       fixture.composed.request.resources!.case_solver_budget_seconds!;
@@ -9408,7 +9418,7 @@ describe("progressive execution stop and settlement", () => {
         jobIds: [fixture.composed.jobId],
       }),
     ).toMatchObject({ inspected: 1, stopRequests: 1, waiting: 1, errors: [] });
-  });
+  }));
 
   it("reconciles budget stops without releasing work until an omitted material sibling has immutable exact zero-work proof", async ({ onTestFailed }) => {
     const started = Date.now();
@@ -10583,16 +10593,18 @@ describe("progressive execution stop and settlement", () => {
     }
   }, 120_000);
 
-  it.each([
+  const invalidBudgetAcknowledgements = [
     { version: 2 },
     { scope: "whole_job" },
     { limit_seconds: 1 },
     { limit_seconds: "900" },
     { exhausted: false },
     { exhausted: "true" },
-  ])(
+  ];
+  it.each(invalidBudgetAcknowledgements)(
     "rejects mismatched case-budget acknowledgement %j without suppressing cancellation",
-    async (change) => {
+    cfdDbCase,
+    isolatedCfdCase(async (change: typeof invalidBudgetAcknowledgements[number]) => {
       const fixture = await fitFixture();
       const limit =
         fixture.composed.request.resources!.case_solver_budget_seconds!;
@@ -10618,10 +10630,10 @@ describe("progressive execution stop and settlement", () => {
           sql`SELECT result_attempt_id FROM progressive_cfd_evidence WHERE result_attempt_id = ${attempt}`,
         ),
       ).toHaveLength(0);
-    },
+    }),
   );
 
-  it.each([2, 3] as const)("ingests native NUL failure diagnostics losslessly without losing earlier attempts or accepting coefficients (stage %s)", async stage => {
+  it.each([2, 3] as const)("ingests native NUL failure diagnostics losslessly without losing earlier attempts or accepting coefficients (stage %s)", cfdDbCase, isolatedCfdCase(async (stage: 2 | 3) => {
     const fixture = await fitFixture(stage, false, [-2, 2]);
     const initialUnits = await db.execute(sql`SELECT unit.id,unit.active_budget_seconds FROM progressive_cfd_units unit
       JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
@@ -10764,7 +10776,7 @@ describe("progressive execution stop and settlement", () => {
     // FAST fitting may legitimately remain outstanding; never bypass it to
     // manufacture settlement. Precise failures release through the normal gate.
     if (stage === 3) expect(units.every(row => row.lease_token === null && row.outcome === "failed")).toBe(true);
-  });
+  }));
 
   it("polls long-unpolled and incremental jobs despite more than 64 repeating terminal failures", async () => {
     // Exercise the real LIMIT/order query against an isolated metadata table;
@@ -10820,7 +10832,7 @@ describe("progressive execution stop and settlement", () => {
     });
   });
 
-  it("ingests cancelled final attempt histories only after physical stop without inventing omitted angles or legacy retries", async () => {
+  it("ingests cancelled final attempt histories only after physical stop without inventing omitted angles or legacy retries", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const engine = new EngineClient("http://unused.invalid");
     vi.spyOn(engine, "getJob").mockResolvedValue({
@@ -10910,9 +10922,9 @@ describe("progressive execution stop and settlement", () => {
         .from(simJobs)
         .where(eq(simJobs.campaignId, fixture.campaignId)),
     ).toHaveLength(1);
-  });
+  }));
 
-  it("finalizes a cancelled progressive job when the engine has no result snapshot", async () => {
+  it("finalizes a cancelled progressive job when the engine has no result snapshot", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const diagnosticAttempt = await fixture.save(0, "rans", 0, {
       failure_disposition: "hard_solver",
@@ -10961,7 +10973,7 @@ describe("progressive execution stop and settlement", () => {
       scope: "targeted",
       ordinal: 1,
     });
-  });
+  }));
 
   it("reconciles budget stops without releasing work before physical proof and terminal ingestion", async () => {
     const fixture = await fitFixture();
@@ -11042,7 +11054,7 @@ describe("progressive execution stop and settlement", () => {
     ).toMatchObject({ inspected: 0 });
   }, 120_000);
 
-  it("verifies natural terminal stops without cancellation and rejects wrong-job proofs", async () => {
+  it("verifies natural terminal stops without cancellation and rejects wrong-job proofs", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await cfdEvidenceFixture();
     await db
       .update(simJobs)
@@ -11078,9 +11090,9 @@ describe("progressive execution stop and settlement", () => {
       errors: [],
     });
     expect(cancelJob).not.toHaveBeenCalled();
-  });
+  }));
 
-  it("settles terminal progressive work from an exact durable stop proof", async () => {
+  it("settles terminal progressive work from an exact durable stop proof", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const proof = {
       ...executionStopProof(fixture.engineJobId),
@@ -11133,9 +11145,9 @@ describe("progressive execution stop and settlement", () => {
       ingestedAt: expect.any(Date),
     });
     expect(engine.getExecutionStopProof).not.toHaveBeenCalled();
-  });
+  }));
 
-  it("does not poll the engine for a stop proof after every attempt is terminal", async () => {
+  it("does not poll the engine for a stop proof after every attempt is terminal", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     await db
       .update(simJobs)
@@ -11161,7 +11173,7 @@ describe("progressive execution stop and settlement", () => {
     ).toMatchObject({ inspected: 0, errors: [] });
     expect(engine.cancelJob).not.toHaveBeenCalled();
     expect(engine.getExecutionStopProof).not.toHaveBeenCalled();
-  });
+  }));
 
   it.each(["estimate", "accepted", "exclude", "superseded"] as const)(
     "requires accepted evidence rather than a fitted curve to complete precise work (%s)",
@@ -11338,7 +11350,7 @@ describe("progressive execution stop and settlement", () => {
     120_000,
   );
 
-  it("requires a persisted exact physical stop, retains it immutably, and waits for terminal ingestion", async () => {
+  it("requires a persisted exact physical stop, retains it immutably, and waits for terminal ingestion", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     const simJobId = fixture.composed.jobId;
     await expect(settleProgressiveCfdExecution(db, simJobId)).rejects.toThrow(
@@ -11420,7 +11432,7 @@ describe("progressive execution stop and settlement", () => {
       cancelled: 0,
       waiting: 0,
     });
-  });
+  }));
 
   it.each([
     [2, false, "accepted", true],
@@ -11658,7 +11670,7 @@ describe("progressive execution stop and settlement", () => {
     120_000,
   );
 
-  it("can acknowledge obsolete execution without resurrecting cancelled campaign work", async () => {
+  it("can acknowledge obsolete execution without resurrecting cancelled campaign work", cfdDbCase, isolatedCfdCase(async () => {
     const fixture = await fitFixture();
     await db
       .update(simCampaigns)
@@ -11689,7 +11701,7 @@ describe("progressive execution stop and settlement", () => {
         leaseSeconds: 120,
       }),
     ).toBeNull();
-  });
+  }));
 });
 
 describe("bounded progressive numerical recovery", () => {
