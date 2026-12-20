@@ -94,7 +94,7 @@ async function runProgressiveBaselineWork(
   let maintenancePage: Promise<void> | undefined;
   let nextMaintenance = Infinity;
   let maintenanceDue = true;
-  let fastStageDue = false;
+  let fastStageDue: boolean = false;
   let remoteExpiryDue = false;
   let nextRemoteExpiry = Infinity;
   let remoteWorker = false;
@@ -349,8 +349,8 @@ async function runProgressiveBaselineWork(
           pending = true;
           report({ component: "progressive-fitting", ...fitting });
         }
-        const settleFast = fastStageDue && !refreshed;
-        const stages = runMaintenance || settleFast
+        const settleFast: boolean = fastStageDue && !refreshed;
+        const stages: Awaited<ReturnType<typeof advanceProgressiveCfdStages>> = runMaintenance || settleFast
           ? await advanceProgressiveCfdStages(db)
           : { admitted: 0, closed: 0, waiting: 0, campaignsCompleted: 0 };
         if (runMaintenance || settleFast)
