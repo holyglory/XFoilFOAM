@@ -96,7 +96,9 @@ export async function reconcileProgressiveRemoteWorker(
 
   const finalMirrors = await db.execute(sql`
     WITH active_jobs AS MATERIALIZED (
-      SELECT id, request_payload, "updatedAt",
+      SELECT id, request_payload, "updatedAt", status, engine_state,
+        "ingestedAt", "finishedAt", ingest_lease_token,
+        ingest_lease_previous_status, ingest_lease_expires_at,
         status IN ('done','failed','cancelled') AND "ingestedAt" IS NULL
           AND coalesce(engine_state IN ('completed','failed','cancelled'),false) AS terminal_uningested
       FROM sim_jobs
@@ -114,6 +116,51 @@ export async function reconcileProgressiveRemoteWorker(
       )
       AND promise.registered_solver_id = settings.remote_solver_registered_id
       AND promise.source_base_url = job.request_payload->>'upstreamBaseUrl'
+      -- A terminal report can briefly leave its already-ingested job in the
+      -- ingesting state while a historical evidence staging lease is live.
+      -- Its exact receipts and archived final body are already durable, so
+      -- loading that body again here only competes with the staging writer.
+      -- Keep every other ingesting or stopped shape on the normal path.
+      AND (
+        job.status = 'ingesting'
+        AND job."ingestedAt" IS NOT NULL
+        AND job."finishedAt" IS NOT NULL
+        AND job.engine_state IN ('completed','failed')
+        AND job.ingest_lease_token IS NOT NULL
+        AND job.ingest_lease_expires_at > clock_timestamp()
+        AND job.ingest_lease_previous_status IN ('done','failed')
+        AND promise.status IN ('fulfilled','expired','cancelled')
+        AND ${workerEvidenceDeliverySettled(sql`job.id`)}
+        AND NOT EXISTS (
+          SELECT 1 FROM progressive_worker_evidence_delivery_claims claim
+          WHERE claim.sim_job_id = job.id
+            AND (claim.claim_expires_at IS NULL OR claim.claim_expires_at > clock_timestamp())
+        )
+        AND EXISTS (
+          SELECT 1 FROM LATERAL (
+            SELECT report.report, report.acknowledged_at, report.archived_at,
+              report.archive_bundle_id, report.stopped_engine_job_id
+            FROM progressive_worker_reports report
+            WHERE report.sim_job_id = job.id
+            ORDER BY report.sequence DESC
+            LIMIT 1
+          ) final_report
+          WHERE final_report.acknowledged_at IS NOT NULL
+            AND final_report.archived_at IS NOT NULL
+            AND final_report.archive_bundle_id IS NOT NULL
+            AND final_report.stopped_engine_job_id = job.id::text
+            AND final_report.report->>'executionId' = job.id::text
+            AND final_report.report->>'assignmentSignature' =
+              job.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
+            AND final_report.report#>>'{status,state}' = job.engine_state
+            AND final_report.report#>>'{result,state}' = job.engine_state
+            AND ((job.engine_state = 'completed' AND job.ingest_lease_previous_status = 'done')
+              OR (job.engine_state = 'failed' AND job.ingest_lease_previous_status = 'failed'))
+            AND final_report.report#>>'{stopProof,execution_stopped}' = 'true'
+            AND final_report.report#>>'{stopProof,ownership_basis}' =
+              'recorded_execution_namespace'
+        )
+      ) IS NOT TRUE
       AND (NOT job.terminal_uningested OR (
         promise.status IN ('expired','cancelled') AND ${workerEvidenceDeliverySettled(sql`job.id`)}
       ))

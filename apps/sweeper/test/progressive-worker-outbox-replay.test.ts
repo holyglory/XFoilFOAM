@@ -182,6 +182,7 @@ async function withFixture(
       created_at timestamptz DEFAULT clock_timestamp()) ON COMMIT DROP`);
     await connection.execute(sql`CREATE TEMP TABLE progressive_worker_reports (
       sim_job_id uuid, sequence bigint, content_signature text, report jsonb, acknowledged_at timestamptz,
+      archived_at timestamptz, archive_bundle_id uuid,
       created_at timestamptz DEFAULT clock_timestamp(),
       assignment_signature text GENERATED ALWAYS AS (report->>'assignmentSignature') STORED,
       stopped_engine_job_id text GENERATED ALWAYS AS (CASE WHEN report#>>'{stopProof,execution_stopped}'='true'
@@ -708,7 +709,8 @@ it("bootstraps CLI replay with the actual worker archive reader and keeps cloud,
             VALUES (${bundleId}::uuid,'worker',${input.executionId}::uuid,${point.sequence},'report',
               ${original.content_signature},${proof.sha256},${proof.byteSize})`);
           await db.execute(sql`ALTER TABLE progressive_worker_reports
-            ADD COLUMN archive_bundle_id uuid, ADD COLUMN archived_at timestamptz`);
+            ADD COLUMN IF NOT EXISTS archive_bundle_id uuid,
+            ADD COLUMN IF NOT EXISTS archived_at timestamptz`);
           await db.execute(sql`UPDATE progressive_worker_reports SET report=public.progressive_report_compact_header(report),
             archive_bundle_id=${bundleId}::uuid,archived_at=clock_timestamp()
             WHERE sim_job_id=${input.executionId}::uuid AND sequence=${point.sequence}`);
@@ -2764,6 +2766,84 @@ it("reconciliation reaches terminal worker mirrors after final projection", asyn
   });
 });
 
+it("skips an already-ingested terminal mirror during a live historical staging lease", async () => {
+  await withFixture(async ({ connection, input }) => {
+    const lease = randomUUID();
+    const archiveBundle = randomUUID();
+    await connection.execute(sql`UPDATE sync_sweep_promises
+      SET status='fulfilled', "expiresAt"=clock_timestamp()-interval '1 second'
+      WHERE id=(SELECT request_payload->>'syncPromiseId' FROM sim_jobs WHERE id=${input.executionId}::uuid)::uuid`);
+    await connection.execute(sql`UPDATE progressive_worker_reports
+      SET archived_at=clock_timestamp(), archive_bundle_id=${archiveBundle}::uuid
+      WHERE sim_job_id=${input.executionId}::uuid`);
+    await connection.execute(sql`UPDATE sim_jobs SET status='ingesting', engine_state='completed',
+      "ingestedAt"=clock_timestamp()-interval '1 hour', "finishedAt"=clock_timestamp()-interval '2 hours',
+      ingest_lease_token=${lease}, ingest_lease_previous_status='done',
+      ingest_lease_claimed_at=clock_timestamp()-interval '1 minute',
+      ingest_lease_expires_at=clock_timestamp()+interval '1 hour'
+      WHERE id=${input.executionId}::uuid`);
+    const engine = {
+      getJob: vi.fn(),
+      getResult: vi.fn(),
+      cancelJob: vi.fn(),
+      getExecutionStopProof: vi.fn(),
+    };
+    const before = await connection.execute(sql`SELECT status,engine_state,"ingestedAt","finishedAt",
+      ingest_lease_token,ingest_lease_previous_status,ingest_lease_expires_at
+      FROM sim_jobs WHERE id=${input.executionId}::uuid`);
+    expect(await reconcileProgressiveRemoteWorker(
+      connection,
+      engine as never,
+      { jobIds: [input.executionId] },
+    )).toMatchObject({ inspected: 0, reported: 0, stopped: 0, errors: [] });
+    expect(await connection.execute(sql`SELECT status,engine_state,"ingestedAt","finishedAt",
+      ingest_lease_token,ingest_lease_previous_status,ingest_lease_expires_at
+      FROM sim_jobs WHERE id=${input.executionId}::uuid`)).toEqual(before);
+    for (const operation of Object.values(engine)) expect(operation).not.toHaveBeenCalled();
+  });
+});
+
+it.each(["nullable lease", "mismatched status", "mismatched assignment"] as const)(
+  "keeps %s terminal mirror on normal inspection",
+  async kind => {
+    await withFixture(async ({ connection, input }) => {
+      const lease = randomUUID();
+      const archiveBundle = randomUUID();
+      await connection.execute(sql`UPDATE sync_sweep_promises
+        SET status='fulfilled', "expiresAt"=clock_timestamp()-interval '1 second'
+        WHERE id=(SELECT request_payload->>'syncPromiseId' FROM sim_jobs WHERE id=${input.executionId}::uuid)::uuid`);
+      await connection.execute(sql`UPDATE progressive_worker_reports
+        SET archived_at=clock_timestamp(), archive_bundle_id=${archiveBundle}::uuid
+        WHERE sim_job_id=${input.executionId}::uuid`);
+      await connection.execute(sql`UPDATE sim_jobs SET status='ingesting', engine_state='completed',
+        "ingestedAt"=clock_timestamp()-interval '1 hour', "finishedAt"=clock_timestamp()-interval '2 hours',
+        ingest_lease_token=${lease}, ingest_lease_previous_status='done',
+        ingest_lease_claimed_at=clock_timestamp()-interval '1 minute',
+        ingest_lease_expires_at=clock_timestamp()+interval '1 hour'
+        WHERE id=${input.executionId}::uuid`);
+      if (kind === "nullable lease")
+        await connection.execute(sql`UPDATE sim_jobs SET ingest_lease_token=NULL,ingest_lease_expires_at=NULL
+          WHERE id=${input.executionId}::uuid`);
+      if (kind === "mismatched status")
+        await connection.execute(sql`UPDATE sim_jobs SET engine_state='failed',ingest_lease_previous_status='failed'
+          WHERE id=${input.executionId}::uuid`);
+      if (kind === "mismatched assignment")
+        await connection.execute(sql`UPDATE sim_jobs SET request_payload=jsonb_set(
+          request_payload,'{remoteProgressiveExecution,contentSignature}',to_jsonb(${"0".repeat(64)}::text))
+          WHERE id=${input.executionId}::uuid`);
+      const engine = { getJob: vi.fn(), getResult: vi.fn(), cancelJob: vi.fn(), getExecutionStopProof: vi.fn() };
+      const result = await reconcileProgressiveRemoteWorker(connection, engine as never, { jobIds: [input.executionId] });
+      if (kind === "mismatched assignment") {
+        expect(result.inspected).toBe(0);
+        expect(result.errors).toHaveLength(1);
+      } else {
+        expect(result).toMatchObject({ inspected: 1, stopped: 1, errors: [] });
+      }
+      for (const operation of Object.values(engine)) expect(operation).not.toHaveBeenCalled();
+    });
+  },
+);
+
 it("refuses selection/count/manifest drift and the hub role before any mutation", async () => {
   await withFixture(async ({ connection, input }) => {
     const before = await snapshot(connection);
@@ -3677,7 +3757,9 @@ it.each(["steady", "periodic", "contended", "owner lease", "tiny received", "tin
           await db.execute(sql`CREATE TEMP TABLE progressive_report_archive_members
         (LIKE public.progressive_report_archive_members INCLUDING DEFAULTS) ON COMMIT DROP`);
           await db.execute(
-            sql`ALTER TABLE progressive_worker_reports ADD COLUMN archived_at timestamptz, ADD COLUMN archive_bundle_id uuid`,
+            sql`ALTER TABLE progressive_worker_reports
+              ADD COLUMN IF NOT EXISTS archived_at timestamptz,
+              ADD COLUMN IF NOT EXISTS archive_bundle_id uuid`,
           );
           await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='cancelled',"ingestedAt"=clock_timestamp()
         WHERE id=${input.executionId}::uuid`);
