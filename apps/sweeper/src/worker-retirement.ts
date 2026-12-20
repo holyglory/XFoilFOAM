@@ -102,6 +102,7 @@ type Packet = {
   allocatedBytes?: number;
   manifests?: ClosedProgressiveManifest[];
   readbacks?: ClosedProgressiveReadback[];
+  ransTimes?: Record<string, string>;
   originalMedia?: WorkerRetirementOriginalMedia[];
   selectedMedia?: WorkerRetirementOriginalMedia[];
   selectedMediaInventory?: {
@@ -933,7 +934,15 @@ async function retireClosedWorkerJobInternal(
     const replay = await inRetirementPhase("archive-replay", () => closedProgressiveJob(
       db,
       {
-        restoreArchive: peer.restoreArchive.bind(peer),
+        restoreArchive(id, manifest, remote, body, nativeSignal) {
+          return peer.restoreArchive(id, manifest, remote, body, nativeSignal, encoded => {
+            const upload = manifest.brokeredUploadId;
+            const times = packet.ransTimes ??= {};
+            if (id !== job || !upload || !uuid.test(upload) || times[upload] !== undefined)
+              throw Error("Ambiguous archived steady time owner");
+            times[upload] = encoded;
+          });
+        },
         async reclaimClosedProgressiveFiles(
           id,
           manifests,

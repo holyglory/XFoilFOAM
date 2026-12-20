@@ -1,4 +1,4 @@
-"""Read-only proof for one exact OpenCFD transient foamToVTK export.
+"""Read-only proof for exact OpenCFD transient and marched steady foamToVTK exports.
 
 Never run OpenFOAM, evaluate a dictionary, resolve an XML entity or guess a
 field. The caller has independently restored the complete signed bundle.
@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 from decimal import Decimal
 from pathlib import PurePosixPath
 
-from .automatic_retention import require
+from .automatic_retention import _RANS_TIME_LIMIT, require
 from .closed_progressive_retention import _case_path
 
 _LIMIT = 128 * 1024**2
@@ -437,6 +437,184 @@ def _time_index(raw, time_name, index):
     return saved
 
 
+def _series_files(raw):
+    require(len(raw) <= 64 * 1024, "oversized VTK series")
+    try:
+        series = json.loads(raw, object_pairs_hook=_unique_pairs, parse_float=Decimal, parse_int=Decimal,
+                            parse_constant=lambda value: require(False, "nonfinite VTK series"))
+    except (ValueError, UnicodeError):
+        require(False, "invalid VTK series")
+    require(isinstance(series, dict) and set(series) == {"file-series-version", "files"} and
+            series["file-series-version"] == "1.0" and isinstance(series["files"], list), "invalid VTK series")
+    return series["files"]
+
+
+def _series_entry(entry, frame, saved):
+    require(isinstance(entry, dict) and set(entry) == {"name", "time"} and entry["name"] == frame + ".vtm" and
+            type(entry["time"]) is Decimal and
+            entry["time"] in {Decimal(format(saved, precision)) for precision in (".8g", ".12g")},
+            "VTK series time/index mapping differs")
+
+
+def _indexes(actual, frame, saved):
+    orders = []
+    for name, prefix, internal_name in ((frame + ".vtm", frame + "/", frame + "/internal.vtu"),
+                                        (frame + "/boundary.vtm", "", None)):
+        collection, display = _xml(actual[name], "vtm")
+        require(re.fullmatch(_NUMBER, display[0]) and
+                Decimal(display[0]) == Decimal(format(saved, ".6g")) and
+                len(collection) == 2 and len(collection.findall("vtkMultiBlockDataSet")) == 1,
+                "VTK collection time differs")
+        _time(collection, "FieldData", saved)
+        orders.append(_datasets(collection.find("vtkMultiBlockDataSet"), prefix, internal_name))
+    require(orders[0] == orders[1], "VTK indexes disagree on their exact patch order")
+
+
+def _boundary(actual, frame, time_name, saved, index, coordinates, patches, members):
+    field_sets = []
+    for patch in _PATCHES:
+        field_sets.append(_polydata(actual[frame + "/boundary/" + patch + ".vtp"], patch, time_name, saved, index,
+                                    coordinates, patches[patch][1]))
+    fields = field_sets[0]
+    require(all(names == fields for names in field_sets), "boundary patch source field sets differ")
+    for field in fields:
+        source = members.get("time_directories/" + time_name + "/" + field)
+        require(source and source.get("role") == "time_directory" and type(source.get("byteSize")) is int and
+                source["byteSize"] > 0 and re.fullmatch(r"[a-f0-9]{64}", source.get("sha256", "")),
+                "VTK boundary field lacks same-time authenticated source")
+
+
+def _identity(raw):
+    return len(raw), hashlib.sha256(raw).hexdigest()
+
+
+def _member(members, name, role):
+    row = members.get(name)
+    require(row and row.get("role") == role and type(row["byteSize"]) is int and row["byteSize"] > 0 and
+            re.fullmatch(r"[a-f0-9]{64}", row["sha256"]), "missing authenticated steady VTK source")
+    return row["byteSize"], row["sha256"]
+
+
+def _steady_snapshot(case, members, encoded):
+    """One exact field time per manifest. Frames, unlike saved fields, accumulate."""
+    series = "VTK/" + case.name + ".vtm.series"
+    frames = {}
+    for path, row in members.items():
+        if path != series and (path.startswith("VTK/") or row.get("role") == "vtk_window"):
+            match = re.fullmatch(r"VTK/(" + re.escape(case.name) + r"_[0-9]+)/internal\.vtu", path)
+            require(match, "unexpected steady VTK archive member")
+            frames[match[1]] = _member(members, path, "vtk_window")
+    require(frames and len(frames) <= 256, "missing or excessive steady VTK frames")
+    time_dirs = {path.split("/")[1] for path in members if path.startswith("time_directories/")}
+    require(len(time_dirs) == 1 and not any("polyMesh" in path.split("/") for path in members
+                                           if path.startswith("time_directories/")),
+            "steady VTK requires one exact static field time")
+    time_name, = time_dirs
+    require(re.fullmatch(r"[1-9][0-9]{0,15}", time_name) and isinstance(encoded, str) and
+            0 < len(encoded) <= 4 * ((_RANS_TIME_LIMIT + 2) // 3), "missing restored steady time")
+    raw = base64.b64decode(encoded, validate=True)
+    require(len(raw) <= _RANS_TIME_LIMIT and base64.b64encode(raw).decode() == encoded and
+            _identity(raw) == _member(members, "time_directories/" + time_name + "/uniform/time", "time_directory"),
+            "steady time differs from the restored archive")
+    return frames, _member(members, series, "vtk_window"), time_name, raw, members
+
+
+def _exact_directory(path, names, device):
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_dev == device and path.resolve(strict=True) == path,
+            "linked or foreign steady VTK directory")
+    remaining = set(names)
+    with os.scandir(path) as items:
+        for item in items:
+            require(item.name in remaining, "unbacked steady VTK output")
+            remaining.remove(item.name)
+    require(not remaining, "incomplete steady VTK output")
+
+
+def verified_marched_vtk(root, case, mesh, snapshots):
+    """A complete set of cumulative, independently restored RANS exports.
+
+    The angle order in the result need not be the frame order. Each archive
+    must add exactly one new internal frame to the unchanged preceding set.
+    Never extend this proof to unrelated files sharing a frame basename.
+    """
+    vtk = root / case / "VTK"
+    if not any(encoded is not None or any(key.startswith("VTK/") for key in members)
+               for members, encoded in snapshots):
+        require(not os.path.lexists(vtk) or
+                (vtk.resolve(strict=True) == vtk and vtk.is_dir() and not any(vtk.iterdir())),
+                "steady VTK export has no restored source")
+        return {}
+    ordered = sorted((_steady_snapshot(case, members, encoded) for members, encoded in snapshots),
+                     key=lambda source: len(source[0]))
+    frames, series_id = ordered[-1][:2]
+    require(len(frames) == len(ordered), "unowned steady VTK frame count")
+    device = root.lstat().st_dev
+    series_name = case.name + ".vtm.series"
+    _exact_directory(vtk, {series_name, *frames, *(frame + ".vtm" for frame in frames)}, device)
+    series_raw = _read(vtk / series_name)
+    require(_identity(series_raw) == series_id, "steady VTK final series differs from its restored archive")
+    series = _series_files(series_raw)
+    require(len(series) == len(ordered), "steady VTK series does not cover every angle")
+    identities = {(case / "VTK" / series_name).as_posix(): series_id}
+    if os.path.lexists(root / case / "log.simpleFoam"):
+        identities[(case / "log.simpleFoam").as_posix()] = _member(
+            ordered[-1][-1], f"openfoam/logs/{case.name}/log.simpleFoam", "log")
+    # Parse one verified static mesh for the entire sweep. Its five exact
+    # byte identities must occur in every participating angle's own bundle.
+    data = {}
+    for name in ("points", "faces", "owner", "neighbour", "boundary"):
+        data[name] = _read(mesh / name)
+        identity = _identity(data[name])
+        require(all(_member(source[-1], "openfoam/constant/polyMesh/" + name, "mesh") == identity
+                    for source in ordered), "steady mesh differs from an archived angle")
+        identities[(mesh.relative_to(root) / name).as_posix()] = identity
+    coordinates, patches = _mesh(data)
+    del data
+    previous, last_saved = {}, 0
+    for position, (current, _, time_name, time_raw, members) in enumerate(ordered):
+        extra = current.keys() - previous.keys()
+        require(len(extra) == 1 and previous.items() <= current.items(), "steady VTK snapshots are not cumulative")
+        frame, = extra
+        index = frame[len(case.name) + 1:]
+        saved = _time_index(time_raw, time_name, index)
+        require(saved > last_saved and Decimal.from_float(saved) == Decimal(time_name),
+                "steady VTK time does not advance exactly")
+        _series_entry(series[position], frame, saved)
+        live_time = root / case / time_name / "uniform/time"
+        if os.path.lexists(live_time) or position == len(ordered) - 1:
+            require(_read(live_time) == time_raw, "live steady time differs from restored bytes")
+            identities[live_time.relative_to(root).as_posix()] = _identity(time_raw)
+        # The ordinary reclaim may already have removed any older duplicate.
+        # Every surviving source field must still match its own saved angle.
+        for field in _WIDTHS:
+            path = case / time_name / field
+            if os.path.lexists(root / path):
+                identities[path.as_posix()] = _member(members, f"time_directories/{time_name}/{field}", "time_directory")
+        _exact_directory(vtk / frame, {"internal.vtu", "boundary.vtm", "boundary"}, device)
+        _exact_directory(vtk / frame / "boundary", {patch + ".vtp" for patch in _PATCHES}, device)
+        # Bound peak allocations to one frame. Only the canonical internal
+        # volume and the final series have byte-identical archive counterparts.
+        internal_name = frame + "/internal.vtu"
+        volume = _read(vtk / internal_name)
+        require(_identity(volume) == current[frame], "steady VTK internal differs from its restored archive")
+        internal, header = _xml(volume, "vtu")
+        require(header == (case.name, time_name, index) and len(internal) == 1 and
+                internal[0].tag == "UnstructuredGrid", "steady VTK case/time-index differs")
+        _time(internal, "UnstructuredGrid/FieldData", saved)
+        del volume, internal
+        identities[(case / "VTK" / internal_name).as_posix()] = current[frame]
+        actual = {name: _read(vtk / name) for name in (
+            frame + ".vtm", frame + "/boundary.vtm", *(frame + "/boundary/" + p + ".vtp" for p in _PATCHES))}
+        _indexes(actual, frame, saved)
+        _boundary(actual, frame, time_name, saved, index, coordinates, patches, members)
+        for name, raw in actual.items():
+            identities[(case / "VTK" / name).as_posix()] = _identity(raw)
+        del actual
+        previous, last_saved = current, saved
+    return identities
+
+
 def verified_transient_vtk(root, directory, manifest):
     """Return exact content identities, only after the caller's independent
     bundle restore and successful ordinary scientific/source checks.
@@ -513,33 +691,10 @@ def verified_transient_vtk(root, directory, manifest):
             math.isfinite(start) and math.isfinite(end) and
             start <= saved <= end, "VTK time is outside its exact retained window")
     _time(internal, "UnstructuredGrid/FieldData", saved)
-    require(len(actual[series_name]) <= 64 * 1024, "oversized VTK series")
-    try:
-        series = json.loads(actual[series_name], object_pairs_hook=_unique_pairs,
-                            parse_float=Decimal, parse_int=Decimal,
-                            parse_constant=lambda value: require(False, "nonfinite VTK series"))
-    except (ValueError, UnicodeError):
-        require(False, "invalid VTK series")
-    require(isinstance(series, dict) and set(series) == {"file-series-version", "files"} and
-            series["file-series-version"] == "1.0" and isinstance(series["files"], list) and
-            len(series["files"]) == 1 and set(series["files"][0]) == {"name", "time"} and
-            series["files"][0]["name"] == frame + ".vtm" and
-            type(series["files"][0]["time"]) is Decimal and
-            series["files"][0]["time"] in {Decimal(format(saved, precision)) for precision in (".8g", ".12g")},
-            "VTK series time/index mapping differs")
-    orders = []
-    for name, prefix, internal_name in ((frame + ".vtm", frame + "/", frame + "/internal.vtu"),
-                                        (frame + "/boundary.vtm", "", None)):
-        collection, display = _xml(actual[name], "vtm")
-        require(re.fullmatch(_NUMBER, display[0]) and
-                Decimal(display[0]) == Decimal(format(saved, ".6g")) and
-                len(collection) == 2 and len(collection.findall("vtkMultiBlockDataSet")) == 1,
-                "VTK collection time differs")
-        _time(collection, "FieldData", saved)
-        orders.append(_datasets(collection.find("vtkMultiBlockDataSet"), prefix, internal_name))
-    # Native exports may repeat either of these two measured writer orders.
-    # Never infer arbitrary permutations from a set, or mix the two indexes.
-    require(orders[0] == orders[1], "VTK indexes disagree on their exact patch order")
+    series = _series_files(actual[series_name])
+    require(len(series) == 1, "VTK series time/index mapping differs")
+    _series_entry(series[0], frame, saved)
+    _indexes(actual, frame, saved)
     # Authenticate all five raw mesh inputs, including boundary patch ranges.
     # Resolve only the mesh alias already authenticated by the ordinary replay.
     mesh_path = root / transient / "constant/polyMesh"
@@ -562,16 +717,6 @@ def verified_transient_vtk(root, directory, manifest):
     require(not any(PurePosixPath(name).parts[:1] == ("time_directories",) and "polyMesh" in PurePosixPath(name).parts
                     for name in members), "moving-mesh VTK needs separate custody")
     coordinates, patches = _mesh(mesh)
-    field_sets = []
-    for patch in _PATCHES:
-        field_sets.append(_polydata(actual[frame + "/boundary/" + patch + ".vtp"], patch, time_name, saved, index,
-                                    coordinates, patches[patch][1]))
-    fields = field_sets[0]
-    require(all(names == fields for names in field_sets), "boundary patch source field sets differ")
-    for field in fields:
-        source = members.get("time_directories/" + time_name + "/" + field)
-        require(source and source.get("role") == "time_directory" and type(source.get("byteSize")) is int and
-                source["byteSize"] > 0 and re.fullmatch(r"[a-f0-9]{64}", source.get("sha256", "")),
-                "VTK boundary field lacks same-time authenticated source")
+    _boundary(actual, frame, time_name, saved, index, coordinates, patches, members)
     return {(transient / "VTK" / name).as_posix(): {(len(raw), hashlib.sha256(raw).hexdigest())}
             for name, raw in actual.items()}

@@ -107,14 +107,26 @@ export class RetentionFiles implements ClosedProgressiveBackend {
   }
 
   async restoreArchive(job: string, manifest: ClosedProgressiveManifest, archive: ProgressiveEvidenceCustodyReceipt["remote"],
-                       body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+                       body: ReadableStream<Uint8Array>, signal: AbortSignal, captureRansTime?: (encoded: string) => void) {
     const owner = this.owners.get(job);
     if (!owner) throw new Error("Archive restore has no native preview identity");
-    const result = await this.run<VerifiedArchiveRestore>({ action: "restore", job, manifest, archive, owner }, body, signal);
+    const result = await this.run<VerifiedArchiveRestore & { ransTime?: string }>({
+      action: "restore", job, manifest, archive, owner,
+      ...(captureRansTime && !manifest.regime ? { captureRansTime: true } : {}),
+    }, body, signal);
     if (!result || result.manifestSha256 !== manifest.manifestSha256 || result.memberCount !== archive.bundledFileCount + 1 ||
         !/^[0-9a-f]{64}$/.test(result.memberSetSha256) || !result.sample || !/^[0-9a-f]{64}$/.test(result.sample.sha256))
       throw new Error("Native restored member inventory differs from signed custody");
-    return result;
+    // Keep temporary solver bytes out of the signed restore identity, the
+    // persisted receipt and every generic readback.
+    const { ransTime, ...verified } = result;
+    if (ransTime !== undefined) {
+      if (!captureRansTime || manifest.regime || typeof ransTime !== "string" ||
+          !ransTime.length || ransTime.length > 4 * Math.ceil(8192 / 3))
+        throw new Error("Unrequested or oversized archived steady time");
+      captureRansTime(ransTime);
+    }
+    return verified;
   }
 
   /** Read the actual legacy survivors; never call the ordinary planner. */
