@@ -80,6 +80,21 @@ def manifest_identity(root, proof):
     return raw, manifest
 
 
+_RANS_TIME_LIMIT = 8192
+
+
+def _saved_rans_time(manifest, members):
+    """Only the producer's one latest steady time, never an arbitrary requested path."""
+    if (manifest.get("methodKey") != "openfoam.rans" or manifest.get("unsteady") is not False or
+            not any(row.get("role") == "vtk_window" for row in members)):
+        return None
+    times = [row for row in members if re.fullmatch(r"time_directories/[0-9]+/uniform/time", row["path"])]
+    require(len(times) == 1 and times[0].get("role") == "time_directory" and
+            type(times[0]["byteSize"]) is int and 0 < times[0]["byteSize"] <= _RANS_TIME_LIMIT,
+            "missing or ambiguous archived steady time")
+    return times[0]
+
+
 def restore_archive(root, packet, stream):
     ident = packet["archive"]
     proof = packet["manifest"]
@@ -101,10 +116,20 @@ def restore_archive(root, packet, stream):
     sample_name = sample["path"] if sample else "evidence_manifest.json"
     sample_size = sample["byteSize"] if sample else len(raw)
     sample_sha = sample["sha256"] if sample else proof["manifestSha256"]
+    # Native retirement alone needs the earlier marched frames' uniform/time
+    # bytes. Extract them in the same full verified pass, keeping the original
+    # deterministic sample and durable restore identity exactly as before.
+    saved = _saved_rans_time(manifest, members) if packet.get("captureRansTime") is True else None
+    extra = {}
+    prefixes = [sample_name]
+    required = pointer.stored_size + sample_size + len(raw)
+    if saved and saved["path"] != sample_name:
+        prefixes.append(saved["path"])
+        required += saved["byteSize"]
     # Use an anonymous file for the compressed stream. SIGTERM or a container restart closes it.
     with tempfile.TemporaryFile() as archive:
         scratch = Path(tempfile.gettempdir())
-        require(pointer.stored_size + sample_size + len(raw) <= _safe_extraction_capacity(scratch / "closed-retention"),
+        require(required <= _safe_extraction_capacity(scratch / "closed-retention"),
                 "insufficient safe restore space")
         size = 0
         digest = hashlib.sha256()
@@ -121,14 +146,20 @@ def restore_archive(root, packet, stream):
         with tempfile.TemporaryDirectory(prefix="closed-retention-restore-") as td:
             restored = Path(td) / "members"
             extract_verified_evidence_archive(Path("/proc/self/fd") / str(archive.fileno()), restored,
-                compression="zstd", include_prefixes=[sample_name], pointer=pointer, expected_manifest=raw,
+                compression="zstd", include_prefixes=prefixes, pointer=pointer, expected_manifest=raw,
                 verify_stored_pointer=False)
             file = restored / sample_name
             with file.open("rb") as source:
                 require(file.stat().st_size == sample_size and hashlib.file_digest(source, "sha256").hexdigest() == sample_sha,
                         "restored sample differs from the original manifest")
+            if saved:
+                with (restored / saved["path"]).open("rb") as source:
+                    body = source.read(_RANS_TIME_LIMIT + 1)
+                require(len(body) == saved["byteSize"] and hashlib.sha256(body).hexdigest() == saved["sha256"],
+                        "restored steady time differs from the original manifest")
+                extra["ransTime"] = base64.b64encode(body).decode("ascii")
     return {"manifestSha256": proof["manifestSha256"], "memberSetSha256": set_sha, "memberCount": count,
-            "sample": {"path": sample_name, "byteSize": sample_size, "sha256": sample_sha}}
+            "sample": {"path": sample_name, "byteSize": sample_size, "sha256": sample_sha}, **extra}
 
 
 def plan_or_apply(root, packet):

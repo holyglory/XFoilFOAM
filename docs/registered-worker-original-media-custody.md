@@ -227,7 +227,7 @@ Declarations, entities, processing instructions, extra XML comments and CDATA
 are rejected before XML parsing; the parser also bounds depth and node count.
 The data-only mesh/time reader does not evaluate OpenFOAM directives. The current
 proof accepts ASCII mesh/time dictionaries and ASCII or uncompressed inline
-base64 VTK arrays. Multiple frames, moving mesh, unknown fields, unsupported
+base64 VTK arrays. Multiple transient frames, moving mesh, unknown fields, unsupported
 encodings, missing/excluded inputs, mismatched identities or any extra export
 file hold the job. Partial and legacy retirement gain no new authority.
 
@@ -237,6 +237,33 @@ follow-up is separate immutable custody of the five noncanonical files, with
 individual exact hashes/sizes, attempt/manifest ownership, pinned object
 generations and fresh independent restore, without rewriting the canonical
 evidence or calling a boundary conversion an original field.
+
+### Completed marched RANS
+
+The ordinary accepted RANS path verifies the base case shared by the angles.
+It binds zone files to the case's own `constant/polyMesh` or its exact linked
+mesh recipe. A `log.ransHold.<uuid>` and `system/ransHold/<uuid>/request.json`
+must occur together in the same authenticated archive. Repeated copies must
+agree. The native inventory checks the paths, sizes and hashes of these files
+and their archived control dictionaries when sealing the job.
+
+Each angle must add one internal VTU to the unchanged preceding frames. The
+final series and all internal volumes must match their archived bytes. All
+angles must bind the same static mesh. The normal full archive restore also
+extracts each angle's exact `uniform/time` dictionary, bounded to 8 KiB. These
+temporary bytes travel only to the native verifier, keyed by upload ID. They
+leave the durable restore receipt unchanged. Each dictionary must match its
+own manifest, saved iteration, frame index and series entry, even after the
+ordinary cleanup removed earlier local copies. Any surviving field used by
+the proof must match its own saved angle.
+
+For each frame the two VTM indexes and three boundary VTPs use the derived
+export checks above. These checks authenticate the index relationships,
+time, mesh topology, finite arrays and same-time source field membership.
+The canonical archive contains the native fields and internal VTU. It does
+not contain a separate byte copy of the boundary conversion. Every live
+export's exact bytes enter the v2 seal for the apply and recovery checks.
+Missing proof, conflicting identities and extra exports hold the job.
 
 ## Focused validation
 

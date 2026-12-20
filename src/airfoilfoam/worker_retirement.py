@@ -28,7 +28,7 @@ from .automatic_retention import inode, manifest_identity, named_owner, regular_
 from .closed_progressive_retention import _case_path, _point_media, reclaim_closed_progressive_files
 from .evidence_store import manifest_bundle_member_set_sha256
 from .retention import JobRetentionRefused
-from .worker_retirement_vtk import verified_transient_vtk
+from .worker_retirement_vtk import verified_marched_vtk, verified_transient_vtk
 from .cancelled_zero_output import metadata as zero_output_metadata, workspace as zero_output_workspace
 
 
@@ -400,6 +400,10 @@ def _scientific(root, packet):
                 status["active_pids"] == [] and status["cpu_tokens_held"] == status["cpu_tokens_waiting"] == 0 and
                 status["active_solver"] is None and status["active_case_slug"] is None, "execution is not terminal")
     successful = 0
+    steady_cases = {}
+    restored_times = packet.get("ransTimes", {})
+    require(isinstance(restored_times, dict) and len(restored_times) <= len(proofs), "invalid steady time inventory")
+    restored_times = restored_times.copy()
     archive_attempts, archive_origins = set(), set()
     for polar in result["polars"]:
         require(polar["points"] == polar["attempts"], "unmatched recorded solver point")
@@ -459,6 +463,9 @@ def _scientific(root, packet):
                             point["status"] == ("done" if success else "failed"),
                             "cancelled partial archive is not bound to its scientific point")
                 archive_attempts.add(source["remoteResultAttemptId"])
+                if rans:
+                    case = PurePosixPath(key).parents[1]
+                    steady_cases.setdefault(case, []).append((manifest, restored_times.pop(item["brokeredUploadId"], None)))
                 if success and not rans:
                     exports = verified_transient_vtk(root, key, manifest)
                     for name, identities in exports.items():
@@ -472,6 +479,15 @@ def _scientific(root, packet):
                     require(path not in declared, "overlapping original media")
                     declared[path] = (source, "video/mp4" if kind == "video" else "image/png")
     require(not by_path, "unmatched archive")
+    require(not restored_times, "unmatched restored steady time")
+    for case, sources in steady_cases.items():
+        archived = _marched_working_files(root, case, sources)
+        if archived:
+            copies["vtkContentSealed"] = True
+            copies.setdefault("marchedCases", set()).add(case.as_posix())
+            sealed = copies.setdefault("marchedFiles", {})
+            for name, identity in archived.items():
+                require(sealed.setdefault(name, identity) == identity, "conflicting shared RANS source")
     if with_media:
         require(successful > 0 and len(archive_origins) == 1, "completed job has no single successful solver scope")
         copies["mediaAuthority"] = _media_authority(root, media_rows, selected_rows, declared, media_files,
@@ -497,6 +513,63 @@ def _scientific(root, packet):
 _ZONES = {"cellZones", "faceZones", "pointZones", "nonOrthoFaces"}
 _ZONE_PATH = r"constant/polyMesh/(?:(?:cell|face|point)Zones|sets/nonOrthoFaces)"
 _MATERIAL_DOMAIN_DIAGNOSTIC = "material-domain-diagnostic.json"
+
+
+def _marched_working_files(root, case, sources):
+    """Only accepted, independently restored angles of this exact base case.
+
+    The producer appends hold UUIDs and VTK frames while marching. Repeated
+    members must agree, even when the ordinary log and series have advanced.
+    """
+    identities, snapshots = {}, []
+    mesh_link = root / case / "constant/polyMesh"
+    mesh = mesh_link.resolve(strict=True) if mesh_link.is_symlink() else mesh_link
+    if mesh != mesh_link:
+        require(mesh.is_relative_to(root) and
+                re.fullmatch(r"meshes/[^/]+/recipe-[a-f0-9]+/constant/polyMesh", mesh.relative_to(root).as_posix()) and
+                Path(os.path.abspath(mesh_link.parent / os.readlink(mesh_link))) == mesh,
+                "steady mesh link differs from its owned recipe")
+
+    def own(path, entry, role):
+        identity = (entry["byteSize"], entry["sha256"])
+        require(entry.get("role") == role and identities.setdefault(path.as_posix(), identity) == identity,
+                "ambiguous archived RANS member")
+
+    for manifest, saved in sources:
+        require(_case_path(root.name, manifest["casePath"], case) == case ==
+                _case_path(root.name, manifest["postPath"], case), "unowned steady solver")
+        excluded = tuple(PurePosixPath(ex) for ex in (*manifest.get("bundleExcludes", []), "frames"))
+        members, logs, requests, dictionaries = {}, set(), set(), set()
+        for entry in manifest["files"]:
+            name = PurePosixPath(entry["path"])
+            require(name.as_posix() == entry["path"] and not name.is_absolute() and ".." not in name.parts and
+                    entry["path"] not in members, "ambiguous archived RANS path")
+            if any(name.is_relative_to(ex) for ex in excluded):
+                continue
+            members[entry["path"]] = entry
+            if name.parts[:2] == ("openfoam", "constant") and re.fullmatch(
+                    _ZONE_PATH, name.relative_to("openfoam").as_posix()):
+                own(mesh.relative_to(root) / name.relative_to("openfoam/constant/polyMesh"), entry, "mesh")
+            elif name.parent == PurePosixPath("openfoam/logs") / case.name and name.name.startswith("log.ransHold."):
+                token = name.name.removeprefix("log.ransHold.")
+                require(_UUID.fullmatch(token), "unowned RANS hold log")
+                logs.add(token)
+                own(case / name.name, entry, "log")
+            elif name.parts[:3] == ("openfoam", "system", "ransHold"):
+                require(len(name.parts) == 5 and _UUID.fullmatch(name.parts[3]) and
+                        name.name in ("request.json", "controlDict", "fvSolution"), "unowned RANS hold member")
+                if name.name == "request.json":
+                    requests.add(name.parts[3])
+                else:
+                    dictionaries.add(name.parts[3])
+                own(case / name.relative_to("openfoam"), entry, "dictionary")
+        require(logs == requests and dictionaries <= requests, "unpaired RANS hold log and request")
+        if saved is not None:
+            require(manifest.get("windowStart") is None and manifest.get("windowEnd") is None,
+                    "steady VTK has a transient field window")
+        snapshots.append((members, saved))
+    identities.update(verified_marched_vtk(root, case, mesh, snapshots))
+    return identities
 
 
 def _archived_working_logs(job, place, manifest):
@@ -584,6 +657,12 @@ def _file_identity(device, st, link):
 
 def _entries(root, *, detached=False, copies=None, content=False, snapshot=None):
     """Pin each inode. Directory times change during the removal of its children."""
+    marched = (copies or {}).get("marchedFiles", {})
+    exact_trees = tuple(f"{case}/{folder}/" for case in (copies or {}).get("marchedCases", ())
+                        for folder in ("VTK", "system/ransHold"))
+    exact_dirs = {path.rsplit("/", 1)[0] for path in marched if path.startswith(exact_trees)}
+    outstanding = set(marched)
+    require(not outstanding or (content and not detached), "unsealed marched RANS inventory")
     required_files = (copies or {}).get("requiredFiles", {})
     require(isinstance(required_files, dict), "ambiguous required archived diagnostics")
     for path, identities in required_files.items():
@@ -604,6 +683,7 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
     allocated = 0
     while stack:
         directory, prefix, members = stack.pop()
+        exact_tree = bool(exact_trees) and prefix.startswith(exact_trees)
         with os.scandir(directory) as children:
             for child in children:
                 path = prefix + child.name
@@ -613,6 +693,7 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                 if members is not None:
                     require(child.name not in members, "duplicate retirement entry")
                 if stat.S_ISDIR(st.st_mode):
+                    require(not exact_tree or path in exact_dirs, "unowned marched RANS directory")
                     nested = {} if members is not None else None
                     if members is not None:
                         members[child.name] = (device, st.st_ino, st.st_mode, nested)
@@ -620,6 +701,7 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                 else:
                     link = None
                     require(st.st_nlink == 1, "another execution shares a file")
+                    require(not exact_tree or path in marched, "unowned marched RANS output")
                     if stat.S_ISLNK(st.st_mode):
                         # The ordinary replay has already authenticated both kinds of link.
                         # They may dangle after the atomic detach. Never follow one there.
@@ -637,7 +719,7 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                         elif prefix and not prefix.startswith("continuation-metadata/"):
                             # After detach every surviving entry must still be a
                             # member of the exact digest set sealed before rename.
-                            require(detached or child.name in _SCRATCH or re.fullmatch(r"log\.a[0-9]+", child.name) or
+                            require(detached or path in marched or child.name in _SCRATCH or re.fullmatch(r"log\.a[0-9]+", child.name) or
                                     re.fullmatch(r"cases/[^/]+/a[0-9]+/evidence/", prefix) or
                                     _restored_extra(child, path, st, copies),
                                     "unidentified job output")
@@ -654,11 +736,15 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                                     st.st_mtime_ns == after.st_mtime_ns and st.st_ctime_ns == after.st_ctime_ns,
                                     "sealed file content changed")
                         key.append(digest)
+                        if path in marched:
+                            require(marched[path] == (st.st_size, digest), "marched RANS file content changed")
+                            outstanding.remove(path)
                     files += 1
                 require(len(fingerprints) < _MAX_ENTRIES, "working tree exceeds retirement limit")
                 fingerprint = hashlib.sha256(_encode(key)).digest()
                 fingerprints.add(fingerprint)
                 allocated += st.st_blocks * 512
+    require(not outstanding, "missing or redirected marched RANS file")
     return fingerprints, files, allocated + root.lstat().st_blocks * 512
 
 

@@ -6179,13 +6179,15 @@ def test_worker_retirement_merges_material_domain_diagnostics_across_manifests(w
 
 
 def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_format="16g", time_kind="Float32", series_format=None,
-                                   index_order=None, neighbour_format=None):
+                                   index_order=None, neighbour_format=None, steady_time=None):
     """A complete seven-file export backed by real archive members, not suffixes."""
     import struct
     import math
     value, index = (("0.0459919559966567512", "296430") if time_format in {"12g", "17g"} else
                     ("1.52644822211456899", "76125") if time_format == "15g" else
                     ("600.245785206681717", "76125"))
+    if steady_time is not None:
+        value = index = str(steady_time)
     saved = float(value)
     time = format(saved, "." + time_format)
     frame = f"{solver.name}_{index}"
@@ -6241,8 +6243,10 @@ def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_fo
     series_time = float(format(saved, "." + (series_format or ("12g" if time_format == "12g" else "8g"))))
     if fault == "near-series":
         series_time = math.nextafter(series_time, math.inf)
-    vtk[f"{solver.name}.vtm.series"] = json.dumps({"file-series-version": "1.0", "files": [
-        {"name": frame + ".vtm", "time": series_time}]}).encode()
+    series = solver / "VTK" / f"{solver.name}.vtm.series"
+    previous = json.loads(series.read_bytes())["files"] if steady_time is not None and series.exists() else []
+    vtk[series.name] = json.dumps({"file-series-version": "1.0", "files": [
+        *previous, {"name": frame + ".vtm", "time": series_time}]}).encode()
     cells = 2 if interior else 1
     internal = ("<UnstructuredGrid>" + time_data + f"<Piece NumberOfPoints='{len(vertices)}' NumberOfCells='{cells}'>" +
                 "<Points>" + array("Points", [x for point in vertices for x in point], 3) + "</Points><Cells>" +
@@ -6308,7 +6312,15 @@ def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_fo
     if fault == "overflow-mesh":
         mesh["points"] = mesh["points"].replace(b"(1 0 0)", b"(1e300 0 0)")
     members = {"VTK/" + name: raw for name, raw in vtk.items() if name.endswith(("internal.vtu", ".series"))}
-    members.update({"openfoam/transient/constant/polyMesh/" + name: raw for name, raw in mesh.items()})
+    prefix = "openfoam/transient" if steady_time is None else "openfoam"
+    if steady_time is not None:
+        # A marched solver leaves earlier internal volumes alongside the new
+        # export. Its archive retains all of them but only the latest field.
+        members.update({path.relative_to(solver).as_posix(): path.read_bytes()
+                        for path in (solver / "VTK").glob("*/internal.vtu")})
+        for zone in ("cellZones", "faceZones", "pointZones", "sets/nonOrthoFaces"):
+            mesh[zone] = foam(Path(zone).name, "labelList", "0 ()")
+    members.update({prefix + "/constant/polyMesh/" + name: raw for name, raw in mesh.items()})
     for field in ("U", "p", "k", "nut", "omega", "phi", "yPlus"):
         members[f"time_directories/{time}/{field}"] = foam(field, "volVectorField" if field == "U" else "volScalarField",
             "dimensions [0 0 0 0 0 0 0]; internalField uniform 0; boundaryField {}", time)
@@ -6316,7 +6328,8 @@ def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_fo
         value = format(math.nextafter(saved, math.inf), ".18g")
     elif fault == "non-18g-saved":
         value = time
-    time_raw = foam("time", "dictionary", f'value {value}; name "{time}"; index {index}; deltaT 0.0004; deltaT0 0.0004;', time + "/uniform")
+    step = "1" if steady_time is not None else "0.0004"
+    time_raw = foam("time", "dictionary", f'value {value}; name "{time}"; index {index}; deltaT {step}; deltaT0 {step};', time + "/uniform")
     if fault == "wrong-saved-index":
         time_raw = time_raw.replace(b"index 76125", b"index 76126")
     elif fault == "wrong-saved-name":
@@ -6362,6 +6375,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     from airfoilfoam.evidence_store import create_tar_zst
 
     options = getattr(request, "param", None)
+    marched = isinstance(options, dict) and options.get("marchedRans", False)
+    march_fault = options.get("marchFault") if marched else None
     vtk = options.get("vtk", False) if isinstance(options, dict) else False
     vtk_fault = options.get("vtkFault") if isinstance(options, dict) else None
     legacy_count = options.get("legacyAccepted") if isinstance(options, dict) else None
@@ -6370,7 +6385,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     cancelled_partial = isinstance(partial_count, int) and partial_count > 0
     empty = options == "failed-no-media"
     legacy_rans = options == "closed-stripped-rans"
-    rans = options == "accepted-rans" or legacy_rans or bool(legacy_count) or (
+    rans = marched or options == "accepted-rans" or legacy_rans or bool(legacy_count) or (
         isinstance(options, dict) and options.get("acceptedRans", False))
     job = "8810be0c-7dae-4539-9024-a738a4950e7b"
     root = tmp_path / "jobs" / job
@@ -6417,9 +6432,16 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     _write_json(root / "status.json", {"job_id": job, "state": state, "phase": state,
                 "completed_cases": case_count, "total_cases": total_cases, "active_pids": [], "cpu_tokens_held": 0,
                 "cpu_tokens_waiting": 0, "active_solver": None, "active_case_slug": None})
-    mesh = _write(root / "cases/c0p05_u166/constant/polyMesh/points", b"shared original mesh")
+    mesh_dir = root / "cases/c0p05_u166/constant/polyMesh"
+    if marched:
+        shared = root / "meshes/c0p05" / ("recipe-" + "7" * 64) / "constant/polyMesh"
+        shared.mkdir(parents=True)
+        mesh_dir.parent.mkdir(parents=True)
+        mesh_dir.symlink_to(shared, target_is_directory=True)
+    mesh = _write(mesh_dir / "points", b"shared original mesh")
     other = _write(root.parent / "unrelated/keep", b"another execution")
     proofs, reads, attempts, media = [], [], [], []
+    captured, holds = {}, {}
     originals, scaled = [], []
     material_diagnostics = []
     archive_paths = []
@@ -6442,17 +6464,17 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         if success:
             for number, field in enumerate(fields):
                 original = _write(case / f"a{index}/images/{field}.png", png(32, 24, number + 1))
-                thumb = original if legacy_count else _write(folder / f"scaled_media/default_v1_zoom2/v8/{field}.png", png(8, 6, number + 1))
+                thumb = original if legacy_count or marched else _write(folder / f"scaled_media/default_v1_zoom2/v8/{field}.png", png(8, 6, number + 1))
                 originals.append(original)
                 point_originals.append(original)
-                if not legacy_count:
+                if not legacy_count and not marched:
                     scaled.append(thumb)
                     if isinstance(options, dict) and options.get("oldScale"):
                         _write(folder / f"scaled_media/default_v1_zoom2/v7/{field}.png", png(7, 5, number + 2))
                 images[field] = f"a{index}/images/{field}.png"
                 kept.append({"path": thumb.relative_to(root).as_posix(), "field": field,
                              "sha256": sha(thumb.read_bytes()), "byteSize": thumb.stat().st_size})
-        members = {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
+        members = {} if marched else {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
         for name, raw in members.items():
             _write(solver / Path(name).relative_to("time_directories"), raw)
         if material_diagnostic_count:
@@ -6483,20 +6505,51 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
             log = f"Time = {index + 1}\nconverged steady solver\n".encode()
             members[f"openfoam/logs/{case.name}/log.simpleFoam"] = log
             _write(case / "log.simpleFoam", log)
+        if marched:
+            for step in range(7 if index < 6 else 6):
+                token = uuid(8000 + 10 * index + step)
+                log = _write(case / ("log.ransHold." + token), f"hold {token}\n".encode())
+                holds[f"openfoam/logs/{case.name}/{log.name}"] = log.read_bytes()
+                for name in ("request.json", "controlDict", "fvSolution"):
+                    raw = (json.dumps({"version": 1, "kind": "bounded-rans-hold", "aoa_deg": angle,
+                                       "start_iteration": step * 200, "requested_end_iteration": (step + 1) * 200,
+                                       "maximum_iteration": 3000, "speed": 166, "chord": 0.05}) + "\n").encode() \
+                        if name == "request.json" else f"{name} {token}".encode()
+                    _write(case / "system/ransHold" / token / name, raw)
+                    holds[f"openfoam/system/ransHold/{token}/{name}"] = raw
+            members.update(holds)
+            members.update(_worker_retirement_vtk_fixture(solver, steady_time=(index + 1) * 1500,
+                           encoding=options.get("encoding", "ascii"), neighbour_format="full", index_order="inlet-first"))
+            if index == 4:
+                if march_fault == "unpaired":
+                    del members[next(name for name in members if name.endswith("/request.json"))]
+                if march_fault == "changed-prefix":
+                    members[f"VTK/{case.name}_1500/internal.vtu"] += b"\n"
+                if march_fault == "field":
+                    del members["time_directories/7500/omega"]
+                if march_fault == "mesh":
+                    members["openfoam/constant/polyMesh/points"] += b"\n"
+                if march_fault == "time-index":
+                    name = "time_directories/7500/uniform/time"
+                    members[name] = members[name].replace(b"index 7500", b"index 7501")
+                    _write(solver / "7500/uniform/time", members[name])
         if vtk and index == 3:
             members.update(_worker_retirement_vtk_fixture(solver, options.get("vtkEncoding", "ascii"), vtk_fault,
                 options.get("vtkTime", "16g"), options.get("vtkTimeType", "Float32"), options.get("vtkSeries"),
                 options.get("vtkOrder"), options.get("vtkNeighbour")))
         manifest_path = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
             "aoaDeg": float(angle), "methodKey": "openfoam.rans" if rans else "openfoam.urans", "unsteady": False if rans else not success,
-            **({"windowStart": 0.04 if options.get("vtkTime") in {"12g", "17g"} else 1.5 if options.get("vtkTime") == "15g" else 600.1061888607696,
+            **({"windowStart": None, "windowEnd": None, "bundleExcludes": ["frames"]} if marched else
+               {"windowStart": 0.04 if options.get("vtkTime") in {"12g", "17g"} else 1.5 if options.get("vtkTime") == "15g" else 600.1061888607696,
                 "windowEnd": 0.046 if options.get("vtkTime") in {"12g", "17g"} else 1.6 if options.get("vtkTime") == "15g" else 600.2461888607696,
                 "bundleExcludes": ["frames"]}
                if vtk and index == 3 else {}),
             "media": {"instantaneous": images}, "files": [
                 {"path": name, "sha256": sha(raw), "byteSize": len(raw),
-                 **({"role": ("vtk_window" if name.startswith("VTK/") else "mesh" if "polyMesh" in name else "time_directory")}
-                    if vtk and index == 3 and vtk_fault != "missing-roles" else {})}
+                 **({"role": ("vtk_window" if name.startswith("VTK/") else "mesh" if "polyMesh" in name else
+                              "log" if name.startswith("openfoam/logs/") else "dictionary" if name.startswith("openfoam/system/")
+                              else "time_directory")}
+                    if marched or vtk and index == 3 and vtk_fault != "missing-roles" else {})}
                 for name, raw in sorted(members.items())]})
         manifest_raw = manifest_path.read_bytes()
         source = tmp_path / "canonical-payloads" / str(index)
@@ -6544,7 +6597,13 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                          "images": images, "mean_images": {}, "video": {}, "evidence_artifacts": artifacts})
         if legacy_count:
             attempts[-1].update(cl=0.43, cd=0.018, cm=-0.03)
-        restored = restore_archive(root, {"archive": archive, "manifest": proof}, io.BytesIO(record.path.read_bytes()))
+        restored = restore_archive(root, {"archive": archive, "manifest": proof, "captureRansTime": marched},
+                                   io.BytesIO(record.path.read_bytes()))
+        if marched:
+            captured[upload] = restored.pop("ransTime")
+            if index == 0:
+                assert restored == restore_archive(root, {"archive": archive, "manifest": proof},
+                                                   io.BytesIO(record.path.read_bytes()))
         reads.append({"brokeredUploadId": upload, "generation": archive["generation"], "storedSha256": record.stored_sha256,
                       "storedByteSize": record.stored_size, "verifiedAt": now(), "restored": restored})
         proofs.append(proof)
@@ -6605,6 +6664,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                         "lock": retirement.inode(root / ".execute.lock")}}
     if ordinary is not None and not cancelled_partial:
         packet["ordinaryPlan"] = ordinary["plan"]
+    if marched:
+        packet["ransTimes"] = captured
     if not empty:
         packet["originalMedia"] = media
     if isinstance(options, dict) and options.get("selected"):
@@ -6857,7 +6918,7 @@ def test_worker_retirement_vtk_refuses_unsafe_or_unrelated_live_exports(worker_r
     assert all(path.is_file() for path in [*state.archive_paths, *state.originals, *state.scaled])
 
 
-@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True, "selected": True}], indirect=True)
+@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True, "selected": True}, {"marchedRans": True}], indirect=True)
 @pytest.mark.parametrize("interrupt", ["before-detach", "after-detach", "during-unlink", "after-unlink"])
 def test_worker_retirement_vtk_seals_content_and_recovers_partial_unlink(worker_retirement_job, monkeypatch, interrupt):
     state = worker_retirement_job
@@ -6872,7 +6933,9 @@ def test_worker_retirement_vtk_seals_content_and_recovers_partial_unlink(worker_
         raise InterruptedError()
     def fail_remove(folder):
         if interrupt == "during-unlink":
-            (folder / "cases/c0p05_u166/transient_a3/VTK/transient_a3_76125/boundary/airfoil.vtp").unlink()
+            case = folder / "cases/c0p05_u166"
+            frame = "VTK/c0p05_u166_1500" if "ransTimes" in state.packet else "transient_a3/VTK/transient_a3_76125"
+            (case / frame / "boundary/airfoil.vtp").unlink()
         else:
             remove(folder)
         raise InterruptedError()
@@ -6891,13 +6954,14 @@ def test_worker_retirement_vtk_seals_content_and_recovers_partial_unlink(worker_
     assert all(path.is_file() for path in state.archive_paths)
 
 
-@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True}], indirect=True)
+@pytest.mark.parametrize("worker_retirement_job", [{"vtk": True}, {"marchedRans": True}], indirect=True)
 @pytest.mark.parametrize("fault", ["live-content", "detached-content", "takeover"])
 def test_worker_retirement_vtk_rechecks_sealed_bytes_and_owner(worker_retirement_job, monkeypatch, fault):
     from copy import deepcopy
     state = worker_retirement_job
     apply = {**state.packet, **state.call()["result"], "action": "apply"}
-    patch = Path("cases/c0p05_u166/transient_a3/VTK/transient_a3_76125/boundary/airfoil.vtp")
+    frame = "VTK/c0p05_u166_1500" if "ransTimes" in state.packet else "transient_a3/VTK/transient_a3_76125"
+    patch = Path("cases/c0p05_u166") / frame / "boundary/airfoil.vtp"
     if fault != "live-content":
         def interrupt(source, destination):
             original(source, destination)
@@ -7511,6 +7575,7 @@ print(json.dumps(dict(receipt=result, entries=count, elapsed=elapsed, cpu=used, 
 
 
 @pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",
+    pytest.param({"marchedRans": True, "encoding": "binary-split"}, id="marched-rans"),
     pytest.param({"angle": 0.125, "wireAngle": "0.125"}, id="fractional-angle"),
     pytest.param({"angle": 1e-6, "wireAngle": "0.000001"}, id="decimal-angle"),
     pytest.param({"angle": 1e-7, "wireAngle": "1e-7"}, id="exponent-angle"),
@@ -7532,6 +7597,96 @@ def test_worker_retirement_stdin_rechecks_all_archives_and_originals(worker_reti
     assert _retention_snapshot(state.fence) == fence and state.other.read_bytes() == b"another execution"
     assert all(path.is_file() for path in state.archive_paths)
     assert state.call({**applied, "action": "recover"})["result"] == result
+    if "ransTimes" in state.packet:
+        from airfoilfoam.evidence_store import extract_verified_evidence_archive
+        # Re-read the canonical bytes even after removal of every live file.
+        for index, (proof, path) in enumerate(zip(state.packet["manifests"], state.archive_paths, strict=True)):
+            destination = state.volume / "independent-readback" / str(index)
+            name = f"time_directories/{(index + 1) * 1500}/uniform/time"
+            extract_verified_evidence_archive(path, destination, compression="zstd",
+                expected_manifest=before[proof["directory"] + "/evidence_manifest.json"][1])
+            assert (destination / name).read_bytes() == base64.b64decode(state.packet["ransTimes"][proof["brokeredUploadId"]])
+            assert len(list((destination / "VTK").glob("*/internal.vtu"))) == index + 1
+
+
+@pytest.mark.parametrize("worker_retirement_job", [
+    pytest.param({"marchedRans": True, "marchFault": fault}, id=fault)
+    for fault in ("unpaired", "changed-prefix", "field", "mesh", "time-index")
+], indirect=True)
+def test_worker_retirement_marched_rans_requires_consistent_independent_archives(worker_retirement_job):
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    assert "refused" in state.call()
+    assert _retention_snapshot(state.root) == before
+    assert not (state.fence / ".retirement-intent").exists()
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"marchedRans": True}], indirect=True)
+def test_worker_retirement_marched_rans_refuses_unowned_and_incomplete_survivors(worker_retirement_job):
+    state = worker_retirement_job
+    case = state.root / "cases/c0p05_u166"
+    vtk = case / "VTK"
+    frame = vtk / "c0p05_u166_1500"
+    assert len(state.originals) == 64 and not state.scaled
+    assert len(list(case.glob("log.ransHold.*"))) == len(list(case.glob("system/ransHold/*/request.json"))) == 54
+    assert len([p for p in vtk.rglob("*") if p.is_file()]) == 49
+    assert list(case.glob("*/uniform/time")) == [case / "12000/uniform/time"]
+    assert "result" in state.call()
+
+    def held(packet=None):
+        before = _retention_snapshot(state.root)
+        assert "refused" in state.call(packet)
+        assert _retention_snapshot(state.root) == before
+        assert not (state.fence / ".retirement-intent").exists() and not (state.fence / ".retiring").exists()
+
+    times = state.packet["ransTimes"]
+    first, second = list(times)[:2]
+    for invalid in ({key: value for key, value in times.items() if key != first},
+                    {**times, first: times[second]}, {**times, first: times[first] + "!"},
+                    {**times, first: base64.b64encode(base64.b64decode(times[first]) + b" ").decode()}):
+        held({**state.packet, "ransTimes": invalid})
+    held({**state.packet, "originalMedia": state.packet["originalMedia"][:-1]})
+    held({**state.packet, "readbacks": state.packet["readbacks"][:-1]})
+    for path in (case / "constant/polyMesh/pointZones", next(case.glob("log.ransHold.*")),
+                 next(case.glob("system/ransHold/*/request.json")), case / "12000/uniform/time", case / "12000/U",
+                 frame / "internal.vtu", vtk / "c0p05_u166.vtm.series", state.originals[0]):
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        held()
+        path.write_bytes(data)
+    for path, old, new in ((frame / "boundary/airfoil.vtp", b">0 1 3 1 2 3<", b">1 0 3 1 2 3<"),
+                           (frame / "boundary.vtm", b"boundary/inlet.vtp", b"boundary/other.vtp"),
+                           (vtk / "c0p05_u166_1500.vtm", b"_1500/internal", b"_3000/internal")):
+        data = path.read_bytes()
+        assert old in data
+        path.write_bytes(data.replace(old, new))
+        held()
+        path.write_bytes(data)
+    log = case / "log.simpleFoam"
+    latest = log.read_bytes()
+    log.write_bytes(b"Time = 1\nconverged steady solver\n")
+    held()  # These are genuine archived bytes for the wrong angle.
+    log.write_bytes(latest)
+    for path in (vtk / "U", frame / "boundary/extra.vtp",
+                 state.root / "meshes/c0p05" / ("recipe-" + "8" * 64) / "constant/polyMesh/pointZones",
+                 case / "system/ransHold/foreign/controlDict"):
+        _write(path, (case / "constant/polyMesh/pointZones").read_bytes())
+        held()
+        path.unlink()
+    held()  # Even an empty foreign hold directory is outside this case's archived roster.
+    (case / "system/ransHold/foreign").rmdir()
+    path = next(case.glob("log.ransHold.*"))
+    outside = state.volume / "unrelated-copy"
+    path.rename(outside)
+    held()
+    path.symlink_to(outside)
+    held()
+    path.unlink()
+    os.link(outside, path)
+    held()
+    path.unlink()
+    outside.rename(path)
+    assert "result" in state.call()
 
 
 @pytest.mark.parametrize("worker_retirement_job", [
