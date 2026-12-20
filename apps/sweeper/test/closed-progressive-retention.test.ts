@@ -81,7 +81,7 @@ import { databaseUrl } from "../../../packages/db/src/env";
 import { prepareClosedProgressiveFirstAttemptIndexes } from "@aerodb/db/online-partial-indexes";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
 import { findNextClosedWorkingFileReverification } from "../src/closed-working-file-reverification-lane";
-import { HUB_TIME_PREVIEW_JOB,HubTimePreviewRefused,readHubTimePreviewScope,previewHubProgressiveTimeDuplicates } from "../src/hub-progressive-time-preview";
+import { HUB_TIME_PREVIEW_JOB,HubTimePreviewRefused,hubTimePreviewCommand,readHubTimePreviewScope,previewHubProgressiveTimeDuplicates } from "../src/hub-progressive-time-preview";
 
 const client = createClient();
 afterAll(() => client.sql.end());
@@ -161,7 +161,15 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
           VALUES(${a.archiveId}::uuid,${id}::uuid,${member.path})`);
       }
     }
-    const nativeCommand=(fault="")=>[python,"-B",bridge,volume,"preview",...(fault?[fault]:[])];
+    const program=await readFile(join(repo,"scripts/deploy/preview-hub-progressive-time-duplicates.py"),"utf8");
+    const retention=await readFile(join(repo,"src/airfoilfoam/retention.py"),"utf8");
+    const command=hubTimePreviewCommand("app-worker-1",program,retention);
+    expect(command.slice(0,7)).toEqual(["docker","exec","-i","app-worker-1","python3","-B","-c"]);
+    expect(command).toHaveLength(9);
+    expect(() => hubTimePreviewCommand("app-worker-1",program+"\n",retention)).toThrow("preview-bundle-drift");
+    expect(() => hubTimePreviewCommand("app-worker-1",program,retention.replace("def _full_strip_manifest_members(", "def missing("))).toThrow("preview-bundle-drift");
+    const nativeCommand=(fault="")=>[python,"-B",bridge,volume,"preview",fault,command[7]!,
+      command[8]!+(fault==="mapper-drift"?"\n":"")];
     const preview=(fault="",signal=AbortSignal.timeout(30_000))=>previewHubProgressiveTimeDuplicates(db,{nativeCommand:nativeCommand(fault),signal});
     const inventory=async()=>JSON.parse((await promisify(execFile)(python,["-B","-c",
       "import pathlib,hashlib,json,sys; p=pathlib.Path(sys.argv[1]); print(json.dumps([(str(f.relative_to(p)),hashlib.sha256(f.read_bytes()).hexdigest(),f.stat().st_mtime_ns) for f in sorted(p.rglob('*')) if f.is_file()]))",
@@ -179,10 +187,21 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
     expect((second.native as typeof native).inventorySha256).toBe(native.inventorySha256);
     expect(second.scopeSha256).toBe(first.scopeSha256);
     expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("8");
+    const current=await preview("current");
+    expect(current.scopeSha256).toBe(first.scopeSha256);
+    expect(current.native).toEqual(first.native);
+    expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("8");
     expect(await inventory()).toEqual(original);
-    // Both failure paths execute the real generation-pinned all-members
+    for (const [fault,reason] of [["reader-drift","worker-reader-drift"],["mapper-drift","manifest-mapper-drift"]] as const) {
+      await expect(preview(fault)).rejects.toThrow("native/"+reason);
+      expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("0");
+    }
+    // These failure paths execute the real generation-pinned all-members
     // verifier; no upload/cleanup path is involved in the product preview.
     await expect(preview("generation")).rejects.toThrow("native/verification-failed");
+    await expect(preview("generation-race")).rejects.toThrow("native/verification-failed");
+    expect(existsSync(join(volume,"conditional-get"))).toBe(true);
+    expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("0");
     await expect(preview("tail")).rejects.toThrow("native/verification-failed");
     const privateError=await preview("private").catch(error=>error);
     expect(privateError).toBeInstanceOf(HubTimePreviewRefused);

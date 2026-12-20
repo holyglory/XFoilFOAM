@@ -8,28 +8,45 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
+root = Path(sys.argv[1])
+action = sys.argv[2]
+fault = sys.argv[3] if len(sys.argv) > 3 else ""
+if action == "preview" and fault != "current":
+    # Only this disposable subprocess imports the original HUB reader.
+    sys.path.insert(0, str(root / ("drift" if fault == "reader-drift" else "legacy")))
+    from airfoilfoam import retention
+    assert not hasattr(retention, "_full_strip_manifest_members")
 sys.path.insert(0, str(ROOT / "tests"))
 from test_evidence_migration import _FakeClient, _FakeBlob, _StoredObject
 from airfoilfoam.config import Settings
 from airfoilfoam.evidence_runtime import evidence_pointer_path
 from airfoilfoam.evidence_store import EvidenceObjectStore, create_tar_zst
 
-native = runpy.run_path(str(ROOT / "scripts/deploy/preview-hub-progressive-time-duplicates.py"))
+entry = ROOT / "scripts/deploy/preview-hub-progressive-time-duplicates.py"
+native = runpy.run_path(str(entry))
 JOB = native["JOB"]
-root = Path(sys.argv[1])
-action = sys.argv[2]
 settings = Settings(data_dir=root / "data", evidence_bucket="test-bucket")
 job = settings.job_dir(JOB)
 sha = lambda raw: hashlib.sha256(raw).hexdigest()
 
 
 def prepare():
+    revision = "fa203eb3f6c4458c27a94c9965a0539ff2c026af"
+    legacy = root / "legacy" / "airfoilfoam"
+    legacy.mkdir(parents=True)
+    for name in ("__init__", "config", "evidence_runtime", "evidence_store", "retention", "evidence_migration"):
+        path = f"src/airfoilfoam/{name}.py"
+        (legacy / f"{name}.py").write_bytes(subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT))
+    # A still-importable but unreviewed archive reader must fail before I/O.
+    drift = shutil.copytree(legacy, root / "drift" / "airfoilfoam") / "evidence_store.py"
+    drift.write_bytes(drift.read_bytes().replace(b"if fresh_download:", b"if fresh_download is True:", 1))
     job.mkdir(parents=True)
     (job / ".execute.lock").write_bytes(b"")
     for name in ("request", "status", "result"):
@@ -84,7 +101,7 @@ def preview():
     for obj in json.loads((root / "objects.json").read_text()):
         client.objects[obj["bucket"],obj["key"]] = _StoredObject(base64.b64decode(obj["data"]),
             obj["metadata"], obj["contentType"], obj["crc32c"], obj["generation"])
-    fault = sys.argv[3] if len(sys.argv)>3 else ""
+    assert entry.read_bytes() == sys.argv[4].encode()
     lock = None
     if fault:
         if fault == "private":
@@ -104,6 +121,17 @@ def preview():
         obj = next(iter(client.objects.values()))
         if fault == "generation":
             obj.generation += 1
+        elif fault == "generation-race":
+            # Metadata matches. Replace the object only after reload, before
+            # the real reader's generation-conditional download reaches GCS.
+            download = _FakeBlob.download_to_filename
+            def replace_before_get(self, filename, **kwargs):
+                current = self.client.objects[self.identity]
+                if kwargs.get("if_generation_match") == current.generation:
+                    (root / "conditional-get").touch()
+                current.generation += 1
+                return download(self, filename, **kwargs)
+            _FakeBlob.download_to_filename = replace_before_get
         elif fault == "tail":
             obj.data += b"bad trailing bytes"
         elif fault == "local":
@@ -115,7 +143,7 @@ def preview():
     with tempfile.TemporaryDirectory() as temporary:
         store = EvidenceObjectStore("test-bucket", Path(temporary), client=client)
         try:
-            code = native["serve"](settings=settings, store=store)
+            code = native["serve"](sys.argv[5], settings=settings, store=store)
         finally:
             if lock:
                 lock.close()
