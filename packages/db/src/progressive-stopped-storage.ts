@@ -47,6 +47,25 @@ export async function assertStoppedProgressiveStorageAdmission(
   db: DB,
   delivery: ProgressiveRemoteEvidenceDelivery,
 ) {
+  return checkStoppedProgressiveStorage(db, delivery);
+}
+
+// Recovery may create a new scientific link. An immutable storage receipt
+// alone only authorizes idempotent delivery replay. Both the rollback-only
+// probe and the publishing transaction must lock and recheck closed ownership.
+export async function assertStoppedProgressiveStorageRecovery(
+  db: DB,
+  delivery: ProgressiveRemoteEvidenceDelivery,
+  finalReport: ProgressiveRemoteReport,
+) {
+  await checkStoppedProgressiveStorage(db, delivery, { finalReport });
+}
+
+async function checkStoppedProgressiveStorage(
+  db: DB,
+  delivery: ProgressiveRemoteEvidenceDelivery,
+  recovery?: { finalReport: ProgressiveRemoteReport },
+) {
   const source = await resolveProgressiveRemoteEvidence(db, delivery);
   if (!source)
     throw new ProgressiveRemoteEvidenceConflict(
@@ -57,28 +76,35 @@ export async function assertStoppedProgressiveStorageAdmission(
   if (existing?.storage_only === true) {
     if (existing.remote_result_id !== delivery.remoteResultId || existing.remote_result_attempt_id !== delivery.remoteResultAttemptId)
       throw new ProgressiveRemoteEvidenceConflict("Stopped replay changed its immutable remote result or attempt");
-    return { source, kind: "retained-replay" as const };
+    if (!recovery) return { source, kind: "retained-replay" as const };
+  } else if (recovery) {
+    throw new ProgressiveRemoteEvidenceConflict("Stopped recovery requires an immutable storage-only receipt");
   }
-  const [promise] = await db.execute(sql`SELECT status FROM sync_sweep_promises
-    WHERE id=${delivery.promiseId}::uuid`);
-  if (promise?.status === "active") {
-    if (preparedFinals.get(delivery.progressiveEvidence)) throw new ProgressiveRemoteEvidenceConflict("Stopped assignment changed after preparation");
-    const { assertProgressiveStoppedFailedEvidenceJob } = await import("./progressive-cfd-evidence");
-    await assertProgressiveStoppedFailedEvidenceJob(db, delivery);
-    return { source, kind: "current-failed" as const };
+  if (!recovery) {
+    const [promise] = await db.execute(sql`SELECT status FROM sync_sweep_promises
+      WHERE id=${delivery.promiseId}::uuid`);
+    if (promise?.status === "active") {
+      if (preparedFinals.get(delivery.progressiveEvidence)) throw new ProgressiveRemoteEvidenceConflict("Stopped assignment changed after preparation");
+      const { assertProgressiveStoppedFailedEvidenceJob } = await import("./progressive-cfd-evidence");
+      await assertProgressiveStoppedFailedEvidenceJob(db, delivery);
+      return { source, kind: "current-failed" as const };
+    }
   }
-  const preparedFinal = preparedFinals.get(delivery.progressiveEvidence);
+  const preparedFinal = recovery ? recovery.finalReport : preparedFinals.get(delivery.progressiveEvidence);
   if (preparedFinal === null) throw new ProgressiveRemoteEvidenceConflict("Active assignment stopped after preparation; retry the exact delivery");
   const [stopped] = await db.execute(sql`
     SELECT job.status,job.engine_job_id,promise.status AS promise_status,
-      stop.proof,stop.proof_signature,latest.report,latest.content_signature
+      stop.proof,stop.proof_signature,latest.report,latest.content_signature,latest.sequence
     FROM sim_jobs job
     JOIN sync_sweep_promises promise ON promise.id=${delivery.promiseId}::uuid
     JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=job.id AND dispatch.promise_id=promise.id
     JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=job.id AND stop.engine_job_id=job.engine_job_id
-    JOIN LATERAL (SELECT ${preparedFinal ? sql`NULL::jsonb` : sql`resolve_progressive_report(to_jsonb(progressive_remote_reports.*))`} AS report,content_signature FROM progressive_remote_reports
+    JOIN LATERAL (SELECT ${preparedFinal ? sql`NULL::jsonb` : sql`resolve_progressive_report(to_jsonb(progressive_remote_reports.*))`} AS report,content_signature,sequence FROM progressive_remote_reports
       WHERE sim_job_id=job.id ORDER BY sequence DESC LIMIT 1) latest ON true
     WHERE job.id=${delivery.engineJobId}::uuid
+      ${recovery ? sql`AND job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL
+        AND (job.ingest_lease_expires_at IS NULL OR job.ingest_lease_expires_at<=clock_timestamp())
+        AND promise.registered_solver_id=dispatch.solver_id AND dispatch.solver_id=${delivery.solverId}::uuid` : sql``}
       AND (
         (
           job.status IN ('done','failed','cancelled')
@@ -116,6 +142,7 @@ export async function assertStoppedProgressiveStorageAdmission(
   );
   if (
     proof.job_id !== delivery.engineJobId ||
+    (recovery && latest.report.sequence !== Number(stopped.sequence)) ||
     latest.contentSignature !== stopped.content_signature ||
     !isFinalProgressiveRemoteReport(latest.report) ||
     !latest.report.stopProof ||

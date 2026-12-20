@@ -2836,6 +2836,11 @@ tier="development"
 requires=["dependencies","fixture-ownership"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","admits exactly one reviewed withdrawn RANS retry through the normal claim|refuses stale or edited retry reviews|refuses non-withdrawn, superseded"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
+[[test.progressive.check]]
+name="evidence-accounting-guards"
+tier="development"
+requires=["dependencies","fixture-ownership"]
+command=["/usr/bin/corepack","pnpm","--filter","@aerodb/db","exec","vitest","run","test/campaign-profile-enrollment.test.ts","-t","replays a signed remote point|republishes current-scope storage-only evidence|requires exact engine identity|rolls back a batch containing evidence|rejects an attempt attached to a different physical cell|retains exact stopped failed attempts without canonical publication"]
 
 [test.enrollment]
 timeout_seconds=1200

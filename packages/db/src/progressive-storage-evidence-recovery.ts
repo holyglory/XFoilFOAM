@@ -20,7 +20,7 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 import { settleProgressiveCfdExecution } from "./progressive-cfd-settlement";
 import { assertProgressiveStorageEvidenceRecoveryHost } from "./progressive-storage-recovery-scope";
 import { readProgressiveRemoteRetention } from "./progressive-remote-retention";
-import { assertStoppedProgressiveStorage } from "./progressive-stopped-storage";
+import { assertStoppedProgressiveStorageRecovery } from "./progressive-stopped-storage";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const DEFAULT_LIMIT = 32;
@@ -90,9 +90,9 @@ async function probeProgressiveStorageReadiness(db: DB, jobId: string) {
       const connection = transaction as unknown as DB;
       const retained = await readProgressiveRemoteRetention(connection, jobId);
       if (retained.kind === "retained") {
-        const archived = retained.sources.filter((source) => source.archived);
+        const archived = retained.sources.filter((source) => source.archived && source.storageOnly);
         if (archived.length) {
-          await assertStoppedProgressiveStorage(connection, archived[0].delivery);
+          await assertStoppedProgressiveStorageRecovery(connection, archived[0].delivery, retained.report);
           for (const source of archived) ready.add(source.resultAttemptId);
         }
       }
