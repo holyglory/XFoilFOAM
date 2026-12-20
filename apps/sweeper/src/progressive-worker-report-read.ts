@@ -1,5 +1,9 @@
 import type { DB } from "@aerodb/db/client";
-import { executeWorkerReportReadSql, type ProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
+import {
+  executeWorkerReportReadSql,
+  type ProgressiveReportArchiveReader,
+} from "@aerodb/db/progressive-report-reader";
+import type { ProgressiveReportArchiveReadIdentity } from "@aerodb/db/progressive-report-archive";
 import type { SQL } from "drizzle-orm";
 import { readStoredWorkerArchiveText } from "./report-archive-broker-client";
 import { localQuery } from "./progressive-worker-cold-staging-copies";
