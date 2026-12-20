@@ -113,6 +113,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         SELECT * FROM public.progressive_worker_reports WHERE sim_job_id=${executionId}::uuid`);
       const archived = await archiveReportFixture(connection, "worker", executionId, Number(source.sequence));
       const readerScopes: Array<"wrapped-delivery" | "ordinary-reclaim"> = [];
+      let revokeDuringRead = false;
       const read = vi.fn(async (identity: ProgressiveReportArchiveIdentity, readerDb: DB,
         delivery?: { deadlineAtMs: number }) => {
         // The helper must preserve the same transaction in both scopes. Delivery
@@ -139,6 +140,10 @@ export async function verifyProgressiveWorkerArchiveDelivery(
           signature: archived.contentSignature, generation: "7",
           reportSha256: archived.proof.sha256, reportByteSize: archived.proof.byteSize,
         });
+        if (revokeDuringRead) {
+          await connection.execute(sql`UPDATE pg_temp.progressive_worker_reports SET acknowledged_at=NULL
+            WHERE sim_job_id=${executionId}::uuid AND sequence=${source.sequence}`);
+        }
         return archived.text;
       });
       installProgressiveReportArchiveReader({ read });
@@ -763,9 +768,7 @@ export async function verifyProgressiveWorkerArchiveDelivery(
           WHERE sim_job_id=${executionId}::uuid`);
         expect(protectedOriginal).toMatchObject({completed_at:null,last_error:"Historical raw gateway owns this execution"});
         expect(readerScopes.slice(wrappedSendReadCount),
-          "ordinary reclaim must read outside the delivery scope").toContain("ordinary-reclaim");
-        expect(readerScopes.slice(wrappedSendReadCount).every((scope) => scope === "ordinary-reclaim"),
-          "ordinary reclaim report reads must stay unwrapped").toBe(true);
+          "ordinary reclaim must restore its own report exactly once outside delivery").toEqual(["ordinary-reclaim"]);
         expect(engineReclaims).toBe(0);
         const due = () => connection.execute(sql`UPDATE progressive_worker_archive_reclaims SET retry_after=clock_timestamp()-interval '1 second'
           WHERE sim_job_id=${executionId}::uuid`);
@@ -816,6 +819,22 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         expect(Number(capacity.delay)).toBeGreaterThan(20);
         expect(Number(capacity.delay)).toBeLessThanOrEqual(30);
         expect(engineReclaims).toBe(0);
+        const [ack] = await connection.execute(sql`SELECT acknowledged_at::text AS stamp FROM pg_temp.progressive_worker_reports
+          WHERE sim_job_id=${executionId}::uuid AND sequence=${source.sequence}`);
+        expect(ack.stamp).toBeTruthy();
+        const beforeRevocation = readerScopes.length;
+        revokeDuringRead = true;
+        await due();
+        expect(await reclaimProgressiveArchives(connection, reclaimSettings, 1)).toBe(0);
+        expect(readerScopes.slice(beforeRevocation)).toEqual(["ordinary-reclaim"]);
+        expect((await connection.execute(sql`SELECT completed_at,last_error,claim_token FROM progressive_worker_archive_reclaims
+          WHERE sim_job_id=${executionId}::uuid`))[0]).toMatchObject({
+          completed_at: null, claim_token: null, last_error: "Progressive archive report association changed during verification",
+        });
+        expect(engineReclaims).toBe(0);
+        revokeDuringRead = false;
+        await connection.execute(sql`UPDATE pg_temp.progressive_worker_reports SET acknowledged_at=${ack.stamp}::timestamptz
+          WHERE sim_job_id=${executionId}::uuid AND sequence=${source.sequence}`);
         priorReads = fetcher.mock.calls.length;
         await connection.execute(
           sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true WHERE id=1`,
@@ -848,9 +867,11 @@ export async function verifyProgressiveWorkerArchiveDelivery(
         await connection.execute(
           sql`UPDATE progressive_worker_archive_reclaims SET retry_after=clock_timestamp()-interval '1 second' WHERE sim_job_id=${executionId}::uuid`,
         );
+        const beforeSuccess = readerScopes.length;
         expect(
           await reclaimProgressiveArchives(connection, reclaimSettings, 1),
         ).toBe(1);
+        expect(readerScopes.slice(beforeSuccess)).toEqual(["ordinary-reclaim"]);
         const [reclaimed] = await connection.execute(
           sql`SELECT completed_at IS NOT NULL AS complete,reclaimed_bytes,claim_token FROM progressive_worker_archive_reclaims WHERE sim_job_id=${executionId}::uuid`,
         );
