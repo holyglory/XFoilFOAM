@@ -11,7 +11,10 @@ import { compileFunction } from "node:vm";
 import { retentionTick, resetRetentionMemory } from "../src/retention";
 import { createRequire } from "node:module";
 import { preflightProgressiveArchive } from "../src/progressive-archive-reclaim";
-import { recheckDeferredProgressiveArchive } from "../src/progressive-archive-readback-retry";
+import {
+  installProgressiveArchiveReadbackReader,
+  recheckDeferredProgressiveArchive,
+} from "../src/progressive-archive-readback-retry";
 import { archiveReportFixture } from "../../../packages/db/test-support/progressive-report-archive-fixture";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import {
@@ -60,7 +63,10 @@ import {
 } from "../src/held-unpacked-custody";
 import { runHeldUnpackedPeer } from "../src/held-unpacked-peer";
 import { progressiveReportedPointSignature } from "@aerodb/db/progressive-remote-report";
-import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
+import {
+  installProgressiveReportArchiveReader,
+  readProgressiveReport,
+} from "@aerodb/db/progressive-report-reader";
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
 import { retireCancelledPartialJob } from "../src/cancelled-partial-retirement";
@@ -5406,6 +5412,23 @@ it("requires a fresh exact archived report before advancing a report-read timeou
     await db.execute(sql`UPDATE progressive_worker_archive_receipts SET receipt=${JSON.stringify(signedReceipt)}::jsonb
       WHERE sim_job_id=${job} AND point_content_signature=${pointSignature}`);
     const archived = await archiveReportFixture(db, "worker", job, 1);
+    // HZ has no object-store credentials. The retry CLI must select the same
+    // authenticated broker as the sweeper; a bucketless hub must clear the
+    // reader and fail closed instead of inheriting a remote reader.
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "");
+    expect(installProgressiveArchiveReadbackReader(db)).toBe("broker");
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "hub");
+    expect(installProgressiveArchiveReadbackReader(db)).toBe("none");
+    await expect(readProgressiveReport(db, {
+      sourceKind: "worker", executionId: job, sequence: 1,
+      contentSignature: reportSignature,
+    })).rejects.toThrow("Archived progressive full report reader is not installed");
+    vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "configured-hub-report-bucket");
+    expect(installProgressiveArchiveReadbackReader(db)).toBe("bucket");
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    expect(installProgressiveArchiveReadbackReader(db)).toBe("broker");
+
     const reportReader = vi.fn(async (identity: { sourceKind: string; executionId: string; sequence: number; signature: string }) => {
       expect(identity).toMatchObject({ sourceKind: "worker", executionId: job, sequence: 1, signature: reportSignature });
       return archived.text;
