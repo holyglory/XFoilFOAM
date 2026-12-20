@@ -90,10 +90,10 @@ async function progressiveReportReuseRows(
   ) <= ${64 * 1024 ** 2}`;
   // Bound distinct evidence identities, not the number of heartbeat reports
   // repeating them. Different attempts for one point must remain distinguishable.
-  return db.execute(sql`WITH candidates AS MATERIALIZED (
+  return db.execute(sql`WITH candidate_sources AS MATERIALIZED (
     SELECT DISTINCT ON (association.point_content_signature, association.result_attempt_id)
       association.sim_job_id,association.sequence,association.point_content_signature,association.result_attempt_id,
-      original.content_signature
+      original.content_signature,original.result_payload_hash,original.archived_at,original.archive_bundle_id
     FROM progressive_worker_evidence_attempts association
     JOIN progressive_worker_evidence_receipts receipt ON receipt.sim_job_id=association.sim_job_id AND receipt.sequence=association.sequence
     JOIN progressive_worker_reports original ON original.sim_job_id=association.sim_job_id AND original.sequence=association.sequence
@@ -107,6 +107,42 @@ async function progressiveReportReuseRows(
       )})
     ORDER BY association.point_content_signature, association.result_attempt_id,
       ${sourceSequence === undefined ? sql`` : sql`(association.sequence=${sourceSequence}) DESC,`} association.sequence DESC LIMIT 2049
+    ), hot_equivalents AS MATERIALIZED (
+      -- Ordinary reuse may replace only an archived newest source whose exact
+      -- non-null result payload is also held by an acknowledged hot original.
+      -- Pinned preparation keeps the selected source unchanged.
+      SELECT DISTINCT ON (source.point_content_signature,source.result_attempt_id)
+        source.point_content_signature,source.result_attempt_id,
+        hot_association.sim_job_id AS hot_sim_job_id,
+        hot_association.sequence AS hot_sequence,
+        hot_original.content_signature AS hot_content_signature
+      FROM candidate_sources source
+      JOIN progressive_worker_evidence_attempts hot_association
+        ON hot_association.sim_job_id=source.sim_job_id
+        AND hot_association.point_content_signature=source.point_content_signature
+        AND hot_association.result_attempt_id=source.result_attempt_id
+        AND hot_association.sequence<>${report.sequence}
+      JOIN progressive_worker_evidence_receipts hot_receipt
+        ON hot_receipt.sim_job_id=hot_association.sim_job_id AND hot_receipt.sequence=hot_association.sequence
+      JOIN progressive_worker_reports hot_original
+        ON hot_original.sim_job_id=hot_association.sim_job_id AND hot_original.sequence=hot_association.sequence
+        AND hot_original.content_signature=hot_receipt.content_signature AND hot_original.acknowledged_at IS NOT NULL
+      WHERE ${sourceSequence === undefined ? sql`source.result_payload_hash IS NOT NULL
+        AND (source.archived_at IS NOT NULL OR source.archive_bundle_id IS NOT NULL)
+        AND hot_original.result_payload_hash=source.result_payload_hash
+        AND hot_original.archived_at IS NULL AND hot_original.archive_bundle_id IS NULL` : sql`FALSE`}
+      ORDER BY source.point_content_signature,source.result_attempt_id,hot_association.sequence DESC,hot_original.content_signature
+    ), candidates AS MATERIALIZED (
+      SELECT
+        CASE WHEN hot.hot_sequence IS NULL THEN source.sim_job_id ELSE hot.hot_sim_job_id END AS sim_job_id,
+        CASE WHEN hot.hot_sequence IS NULL THEN source.sequence ELSE hot.hot_sequence END AS sequence,
+        source.point_content_signature,
+        source.result_attempt_id,
+        CASE WHEN hot.hot_sequence IS NULL THEN source.content_signature ELSE hot.hot_content_signature END AS content_signature
+      FROM candidate_sources source
+      LEFT JOIN hot_equivalents hot
+        ON hot.point_content_signature=source.point_content_signature
+        AND hot.result_attempt_id=source.result_attempt_id
     ), chosen AS MATERIALIZED (
       SELECT DISTINCT ON (candidate.point_content_signature) candidate.*
       FROM candidates candidate
