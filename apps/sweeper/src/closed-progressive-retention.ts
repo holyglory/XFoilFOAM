@@ -3580,6 +3580,11 @@ export async function closedProgressiveJob(
 }
 
 const PAGE_SIZE = 64;
+const CLOSED_STRIP_BUDGET_MS = 20 * 60_000;
+// Spend at most one eighth of a full UUID page on new, potentially costly
+// proofs. Bound the raw index walk too, including a long run without reclaims.
+const FIRST_ATTEMPTS_PER_END = 4;
+const FIRST_ATTEMPT_SCAN_LIMIT = 4096;
 
 type AppliedFileReceipt = {
   complete: boolean;
@@ -3595,17 +3600,28 @@ function validOrdinaryFilePins(saved: AppliedFileReceipt) {
     !hasSiblingIdentity(saved) && !hasPostCloseIdentity(saved);
 }
 
-/** Selection only: every selected owner still passes the complete native,
- * archive, scientific, checkpoint and lease proof below, including on replay. */
-export function closedProgressiveFirstAttemptQuery(now: Date, ageMs: number) {
-  return sql`SELECT j.id,NULL::jsonb AS receipt,true AS ready FROM sim_jobs j
-    WHERE ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)}
-      AND j.status IN ('done','failed','cancelled')
+function firstAttemptReady(now: Date, ageMs: number) {
+  return sql`j.status IN ('done','failed','cancelled')
       AND coalesce(j."finishedAt",j."ingestedAt",j."updatedAt",j."createdAt")<=${now.toISOString()}::timestamptz-(${ageMs}::float8*interval '1ms')
       AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
       AND EXISTS(SELECT 1 FROM progressive_worker_archive_reclaims r
-        WHERE r.sim_job_id=j.id AND r.completed_at IS NOT NULL LIMIT 1 OFFSET 0)
-    ORDER BY j."ingestedAt" DESC,j.id DESC LIMIT 1`;
+        WHERE r.sim_job_id=j.id AND r.completed_at IS NOT NULL LIMIT 1 OFFSET 0)`;
+}
+
+/** Selection only. Keep both directions on the 0268 partial index, including
+ * SQL NULL reports. The UUID walk still reaches owners beyond either window. */
+export function closedProgressiveFirstAttemptQuery(
+  now: Date, ageMs: number, end: "newest" | "oldest" = "newest", count = 1,
+) {
+  if (!Number.isSafeInteger(count) || count < 1 || count > FIRST_ATTEMPTS_PER_END)
+    throw Error("Invalid closed first-attempt page size");
+  const direction = end === "oldest" ? sql`ASC` : sql`DESC`;
+  const order = sql`"ingestedAt" ${direction},id ${direction}`;
+  return sql`SELECT j.id,NULL::jsonb AS receipt,true AS ready FROM (
+    SELECT id,status,"finishedAt","ingestedAt","updatedAt","createdAt",ingest_lease_token,ingest_lease_expires_at
+    FROM sim_jobs WHERE ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)}
+    ORDER BY ${order} LIMIT ${FIRST_ATTEMPT_SCAN_LIMIT}
+  ) j WHERE ${firstAttemptReady(now,ageMs)} ORDER BY ${order} LIMIT ${count}`;
 }
 
 export async function closedProgressiveFirstAttemptIndexesReady(db: DB) {
@@ -3636,11 +3652,22 @@ async function claimClosedOwnerTurn(db: DB, timeoutMs: number) {
   });
 }
 
-async function loadClosedFirstAttempt(db: DB, now: Date, ageMs: number, timeoutMs: number) {
+async function loadClosedFirstAttempts(db: DB, now: Date, ageMs: number, timeoutMs: number, limit: number) {
   return db.transaction(async tx => {
     await setClosedRetentionPlanningLimits(tx as unknown as DB,timeoutMs,false);
     if (!await closedProgressiveFirstAttemptIndexesReady(tx as unknown as DB)) return null;
-    const owners = await tx.execute(closedProgressiveFirstAttemptQuery(now,ageMs));
+    // Keep a single-slot turn newest-first. Otherwise lead with the oldest
+    // so a continuous stream of arrivals cannot consume every long turn.
+    const size = Math.min(limit, 2 * FIRST_ATTEMPTS_PER_END);
+    const oldest = size > 1
+      ? await tx.execute(closedProgressiveFirstAttemptQuery(now, ageMs, "oldest", Math.ceil(size / 2)))
+      : [];
+    const newest = await tx.execute(closedProgressiveFirstAttemptQuery(now, ageMs, "newest", Math.max(1, Math.floor(size / 2))));
+    const selected = new Map<string, (typeof newest)[number]>();
+    for (let i = 0; i < Math.max(oldest.length, newest.length); i++) {
+      for (const owner of [oldest[i], newest[i]]) if (owner) selected.set(String(owner.id), owner);
+    }
+    const owners = [...selected.values()];
     return owners.length ? {after:null,owners,firstAttempt:true} : null;
   });
 }
@@ -4061,6 +4088,7 @@ async function deferAutomaticFiles(
   id: string,
   reason: string,
   progress?: { files: number; bytes: number },
+  stillFirst = false,
 ) {
   const repeats = sql`CASE WHEN strip_report#>>'{closedProgressiveScan,reason}'=${reason}
     THEN least(7,coalesce((strip_report#>>'{closedProgressiveScan,attempts}')::int,0)+1) ELSE 1 END`;
@@ -4071,7 +4099,8 @@ async function deferAutomaticFiles(
     jsonb_build_object('checkedAt',clock_timestamp(),'reason',${reason}::text,'attempts',${repeats},
       'retryAfter',clock_timestamp()+make_interval(secs=>${retrySeconds}::float8)
       ${progress ? sql`, 'progressFiles',${progress.files}::int,'progressBytes',${progress.bytes}::bigint` : sql``}))
-    WHERE id=${id}::uuid AND stripped_at IS NULL AND strip_report#>>'{closedProgressiveFiles,complete}' IS DISTINCT FROM 'true'`);
+    WHERE id=${id}::uuid AND stripped_at IS NULL AND strip_report#>>'{closedProgressiveFiles,complete}' IS DISTINCT FROM 'true'
+      ${stillFirst ? sql`AND ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)}` : sql``}`);
 }
 
 export async function stripClosedProgressiveJobs(
@@ -4083,14 +4112,16 @@ export async function stripClosedProgressiveJobs(
     signal: AbortSignal,
   ) => Promise<FrameImageCustodyReceipt[]>,
   retentionSql?: Sql,
+  firstAttemptWindowMs = CLOSED_STRIP_BUDGET_MS,
 ) {
   if (limit <= 0 || stop?.aborted) return 0;
-  const deadline = AbortSignal.timeout(20 * 60_000);
+  const startUntil = performance.now() + firstAttemptWindowMs;
+  const deadline = AbortSignal.timeout(CLOSED_STRIP_BUDGET_MS);
   const signal = stop ? AbortSignal.any([deadline, stop]) : deadline;
   const automatic = typeof engine.restoreArchive === "function";
   const first = automatic ? await claimClosedOwnerTurn(db,timeoutMs) : false;
   if (first === null) return 0;
-  const page = (first ? await loadClosedFirstAttempt(db,now,ageMs,timeoutMs) : null)
+  const page = (first ? await loadClosedFirstAttempts(db,now,ageMs,timeoutMs,limit) : null)
     ?? await loadClosedOwnerPage(db,now,ageMs,timeoutMs,automatic);
   if (!page) return 0;
   let { after } = page;
@@ -4101,6 +4132,8 @@ export async function stripClosedProgressiveJobs(
   let completed = 0, attempted = 0, lastInspected = after;
   for (const row of page.owners) {
     if (attempted >= limit || signal.aborted) break;
+    // Never cut short an admitted restore, its receipt or its readback.
+    if (page.firstAttempt && attempted > 0 && performance.now() >= startUntil) break;
     const id = String(row.id);
     lastInspected = id;
     if (row.ready !== true) continue;
@@ -4112,8 +4145,22 @@ export async function stripClosedProgressiveJobs(
     }
     attempted++;
     const receipt = row.receipt as AppliedFileReceipt | null;
+    // A competing lease may already have saved a hold or progress since
+    // discovery. Never replace that record on a failed lease or recheck.
+    let awaitingFirstCheck = page.firstAttempt;
     try {
       const run = async () => {
+        if (page.firstAttempt) {
+          // A previous proof may have taken minutes. Recheck under this
+          // owner's lease before touching any native or remote source.
+          const current = await db.transaction(async tx => {
+            await setClosedRetentionPlanningLimits(tx as unknown as DB,timeoutMs,false);
+            return tx.execute(sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid
+              AND ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)} AND ${firstAttemptReady(now,ageMs)}`);
+          });
+          if (!current.length || signal.aborted || (attempted > 1 && performance.now() >= startUntil)) return;
+          awaitingFirstCheck = false;
+        }
         if (receipt?.automaticVerification?.state === "awaiting-readback") {
           if (automatic && await confirmAutomaticFiles(db,engine,id,receipt,now,ageMs,timeoutMs,signal)) completed++;
           return;
@@ -4143,6 +4190,7 @@ export async function stripClosedProgressiveJobs(
           error instanceof WorkerFrameImageTransferBudget
             ? { files: error.successfulFiles, bytes: error.successfulBytes }
             : undefined,
+          awaitingFirstCheck,
         );
       else await record(db,id,false,reason);
     }

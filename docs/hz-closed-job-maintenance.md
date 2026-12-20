@@ -81,17 +81,26 @@ window is needed for the matched HZ runtime.
 
 ### Automatic first attempts and backlog fairness (0268)
 
-The automatic lane alternates one first attempt with its existing bounded UUID
-backfill page. A boolean in the same `sweeper_state` row commits the next turn
+The automatic lane alternates a page of first attempts with a UUID backfill
+page of up to 64 owners. A boolean in the same `sweeper_state` row commits the next turn
 before planning or archive I/O, so restart, query timeout and proof rollback
 cannot repeatedly displace backfill. A first attempt leaves the UUID cursor
 unchanged. If no first-attempt candidate exists, or its indexes are unavailable,
 the same call falls back to backfill. There is no additional worker or lane.
 
-First attempts use the newest ingestion chronology among aged terminal jobs
-with an exact engine ID, no previous closed-files/scan entry, no active ingestion
-lease and at least one completed point reclaim. These are selection hints:
-every selected job still needs the entire existing proof, including all point
+First attempts run serially, up to the configured per-tick maximum or eight
+owners, whichever is smaller. At a limit of one the newest owner goes first.
+Larger pages interleave up to four oldest and four newest owners by ingestion
+time and UUID, starting with the oldest and counting an overlap only once.
+Each direction examines at most 4,096 indexed candidates. UUID backfill still
+reaches owners outside both windows. After one configured strip interval, the
+sweeper starts no additional first attempts that turn. All proofs on the page
+share the existing 20-minute deadline.
+
+An aged terminal job needs an exact engine ID, no previous closed-files or
+scan entry (including a SQL NULL report), no active ingestion lease and at
+least one completed point reclaim. The sweeper rechecks these conditions
+under the job lease before proof. Every job still needs all point
 receipts, immutable archives, original media, continuation/checkpoint ownership,
 native locks and post-removal verification. A partly reclaimed job can hold;
 that durable hold removes it from first-attempt selection. Jobs with no ingestion

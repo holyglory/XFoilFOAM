@@ -95,6 +95,10 @@ function envNumber(name: string, fallback: number): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+function stripIntervalMs() {
+  return Math.max(1_000, Math.floor(envNumber("SWEEPER_STRIP_INTERVAL_MS", DEFAULT_STRIP_INTERVAL_MS)));
+}
+
 export function retentionConfigFromEnv(
   overrides: Partial<RetentionConfig> = {},
 ): RetentionConfig {
@@ -237,7 +241,7 @@ export async function stripTerminalJobs(
               signal,
             )
           : undefined,
-        options.closedWorkerRetentionSql)
+        options.closedWorkerRetentionSql, stripIntervalMs())
     : 0;
   const remainingStripMax = config.stripMaxPerTick - progressiveStripped;
   if (remainingStripMax <= 0) return progressiveStripped;
@@ -918,15 +922,9 @@ async function runRetentionPass(
 ): Promise<void> {
   const config = retentionConfigFromEnv(options);
   const nowMs = (options.now ?? new Date()).getTime();
-  const stripIntervalMs = Math.max(
-    1_000,
-    Math.floor(
-      envNumber("SWEEPER_STRIP_INTERVAL_MS", DEFAULT_STRIP_INTERVAL_MS),
-    ),
-  );
   if (
     options.reclaimOptionalCaseState ||
-    nowMs - lastStripAtMs >= stripIntervalMs
+    nowMs - lastStripAtMs >= stripIntervalMs()
   ) {
     lastStripAtMs = nowMs;
     try {
