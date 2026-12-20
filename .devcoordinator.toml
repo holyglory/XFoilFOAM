@@ -2294,7 +2294,7 @@ command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/
 name="rans-hold-continuation"
 tier="development"
 requires=["dependencies"]
-command=["/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_rans_hold_continuation.py","tests/test_rans_hold_certificate.py","tests/test_targeted_urans_warmstart.py","tests/test_warm_boundary_velocity.py","tests/test_unsteady.py","tests/test_cache.py","-q"]
+command=["/usr/bin/python3","scripts/dev/run-test-scratch.py","--tmpfs-fallback","--","/home/holyglory/.local/bin/uv","run","--no-sync","-m","pytest","tests/test_rans_hold_continuation.py","tests/test_rans_hold_certificate.py","tests/test_targeted_urans_warmstart.py","tests/test_warm_boundary_velocity.py","tests/test_unsteady.py","tests/test_cache.py","-q"]
 [[test.progressive.check]]
 name="detail-reads"
 tier="development"
