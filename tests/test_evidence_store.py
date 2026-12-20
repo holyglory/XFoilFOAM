@@ -17,10 +17,12 @@ import shutil
 import shlex
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import threading
 import time
+import venv
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2037,12 +2039,12 @@ def source_engine(boot):
     return boot, package
 
 
-def _raw_boot_run(driver, package, boot, tmp_path, *, role="owner-hz", minimal=True, block_zlib=False):
+def _raw_boot_run(driver, package, boot, tmp_path, *, role="owner-hz", minimal=True, block_zlib=False, python=None):
     packet = driver.host.canonical({"package": package, "servers": {}, "deadlineAt": driver.host.Deadline().end_at}) + b"\n"
     frames = [{"op": "inspect"}, {"op": "close"}] if role == "owner-hz" else [{"op": "inspect"}]
     payload = len(packet).to_bytes(4, "big") + packet + b"".join(driver.host.canonical(value) + b"\n" for value in frames)
     prefix = "import sys;sys.modules['zlib']=None;" if block_zlib else ""
-    return subprocess.run([sys.executable, "-IBS" if minimal else "-IB", "-c", prefix + boot, _sha(packet), role],
+    return subprocess.run([python or sys.executable, "-IBS" if minimal else "-IB", "-c", prefix + boot, _sha(packet), role],
         input=payload, cwd=tmp_path, env={"PATH": os.defpath, "AIRFOILFOAM_DATA_DIR": str(tmp_path / "unused-native")},
         capture_output=True, timeout=30)
 
@@ -2068,7 +2070,18 @@ def test_raw_pinned_bootstrap_reproduces_host_import_risk_and_preserves_newline_
 def test_raw_bootstrap_uses_isolated_real_engine_imports_and_reports_missing_sdk_safely(tmp_path, monkeypatch):
     p = _raw_driver_fixture(tmp_path, monkeypatch)
     boot, package = _raw_boot_package(p.driver)
-    good = _raw_boot_run(p.driver, package, boot, tmp_path, role="engine-source", minimal=False)
+    # Production installs airfoilfoam; pytest instead supplies src/ with
+    # PYTHONPATH, which -I correctly ignores. Model the installed layout without
+    # relaxing isolation, fetching dependencies or writing into the source tree.
+    installed = tmp_path / "installed-engine"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(installed)
+    site = installed / "lib" / ("python" + sysconfig.get_python_version()) / "site-packages"
+    assert site.is_dir()
+    shutil.copytree(Path(importlib.util.find_spec("airfoilfoam").origin).parent, site / "airfoilfoam",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (site / "fixture-dependencies.pth").write_text(sysconfig.get_paths()["purelib"] + "\n")
+    good = _raw_boot_run(p.driver, package, boot, tmp_path, role="engine-source", minimal=False,
+                         python=str(installed / "bin/python"))
     assert good.returncode == 0, good.stderr
     assert good.stderr == b""
     assert [json.loads(line) for line in good.stdout.splitlines()] == [p.driver.ready("engine-source", "bootstrap"),
@@ -2120,6 +2133,54 @@ def test_raw_node_preload_resolves_only_in_deployed_workspace_and_driver_pins_cw
     assert "--import" in seen[0] and "tsx" in seen[0]
     assert "process.cwd()==='/app/apps/sweeper'" in p.driver.NODE_BOOT
     assert "entries.tsxVersion=loaderVersion" in p.driver.NODE_BOOT
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_raw_actual_node_owner_bootstrap_uses_pinned_installed_imports_and_private_frames(tmp_path, monkeypatch, drift):
+    assert os.environ.get("DEVCOORDINATOR_RUN_ID") and os.environ.get("DATABASE_URL")
+    from urllib.parse import unquote, urlsplit
+    p = _raw_driver_fixture(tmp_path, monkeypatch)
+    driver = p.driver
+    root = Path(__file__).resolve().parents[1]
+    paths = {path.relative_to(root).as_posix() for package in ("db", "core", "engine-client")
+             for path in (root / "packages" / package / "src").rglob("*.ts")}
+    paths.update(("pnpm-lock.yaml", "package.json", "apps/sweeper/package.json", "tsconfig.base.json",
+                  "apps/sweeper/tsconfig.json", "packages/db/package.json", "packages/core/package.json",
+                  "packages/engine-client/package.json"))
+    sources = {key: (root / driver.FILES[key]).read_bytes() for key in ("frames", "owner")}
+    pins = {path: _sha((root / path).read_bytes()) for path in sorted(paths)}
+    if drift:
+        pins["apps/sweeper/tsconfig.json"] = "0" * 64
+    deadline = driver.host.Deadline(int((time.time() + 30) * 1000))
+    boot = {"sources": {key: base64.b64encode(body).decode() for key, body in sources.items()},
+            "hashes": {key: _sha(body) for key, body in sources.items()}, "nodeHashes": pins,
+            "role": "hz", "databaseName": unquote(urlsplit(os.environ["DATABASE_URL"]).path[1:]),
+            "deadlineAt": deadline.end_at, "maxFrame": driver.MAX_FRAME}
+    packet = driver.host.canonical(boot) + b"\n"
+    # Relocate only the fixed image root to this governed checkout. Execute the
+    # actual program, installed tsx, verifiers and protocol against disposable
+    # PostgreSQL; no Docker, remote endpoint or owner tables are needed to close.
+    code = driver.NODE_BOOT.replace("'/app/", "'" + root.as_posix() + "/")
+    command = [shutil.which("env"), "--chdir=" + str(root / "apps/sweeper"),
+        "AIRFOILFOAM_DEPLOYMENT_ROLE=remote-solver", "TSX_DISABLE_CACHE=1", "NODE_DISABLE_COMPILE_CACHE=1",
+        "TSX_TSCONFIG_PATH=" + str(root / "apps/sweeper/tsconfig.json"),
+        shutil.which("node"), "--import", "tsx", "--input-type=module", "-e", code, _sha(packet)]
+    with driver.host.child(command) as process:
+        assert process.stderr is None
+        driver.host.write_bytes(process.stdin, len(packet).to_bytes(4, "big") + packet, deadline)
+        if drift:
+            with pytest.raises(driver.OperatorFailure) as refused:
+                driver.frame_read(process.stdout, deadline)
+            assert refused.value.frame() == {"error": driver.ERROR_KIND, "phase": "owner-runtime", "reason": "runtime-mismatch"}
+            process.stdin.close()
+            assert process.wait(timeout=deadline.remaining()) == 1
+        else:
+            assert driver.frame_read(process.stdout, deadline) == {"ready": True}
+            driver.frame_send(process.stdin, {"op": "close"}, deadline)
+            assert driver.frame_read(process.stdout, deadline) == {"closed": True}
+            driver.host.finish(process, deadline)
+        assert not driver.READ_AHEAD.get(process.stdout)
+        assert os.read(process.stdout.fileno(), 1) == b""
 
 
 def test_raw_driver_cli_diagnostics_never_include_caller_paths_or_exception_details(tmp_path, monkeypatch, capsys):
