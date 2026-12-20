@@ -448,10 +448,12 @@ async function cleanCell(): Promise<void> {
 
 /** Seed the incident cell: an oscillating-steady RANS accepted through
  *  steady_history.mean_stable (cl=0.652) — status done, converged=false,
- *  stalled=true, fidelity 'rans'. */
+ *  stalled=true, fidelity 'rans'. The historical variant has no history
+ *  in its attempt payload, so it must have converged on its own. */
 async function seedAcceptedRansCell(
   payload: "current" | "before-projection" = "current",
 ): Promise<string> {
+  const legacy = payload === "before-projection";
   const [row] = await db
     .insert(results)
     .values({
@@ -467,7 +469,7 @@ async function seedAcceptedRansCell(
       mach,
     })
     .returning({ id: results.id });
-  const warnings = [
+  const warnings = legacy ? [] : [
     "steady-oscillating-mean: coefficients are stable window means",
   ];
   const [attempt] = await db
@@ -489,10 +491,10 @@ async function seedAcceptedRansCell(
       cm: -0.021,
       clCd: 0.652 / 0.181,
       unsteady: false,
-      converged: false,
-      stalled: true,
+      converged: legacy,
+      stalled: !legacy,
       qualityWarnings: warnings,
-      evidencePayload: payload === "before-projection"
+      evidencePayload: legacy
         ? { legacyPayloadWithoutProjectionKeys: true }
         : { fidelity: "rans", steady_history: steadyHistoryFixture() },
       solvedAt: new Date(),
@@ -526,8 +528,8 @@ async function seedAcceptedRansCell(
       cm: -0.021,
       clCd: 0.652 / 0.181,
       unsteady: false,
-      converged: false,
-      stalled: true,
+      converged: legacy,
+      stalled: !legacy,
       steadyHistory: steadyHistoryFixture(),
       qualityWarnings: warnings,
       engineJobId: `${PREFIX}-seed-accepted`,
@@ -3431,6 +3433,9 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
       .select()
       .from(results)
       .where(eq(results.id, keptId));
+    expect(before.currentResultAttemptId).not.toBeNull();
+    expect(before.status).toBe("done");
+    expect(before.converged).toBe(true);
     const legacyFrameTrack = { source: "legacy-projection-frame-track" };
     const legacySteadyHistory = {
       source: "legacy-projection-steady-history",
@@ -3489,6 +3494,8 @@ describe("ingest replace guard (gate incident 2026-07-07)", () => {
     expect(after.currentResultAttemptId).toBe(before.currentResultAttemptId);
     expect(after.status).toBe("done");
     expect(after.source).toBe("solved");
+    expect(after.converged).toBe(true);
+    expect(after.stalled).toBe(false);
     expect(after.cl).toBeCloseTo(0.652, 9);
     expect(after.cd).toBeCloseTo(0.181, 9);
     expect(after.engineJobId).toBe(`${PREFIX}-seed-accepted`);
