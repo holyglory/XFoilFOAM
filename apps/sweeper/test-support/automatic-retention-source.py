@@ -35,12 +35,15 @@ if action == "legacy-bind":
     print(json.dumps({"bound": len(signed)}))
     sys.exit(0)
 
-if action in {"legacy-create", "legacy-create-dual", "cancelled-partial-create"}:
+if action in {"legacy-create", "legacy-create-dual", "legacy-create-dual-unbundled",
+              "legacy-create-dual-mismatch", "cancelled-partial-create"}:
     import struct
     import zlib
     count = int(sys.argv[4])
     partial = action == "cancelled-partial-create"
-    dual = action == "legacy-create-dual"
+    dual = action.startswith("legacy-create-dual")
+    unbundled = action == "legacy-create-dual-unbundled"
+    mismatch = action == "legacy-create-dual-mismatch"
     assert count == 3 if partial else count in (2, 8)
     def png(color):
         def chunk(name, body):
@@ -86,10 +89,12 @@ if action in {"legacy-create", "legacy-create-dual", "cancelled-partial-create"}
                                   "field":field,"index":index})
                 if dual and index in {0, 1}:
                     scaled = f"scaled_media/default_v1_zoom2/v8/{field}.png"
-                    write(evidence / scaled, body)
-                    archived[scaled] = body
-                    selected.append({"path": f"cases/foil/a{index}/evidence/{scaled}", "sha256":sha(body),
-                                     "byteSize":len(body), "field":field, "index":index})
+                    rendition = png(index * 8 + number + 101) if unbundled or mismatch else body
+                    write(evidence / scaled, rendition)
+                    if not unbundled:
+                        archived[scaled] = body
+                    selected.append({"path": f"cases/foil/a{index}/evidence/{scaled}", "sha256":sha(rendition),
+                                     "byteSize":len(rendition), "field":field, "index":index})
         manifest = {"schemaVersion":2,"methodKey":"openfoam.urans" if partial else "openfoam.rans",
                     "unsteady":partial,"aoaDeg":index,
                     "casePath":str(case),"postPath":str(post_path if partial else case),"bundleExcludes":["frames"],

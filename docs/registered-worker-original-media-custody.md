@@ -240,6 +240,25 @@ evidence or calling a boundary conversion an original field.
 
 ## Focused validation
 
+Explicit legacy closed-RANS adoption may inventory an unbundled selected
+`default_v1_zoom2/v8` PNG only when the authoritative current DB keep-set pins
+its unique media id, field, exact path, SHA/size and original signed attempt.
+That read-only inventory grants no removal authority. Preview and apply require
+every selected row's independent immutable receipt and fresh generation-pinned
+cloud challenge, alongside all original receipts and scientific archive restores.
+The native verifier derives the required selected roster independently from the
+DB keep-set, so omitting or swapping a selected id/field or owner stays held.
+A conflicting member at the same archive path cannot use this exception;
+unknown files and other unbundled scale versions remain held. Manifests and
+archive membership are never rewritten. Recovery uses the same pinned objects,
+and the existing job, inspection and bounded transfer limits still apply.
+
+This reader runs in the deployed `sweeper` container: `docker/Dockerfile.node`
+copies `legacy_closed_rans.py` into `/app/src/airfoilfoam`, and `RetentionFiles`
+starts `/opt/airfoilfoam-retention/bin/python` there. This path requires that
+updated sweeper image; it does not require restarting the OpenFOAM `worker`.
+An older reader continues to refuse unbundled selected media.
+
 The governed `original-media-custody` graph uses a disposable PostgreSQL database,
 the actual API over loopback HTTP, actual source/restore files and the real
 worker client. It replaces only Google transport with a local fixture that

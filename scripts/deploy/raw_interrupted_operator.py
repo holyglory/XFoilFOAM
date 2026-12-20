@@ -65,7 +65,9 @@ REASONS = frozenset(("input-invalid", "packet-invalid", "integrity", "dependency
     "owner-reclaim-claim", "owner-report-conflict", "owner-upload-claim", "owner-points", "owner-point-coverage",
     "owner-point-signatures", "owner-unpaired", "owner-pair", "owner-cloud-binding", "owner-lock-row", "owner-changed",
     "reader-integrity", "reader-import-refused", "reader-dependency-mismatch", "reader-compile-failed",
-    "current-reader-failed", "historical-reader-failed", "owner-response-invalid", "owner-original-identity"))
+    "current-reader-failed", "historical-reader-failed", "owner-response-invalid", "owner-original-identity",
+    "ack-stage-refused", "ack-rollback-unconfirmed", "ack-release-unconfirmed", "ack-commit-unconfirmed",
+    "ack-nowait-exhausted"))
 
 
 class OperatorFailure(ValueError):
@@ -878,7 +880,7 @@ async function take(n){let out=[],size=0;while(size<n){
  const part=process.stdin.read(Math.min(65536,n-size,Math.max(1,process.stdin.readableLength)));
  if(part===null){if(process.stdin.readableEnded)throw Error();await once(process.stdin,'readable');continue;}
  out.push(part);size+=part.length;}return Buffer.concat(out,size);}
-let timer=setTimeout(()=>process.exit(1),1800000), client, frames, owner, catalogue, historyOwner, historical, compiler;
+let timer=setTimeout(()=>process.exit(1),1800000), client, frames, owner, catalogue, historyOwner, historical, compiler, staged;
 let phase='owner-runtime',reason='packet-invalid';
 try {
  const n=(await take(4)).readUInt32BE();need(n>0&&n<=2097152);const bytes=await take(n);
@@ -892,6 +894,7 @@ try {
  if(boot.custody){
   need(sha(Buffer.from(boot.custody.source,'base64'))===boot.custody.sha256);
   catalogue=await import('data:text/javascript;base64,'+boot.custody.source);
+  staged=catalogue.terminalStage(boot.deadlineAt);
   if(boot.custody.historyOwner){need(sha(Buffer.from(boot.custody.historyOwner,'base64'))===boot.custody.historyOwnerSha256);
    historyOwner=await import('data:text/javascript;base64,'+boot.custody.historyOwner);}
  }
@@ -908,7 +911,7 @@ try {
   &&Object.hasOwn(actual,'packages/db/src/progressive-remote-report.ts')&&Object.hasOwn(actual,'packages/db/src/registered-worker-archive-owner.ts'));
  const dbRequire=createRequire('/app/packages/db/package.json'),appRequire=createRequire('/app/apps/sweeper/package.json');
  reason='dependency-missing';
- const deps={sql:appRequire('drizzle-orm').sql,
+ const deps={sql:appRequire('drizzle-orm').sql,PostgresError:dbRequire('postgres').PostgresError,
   verifyProgressiveRemoteExecution:dbRequire('./src/progressive-remote-execution.ts').verifyProgressiveRemoteExecution,
   validateProgressiveRemoteReport:dbRequire('./src/progressive-remote-report.ts').validateProgressiveRemoteReport,
   isFinalProgressiveRemoteReport:dbRequire('./src/progressive-remote-report.ts').isFinalProgressiveRemoteReport,
@@ -936,14 +939,15 @@ try {
  need((process.env.AIRFOILFOAM_DEPLOYMENT_ROLE??'hub')===(boot.role==='hz'?'remote-solver':'hub'));
  reason='database-unavailable';
  client=dbRequire('postgres')(process.env.DATABASE_URL,{max:1,onnotice:()=>{},connection:{application_name:'raw_forensic_owner',statement_timeout:'5s',lock_timeout:'50ms',idle_in_transaction_session_timeout:'5s'}});
- const db=dbRequire('drizzle-orm/postgres-js').drizzle(client);
+ const drizzle=dbRequire('drizzle-orm/postgres-js').drizzle,db=drizzle(client);
  const [database]=await db.execute(deps.sql`SELECT current_database() AS database,current_schema() AS schema`);
  reason='database-mismatch';need(database.database===boot.databaseName);
  reason='schema-mismatch';need(database.schema==='public');
  await frames.send({ready:true});
  while(true){
   const request=await frames.next(boot.maxFrame);
-  phase=request.op==='lock'?'owner-recheck':request.op==='binding'?'cloud-binding':'owner-check';reason='not-eligible';
+  phase=request.op==='lock'?'owner-recheck':request.op==='binding'?'cloud-binding':request.op==='owner-bridge'?'owner-bridge':
+   ['ack-read','ack-register'].includes(request.op)?'hub-ack':'owner-check';reason='not-eligible';
   need(['inspect','lock','binding','close','reader-load','inspect-both','owner-bridge','ack-read','ack-register'].includes(request.op));
   if(request.op==='close'){await frames.send({closed:true});break;}
   if(request.op==='reader-load'){
@@ -954,26 +958,29 @@ try {
   }
   if(request.op==='owner-bridge'){
    need(catalogue&&boot.role==='hub');const groups=request.groups;
-   const bytes=Buffer.from(request.terminal,'base64');need(sha(bytes)===request.terminalSha256);
+   const bytes=Buffer.from(request.terminal,'base64');need(bytes.length<=536870912&&sha(bytes)===request.terminalSha256);
    const terminal=JSON.parse(bytes.toString('utf8'));
    const semantic=catalogue.ownerBridge(groups.captured,groups.historical,groups.current);
-   await frames.send({semanticOwnerSha256:semantic,
+   const bridge={semanticOwnerSha256:semantic,
     hzSemanticSha256:sha(Buffer.from(catalogue.canonical(catalogue.semanticOwner(groups.current[0])))),
     hubSemanticSha256:sha(Buffer.from(catalogue.canonical(catalogue.semanticOwner(groups.current[1])))),
     resultSha256:sha(Buffer.from(catalogue.canonical(terminal.result))),statusSha256:sha(Buffer.from(catalogue.canonical(terminal.status))),
-    stopSha256:sha(Buffer.from(catalogue.canonical(terminal.stopProof))),pointsSha256:sha(Buffer.from(catalogue.canonical(groups.current[0].points)))});continue;
+    stopSha256:sha(Buffer.from(catalogue.canonical(terminal.stopProof))),pointsSha256:sha(Buffer.from(catalogue.canonical(groups.current[0].points)))};
+   if(Object.hasOwn(request,'acknowledgementSha256')){
+    need(historical&&historyOwner);
+    const terminalStage=staged.put(bytes,request.acknowledgementSha256,groups,bridge,runtime,historical.runtime);
+    await frames.send({bridge,terminalStage});
+   }else await frames.send(bridge);
+   continue;
   }
   if(request.op==='ack-read'){
    need(catalogue&&boot.role==='hub');await frames.send(await catalogue.readAcknowledgement(db,request.id,request.acknowledgementSha256,deps),boot.maxFrame);continue;
   }
   if(request.op==='ack-register'){
    need(catalogue&&historical&&historyOwner&&boot.role==='hub');
-   const doc=request.anchors, bytes=Buffer.from(request.terminal,'base64');
-   need(sha(bytes)===doc.pins.terminalSha256);
-   const terminal=JSON.parse(bytes.toString('utf8'));
-   need(sha(Buffer.from(catalogue.canonical(terminal.result)))===doc.pins.resultSha256
-    &&sha(Buffer.from(catalogue.canonical(terminal.status)))===doc.pins.statusSha256
-    &&sha(Buffer.from(catalogue.canonical(terminal.stopProof)))===doc.pins.stopSha256);
+   need(Object.keys(request).sort().join(' ')==='acknowledgementSha256 anchors op terminalStage');
+   const doc=request.anchors;
+   const terminal=staged.take(request.terminalStage,doc,request.acknowledgementSha256,runtime,historical.runtime);
    const base={role:'hub',scope:JSON.parse(Buffer.from(doc.scope,'base64').toString('utf8')),scopeSha256:doc.pins.scopeSha256,
     hubInstanceId:doc.hubInstanceId,terminalReport:terminal};
    const verification={...deps,verifyCurrentOwner:async(tx,anchors)=>{
@@ -983,7 +990,10 @@ try {
       &&current.ownerSha256===anchors.owners[label].hub.ownerSha256&&current.nodeRuntimeSha256===anchors.owners[label].hub.nodeRuntimeSha256);
     }
    }};
-   await frames.send(await catalogue.insertAcknowledgement(db,doc,request.acknowledgementSha256,verification),boot.maxFrame);continue;
+   const result=await catalogue.certifiedAcknowledgement(client,drizzle,doc,request.acknowledgementSha256,verification,boot.deadlineAt);
+   await frames.send(result.kind==='raw-ack-nowait-rolled-back-v1'
+    ?{...result,acknowledgementSha256:request.acknowledgementSha256,terminalStageSha256:sha(Buffer.from(request.terminalStage))}
+    :result,boot.maxFrame);continue;
   }
   if(request.op==='binding'){need(boot.role==='hub');await frames.send(await db.transaction(tx=>owner.cloudBinding(tx,
     {scope:JSON.parse(Buffer.from(request.scope,'base64').toString('utf8')),hubInstanceId:request.hubInstanceId,nodeRuntimeSha256:runtime},deps),{accessMode:'read only'}));continue;}
@@ -1007,6 +1017,7 @@ try {
  }
 } catch(error) {
  if(catalogue&&error instanceof catalogue.HistoricalReaderRefusal){phase='historical-reader';reason=error.reason;}
+ else if(catalogue&&error instanceof catalogue.AcknowledgementRefusal)reason=error.reason;
  else if(owner&&error instanceof owner.OwnerRefusal)reason=error.reason;
  else if(historyOwner&&error instanceof historyOwner.OwnerRefusal)reason=error.reason;
  else if(['MODULE_NOT_FOUND','ERR_MODULE_NOT_FOUND'].includes(error?.code))reason='dependency-missing';
@@ -1017,7 +1028,7 @@ try {
  try {if(frames&&!frames.failed)await frames.send(safe,1024);else process.stdout.write(JSON.stringify(safe)+'\n');}catch{}
  process.exitCode=1;
 }
-finally {clearTimeout(timer);frames?.close();if(client)await client.end({timeout:2});process.stdin.destroy();}
+finally {clearTimeout(timer);staged?.clear();frames?.close();if(client)await client.end({timeout:2});process.stdin.destroy();}
 '''
 
 

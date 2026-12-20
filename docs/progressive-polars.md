@@ -165,7 +165,7 @@ The preference reuses the completion selector's 64-scope discovery and at most
 three exact probes, after either the bounded-prefix or full ordinary selector.
 Steady opportunities may contain one angle; the existing 512-angle discovery
 limit remains. Publication-recovery grants keep ordinary recovery selection.
-There is no new full scan, mutex, migration or numerical setting. The next ordinary
+The R74 path adds no full scan, mutex, migration or numerical setting. The next ordinary
 precise turn retains ordinary selection, so a steady backlog cannot consume
 every transient opportunity. A bounded miss keeps ordinary completion/fallback
 behavior. Missing/stale headroom, three or more free slots, another effective
@@ -173,6 +173,36 @@ worker budget, and scoped short-work windows retain their existing behavior.
 Steady work is not assumed to be short: existing budgets, deadlines, batch
 limits, barriers, capability checks and the final exact slot reservation remain
 authoritative. No existing assignment is resized or reclassified.
+
+R75 narrows that vacancy preference to corroborated live reservations: each
+signed dispatch counts once, including pending assignments, rather than once
+per angle. Its effective worker capacity must be 96, worker-reported headroom
+must be fresh and exactly one or two slots, and live steady reservations must
+be below eight. Unknown solver/engine/pool/rank identity, disagreement with
+worker occupancy, or issued work awaiting start disables the preference.
+Only a complete fitting steady launch is selected; explicit ranks are kept.
+
+On the existing ordinary subsonic stage-3 completion opportunity, a first
+unclaimed ordinal-1 `hard_solver` or `needs_urans` plan may also yield once.
+The original campaign, generation, epoch, current plan, FAST barriers, measured
+repair turn, material and checkpoint priorities are resolved first. Publication
+recovery, a due retry, any retry timestamp on the winner, an existing recovery
+claim, or an outstanding diversion debt vetoes this exception. Ordinary first
+recovery plans have no latest-start-deadline field; `retry_after` is an earliest
+eligibility time and is never interpreted as permission to miss a deadline.
+No issued request or scientific contract is edited by a preference.
+
+Migration 0269 stores one guarded receipt per deferred recovery plan and at most
+one unresolved debt per registered solver. The receipt pins the signed steady
+job, exact deferred unit/plan, measured charge and corroborated occupancy.
+It commits only with the normal dispatch. An exact recovery claim discharges
+the debt in PostgreSQL, including claims made by an older writer. Other workers
+or old completion-cursor writes cannot renew this plan's diversion. Ended epoch
+or plan ownership may resolve an obsolete debt but never erase its receipt.
+A miss keeps the recovery offer and its completion cursor; a rollback preserves
+all leases, claims, receipts and turns. The 64-scope and three-probe limits stay
+unchanged. Code rollback restores R74 selection; the additive debt trigger stays
+compatible and does not change an issued assignment, budget or result.
 
 Every current generation's low precise work must close successfully before a
 new high CFD claim is issued. A fast gap can advance into precise recovery; a

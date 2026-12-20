@@ -47,9 +47,11 @@ export async function progressiveRemoteReservedSlots(
   return Number(row.reserved);
 }
 
-export function progressiveRemoteAdmissionReservedSlotsSql(solverId: SQL) {
+/** One row per live assignment, including an issued assignment awaiting start.
+ * Shared by capacity and the optional ordering hint; the latter grants no slots. */
+export function progressiveRemoteAdmissionReservationsSql(solverId: SQL) {
   return sql`
-    SELECT coalesce(sum(dispatch.cpu_slots), 0)::integer AS reserved
+    SELECT dispatch.sim_job_id, dispatch.cpu_slots
     FROM progressive_remote_dispatches dispatch
     JOIN sync_sweep_promises promise ON promise.id = dispatch.promise_id
     WHERE dispatch.solver_id = ${solverId}
@@ -91,6 +93,11 @@ export function progressiveRemoteAdmissionReservedSlotsSql(solverId: SQL) {
           )
       )
   `;
+}
+
+export function progressiveRemoteAdmissionReservedSlotsSql(solverId: SQL) {
+  return sql`SELECT coalesce(sum(reservation.cpu_slots), 0)::integer AS reserved
+    FROM (${progressiveRemoteAdmissionReservationsSql(solverId)}) reservation`;
 }
 
 export async function progressiveRemoteAdmissionReservedSlots(

@@ -16,6 +16,7 @@ import {
   hasRegisteredWorkerJob,
   progressiveStagingSelectionSql,
   priorPromiseStagingClaimSql,
+  type DeferredProgressiveStagingIdentity,
   withStagingSelection,
   workerReportWithoutStagingProof,
 } from "./progressive-staging-selection";
@@ -39,6 +40,82 @@ import {
 } from "./ingest-lease";
 
 const INGEST_LEASE_RENEW_INTERVAL_MS = 20_000;
+
+type DeferredColdPreparation = DeferredProgressiveStagingIdentity & {
+  fallbackAt: number;
+  attempts: number;
+};
+const deferredColdPreparations = new WeakMap<DB, Map<string, DeferredColdPreparation>>();
+const MAX_DEFERRED_COLD_PREPARATIONS = 128;
+const MAX_COLD_FALLBACK_DELAY_MS = 60_000;
+
+function deferredColdState(db: DB) {
+  let state = deferredColdPreparations.get(db);
+  if (!state) {
+    state = new Map();
+    deferredColdPreparations.set(db, state);
+  }
+  return state;
+}
+
+function deferredColdKey(job: string, sequence: number) {
+  return `${job}:${sequence}`;
+}
+
+function deferredColdSelection(db: DB, now = Date.now()): DeferredProgressiveStagingIdentity[] {
+  return [...deferredColdState(db).values()]
+    .filter((item) => item.fallbackAt > now)
+    .map(({ executionId, sequence }) => ({ executionId, sequence }));
+}
+
+function coldFallbackDue(db: DB, job: string, sequence: number, now = Date.now()) {
+  const deferred = deferredColdState(db).get(deferredColdKey(job, sequence));
+  return deferred !== undefined && deferred.fallbackAt <= now;
+}
+
+function deferColdFallback(db: DB, job: string, sequence: number, now = Date.now()) {
+  const state = deferredColdState(db);
+  const key = deferredColdKey(job, sequence);
+  const previous = state.get(key);
+  const attempts = Math.min(6, (previous?.attempts ?? 0) + 1);
+  const delay = Math.min(
+    MAX_COLD_FALLBACK_DELAY_MS,
+    2_000 * 2 ** (attempts - 1),
+  );
+  if (!previous && state.size >= MAX_DEFERRED_COLD_PREPARATIONS)
+    state.delete(state.keys().next().value!);
+  state.set(key, {
+    executionId: job,
+    sequence,
+    fallbackAt: now + delay,
+    attempts,
+  });
+}
+
+function clearColdFallback(db: DB, job: string, sequence: number) {
+  deferredColdState(db).delete(deferredColdKey(job, sequence));
+}
+
+function isHistoricalPreparationDeadline(error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const detail = error as { reason?: unknown; message?: unknown };
+  return (
+    detail.reason === "deadline" ||
+    detail.message === "Historical preparation deadline exceeded" ||
+    detail.message === "Historical preparation expired before coverage commit"
+  );
+}
+
+async function recheckHistoricalStagingCoverage(db: DB, job: string, sequence: number) {
+  const [row] = await db.execute(sql`SELECT 1 AS covered
+    FROM public.progressive_worker_staging_copies copy
+    JOIN public.progressive_worker_reports report
+      ON report.sim_job_id=copy.sim_job_id AND report.sequence=copy.sequence
+      AND report.content_signature=copy.report_signature AND report.acknowledged_at IS NOT NULL
+    WHERE copy.sim_job_id=${job}::uuid AND copy.sequence=${sequence}::bigint
+    LIMIT 1`);
+  return Number(row?.covered ?? 0);
+}
 
 export async function withPeriodicIngestLeaseRenewal<T>(
   operation: () => Promise<T>,
@@ -358,6 +435,7 @@ export async function stageNextProgressiveWorkerEvidence(
       if (hooks.signal?.aborted) return undefined;
       if (!(await hasRegisteredWorkerJob(db))) return undefined;
       const prior = hooks.priorStaging?.next(preferActive);
+      const deferred = deferredColdSelection(db);
       // Keep planner tuning local to this selector-only read transaction. The
       // subsequent claim and upload paths use their own transactions/settings.
       const [selected] = await db.transaction(async (selector) => {
@@ -365,7 +443,7 @@ export async function stageNextProgressiveWorkerEvidence(
         return selector.execute(sql`
           SELECT pick.*,j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL AS closed_history,
             r.archived_at IS NOT NULL AS cold_history
-          FROM (${progressiveStagingSelectionSql(preferActive, prior)}) pick
+          FROM (${progressiveStagingSelectionSql(preferActive, prior, deferred)}) pick
           JOIN public.sim_jobs j ON j.id=pick.sim_job_id
           JOIN public.progressive_worker_reports r ON r.sim_job_id=pick.sim_job_id AND r.sequence=pick.sequence`);
       });
@@ -380,31 +458,84 @@ export async function stageNextProgressiveWorkerEvidence(
         // Cold originals, codecs and attempt read-through are prepared before
         // entering the owner transaction. Optional failures leave ordinary
         // staging available and never create failure/scientific receipts.
-        if (selected.cold_history === true) {
-          const isolated = await coverIsolatedHistoricalWorkerStagingCopies(
-            db,
-            sim_job_id,
-            sequence,
-            { signal: hooks.signal },
-          ).catch(() => 0);
-          if (isolated !== null) {
-            if (isolated > 0) return { covered: isolated };
-          } else {
-            const prepared = await prepareHistoricalWorkerStagingCopies(
+        if (selected.cold_history === true && !coldFallbackDue(db, sim_job_id, sequence)) {
+          let isolated: number | null = 0;
+          let isolatedError: unknown;
+          try {
+            isolated = await coverIsolatedHistoricalWorkerStagingCopies(
               db,
               sim_job_id,
               sequence,
               { signal: hooks.signal },
-            ).catch(() => null);
-            if (prepared) {
-              const covered = await coverPreparedHistoricalWorkerStagingCopies(
+            );
+          } catch (error) {
+            isolatedError = error;
+          }
+          if (isolatedError) {
+            const covered = await recheckHistoricalStagingCoverage(
+              db,
+              sim_job_id,
+              sequence,
+            ).catch(() => 0);
+            if (covered > 0) return undefined;
+            if (isHistoricalPreparationDeadline(isolatedError)) {
+              deferColdFallback(db, sim_job_id, sequence);
+              return undefined;
+            }
+            isolated = 0;
+          }
+          if (isolated !== null) {
+            if (isolated > 0) return { covered: isolated };
+          } else {
+            let prepared: Awaited<ReturnType<typeof prepareHistoricalWorkerStagingCopies>> = null;
+            let preparationError: unknown;
+            try {
+              prepared = await prepareHistoricalWorkerStagingCopies(
                 db,
-                prepared,
+                sim_job_id,
+                sequence,
+                { signal: hooks.signal },
+              );
+            } catch (error) {
+              preparationError = error;
+            }
+            if (preparationError) {
+              const covered = await recheckHistoricalStagingCoverage(
+                db,
+                sim_job_id,
+                sequence,
               ).catch(() => 0);
-              if (covered > 0) return { covered };
+              if (covered > 0) return undefined;
+              if (isHistoricalPreparationDeadline(preparationError)) {
+                deferColdFallback(db, sim_job_id, sequence);
+                return undefined;
+              }
+            }
+            if (prepared) {
+              let covered = 0;
+              let coverageError: unknown;
+              try {
+                covered = await coverPreparedHistoricalWorkerStagingCopies(
+                  db,
+                  prepared,
+                );
+              } catch (error) {
+                coverageError = error;
+                covered = await recheckHistoricalStagingCoverage(
+                  db,
+                  sim_job_id,
+                  sequence,
+                ).catch(() => 0);
+              }
+              if (covered > 0)
+                return coverageError ? undefined : { covered };
+              if (coverageError && isHistoricalPreparationDeadline(coverageError)) {
+                deferColdFallback(db, sim_job_id, sequence);
+                return undefined;
+              }
             }
           }
-        } else {
+        } else if (selected.cold_history !== true) {
           const covered = await db
             .transaction((tx) =>
               coverHistoricalWorkerStagingCopies(
@@ -418,13 +549,16 @@ export async function stageNextProgressiveWorkerEvidence(
         }
       }
       if (hooks.signal?.aborted) return undefined;
-      return claimProgressiveWorkerEvidence(
+      const claimed = await claimProgressiveWorkerEvidence(
         db,
         pending.sim_job_id,
         pending.sequence,
         true,
         prior?.executionId === pending.sim_job_id ? prior : undefined,
       );
+      if (claimed && selected.closed_history === true && selected.cold_history === true)
+        clearColdFallback(db, pending.sim_job_id, pending.sequence);
+      return claimed;
     });
     if (!claimed) return false;
     const changed =

@@ -1877,6 +1877,20 @@
       "when": 1797744000000,
       "tag": "0267_raw_interrupted_custody_acknowledgements",
       "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1797759900000,
+      "tag": "0268_closed_progressive_first_attempt",
+      "breakpoints": true
+    },
+    {
+      "idx": 269,
+      "version": "7",
+      "when": 1797761400000,
+      "tag": "0269_progressive_steady_vacancy_diversions",
+      "breakpoints": true
     }
   ]
 }

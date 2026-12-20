@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { validateFastExhaustedClaimsInput,type FastExhaustedClaimsInput } from "@aerodb/db/progressive-fast-exhausted-claims";
+import { FastExhaustedClaimsBusy,validateFastExhaustedClaimsInput,type FastExhaustedClaimsInput } from "@aerodb/db/progressive-fast-exhausted-claims";
 import { FastExhaustedClaimsRefused } from "@aerodb/db/progressive-fast-exhausted-claims-proof";
 import { assertProgressiveStorageEvidenceRecoveryRole } from "@aerodb/db/progressive-storage-recovery-scope";
 import { settleFastExhaustedClaimsFromHub } from "./fast-exhausted-claims-operator";
@@ -37,11 +37,16 @@ export async function runFastExhaustedClaimsCli(args=process.argv.slice(2),
   }
 }
 
+export function fastExhaustedClaimsCliFailure(error: unknown) {
+  return { version:1,kind:"fast-exhausted-claims-error",result:"incomplete",
+    code:error instanceof FastExhaustedClaimsBusy ? "admission-busy" : error instanceof FastExhaustedClaimsRefused ? "proof-refused" : "operator-failed",
+    message:error instanceof FastExhaustedClaimsBusy ? new FastExhaustedClaimsBusy().message :
+      error instanceof FastExhaustedClaimsRefused ? error.message :
+      "HUB operator failed without a success receipt. Check HUB configuration and retained evidence; inspect unit state before any new reviewed preview." };
+}
+
 if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href)
   runFastExhaustedClaimsCli().catch((error: unknown) => {
-    console.error(JSON.stringify({ version:1,kind:"fast-exhausted-claims-error",result:"incomplete",
-      code:error instanceof FastExhaustedClaimsRefused ? "proof-refused" : "operator-failed",
-      message:error instanceof FastExhaustedClaimsRefused ? error.message :
-        "HUB operator failed without a success receipt. Check HUB configuration and retained evidence; inspect unit state before any new reviewed preview." }));
+    console.error(JSON.stringify(fastExhaustedClaimsCliFailure(error)));
     process.exitCode=1;
   });

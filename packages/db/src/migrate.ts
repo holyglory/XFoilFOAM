@@ -7,6 +7,7 @@ import { createClient } from "./client";
 import { prepareMigrationSession } from "./migration-session";
 import { prepareSolverEvidenceOwnerIndexes } from "./solver-evidence-owner-indexes";
 import {
+  prepareClosedProgressiveFirstAttemptIndexes,
   preparePreciseCandidateIndex,
   prepareProgressiveArchiveSelectionIndexes,
   prepareProgressiveUnresolvedPreciseIndex,
@@ -38,7 +39,10 @@ try {
     console.log(JSON.stringify(await prepareRetentionDirectoryIndexes(sql)));
   } else if (process.argv.includes("--prepare-recent-media-index")) {
     console.log(JSON.stringify(await prepareRecentMediaIngestionIndex(sql)));
+  } else if (process.argv.includes("--prepare-closed-first-attempt-indexes")) {
+    console.log(JSON.stringify(await prepareClosedProgressiveFirstAttemptIndexes(sql)));
   } else {
+    await prepareClosedProgressiveFirstAttemptIndexes(sql);
     await prepareRecentMediaIngestionIndex(sql);
     await prepareRetentionDirectoryIndexes(sql);
     await prepareProgressiveUnresolvedPreciseIndex(sql);

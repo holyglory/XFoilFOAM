@@ -4550,6 +4550,12 @@ export const simJobs = pgTable(
     recentlyIngestedIdx: index("sim_jobs_recent_media_ingestion_idx")
       .on(t.ingestedAt, t.id)
       .where(sql`${t.ingestedAt} IS NOT NULL`),
+    closedProgressiveFirstAttemptIdx: index("sim_jobs_closed_progressive_first_attempt_idx")
+      .on(t.ingestedAt, t.id)
+      .where(sql`${t.strippedAt} IS NULL AND ${t.ingestedAt} IS NOT NULL
+        AND ${t.engineJobId} = ${t.id}::text
+        AND ${t.requestPayload} ? 'remoteProgressiveExecution'
+        AND NOT (coalesce(${t.stripReport}, '{}'::jsonb) ?| ARRAY['closedProgressiveFiles', 'closedProgressiveScan'])`),
     directTerminalRetentionIdx: index("sim_jobs_direct_terminal_retention_idx")
       .on(sql`COALESCE(${t.finishedAt}, ${t.ingestedAt}, ${t.updatedAt}, ${t.createdAt})`, t.id)
       .where(sql`${t.status} IN ('done', 'failed', 'cancelled')
@@ -4632,6 +4638,8 @@ export const sweeperState = pgTable(
   {
     id: integer("id").primaryKey().default(1),
     closedProgressiveRetentionAfterId: uuid("closed_progressive_retention_after_id"),
+    closedProgressiveRetentionPreferFirstAttempt: boolean("closed_progressive_retention_prefer_first_attempt")
+      .notNull().default(true),
     enabled: boolean("enabled").notNull().default(false),
     // 0 = auto: derive concurrent polar-job admission from the worker token
     // budget (or the visible cpuSlots cap). A positive value is an explicit
@@ -7818,6 +7826,9 @@ export const progressiveCfdUnits = pgTable(
     pendingIdx: index("progressive_cfd_units_pending_idx")
       .on(table.workId, table.ordinal)
       .where(sql`${table.state} = 'pending'`),
+    pendingRetryDueIdx: index("progressive_cfd_units_pending_retry_due")
+      .on(table.retryAfter, table.workId)
+      .where(sql`${table.state} = 'pending' AND ${table.retryAfter} IS NOT NULL`),
     completeIdx: index("progressive_cfd_units_complete_idx")
       .on(table.workId)
       .where(sql`${table.state} = 'complete'`),
@@ -8300,6 +8311,22 @@ export const progressiveCfdRecoveryClaims = pgTable(
     ),
   }),
 );
+
+/** Durable once-per-recovery scheduling receipt, separate from scientific truth.
+ * Identity is immutable; only an exact recovery claim or ended scope resolves debt. */
+export const progressiveSteadyVacancyDiversions = pgTable("progressive_steady_vacancy_diversions", {
+  recoveryPlanId: uuid("recovery_plan_id").primaryKey(),
+  deferredUnitId: uuid("deferred_unit_id").notNull(),
+  solverId: uuid("solver_id").notNull(),
+  generationId: uuid("generation_id").notNull(),
+  steadyJobId: uuid("steady_job_id").notNull().unique(),
+  receipt: jsonb("receipt").$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  resolution: text("resolution"),
+}, table => ({
+  oneOwed: uniqueIndex("steady_vacancy_one_owed_offer_per_solver").on(table.solverId).where(sql`${table.resolvedAt} IS NULL`),
+}));
 
 export const progressiveCfdExecutionRecipes = pgTable(
   "progressive_cfd_execution_recipes",
@@ -9610,6 +9637,9 @@ export const progressiveWorkerArchiveReclaims = pgTable(
     due: index("progressive_worker_archive_reclaims_due_idx")
       .on(table.retryAfter)
       .where(sql`${table.completedAt} IS NULL`),
+    completedOwner: index("progressive_worker_archive_reclaims_completed_owner_idx")
+      .on(table.simJobId)
+      .where(sql`${table.completedAt} IS NOT NULL`),
   }),
 );
 

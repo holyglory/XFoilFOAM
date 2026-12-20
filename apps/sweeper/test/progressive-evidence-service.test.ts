@@ -1,5 +1,6 @@
 import type { DB, Sql } from "@aerodb/db";
 import type { EngineClient } from "@aerodb/engine-client";
+import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -10,6 +11,7 @@ import {
   stageNextProgressiveWorkerEvidence,
   withPeriodicIngestLeaseRenewal,
 } from "../src/progressive-worker-evidence";
+import * as coldStaging from "../src/progressive-worker-cold-staging-copies";
 import { withStagingSelection } from "../src/progressive-staging-selection";
 import { ProgressivePriorStagingPriority } from "../src/progressive-prior-staging";
 import * as evidenceDelivery from "../src/progressive-worker-evidence-delivery";
@@ -108,6 +110,94 @@ it("returns idle when no staging candidate is available", async () => {
     stageNextProgressiveWorkerEvidence(db, {} as EngineClient),
   ).resolves.toBe(false);
   expect(execute).toHaveBeenCalledOnce();
+});
+
+it("defers a timed-out cold preparation without claiming, then permits ordinary fallback", async () => {
+  vi.useFakeTimers();
+  const executionId = "20000000-0000-4000-8000-000000000091";
+  const selected = {
+    sim_job_id: executionId,
+    sequence: 19,
+    closed_history: true,
+    cold_history: true,
+  };
+  const other = {
+    sim_job_id: "20000000-0000-4000-8000-000000000092",
+    sequence: 3,
+    closed_history: false,
+    cold_history: false,
+  };
+  const selectionRows: unknown[] = [selected];
+  const selectorQueries: unknown[] = [];
+  const selector = {
+    execute: vi.fn(async (query: unknown) => {
+      selectorQueries.push(query);
+      return selectorQueries.length % 2 === 1 ? [] : [selectionRows.shift()];
+    }),
+  } as unknown as DB;
+  const claimConnection = {
+    execute: vi.fn(async () => []),
+  } as unknown as DB;
+  let transactionCount = 0;
+  const dbExecute = vi.fn(async () => [{ covered: 0 }]);
+  const transaction = vi.fn(async (run: (connection: DB) => Promise<unknown>) => {
+    transactionCount++;
+    return run(transactionCount === 1 ? selector : claimConnection);
+  });
+  const db = { execute: dbExecute, transaction } as unknown as DB;
+  const timeout = Object.assign(
+    new Error("Historical preparation deadline exceeded"),
+    { reason: "deadline" },
+  );
+  const cold = vi
+    .spyOn(coldStaging, "coverIsolatedHistoricalWorkerStagingCopies")
+    .mockRejectedValue(timeout);
+
+  try {
+    await expect(
+      stageNextProgressiveWorkerEvidence(db, {} as EngineClient),
+    ).resolves.toBe(false);
+    expect(cold).toHaveBeenCalledOnce();
+    expect(claimConnection.execute).not.toHaveBeenCalled();
+    expect(selectorQueries).toHaveLength(2);
+
+    transactionCount = 0;
+    selectorQueries.length = 0;
+    selectionRows.push(other);
+    await expect(
+      stageNextProgressiveWorkerEvidence(db, {} as EngineClient),
+    ).resolves.toBe(false);
+    expect(cold).toHaveBeenCalledOnce();
+    expect(claimConnection.execute).toHaveBeenCalled();
+    const deferredQuery = new PgDialect().sqlToQuery(
+      selectorQueries[1] as SQL,
+    );
+    expect(deferredQuery.sql).toContain("NOT EXISTS");
+    expect(deferredQuery.params).toContain(executionId);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    transactionCount = 0;
+    selectorQueries.length = 0;
+    selectionRows.push(selected);
+    await expect(
+      stageNextProgressiveWorkerEvidence(db, {} as EngineClient),
+    ).resolves.toBe(false);
+    expect(cold).toHaveBeenCalledOnce();
+    expect(claimConnection.execute).toHaveBeenCalled();
+
+    // The due marker survives a quiet polling gap; it cannot re-open the
+    // optional 30-second preparation merely because the worker was idle.
+    await vi.advanceTimersByTimeAsync(120_000);
+    transactionCount = 0;
+    selectorQueries.length = 0;
+    selectionRows.push(selected);
+    await expect(
+      stageNextProgressiveWorkerEvidence(db, {} as EngineClient),
+    ).resolves.toBe(false);
+    expect(cold).toHaveBeenCalledOnce();
+  } finally {
+    cold.mockRestore();
+  }
 });
 
 it("keeps prior verification backed off when the selected owner or report changes before its lease claim", async () => {

@@ -19,6 +19,7 @@ import {
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db";
 import type { Sql } from "@aerodb/db/client";
+import { CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE } from "@aerodb/db/online-partial-indexes";
 import { sql, type SQL } from "drizzle-orm";
 import {
   knownTerminalRankForeignOwner,
@@ -3594,6 +3595,56 @@ function validOrdinaryFilePins(saved: AppliedFileReceipt) {
     !hasSiblingIdentity(saved) && !hasPostCloseIdentity(saved);
 }
 
+/** Selection only: every selected owner still passes the complete native,
+ * archive, scientific, checkpoint and lease proof below, including on replay. */
+export function closedProgressiveFirstAttemptQuery(now: Date, ageMs: number) {
+  return sql`SELECT j.id,NULL::jsonb AS receipt,true AS ready FROM sim_jobs j
+    WHERE ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)}
+      AND j.status IN ('done','failed','cancelled')
+      AND coalesce(j."finishedAt",j."ingestedAt",j."updatedAt",j."createdAt")<=${now.toISOString()}::timestamptz-(${ageMs}::float8*interval '1ms')
+      AND (j.ingest_lease_token IS NULL OR j.ingest_lease_expires_at<=clock_timestamp())
+      AND EXISTS(SELECT 1 FROM progressive_worker_archive_reclaims r
+        WHERE r.sim_job_id=j.id AND r.completed_at IS NOT NULL LIMIT 1 OFFSET 0)
+    ORDER BY j."ingestedAt" DESC,j.id DESC LIMIT 1`;
+}
+
+export async function closedProgressiveFirstAttemptIndexesReady(db: DB) {
+  const [indexes] = await db.execute(sql`SELECT count(*)::int=2 AS ready
+    FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
+    WHERE i.indisvalid AND i.indisready AND i.indislive AND i.indpred IS NOT NULL
+      AND ((i.indrelid=to_regclass('sim_jobs') AND c.relname='sim_jobs_closed_progressive_first_attempt_idx'
+        AND i.indnkeyatts=2 AND pg_get_indexdef(c.oid,1,true)='"ingestedAt"' AND pg_get_indexdef(c.oid,2,true)='id'
+        AND pg_get_expr(i.indpred,i.indrelid)=${CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE})
+      OR (i.indrelid=to_regclass('progressive_worker_archive_reclaims')
+        AND c.relname='progressive_worker_archive_reclaims_completed_owner_idx'
+        AND i.indnkeyatts=1 AND pg_get_indexdef(c.oid,1,true)='sim_job_id'
+        AND pg_get_expr(i.indpred,i.indrelid)='(completed_at IS NOT NULL)'))`);
+  return indexes?.ready === true;
+}
+
+async function claimClosedOwnerTurn(db: DB, timeoutMs: number) {
+  // Commit before planning or proof I/O: a timeout, crash or proof rollback
+  // consumes its turn rather than starving the unchanged UUID backfill.
+  return db.transaction(async tx => {
+    await setClosedRetentionPlanningLimits(tx as unknown as DB,timeoutMs,false);
+    const [turn] = await tx.execute(sql`WITH current AS (
+      SELECT id,closed_progressive_retention_prefer_first_attempt AS first
+      FROM sweeper_state WHERE id=1 FOR UPDATE SKIP LOCKED
+    ) UPDATE sweeper_state s SET closed_progressive_retention_prefer_first_attempt=NOT current.first
+      FROM current WHERE s.id=current.id RETURNING current.first`);
+    return turn ? turn.first === true : null;
+  });
+}
+
+async function loadClosedFirstAttempt(db: DB, now: Date, ageMs: number, timeoutMs: number) {
+  return db.transaction(async tx => {
+    await setClosedRetentionPlanningLimits(tx as unknown as DB,timeoutMs,false);
+    if (!await closedProgressiveFirstAttemptIndexesReady(tx as unknown as DB)) return null;
+    const owners = await tx.execute(closedProgressiveFirstAttemptQuery(now,ageMs));
+    return owners.length ? {after:null,owners,firstAttempt:true} : null;
+  });
+}
+
 async function loadClosedOwnerPage(db: DB, now: Date, ageMs: number, timeoutMs: number, automatic: boolean) {
   return db.transaction(async (tx) => {
     await setClosedRetentionPlanningLimits(tx as unknown as DB, timeoutMs, false);
@@ -3617,7 +3668,7 @@ async function loadClosedOwnerPage(db: DB, now: Date, ageMs: number, timeoutMs: 
        AND coalesce((j.strip_report#>>'{closedProgressiveScan,retryAfter}')::timestamptz,'-infinity')<=clock_timestamp()
        ${automatic ? sql`` : sql`AND (${eligible(now,ageMs)})`}) AS ready
     FROM page LEFT JOIN sim_jobs j USING(id) ORDER BY page.id`);
-    return { after, owners };
+    return { after, owners, firstAttempt: false };
   });
 }
 
@@ -4037,7 +4088,10 @@ export async function stripClosedProgressiveJobs(
   const deadline = AbortSignal.timeout(20 * 60_000);
   const signal = stop ? AbortSignal.any([deadline, stop]) : deadline;
   const automatic = typeof engine.restoreArchive === "function";
-  const page = await loadClosedOwnerPage(db,now,ageMs,timeoutMs,automatic);
+  const first = automatic ? await claimClosedOwnerTurn(db,timeoutMs) : false;
+  if (first === null) return 0;
+  const page = (first ? await loadClosedFirstAttempt(db,now,ageMs,timeoutMs) : null)
+    ?? await loadClosedOwnerPage(db,now,ageMs,timeoutMs,automatic);
   if (!page) return 0;
   let { after } = page;
   if (!page.owners.length) {
@@ -4052,8 +4106,10 @@ export async function stripClosedProgressiveJobs(
     if (row.ready !== true) continue;
     // Persist only the prefix actually reached. A process restart or a competing
     // sweeper cannot discard the unvisited suffix of this page.
-    if (!await advanceClosedCursor(db,after,id)) return completed;
-    after = id;
+    if (!page.firstAttempt) {
+      if (!await advanceClosedCursor(db,after,id)) return completed;
+      after = id;
+    }
     attempted++;
     const receipt = row.receipt as AppliedFileReceipt | null;
     try {
@@ -4091,6 +4147,6 @@ export async function stripClosedProgressiveJobs(
       else await record(db,id,false,reason);
     }
   }
-  if (lastInspected !== after) await advanceClosedCursor(db,after,lastInspected);
+  if (!page.firstAttempt && lastInspected !== after) await advanceClosedCursor(db,after,lastInspected);
   return completed;
 }

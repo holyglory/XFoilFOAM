@@ -6,6 +6,11 @@ import type {
   PriorPromiseStagingIdentity,
 } from "./progressive-prior-staging";
 
+export type DeferredProgressiveStagingIdentity = Pick<
+  PriorPromiseStagingIdentity,
+  "executionId" | "sequence"
+>;
+
 type StagingScan = {
   requested: number;
   emptyThrough: number;
@@ -129,7 +134,26 @@ export function priorPromiseStagingOwnerSql(
         AND clock_timestamp()<${new Date(binding.expiresAt).toISOString()}::timestamptz` : sql``}`;
 }
 
-function priorPromiseStagingCandidateSql(identity: PriorPromiseStagingIdentity) {
+function deferredProgressiveStagingFilter(
+  deferred: readonly DeferredProgressiveStagingIdentity[] = [],
+) {
+  if (!deferred.length) return sql``;
+  const values = sql.join(
+    deferred.map(
+      (item) => sql`(${item.executionId}::uuid,${item.sequence}::bigint)`,
+    ),
+    sql`,`,
+  );
+  return sql`AND NOT EXISTS (
+    SELECT 1 FROM (VALUES ${values}) AS deferred(sim_job_id,sequence)
+    WHERE deferred.sim_job_id=report.sim_job_id AND deferred.sequence=report.sequence
+  )`;
+}
+
+function priorPromiseStagingCandidateSql(
+  identity: PriorPromiseStagingIdentity,
+  deferred: readonly DeferredProgressiveStagingIdentity[] = [],
+) {
   return sql`SELECT report.sim_job_id,report.sequence,report.created_at
     FROM progressive_worker_staging_candidates report
     JOIN progressive_worker_reports original ON original.sim_job_id=report.sim_job_id AND original.sequence=report.sequence
@@ -139,6 +163,7 @@ function priorPromiseStagingCandidateSql(identity: PriorPromiseStagingIdentity) 
       AND original.acknowledged_at IS NOT NULL
       AND original.assignment_signature=owner.assignment_signature
       AND ${workerReportWithoutStagingProof}
+      ${deferredProgressiveStagingFilter(deferred)}
       AND NOT EXISTS (SELECT 1 FROM progressive_worker_report_conflicts conflict
         WHERE conflict.sim_job_id=report.sim_job_id AND conflict.sequence=report.sequence)
       AND (failure.sim_job_id IS NULL OR failure.retry_after<=clock_timestamp())
@@ -174,6 +199,7 @@ export async function requestPriorPromiseStaging(
 export function progressiveStagingSelectionSql(
   preferActive: boolean,
   prior?: PriorPromiseStagingHint,
+  deferred: readonly DeferredProgressiveStagingIdentity[] = [],
 ) {
   const settings = sql`SELECT upstream_base_url, remote_solver_registered_id,
       remote_solver_transfer_paused, remote_solver_auth_token
@@ -193,6 +219,7 @@ export function progressiveStagingSelectionSql(
   const livePromise = sql`promise.status = 'active' AND promise."expiresAt" > clock_timestamp()`;
   const failures = sql`LEFT JOIN progressive_worker_staging_failures failure
         ON failure.sim_job_id = report.sim_job_id AND failure.sequence = report.sequence`;
+  const deferredFilter = deferredProgressiveStagingFilter(deferred);
   const candidates = sql`progressive_worker_staging_candidates`;
   const report = (
     active: boolean,
@@ -207,6 +234,7 @@ export function progressiveStagingSelectionSql(
       ${failures}
       WHERE ${guard} AND ${enabled}
         AND ${outstanding}
+        ${deferredFilter}
         ${terminalOnly ? sql`AND report.stopped_engine_job_id = report.sim_job_id::text` : sql``}
         AND EXISTS (
           SELECT 1
@@ -239,6 +267,7 @@ export function progressiveStagingSelectionSql(
       ${failures} WHERE report.sim_job_id=job.id
         AND report.stopped_engine_job_id IS NOT DISTINCT FROM job.id::text
         AND ${outstanding}
+        ${deferredFilter}
       ORDER BY report.created_at DESC,report.sequence DESC LIMIT 1
     ) found
     ORDER BY found.created_at DESC,found.sim_job_id DESC,found.sequence DESC LIMIT 1`;
@@ -249,7 +278,7 @@ export function progressiveStagingSelectionSql(
       active_terminal AS MATERIALIZED (${activeTerminal}),
       owner AS MATERIALIZED (${priorPromiseStagingOwnerSql(prior, prior)}),
       prior AS MATERIALIZED (
-        SELECT pending.* FROM owner CROSS JOIN LATERAL (${priorPromiseStagingCandidateSql(prior)}) pending
+        SELECT pending.* FROM owner CROSS JOIN LATERAL (${priorPromiseStagingCandidateSql(prior, deferred)}) pending
         WHERE NOT EXISTS (SELECT 1 FROM active_terminal)
       ), terminal AS MATERIALIZED (${report(false, true, candidates, noPriority)}),
       fallback AS MATERIALIZED (${report(false, false, candidates, sql`${noPriority} AND NOT EXISTS (SELECT 1 FROM terminal)`)})
@@ -266,7 +295,8 @@ export function progressiveStagingSelectionSql(
       WHERE NOT EXISTS (SELECT 1 FROM terminal)`;
   // A hit among the newest 256 keys is the global maximum in the same
   // (created_at, job, sequence) order. A miss still searches every active owner.
-  const recentKeys = sql`SELECT sim_job_id, sequence, created_at FROM ${candidates}
+  const recentKeys = sql`SELECT report.sim_job_id, report.sequence, report.created_at FROM ${candidates} report
+    WHERE true ${deferredFilter}
     ORDER BY created_at DESC, sim_job_id DESC, sequence DESC LIMIT 256`;
   // Materialize the live promises first so the worker identity index can
   // seek (upstream URL, promise ID) for each one, including all of its jobs.
@@ -274,7 +304,7 @@ export function progressiveStagingSelectionSql(
     CROSS JOIN LATERAL (
       SELECT report.sim_job_id, report.sequence, report.created_at FROM ${candidates} report
       ${failures}
-      WHERE report.sim_job_id = job.id AND ${outstanding}
+      WHERE report.sim_job_id = job.id AND ${outstanding} ${deferredFilter}
       ORDER BY report.created_at DESC, report.sequence DESC LIMIT 1
     ) found
     ORDER BY found.created_at DESC, found.sim_job_id DESC, found.sequence DESC LIMIT 1`;

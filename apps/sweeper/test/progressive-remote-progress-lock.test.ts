@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { sql, type SQL } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
@@ -38,6 +39,7 @@ import {
 } from "../src/progressive-remote-progress";
 import { staleRemoteExecutionSql } from "../src/progressive-remote-reconciliation";
 import { selectPendingProgressiveRemoteReport } from "../src/progressive-remote-settlement";
+import { serveLiveReportAssist } from "../src/live-report-assist-worker";
 
 afterEach(() => vi.resetAllMocks());
 afterEach(() => vi.useRealTimers());
@@ -188,6 +190,50 @@ it.each([false, true])("rotates failed closed-settlement polls without weakening
     ["report_apply_batch"],
     [historical ? "report_historical_settlement" : "report_terminal_settlement"],
   ]));
+});
+
+it("drains the last isolated owner before starting a new one during an outstanding selection", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const first = "11111111-1111-4111-8111-111111111111";
+  const second = "22222222-2222-4222-8222-222222222222";
+  const jobIds = ["33333333-3333-4333-8333-333333333333"];
+  const replies: object[] = [];
+  const port = Object.assign(new EventEmitter(), {
+    connected: true,
+    send(value: object, callback: (error: Error | null) => void) {
+      replies.push(value);
+      callback(null);
+      return true;
+    },
+  });
+  let endSelection!: () => void;
+  const pending = new Promise<never[]>(resolve => { endSelection = () => resolve([]); });
+  const execute = vi.fn().mockReturnValueOnce(pending).mockResolvedValue([]);
+  const root = new AbortController();
+  const serving = serveLiveReportAssist({ execute } as unknown as DB, root.signal,
+    port as unknown as Parameters<typeof serveLiveReportAssist>[2]);
+  try {
+    port.emit("message", { kind: "start", owner: first, executionId: first, jobIds });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(execute).toHaveBeenCalledOnce();
+    port.emit("message", { kind: "release", owner: first });
+    port.emit("message", { kind: "start", owner: second, executionId: second, jobIds });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replies).toEqual([{ kind: "ready" }, { kind: "started", owner: first }]);
+    endSelection();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replies.slice(2)).toEqual([{ kind: "released", owner: first }, { kind: "started", owner: second }]);
+    const calls = execute.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(execute).toHaveBeenCalledTimes(calls);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(execute.mock.calls.length).toBeGreaterThan(calls);
+  } finally {
+    root.abort();
+    endSelection();
+    await serving;
+  }
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it("cancels the shared automatic live lane before selection on hub shutdown", async () => {

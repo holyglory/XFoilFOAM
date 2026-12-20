@@ -19,6 +19,7 @@ import { canDeferRunningProgressiveRemoteSettlement, settleProgressiveRemoteJob 
 import { requestRetainedProgressiveClassification } from "./progressive-retained-classification";
 import { observeSweeperPhase } from "./progressive-phase-diagnostics";
 import { configuredDeploymentRole } from "./config";
+import { LIVE_REPORT_ASSIST_SCOPE_LIMIT,type LiveReportAssist } from "./live-report-assist-process";
 import { issueProgressiveRemoteDiagnosticReceipts } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeReconcileConcurrency, runWithConcurrency } from "./reconcile";
 import {
@@ -486,6 +487,36 @@ async function applyProgressiveRemoteProgressBatch(
 // shared by concurrent campaign workers, so four slow settlements do not make
 // four report lanes.
 const progressiveReportFlights = new Set<string>();
+const isolatedLiveReportReservations = new Set<string>();
+const isolatedLiveReportAssists = new WeakMap<DB,LiveReportAssist>();
+
+export function installLiveReportAssist(db:DB,assist:LiveReportAssist) {
+  if(isolatedLiveReportAssists.has(db))throw Error("Hub live report assist already installed");
+  isolatedLiveReportAssists.set(db,assist);
+  return ()=>{if(isolatedLiveReportAssists.get(db)===assist)isolatedLiveReportAssists.delete(db);};
+}
+
+/** Capture all bounded ACTIVE dispatches, including those with no report yet.
+ * The ordinary report selector still owns priority and readiness in the child.
+ * Overflow falls back to the original unscoped lane, never a truncated roster. */
+export async function claimLiveReportAssistJobs(db:DB) {
+  const rows=await db.execute(sql`SELECT job.id FROM sim_jobs job
+    WHERE job.status IN ('pending','submitted','running')
+      AND EXISTS(SELECT FROM progressive_remote_dispatches dispatch WHERE dispatch.sim_job_id=job.id)
+      AND NOT EXISTS(SELECT FROM progressive_cfd_execution_stops stopped
+        WHERE stopped.sim_job_id=job.id AND stopped.engine_job_id=job.engine_job_id AND stopped.engine_job_id=job.id::text)
+      ${progressiveReportFlights.size ? sql`AND job.id NOT IN (${sql.join([...progressiveReportFlights].map(id=>sql`${id}::uuid`),sql`,`)})` : sql``}
+    ORDER BY job.id LIMIT ${LIVE_REPORT_ASSIST_SCOPE_LIMIT+1}`);
+  if(rows.length>LIVE_REPORT_ASSIST_SCOPE_LIMIT)return null;
+  // This synchronous check-and-reserve also fences jobs begun during the read.
+  const ids=rows.map(row=>String(row.id)).filter(id=>!progressiveReportFlights.has(id) && !isolatedLiveReportReservations.has(id));
+  for(const id of ids)isolatedLiveReportReservations.add(id);
+  return ids;
+}
+
+export function releaseLiveReportAssistJobs(ids:readonly string[]) {
+  for(const id of ids)isolatedLiveReportReservations.delete(id);
+}
 type LiveReportLaneResult = {
   selectedJobCount: number;
   applied: number;
@@ -501,6 +532,7 @@ type LiveReportLaneFlight = {
   resolve: () => void;
   finish: () => void;
   owners: Set<LiveReportLaneOwner>;
+  jobIds?:string[];
   currentWork?: Promise<void>;
   currentKind?: "applying" | "sleeping";
 };
@@ -525,17 +557,18 @@ function rememberLiveReportLaneJobs(jobIds: readonly string[]) {
   }
 }
 
-async function selectLiveReportLaneJobs(db: DB, settlingExecutionId: string) {
+async function selectLiveReportLaneJobs(db: DB, settlingExecutionId: string,jobIds?:string[]) {
   const read = async () => {
     const candidates = await db.execute(
       progressiveReportJobsSql(
-        undefined,
+        jobIds,
         MAX_PROGRESSIVE_REPORT_JOBS_PER_RECONCILIATION,
         {
           automatic: true,
           activeOnly: true,
           excludeJobIds: [
             ...progressiveReportFlights,
+            ...isolatedLiveReportReservations,
             settlingExecutionId,
             ...progressiveLiveReportLaneRecent,
           ],
@@ -563,6 +596,7 @@ async function runLiveReportLane(
   db: DB,
   settlingExecutionId: string,
   signal: AbortSignal,
+  jobIds?:string[],
 ): Promise<LiveReportLaneResult> {
   signal.throwIfAborted();
   const receipt: LiveReportLaneResult = {
@@ -572,7 +606,7 @@ async function runLiveReportLane(
     stopped: 0,
     errors: 0,
   };
-  const selected = await selectLiveReportLaneJobs(db, settlingExecutionId);
+  const selected = await selectLiveReportLaneJobs(db, settlingExecutionId,jobIds);
   for (const candidate of selected) {
     signal.throwIfAborted();
     const executionId = String(candidate.sim_job_id);
@@ -630,7 +664,7 @@ async function runLiveReportLaneRounds(
   let round = 0;
   while (!signal.aborted) {
     round += 1;
-    const work = runLiveReportLane(db, settlingExecutionId, signal)
+    const work = runLiveReportLane(db, settlingExecutionId, signal,flight.jobIds)
       .catch((error: unknown) => {
         if (signal.aborted) return null;
         console.error(
@@ -684,17 +718,19 @@ function releaseLiveReportLaneOwner(owner: LiveReportLaneOwner, flight: LiveRepo
       flight.timer = undefined;
       flight.finish();
     }
-    return flight.currentWork ?? flight.promise;
+    // The next owner must see a cleared flight, even if a round was ending.
+    return flight.promise;
   }
   if (flight.currentKind === "applying" && flight.currentWork)
     return flight.currentWork;
   return Promise.resolve();
 }
 
-function scheduleLiveReportLane(
+export function scheduleLiveReportLane(
   db: DB,
   settlingExecutionId: string,
   signal: AbortSignal,
+  jobIds?:string[],
 ): LiveReportLaneOwner {
   const existing = progressiveLiveReportLaneFlight;
   if (signal.aborted) {
@@ -718,6 +754,7 @@ function scheduleLiveReportLane(
       resolve,
       finish: () => undefined,
       owners: new Set(),
+      jobIds,
     };
     const finish = () => {
       if (progressiveLiveReportLaneFlight !== flight) return;
@@ -746,7 +783,9 @@ function scheduleLiveReportLane(
   const owner = {} as LiveReportLaneOwner;
   owner.signal = signal;
   owner.released = false;
-  owner.release = () => releaseLiveReportLaneOwner(owner, flight!);
+  // An abort listener and explicit release must join the same in-flight drain.
+  let released:Promise<void> | undefined;
+  owner.release = () => released??=releaseLiveReportLaneOwner(owner, flight!);
   owner.onAbort = () => { void owner.release(); };
   flight.owners.add(owner);
   signal.addEventListener("abort", owner.onAbort, { once: true });
@@ -761,7 +800,8 @@ async function settleProgressiveRemoteJobWithLiveReportLane(
 ) {
   if (!automatic || configuredDeploymentRole() !== "hub" || !signal)
     return settleProgressiveRemoteJob(db, executionId);
-  const lane = scheduleLiveReportLane(db, executionId, signal);
+  const assist=isolatedLiveReportAssists.get(db);
+  const lane = assist ? await assist.acquire(executionId,signal) : scheduleLiveReportLane(db, executionId, signal);
   try {
     return await settleProgressiveRemoteJob(db, executionId);
   } finally {
@@ -806,7 +846,7 @@ async function reconcileProgressiveRemoteCampaign(
 
   for (const job of jobs.slice(0, campaignJobLimit)) {
     const executionId = String(job.sim_job_id);
-    if (progressiveReportFlights.has(executionId)) continue;
+    if (progressiveReportFlights.has(executionId) || isolatedLiveReportReservations.has(executionId)) continue;
     progressiveReportFlights.add(executionId);
     try {
       // One span for the job's bounded drain, including preparation and exact

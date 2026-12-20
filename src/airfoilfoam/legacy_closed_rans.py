@@ -2,7 +2,8 @@
 
 This never writes a strip marker or an ordinary reclamation receipt. A basename
 is not custody: every remaining solver file must match its own bundled member.
-Unproved scaled media and unknown files hold the entire execution in place.
+Only exact current registered v8 renditions may use separate cloud custody
+instead of absent archive membership. Unknown files still hold the execution.
 """
 from __future__ import annotations
 
@@ -100,6 +101,44 @@ def _member_path(case, path, point):
     return None
 
 
+def _selected_v8(root, proofs, declared, media_files, sources):
+    """Independent field/id/point binding from the trusted DB keep-set.
+
+    This only permits read-only inventory. Removal additionally requires every
+    selected receipt and its fresh cloud challenge in verify().
+    """
+    selected = {}
+    ids = [row.get("id") for proof in proofs for row in proof["keepMedia"] if "id" in row]
+    for proof in proofs:
+        place = proof["directory"]
+        for row in proof["keepMedia"]:
+            identity = (row["field"], row.get("kind", "image"), row.get("role", "instantaneous"))
+            original = declared[place][identity]
+            path = row["path"]
+            if path == original:
+                continue
+            native = PurePosixPath(original)
+            source = sources[place]
+            require(row["field"] in _FIELDS and identity[1:] == ("image", "instantaneous") and
+                    path == place + "/scaled_media/default_v1_zoom2/v8/" + native.name and
+                    native.parent.name == "images" and re.fullmatch(r"a[0-9]+", native.parent.parent.name) and
+                    place == (native.parent.parent / "evidence").as_posix(),
+                    "legacy selected media has no exact v8 field owner")
+            media_id = row.get("id")
+            require(isinstance(media_id, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", media_id) and
+                    ids.count(media_id) == 1 and path not in selected and
+                    row.get("resultId") == source["remoteResultId"] and
+                    row.get("attemptId") == source["remoteResultAttemptId"],
+                    "legacy selected media differs from its registered id or original owner")
+            require(path in media_files and (row["sha256"], row["byteSize"]) ==
+                    (media_files[path]["sha256"], media_files[path]["byteSize"]),
+                    "legacy selected bytes differ from their registered field")
+            selected[path] = {"mediaId": media_id, "path": f"jobs/{root.name}/{path}",
+                "sha256": row["sha256"], "byteSize": row["byteSize"], "mimeType": "image/png",
+                "remoteResultId": row["resultId"], "remoteAttemptId": row["attemptId"]}
+    return selected
+
+
 def inventory(root, proofs, *, readbacks=None, scientific_points=None):
     """Authenticate manifests/ledgers and enumerate current regular-file bytes.
 
@@ -187,11 +226,15 @@ def inventory(root, proofs, *, readbacks=None, scientific_points=None):
                             (("aoa_deg", "aoa"), ("cl", "cl"), ("cd", "cd"), ("cm", "cm"))),
                         "legacy scientific values differ from their exact attempt")
     require(not remaining and (science is None or not science), "legacy attempt coverage is incomplete")
-    # Original receipts prove originals. Old presentation versions need their
-    # own exact bundled copy; an inventory hash alone cannot authorize them.
+    selected = _selected_v8(root, proofs, declared, {path: record for path, (record, _) in kept.items()}, sources)
+    # Missing membership alone may use current selected custody. A conflicting
+    # archived member may never be replaced by a separately uploaded rendition.
     for path, (record, _) in kept.items():
         if path not in original_paths:
-            require((record["byteSize"], record["sha256"]) in copies.get(path, set()),
+            archived = copies.get(path, set())
+            identity = (record["byteSize"], record["sha256"])
+            require((not archived and path in selected) or
+                    (identity in archived and (path not in selected or archived == {identity})),
                     "scaled legacy media has no exact archived byte proof")
     for path in (root / "continuation-metadata").glob("*"):
         require(re.fullmatch(r"[a-f0-9]{64}\.json", path.name), "unknown legacy continuation metadata")
@@ -229,7 +272,9 @@ def inventory(root, proofs, *, readbacks=None, scientific_points=None):
                     require(os.path.samestat(st, after) and st.st_size == after.st_size and
                             st.st_mtime_ns == after.st_mtime_ns and st.st_ctime_ns == after.st_ctime_ns,
                             "legacy source changed during read")
-                require(allowed_control or allowed_ledger or relative in original_paths or
+                rendition = selected.get(relative)
+                exact_selected = rendition is not None and (st.st_size, digest) == (rendition["byteSize"], rendition["sha256"])
+                require(allowed_control or allowed_ledger or relative in original_paths or exact_selected or
                         (st.st_size, digest) in copies.get(relative, set()),
                         "legacy original has no exact archived byte proof")
                 files.append({"path": relative, "byteSize": st.st_size, "sha256": digest})
@@ -261,6 +306,13 @@ def verify(root, packet):
     media_files = {f["path"]: f for f in current["mediaFiles"]}
     selected = packet.get("selectedMedia", [])
     selected_inventory = packet.get("selectedMediaInventory", ())
+    required = _selected_v8(root, packet["manifests"], declared, media_files, sources)
+    require(isinstance(selected, list) and len(selected) == len(required) and
+            isinstance(selected_inventory, (list, tuple)) and len(selected_inventory) == len(required) and
+            all(isinstance(row, dict) for row in selected_inventory) and
+            sorted(selected_inventory, key=lambda row: row.get("mediaId", "")) ==
+            sorted(required.values(), key=lambda row: row["mediaId"]),
+            "legacy selected custody does not cover the exact current registered fields")
     if selected:
         require(isinstance(selected_inventory, list), "missing selected legacy media inventory")
         for row in selected:

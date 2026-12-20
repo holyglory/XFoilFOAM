@@ -2635,10 +2635,26 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         monkeypatch.setattr(d, "cloud_binding", sdk)
         from urllib.parse import unquote, urlsplit
         database = unquote(urlsplit(os.environ["DATABASE_URL"]).path[1:])
+        transport = SimpleNamespace(locked=False, stages=set(), registered=0, rolled_back=0, paired=0, pauses=0)
         class NodePeer:
             def __init__(self, process, deadline):
                 self.process, self.deadline, self.completed = process, deadline, False
             def ask(self, message):
+                op = message["op"]
+                if op == "inspect-both":
+                    assert not transport.locked and not p.source_peer.held
+                    transport.paired += 1
+                if op == "owner-bridge":
+                    assert not transport.locked and not p.source_peer.held
+                    if partial and "acknowledgementSha256" in message and not transport.stages:
+                        assert len(p.terminal) >= 7418073 and len(message["terminal"]) > 9 * 1024**2
+                        time.sleep(5.15)  # Only the pre-lock leg may exceed the real five-second idle budget.
+                if op == "ack-register":
+                    assert transport.locked and p.source_peer.held
+                    assert set(message) == {"op", "anchors", "acknowledgementSha256", "terminalStage"}
+                    assert len(d.host.canonical(message)) < 262144
+                    assert _sha(message["terminalStage"].encode()) in transport.stages
+                    transport.registered += 1
                 d.frame_send(self.process.stdin, message, self.deadline)
                 try:
                     value = d.frame_read(self.process.stdout, self.deadline)
@@ -2649,7 +2665,22 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
                     diagnostic = self.process.stderr.read(8192).decode()
                     error.add_note(diagnostic)
                     raise
-                if message["op"] == "close":
+                if op == "lock":
+                    assert not transport.locked and p.source_peer.held
+                    transport.locked = True
+                elif op == "release":
+                    assert transport.locked and value == {"released": True}
+                    transport.locked = False
+                elif op == "owner-bridge" and "acknowledgementSha256" in message:
+                    stage = _sha(value["terminalStage"].encode())
+                    assert stage not in transport.stages
+                    transport.stages.add(stage)
+                elif op == "ack-register" and value.get("kind") == "raw-ack-nowait-rolled-back-v1":
+                    assert value == {"kind": "raw-ack-nowait-rolled-back-v1",
+                        "acknowledgementSha256": message["acknowledgementSha256"],
+                        "terminalStageSha256": _sha(message["terminalStage"].encode())}
+                    transport.rolled_back += 1
+                if op == "close":
                     d.host.finish(self.process, self.deadline); self.completed = True
                 return value
         @contextmanager
@@ -2731,8 +2762,99 @@ def test_raw_ack_legacy_capture_real_pg_private_protocol_and_registered_restore_
         assert preview["anchors"]["owners"]["captured"] != preview["anchors"]["owners"]["current"]
         register_args = ["acknowledge", *args, *legacy_args, "--ack-review-sha256", _sha(preview_bytes),
             "--acknowledgement-sha256", preview["acknowledgementSha256"]]
-        assert d.ack.main(d, register_args) == 0
+        # A separate actual PG session holds the campaign row read by 0267's
+        # FOR SHARE NOWAIT. Before releasing, independently reacquire both job
+        # rows and prove there was no insertion after the rollback(s).
+        holder_code = r'''
+import { createRequire } from "node:module";
+import { once } from "node:events";
+const postgres=createRequire(process.argv[1])("postgres"), [hz,hub]=process.argv.slice(2);
+if (![hz,hub].every(name=>/^raw_owner_[a-f0-9]{32}$/.test(name))) throw Error();
+const db=postgres(process.env.DATABASE_URL,{max:1,onnotice:()=>{},connection:{statement_timeout:"5s"}});
+try {
+ await db.begin(async tx=>{
+  await tx.unsafe('SELECT id FROM "' + hub + '".sim_campaigns FOR UPDATE');
+  const release=once(process.stdin,"data");
+  process.stdout.write('{"locked":true}\n');
+  await release;
+  for (const name of [hz,hub]) await tx.unsafe('SELECT id FROM "' + name + '".sim_jobs FOR UPDATE NOWAIT');
+  if ((await tx.unsafe('SELECT id FROM "' + hub + '".raw_interrupted_custody_acknowledgements')).length) throw Error();
+ });
+ process.stdout.write('{"released":true}\n');
+} finally { await db.end({timeout:2}); process.stdin.destroy(); }
+'''
+        command = [shutil.which("node"), "--input-type=module", "-e", holder_code, str(root / "packages/db/package.json"),
+            p.fixture_schemas["hz"], p.fixture_schemas["hub"]]
+        pause = d.ack.retry_pause
+        with d.host.child(command) as holder, monkeypatch.context() as adapter:
+            def bound():
+                return d.host.Deadline(int((time.time() + 15) * 1000))
+            assert d.host.read_frame(holder.stdout, bound()) == {"locked": True}
+            def release_campaign():
+                assert not transport.locked and not p.source_peer.held and p.events[-1] == "source:finish"
+                d.host.write_bytes(holder.stdin, b"release\n", bound())
+                assert d.host.read_frame(holder.stdout, bound()) == {"released": True}
+                d.host.finish(holder, bound())
+            def checked_pause(deadline):
+                assert not transport.locked and not p.source_peer.held and p.events[-1] == "source:finish"
+                transport.pauses += 1
+                assert transport.rolled_back == transport.pauses == transport.registered
+                if partial:
+                    release_campaign()
+                pause(deadline)
+            adapter.setattr(d.ack, "retry_pause", checked_pause)
+            transport.paired = 0
+            if not partial:
+                # Exercise the controller's failure paths against real, already
+                # rolled-back registrations. Corrupt only the final reply on
+                # one leg at a time. No ambiguous response may start a retry.
+                flow, node_ask, source_ask = d.ack.acknowledgement_flow, NodePeer.ask, p.source_peer.ask
+                def check_refusals(*inputs):
+                    for fault in ("wrong-certificate", "hz-release", "native-release", "busy"):
+                        with monkeypatch.context() as inject:
+                            def peer_reply(peer, request):
+                                reply = node_ask(peer, request)
+                                if request["op"] == "ack-register":
+                                    if fault == "wrong-certificate":
+                                        return {**reply, "terminalStageSha256": "0" * 64}
+                                    if fault == "busy":
+                                        raise d.OperatorFailure("hub-ack", "busy")
+                                if fault == "hz-release" and request["op"] == "release":
+                                    return {"released": False}
+                                return reply
+                            def source_reply(request):
+                                reply = source_ask(request)
+                                if fault == "native-release" and request["op"] == "finish" and transport.registered:
+                                    return {**reply, "released": False}
+                                return reply
+                            inject.setattr(NodePeer, "ask", peer_reply)
+                            inject.setattr(p.source_peer, "ask", source_reply)
+                            inject.setattr(d.ack, "retry_pause", lambda _: pytest.fail("retried uncertain response"))
+                            with pytest.raises(d.OperatorFailure) as refused:
+                                flow(*inputs)
+                            assert transport.registered == transport.rolled_back == 1
+                            assert not transport.locked and not p.source_peer.held
+                            assert refused.value.reason == {"wrong-certificate": "not-eligible", "busy": "busy"}.get(
+                                fault, "ack-release-unconfirmed")
+                            transport.paired = transport.registered = transport.rolled_back = 0
+                            transport.stages.clear()
+                    return flow(*inputs)
+                adapter.setattr(d.ack, "acknowledgement_flow", check_refusals)
+                with pytest.raises(d.OperatorFailure) as exhausted:
+                    d.ack.main(d, register_args)
+                adapter.setattr(d.ack, "acknowledgement_flow", flow)
+                assert exhausted.value.frame() == {"error": d.ERROR_KIND, "phase": "hub-ack", "reason": "ack-nowait-exhausted"}
+                assert transport.rolled_back == transport.registered == len(transport.stages) == 5
+                assert transport.pauses == 4 and transport.paired == 12
+                assert not (operation / "acknowledgement.json").exists()
+                release_campaign()
+            assert d.ack.main(d, register_args) == 0
+            assert transport.registered == len(transport.stages) == (2 if partial else 6)
+            assert transport.paired == (6 if partial else 16)
+            assert transport.rolled_back == (1 if partial else 5)
         acknowledgement_bytes = (operation / "acknowledgement.json").read_bytes()
+        assert b"terminalStage" not in preview_bytes + acknowledgement_bytes
+        assert b"raw-fixture-private-" not in preview_bytes + acknowledgement_bytes
         acknowledgement = json.loads(acknowledgement_bytes)
         assert d.ack.main(d, register_args) == 0
         assert (operation / "acknowledgement.json").read_bytes() == acknowledgement_bytes

@@ -6667,7 +6667,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     return SimpleNamespace(root=root, fence=fence, mesh=mesh, other=other, packet=packet, call=call,
                            originals=originals, scaled=scaled, materialDiagnostics=material_diagnostics,
                            archive_paths=archive_paths, refresh_source=refresh_source,
-                           retirement=retirement, volume=tmp_path)
+                           retirement=retirement, volume=tmp_path, png=png)
 
 
 @pytest.mark.parametrize("worker_retirement_job", [
@@ -6984,6 +6984,117 @@ def test_worker_retirement_explicit_legacy_rans_uses_actual_inventory_and_keeps_
     assert not state.root.exists() and state.other.read_bytes() == b"another execution"
     assert fences == {p.name: p.read_bytes() for p in state.fence.iterdir()}
     assert all(p.is_file() for p in state.archive_paths)
+
+
+def _legacy_unbundled_selected_packet(state):
+    from copy import deepcopy
+    from datetime import datetime, timezone
+    import base64
+    import hashlib
+    import google_crc32c
+    from airfoilfoam.legacy_closed_rans import inventory
+    packet = deepcopy(state.packet)
+    selected = []
+    for index, original in enumerate(packet["originalMedia"][:16]):
+        row = deepcopy(original)
+        source = row["receipt"]["source"]
+        native = source["path"].removeprefix(f"jobs/{state.root.name}/")
+        path = native.replace("/images/", "/evidence/scaled_media/default_v1_zoom2/v8/")
+        raw = state.png(2, 2, index + 101)
+        _write(state.root / path, raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        source.update(mediaId=f"00000000-0000-4000-8000-{9000+index:012d}",
+                      path=f"jobs/{state.root.name}/{path}", sha256=digest, byteSize=len(raw))
+        row["receipt"]["object"].update(sha256=digest, byteSize=len(raw),
+            objectKey=f"worker-original-media/v1/sha256/{digest[:2]}/{digest}",
+            crc32c=base64.b64encode(google_crc32c.Checksum(raw).digest()).decode())
+        row["challengeId"] = f"00000000-0000-4000-8000-{10000+index:012d}"
+        row["readback"] = {**deepcopy(row["receipt"]), "challengeId": row["challengeId"]}
+        row["readback"]["object"]["verifiedAt"] = datetime.now(timezone.utc).isoformat()
+        state.refresh_source(row)
+        selected.append(row)
+        proof = next(p for p in packet["manifests"] if path.startswith(p["directory"] + "/"))
+        kept = next(m for m in proof["keepMedia"] if m["path"] == native)
+        kept.update(id=source["mediaId"], resultId=source["remoteResultId"], attemptId=source["remoteAttemptId"],
+                    path=path, sha256=digest, byteSize=len(raw))
+    packet["selectedMedia"] = selected
+    packet["selectedMediaInventory"] = [{key: row["receipt"]["source"][key] for key in
+        ("mediaId", "path", "sha256", "byteSize", "mimeType", "remoteResultId", "remoteAttemptId")} for row in selected]
+    packet["adoption"]["inventorySha256"] = inventory(state.root, packet["manifests"])["inventorySha256"]
+    return packet
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 8}], indirect=True)
+@pytest.mark.parametrize("fault", [None, "missing-selected", "missing-roster", "field-id", "receipt-owner",
+    "db-owner", "origin", "stale-challenge", "changed-generation", "duplicate-challenge", "changed-bytes", "unknown-v8", "old-version"])
+def test_worker_retirement_legacy_unbundled_v8_requires_exact_selected_field_and_original_owner(worker_retirement_job, fault):
+    from copy import deepcopy
+    state = worker_retirement_job
+    packet = _legacy_unbundled_selected_packet(state)
+    assert len(state.originals) == 64 and len(packet["selectedMedia"]) == 16
+    assert all(b"scaled_media" not in path.read_bytes() for path in state.root.glob("cases/*/a*/evidence/evidence_manifest.json"))
+    preview = state.call(packet)
+    assert "result" in preview, preview
+    plan = preview["result"]["plan"]
+    if fault is None:
+        removed = state.call({**packet, "action": "apply", "plan": plan})
+        assert removed["result"]["status"] == "removed", removed
+        assert not state.root.exists() and all(path.is_file() for path in state.archive_paths)
+        return
+    tail = packet["selectedMedia"][-1]
+    source = tail["receipt"]["source"]
+    relative = source["path"].removeprefix(f"jobs/{state.root.name}/")
+    if fault == "missing-selected":
+        packet["selectedMedia"] = []
+        packet["selectedMediaInventory"] = []
+    elif fault == "missing-roster":
+        packet["selectedMediaInventory"].pop()
+    elif fault == "field-id":
+        # Both self-supplied receipt rosters still agree; only the independent
+        # DB field/id keep-set can detect this swap within the same point.
+        sibling = packet["selectedMedia"][-2]
+        first_id = source["mediaId"]
+        second_id = sibling["receipt"]["source"]["mediaId"]
+        for row, media_id in ((tail, second_id), (sibling, first_id)):
+            for key in ("receipt", "readback"):
+                row[key]["source"]["mediaId"] = media_id
+            state.refresh_source(row)
+        packet["selectedMediaInventory"][-1]["mediaId"] = second_id
+        packet["selectedMediaInventory"][-2]["mediaId"] = first_id
+    elif fault == "receipt-owner":
+        wrong = packet["selectedMedia"][0]["receipt"]["source"]
+        for key in ("remoteResultId", "remoteAttemptId"):
+            for value in (tail["receipt"], tail["readback"]):
+                value["source"][key] = wrong[key]
+            packet["selectedMediaInventory"][-1][key] = wrong[key]
+        state.refresh_source(tail)
+    elif fault == "db-owner":
+        proof = next(p for p in packet["manifests"] if relative.startswith(p["directory"] + "/"))
+        kept = next(row for row in proof["keepMedia"] if row["path"] == relative)
+        kept["attemptId"] = packet["selectedMedia"][0]["receipt"]["source"]["remoteAttemptId"]
+    elif fault == "origin":
+        for key in ("receipt", "readback"):
+            tail[key]["source"]["sourceInstanceId"] = "other-registered-instance"
+        state.refresh_source(tail)
+    elif fault == "stale-challenge":
+        tail["readback"]["object"]["verifiedAt"] = "2025-01-01T00:00:00Z"
+    elif fault == "changed-generation":
+        tail["readback"]["object"]["generation"] = "7"
+    elif fault == "duplicate-challenge":
+        tail["challengeId"] = packet["originalMedia"][0]["challengeId"]
+        tail["readback"]["challengeId"] = tail["challengeId"]
+    elif fault == "changed-bytes":
+        (state.root / relative).write_bytes(state.png(2, 2, 240))
+    else:
+        path = relative.replace("/v8/", "/v7/") if fault == "old-version" else relative.replace("/pressure", "/unknown-pressure")
+        if path == relative:
+            path = relative.rsplit("/", 1)[0] + "/unknown.png"
+        _write(state.root / path, state.png(2, 2, 241))
+    before = _retention_snapshot(state.root)
+    for action in ("preview", "apply"):
+        assert "refused" in state.call({**deepcopy(packet), "action": action, **({"plan": plan} if action == "apply" else {})})
+        assert _retention_snapshot(state.root) == before
+    assert not (state.fence / ".retirement-intent").exists() and not (state.fence / ".retiring").exists()
 
 
 @pytest.mark.parametrize("worker_retirement_job", [{"legacyAccepted": 8, "missingPublication": True}], indirect=True)
