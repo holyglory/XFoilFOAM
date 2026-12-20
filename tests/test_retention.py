@@ -7356,6 +7356,7 @@ def test_worker_retirement_does_not_unlink_before_fence_commit(worker_retirement
         state.retirement.retire(state.volume, packet, gate=interrupt)
     if fault == "lost-commit":
         assert journal.is_file() and detached.is_dir()
+        assert hashlib.sha256(journal.read_bytes()).hexdigest() == planned["plan"]
         assert _retention_snapshot(detached) == before
         assert state.call({**packet, "action": "recover"})["result"] == {**planned, "status": "removed"}
         assert not journal.exists() and not detached.exists()
@@ -7365,6 +7366,148 @@ def test_worker_retirement_does_not_unlink_before_fence_commit(worker_retirement
             assert (state.root / "late-file").read_bytes() == b"additional evidence"
         else:
             assert _retention_snapshot(state.root) == before
+
+
+@pytest.mark.parametrize("fault", ["reversed", "duplicate", "missing", "replacement", "rewrite", "mode",
+                                   "hardlink", "retarget", "redirect-directory"])
+def test_worker_retirement_locked_inventory_matches_original_proof(worker_retirement_job, monkeypatch, fault):
+    state = worker_retirement_job
+    native = state.retirement
+    solver = state.root / "cases/c0p05_u166/transient_a7"
+    _write(solver / "1/uniform/time", b"1")
+    link = solver / "processor0/1/uniform"
+    link.parent.mkdir(parents=True)
+    link.symlink_to("../../1/uniform", target_is_directory=True)
+    preview = state.call()
+    assert "result" in preview, preview
+    planned = preview["result"]
+    packet = {**state.packet, **planned, "action": "apply"}
+    journal, staged = state.fence / ".retirement-intent", state.fence / ".retiring"
+    scan = os.scandir
+    reached = []
+
+    @contextlib.contextmanager
+    def reordered(fd):
+        with scan(fd) as entries:
+            rows = list(entries)
+            rows.reverse()
+            if fault == "duplicate" and rows:
+                rows.append(rows[0])
+            yield iter(rows)
+
+    @contextlib.contextmanager
+    def gate(plan):
+        assert plan == planned["plan"]
+        reached.append(plan)
+        original = native._entries(state.root, detached=True)
+        mesh = state.mesh
+        st = mesh.stat()
+        if fault == "missing":
+            mesh.unlink()
+        elif fault == "replacement":
+            _write(mesh.with_suffix(".new"), mesh.read_bytes()).replace(mesh)
+        elif fault == "rewrite":
+            mesh.write_bytes(b"x" * st.st_size)
+            mesh.write_bytes(b"shared original mesh")
+            os.utime(mesh, ns=(st.st_atime_ns, st.st_mtime_ns))
+            assert mesh.stat().st_ctime_ns != st.st_ctime_ns
+        elif fault == "mode":
+            mesh.chmod(st.st_mode ^ 0o100)
+        elif fault == "hardlink":
+            os.link(mesh, state.volume / "foreign")
+        elif fault == "retarget":
+            link.unlink()
+            link.symlink_to(state.other.parent, target_is_directory=True)
+        elif fault == "redirect-directory":
+            mesh.parent.rename(state.volume / "outside")
+            mesh.parent.symlink_to(state.volume / "outside", target_is_directory=True)
+        if fault == "hardlink":
+            with pytest.raises(JobRetentionRefused):
+                native._entries(state.root, detached=True)
+        elif fault not in ("reversed", "duplicate"):
+            assert native._entries(state.root, detached=True) != original
+
+        def confirm():
+            assert fault == "reversed" and not journal.exists()
+
+        with monkeypatch.context() as patch:
+            if fault in ("reversed", "duplicate"):
+                patch.setattr(os, "scandir", reordered)
+            yield confirm
+        assert staged.is_dir() and hashlib.sha256(journal.read_bytes()).hexdigest() == plan
+
+    if fault == "reversed":
+        for extra_file, extra_bytes in ((1, 0), (0, 512)):
+            snapshot = {}
+            _, files, size = native._entries(state.root, detached=True, snapshot=snapshot)
+            with pytest.raises(JobRetentionRefused):
+                native._verify_inventory(state.root, packet["owner"], snapshot, files + extra_file, size + extra_bytes)
+        assert native.retire(state.volume, packet, gate=gate) == {**planned, "status": "removed"}
+        assert not state.root.exists()
+    else:
+        with pytest.raises((JobRetentionRefused, NotADirectoryError)):
+            native.retire(state.volume, packet, gate=gate)
+        assert state.root.is_dir()
+    assert reached == [planned["plan"]] and not journal.exists() and not staged.exists()
+    assert state.other.read_bytes() == b"another execution" and all(path.exists() for path in state.archive_paths)
+
+
+def test_worker_retirement_locked_inventory_at_scale(tmp_path, capsys):
+    """Compare the original detached digest walk with the locked walk on the same inodes."""
+    import subprocess
+    import sys
+
+    root = tmp_path / "inventory"
+    # Real directory entries and sparse fields exercise metadata at full scale
+    # without allocating tens of GiB or relying on a particular storage speed.
+    for rank in range(4):
+        processor = root / "cases/c0p05_u166/transient_a1" / f"processor{rank}"
+        processor.mkdir(parents=True)
+        for index in range(10_000):
+            folder = processor / str(index)
+            folder.mkdir()
+            for field in ("U", "p", "k", "omega"):
+                with (folder / field).open("xb") as stream:
+                    if field == "U" and index % 128 == 0:
+                        stream.write(b"velocity")
+                    stream.truncate(160 * 1024)
+    # Fresh interpreters keep one variant's allocator/high-water mark out of the other.
+    source = """
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from airfoilfoam import worker_retirement as native
+root, original = Path(sys.argv[2]), sys.argv[3] == 'digest'
+owner = {'job': native.inode(root)}
+snapshot = None if original else {}
+records, files, size = native._entries(root, snapshot=snapshot)
+count = len(records)
+if original:
+    snapshot = records.copy()
+result, body = native._seal(root.name, owner, 'a'*64, [], files, size, records)
+if not original:
+    del records
+start, cpu = time.perf_counter(), time.process_time()
+if original:
+    assert native._entries(root, detached=True) == (snapshot, files, size)
+else:
+    native._verify_inventory(root, owner, snapshot, files, size)
+    assert not snapshot
+elapsed, used = time.perf_counter() - start, time.process_time() - cpu
+peak = next(int(line.split()[1]) for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('VmHWM:'))
+print(json.dumps(dict(receipt=result, entries=count, elapsed=elapsed, cpu=used, peakKiB=peak)))
+"""
+    results = {}
+    for mode in ("digest", "inventory"):
+        run = subprocess.run([sys.executable, "-IB", "-c", source, Path(__file__).resolve().parents[1] / "src",
+                              root, mode], check=True, capture_output=True, timeout=120)
+        results[mode] = json.loads(run.stdout)
+    assert results["inventory"]["receipt"] == results["digest"]["receipt"]
+    assert results["inventory"]["entries"] == results["digest"]["entries"] == 200_007
+    assert results["inventory"]["receipt"]["files"] == 160_000
+    assert results["inventory"]["receipt"]["allocatedBytes"] > 0
+    with capsys.disabled():
+        print("Native locked inventory", json.dumps(results, sort_keys=True), flush=True)
 
 
 @pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",
