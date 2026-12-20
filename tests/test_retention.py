@@ -8321,10 +8321,12 @@ def cancelled_disjoint_contract(obsolete_attempt_database):
         yield _cancelled_checked_pattern(peer)
 
 
-@pytest.fixture(scope="module")
-def cancelled_released_cell_contract(obsolete_attempt_database):
+@pytest.fixture(scope="module", params=[False, True], ids=["overlap", "disjoint-mixed"])
+def cancelled_released_cell_contract(obsolete_attempt_database, request):
     defaults = _cancelled_producer_defaults()
     defaults["pointDefaults"]["quality_warnings"] = ["source warning 1", "source warning 2"]
+    if request.param:
+        defaults.update(versions=[1, 2, 2, 1, 2, 2, 2, 2], failureKind="infrastructure", noHubAttempts=True)
     with _cancelled_diagnostic_peer(obsolete_attempt_database, **defaults,
             firstSequence=14, reportSequences=[14, 29, 42, 57, 72, 85, 99, 112],
             repeatCount=1, receiptAtFirst=True, cumulativeCopies=True,
@@ -9388,26 +9390,62 @@ def test_cancelled_v1_sparse_cumulative_replay_proves_released_warning(cancelled
         assert [p["seq"] for p in repeated["copies"]] == expected
         assert repeated["releasedCell"] == {"status": "failed", "underAnotherJob": True}
         assert repeated["attempt"]["projection"]["qualityWarnings"] == expected_warnings
+    with _cancelled_diagnostic_transaction(peer, False, peer["compact"] if compacted else "") as query:
+        detail = peer["module"]["compare_diagnostic"](peer["data"]["job"], peer["hub"][peer["data"]["job"]], worker, query)
+        assert detail["mismatchCount"] == 0
     state = _cancelled_native_workspace(tmp_path, SimpleNamespace(module=peer["module"], data=peer["data"],
                                                                     points=points, count=8))
     plan = peer["module"]["retire"](*state.args, False, None, preservation=state.preservation)
     assert peer["module"]["retire"](*state.args, True, plan["plan"], preservation=state.preservation) == plan
+    peer["module"]["confirm_retirement"](tmp_path, peer["data"]["job"], plan)
+    assert not state.root.exists()
+    for hub, schema in zip((True, False), peer["schemas"]):
+        expected = 0 if hub and peer["data"]["diagnosticProofs"][0].get("diagnosticOnly") else 8
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts") == str(expected)
+        assert peer["sql"](f"SELECT count(*) FROM {schema}.result_attempts WHERE status='done' OR valid_for_polar=true") == "0"
 
 
-@pytest.mark.parametrize("fault", ["warning", "canonical-owner"])
+@pytest.mark.parametrize("fault", ["warning", "canonical-owner", "canonical-status", "canonical-current",
+    "canonical-released", "prefix", "prefix-order", "suffix", "suffix-position", "suffix-duplicate",
+    "payload-warnings", "raw-warnings"])
 def test_cancelled_v1_released_warning_requires_exact_noncanonical_row(cancelled_released_cell_contract, fault):
     peer = cancelled_released_cell_contract
     job = peer["data"]["job"]
     if fault == "warning":
         change = "UPDATE result_attempts SET quality_warnings=ARRAY['source warning 1','source warning 2','unknown warning']"
-    else:
+    elif fault == "canonical-owner":
         change = f"UPDATE results SET sim_job_id='{job}'"
+    elif fault == "canonical-status":
+        change = "UPDATE results SET status='done'"
+    elif fault == "canonical-current":
+        change = "UPDATE results r SET current_result_attempt_id=a.id FROM result_attempts a WHERE a.result_id=r.id"
+    elif fault == "canonical-released":
+        change = "UPDATE results SET sim_job_id=NULL"
+    elif fault == "payload-warnings":
+        change = """UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,
+          '{quality_warnings}','["changed signed warning"]')"""
+    elif fault == "raw-warnings":
+        change = """UPDATE progressive_worker_reports SET report=jsonb_set(report,
+          '{result,polars,0,attempts,0,quality_warnings}','["changed raw warning"]')"""
+    else:
+        marker = "released-cell failure quarantined: cell was failed under another job at ingest; canonical row not changed"
+        warnings = {
+            "prefix": ["changed source warning", "source warning 2", marker],
+            "prefix-order": ["source warning 2", "source warning 1", marker],
+            "suffix": ["source warning 1", "source warning 2", marker + " extra"],
+            "suffix-position": [marker, "source warning 1", "source warning 2"],
+            "suffix-duplicate": ["source warning 1", "source warning 2", marker, marker],
+        }[fault]
+        change = "UPDATE result_attempts SET quality_warnings=ARRAY[" + ",".join("'" + w + "'" for w in warnings) + "]"
     with _cancelled_diagnostic_transaction(peer, False, change) as query:
         worker, held = peer["module"]["snapshot"](
             query, peer["pairs"], False)
-        assert held == {}
-        with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
-            peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
+        if held:
+            assert worker == {} and held == {job: "worker-archives"}
+        else:
+            assert len(worker[job][3]) == 8
+            with pytest.raises(ValueError, match="v1 diagnostic source or attempt differs"):
+                peer["module"]["compare"](job, peer["hub"][job], worker[job], query)
 
 
 @pytest.mark.parametrize("fault", [

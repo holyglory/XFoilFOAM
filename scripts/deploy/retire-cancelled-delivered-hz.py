@@ -2223,6 +2223,20 @@ def same_diagnostic_projection(local, signed, released_cell):
                           "canonical row not changed")
 
 
+def same_disjoint_diagnostic_projection(local, signed, receipt, released_cell):
+    # Disjoint custody compares every persisted attempt field; the signed
+    # projection also carries physical context not stored on that attempt.
+    # Reuse the existing exact, owner-proved warning rule for v1/infrastructure
+    # diagnostics only. Hard-solver authority and raw signed warnings stay exact.
+    if (type(local) is not dict or type(signed) is not dict or type(receipt) is not dict
+            or not local.keys() <= signed.keys()):
+        return False
+    release_allowed = (type(receipt.get("version")) is int and (receipt["version"] == 1
+        or receipt["version"] == 2 and receipt.get("failureKind") == "infrastructure"))
+    return same_diagnostic_projection(local, {key: signed[key] for key in local},
+                                      released_cell if release_allowed else None)
+
+
 def diagnostic_json_literal(value):
     return "'" + encode(value).replace("'", "''") + "'::jsonb"
 
@@ -2468,9 +2482,8 @@ def diagnostic_point_mismatch(job, hub_point, worker_point, query, *, disjoint_s
         # context fields. Diagnostics must not mistake those extra signed keys
         # for mismatches, or hide a differing persisted field.
         disjoint_matches = (disjoint_scope and signed.get("diagnosticOnly") is True
-                            and signed.get("attempt") is None and all(
-                                key in verified_projection and same_json(value, verified_projection[key])
-                                for key, value in local_projection.items()))
+                            and signed.get("attempt") is None and same_disjoint_diagnostic_projection(
+                                local_projection, verified_projection, receipt, worker_point.get("releasedCell")))
         if not disjoint_matches and (signed_differs or not same_diagnostic_projection(
                 local_projection, verified_projection, worker_point.get("releasedCell"))):
             projection_differences = diagnostic_field_differences(*projections)
@@ -2791,8 +2804,8 @@ def compare(job, hub, worker, query=None, *, allow_unstaged_diagnostics=False):
                 verified = signed.get("verified")
                 projection_matches = verified is not None and (
                     (all(p.get("diagnosticOnly") is True and p.get("attempt") is None for p in hub[3])
-                     and all(same_json(v, verified["projection"].get(k))
-                             for k, v in local["attempt"]["projection"].items()))
+                     and same_disjoint_diagnostic_projection(local["attempt"]["projection"], verified["projection"],
+                                                            receipt, local.get("releasedCell")))
                     if disjoint else
                     (signed.get("attempt", {}).get("id")
                      and same_json(verified["projection"], signed["attempt"]["projection"])
