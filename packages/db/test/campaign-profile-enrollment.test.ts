@@ -19802,13 +19802,13 @@ describe("subsonic through precise priority", () => {
 
   async function scope(
     policyBeforeBaselines = false, angles = [0], additionalProfileCount = 0,
-    additionalLowMach?: number, schedulingProfileId?: string, baseProfileId = originalId,
+    additionalLowMach?: number, schedulingProfileId?: string, baseProfileId = originalId, chordM?: number,
   ) {
     const profileIds = [baseProfileId];
     for (let profileIndex = 0; profileIndex < additionalProfileCount; profileIndex += 1)
       profileIds.push(await newProfile());
     const machNumbers = additionalLowMach === undefined ? [0.5, 1, 2] : [0.5, additionalLowMach, 1, 2];
-    const campaignId = await campaign("active", machNumbers.map(mach => 340.3 * mach), angles, {}, profileIds, schedulingProfileId);
+    const campaignId = await campaign("active", machNumbers.map(mach => 340.3 * mach), angles, { chordM }, profileIds, schedulingProfileId);
     await reconcileProgressiveGenerationRequest(db);
     const [generation] = await db.execute(sql`SELECT id, epoch_id FROM progressive_generations
       WHERE campaign_id = ${campaignId} ORDER BY created_at, id LIMIT 1`);
@@ -20650,8 +20650,14 @@ describe("subsonic through precise priority", () => {
         VALUES(${`${PREFIX}-steady-spare-${randomUUID()}`},'explicit steady spare fixture',${options.processes}) RETURNING id`);
       schedulingProfileId = String(profile.id);
     }
-    const prior = await scope(true, options.angles ?? [-2, 0, 2], 1, 0.1, schedulingProfileId, options.baseProfileId);
+    // Campaign method reuse deliberately ignores scheduling values. Give an
+    // explicit-rank fixture its own physical setup before the first seal so
+    // it cannot inherit another campaign's auto scheduling revision.
+    const chordM=options.processes===undefined ? undefined : 0.8+(sequence++)/100_000;
+    const prior = await scope(true, options.angles ?? [-2, 0, 2], 1, 0.1, schedulingProfileId, options.baseProfileId,chordM);
     const rows = await storedState(prior.campaignId);
+    if (options.processes!==undefined) for (const row of rows)
+      expect((row.snapshot as SimulationSetupSnapshot).scheduling.solverProcesses).toBe(options.processes);
     const low = rows.filter(row => (row.physical as AnalysisPhysical).derived.mach! < 1);
     const ordinary = String(low[0]!.target_id);
     const [campaign] = await db.execute(sql`SELECT current_plan_revision_id FROM sim_campaigns WHERE id=${prior.campaignId}::uuid`);
