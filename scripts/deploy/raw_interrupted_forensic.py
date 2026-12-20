@@ -32,9 +32,14 @@ import stat
 import tarfile
 import tempfile
 
-_spec = importlib.util.spec_from_file_location("_raw_forensic_contract", Path(__file__).with_name("backup-held-hz-evidence.py"))
-base = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(base)
+# The private, hash-pinned SSH bootstrap can supply this already verified module
+# in memory. HZ must not need a helper file, bytecode cache or temporary tree.
+if "_pinned_raw_contract" in globals():
+    base = _pinned_raw_contract
+else:
+    _spec = importlib.util.spec_from_file_location("_raw_forensic_contract", Path(__file__).with_name("backup-held-hz-evidence.py"))
+    base = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(base)
 require = base.require
 PURPOSE = "raw-interrupted-forensic-copy-v1"
 PREFIX = base.FORENSIC_PREFIX + "/raw-interrupted/v1"
@@ -318,6 +323,51 @@ def inventory_input(raw, pin, scope, scope_sha):
     return inv["entries"]
 
 
+def stream_capture(job_root, scope_bytes, inventory_bytes, output, *, pins, inventory_sha256, authority):
+    """Read-only source encoder: bounded TAR bytes to an existing output stream.
+
+    No path is created or modified. A trusted controller must authenticate the
+    stream, fully restore it, and obtain the final paired identity recheck before
+    sealing it as a captured snapshot. This return value alone is not that seal.
+    """
+    with authorized(scope_bytes, pins, authority) as (scope, _), directory(job_root) as root:
+        require(Path(job_root).name == scope["binding"]["engineJobId"], "job root differs")
+        rows = inventory_input(inventory_bytes, inventory_sha256, scope, pins["scopeSha256"])
+        actual, before = snapshot(root, scope)
+        require(actual == rows, "independently reviewed inventory differs")
+        class Writer:
+            size = 0
+            digest = hashlib.sha256()
+            def write(self, data):
+                self.size += len(data)
+                require(self.size <= MAX_BYTES + 2 * MAX_JSON + MAX_ENTRIES * 1024, "envelope exceeds bounds")
+                written = output.write(data)
+                require(written == len(data), "incomplete envelope stream write")
+                self.digest.update(data)
+                return written
+            def flush(self):
+                output.flush()
+        writer = Writer()
+        with tarfile.open(fileobj=writer, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
+            for name, raw in ((SCOPE, scope_bytes), (INVENTORY, inventory_bytes)):
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(raw), 0o400
+                tar.addfile(info, io.BytesIO(raw))
+            for row in rows:
+                if row["kind"] == "file":
+                    info = tarfile.TarInfo("files/" + row["path"])
+                    info.size, info.mode = row["byteSize"], 0o400
+                    with opened(root, row["path"]) as (fd, st), os.fdopen(os.dup(fd), "rb") as source:
+                        require(base._identity(st) == before[row["path"]], "source file changed before encoding")
+                        tar.addfile(info, source)
+                        require(not source.read(1), "source grew during encoding")
+        writer.flush()
+        require(snapshot(root, scope) == (actual, before), "source changed during encoding")
+        return {"scopeSha256": pins["scopeSha256"], "inventorySha256": inventory_sha256,
+                "envelopeSha256": writer.digest.hexdigest(), "envelopeBytes": writer.size,
+                "authorizesRegistration": False, "authorizesCleanup": False}
+
+
 def encode(job_root, scope_bytes, inventory_bytes, destination, *, pins, inventory_sha256, authority):
     with authorized(scope_bytes, pins, authority) as (scope, _), directory(job_root) as root:
         require(Path(job_root).name == scope["binding"]["engineJobId"], "job root differs")
@@ -329,28 +379,15 @@ def encode(job_root, scope_bytes, inventory_bytes, destination, *, pins, invento
         require(destination.name.endswith(".raw-forensic.tar"), "use an explicit raw forensic envelope name")
         with directory(destination.parent, private=True), tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
             archive = Path(scratch) / "raw-forensic.tar"
-            with archive.open("xb") as output, tarfile.open(fileobj=output, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
-                for name, raw in ((SCOPE, scope_bytes), (INVENTORY, inventory_bytes)):
-                    info = tarfile.TarInfo(name)
-                    info.size, info.mode = len(raw), 0o400
-                    tar.addfile(info, io.BytesIO(raw))
-                for row in rows:
-                    if row["kind"] == "file":
-                        info = tarfile.TarInfo("files/" + row["path"])
-                        info.size, info.mode = row["byteSize"], 0o400
-                        with opened(root, row["path"]) as (fd, st), os.fdopen(os.dup(fd), "rb") as source:
-                            require(base._identity(st) == before[row["path"]], "source file changed before encoding")
-                            tar.addfile(info, source)
-                            require(not source.read(1), "source grew during encoding")
+            with archive.open("xb") as output:
+                proof = stream_capture(job_root, scope_bytes, inventory_bytes, output,
+                    pins=pins, inventory_sha256=inventory_sha256, authority=authority)
+                output.flush()
+                os.fsync(output.fileno())
             archive.chmod(0o400)
-            with archive.open("rb") as source:
-                os.fsync(source.fileno())
-                size, digest, _ = base._file_digests(source.fileno(), archive.stat().st_size)
-            proof = {"scopeSha256": pins["scopeSha256"], "inventorySha256": inventory_sha256,
-                     "envelopeSha256": digest, "envelopeBytes": size,
-                     "authorizesRegistration": False, "authorizesCleanup": False}
             restore(archive, scope_bytes, inventory_bytes, Path(scratch) / "verify", pins=pins,
-                    inventory_sha256=inventory_sha256, envelope_sha256=digest, envelope_bytes=size, authority=authority)
+                    inventory_sha256=inventory_sha256, envelope_sha256=proof["envelopeSha256"],
+                    envelope_bytes=proof["envelopeBytes"], authority=authority)
             require(snapshot(root, scope) == (actual, before), "source changed during encoding")
             os.link(archive, destination, follow_symlinks=False)
             with directory(destination.parent, private=True) as parent:

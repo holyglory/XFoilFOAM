@@ -1791,6 +1791,42 @@ def _raw_copy(p):
         envelope_sha256=p.proof["envelopeSha256"], envelope_bytes=p.proof["envelopeBytes"], authority=p.authority, cloud=p.cloud)
 
 
+def test_raw_forensic_stream_matches_offline_envelope_without_source_writes(tmp_path, monkeypatch):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch, partial=True), tmp_path)
+    original = p.archive.read_bytes()
+    def forbidden(*args, **kwargs):
+        pytest.fail("stream capture must create no scratch files")
+    monkeypatch.setattr(p.module.tempfile, "TemporaryDirectory", forbidden)
+    output = io.BytesIO()
+    proof = p.module.stream_capture(p.source, p.raw, p.inventory, output, pins=p.pins,
+        inventory_sha256=p.inventory_sha256, authority=p.authority)
+    assert output.getvalue() == original
+    assert proof == p.proof
+    # The private bootstrap uses these SAME reviewed bytes/dependencies in
+    # memory, without installing helper files on a source server.
+    namespace = {"__name__": "_in_memory_capture", "_pinned_raw_contract": p.module.base}
+    path = Path(__file__).parents[1] / "scripts/deploy/raw_interrupted_forensic.py"
+    exec(compile(path.read_bytes(), str(path), "exec"), namespace)
+    second = io.BytesIO()
+    assert namespace["stream_capture"](p.source, p.raw, p.inventory, second, pins=p.pins,
+        inventory_sha256=p.inventory_sha256, authority=p.authority) == proof
+    assert second.getvalue() == original
+
+
+def test_raw_forensic_stream_refuses_producer_change_without_sealing(tmp_path, monkeypatch):
+    p = _raw_encode(_raw_forensic(tmp_path, monkeypatch), tmp_path)
+    class Changed(io.BytesIO):
+        changed = False
+        def write(self, data):
+            if not self.changed:
+                self.changed = True
+                (p.source / "meshes/shared/polyMesh/faces").write_bytes(b"new producer bytes")
+            return super().write(data)
+    with pytest.raises(ValueError):
+        p.module.stream_capture(p.source, p.raw, p.inventory, Changed(), pins=p.pins,
+            inventory_sha256=p.inventory_sha256, authority=p.authority)
+
+
 def _raw_restore(p, receipt, destination, **overrides):
     kwargs = dict(receipt_sha256=p.module.sha(receipt), scope_bytes=p.raw, inventory_bytes=p.inventory,
                   pins=p.pins, inventory_sha256=p.inventory_sha256, destination=destination, authority=p.authority, cloud=p.cloud)
