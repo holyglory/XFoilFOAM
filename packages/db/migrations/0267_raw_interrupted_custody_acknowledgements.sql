@@ -137,7 +137,7 @@ BEGIN
       OR encode(decode(object->>'crc32c','base64'),'base64') <> object->>'crc32c'
       OR (object->>'byteSize')::bigint <= 0
       OR object->>'key' <> prefix || NEW.scope_sha256 || '/' || (object->>'sha256') ||
-        CASE key WHEN 'archive' THEN '.tar.gz' WHEN 'proof' THEN '.json' ELSE '.capture.json' END
+        (CASE key WHEN 'archive' THEN '.tar.gz' WHEN 'proof' THEN '.json' ELSE '.capture.json' END)
       OR object->>'bucket' <> a#>>'{objects,archive,bucket}' THEN
       RAISE EXCEPTION 'Invalid immutable raw custody object';
     END IF;
