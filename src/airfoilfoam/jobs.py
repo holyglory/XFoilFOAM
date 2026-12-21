@@ -17,6 +17,7 @@ from .config import Settings, get_settings
 from .evidence_runtime import staged_continuation_input
 from .evidence_store import EvidenceIntegrityError
 from .fast_rho_tail_admission import validate_fast_rho_tail_request
+from .fast_gas_selector_admission import validate_fast_gas_selector_request
 from .fast_wake_admission import validate_fast_wake_request
 from .meshing.base import Mesher, get_mesher
 from .meshing.fast_wake import verify_wake_boundary
@@ -138,6 +139,7 @@ def _outcome_to_point(job_id: str, slug: str, outcome: CaseOutcome) -> PolarPoin
         rans_hold_certificate=outcome.rans_hold_certificate,
         fast_wake_hold_guard=outcome.fast_wake_hold_guard,
         fast_rho_tail_hold_guard=outcome.fast_rho_tail_hold_guard,
+        fast_gas_selector_hold_guard=outcome.fast_gas_selector_hold_guard,
         fidelity=outcome.fidelity,
         steady_history=outcome.steady_history,
         quality_warnings=outcome.quality_warnings,
@@ -241,12 +243,18 @@ def execute_job(
     )
     fast_wake = validate_fast_wake_request(request, airfoil)
     rho_tail = validate_fast_rho_tail_request(request, airfoil)
-    if fast_wake or rho_tail:
+    gas_selector = validate_fast_gas_selector_request(request, airfoil)
+    if gas_selector and (job_id != str(request.execution_id)
+                         or store.read_request(job_id) != request):
+        raise InfrastructureError("FAST gas selection requires the original registered execution")
+    if fast_wake or rho_tail or gas_selector:
         # A broker redelivery can find a nonterminal job with prior fields.
         # Never clear or resume its local work. Verified cross-job mesh cache
         # entries remain eligible through the normal prepare_mesh path.
         root = store.job_dir(job_id)
         if any(path.is_symlink() or path.exists() for path in (root / "cases", root / "meshes", root / "result.json")):
+            if gas_selector:
+                raise InfrastructureError("FAST gas selection requires a fresh job without previous work")
             if rho_tail:
                 raise InfrastructureError("FAST rho tail requires a fresh job without previous mesh, case or result files")
             raise InfrastructureError("FAST wake requires a fresh job without previous mesh, case or result files")
@@ -272,6 +280,8 @@ def execute_job(
         warm_start=request.solver.warm_start,
     )
     plan = resolve_resources(request.resources, settings, executable_units)
+    if gas_selector and plan.solver_processes != 1:
+        raise ValueError("FAST gas selection requires a single resolved solver process")
     if rho_tail and plan.solver_processes != 1:
         raise ValueError("FAST rho tail requires a single resolved solver process")
     if fast_wake and plan.solver_processes != 1:
@@ -511,6 +521,8 @@ def execute_job(
                             )
                             if rho_tail and not verified:
                                 raise InfrastructureError("FAST rho tail requires a verified shared checkMesh result")
+                            if gas_selector and not verified:
+                                raise InfrastructureError("FAST gas selection requires verified checkMesh")
                             if fast_wake and not verified:
                                 raise InfrastructureError("FAST wake requires a verified shared checkMesh result")
                             return verified
@@ -523,7 +535,7 @@ def execute_job(
                             requested_mesher,
                             runner,
                             cancel_check=ensure_not_cancelled,
-                            cache=cache,
+                            cache=None if gas_selector else cache,
                             validate=validate,
                             quality_warnings=mesh_quality_warnings,
                         )
@@ -866,7 +878,8 @@ def execute_job(
                         )
                     ),
                     cancel_check=ensure_not_cancelled,
-                    cache=cache,
+                    cache=None if gas_selector else cache,
+                    **({"gas_request": request} if gas_selector else {}),
                     media_budget_s=settings.media_budget_seconds(),
                     mesh_quality_warnings=mesh_quality_warnings,
                     cpu_tokens_held=held_cpu_tokens,

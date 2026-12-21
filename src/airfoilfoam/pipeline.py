@@ -78,6 +78,8 @@ from .models import (
     RansFailurePolicy,
     FastWakeHoldGuard,
     FastRhoTailHoldGuard,
+    FastGasSelectorHoldGuard,
+    PolarRequest,
     RansHoldCertificate,
     RansHoldChannel,
     RansPrecalcPromotion,
@@ -96,6 +98,7 @@ from .models import (
     urans_point_fidelity,
 )
 from .openfoam.budget import (
+    BudgetedRunner,
     begin_case_budget,
     case_solver_seconds,
     case_solver_active_seconds,
@@ -162,7 +165,8 @@ from .postprocess.aperiodic import reduce_aperiodic_mean
 from .postprocess.residuals import parse_convergence, parse_local_steady_convergence
 from .openfoam.local_startup import solve_cold_steady
 from .openfoam.fast_wake_hold import guard_fast_wake_hold
-from .openfoam.fast_rho_tail_hold import guard_fast_rho_tail_hold
+from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fast_rho_tail_hold
+from .openfoam.fast_gas_selector import GasSelection, prepare_gas_startup
 from .openfoam.rans_hold import HOLD_MARKER, complete_rans_hold
 from .postprocess.unsteady import (
     CLEAN_CYCLE_CERTIFICATION_VERSION,
@@ -324,6 +328,8 @@ class CaseOutcome:
     rans_hold_certificate: Optional[RansHoldCertificate] = None
     fast_wake_hold_guard: Optional[FastWakeHoldGuard] = None
     fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = None
+    fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuard] = None
+    gas_selection: Optional[GasSelection] = None
     #: Solve tier that produced the reported values (contract echo):
     #: "rans" | "urans_precalc" | "urans_full".
     fidelity: str = "rans"
@@ -8323,6 +8329,8 @@ def _archive_case_evidence(
         case_dir, evidence_dir, outcome.spec, settings.evidence_zstd_level,
     )
     entries.extend(retry_entries)
+    if getattr(outcome, "gas_selection", None) is not None:
+        outcome.gas_selection.stage(evidence_dir, entries)
     _copy_tree_files(case_dir / "system", raw_dir / "system", entries, "dictionary", manifest_base=evidence_dir)
     _copy_tree_files_classified(
         case_dir / "constant",
@@ -9565,7 +9573,16 @@ def _finalize_outcome(
         # polar points even when its diagnostic coefficients happen to be finite.
         raise rans_media_rejection
     tail_version = getattr(solver_params, "fast_rho_tail_version", None)
-    if tail_version is not None:
+    selector_version = getattr(solver_params, "fast_gas_selector_version", None)
+    if selector_version is not None:
+        if (type(selector_version) is not int or selector_version != 1 or tail_version is not None
+                or solver_params.flow_solver_family != "rhoSimpleFoam" or solver_params.n_iterations != 2300
+                or resolved.mesher == FAST_WAKE_MESHER or y_plus_result.returncode != 0 or y_plus_result.timed_out
+                or not isinstance(runner, BudgetedRunner) or runner.limit(spec) != 900
+                or not 0 < runner.consumed(spec) < 900):
+            raise InfrastructureError("Invalid FAST gas selector hold scope, budget or yPlus")
+        guard_fast_gas_selector_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff)
+    elif tail_version is not None:
         if (type(tail_version) is not int or tail_version != 1
                 or solver_params.flow_solver_family != "rhoSimpleFoam"
                 or solver_params.n_iterations != 2300 or resolved.mesher == FAST_WAKE_MESHER):
@@ -9614,6 +9631,8 @@ def run_case(
     (see ``stage_continuation_case``): meshing and the steady stage are
     skipped entirely and the URANS transient restarts from latestTime with
     ``urans_budget_s`` (when given) replacing the tier wall budget."""
+    if getattr(solver_params, "fast_gas_selector_version", None) is not None:
+        raise InfrastructureError("FAST gas selection requires the registered singleton march")
     spec = _spec_with_airfoil_geometry(spec, airfoil)
     begin_case_budget(runner, spec)
     case_dir.mkdir(parents=True, exist_ok=True)
@@ -11177,6 +11196,7 @@ def solve_polar_marched(
     cache: Optional[EngineCache] = None, media_budget_s: Optional[float] = None,
     mesh_quality_warnings: Optional[list[str]] = None,
     cpu_tokens_held: int | None = None,
+    gas_request: PolarRequest | None = None,
 ) -> PolarMarchResult:
     """Run one polar (fixed chord+speed) over the AoA sweep, reusing ``mesh_dir``
     and warm-starting each AoA from an accepted field (marching).
@@ -11192,6 +11212,14 @@ def solve_polar_marched(
     polar_dir.mkdir(parents=True, exist_ok=True)
     patches = mesher.patches(resolved)
     sorted_aoas = sorted(aoas)
+    selector = getattr(solver_params, "fast_gas_selector_version", None) is not None
+    if selector or gas_request is not None:
+        if (not selector or gas_request is None or gas_request.solver != solver_params
+                or gas_request.fluid != fluid or gas_request.roughness != roughness
+                or gas_request.aoa.angles != sorted_aoas or len(sorted_aoas) != 1
+                or cache is not None or n_proc != 1 or cpu_tokens_held != 1
+                or polar_dir.is_symlink() or any(polar_dir.iterdir())):
+            raise InfrastructureError("FAST gas selection requires one fresh registered cold case")
     # This preliminary-only path never hands an outer steady field to the
     # transient. Each angle already runs its own potential/SIMPLE initializer
     # on the shared mesh, so an unused outer SIMPLE failure must not gate it.
@@ -11293,7 +11321,7 @@ def solve_polar_marched(
             use_cold_start = execution_index == 0 or (
                 forced_simple_march and _latest_time_dir(polar_dir) is None
             )
-            if primary_steady_rans:
+            if primary_steady_rans and not selector:
                 entering_negative_branch = (
                     zero_anchored
                     and aoa < 0.0
@@ -11322,6 +11350,7 @@ def solve_polar_marched(
                 use_cold_start = not live_steady_state_accepted
 
             freestream_fallback = False
+            finalizing = False
             try:
                 if forced_simple_march and any(
                     path.exists() or path.is_symlink()
@@ -11340,7 +11369,18 @@ def solve_polar_marched(
                     ).write(polar_dir)
                     _link_mesh(polar_dir, mesh_dir, runner)
                 elif not fresh_precalc_march:
-                    if use_cold_start or is_density_based(runner):
+                    if selector:
+                        mesh_dir, resolved = prepare_gas_startup(
+                            polar_dir, mesh_dir, resolved, airfoil, gas_request, runner, outcome, cancel_check,
+                        )
+                        _check_cancel(cancel_check)
+                        res = solve_cold_steady(
+                            polar_dir, runner, steady_solver_params, n_proc, steady_timeout, seeded=False,
+                            cancel_check=lambda: _check_cancel(cancel_check),
+                        )
+                        (polar_dir / "log.a0").write_text(res.stdout)
+                        _check_cancel(cancel_check)
+                    elif use_cold_start or is_density_based(runner):
                         if is_density_based(runner):
                             _clear_steady_march_working_state(polar_dir)
                         res = _solve_cold_marched(
@@ -11356,6 +11396,8 @@ def solve_polar_marched(
                     if not solver_params.force_transient and not is_density_based(runner):
                         res = complete_rans_hold(polar_dir, res, runner, rans_solver, spec, n_proc,
                                                  steady_timeout, lambda: _check_cancel(cancel_check))
+                        if selector:
+                            (polar_dir / "log.a0").write_text(res.stdout)
                     try:
                         log = _checked_solver_result(polar_dir, res).stdout
                     except OpenFOAMError as error:
@@ -11409,6 +11451,7 @@ def solve_polar_marched(
                         "preliminary URANS march refused contaminated outer state "
                         "or an existing angle evidence generation"
                     )
+                finalizing = True
                 _finalize_outcome(
                     polar_dir, outcome, airfoil, resolved, spec, fluid, roughness, rans_solver,
                     runner, n_proc, render_images, solver_timeout,
@@ -11422,18 +11465,25 @@ def solve_polar_marched(
                     **({"freestream_fallback": True} if freestream_fallback else {}),
                     **({"fast_wake_stdout": log} if resolved.mesher == FAST_WAKE_MESHER else {}),
                     **({"fast_rho_tail_stdout": log}
-                       if getattr(rans_solver, "fast_rho_tail_version", None) is not None else {}),
+                       if selector or getattr(rans_solver, "fast_rho_tail_version", None) is not None else {}),
                 )
             except JobCancelled:
                 raise
             except (OpenFOAMError, Exception) as exc:  # noqa: BLE001
                 _record_outcome_failure(outcome, exc)
-                if (resolved.mesher == FAST_WAKE_MESHER
+                if (selector or resolved.mesher == FAST_WAKE_MESHER
                         or getattr(rans_solver, "fast_rho_tail_version", None) is not None):
                     outcome.converged = False
                     outcome.rans_hold_certificate = None
                     outcome.fast_wake_hold_guard = None
                     outcome.fast_rho_tail_hold_guard = None
+                    outcome.fast_gas_selector_hold_guard = None
+                if selector and not finalizing and outcome.gas_selection is not None:
+                    # Preserve a refused startup or failed primary without
+                    # manufacturing coefficients or retrying failed archival.
+                    _check_cancel(cancel_check)
+                    _archive_case_evidence(polar_dir, polar_dir, outcome, image_subdir="a0",
+                                           cpu_tokens_held=cpu_tokens_held)
             _record_unexceptional_rans_rejection(outcome)
             outcome.solver_active_seconds = case_solver_seconds(runner, spec)
             outcome.solver_budget = case_solver_budget(runner, spec)
@@ -11555,7 +11605,7 @@ def solve_polar_marched(
                 continue
             if primary_steady_rans and not _steady_seed_accepted(outcome):
                 live_steady_state_accepted = False
-            elif primary_steady_rans:
+            elif primary_steady_rans and not selector:
                 live_steady_state_accepted = True
                 if zero_anchored and aoa == 0.0:
                     zero_checkpoint = _snapshot_steady_march_state(polar_dir, "zero")

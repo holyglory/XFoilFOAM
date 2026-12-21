@@ -19,6 +19,11 @@ class CompressibleCaseBuilder(CaseBuilder):
                  solver_family: Literal["rhoSimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"],
                  turbulent_prandtl: float, time_window: CompressibleTimeWindow | None = None, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.solver.fast_gas_selector_version is not None:
+            from ..fast_gas_selector_admission import require_gas_selector_solver
+            require_gas_selector_solver(self.solver)
+            if solver_family != "rhoSimpleFoam" or turbulent_prandtl != 0.85 or time_window is not None:
+                raise ValueError("FAST gas selector cannot change its pinned steady generator")
         if self.solver.fast_rho_tail_version is not None:
             from ..fast_rho_tail_admission import require_rho_tail_solver
             require_rho_tail_solver(self.solver)
@@ -117,6 +122,9 @@ class CompressibleCaseBuilder(CaseBuilder):
                 "gamma": gamma,
             }}
         pilot = {}
+        if self.solver.fast_gas_selector_version is not None:
+            from ..fast_gas_selector_admission import gas_selector_stamp
+            pilot = {"fast_gas_selector": gas_selector_stamp()}
         if self.solver.fast_rho_tail_version is not None:
             from ..fast_rho_tail_admission import AIR_MODEL_SHA256, FAST_RHO_TAIL_RECIPE
             pilot = {"fast_rho_tail": {

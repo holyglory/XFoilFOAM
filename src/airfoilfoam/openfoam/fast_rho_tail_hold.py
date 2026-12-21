@@ -11,7 +11,8 @@ from pathlib import Path
 import re
 
 from ..material_warning import MATERIAL_DOMAIN_WARNING
-from ..models import FailureDisposition, FastRhoTailHoldGuard
+from ..models import FailureDisposition, FastGasSelectorHoldGuard, FastRhoTailHoldGuard
+from .runner import InfrastructureError
 from ..postprocess.forces import (
     RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES, analyze_rans_hold,
 )
@@ -243,6 +244,15 @@ def _prove(directory, outcome, stdout, coefficient):
 
 def guard_fast_rho_tail_hold(directory: Path, outcome, stdout: str | None, coefficient: Path | None) -> None:
     """Gate the admitted cold rho march after archive and before either callback."""
+    _guard(directory, outcome, stdout, coefficient, selector=False)
+
+
+def guard_fast_gas_selector_hold(directory: Path, outcome, stdout: str | None, coefficient: Path | None) -> None:
+    """Use exactly the same numerical proof, plus the cold selector archive."""
+    _guard(directory, outcome, stdout, coefficient, selector=True)
+
+
+def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
     disposition = FailureDisposition.hard_solver
     if (MATERIAL_DOMAIN_WARNING.search(stdout or "") or "out of temperature range" in (stdout or "")
             or (directory / "material-domain-diagnostic.json").exists()):
@@ -256,8 +266,20 @@ def guard_fast_rho_tail_hold(directory: Path, outcome, stdout: str | None, coeff
         try:
             proof, reason = _prove(directory, outcome, stdout, coefficient)
             if proof:
-                outcome.fast_rho_tail_hold_guard = proof
+                if selector:
+                    from .fast_gas_selector import verify_gas_selection
+
+                    _require(outcome.fast_rho_tail_hold_guard is None, "competing_pilot")
+                    selected, digest = verify_gas_selection(directory, outcome)
+                    outcome.fast_gas_selector_hold_guard = FastGasSelectorHoldGuard(
+                        **proof.model_dump(), selected=selected, selection_sha256=digest,
+                    )
+                else:
+                    outcome.fast_rho_tail_hold_guard = proof
                 return
+        except InfrastructureError:
+            reason = "unverified_startup"
+            disposition = FailureDisposition.infrastructure
         except _Unproven as exc:
             reason = str(exc)
             disposition = FailureDisposition.infrastructure
@@ -267,6 +289,9 @@ def guard_fast_rho_tail_hold(directory: Path, outcome, stdout: str | None, coeff
     outcome.converged = False
     outcome.rans_hold_certificate = None
     outcome.fast_rho_tail_hold_guard = None
+    if selector:
+        outcome.fast_gas_selector_hold_guard = None
     if outcome.failure_disposition == FailureDisposition.none:
         outcome.failure_disposition = disposition
-    outcome.quality_warnings.append(f"FAST rho tail guard v1 rejected: {reason}")
+    pilot = "gas selector" if selector else "rho tail"
+    outcome.quality_warnings.append(f"FAST {pilot} guard v1 rejected: {reason}")
