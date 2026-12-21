@@ -94,12 +94,28 @@ def test_density_reconstruction_honors_requested_order(tmp_path, gas, state, tra
         assert f"{variable} {{ solver smoothSolver; smoother symGaussSeidel; nSweeps 2; minIter 1; tolerance 1e-09; relTol {relative}; }}" in solution
 
 
-def test_pressure_initializer_metadata_changes_to_physical_time_without_rewriting_material(tmp_path, gas, state):
-    case = builder(gas, state)
+@pytest.mark.parametrize("solver,steady,transient", [
+    (SolverParams(), "solver GAMG; smoother GaussSeidel", "solver GAMG; smoother GaussSeidel"),
+    (SolverParams(compressible_pressure_solver="PBiCGStab"),
+     "solver PBiCGStab; preconditioner DIC", "solver PBiCGStab; preconditioner DILU"),
+], ids=["default", "pressure-krylov"])
+def test_pressure_initializer_metadata_changes_to_physical_time_without_rewriting_material(
+    tmp_path, gas, state, solver, steady, transient,
+):
+    def check_pressure(expected, transonic):
+        solution = " ".join((tmp_path / "system/fvSolution").read_text().split())
+        assert f"transonic {transonic};" in solution
+        assert f"p {{ {expected}; tolerance 1e-07; relTol 0.01; }}" in solution
+        assert f"pFinal {{ {expected}; tolerance 1e-07; relTol 0; }}" in solution
+        assert solution.count("solver PBiCGStab; preconditioner DILU; tolerance 1e-08;") == 2
+
+    case = builder(gas, state, solver=solver)
     case.write(tmp_path)
+    check_pressure(steady, "no")
     protected = {name: (tmp_path / name).read_bytes() for name in ["constant/thermophysicalProperties", "constant/aerodynamicReference.json", "0/p", "0/T"]}
     assert json.loads((tmp_path / "constant/numericalExecution.json").read_text())["time_coordinate"] == "steady_iterations"
     case.write_transient(tmp_path, 0, 0.01, 1e-8, write_interval=1e-4, max_delta_t=1e-6)
+    check_pressure(transient, "yes")
     identity = json.loads((tmp_path / "constant/numericalExecution.json").read_text())
     assert identity["solver_family"] == "rhoPimpleFoam"
     assert identity["time_coordinate"] == "physical_time_seconds" and identity["physical_time_history"] is True

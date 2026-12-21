@@ -212,8 +212,12 @@ class CompressibleCaseBuilder(CaseBuilder):
 
     def _write_fv_solution(self, turb) -> None:
         transport = {"solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": 1e-8, "relTol": 0.01}
+        # Transonic pressure convection makes the matrix asymmetric. PIMPLE
+        # always enables it, even when the steady SIMPLE switch is off.
+        symmetric_pressure = self.solver_family == "rhoSimpleFoam" and not self.solver.compressible_transonic
         pressure = (
-            {"solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": 1e-7, "relTol": 0.01}
+            {"solver": "PBiCGStab", "preconditioner": "DIC" if symmetric_pressure else "DILU",
+             "tolerance": 1e-7, "relTol": 0.01}
             if self.solver.compressible_pressure_solver == "PBiCGStab"
             else {"solver": "GAMG", "smoother": "GaussSeidel", "tolerance": 1e-7, "relTol": 0.01}
         )
