@@ -24,7 +24,8 @@ import {
   type ProgressiveCfdLease,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
+import { isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
+import { FastWakeCapabilityUnavailable, observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 export {
   parseProgressiveRemoteCapabilities,
   type ProgressiveRemoteCapabilities,
@@ -294,6 +295,7 @@ async function prepareRemoteDispatch(
         requireSweeperEnabled: true,
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
+        fastWakeVersion: capabilities.fastWakeVersion,
         // A registered worker must be able to stage its own archived inputs
         // before spending the single continuation claim. Keep normal work flowing.
         allowCheckpointContinuations: capabilities.checkpointArchiveVersion === 1,
@@ -340,7 +342,11 @@ async function prepareRemoteDispatch(
         uransRecoveryVersion: capabilities.uransRecoveryVersion,
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
+        fastWakeVersion: capabilities.fastWakeVersion,
       }));
+      const wake = usesFastWake(composed.request);
+      if (wake && (capabilities.fastWakeVersion !== 1 || !isFastWakeRequestV1(composed.request)))
+        throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST wake request");
       if (
         canonicalAnalysisJson(composed.request.expected_engine) !==
           canonicalAnalysisJson(capabilities.engine) ||
@@ -414,6 +420,20 @@ async function prepareRemoteDispatch(
         solverId,
         steadyMaintenanceWindowId: leases[0]!.steadyMaintenanceWindowId,
       }));
+      if (wake) {
+        // bindProgressiveRemoteDispatch now holds the solver owner lock. A
+        // withdrawal during selection must roll back even the one-shot claim.
+        const [current] = await connection.execute(sql`
+          SELECT metadata, clock_timestamp() AS checked_at FROM registered_remote_solvers
+          WHERE id = ${solverId}::uuid AND revoked_at IS NULL
+            AND auth_token_hash IS NOT NULL AND credential_version > 0
+            AND last_heartbeat_at > clock_timestamp() - interval '2 minutes'
+        `);
+        if (!current || observedProgressiveRemoteCapabilities(
+          current.metadata, new Date(current.checked_at as string | Date),
+        )?.fastWakeVersion !== 1)
+          throw new RemoteProgressiveAdmissionWait("Selected worker FAST wake readiness changed during admission");
+      }
       const diversion = leases.find(lease => lease.steadyVacancyDiversion)?.steadyVacancyDiversion;
       if (diversion) await recordSteadyVacancyDiversion(connection, { diversion, jobId: composed.jobId,
         campaignId: leases[0]!.campaignId,generationId: leases[0]!.generationId });
@@ -446,7 +466,8 @@ async function prepareRemoteDispatch(
       };
     if (error instanceof ProgressiveCfdAdmissionBusy)
       return { kind: "waiting", reason: error.message, retryableContention: true };
-    if (error instanceof RemoteProgressiveAdmissionWait || error instanceof RegisteredShortWorkOnlyWait)
+    if (error instanceof RemoteProgressiveAdmissionWait || error instanceof RegisteredShortWorkOnlyWait ||
+        error instanceof FastWakeCapabilityUnavailable)
       return { kind: "waiting", reason: error.message };
     const failure = admissionDatabaseFailure(error);
     if (failure) {

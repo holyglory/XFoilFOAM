@@ -1,7 +1,9 @@
 import { isEngineIdentity } from "../../engine-client/src/engine-identity";
+import { FAST_WAKE_POOL, isFastWakeEngine } from "../../engine-client/src/fast-wake";
 import type { EngineIdentity } from "../../engine-client/src/types";
 
 export interface ProgressiveRemoteCapabilities {
+  fastWakeVersion?: 1;
   checkpointArchiveVersion?: 1;
   localTimeStepVersion?: number | null;
   version: 1;
@@ -43,6 +45,9 @@ export function parseProgressiveRemoteCapabilities(
   return {
     version: 1,
     solverBudgetVersion: 2,
+    ...(raw.fastWakeVersion === 1 && raw.meshRecoveryVersion === 3 &&
+        isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
+      ? { fastWakeVersion: 1 as const } : {}),
     ...(raw.checkpointArchiveVersion === 1 ? { checkpointArchiveVersion: 1 as const } : {}),
     ...(raw.localTimeStepVersion != null
       ? { localTimeStepVersion: Number(raw.localTimeStepVersion) }

@@ -13,6 +13,10 @@ import {
   type ProgressiveCfdLease,
 } from "@aerodb/db";
 import {
+  FAST_WAKE_MESHER_V1,
+  isFastWakeMesher,
+  isFastWakeRequestV1,
+  usesFastWake,
   validateProgressiveExecutionScope,
   type PolarRequest,
 } from "@aerodb/engine-client";
@@ -24,6 +28,7 @@ import {
 import { claimAoas } from "./claim";
 import { requireExecutionPoolForSetup } from "./engine-pool";
 import { ProgressiveEvidenceCellOwned } from "./progressive-claim-deferral";
+import { FastWakeCapabilityUnavailable } from "./progressive-remote-capabilities";
 import { assertProgressiveCheckpointExecutionOwner } from "@aerodb/db/progressive-checkpoint-authority";
 
 const DEFAULT_PROGRESSIVE_FAST_SOLVER_PROCESSES = 4;
@@ -89,6 +94,7 @@ export async function composeProgressiveCfdJob(
     uransRecoveryVersion?: number | null;
     solverBudgetVersion?: number | null;
     localTimeStepVersion?: number | null;
+    fastWakeVersion?: number | null;
     remoteSolverId?: string;
   },
 ): Promise<{ jobId: string; request: PolarRequest; replayed: boolean }> {
@@ -103,6 +109,16 @@ export async function composeProgressiveCfdJob(
     throw new Error("Invalid CFD batch composition");
   const first = leases[0];
   const continuation = first.budgetExtension ?? null;
+  const mesher = (first.recipe.mesh as { mesher?: unknown } | undefined)?.mesher;
+  const wake = isFastWakeMesher(mesher);
+  if (wake && (mesher !== FAST_WAKE_MESHER_V1 || !input.remoteSolverId ||
+      input.fastWakeVersion !== 1 || input.meshRecoveryVersion !== 3 ||
+      leases.length !== 1 || first.stage !== 2 || continuation))
+    throw new FastWakeCapabilityUnavailable("FAST wake requires one eligible registered v1 executor");
+  function verifyWakeBinding(request: PolarRequest) {
+    if (wake ? !isFastWakeRequestV1(request) : usesFastWake(request))
+      throw new FastWakeCapabilityUnavailable("FAST wake request differs from the leased execution contract");
+  }
   if (
     leases.some(
       (lease) => Boolean(lease.budgetExtension) !== Boolean(continuation),
@@ -197,6 +213,7 @@ export async function composeProgressiveCfdJob(
         throw new Error(
           "Stored CFD job scope does not match the requested lease batch",
         );
+      verifyWakeBinding(payload.engineRequest);
       await assertProgressiveCheckpointExecutionOwner(connection, {
         request: payload.engineRequest, scope: payload.progressive, remoteSolverId: input.remoteSolverId,
       });
@@ -315,6 +332,7 @@ export async function composeProgressiveCfdJob(
     if (!admission?.enabled) throw new Error("CFD admission is paused");
     const jobId = randomUUID();
     request.execution_id = jobId;
+    verifyWakeBinding(request);
     const progressive = validateProgressiveExecutionScope(request, {
       executionContract: "progressive-cfd-v1",
       executionId: jobId,

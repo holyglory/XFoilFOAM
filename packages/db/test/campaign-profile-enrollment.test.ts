@@ -12504,6 +12504,31 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
+  it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
+    const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    const [profile] = await db.select({ implementation: solverProfiles.solverImplementationId })
+      .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
+    const finite = points.map((point,index) => ({ ...point,
+      y: index===0 ? 0.005 : index===points.length-1 ? -0.005 : point.y }));
+    await db.update(airfoils).set({ points: finite }).where(eq(airfoils.id,originalId));
+    try {
+      await db.update(solverProfiles).set({ solverImplementationId: OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID })
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      await withFreshDiagnosticExecution(32.19731,[-4,9],async (envelope,fixture) => {
+        // The historical fixture materializes scope directly. Process its
+        // outstanding request through the service before adopting FAST passes.
+        expect(await reconcileProgressiveGenerationRequest(db)).toMatchObject({
+          campaignId:fixture.campaignId,generationId:null,profiles:0,error:null,
+        });
+        await verifyFastWakePilot(db,envelope,retainStorageRecoveryArchive);
+      },0.8);
+    } finally {
+      await db.update(solverProfiles).set({ solverImplementationId: profile.implementation })
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      await db.update(airfoils).set({ points }).where(eq(airfoils.id,originalId));
+    }
+  },240_000);
+
   // Use real report validation, measured progress, diagnostic acknowledgements
   // and settlement. No raw attempt or accepted coefficient is manufactured.
   async function signedMaterialDiagnostics(
@@ -16538,123 +16563,123 @@ describe("persistent progressive polar cache", () => {
   }, 120_000);
 });
 
+async function retainStorageRecoveryArchive(
+  connection: DB,
+  delivery: Parameters<typeof recordProgressiveRemoteEvidenceReceipt>[1],
+) {
+  const [attempt] = await connection
+    .select()
+    .from(resultAttempts)
+    .where(eq(resultAttempts.id, delivery.resultAttemptId));
+  const [solver] = await connection.execute(
+    sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${delivery.solverId}::uuid`,
+  );
+  const [point] =
+    await connection.execute(sql`SELECT id FROM sync_sweep_promise_points
+          WHERE promise_id=${delivery.promiseId}::uuid AND aoa_deg=${delivery.aoaDeg}`);
+  const uploadId = randomUUID();
+  const identity = {
+    bucket: "isolated-storage-recovery",
+    objectKey: `solver-evidence/v1/sha256/cc/${"c".repeat(64)}.tar.zst`,
+    generation: "9007199254740993123",
+    crc32c: "ImIEBA==",
+    storedSha256: "c".repeat(64),
+    storedByteSize: 500,
+    tarSha256: "d".repeat(64),
+    tarByteSize: 1500,
+    manifestSha256: progressiveArchiveManifestSha256,
+    manifestByteSize: progressiveArchiveManifestBytes.byteLength,
+    zstdLevel: 3,
+    bundledFileCount: 1,
+    verifiedAt: new Date(),
+  };
+  const owner = {
+    resultId: attempt.resultId!,
+    resultAttemptId: attempt.id,
+    airfoilId: attempt.airfoilId,
+    simJobId: attempt.simJobId,
+    engineJobId: attempt.engineJobId,
+    engineCaseSlug: attempt.engineCaseSlug,
+    methodKey: attempt.methodKey,
+    solverImplementationId: attempt.solverImplementationId,
+    solverRuntimeBuildId: attempt.solverRuntimeBuildId,
+    aoaDeg: attempt.aoaDeg,
+  };
+  await connection.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
+          request_payload=coalesce(request_payload, '{}'::jsonb) || ${JSON.stringify({ solverId: delivery.solverId })}::jsonb
+          WHERE id=${delivery.promiseId}::uuid`);
+  await connection.insert(syncBrokeredEvidenceUploads).values({
+    ...identity,
+    id: uploadId,
+    idempotencyKey: randomUUID(),
+    state: "verified",
+    promiseId: delivery.promiseId,
+    promisePointId: String(point.id),
+    solverId: delivery.solverId,
+    sourceInstanceId: String(solver.instance_id),
+    remoteResultId: delivery.remoteResultId,
+    remoteResultAttemptId: delivery.remoteResultAttemptId,
+    aoaDeg: delivery.aoaDeg,
+    engineJobId: delivery.engineJobId,
+    engineCaseSlug: delivery.engineCaseSlug,
+  });
+  const [bundle] = await connection
+    .insert(solverEvidenceArtifacts)
+    .values({
+      ...owner,
+      kind: "engine_bundle",
+      storageKey: identity.objectKey,
+      mimeType: "application/zstd",
+      sha256: identity.storedSha256,
+      byteSize: identity.storedByteSize,
+      metadata: {
+        ...identity,
+        remoteEvidenceUploadId: uploadId,
+        storageBackend: "gcs",
+      },
+    })
+    .returning();
+  const [manifest] = await connection
+    .insert(solverEvidenceArtifacts)
+    .values({
+      ...owner,
+      kind: "manifest",
+      storageKey: `${identity.objectKey}.manifest`,
+      mimeType: "application/json",
+      sha256: identity.manifestSha256,
+      byteSize: identity.manifestByteSize,
+    })
+    .returning();
+  await connection
+    .update(syncBrokeredEvidenceUploads)
+    .set({
+      state: "bound",
+      boundAt: new Date(),
+      canonicalResultId: attempt.resultId,
+      canonicalResultAttemptId: attempt.id,
+      canonicalArtifactId: bundle.id,
+    })
+    .where(eq(syncBrokeredEvidenceUploads.id, uploadId));
+  await registerVerifiedBrokeredEvidenceArchive(connection, {
+    resultId: attempt.resultId!,
+    resultAttemptId: attempt.id,
+    sourceArtifactId: bundle.id,
+    manifestArtifactId: manifest.id,
+    evidenceBase: "isolated-case",
+    identity,
+    memberSet: progressiveArchiveMembers,
+  });
+  expect(
+    await readProgressiveEvidenceCustodyReceipt(connection, delivery, uploadId),
+  ).toMatchObject({ canonical: { resultAttemptId: attempt.id } });
+}
+
 describe("progressive CFD evidence accounting", () => {
   const recoveryMediumIds: string[] = [];
   afterAll(async () => {
     if (recoveryMediumIds.length)
       await db.delete(mediums).where(inArray(mediums.id, recoveryMediumIds));
   });
-  async function retainStorageRecoveryArchive(
-    connection: DB,
-    delivery: Parameters<typeof recordProgressiveRemoteEvidenceReceipt>[1],
-  ) {
-    const [attempt] = await connection
-      .select()
-      .from(resultAttempts)
-      .where(eq(resultAttempts.id, delivery.resultAttemptId));
-    const [solver] = await connection.execute(
-      sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${delivery.solverId}::uuid`,
-    );
-    const [point] =
-      await connection.execute(sql`SELECT id FROM sync_sweep_promise_points
-            WHERE promise_id=${delivery.promiseId}::uuid AND aoa_deg=${delivery.aoaDeg}`);
-    const uploadId = randomUUID();
-    const identity = {
-      bucket: "isolated-storage-recovery",
-      objectKey: `solver-evidence/v1/sha256/cc/${"c".repeat(64)}.tar.zst`,
-      generation: "9007199254740993123",
-      crc32c: "ImIEBA==",
-      storedSha256: "c".repeat(64),
-      storedByteSize: 500,
-      tarSha256: "d".repeat(64),
-      tarByteSize: 1500,
-      manifestSha256: progressiveArchiveManifestSha256,
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength,
-      zstdLevel: 3,
-      bundledFileCount: 1,
-      verifiedAt: new Date(),
-    };
-    const owner = {
-      resultId: attempt.resultId!,
-      resultAttemptId: attempt.id,
-      airfoilId: attempt.airfoilId,
-      simJobId: attempt.simJobId,
-      engineJobId: attempt.engineJobId,
-      engineCaseSlug: attempt.engineCaseSlug,
-      methodKey: attempt.methodKey,
-      solverImplementationId: attempt.solverImplementationId,
-      solverRuntimeBuildId: attempt.solverRuntimeBuildId,
-      aoaDeg: attempt.aoaDeg,
-    };
-    await connection.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
-            request_payload=coalesce(request_payload, '{}'::jsonb) || ${JSON.stringify({ solverId: delivery.solverId })}::jsonb
-            WHERE id=${delivery.promiseId}::uuid`);
-    await connection.insert(syncBrokeredEvidenceUploads).values({
-      ...identity,
-      id: uploadId,
-      idempotencyKey: randomUUID(),
-      state: "verified",
-      promiseId: delivery.promiseId,
-      promisePointId: String(point.id),
-      solverId: delivery.solverId,
-      sourceInstanceId: String(solver.instance_id),
-      remoteResultId: delivery.remoteResultId,
-      remoteResultAttemptId: delivery.remoteResultAttemptId,
-      aoaDeg: delivery.aoaDeg,
-      engineJobId: delivery.engineJobId,
-      engineCaseSlug: delivery.engineCaseSlug,
-    });
-    const [bundle] = await connection
-      .insert(solverEvidenceArtifacts)
-      .values({
-        ...owner,
-        kind: "engine_bundle",
-        storageKey: identity.objectKey,
-        mimeType: "application/zstd",
-        sha256: identity.storedSha256,
-        byteSize: identity.storedByteSize,
-        metadata: {
-          ...identity,
-          remoteEvidenceUploadId: uploadId,
-          storageBackend: "gcs",
-        },
-      })
-      .returning();
-    const [manifest] = await connection
-      .insert(solverEvidenceArtifacts)
-      .values({
-        ...owner,
-        kind: "manifest",
-        storageKey: `${identity.objectKey}.manifest`,
-        mimeType: "application/json",
-        sha256: identity.manifestSha256,
-        byteSize: identity.manifestByteSize,
-      })
-      .returning();
-    await connection
-      .update(syncBrokeredEvidenceUploads)
-      .set({
-        state: "bound",
-        boundAt: new Date(),
-        canonicalResultId: attempt.resultId,
-        canonicalResultAttemptId: attempt.id,
-        canonicalArtifactId: bundle.id,
-      })
-      .where(eq(syncBrokeredEvidenceUploads.id, uploadId));
-    await registerVerifiedBrokeredEvidenceArchive(connection, {
-      resultId: attempt.resultId!,
-      resultAttemptId: attempt.id,
-      sourceArtifactId: bundle.id,
-      manifestArtifactId: manifest.id,
-      evidenceBase: "isolated-case",
-      identity,
-      memberSet: progressiveArchiveMembers,
-    });
-    expect(
-      await readProgressiveEvidenceCustodyReceipt(connection, delivery, uploadId),
-    ).toMatchObject({ canonical: { resultAttemptId: attempt.id } });
-  }
-
   async function prepareStorageRecoveryProbeFixture(
     connection: DB,
     fixture: Awaited<ReturnType<typeof cfdEvidenceFixture>>,

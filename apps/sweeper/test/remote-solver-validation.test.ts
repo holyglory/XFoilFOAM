@@ -10,7 +10,7 @@ import type { Readable } from "node:stream";
 import {
   EngineError,
   OPENCFD_2606_NUMERICS2_ENGINE,
-  type EngineClient,
+  EngineClient,
   type JobResult,
   type JobStatus,
   type PolarRequest,
@@ -34,6 +34,7 @@ import {
   vi,
 } from "vitest";
 import { availableDisk } from "./admission-disk-fixture";
+import { wakeFixture } from "./fast-wake-capability-fixture";
 
 const MEDIA_DIR = join(
   tmpdir(),
@@ -8990,12 +8991,12 @@ describe("guarded remote whole-job disk submission", () => {
     }
   });
 
-  async function candidate(label: string, worker = true) {
+  async function candidate(label: string, worker = true, wake = false) {
     // Active claims are unique by airfoil, revision and angle, not promise ID.
     // Allocate disjoint pairs for both submission paths within each scenario.
     const firstAngle = nextCandidateAngle;
     nextCandidateAngle += 7;
-    const aoas = [firstAngle, firstAngle + 6];
+    const aoas = wake ? [firstAngle] : [firstAngle, firstAngle + 6];
     const promise = await seedMirroredPromise(`disk-${label}`, aoas);
     const { points } = await readPromise(promise.id);
     expect(promise.status).toBe("active");
@@ -9010,9 +9011,12 @@ describe("guarded remote whole-job disk submission", () => {
       scope: {
         executionContract: "progressive-cfd-v1", executionId: id,
         epochId: randomUUID(), generationId: randomUUID(), targetId: "a".repeat(64), recipeId: "b".repeat(64),
-        stage: 3, units, tokens: units.map(unit => unit.token),
+        stage: wake ? 2 : 3, units, tokens: units.map(unit => unit.token),
       },
-      request: {
+      request: wake ? {
+        ...wakeFixture().request, execution_id: id, airfoil: { name: airfoilSlug },
+        chord_lengths: [CHORD], speeds: [SPEED], aoa: { angles: aoas },
+      } : {
         execution_id: id, expected_engine: OPENCFD_2606_NUMERICS2_ENGINE,
         expected_execution_pool: "guarded-disk-fixture", expected_mesh_recovery_version: 3,
         expected_solver_budget_version: 2, airfoil: { name: airfoilSlug },
@@ -9023,8 +9027,8 @@ describe("guarded remote whole-job disk submission", () => {
     });
     await db.insert(simJobs).values({
       id, airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
-      referenceChordM: CHORD, jobKind: "targeted", wave: 2,
-      status: "pending", totalCases: 2, completedCases: 0, admissionCpuSlots: 1,
+      referenceChordM: CHORD, jobKind: "targeted", wave: wake ? 1 : 2,
+      status: "pending", totalCases: aoas.length, completedCases: 0, admissionCpuSlots: 1,
       requestPayload: {
         remoteSolver: true, syncPromiseId: promise.id, upstreamBaseUrl: UPSTREAM,
         aoas, engineRequest: envelope.request,
@@ -9070,6 +9074,46 @@ describe("guarded remote whole-job disk submission", () => {
       : submitPendingJobWithLifecycleGuard({ db: source, engine, jobId: job.id, admissionLane: "remote",
         campaignId: null, request: job.envelope.request, connectionErrorPrefix: "disk fixture connection: ", submitErrorPrefix: "disk fixture submit: " });
   }
+
+  it("withholds FAST wake before hub start and intent on 05399527, then submits the unchanged assignment once on v1", async () => {
+    const job = await candidate("fast-wake", true, true);
+    const grant = authorization([job.envelope]);
+    const engine = new EngineClient("http://isolated.invalid");
+    vi.spyOn(engine, "maintenanceDisk").mockResolvedValue(disk);
+    const { health, inventory, pool, engine: logical } = wakeFixture();
+    let version: number | undefined;
+    const posts: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
+      if (url.endsWith("/health"))
+        return Response.json({ ...health, build_id: version ? "compatible" : "05399527", fast_wake_version: version });
+      if (url.endsWith("/capabilities"))
+        return Response.json({ ...inventory, fast_wake_version: version });
+      expect(url).toBe("http://isolated.invalid/polars");
+      posts.push(JSON.parse(String(options.body)));
+      return Response.json({
+        job_id: job.id, state: "pending", total_cases: 1, completed_cases: 0,
+        requested_engine: logical, requested_execution_pool: pool,
+      });
+    }));
+    for (version of [undefined, 2]) {
+      await expect(submit(db, job, engine, grant)).resolves.toMatchObject({
+        kind: "waiting", reason: expect.stringContaining("FAST wake"),
+      });
+      expect(grant).not.toHaveBeenCalled();
+      expect(posts).toHaveLength(0);
+      expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_submission_intents
+        WHERE sim_job_id = ${job.id}::uuid`)).toHaveLength(0);
+      expect(await db.execute(dsql`SELECT 1 FROM sim_jobs WHERE id = ${job.id}::uuid
+        AND status = 'pending' AND engine_state IS NULL AND engine_job_id IS NULL AND error IS NULL`)).toHaveLength(1);
+    }
+    version = 1;
+    await expect(submit(db, job, engine, grant)).resolves.toMatchObject({ kind: "submitted" });
+    await expect(submit(db, job, engine, grant)).resolves.toMatchObject({ kind: "observe" });
+    expect(grant).toHaveBeenCalledOnce();
+    expect(posts).toEqual([job.envelope.request]);
+    expect(await db.execute(dsql`SELECT 1 FROM sim_jobs WHERE id = ${job.id}::uuid
+      AND status = 'submitted' AND engine_job_id = ${job.id}`)).toHaveLength(1);
+  });
 
   it("returns a timed-out pre-engine permit to the queue and releases only its exact intent", async () => {
     const job = await candidate("queued-timeout-release");

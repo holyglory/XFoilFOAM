@@ -18,6 +18,7 @@ import {
 } from "./progressive-execution-policy";
 import { fastPassFrontierSql } from "./progressive-fast-pass-admission";
 import { fastRansCreditSql } from "./progressive-fast-rans-credit";
+import { fastWakeOfferSql, fastWakeRecipeSql } from "./progressive-fast-wake";
 
 const POLICY = "steady-fast-passes-v1";
 const PROJECT_PAGE = 256;
@@ -133,7 +134,7 @@ function steady(recipe: SQL): SQL {
 // This is a supply filter. The ordinary claimant must still revalidate all
 // owner, solver capability, history, budget and stop predicates at lease time.
 function pendingSlotSql() {
-  return sql`(unit.state = 'pending' AND unit.lease_token IS NULL
+  return sql`((unit.state = 'pending' OR effective.wake) AND unit.lease_token IS NULL
     AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
     AND unit.active_seconds < unit.active_budget_seconds
     AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions extension
@@ -240,6 +241,7 @@ interface Position {
   leased: boolean;
   pending: boolean;
   fresh: boolean;
+  wake: boolean;
 }
 
 interface Grid {
@@ -295,12 +297,16 @@ async function readGrids(db: DB, page: Target[]) {
           'complete', unit.state = 'complete', 'credited', false,
           'leased', unit.state = 'leased' AND ${steady(sql`effective.recipe`)},
           'fresh', unit.attempts = 0 AND unit.active_seconds = 0,
-          'pending', CASE WHEN unit.state = 'pending' AND ${steady(sql`effective.recipe`)}
+          'wake', effective.wake,
+          'pending', CASE WHEN (unit.state = 'pending' OR effective.wake) AND ${steady(sql`effective.recipe`)}
             THEN ${pendingSlotSql()} ELSE false END
         ) ORDER BY unit.ordinal)
         FROM (SELECT * FROM progressive_cfd_units locked WHERE locked.work_id = work.id
           FOR SHARE OF locked SKIP LOCKED) unit
-        CROSS JOIN LATERAL (SELECT CASE WHEN unit.state IN ('pending','leased')
+        CROSS JOIN LATERAL (SELECT CASE WHEN unit.attempts=1 AND unit.state IN ('pending','gap')
+          THEN ${fastWakeOfferSql()} IS TRUE ELSE false END AS wake OFFSET 0) pilot
+        CROSS JOIN LATERAL (SELECT pilot.wake, CASE WHEN pilot.wake THEN ${fastWakeRecipeSql(sql`unit.recipe`)}
+          WHEN unit.state IN ('pending','leased')
           THEN ${progressiveCfdUnitRecipeSql()} END AS recipe OFFSET 0) effective
       ), '[]'::jsonb) AS positions
     FROM progressive_work work JOIN progressive_generations generation ON generation.id = work.generation_id
@@ -435,6 +441,14 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
     occupied.push(unit.angle);
     if (occupied.length >= pass.quota) return projection;
   }
+  // Never displace a waiting fresh position. Reserve at most one remaining
+  // vacancy before creating further adaptive angles, otherwise a reviewed
+  // repair on a long grid could never be tried until the last pass.
+  const wake = pending.find(unit => unit.wake);
+  if (wake) {
+    ready.push(wake.id);
+    occupied.push(wake.angle);
+  }
   const unavailable = new Set(grid.positions.map(p => p.angle));
   let ordinal = Math.max(grid.last_decision ?? -1, grid.positions.at(-1)?.ordinal ?? -1);
   while (occupied.length < pass.quota) {
@@ -447,7 +461,7 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
   // manufacture a second unit or reset the allocation at an attempted angle.
   for (const unit of pending) {
     if (occupied.length >= pass.quota) break;
-    if (!unit.fresh) {
+    if (!unit.fresh && !unit.wake) {
       ready.push(unit.id);
       occupied.push(unit.angle);
     }

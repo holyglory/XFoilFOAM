@@ -8,7 +8,7 @@ import {
   type DB,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import type { EngineClient, JobStatus } from "@aerodb/engine-client";
+import { EngineError, usesFastWake, type EngineClient, type JobStatus } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { withGlobalAdmissionPermit } from "./submit-lifecycle";
@@ -224,6 +224,18 @@ async function submitTimedRemoteJob(
       reason: "The local worker or promise does not admit this exact execution",
     };
   }
+  let wakeSubmission: (() => Promise<JobStatus>) | undefined;
+  if (usesFastWake(envelope.request)) {
+    if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
+      return { kind: "identity_conflict", reason: "Invalid FAST wake execution scope" };
+    try {
+      wakeSubmission = await engine.prepareFastWakeSubmission(envelope.request);
+      if (typeof wakeSubmission !== "function")
+        return { kind: "waiting", reason: "Selected engine has no FAST wake preflight" };
+    } catch {
+      return { kind: "waiting", reason: "Selected engine has not confirmed FAST wake v1" };
+    }
+  }
   timing.enter("authorization");
   const requestedAt = performance.now();
   const response = await fetchProgressiveRemote(
@@ -355,6 +367,11 @@ async function submitTimedRemoteJob(
     "remote",
     envelope.request,
     () => {
+      if (wakeSubmission) {
+        const submission = wakeSubmission();
+        engineCalled = true;
+        return submission;
+      }
       engineCalled = true;
       return engine.submitPolar(envelope.request);
     },
@@ -374,11 +391,14 @@ async function submitTimedRemoteJob(
     },
   );
   timing.permitResult = submitted.kind;
-  if (submitted.kind === "check_failed") {
+  if (submitted.kind === "check_failed" ||
+      (submitted.kind === "operation_error" && !engineCalled &&
+       submitted.error instanceof EngineError && submitted.error.code === "fast_wake_preflight_expired")) {
+    const reason = submitted.kind === "check_failed" ? submitted.error : "FAST wake readiness expired";
     try {
       timing.enter("release");
       if (await releaseUnstartedSubmissionIntent(db, envelope, token))
-        return { kind: "waiting", reason: submitted.error };
+        return { kind: "waiting", reason };
     } catch {
       // Retain the exact intent when its release cannot be proven. The next
       // reconciliation pass owns that durable reservation instead of risking
@@ -386,7 +406,7 @@ async function submitTimedRemoteJob(
     }
     return {
       kind: "observe",
-      reason: `${submitted.error}; the exact submission reservation is retained`,
+      reason: `${reason}; the exact submission reservation is retained`,
     };
   }
   if (submitted.kind === "denied")

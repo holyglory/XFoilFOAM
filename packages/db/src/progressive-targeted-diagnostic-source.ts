@@ -1,4 +1,4 @@
-import type { EngineExecutionStopProof } from "../../engine-client/src/types";
+import type { EngineExecutionStopProof, PolarPoint } from "../../engine-client/src/types";
 import type { DB } from "./client";
 import { analysisContentHash, createAnalysisTarget, type AnalysisPhysical } from "./analysis-target";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
@@ -275,6 +275,7 @@ export async function prepareTargetedDiagnosticSources(
   state: TargetedDiagnosticState,
   jobId: string,
   attempts: DiagnosticRow[],
+  checkPoint?: (point: Readonly<PolarPoint>, meshRecoveryVersion: unknown) => void,
 ): Promise<TargetedDiagnosticSource[]> {
   const execution = diagnosticExecution(state,jobId);
   requireProof(execution.stop.proof.ownership_basis!=="never_started_cancellation_fence",
@@ -354,6 +355,7 @@ export async function prepareTargetedDiagnosticSources(
         !isOriginalSweep(execution.envelope,anchor.report,unit.aoa_deg,source.failureKind==="material_domain" && materialSweepProven) &&
         !isOriginalSweep(execution.envelope,first.report,unit.aoa_deg,source.failureKind==="material_domain" && materialSweepProven),
       "the diagnostic was omitted, superseded or belongs to original-sweep promotion");
+      checkPoint?.(anchor.point, anchor.report.result?.mesh_recovery_version);
       prepared.push(targetedDiagnosticSource(execution,String(attempt.token),source,receipt));
     }
     return prepared;

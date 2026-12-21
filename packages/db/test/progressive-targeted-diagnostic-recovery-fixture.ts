@@ -12,8 +12,9 @@ import { retryTerminalProgressiveNoEvidenceGaps } from "../src/progressive-cfd-r
 import { processDiagnosticRetryReviews } from "../src/progressive-diagnostic-retry-reviews";
 import { bindProgressiveRemoteDispatch } from "../src/progressive-remote-dispatch";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
-import { progressiveReportedPointSources, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
+import { progressiveReportedPointSources, validateProgressiveRemoteReport, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import { issueProgressiveRemoteDiagnosticReceipts } from "../src/progressive-remote-diagnostic-receipts";
+import type { ProgressiveRemoteEvidenceDelivery } from "../src/progressive-remote-evidence-receipts";
 import * as reportProtocol from "../src/progressive-remote-report";
 import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
@@ -25,6 +26,12 @@ import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressiv
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../../../apps/sweeper/src/build-request";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
+import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
+import { activateFastWakePolicy, disableFastWakePolicy, previewFastWakePolicy } from "../src/progressive-fast-wake-policy";
+import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
+import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
+import { FAST_WAKE_MESHER } from "../src/progressive-fast-wake";
+import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
 
 type Failure = "hard_solver" | "material_domain" | "infrastructure" | "deterministic_mesh";
 type Envelope = ProgressiveRemoteExecutionEnvelope;
@@ -131,7 +138,7 @@ async function assertNoDiagnosticPublication(db: DB, envelope: Envelope) {
     AND (current_result_attempt_id IS NOT NULL OR status='done')`)).toEqual([]);
 }
 
-async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[]) {
+async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[], fastWakeVersion?: number | null) {
   const execution = await materializeProgressiveCfdExecution(db, leases[0]);
   const [pool] = await db.execute(sql`SELECT id,enabled FROM solver_execution_pools
     WHERE solver_implementation_id=${execution.revision.solverImplementationId} ORDER BY id LIMIT 1`);
@@ -139,7 +146,7 @@ async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[]
   await db.execute(sql`UPDATE solver_execution_pools SET enabled=true WHERE id=${pool.id}::uuid`);
   try {
     return await composeProgressiveCfdJob(db, leases, {
-      cpuSlots: 1, meshRecoveryVersion: 3, solverBudgetVersion: 2, localTimeStepVersion: 1,
+      cpuSlots: 1, meshRecoveryVersion: 3, solverBudgetVersion: 2, localTimeStepVersion: 1, fastWakeVersion,
       uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, remoteSolverId: envelope.solverId,
     });
   } finally {
@@ -147,10 +154,9 @@ async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[]
   }
 }
 
-async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[]) {
-  const composed = await compose(db, previous, leases);
-  // These are unchanged steady retries or submissions that never started;
-  // their policy follows their own angle scope, not the earlier parent scope.
+async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[], fastWakeVersion?: number | null) {
+  const composed = await compose(db, previous, leases, fastWakeVersion);
+  // Each steady submission follows its own angle scope.
   expect(composed.request.solver).toMatchObject({
     force_transient: false,
     rans_failure_policy: leases.length > 1 ? "abort_for_precalc" : "continue",
@@ -192,7 +198,7 @@ async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteRep
 
 async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
   options: { originalSweep?: boolean; omitLast?: boolean; unstructured?: boolean; omitTerminal?: boolean;
-    infrastructureSibling?: boolean } = {}) {
+    infrastructureSibling?: boolean; cold?: boolean } = {}) {
   const { originalSweep = false } = options;
   const executionId = envelope.scope.executionId;
   const result = progressiveRemoteEvidenceResult(envelope);
@@ -206,6 +212,7 @@ async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
     : options.omitLast ? envelope.scope.units.slice(0,-1) : envelope.scope.units;
   polar.points = [];
   polar.attempts = attempted.map(unit => ({ ...base,aoa_deg: unit.alpha,case_slug: `targeted-diagnostic-${unit.alpha}`,
+    ...(options.cold !== undefined ? { method_key:"openfoam.rans", first_order_fallback:options.cold } : {}),
     fidelity: "rans" as const,cl: null,cd: null,cm: null,converged: false,unsteady: false,
     error: options.unstructured ? "Isolated FOAM FATAL ERROR simpleFoam hard_solver text" : "Isolated signed diagnostic fixture",
     failure_disposition: options.unstructured ? undefined
@@ -287,13 +294,200 @@ async function pending(db: DB, envelope: Envelope, automatic = false) {
   }
 }
 
-async function claim(db: DB, envelope: Envelope, recoveryOnly = false, registered = true) {
+async function claim(db: DB, envelope: Envelope, recoveryOnly = false, registered = true, fastWakeVersion?: number | null) {
   const [unit] = await db.execute(sql`SELECT work_id FROM progressive_cfd_units WHERE id=${envelope.scope.units[0].unitId}::uuid`);
   return claimProgressiveCfdBatch(db, {
     owner: "targeted-diagnostic-acceptance",leaseSeconds: 120,maximumUnits: envelope.scope.units.length,
-    preferredWorkId: String(unit.work_id),solverBudgetVersion: 2,localTimeStepVersion: 1,
+    preferredWorkId: String(unit.work_id),solverBudgetVersion: 2,localTimeStepVersion: 1,fastWakeVersion,
     ...(registered ? { remoteSolverId: envelope.solverId } : {}),
     ...(recoveryOnly ? { allowedSolverFamilies: ["pimpleFoam","rhoPimpleFoam"] as const } : {}),
+  });
+}
+
+type RetainWakeArchive = (db: DB, delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string }) => Promise<void>;
+
+async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainWakeArchive, hold: boolean) {
+  const { solverId,promiseId,scope:{ executionId,units:[unit] } } = envelope;
+  const result = progressiveRemoteEvidenceResult(envelope);
+  result.mesh_recovery_version = 3;
+  result.state = "completed";
+  const polar = result.polars[0];
+  polar.reynolds = polar.speed*polar.chord/envelope.request.fluid!.kinematic_viscosity!;
+  const point = polar.attempts![0];
+  Object.assign(point,{ fidelity:"rans",method_key:"openfoam.rans",converged:true,stalled:false,error:null,cm:0,frame_track:null,
+    steady_history:null,quality_warnings:[] });
+  if (hold) {
+    const channel = (mean: number) => ({
+      mean,min_value:mean,max_value:mean,peak_to_peak:0,relative_spread:0,
+    });
+    point.rans_hold_certificate = {
+      reducer_version:"rans-hold-v1",sample_count:200,required_sample_count:200,
+      start_iteration:801,end_iteration:1000,relative_tolerance:0.0025,absolute_floor:0.001,certified:true,
+      cl:channel(point.cl!),cd:channel(point.cd!),cm:channel(point.cm!),
+    };
+  }
+  delete point.failure_disposition;
+  polar.points = [point];
+  const report: ProgressiveRemoteReport = {
+    version:1,solverId,promiseId,executionId,assignmentSignature:envelope.contentSignature,sequence:1,
+    status:{ job_id:executionId,state:"completed",completed_cases:1,total_cases:1,engine:result.engine,
+      solver_budget_progress:{ version:1,job_id:executionId,observed_at:new Date().toISOString(),
+        cases:[{ chord:polar.chord,speed:polar.speed,aoa_deg:unit.alpha,
+          solver_active_seconds:1,limit_seconds:unit.activeBudgetSeconds,solver_running:false }] } },
+    result,stopProof:{ version:1,job_id:executionId,execution_stopped:true,producer_stopped:true,
+      namespace_verified:true,remaining:[],observed_at:new Date().toISOString(),error:null,
+      fence:"terminal_result",ownership_basis:"recorded_execution_namespace" },
+  };
+  await deliver(db,envelope,[report]);
+  const [solver] = await db.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+  await db.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
+    request_payload=${JSON.stringify({ solverId,executionContract:"progressive-cfd-v1" })}::jsonb WHERE id=${promiseId}::uuid`);
+  const [source] = progressiveReportedPointSources(result);
+  const delivery = {
+    solverId,promiseId,aoaDeg:unit.alpha,engineJobId:executionId,engineCaseSlug:point.case_slug!,
+    remoteResultId:randomUUID(),remoteResultAttemptId:randomUUID(),
+    progressiveEvidence:{ sequence:1,reportContentSignature:validateProgressiveRemoteReport(report,envelope).contentSignature,
+      pointContentSignature:source.contentSignature },
+  };
+  await withProgressiveSyncApi(db,async app => {
+    const response = await app.inject({ method:"POST",url:"/api/sync/v1/polars",
+      headers:{ "x-xfoilfoam-solver-token":`isolated-targeted-diagnostic-recovery-${solverId}` },
+      payload:{ promiseId,sourceInstanceId:solver.instance_id,fieldColorScales:[],results:[{
+        aoaDeg:unit.alpha,engineJobId:executionId,engineCaseSlug:point.case_slug,remoteResultId:delivery.remoteResultId,
+        remoteResultAttemptId:delivery.remoteResultAttemptId,status:"done",source:"solved",stalled:false,unsteady:false,
+        converged:true,firstOrderFallback:false,fieldExtents:[],evidenceArtifacts:[],media:[],
+        progressiveEvidence:delivery.progressiveEvidence,
+      }] } });
+    expect(response.statusCode,response.body).toBe(200);
+    const [receipt] = response.json().progressiveEvidenceReceipts;
+    expect(await settleProgressiveRemoteJob(db,executionId)).toMatchObject({ kind:"waiting", reason:"archives" });
+    await archive(db,{ ...delivery,resultAttemptId:receipt.resultAttemptId });
+  });
+  const settled = await settleProgressiveRemoteJob(db,executionId);
+  expect(settled, JSON.stringify(settled)).toMatchObject({ kind:"settled", counts:{ complete:1 } });
+  expect(await db.execute(sql`
+    SELECT raw.method_key, raw.valid_for_polar, classification.state, receipt.storage_only,
+      raw.solver_implementation_id=job.solver_implementation_id AS implementation,
+      raw.evidence_payload->>'mesh_recovery_version' AS recovery,
+      raw.evidence_payload->>'method_key' AS signed_method, raw.evidence_payload->>'fidelity' AS fidelity,
+      cell.current_result_attempt_id=raw.id AS published
+    FROM progressive_cfd_evidence evidence JOIN result_attempts raw ON raw.id=evidence.result_attempt_id
+    JOIN progressive_remote_evidence_receipts receipt ON receipt.result_attempt_id=raw.id
+    JOIN sim_jobs job ON job.id=raw.sim_job_id JOIN results cell ON cell.id=raw.result_id
+    LEFT JOIN result_classifications classification ON classification.result_attempt_id=raw.id
+    WHERE evidence.attempt_token=${unit.token}::uuid AND job.id=${executionId}::uuid`)).toEqual([{
+    method_key:"openfoam.rans",valid_for_polar:true,state:"accepted",storage_only:false,implementation:true,
+    recovery:"3",signed_method:"openfoam.rans",fidelity:"rans",published:true,
+  }]);
+}
+
+export async function verifyFastWakePilot(
+  root: DB, envelope: Envelope, archive: RetainWakeArchive,
+) {
+  await rollback(root,"reviewed FAST wake pilot",async db => {
+    const operation = outerOperation(db);
+    const [parent] = await db.execute(sql`
+      SELECT campaign_id,plan_revision_id FROM progressive_generations WHERE id=${envelope.scope.generationId}::uuid`);
+    const campaign = { campaignId: String(parent.campaign_id),planRevisionId: String(parent.plan_revision_id),
+      epochId: envelope.scope.epochId };
+    const scope = { ...campaign,solverId: envelope.solverId,generationId: envelope.scope.generationId,
+      expiresAt: new Date(Date.now()+3600_000).toISOString(),unitIds: envelope.scope.units.map(unit => unit.unitId) };
+    const adopt = async (tx: DB) => {
+      const approval = await previewFastPassPolicy(tx,campaign);
+      await activateFastPassPolicy(tx,campaign,approval.reviewSha256);
+      await refreshFastPassTargets(tx,scope.epochId);
+    };
+    await rollback(db,"no cold retry proof",async tx => {
+      await diagnosticParent(tx,envelope,"hard_solver",{ cold:false });
+      await adopt(tx);
+      await expect(previewFastWakePolicy(outerOperation(tx),scope)).rejects.toThrow("cold steady fallback");
+    });
+    await diagnosticParent(db,envelope,"hard_solver",{ cold:true });
+    await expect(previewFastWakePolicy(operation,scope)).rejects.toThrow("FAST membership");
+    await adopt(db);
+    expect(await claim(db,envelope,false,true,1)).toEqual([]);
+    await assertNoDiagnosticPublication(db,envelope);
+    const before = await protectedState(db,envelope);
+    const { review,reviewSha256 } = await previewFastWakePolicy(operation,scope);
+    expect(review.units.map(unit => unit.remainingSeconds)).toEqual([893,893]);
+    expect(await protectedState(db,envelope)).toEqual(before);
+    await expect(activateFastWakePolicy(operation,{ ...scope,unitIds:[...scope.unitIds].reverse() },reviewSha256))
+      .rejects.toThrow("reviewed scope");
+    await expect(activateFastWakePolicy(operation,{ ...scope,unitIds:[scope.unitIds[0],scope.unitIds[0]] },reviewSha256))
+      .rejects.toThrow("distinct");
+    await expect(activateFastWakePolicy(operation,{ ...scope,planRevisionId: randomUUID() },reviewSha256))
+      .rejects.toThrow("plan");
+    await expect(activateFastWakePolicy(operation,{ ...scope,expiresAt:new Date(0).toISOString() },reviewSha256))
+      .rejects.toThrow("expired");
+    await rollback(db,"stale operator review",async tx => {
+      await tx.execute(sql`UPDATE progressive_cfd_units SET active_seconds=active_budget_seconds
+        WHERE id=${scope.unitIds[0]}::uuid`);
+      await expect(activateFastWakePolicy(outerOperation(tx),scope,reviewSha256)).rejects.toThrow("allocation");
+    });
+    expect(await activateFastWakePolicy(operation,scope,reviewSha256)).toMatchObject({ activated:true,enabled:true });
+    expect(await protectedState(db,envelope)).toEqual(before);
+    expect(await activateFastWakePolicy(operation,scope,reviewSha256)).toMatchObject({ activated:false,enabled:true });
+    await refreshFastPassTargets(db,scope.epochId);
+    const [page] = await db.execute(sql`SELECT ready_ids, dirty FROM progressive_fast_pass_targets
+      WHERE work_id=${review.units[0].workId}::uuid`);
+    expect(page).toEqual({ dirty:false, ready_ids:[expect.stringMatching(/^[0-9a-f-]{36}$/)] });
+    expect(scope.unitIds).toContain((page.ready_ids as string[])[0]);
+    // Missing or malformed observations must leave the one claim unspent.
+    const unsupported = [undefined,null,0,2,"1" as unknown as number,true as unknown as number];
+    for (const version of unsupported) expect(await claim(db,envelope,false,true,version)).toEqual([]);
+    expect(await claim(db,envelope,false,false,1)).toEqual([]);
+    expect(await claim(db,{ ...envelope,solverId:randomUUID() },false,true,1)).toEqual([]);
+    expect(await claim(db,envelope,true,true,1)).toEqual([]);
+    expect(await protectedState(db,envelope)).toEqual(before);
+    await rollback(db,"disabled stale page",async tx => {
+      await disableFastWakePolicy(tx,scope,reviewSha256);
+      await tx.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,checked_at=clock_timestamp(),
+        ready_ids=${sql.param(scope.unitIds)}::uuid[] WHERE work_id=${review.units[0].workId}::uuid`);
+      expect(await claim(tx,envelope,false,true,1)).toEqual([]);
+      expect(await activateFastWakePolicy(outerOperation(tx),scope,reviewSha256)).toMatchObject({ activated:false,enabled:false });
+    });
+    const batch = await claim(db,envelope,false,true,1);
+    expect(batch).toHaveLength(1);
+    const [lease] = batch;
+    const owner = review.units.find(unit => unit.unitId===lease.id)!;
+    const [base] = await db.execute(sql`SELECT recipe FROM progressive_cfd_units WHERE id=${lease.id}::uuid`);
+    const recipe = base.recipe as typeof lease.recipe;
+    expect(lease.recipe).toEqual({ ...recipe, mesh:{ ...recipe.mesh as object,mesher:FAST_WAKE_MESHER } });
+    expect(lease.remainingActiveSeconds).toBe(893);
+    await expect(materializeProgressiveCfdExecution(db,{ ...lease,recipe })).rejects.toThrow("sealed scope");
+    await expect(materializeProgressiveCfdExecution(db,{ ...lease,recipe:{ ...lease.recipe,
+      mesh:{ ...lease.recipe.mesh as object,nWake:19_999 } } })).rejects.toThrow("sealed scope");
+    for (const version of unsupported) await expect(compose(db,envelope,batch,version))
+      .rejects.toThrow("FAST wake requires one eligible registered v1 executor");
+    await disableFastWakePolicy(db,scope,reviewSha256);
+    const next = await bindNext(db,envelope,batch,1);
+    expect(isFastWakeRequestV1(next.request)).toBe(true);
+    expect(next.scope.recipeId).toBe(owner.recipeId);
+    expect(next.request.mesh).toEqual({ ...envelope.request.mesh,mesher:FAST_WAKE_MESHER });
+    expect(next.request.solver).toEqual({ ...envelope.request.solver,rans_failure_policy:"continue" });
+    expect(next.scope.units).toEqual([{ unitId:lease.id,token:lease.token,alpha:lease.alpha,activeBudgetSeconds:893 }]);
+    expect(await db.execute(sql`SELECT attempt_token FROM progressive_fast_wake_claims WHERE unit_id IN (${unitIds(envelope)})`))
+      .toEqual([{ attempt_token:lease.token }]);
+    const credited = async (tx: DB = db) => (await tx.execute(sql`SELECT ${fastRansCreditSql()} AS credited
+      FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${lease.id}::uuid`))[0].credited;
+    expect(await credited()).toBe(false);
+    await rollback(db,"legacy hold omission cannot authorize the new mesh",async tx => {
+      await acceptFastWakeReport(tx,next,archive,false);
+      expect(await credited(tx)).toBe(false);
+    });
+    await acceptFastWakeReport(db,next,archive,true);
+    expect(await credited()).toBe(true);
+    await refreshFastPassTargets(db,scope.epochId);
+    expect(await db.execute(sql`SELECT credited FROM progressive_fast_pass_targets WHERE work_id=${lease.workId}::uuid`))
+      .toEqual([{ credited:1 }]);
+    expect(await claim(db,envelope,false,true,1)).toEqual([]);
+    expect(await activateFastWakePolicy(operation,scope,reviewSha256)).toMatchObject({ activated:false,enabled:false });
+    expect(await db.execute(sql`SELECT outcome,active_seconds FROM progressive_cfd_attempts WHERE token=${owner.parentToken}::uuid`))
+      .toEqual([{ outcome:"failed",active_seconds:7 }]);
+    await db.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
+      WHERE result_attempt_id IN (SELECT result_attempt_id FROM progressive_cfd_evidence WHERE attempt_token=${lease.token}::uuid)`);
+    expect(await credited()).toBe(false);
   });
 }
 
