@@ -1,4 +1,4 @@
-import { isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
+import { isFastGasSelectorRequestV1, usesFastGasSelector, isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
 import { isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import type { ProgressiveExecutionScope } from "./progressive-execution";
 import { parseRansHoldCertificate } from "./rans-hold-certificate";
@@ -25,7 +25,23 @@ export function hasFastWakeHoldProof(value: unknown): boolean {
 }
 
 export function hasFastRhoTailHoldProof(value: unknown): boolean {
-  if (!hasHoldProof(value, "rho")) return false;
+  return hasGasHold(value, "rho");
+}
+
+export function hasFastGasSelectorHoldProof(value: unknown): boolean {
+  if (!hasGasHold(value, "gas")) return false;
+  const point = value as PolarPoint;
+  const guard = point.fast_gas_selector_hold_guard!;
+  const selection = point.evidence_artifacts!.filter(entry =>
+    entry.path === "a0/evidence/openfoam/fast_gas_selector/selection.json");
+  return (guard.selected === "stock" || guard.selected === "segmented") && digest(guard.selection_sha256) &&
+    selection.length === 1 && selection[0].kind === "field_data" && selection[0].role === "quality_evidence" &&
+    selection[0].sha256 === guard.selection_sha256 &&
+    Number.isSafeInteger(selection[0].byte_size) && selection[0].byte_size > 0;
+}
+
+function hasGasHold(value: unknown, pilot: "rho" | "gas") {
+  if (!hasHoldProof(value, pilot)) return false;
   const point = value as PolarPoint;
   const budget = point.solver_budget;
   const numerical = point.evidence_artifacts!.filter(entry =>
@@ -36,15 +52,19 @@ export function hasFastRhoTailHoldProof(value: unknown): boolean {
     point.solver_active_seconds > 0 && point.solver_active_seconds < 900;
 }
 
-// Both native validators sign the same nine fields and final force window.
-// Only the two typed entry points can select a guard and its matching ceiling.
-function hasHoldProof(value: unknown, pilot: "wake" | "rho"): boolean {
+const guards = {
+  wake: "fast_wake_hold_guard", rho: "fast_rho_tail_hold_guard", gas: "fast_gas_selector_hold_guard",
+} as const;
+
+// Only a single matching family may attest to a final window.
+function hasHoldProof(value: unknown, pilot: keyof typeof guards): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const point = value as PolarPoint;
-  if (Object.hasOwn(point, pilot === "wake" ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard")) return false;
-  const guard = pilot === "wake" ? point.fast_wake_hold_guard : point.fast_rho_tail_hold_guard;
+  if (Object.values(guards).some(key => key !== guards[pilot] && Object.hasOwn(point,key))) return false;
+  const guard = point[guards[pilot]];
+  const keys = pilot === "gas" ? [...guardKeys, "selected", "selection_sha256"] : guardKeys;
   if (!guard || typeof guard !== "object" || Array.isArray(guard) ||
-      Object.keys(guard).length !== guardKeys.length || !guardKeys.every(key => Object.hasOwn(guard, key)) ||
+      Object.keys(guard).length !== keys.length || !keys.every(key => Object.hasOwn(guard, key)) ||
       guard.version !== 1 || guard.sample_count !== 200 || guard.k_bound_iterations !== 0 ||
       guard.omega_bound_iterations !== 0 || guard.pressure_limited_iterations !== 0 ||
       !Number.isSafeInteger(guard.start_iteration) || guard.start_iteration < 1 ||
@@ -99,18 +119,25 @@ export function assertFastPilotPoint(
   request: PolarRequest, scope: ProgressiveExecutionScope, point: unknown, meshVersion: unknown,
 ) {
   assertFastWakePoint(request, scope, point, meshVersion);
-  const supplied = point != null && typeof point === "object" && Object.hasOwn(point, "fast_rho_tail_hold_guard");
-  if (!usesFastRhoTail(request)) {
+  const gas = usesFastGasSelector(request);
+  const selectorGuard = point != null && typeof point === "object" && Object.hasOwn(point,guards.gas);
+  const tailGuard = point != null && typeof point === "object" && Object.hasOwn(point,guards.rho);
+  if (gas ? tailGuard : selectorGuard) throw new Error("FAST gas pilot hold guard outside its assigned recipe");
+  const supplied = gas ? selectorGuard : tailGuard;
+  if (!gas && !usesFastRhoTail(request)) {
     if (supplied) throw new Error("FAST rho tail hold guard outside its assigned recipe");
     return;
   }
   const p = point as PolarPoint;
-  if (!isFastRhoTailRequestV1(request) || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
+  const valid = gas ? isFastGasSelectorRequestV1(request) : isFastRhoTailRequestV1(request);
+  const proof = gas ? hasFastGasSelectorHoldProof : hasFastRhoTailHoldProof;
+  if (!valid || !p || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
       scope.units[0].activeBudgetSeconds !== 900 || scope.units[0].alpha !== p.aoa_deg ||
       p.unsteady !== false || (p.fidelity != null && p.fidelity !== "rans") ||
       (p.converged === false && p.steady_history?.mean_stable && p.rans_hold_certificate !== null) ||
-      (p.converged !== false || supplied) && (meshVersion !== 3 || !hasFastRhoTailHoldProof(p)))
-    throw new Error("FAST rho tail hold guard differs from the signed steady execution or its evidence");
+      (p.converged !== false || supplied) && (meshVersion !== 3 || !proof(p)))
+    throw new Error(gas ? "FAST gas selector hold guard differs from the signed execution or selection evidence"
+      : "FAST rho tail hold guard differs from the signed steady execution or its evidence");
 }
 
 /** Run for both original reports and detached projections of signed points.

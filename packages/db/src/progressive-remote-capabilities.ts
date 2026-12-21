@@ -6,6 +6,8 @@ export interface ProgressiveRemoteCapabilities {
   /** Installed gateway support is only a reason to request a live probe. */
   fastRhoTailGatewayVersion?: 1;
   fastRhoTailVersion?: 1;
+  fastGasSelectorGatewayVersion?: 1;
+  fastGasSelectorVersion?: 1;
   fastWakeGatewayVersion?: 1;
   fastWakeVersion?: 1;
   checkpointArchiveVersion?: 1;
@@ -54,6 +56,12 @@ export function parseProgressiveRemoteCapabilities(
       ? {
           fastRhoTailGatewayVersion: 1 as const,
           ...(raw.fastRhoTailVersion === 1 ? { fastRhoTailVersion: 1 as const } : {}),
+        } : {}),
+    ...(raw.fastGasSelectorGatewayVersion === 1 && raw.meshRecoveryVersion === 3 &&
+        isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
+      ? {
+          fastGasSelectorGatewayVersion: 1 as const,
+          ...(raw.fastGasSelectorVersion === 1 ? { fastGasSelectorVersion: 1 as const } : {}),
         } : {}),
     ...(raw.fastWakeGatewayVersion === 1 && raw.meshRecoveryVersion === 3 &&
         isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)

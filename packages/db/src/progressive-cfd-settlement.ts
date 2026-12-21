@@ -1,7 +1,7 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
-import { hasFastRhoTailHoldProof, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
+import { hasFastGasSelectorHoldProof, hasFastRhoTailHoldProof, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/fast-wake";
-import { fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
+import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
@@ -797,7 +797,8 @@ export async function settleProgressiveCfdExecution(
         AND unit.lease_token = attempt.token AND unit.lease_until <= clock_timestamp()`);
     const [job] = await connection.execute(
       sql`SELECT status, "ingestedAt", request_payload#>>'{engineRequest,mesh,mesher}' AS mesher,
-        request_payload#>'{engineRequest,solver,fast_rho_tail_version}' AS rho_tail
+        request_payload#>'{engineRequest,solver,fast_rho_tail_version}' AS rho_tail,
+        request_payload#>'{engineRequest,solver,fast_gas_selector_version}' AS gas_selector
         FROM sim_jobs WHERE id = ${simJobId}`,
     );
     if (
@@ -861,11 +862,13 @@ export async function settleProgressiveCfdExecution(
     }
     const wake = isFastWakeMesher(job.mesher);
     const rho = job.rho_tail != null;
-    const pilot = wake || rho;
+    const gas = job.gas_selector != null;
+    const pilot = wake || rho || gas;
+    const archived = gas ? fastGasSelectorArchivedHoldSql : rho ? fastRhoTailArchivedHoldSql : fastWakeArchivedHoldSql;
     const sources = await connection.execute(sql`
       SELECT receipt.result_attempt_id, raw.regime, raw.unsteady,
         ${pilot ? sql`raw.sim_job_id=attempt.sim_job_id AND
-          ${rho ? fastRhoTailArchivedHoldSql(sql`raw`) : fastWakeArchivedHoldSql(sql`raw`)}` : sql`false`} AS archived_hold,
+          ${archived(sql`raw`)}` : sql`false`} AS archived_hold,
         receipt.evidence_signature, ${attemptDigestColumns(sql`raw`, true)} FROM progressive_cfd_attempts attempt
       JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = attempt.token
       JOIN result_attempts raw ON raw.id = receipt.result_attempt_id WHERE attempt.sim_job_id = ${simJobId}
@@ -888,11 +891,13 @@ export async function settleProgressiveCfdExecution(
         source.regime === "rans" && source.unsteady !== true &&
         hasAmbiguousRansForceGeneration(source.evidence_payload))
       .map((source) => String(source.result_attempt_id));
-    const proof = rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
+    const proof = gas ? hasFastGasSelectorHoldProof : rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
     const proved = pilot ? sources.filter(source => source.archived_hold === true &&
       proof(source.evidence_payload)).map(source => String(source.result_attempt_id)) : [];
     const units = await connection.execute(sql`
       SELECT attempt.token, attempt.outcome, attempt.active_seconds AS attempt_active_seconds,
+        EXISTS (SELECT FROM progressive_fast_gas_selector_claims permit WHERE permit.unit_id=unit.id
+          AND permit.attempt_token=attempt.token) AS gas_claim,
         EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS rho_claim,
         EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
@@ -1049,7 +1054,10 @@ export async function settleProgressiveCfdExecution(
       // A fitted contributor or a stale classification alone cannot complete
       // this registered-only experiment. Keep rejected attempts and receipts.
       const complete = unit.numerical_recovery !== true &&
-        (rho || unit.rho_claim
+        (gas || unit.gas_claim
+          ? job.gas_selector === 1 && job.mesher === "blockmesh-cgrid" && !rho && !unit.rho_claim && !unit.wake_claim &&
+            unit.gas_claim === true && unit.stage === 2 && unit.accepted === true
+          : rho || unit.rho_claim
           ? job.rho_tail === 1 && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
             unit.rho_claim === true && unit.stage === 2 && unit.accepted === true
           : wake || unit.wake_claim

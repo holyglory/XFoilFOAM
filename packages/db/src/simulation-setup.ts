@@ -109,6 +109,7 @@ export interface SimulationSetupSnapshot {
     uransInitializationIterations?: number | null;
     localTimeStepSmoothing?: number | null;
     fastRhoTailVersion?: 1;
+    fastGasSelectorVersion?: 1;
     flowSolverFamily?: ProgressiveSolverFamily;
     timeCoordinate?: import("@aerodb/core").ProgressiveTimeCoordinate;
     turbulentPrandtl?: number;

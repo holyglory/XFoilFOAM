@@ -86,6 +86,7 @@ export interface EngineCapabilityDescriptor {
 export interface EngineCapabilities {
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
+  fast_gas_selector_version?: number | null;
   solver_budget_version?: number;
   local_time_step_version?: number;
   engine?: EngineRuntimeIdentity | null;
@@ -179,6 +180,7 @@ export const ALL_IMAGE_FIELDS: ImageFieldName[] = [
 
 export interface SolverParams {
   fast_rho_tail_version?: 1;
+  fast_gas_selector_version?: 1;
   flow_solver_family?: ProgressiveSolverFamily;
   turbulent_prandtl?: number;
   local_time_step_smoothing?: number;
@@ -398,6 +400,12 @@ export interface FastRhoTailWorkerReadiness {
   fast_rho_tail_version: 1;
 }
 
+export interface FastGasSelectorWorkerReadiness {
+  engine: EngineIdentity;
+  execution_pool: string;
+  fast_gas_selector_version: 1;
+}
+
 export interface FastWakeWorkerReadiness {
   engine: EngineIdentity;
   execution_pool: string;
@@ -407,6 +415,7 @@ export interface FastWakeWorkerReadiness {
 export interface EngineHealth {
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
+  fast_gas_selector_version?: number | null;
   neuralfoil_geometry_fit_version?: number;
   status: string;
   role?: string | null;
@@ -949,6 +958,8 @@ export interface PolarPoint {
   fast_wake_hold_guard?: FastWakeHoldGuard;
   /** Same strict final-window fields, independently validated against the rho log grammar. */
   fast_rho_tail_hold_guard?: FastWakeHoldGuard;
+  /** Positive final hold and the immutable startup decision for the same case. */
+  fast_gas_selector_hold_guard?: FastGasSelectorHoldGuard;
   /** Fidelity ladder echo (pinned contract 1): the tier this point was solved
    *  at. Absent on legacy engine versions that predate the ladder. */
   fidelity?: PointFidelity | null;
@@ -988,6 +999,11 @@ export interface FastWakeHoldGuard {
   pressure_limited_iterations: 0;
   log_sha256: string;
   coefficient_sha256: string;
+}
+
+export interface FastGasSelectorHoldGuard extends FastWakeHoldGuard {
+  selected: "stock" | "segmented";
+  selection_sha256: string;
 }
 
 export interface EngineEvidenceArtifact {

@@ -8,7 +8,7 @@ import {
   type DB,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { EngineError, usesFastWake, usesFastRhoTail, type EngineClient, type JobStatus } from "@aerodb/engine-client";
+import { EngineError, usesFastWake, usesFastRhoTail, usesFastGasSelector, type EngineClient, type JobStatus } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { withGlobalAdmissionPermit } from "./submit-lifecycle";
@@ -225,7 +225,17 @@ async function submitTimedRemoteJob(
     };
   }
   let pilotSubmission: (() => Promise<JobStatus>) | undefined;
-  if (usesFastRhoTail(envelope.request)) {
+  if (usesFastGasSelector(envelope.request)) {
+    if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
+      return { kind: "identity_conflict", reason: "Invalid FAST gas selector execution scope" };
+    try {
+      pilotSubmission = await engine.prepareFastGasSelectorSubmission(envelope.request);
+      if (typeof pilotSubmission !== "function")
+        return { kind: "waiting", reason: "Selected engine has no FAST gas selector preflight" };
+    } catch {
+      return { kind: "waiting", reason: "Selected engine has not confirmed FAST gas selector v1" };
+    }
+  } else if (usesFastRhoTail(envelope.request)) {
     if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
       return { kind: "identity_conflict", reason: "Invalid FAST rho tail execution scope" };
     try {
@@ -404,8 +414,10 @@ async function submitTimedRemoteJob(
   if (submitted.kind === "check_failed" ||
       (submitted.kind === "operation_error" && !engineCalled &&
        submitted.error instanceof EngineError && (submitted.error.code === "fast_wake_preflight_expired" ||
+         submitted.error.code === "fast_gas_selector_preflight_expired" ||
          submitted.error.code === "fast_rho_tail_preflight_expired"))) {
     const reason = submitted.kind === "check_failed" ? submitted.error :
+      usesFastGasSelector(envelope.request) ? "FAST gas selector readiness expired" :
       usesFastRhoTail(envelope.request) ? "FAST rho tail readiness expired" : "FAST wake readiness expired";
     try {
       timing.enter("release");

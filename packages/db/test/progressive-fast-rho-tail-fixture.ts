@@ -14,7 +14,7 @@ import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture
 const { rollback, compose, bindNext, exerciseFastPilotReport } = pilotFixture;
 type RetainPilotArchive = Parameters<typeof exerciseFastPilotReport>[2];
 
-export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive) {
+export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector=false) {
   const {previewFastRhoTailPolicy,activateFastRhoTailPolicy,disableFastRhoTailPolicy} =
     await import("../src/progressive-fast-rho-tail-policy");
   const { OPENCFD_2606_NUMERICS2_ENGINE } = await import("../../engine-client/src/engine-identity");
@@ -51,6 +51,42 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
       claimProgressiveCfdBatch(tx,{owner:"rho-tail-pilot",leaseSeconds:120,maximumUnits:8,
         solverBudgetVersion:2,fastRhoTailVersion:version,remoteSolverId:solver,preferredWorkId:String(units[0].work_id)});
     expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(false);
+    if (selector) {
+      const {previewFastGasSelectorPolicy,activateFastGasSelectorPolicy} =
+        await import("../src/progressive-fast-rho-tail-policy");
+      const {wantsFastGasSelectorProbe} = await import("../src/progressive-fast-wake-probe");
+      const {pauseCampaign} = await import("../src/campaigns");
+      await expect(previewFastGasSelectorPolicy(db,scope)).rejects.toThrow("fresh exact");
+      await pauseCampaign(db,campaignId);
+      await expect(previewFastRhoTailPolicy(db,scope)).rejects.toThrow("fresh exact");
+      const both = await previewFastGasSelectorPolicy(db,scope);
+      expect(both.review.units.map(u=>u.speedMps)).toEqual([166,90]);
+      await expect(activateFastGasSelectorPolicy(db,{...scope,unitIds:[...scope.unitIds].reverse()},both.reviewSha256))
+        .rejects.toThrow("review changed");
+      const one = {...scope,unitIds:[scope.unitIds[0]]};
+      const {reviewSha256:digest,review} = await previewFastGasSelectorPolicy(db,one);
+      expect(review.recipe).toBe("openfoam-fast-gas-selector-v1");
+      expect(review.units[0].originalRecipeId).not.toBe(review.units[0].recipeId);
+      expect(await activateFastGasSelectorPolicy(db,one,digest)).toMatchObject({activated:true,enabled:true});
+      expect(await activateFastGasSelectorPolicy(db,one,digest)).toMatchObject({activated:false,enabled:true});
+      await expect(activateFastGasSelectorPolicy(db,scope,both.reviewSha256)).rejects.toThrow("different review");
+      expect(await wantsFastGasSelectorProbe(db,solverId,gateway)).toBe(false);
+      expect(await wantsFastGasSelectorProbe(db,solverId,{...gateway,fastGasSelectorGatewayVersion:1})).toBe(true);
+      expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(false);
+      await pilotFixture.verifyDedicatedFastWindow(db,one,digest,"gas",async next=>{
+        expect(next.scope.recipeId).toBe(review.units[0].recipeId);
+        for (const scenario of ["rejected","changed-selection","accepted-stock","accepted"] as const) {
+          await rollback(db,`selector ${scenario}`,async tx=>{
+            await exerciseFastPilotReport(tx,next,archive,scenario);
+          });
+        }
+      });
+      expect(await db.execute(sql`SELECT unit_id FROM progressive_fast_gas_selector_claims
+        WHERE unit_id=ANY(${sql.param(scope.unitIds)}::uuid[])`)).toEqual([{unit_id:one.unitIds[0]}]);
+      expect((await db.execute(sql`SELECT recipe FROM progressive_cfd_units WHERE id=${one.unitIds[0]}::uuid`))[0].recipe)
+        .toEqual(units[0].recipe);
+      return;
+    }
     const {review,reviewSha256} = await previewFastRhoTailPolicy(db,scope);
     expect(review.units.map(u=>u.speedMps)).toEqual([166,90]);
     await rollback(db,"default",async tx=>{

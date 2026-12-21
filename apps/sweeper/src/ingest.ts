@@ -166,6 +166,9 @@ async function assertIngestEvidenceScope(
   if (input.result.polars.some(polar => [...polar.points, ...(polar.attempts ?? [])]
     .some(point => Object.hasOwn(point, "fast_rho_tail_hold_guard"))))
     throw new Error("FAST rho tail hold guard requires the signed worker report");
+  if (input.result.polars.some(polar => [...polar.points, ...(polar.attempts ?? [])]
+    .some(point => Object.hasOwn(point, "fast_gas_selector_hold_guard"))))
+    throw new Error("FAST gas selector hold guard requires the signed worker report");
   // The compact pilot is registered-only. Worker ingestion above verifies
   // the exact report before staging. An ordinary local result has no such owner.
   if (input.result.polars.some(polar => [...polar.points, ...(polar.attempts ?? [])]

@@ -10,26 +10,27 @@ import {
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     solver: { type: "string" }, until: { type: "string" },
-    "wake-review-sha256": {type:"string"}, "rho-review-sha256": {type:"string"},
+    "wake-review-sha256": {type:"string"}, "rho-review-sha256": {type:"string"}, "gas-review-sha256": {type:"string"},
     "expect-sha256": { type: "string" }, window: { type: "string" }, policy: { type: "string" },
   } });
   const [action] = positionals;
   if (positionals.length !== 1 || !action || !["preview","enable","status","end"].includes(action) || !values.solver)
-    throw new Error("Usage: registered-short-work-only preview|enable|status|end --solver UUID (preview/enable: --until UTC; enable: --expect-sha256 SHA; end: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA])");
+    throw new Error("Usage: registered-short-work-only preview|enable|status|end --solver UUID (preview/enable: --until UTC; enable: --expect-sha256 SHA; end: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA] or --gas-review-sha256 SHA)");
   if ((action === "preview" || action === "enable") && (!values.until || !values.until.endsWith("Z")))
     throw new Error("An explicit absolute UTC expiry ending in Z is required");
-  const reviews = values["wake-review-sha256"]!==undefined || values["rho-review-sha256"]!==undefined
-    ? {wakeReviewSha256:values["wake-review-sha256"],rhoReviewSha256:values["rho-review-sha256"]} : undefined;
+  const reviews = values["wake-review-sha256"]!==undefined || values["rho-review-sha256"]!==undefined || values["gas-review-sha256"]!==undefined
+    ? {gasReviewSha256:values["gas-review-sha256"],wakeReviewSha256:values["wake-review-sha256"],rhoReviewSha256:values["rho-review-sha256"]} : undefined;
   if ((values.policy===REGISTERED_FAST_PILOT)!==Boolean(reviews) ||
+      (reviews?.gasReviewSha256 && (reviews.wakeReviewSha256 || reviews.rhoReviewSha256)) ||
       (reviews && Object.values(reviews).some(digest=>digest!==undefined && !/^[a-f0-9]{64}$/.test(digest))))
-    throw new Error("Dedicated FAST requires an exact wake or rho review hash or both");
+    throw new Error("Dedicated FAST requires exact wake and/or rho hashes or a separate gas selector review hash");
   if (values.policy !== undefined) {
     if (!["preview", "enable"].includes(action) || (values.policy !== REGISTERED_STEADY_MAINTENANCE
       && values.policy !== REGISTERED_FAST_PILOT && !isRegisteredShortWorkOnlyTargetedPolicy(values.policy)))
       throw new Error("An explicit supported policy is available only for preview/enable");
     if (values.window !== undefined || (action === "preview" && values["expect-sha256"] !== undefined))
       throw new Error("Explicit preview/enable cannot mix options from another action");
-    for (const option of ["policy", "solver", "until", "expect-sha256", "wake-review-sha256", "rho-review-sha256"]) {
+    for (const option of ["policy", "solver", "until", "expect-sha256", "wake-review-sha256", "rho-review-sha256", "gas-review-sha256"]) {
       const count = process.argv.slice(2).filter(arg => arg === `--${option}` || arg.startsWith(`--${option}=`)).length;
       if (count > 1) throw new Error("Explicit preview/enable requires unambiguous single options");
     }

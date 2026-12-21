@@ -6,7 +6,7 @@ import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import { assertRhoTailExecutionOwner, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
-import { usesFastRhoTail } from "../../engine-client/src/fast-rho-tail";
+import { usesFastRhoTail, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { assertProgressiveCheckpointExecutionOwner } from "./progressive-checkpoint-authority";
 import { FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import { assertRegisteredShortWorkOnlyDispatch } from "./registered-short-work-only";
@@ -257,10 +257,11 @@ export async function bindProgressiveRemoteDispatch(
       throw new Error(
         "Remote dispatch cannot replace the hub execution identity",
       );
-    if (usesFastRhoTail(envelope.request)) {
+    const selector = usesFastGasSelector(envelope.request);
+    if (selector || usesFastRhoTail(envelope.request)) {
       const { rhoTailWorkerReady } = await import("./progressive-fast-rho-tail-policy");
-      if (!await rhoTailWorkerReady(connection,input.solverId))
-        throw new RhoTailAuthorityError("Selected solver has no current rho tail readiness");
+      if (!await rhoTailWorkerReady(connection,input.solverId,selector ? "gas_selector" : "rho_tail"))
+        throw new RhoTailAuthorityError("Selected solver has no current FAST gas pilot readiness");
       await assertRhoTailExecutionOwner(connection, {
         request: envelope.request, scope: envelope.scope, remoteSolverId: input.solverId,
       });
@@ -345,6 +346,8 @@ export async function bindProgressiveRemoteDispatch(
         AND ${progressiveFastBindingSql(sql`${steady} AND unit.recipe#>>'{selection,solver}' = ${solverRequest?.flow_solver_family ?? null}`)}
         AND (${usesFastRhoTail(envelope.request)} OR NOT EXISTS (
           SELECT FROM progressive_fast_rho_tail_claims tail WHERE tail.attempt_token=attempt.token))
+        AND (${usesFastGasSelector(envelope.request)} OR NOT EXISTS (
+          SELECT FROM progressive_fast_gas_selector_claims selector WHERE selector.attempt_token=attempt.token))
         AND (${envelope.request.mesh?.mesher === FAST_WAKE_MESHER} OR NOT EXISTS (
           SELECT FROM progressive_fast_wake_claims wake WHERE wake.attempt_token=attempt.token))
         AND work.target_id = ${envelope.scope.targetId} AND work.state = 'pending'

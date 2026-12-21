@@ -81,7 +81,7 @@ import {
 } from "@aerodb/db";
 import { recordProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeRegisteredShortWorkOnly } from "@aerodb/db/registered-short-work-only";
-import { wantsFastRhoTailProbe, wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
+import { wantsFastGasSelectorProbe, wantsFastRhoTailProbe, wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
 import {
   canonicalRemoteHubBaseUrl,
   parseGasThermodynamicModel,
@@ -4647,6 +4647,9 @@ export async function importPolarPush(
   if (!progressive.size && (Object.hasOwn(jsonObject(snapshot.solver), "fastRhoTailVersion") ||
       payload.results.some(point => Object.hasOwn(point.evidencePayload ?? {}, "fast_rho_tail_hold_guard"))))
     throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence requires its original signed delivery");
+  if (!progressive.size && (Object.hasOwn(jsonObject(snapshot.solver), "fastGasSelectorVersion") ||
+      payload.results.some(point => Object.hasOwn(point.evidencePayload ?? {}, "fast_gas_selector_hold_guard"))))
+    throw new ProgressiveRemoteEvidenceConflict("FAST gas selector evidence requires its original signed delivery");
   if (!progressive.size && (isFastWakeMesher(jsonObject(snapshot.mesh).mesher) ||
       payload.results.some(point => Object.hasOwn(point.evidencePayload ?? {}, "fast_wake_hold_guard"))))
     throw new ProgressiveRemoteEvidenceConflict("FAST wake evidence requires its original signed delivery");
@@ -7799,6 +7802,8 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       reply.header("x-xfoilfoam-fast-wake-probe", "1");
     if (await wantsFastRhoTailProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
       reply.header("x-xfoilfoam-fast-rho-tail-probe", "1");
+    if (await wantsFastGasSelectorProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
+      reply.header("x-xfoilfoam-fast-gas-selector-probe", "1");
     return { ok: true, solver: remoteSolverStatusPayload(solver) };
   });
 

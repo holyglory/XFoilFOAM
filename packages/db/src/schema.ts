@@ -8480,6 +8480,38 @@ export const progressiveFastRhoTailClaims = pgTable("progressive_fast_rho_tail_c
   attemptToken: uuid("attempt_token").notNull().unique().references(() => progressiveCfdAttempts.token),
 });
 
+export const progressiveFastGasSelectorPolicies = pgTable("progressive_fast_gas_selector_policies", {
+  reviewSha256: text("review_sha256").primaryKey(),
+  generationId: uuid("generation_id").notNull().references(() => progressiveGenerations.id, { onDelete: "cascade" }),
+  planRevisionId: uuid("plan_revision_id").notNull().unique().references(() => simCampaignPlanRevisions.id, { onDelete: "cascade" }),
+  solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id),
+  review: jsonb("review").notNull(),
+  activatedAt: timestamp("activated_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, table => ({
+  generation: index("progressive_fast_gas_selector_generation_idx").on(table.generationId),
+}));
+
+export const progressiveFastGasSelectorDisables = pgTable("progressive_fast_gas_selector_disables", {
+  reviewSha256: text("review_sha256").primaryKey().references(() => progressiveFastGasSelectorPolicies.reviewSha256, { onDelete: "cascade" }),
+  disabledAt: timestamp("disabled_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+});
+
+export const progressiveFastGasSelectorGrants = pgTable("progressive_fast_gas_selector_grants", {
+  unitId: uuid("unit_id").primaryKey().references(() => progressiveCfdUnits.id, { onDelete: "cascade" }),
+  reviewSha256: text("review_sha256").notNull().references(() => progressiveFastGasSelectorPolicies.reviewSha256, { onDelete: "cascade" }),
+  position: integer("position").notNull(),
+  recipeId: text("recipe_id").notNull(),
+}, table => ({
+  slot: unique().on(table.reviewSha256, table.position),
+  review: index("progressive_fast_gas_selector_review_idx").on(table.reviewSha256),
+}));
+
+export const progressiveFastGasSelectorClaims = pgTable("progressive_fast_gas_selector_claims", {
+  unitId: uuid("unit_id").primaryKey().references(() => progressiveFastGasSelectorGrants.unitId, { onDelete: "cascade" }),
+  attemptToken: uuid("attempt_token").notNull().unique().references(() => progressiveCfdAttempts.token),
+});
+
 export const progressiveCfdRuntimeProgress = pgTable(
   "progressive_cfd_runtime_progress",
   {

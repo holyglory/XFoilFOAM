@@ -14,6 +14,7 @@ import type {
   EngineHealth,
   FastWakeWorkerReadiness,
   FastRhoTailWorkerReadiness,
+  FastGasSelectorWorkerReadiness,
   EngineIdentity,
   EngineMaintenanceDiskResponse,
   EngineMaintenanceJobsResponse,
@@ -40,7 +41,8 @@ import type {
   RenderFieldResponse,
 } from "./types";
 import { parseArchiveCleanCycleRecoveryProgress } from "./types";
-import { fastRhoTailGatewayReady, fastRhoTailWorkersReady, isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
+import { fastGasSelectorGatewayReady, fastGasSelectorWorkersReady, isFastGasSelectorRequestV1, usesFastGasSelector,
+  fastRhoTailGatewayReady, fastRhoTailWorkersReady, isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
 import { fastWakeGatewayReady, fastWakeWorkersReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import {
   LEGACY_OPENCFD_2406_ENGINE,
@@ -511,7 +513,12 @@ export class EngineClient {
     return fastRhoTailWorkersReady(proof) ? proof : null;
   }
 
-  private async pilotWorkers(name: "fast-wake" | "fast-rho-tail", opts?: EngineCallOptions) {
+  async fastGasSelectorWorkers(opts?: EngineCallOptions): Promise<FastGasSelectorWorkerReadiness | null> {
+    const proof = await this.pilotWorkers("fast-gas-selector", opts);
+    return fastGasSelectorWorkersReady(proof) ? proof : null;
+  }
+
+  private async pilotWorkers(name: "fast-wake" | "fast-rho-tail" | "fast-gas-selector", opts?: EngineCallOptions) {
     if (!this.controlPlaneToken) return null;
     return this.json<unknown>(
       `/capabilities/${name}-workers`, Math.min(opts?.timeoutMs ?? 5000, 5000), {
@@ -533,17 +540,26 @@ export class EngineClient {
     const pinned = structuredClone(request);
     if (!isFastWakeRequestV1(pinned) || usesFastRhoTail(pinned))
       throw new EngineError("Invalid FAST wake execution contract", undefined, "fast_wake_version_mismatch");
-    return this.preparePilotSubmission(pinned, false, opts);
+    return this.preparePilotSubmission(pinned, "wake", opts);
   }
 
   async prepareFastRhoTailSubmission(request: PolarRequest, opts?: EngineCallOptions) {
     const pinned = structuredClone(request);
     if (!isFastRhoTailRequestV1(pinned))
       throw new EngineError("Invalid FAST rho tail execution contract", undefined, "fast_rho_tail_version_mismatch");
-    return this.preparePilotSubmission(pinned, true, opts);
+    return this.preparePilotSubmission(pinned, "rho_tail", opts);
   }
 
-  private async preparePilotSubmission(pinned: PolarRequest, rho: boolean, opts?: EngineCallOptions) {
+  async prepareFastGasSelectorSubmission(request: PolarRequest, opts?: EngineCallOptions) {
+    const pinned = structuredClone(request);
+    if (!isFastGasSelectorRequestV1(pinned))
+      throw new EngineError("Invalid FAST gas selector execution contract", undefined, "fast_gas_selector_version_mismatch");
+    return this.preparePilotSubmission(pinned, "gas_selector", opts);
+  }
+
+  private async preparePilotSubmission(
+    pinned: PolarRequest, pilot: "wake" | "rho_tail" | "gas_selector", opts?: EngineCallOptions,
+  ) {
     const probe = {
       expectedEngine: pinned.expected_engine,
       timeoutMs: Math.min(opts?.timeoutMs ?? 5000, 5000),
@@ -552,17 +568,20 @@ export class EngineClient {
     const [health, inventory, workers] = await Promise.all([
       this.healthDetails(probe),
       this.capabilities(probe),
-      rho ? this.fastRhoTailWorkers(probe) : this.fastWakeWorkers(probe),
+      pilot === "gas_selector" ? this.fastGasSelectorWorkers(probe) :
+        pilot === "rho_tail" ? this.fastRhoTailWorkers(probe) : this.fastWakeWorkers(probe),
     ]);
-    if (rho && (!fastRhoTailGatewayReady(health, inventory) || !fastRhoTailWorkersReady(workers)))
+    if (pilot === "gas_selector" && (!fastGasSelectorGatewayReady(health, inventory) || !fastGasSelectorWorkersReady(workers)))
+      throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v1", undefined, "fast_gas_selector_version_mismatch");
+    if (pilot === "rho_tail" && (!fastRhoTailGatewayReady(health, inventory) || !fastRhoTailWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST rho tail v1", undefined, "fast_rho_tail_version_mismatch");
-    if (!rho && (!fastWakeGatewayReady(health, inventory) || !fastWakeWorkersReady(workers)))
+    if (pilot === "wake" && (!fastWakeGatewayReady(health, inventory) || !fastWakeWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST wake v1", undefined, "fast_wake_version_mismatch");
     let used = false;
     return () => {
       if (used || performance.now() - checkedAt >= 60_000)
-        throw new EngineError(rho ? "FAST rho tail readiness expired" : "FAST wake readiness expired",
-          undefined, rho ? "fast_rho_tail_preflight_expired" : "fast_wake_preflight_expired");
+        throw new EngineError(`FAST ${pilot.replace("_", " ")} readiness expired`,
+          undefined, `fast_${pilot}_preflight_expired`);
       used = true;
       return this.postPolar(pinned, opts);
     };
@@ -572,6 +591,12 @@ export class EngineClient {
     request: PolarRequest,
     opts?: EngineCallOptions,
   ): Promise<JobStatus> {
+    // A PolarRequest alone cannot prove stage, campaign, grant or paused
+    // window. Only the registered progressive worker may spend a selector
+    // preflight after the hub authorized that exact assignment.
+    if (usesFastGasSelector(request))
+      throw new EngineError("FAST gas selector requires the registered start authorization", undefined,
+        "fast_gas_selector_version_mismatch");
     if (usesFastRhoTail(request))
       return (await this.prepareFastRhoTailSubmission(request, opts))();
     if (usesFastWake(request))

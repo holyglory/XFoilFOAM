@@ -72,6 +72,7 @@ export function buildPolarRequest(opts: {
   setup: SimulationSetupSnapshot;
   /** Only the reviewed progressive composer can use a pilot execution snapshot. */
   fastRhoTailVersion?: 1;
+  fastGasSelectorVersion?: 1;
   aoaList: number[];
   wave: number;
   /** URANS fidelity tier for wave-2 requests. Default 'precalc'. Ignored on
@@ -104,7 +105,12 @@ export function buildPolarRequest(opts: {
     engineIdentity,
   } = opts;
   const solverFamily = setup.solver.flowSolverFamily;
+  const selector = setup.solver.fastGasSelectorVersion;
   const tail = setup.solver.fastRhoTailVersion;
+  if (selector !== opts.fastGasSelectorVersion || (selector !== undefined &&
+      (selector !== 1 || tail !== undefined || wave !== 1 || solverFamily !== "rhoSimpleFoam" ||
+       setup.solver.nIterations !== 2300 || aoaList.length !== 1 || speeds !== undefined)))
+    throw new Error("FAST gas selector snapshot requires its exact single-angle progressive assignment");
   if (tail !== opts.fastRhoTailVersion || (tail !== undefined &&
       (tail !== 1 || wave !== 1 || solverFamily !== "rhoSimpleFoam" ||
        setup.solver.nIterations !== 2300 || aoaList.length !== 1 || speeds !== undefined)))
@@ -202,6 +208,7 @@ export function buildPolarRequest(opts: {
       : {}),
     solver: {
       ...(tail === 1 ? { fast_rho_tail_version: tail } : {}),
+      ...(selector === 1 ? { fast_gas_selector_version: selector } : {}),
       ...(solverFamily
         ? { flow_solver_family: solverFamily }
         : {}),

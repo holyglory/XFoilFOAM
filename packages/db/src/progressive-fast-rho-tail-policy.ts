@@ -5,8 +5,9 @@ import { analysisContentHash } from "./analysis-target";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { fastPassAllowsUnitSql, fastPassFrontierSql } from "./progressive-fast-pass-admission";
 import {
-  FAST_RHO_TAIL_RECIPE, RHO_TAIL_LIMIT, reviewedRhoAir, RhoTailAuthorityError,
+  closedFastGasTipSql, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, reviewedRhoAir, RhoTailAuthorityError,
 } from "./progressive-fast-rho-tail";
+import { closedFastGasGeometry } from "../../engine-client/src/fast-rho-tail";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import { diagnosticPhysicalTarget } from "./progressive-targeted-diagnostic-source";
 import {
@@ -24,6 +25,8 @@ export interface FastRhoTailScope {
   unitIds: readonly string[];
   expiresAt: string;
 }
+
+export type FastGasSelectorScope = FastRhoTailScope;
 
 function requireTail(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new RhoTailAuthorityError(`FAST rho tail: ${reason}`);
@@ -50,12 +53,14 @@ async function lockScope(db: DB, scope: FastRhoTailScope) {
 
 // Unattempted means no attempt at all, including a no-start. Only the exact
 // clean nominations at the current pass can be reviewed or claimed.
-async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: boolean) {
+async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: boolean, kind: RhoPilotKind) {
+  const pilot = rhoPilot(kind);
   const [row] = await db.execute<DiagnosticRow>(sql`
     WITH ${fastPassFrontierSql(scope.epochId)}
     SELECT to_jsonb(unit) AS unit, work.target_id, generation.scope_signature,
       target.physical, target.mach, sealed.revision_id, sealed.recipes->'fast' AS original,
       revision.snapshot, page.credited, page.required, pass.quota
+      ${pilot.selector ? sql`,airfoil.points AS source_points` : sql``}
     FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
     JOIN progressive_generations generation ON generation.id=work.generation_id
     JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
@@ -84,7 +89,11 @@ async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: bo
       AND unit.lease_owner IS NULL AND unit.lease_until IS NULL AND ${fastPassAllowsUnitSql()}
       AND ${scope.expiresAt}::timestamptz>clock_timestamp()
       AND ${scope.expiresAt}::timestamptz<=clock_timestamp()+interval '24 hours'
-      AND polar_geometry_requires_preservation(target.physical->'geometry')
+      AND ${pilot.selector ? sql`campaign.status='paused' AND generation.status='active'
+        AND ${closedFastGasTipSql(sql`target.physical->'geometry'`)}
+        AND NOT polar_geometry_requires_preservation(target.physical->'geometry')
+        AND NOT EXISTS (SELECT FROM progressive_fast_rho_tail_grants conflict WHERE conflict.unit_id=unit.id)`
+        : sql`polar_geometry_requires_preservation(target.physical->'geometry')`}
       AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.unit_id=unit.id)
       AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans r WHERE r.unit_id=unit.id)
       AND NOT EXISTS (SELECT FROM progressive_publication_recoveries r WHERE r.unit_id=unit.id)
@@ -100,6 +109,12 @@ async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: bo
     ${lock ? sql`FOR UPDATE OF generation,work,unit,page FOR SHARE OF sealed,revision,target,membership,airfoil` : sql``}`);
   requireTail(row, "requires a fresh exact low FAST nomination, active registration and current scope");
   const { unit, physical, snapshot } = row;
+  if (pilot.selector) {
+    requireTail(closedFastGasGeometry(physical.geometry) && Array.isArray(row.source_points) &&
+      same(row.source_points.map(point => [point.x, point.y]), physical.geometry) &&
+      !Object.hasOwn(snapshot.solver, "fastRhoTailVersion") && !Object.hasOwn(snapshot.solver, "fastGasSelectorVersion"),
+    "selector requires the exact original closed geometry and ordinary source setup");
+  }
   const { recipe } = unit;
   const { solver, mesh } = recipe;
   const { flow } = physical;
@@ -121,7 +136,7 @@ async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: bo
     mesh.mesher==="blockmesh-cgrid" && mesh.nSurface===84 && mesh.nRadial===52 && mesh.nWake===40 &&
     [1,40].includes(mesh.targetYPlus) && mesh.spanChords===0.1 && mesh.farfieldRadiusChords===15 && mesh.wakeLengthChords===12,
   "requires the original unmodified FAST rhoSimpleFoam selection, mesh and controls");
-  const variant = { ...recipe, recipe_id: FAST_RHO_TAIL_RECIPE, solver: { ...solver,nIterations:2300 } };
+  const variant = { ...recipe, recipe_id: pilot.recipe, solver: { ...solver,nIterations:2300 } };
   const id = (values: unknown) => analysisContentHash({ sourceRevisionId: row.revision_id, recipe: values });
   const recipeId = id(variant);
   const [free] = await db.execute(sql`
@@ -147,76 +162,90 @@ async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: bo
 type Receipt = Awaited<ReturnType<typeof inspect>>["receipt"];
 type Review = { recipe: string; scope: FastRhoTailScope; units: Receipt[] };
 
-async function prepare(db: DB,scope: FastRhoTailScope,lock: boolean) {
+async function prepare(db: DB,scope: FastRhoTailScope,lock: boolean,kind: RhoPilotKind) {
   const units: Receipt[] = [];
-  for (const id of scope.unitIds) units.push((await inspect(db,scope,id,lock)).receipt);
-  const review = { recipe:FAST_RHO_TAIL_RECIPE,scope,units };
+  for (const id of scope.unitIds) units.push((await inspect(db,scope,id,lock,kind)).receipt);
+  const review = { recipe:rhoPilot(kind).recipe,scope,units };
   return { review, reviewSha256:analysisContentHash(review) };
 }
 
-async function current(db: DB,scope: FastRhoTailScope,digest: string) {
+async function current(db: DB,scope: FastRhoTailScope,digest: string,kind: RhoPilotKind) {
+  const pilot = rhoPilot(kind);
   requireTail(typeof digest==="string" && TARGETED_DIAGNOSTIC_SHA.test(digest),"review digest required");
   const [row] = await db.execute(sql`
     SELECT policy.review,policy.review_sha256,policy.expires_at>clock_timestamp() AND closed.review_sha256 IS NULL AS enabled
-    FROM progressive_fast_rho_tail_policies policy LEFT JOIN progressive_fast_rho_tail_disables closed USING(review_sha256)
+    FROM ${pilot.policies} policy LEFT JOIN ${pilot.disables} closed USING(review_sha256)
     WHERE policy.plan_revision_id=${scope.planRevisionId}::uuid`);
   if (!row) return null;
   const review = row.review as unknown as Review;
   requireTail(row.review_sha256===digest && analysisContentHash(review)===digest &&
-    review.recipe===FAST_RHO_TAIL_RECIPE && same(review.scope,scope),"different review already owns this plan");
+    review.recipe===pilot.recipe && same(review.scope,scope),"different review already owns this plan");
   return { review, reviewSha256:digest, activated:false, enabled:row.enabled===true };
 }
 
-export async function previewFastRhoTailPolicy(db: DB,input: FastRhoTailScope) {
+async function preview(kind: RhoPilotKind,db: DB,input: FastRhoTailScope) {
   const scope = validate(input);
-  return targetedDiagnosticTransaction(db,tx => prepare(tx,scope,false));
+  return targetedDiagnosticTransaction(db,tx => prepare(tx,scope,false,kind));
 }
 
-export async function activateFastRhoTailPolicy(db: DB,input: FastRhoTailScope,digest: string) {
+async function activate(kind: RhoPilotKind,db: DB,input: FastRhoTailScope,digest: string) {
+  const pilot = rhoPilot(kind);
   const scope = validate(input);
   return targetedDiagnosticTransaction(db,async tx => {
     await lockScope(tx,scope);
-    const replay = await current(tx,scope,digest);
+    const replay = await current(tx,scope,digest,kind);
     if (replay) return replay;
-    const {review,reviewSha256} = await prepare(tx,scope,true);
+    const {review,reviewSha256} = await prepare(tx,scope,true,kind);
     requireTail(digest===reviewSha256,"source, stage or review changed");
-    await tx.execute(sql`INSERT INTO progressive_fast_rho_tail_policies
+    await tx.execute(sql`INSERT INTO ${pilot.policies}
       (review_sha256,generation_id,plan_revision_id,solver_id,review,expires_at)
       VALUES (${digest},${scope.generationId}::uuid,${scope.planRevisionId}::uuid,${scope.solverId}::uuid,
         ${JSON.stringify(review)}::jsonb,${scope.expiresAt}::timestamptz)`);
     for (const [position,unit] of review.units.entries()) await tx.execute(sql`
-      INSERT INTO progressive_fast_rho_tail_grants(unit_id,review_sha256,position,recipe_id)
+      INSERT INTO ${pilot.grants}(unit_id,review_sha256,position,recipe_id)
       VALUES (${unit.unitId}::uuid,${digest},${position},${unit.recipeId})`);
     await tx.execute(sql`SELECT pg_notify('progressive_work_changed','')`);
     return { review, reviewSha256, activated:true, enabled:true };
   });
 }
 
-export async function disableFastRhoTailPolicy(db: DB,input: FastRhoTailScope,digest: string) {
+async function disable(kind: RhoPilotKind,db: DB,input: FastRhoTailScope,digest: string) {
+  const pilot = rhoPilot(kind);
   const scope = validate(input);
   return targetedDiagnosticTransaction(db,async tx => {
     // Disable remains possible after plan/epoch replacement or expiry.
     await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${scope.campaignId}::uuid FOR UPDATE`);
-    requireTail(await current(tx,scope,digest),"no matching activation");
-    const rows = await tx.execute(sql`INSERT INTO progressive_fast_rho_tail_disables(review_sha256)
+    requireTail(await current(tx,scope,digest,kind),"no matching activation");
+    const rows = await tx.execute(sql`INSERT INTO ${pilot.disables}(review_sha256)
       VALUES (${digest}) ON CONFLICT DO NOTHING RETURNING review_sha256`);
     if (rows.length) await tx.execute(sql`SELECT pg_notify('progressive_work_changed','')`);
     return {reviewSha256:digest,disabled:rows.length===1,enabled:false};
   });
 }
 
+// Separate public entry points keep operator scopes independent. The digest
+// includes the versioned recipe, so a replay cannot cross families.
+export const previewFastRhoTailPolicy = preview.bind(null, "rho_tail");
+export const activateFastRhoTailPolicy = activate.bind(null, "rho_tail");
+export const disableFastRhoTailPolicy = disable.bind(null, "rho_tail");
+export const previewFastGasSelectorPolicy = preview.bind(null, "gas_selector");
+export const activateFastGasSelectorPolicy = activate.bind(null, "gas_selector");
+export const disableFastGasSelectorPolicy = disable.bind(null, "gas_selector");
+
 // Also used by direct DB claimers. An input field alone can never attest the
 // selected solver, nor can a gateway-only or expired heartbeat spend a grant.
-export async function rhoTailWorkerReady(db: DB,solverId: string) {
+export async function rhoTailWorkerReady(db: DB,solverId: string,kind: RhoPilotKind = "rho_tail") {
   const [worker] = await db.execute(sql`
     SELECT metadata, clock_timestamp() AS checked_at FROM registered_remote_solvers
     WHERE id=${solverId}::uuid AND revoked_at IS NULL AND auth_token_hash IS NOT NULL AND credential_version>0
       AND last_heartbeat_at>clock_timestamp()-interval '2 minutes'`);
   return !!worker && observedProgressiveRemoteCapabilities(worker.metadata,
-    new Date(worker.checked_at as string | Date))?.fastRhoTailVersion===1;
+    new Date(worker.checked_at as string | Date))?.[rhoPilot(kind).capability]===1;
 }
 
-export async function tryRhoTailGrant(db: DB,solverId: string,read: (tx: DB)=>Promise<DiagnosticRow|undefined>) {
+export async function tryRhoTailGrant(db: DB,solverId: string,read: (tx: DB)=>Promise<DiagnosticRow|undefined>,
+                                      kind: RhoPilotKind = "rho_tail") {
+  const pilot = rhoPilot(kind);
   try {
     return await db.transaction(async transaction => {
       const tx = transaction as unknown as DB;
@@ -227,22 +256,22 @@ export async function tryRhoTailGrant(db: DB,solverId: string,read: (tx: DB)=>Pr
         selected.attempts===0 && selected.remaining_active_seconds===900,"competing authority");
       const [row] = await tx.execute(sql`
         SELECT policy.review,policy.review_sha256,permit.position,permit.recipe_id
-        FROM progressive_fast_rho_tail_grants permit JOIN progressive_fast_rho_tail_policies policy USING(review_sha256)
+        FROM ${pilot.grants} permit JOIN ${pilot.policies} policy USING(review_sha256)
         WHERE permit.unit_id=${selected.id}::uuid AND policy.solver_id=${solverId}::uuid
           AND policy.expires_at>clock_timestamp() AND NOT EXISTS (
-            SELECT FROM progressive_fast_rho_tail_disables closed WHERE closed.review_sha256=permit.review_sha256)
-          AND NOT EXISTS (SELECT FROM progressive_fast_rho_tail_claims spent WHERE spent.unit_id=permit.unit_id)
+            SELECT FROM ${pilot.disables} closed WHERE closed.review_sha256=permit.review_sha256)
+          AND NOT EXISTS (SELECT FROM ${pilot.claims} spent WHERE spent.unit_id=permit.unit_id)
         FOR SHARE OF permit,policy`);
       requireTail(row,"missing or closed review");
       const review = row.review as unknown as Review;
       const receipt = review.units[Number(row.position)];
       requireTail(receipt?.unitId===selected.id && receipt.recipeId===row.recipe_id &&
-        review.scope.solverId===solverId && review.recipe===FAST_RHO_TAIL_RECIPE &&
+        review.scope.solverId===solverId && review.recipe===pilot.recipe &&
         analysisContentHash(review)===row.review_sha256,"changed review identity");
-      const checked = await inspect(tx,review.scope,receipt.unitId,true);
-      requireTail(same(receipt,checked.receipt) && await rhoTailWorkerReady(tx,solverId),
+      const checked = await inspect(tx,review.scope,receipt.unitId,true,kind);
+      requireTail(same(receipt,checked.receipt) && await rhoTailWorkerReady(tx,solverId,kind),
         "review, owner or serving worker changed");
-      return { ...selected,recipe:checked.variant,rho_tail:true };
+      return { ...selected,recipe:checked.variant,rhoPilot:kind };
     });
   } catch (error) {
     if (error instanceof RhoTailAuthorityError) return null;

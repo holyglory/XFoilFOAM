@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { sql, type SQL } from "drizzle-orm";
 import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import type { DB } from "./client";
@@ -80,7 +81,8 @@ export async function previewRegisteredShortWorkOnly(
   if (selectedPolicy === REGISTERED_FAST_PILOT) {
     const binding = reviews && await fastPilotBinding(db,solverId,until,reviews);
     if (!binding || (binding.plan.wakeReviewSha256 && binding.fastWakeVersion!==1) ||
-        (binding.plan.rhoReviewSha256 && binding.fastRhoTailVersion!==1))
+        (binding.plan.rhoReviewSha256 && binding.fastRhoTailVersion!==1) ||
+        (binding.plan.gasReviewSha256 && binding.fastGasSelectorVersion!==1))
       throw new Error("Dedicated FAST requires matching active reviews, a paused campaign and a current capable worker");
     const prior = await registeredShortWorkOnlyStatus(db,solverId);
     if (prior?.current || prior?.pilot_hold || !await fastPilotDrained(db,solverId))
@@ -166,7 +168,8 @@ export async function enableRegisteredShortWorkOnly(
     if (selectedPolicy===REGISTERED_FAST_PILOT && replay) {
       const prior = replay.plan as FastPilotBinding["plan"];
       if (!reviews || prior.wakeReviewSha256!==(reviews.wakeReviewSha256 ?? null) ||
-          prior.rhoReviewSha256!==(reviews.rhoReviewSha256 ?? null) || analysisContentHash(prior)!==digest ||
+          prior.rhoReviewSha256!==(reviews.rhoReviewSha256 ?? null) ||
+          (prior.gasReviewSha256 ?? null)!==(reviews.gasReviewSha256 ?? null) || analysisContentHash(prior)!==digest ||
           prior.expiresAt!==until.toISOString() || prior.solverId!==solverId)
         throw new Error("Dedicated FAST preview changed");
     }
@@ -386,7 +389,7 @@ export async function assertRegisteredShortWorkOnlyDispatch(
       throw new RegisteredShortWorkOnlyWait("Only an exact dedicated FAST grant can start on this solver");
     return Date.parse(active.pilot.plan.expiresAt);
   }
-  if (pilotWindowId!==undefined) throw new RegisteredShortWorkOnlyWait("Dedicated FAST window is no longer open");
+  if (pilotWindowId!==undefined || usesFastGasSelector(envelope.request)) throw new RegisteredShortWorkOnlyWait("Dedicated FAST window is no longer open");
   if (steadyMaintenanceWindowId !== undefined && (active?.id !== steadyMaintenanceWindowId || active.plan.version !== 2))
     throw new RegisteredShortWorkOnlyWait("Steady maintenance changed before assignment");
   if (!active) return;

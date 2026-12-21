@@ -197,7 +197,8 @@ async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteRep
         url: `/api/sync/v1/progressive-executions/${envelope.scope.executionId}/reports`,
         headers: { "x-xfoilfoam-solver-token": token }, payload: { promiseId: envelope.promiseId, report: refused } });
       expect(response.statusCode, response.body).toBe(409);
-      expect(response.json().error).toMatch(envelope.request.solver?.fast_rho_tail_version === 1
+      expect(response.json().error).toMatch(envelope.request.solver?.fast_gas_selector_version === 1
+        ? /FAST gas selector hold guard/ : envelope.request.solver?.fast_rho_tail_version === 1
         ? /FAST rho tail hold guard/ : /FAST wake hold guard/);
       expect(await db.execute(sql`SELECT 1 FROM progressive_remote_reports
         WHERE sim_job_id=${envelope.scope.executionId}::uuid`)).toEqual([]);
@@ -324,7 +325,7 @@ async function claim(db: DB, envelope: Envelope, recoveryOnly = false, registere
 type RetainWakeArchive = (db: DB, delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string },
   fixture: { manifest: Buffer; evidenceBase: string }) => Promise<void>;
 
-function pilotArchive(slug: string, rho: boolean, end: number) {
+function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock" | "segmented") {
   const file = (path: string, role: string, bytes: string) => ({
     path, role, byteSize: Buffer.byteLength(bytes), sha256: createHash("sha256").update(bytes).digest("hex"),
   });
@@ -337,18 +338,22 @@ function pilotArchive(slug: string, rho: boolean, end: number) {
   const final = coefficients(end - 200, end);
   const files = [log, initial, final];
   if (rho) files.push(file("openfoam/constant/numericalExecution.json", "dictionary",
-    JSON.stringify({ fast_rho_tail: { version: 1, maximum_iterations: end } })));
+    JSON.stringify({ [selected ? "fast_gas_selector" : "fast_rho_tail"]: { version: 1, maximum_iterations: end } })));
+  const selection = selected && file("openfoam/fast_gas_selector/selection.json","quality_evidence",
+    JSON.stringify({ version:1, selected }));
+  if (selection) files.push(selection);
   const manifest = Buffer.from(JSON.stringify({ files }));
   const evidenceBase = "a0/evidence";
   const artifacts = [file("evidence_manifest.json", "manifest", manifest.toString()), ...files]
-    .map(entry => ({ kind: entry.role, role: entry.role === "manifest" ? "evidence" : entry.role, path: `${evidenceBase}/${entry.path}`,
-      mime_type: entry.role === "manifest" ? "application/json" : "text/plain",
+    .map(entry => ({ kind: entry.role==="quality_evidence" ? "field_data" : entry.role, role: entry.role === "manifest" ? "evidence" : entry.role, path: `${evidenceBase}/${entry.path}`,
+      mime_type: entry.role === "manifest" || entry.role === "quality_evidence" ? "application/json" : "text/plain",
       sha256: entry.sha256, byte_size: entry.byteSize }));
-  return { manifest, evidenceBase, artifacts, log, initial, final };
+  return { manifest, evidenceBase, artifacts, log, initial, final, selection };
 }
 
 async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: RetainWakeArchive,
-  scenario: "rejected" | "changed-log" | "accepted") {
+  scenario: "rejected" | "changed-log" | "changed-selection" | "accepted-stock" | "accepted") {
+  const mismatch = scenario === "changed-log" || scenario === "changed-selection";
   const hold = scenario !== "rejected";
   const { solverId,promiseId,scope:{ executionId,units:[unit] } } = envelope;
   const result = progressiveRemoteEvidenceResult(envelope);
@@ -357,15 +362,17 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   const polar = result.polars[0];
   polar.reynolds = polar.speed*polar.chord/envelope.request.fluid!.kinematic_viscosity!;
   const point = polar.attempts![0];
-  const rho = envelope.request.solver?.fast_rho_tail_version === 1;
-  const guard = rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
-  const guardError = rho ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
+  const gas = envelope.request.solver?.fast_gas_selector_version === 1;
+  const rho = gas || envelope.request.solver?.fast_rho_tail_version === 1;
+  const selected = scenario === "accepted-stock" ? "stock" : "segmented";
+  const guard = gas ? "fast_gas_selector_hold_guard" : rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
+  const guardError = gas ? /FAST gas selector hold guard/ : rho ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
   const end = rho ? 2300 : 1000;
   if (rho) {
     point.case_slug = "c0p05_u166";
     point.solver_budget = { version: 1, scope: "physical_case_v1", limit_seconds: 900, exhausted: false };
   }
-  const fixture = pilotArchive(point.case_slug!,rho,end);
+  const fixture = pilotArchive(point.case_slug!,rho,end,gas ? selected : undefined);
   Object.assign(point,{ fidelity:"rans",method_key:"openfoam.rans",converged:hold,stalled:!hold,error:null,cm:0,frame_track:null,
     steady_history:null,quality_warnings:[],iterations:end, failure_disposition:hold ? "none" : "hard_solver",
     evidence_artifacts:fixture.artifacts });
@@ -378,14 +385,17 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       start_iteration:end-199,end_iteration:end,relative_tolerance:0.0025,absolute_floor:0.001,certified:true,
       cl:channel(point.cl!),cd:channel(point.cd!),cm:channel(point.cm!),
     };
-    point[guard] = {
+    const counters = {
       version:1,start_iteration:end-199,end_iteration:end,sample_count:200,
       k_bound_iterations:0,omega_bound_iterations:0,pressure_limited_iterations:0,
       log_sha256:fixture.log.sha256,coefficient_sha256:fixture.final.sha256,
-    };
+    } as const;
+    if (gas) point.fast_gas_selector_hold_guard = {...counters,selected,selection_sha256:fixture.selection!.sha256};
+    else if (rho) point.fast_rho_tail_hold_guard = counters;
+    else point.fast_wake_hold_guard = counters;
   } else {
     point.rans_hold_certificate = null;
-    point.quality_warnings = [rho ? "FAST rho tail guard v1 rejected: initialization_fallback"
+    point.quality_warnings = [gas ? "FAST gas selector refused" : rho ? "FAST rho tail guard v1 rejected: initialization_fallback"
       : "FAST wake hold guard v1 rejected: limited k=1 omega=0 pressure=0"];
   }
   polar.points = [point];
@@ -400,7 +410,9 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       fence:"terminal_result",ownership_basis:"recorded_execution_namespace" },
   };
   let refused: ProgressiveRemoteReport | undefined;
-  if (scenario === "changed-log") {
+  if (scenario === "changed-selection") {
+    point.fast_gas_selector_hold_guard!.selection_sha256 = fixture.artifacts.at(-1)!.sha256 = "b".repeat(64);
+  } else if (scenario === "changed-log") {
     // Both signed fields agree. Only the actual verified archive disagrees.
     point[guard]!.log_sha256 = fixture.artifacts[1].sha256 = "b".repeat(64);
   } else if (hold) {
@@ -413,6 +425,8 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     expect(() => progressiveRemotePointProjection({ ...source, report: refused!, envelope })).toThrow(guardError);
     const proof = point[guard]!;
     const invalid = [
+      ...(gas ? [{ selected:"fallback" }, { selected:null }, { selection_sha256:"b".repeat(64) },
+        { selection_sha256:fixture.selection!.sha256.toUpperCase() }] : []),
       { version: 2 }, { k_bound_iterations: 1 }, { omega_bound_iterations: 1 }, { pressure_limited_iterations: 1 },
       { sample_count: 199 }, { sample_count: "200" }, { start_iteration: 802, end_iteration: 1001 },
       { end_iteration: 1000.5 }, { end_iteration: Number.MAX_SAFE_INTEGER + 1 }, { extra: false },
@@ -429,6 +443,12 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       { evidence_artifacts: fixture.artifacts.slice(1) }, { evidence_artifacts: fixture.artifacts.slice(0, -1) },
       ...(rho ? [{ solver_active_seconds: 900 }, { solver_budget: null },
         { evidence_artifacts: fixture.artifacts.filter(a => a.role !== "force_coefficients") }] : []),
+      ...(gas ? [
+        { evidence_artifacts:fixture.artifacts.filter(a=>a.role!=="dictionary") },
+        { evidence_artifacts:[...fixture.artifacts,fixture.artifacts.at(-1)] },
+        { evidence_artifacts:fixture.artifacts.map(a=>a.role==="quality_evidence" ? {...a,kind:"dictionary"} : a) },
+        { evidence_artifacts:fixture.artifacts.map(a=>a.role==="quality_evidence" ? {...a,role:"field_data"} : a) },
+      ] : []),
       { evidence_artifacts: [...fixture.artifacts, fixture.artifacts[1]] }]) {
       const altered = structuredClone(report);
       Object.assign(altered.result!.polars[0].points[0], change);
@@ -437,6 +457,17 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     const ordinary = { ...envelope.request, mesh: { ...envelope.request.mesh!, mesher: "blockmesh-cgrid" },
       solver: { ...envelope.request.solver }, urans_mesh: undefined, urans_precalc_mesh: undefined };
     delete ordinary.solver.fast_rho_tail_version;
+    delete ordinary.solver.fast_gas_selector_version;
+    if (gas) {
+      const altered = JSON.parse(JSON.stringify(report));
+      altered.result.polars[0].attempts[0].fast_gas_selector_hold_guard.selected = selected==="stock" ? "segmented" : "stock";
+      expect(() => validateProgressiveRemoteReport(altered,envelope)).toThrow(guardError);
+    }
+    if (gas) for (const key of ["fast_rho_tail_hold_guard","fast_wake_hold_guard"]) {
+      const altered = structuredClone(report);
+      Object.assign(altered.result!.polars[0].attempts![0],{[key]:null});
+      expect(() => validateProgressiveRemoteReport(altered,envelope)).toThrow(/outside/);
+    }
     expect(() => assertFastPilotPoint(ordinary, envelope.scope, point, 3)).toThrow(/outside/);
     expect(() => assertFastPilotPoint(ordinary, envelope.scope, source.point, 3)).not.toThrow();
     expect(() => assertFastPilotPoint(envelope.request, { ...envelope.scope, stage: 3 }, point, 3)).toThrow(guardError);
@@ -475,7 +506,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     const classify = () => classifyRetainedProgressiveEvidence(db,{ jobIds:[executionId] });
     expect(await classify()).toBe(0);
     const registration = archive(db,{ ...delivery,resultAttemptId:receipt.resultAttemptId }, fixture);
-    if (scenario === "changed-log") await expect(registration).rejects.toThrow("differs from the verified archive members");
+    if (mismatch) await expect(registration).rejects.toThrow("differs from the verified archive members");
     else await registration;
     const [bound] = await db.execute(sql`
       SELECT upload.id, archive.id AS archive_id FROM sync_brokered_evidence_uploads upload
@@ -483,7 +514,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
         AND archive.result_attempt_id=upload.canonical_result_attempt_id AND archive.state='current'
       WHERE upload.canonical_result_attempt_id=${receipt.resultAttemptId}::uuid AND upload.state='bound'`);
     const replay = readProgressiveEvidenceCustodyReceipt(db, structuredClone(delivery), String(bound.id));
-    if (scenario === "changed-log") await expect(replay).rejects.toThrow("differs from the verified archive members");
+    if (mismatch) await expect(replay).rejects.toThrow("differs from the verified archive members");
     else {
       expect(await replay).toMatchObject({
         source:delivery, canonical:{ archiveId:bound.archive_id,resultAttemptId:receipt.resultAttemptId },
@@ -492,13 +523,13 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       await expect(readProgressiveEvidenceCustodyReceipt(db, delivery, randomUUID()))
         .rejects.toThrow("requires a complete registered archive");
     }
-    expect(await classify()).toBe(scenario === "accepted" ? 1 : 0);
+    expect(await classify()).toBe(hold && !mismatch ? 1 : 0);
     expect(await db.execute(sql`
       SELECT classification.state FROM result_classifications classification
       WHERE classification.result_attempt_id=${receipt.resultAttemptId}::uuid AND classification.state='accepted'
-    `)).toEqual(scenario === "accepted" ? [{ state:"accepted" }] : []);
+    `)).toEqual(hold && !mismatch ? [{ state:"accepted" }] : []);
   });
-  if (scenario === "changed-log") {
+  if (mismatch) {
     await expect(settleProgressiveRemoteJob(db,executionId)).rejects.toThrow("differs from the verified archive members");
     expect(await db.execute(sql`SELECT raw.id FROM result_attempts raw JOIN results cell
       ON cell.current_result_attempt_id=raw.id WHERE raw.sim_job_id=${executionId}::uuid`)).toEqual([]);
@@ -540,7 +571,13 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   expect(await credit(sql`r.evidence_payload-${guard}::text`)).toBe(false);
   expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'k_bound_iterations'],'1')`)).toBe(false);
   if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,
-    '{fast_rho_tail_hold_guard,pressure_limited_iterations}','1')`)).toBe(false);
+    ARRAY[${guard}::text,'pressure_limited_iterations'],'1')`)).toBe(false);
+  if (gas) {
+    expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selected}',to_jsonb('other'::text))`))
+      .toBe(false);
+    expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selection_sha256}',
+      to_jsonb(repeat('1',64))),'{evidence_artifacts,-1,sha256}',to_jsonb(repeat('1',64)))`)).toBe(false);
+  }
   expect(await credit(sql`jsonb_set(r.evidence_payload,'{rans_hold_certificate,start_iteration}','800')`)).toBe(false);
   expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'log_sha256'],to_jsonb(repeat('1',64))),
     '{evidence_artifacts,1,sha256}',to_jsonb(repeat('1',64)))`)).toBe(false);
@@ -563,7 +600,10 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
 // Run inside the pilot journey's real rollback boundary. Use the same
 // admission, promise, dispatch and start code as the registered fleet.
 async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressive-fast-wake-policy").FastWakePolicyScope,
-  digest: string, family: "wake" | "rho", refreshPair?: () => Promise<string>) {
+  digest: string, ...[family, hook]:
+    | [family:"wake", refreshPair?: () => Promise<string>]
+    | [family:"rho"]
+    | [family:"gas", verify: (envelope: Envelope) => Promise<void>]) {
   const {previewRegisteredShortWorkOnly, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
     registeredShortWorkOnlyStatus} = await import("../src/registered-short-work-only");
   const {REGISTERED_FAST_PILOT} = await import("../src/registered-fast-pilot");
@@ -573,7 +613,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
   const {OPENCFD_2606_NUMERICS2_ENGINE} = await import("../../engine-client/src/engine-identity");
   const {OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID} = await import("../src/solver-implementations");
   const {solverId,campaignId} = scope;
-  const reviews = family==="wake" ? {wakeReviewSha256:digest} : {rhoReviewSha256:digest};
+  const reviews = family==="gas" ? {gasReviewSha256:digest} : family==="wake" ? {wakeReviewSha256:digest} : {rhoReviewSha256:digest};
   const token = `dedicated-fast-pilot-fixture-${solverId}`;
   const priorRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
   try {
@@ -584,7 +624,8 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
       health:{sampledAt,execution:{activeJobs:0,reservedCpuSlots:0,activeAoaCount:0}},
       progressiveExecution:{version:1,solverBudgetVersion:2,meshRecoveryVersion:3,uransRecoveryVersion:14,
       engine:OPENCFD_2606_NUMERICS2_ENGINE,executionPools:["openfoam-opencfd-2606-numerics-2"],
-      ...(family==="wake" ? {fastWakeGatewayVersion:1,fastWakeVersion:1} : {fastRhoTailGatewayVersion:1,fastRhoTailVersion:1})},
+      ...(family==="gas" ? {fastGasSelectorGatewayVersion:1,fastGasSelectorVersion:1}
+        : family==="wake" ? {fastWakeGatewayVersion:1,fastWakeVersion:1} : {fastRhoTailGatewayVersion:1,fastRhoTailVersion:1})},
       progressiveExecutionObservedAt:new Date().toISOString()};
     await db.execute(sql`UPDATE registered_remote_solvers SET metadata=${JSON.stringify(metadata)}::jsonb,
       auth_token_hash=${createHash("sha256").update(token).digest("hex")},credential_version=1,last_heartbeat_at=clock_timestamp()
@@ -594,9 +635,19 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     await db.execute(sql`UPDATE sync_api_permissions SET can_fetch=true WHERE data_type='sweeps'`);
     await db.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='polars'`);
     const preview = (tx:DB) => previewRegisteredShortWorkOnly(tx,solverId,until,REGISTERED_FAST_PILOT,reviews);
-    await expect(preview(db)).rejects.toThrow("paused campaign");
-    await pauseCampaign(db,campaignId);
-    const freshId = await refreshPair?.();
+    if (family==="gas") {
+      await expect(previewRegisteredShortWorkOnly(db,solverId,until,REGISTERED_FAST_PILOT,{...reviews,rhoReviewSha256:digest}))
+        .rejects.toThrow("matching active reviews");
+      await rollback(db,"gas gateway alone cannot authorize a worker",async tx=>{
+        await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata #- '{progressiveExecution,fastGasSelectorVersion}'
+          WHERE id=${solverId}::uuid`);
+        await expect(preview(tx)).rejects.toThrow("current capable worker");
+      });
+    } else {
+      await expect(preview(db)).rejects.toThrow("paused campaign");
+      await pauseCampaign(db,campaignId);
+    }
+    const freshId = family==="wake" ? await hook?.() : undefined;
     expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
     await rollback(db,"worker has not attested a fresh local drain",async tx=>{
       await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata-'fastPilotDrainedAt'
@@ -644,11 +695,22 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
         .toEqual([{ unit_id:scope.unitIds[0],attempt_token:execution.units[0].token }]);
     }
     if (family==="wake") expect(isFastWakeRequestV1(request)).toBe(true);
-    else expect(request.solver).toMatchObject({flow_solver_family:"rhoSimpleFoam",fast_rho_tail_version:1});
+    else if (family==="gas") {
+      expect(request.solver).toMatchObject({flow_solver_family:"rhoSimpleFoam",fast_gas_selector_version:1,n_iterations:2300});
+      expect(request.resources).toMatchObject({case_solver_budget_seconds:900});
+      expect(request.solver).not.toHaveProperty("fast_rho_tail_version");
+      expect(request.airfoil.points[0]).toEqual(request.airfoil.points.at(-1));
+    } else expect(request.solver).toMatchObject({flow_solver_family:"rhoSimpleFoam",fast_rho_tail_version:1});
     const start = (tx:DB) => authorizeProgressiveRemoteStart(tx,{solverId,executionId:execution.executionId,contentSignature});
     await rollback(db,"review withdrawn before start",async tx=>{
       if (family==="wake") await disableFastWakePolicy(tx,scope,digest);
+      else if (family==="gas") await (await import("../src/progressive-fast-rho-tail-policy")).disableFastGasSelectorPolicy(tx,scope,digest);
       else await (await import("../src/progressive-fast-rho-tail-policy")).disableFastRhoTailPolicy(tx,scope,digest);
+      expect(await start(tx)).toMatchObject({kind:"wait"});
+    });
+    if (family==="gas") await rollback(db,"selector readiness lost before start",async tx=>{
+      await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata #- '{progressiveExecution,fastGasSelectorVersion}'
+        WHERE id=${solverId}::uuid`);
       expect(await start(tx)).toMatchObject({kind:"wait"});
     });
     const authorized = await start(db);
@@ -672,6 +734,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
     const [paused] = await db.execute(sql`SELECT status FROM sim_campaigns WHERE id=${campaignId}::uuid`);
     expect(paused.status).toBe("paused");
+    if (family==="gas") await hook(dispatch.envelope);
     await resumeCampaign(db,campaignId);
     expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
     expect(await start(db)).toMatchObject({kind:"wait"});
@@ -2565,5 +2628,5 @@ export async function verifyAutomaticNeverStartedProof(db: DB,envelope: Envelope
 }
 
 
-// The two pilots share only fixture plumbing and the ordinary ingestion journey.
+// The pilots share only fixture plumbing and the ordinary ingestion journey.
 export const pilotFixture = { rollback,compose,bindNext,exerciseFastPilotReport,verifyDedicatedFastWindow };

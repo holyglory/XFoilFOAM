@@ -54,7 +54,8 @@ export function usesFastWake(request: PolarRequest): boolean {
 
 export function isFastWakeRequestV1(request: PolarRequest): boolean {
   const mesh = request.mesh;
-  if (mesh?.mesher !== FAST_WAKE_MESHER_V1) return false;
+  if (mesh?.mesher !== FAST_WAKE_MESHER_V1 ||
+      (request.solver && Object.hasOwn(request.solver, "fast_gas_selector_version"))) return false;
   // MeshParams is flat. PostgreSQL jsonb may reorder the alias keys.
   const matches = (alias?: MeshParams) => alias == null ||
     (Object.keys(alias).length === Object.keys(mesh).length &&
