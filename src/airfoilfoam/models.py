@@ -463,6 +463,10 @@ class SolverParams(BaseModel):
     )
     turbulence: TurbulenceParams = Field(default_factory=TurbulenceParams)
     n_iterations: int = Field(default=3000, ge=50, le=20000, description="Max SIMPLE iterations.")
+    fast_rho_tail_version: Optional[int] = Field(
+        default=None, strict=True, ge=1, le=1, exclude_if=lambda value: value is None,
+        description="Explicit cold FAST rhoSimpleFoam pilot. An iteration count alone never opts in.",
+    )
     urans_initialization_iterations: Optional[int] = Field(
         default=None,
         strict=True,
