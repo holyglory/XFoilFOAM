@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import threading
+import time
+import urllib.request
 
 import pytest
 
@@ -382,6 +389,152 @@ def test_control_plane_compose_validation_does_not_persist_expanded_secrets() ->
     script = (ROOT / "scripts" / "deploy" / "vps-redeploy.sh").read_text()
     assert "compose config >/dev/null" in script
     assert "/tmp/airfoils-pro-compose-config.yml" not in script
+
+
+def test_deploy_web_serves_the_precompiled_revision_and_runtime_api(tmp_path: Path) -> None:
+    """Run the Web build and startup in a disposable tree, without a Docker daemon."""
+    import yaml
+
+    services = yaml.safe_load((ROOT / "docker-compose.deploy.yml").read_text())["services"]
+    web = services["web"]
+    assert web["build"] == {
+        "context": ".", "dockerfile": "docker/Dockerfile.web", "target": "deploy-web",
+        "args": {"NEXT_PUBLIC_API_URL": "${NEXT_PUBLIC_API_URL:-}"},
+    }
+    assert web["environment"]["API_URL"] == "${API_URL}"
+    assert web["environment"]["NEXT_PUBLIC_API_URL"] == "${NEXT_PUBLIC_API_URL}"
+    local = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    for service in (local["web"], services["node-api"], services["sweeper"], services["media-repair"]):
+        assert service["build"]["dockerfile"] == "docker/Dockerfile.node"
+    assert services["sweeper"]["build"]["target"] == "sweeper"
+    dockerfile = ROOT / web["build"]["dockerfile"]
+    instructions = dockerfile.read_text().replace("\\\n", " ").splitlines()
+    assert [s for s in instructions if s.startswith("ARG ")] == ["ARG NEXT_PUBLIC_API_URL"]
+    assert "FROM node:22-bookworm-slim AS deploy-web" in instructions
+    exclusions = Path(str(dockerfile) + ".dockerignore").read_text().splitlines()
+    assert all(p in exclusions for p in ("**/.env", "**/.env.*", "**/.next*", "**/node_modules"))
+    build, = [s[4:] for s in instructions if s.startswith("RUN ") and "@aerodb/web build" in s]
+    start = shlex.split(web["command"])
+    assert start[:2] == ["sh", "-c"] and "build" not in start[2]
+    assert start[2].endswith("&& exec pnpm --filter @aerodb/web start")
+    allowed_sources = {
+        "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "tsconfig.base.json", ".npmrc",
+        "packages/core/package.json", "packages/core/src", "apps/web/package.json", "apps/web",
+        "scripts/deploy/web-runtime.mjs",
+    }
+    for line in instructions:
+        if not line.startswith("COPY "):
+            continue
+        *sources, dest = line.split()[1:]
+        for src in sources:
+            assert src in allowed_sources
+            path = ROOT / src
+            target = tmp_path / dest
+            assert target.resolve().is_relative_to(tmp_path.resolve())
+            target.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                shutil.copytree(path, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns(
+                    ".env*", ".next*", "node_modules", "next-env.d.ts", "*.tsbuildinfo", "test-results", "coverage"))
+            else:
+                shutil.copy2(path, target)
+
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "COREPACK_HOME", "XDG_DATA_HOME") if k in os.environ}
+    env.update(COREPACK_ENABLE_NETWORK="0", npm_config_userconfig=os.devnull, CI="1")
+    subprocess.run(["corepack", "enable", "--install-directory", str(tools), "pnpm"],
+                   cwd=tmp_path, env=env, check=True, timeout=30)
+    env["PATH"] = f"{tools}:{env['PATH']}"
+    subprocess.run(["pnpm", "install", "--offline", "--frozen-lockfile", "--ignore-scripts"],
+                   cwd=tmp_path, env=env, check=True, timeout=180)
+    env.update(NODE_ENV="production", NEXT_TELEMETRY_DISABLED="1", CIRCLE_NODE_TOTAL="3",
+               NEXT_PUBLIC_API_URL="https://browser.example.invalid")
+    subprocess.run(["sh", "-ec", build], cwd=tmp_path, env=env, check=True, timeout=480)
+    dist = tmp_path / "apps/web/.next-build"
+    manifest = dist / "routes-manifest.json"
+    original = json.loads(manifest.read_text())
+    identity = (dist / "BUILD_ID").read_text().strip()
+    assert identity == subprocess.check_output([
+        "node", "--input-type=module", "-e",
+        "import {webSourceIdentity} from './apps/web/source-identity.mjs'; console.log(webSourceIdentity(process.cwd()))"
+    ], cwd=ROOT, env=env, text=True, timeout=20).strip()
+    client_js = b"".join(p.read_bytes() for p in (dist / "static").rglob("*.js"))
+    assert env["NEXT_PUBLIC_API_URL"].encode() in client_js and b"http://node-api:4000" not in client_js
+    bind = shlex.split(start[2].split(" && ")[0])
+    for change in ({"NEXT_PUBLIC_API_URL": ""}, {"API_URL": "http://user:never-print-this@invalid/"}):
+        refused = subprocess.run(bind, cwd=tmp_path, env=env | change, capture_output=True, timeout=20)
+        assert refused.returncode != 0 and b"never-print-this" not in refused.stdout + refused.stderr
+        assert json.loads(manifest.read_text()) == original
+
+    # Serve real seed geometry and no solver evidence. Both server rendering
+    # and the reverse proxy must reach this post-build loopback endpoint.
+    contour = ROOT / "packages/db/seed/selig-database/ag24.dat"
+    geometry = json.loads(subprocess.check_output([
+        "node", "--import", "tsx", "--input-type=module", "-e",
+        "import {deriveGeometry,parseCoordinates} from './packages/core/src/geometry.ts';"
+        "import {readFileSync} from 'node:fs';"
+        "console.log(JSON.stringify(deriveGeometry(parseCoordinates(readFileSync(0,'utf8')).points)))"
+    ], input=contour.read_bytes(), cwd=tmp_path, env=env, timeout=30))
+    detail = dict(id="ag24", slug="ag24", name="AG24", subtitle="Mark Drela", geometry=geometry,
+                  breadcrumb=dict(db="Selig", family="AG", name="AG24"), tags=[], hashtags=[],
+                  downloads={}, polars=[], reList=[], simulationWorks=[], mach=0)
+    calls = []
+
+    class Api(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append(self.path)
+            path = self.path.partition("?")[0]
+            body = {"/api/airfoils/ag24": detail, "/api/categories/tree": []}.get(path, {"items": [], "total": 0})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Api) as api, socket.socket() as sock:
+        base = f"http://127.0.0.1:{api.server_port}"
+        env["API_URL"] = base
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        threading.Thread(target=api.serve_forever, daemon=True).start()
+        start[2] += f" --hostname 127.0.0.1 --port {port}"
+        server = subprocess.Popen(start, cwd=tmp_path, env=env, start_new_session=True)
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            origin = f"http://127.0.0.1:{port}"
+            deadline = time.monotonic() + 40
+            while True:
+                try:
+                    with opener.open(origin + "/health", timeout=3) as response:
+                        assert response.headers["x-ui-source-revision"] == identity
+                    break
+                except OSError:
+                    if server.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.2)
+            with opener.open(origin + "/airfoils/ag24", timeout=20) as response:
+                html = response.read()
+                assert response.status == 200 and b"AG24" in html and base.encode() not in html
+                assert response.headers["x-ui-source-revision"] == identity
+            with opener.open(origin + "/api/airfoils/ag24?probe=direct", timeout=10) as response:
+                assert json.load(response)["slug"] == "ag24"
+            assert "/api/airfoils/ag24?view=curves" in calls and "/api/airfoils/ag24?probe=direct" in calls
+            original["rewrites"]["afterFiles"][0]["destination"] = base + "/api/:path*"
+            assert json.loads(manifest.read_text()) == original
+        finally:
+            if server.poll() is None:
+                os.killpg(server.pid, signal.SIGTERM)
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
+                    server.wait(timeout=10)
+            api.shutdown()
+    subprocess.run(bind, cwd=tmp_path, env=env, check=True, timeout=20)
+    assert json.loads(manifest.read_text()) == original
+    (dist / "BUILD_ID").write_text("different-source")
+    assert subprocess.run(bind, cwd=tmp_path, env=env, capture_output=True, timeout=20).returncode != 0
+    assert json.loads(manifest.read_text()) == original
 
 
 def test_promotion_refuses_pending_cutover_before_materializing_release(

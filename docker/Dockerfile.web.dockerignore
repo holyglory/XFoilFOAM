@@ -1,0 +1,20 @@
+# Only the Web workspace, shared sources and deployment helper enter this build.
+**
+!package.json
+!pnpm-workspace.yaml
+!pnpm-lock.yaml
+!tsconfig.base.json
+!.npmrc
+!packages/core/package.json
+!packages/core/src/**
+!apps/web/**
+!scripts/deploy/web-runtime.mjs
+**/node_modules
+**/.env
+**/.env.*
+**/.next*
+**/*.tsbuildinfo
+**/next-env.d.ts
+**/.serena
+**/coverage
+**/test-results
