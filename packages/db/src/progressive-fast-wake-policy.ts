@@ -255,21 +255,53 @@ export async function disableFastWakePolicy(db: DB, input: FastWakePolicyScope, 
 
 // Only the selected, locked retry enters here. No body restoration or new
 // scheduling decision is permitted at this point.
-async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverId: string) {
+async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverId: string, pilotWindowId: string | null) {
   const [row] = await db.execute(sql`
-    SELECT policy.review, policy.review_sha256, permit.recipe_id, permit.parent_token
+    SELECT policy.review, policy.review_sha256, permit.recipe_id, permit.parent_token,
+      EXISTS (SELECT FROM unnest(page.ready_ids) nominee(id)
+        JOIN progressive_cfd_units fresh ON fresh.id=nominee.id
+        WHERE fresh.work_id=page.work_id AND fresh.state='pending' AND fresh.attempts=0 AND fresh.active_seconds=0) AS has_fresh
     FROM progressive_fast_wake_grants permit JOIN progressive_fast_wake_policies policy USING(review_sha256)
     JOIN progressive_fast_pass_targets page ON page.work_id=${workId}::uuid
     WHERE permit.unit_id=${unitId}::uuid AND policy.solver_id=${solverId}::uuid
       AND NOT page.dirty AND NOT page.high AND permit.unit_id=ANY(page.ready_ids)
-      AND NOT EXISTS (SELECT FROM unnest(page.ready_ids) nominee(id)
-        JOIN progressive_cfd_units fresh ON fresh.id=nominee.id
-        WHERE fresh.work_id=page.work_id AND fresh.state='pending' AND fresh.attempts=0 AND fresh.active_seconds=0)
       AND policy.expires_at>clock_timestamp()
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=policy.review_sha256)
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_claims spent WHERE spent.unit_id=permit.unit_id)
     FOR SHARE OF permit,policy FOR UPDATE OF page SKIP LOCKED`);
   if (!row) return null;
+  if (row.has_fresh) {
+    // An ordinary worker must take the fresh position first. Only the exact
+    // paused window can make that position unavailable to this executor.
+    // Rebuild its binding here and recheck under the solver lock before lease.
+    if (!pilotWindowId) return null;
+    const { registeredWindowForNewClaim } = await import("./registered-short-work-only");
+    const current = await registeredWindowForNewClaim(db,solverId,true);
+    if (!current || !("pilot" in current) || current.id!==pilotWindowId || current.pilot.fastWakeVersion!==1) return null;
+    const plan = current.pilot.plan;
+    if (plan.wakeReviewSha256!==row.review_sha256 || !plan.wakeUnitIds.includes(unitId)) return null;
+    // Both positions must already fit the clean first pass. Do not remove,
+    // reorder or spend the planner's other nomination, even temporarily.
+    const [sibling] = await db.execute(sql`
+      SELECT fresh.id FROM progressive_fast_pass_targets page
+      JOIN progressive_generation_targets scope ON scope.generation_id=page.generation_id AND scope.target_id=page.target_id
+      JOIN progressive_cfd_units wake ON wake.work_id=page.work_id AND wake.id=${unitId}::uuid
+      JOIN progressive_cfd_units fresh ON fresh.work_id=page.work_id AND fresh.id=ANY(page.ready_ids)
+      WHERE page.work_id=${workId}::uuid AND page.generation_id=${plan.generationId}::uuid
+        AND page.campaign_id=${plan.campaignId}::uuid AND page.credited=0 AND page.required>2
+        AND cardinality(page.ready_ids)=2 AND fresh.id<>wake.id AND fresh.aoa_deg=ANY(scope.angles)
+        AND fresh.purpose='adaptive' AND fresh.reason='steady-fast-passes-v1' AND fresh.recipe=wake.recipe
+        AND fresh.policy_version=wake.policy_version AND fresh.active_budget_seconds=wake.active_budget_seconds
+        AND fresh.state='pending' AND fresh.attempts=0 AND fresh.active_seconds=0
+        AND fresh.lease_token IS NULL AND fresh.lease_owner IS NULL AND fresh.lease_until IS NULL
+        AND fresh.error IS NULL AND fresh.retry_after IS NULL
+        AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.unit_id=fresh.id)
+        AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans p WHERE p.unit_id=fresh.id)
+        AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions e WHERE e.unit_id=fresh.id)
+        AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews r WHERE r.unit_id=fresh.id)
+      FOR SHARE OF fresh SKIP LOCKED`);
+    if (!sibling || plan.wakeUnitIds.includes(String(sibling.id)) || plan.rhoUnitIds.includes(String(sibling.id))) return null;
+  }
   const review = row.review as unknown as Review;
   const unit = review.units.find(entry => entry.unitId===unitId);
   requireWake(unit && unit.recipeId===row.recipe_id && unit.parentToken===row.parent_token &&
@@ -286,6 +318,7 @@ async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverI
 // Unexpected database failures still abort the caller's transaction.
 export async function tryFastWakeGrant(
   db: DB, solverId: string, read: (tx: DB) => Promise<Record<string, unknown> | undefined>,
+  pilotWindowId: string | null,
 ) {
   try {
     return await db.transaction(async transaction => {
@@ -295,7 +328,7 @@ export async function tryFastWakeGrant(
       requireWake(selected.wake && !selected.local_step_policy_id && !selected.budget_extension_id &&
         !selected.recovery_plan_id && !selected.publication_recovery && selected.stage===2,
       "competing claim authority");
-      const recipe = await lockFastWakeGrant(tx,String(selected.id),String(selected.work_id),solverId);
+      const recipe = await lockFastWakeGrant(tx,String(selected.id),String(selected.work_id),solverId,pilotWindowId);
       requireWake(recipe, "no exclusive reviewed position");
       return { ...selected,recipe };
     });

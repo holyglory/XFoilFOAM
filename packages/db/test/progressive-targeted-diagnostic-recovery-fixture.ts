@@ -31,7 +31,7 @@ import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
 import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
 import { activateFastWakePolicy, disableFastWakePolicy, previewFastWakePolicy } from "../src/progressive-fast-wake-policy";
-import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
+import { applyPausedFastPassRefresh, previewPausedFastPassRefresh, refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
 import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
 import { fastWakeHeadsSql, FAST_WAKE_MESHER } from "../src/progressive-fast-wake";
 import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
@@ -563,7 +563,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
 // Run inside the pilot journey's real rollback boundary. Use the same
 // admission, promise, dispatch and start code as the registered fleet.
 async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressive-fast-wake-policy").FastWakePolicyScope,
-  digest: string, family: "wake" | "rho") {
+  digest: string, family: "wake" | "rho", refreshPair?: () => Promise<string>) {
   const {previewRegisteredShortWorkOnly, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
     registeredShortWorkOnlyStatus} = await import("../src/registered-short-work-only");
   const {REGISTERED_FAST_PILOT} = await import("../src/registered-fast-pilot");
@@ -596,6 +596,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     const preview = (tx:DB) => previewRegisteredShortWorkOnly(tx,solverId,until,REGISTERED_FAST_PILOT,reviews);
     await expect(preview(db)).rejects.toThrow("paused campaign");
     await pauseCampaign(db,campaignId);
+    const freshId = await refreshPair?.();
     expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
     await rollback(db,"worker has not attested a fresh local drain",async tx=>{
       await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata-'fastPilotDrainedAt'
@@ -616,6 +617,12 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
       expect(response.json()).toEqual({promise:null});
     });
     await legacy(db);
+    if (freshId) await rollback(db,"a rehashed window cannot substitute the unreviewed sibling",async tx=>{
+      const plan = {...proposal.plan,wakeUnitIds:[freshId]};
+      await tx.execute(sql`UPDATE registered_short_work_only_windows SET
+        plan=${JSON.stringify(plan)}::jsonb,plan_sha256=${analysisContentHash(plan)} WHERE id=${windowId}::uuid`);
+      expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
+    });
     await rollback(db,"worker drift while exclusively held",async tx=>{
       await tx.execute(sql`UPDATE registered_remote_solvers SET credential_version=2 WHERE id=${solverId}::uuid`);
       expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
@@ -629,6 +636,13 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     const {scope:execution,contentSignature,request} = dispatch.envelope;
     expect(execution.units).toHaveLength(1);
     expect(scope.unitIds).toContain(execution.units[0].unitId);
+    if (freshId) {
+      expect(execution.units[0]).toMatchObject({ unitId:scope.unitIds[0],activeBudgetSeconds:893 });
+      expect(await db.execute(sql`SELECT spent.unit_id,spent.attempt_token FROM progressive_fast_wake_claims spent
+        JOIN progressive_cfd_units u ON u.id=spent.unit_id AND u.lease_token=spent.attempt_token
+        WHERE u.work_id=(SELECT work_id FROM progressive_cfd_units WHERE id=${freshId}::uuid)`))
+        .toEqual([{ unit_id:scope.unitIds[0],attempt_token:execution.units[0].token }]);
+    }
     if (family==="wake") expect(isFastWakeRequestV1(request)).toBe(true);
     else expect(request.solver).toMatchObject({flow_solver_family:"rhoSimpleFoam",fast_rho_tail_version:1});
     const start = (tx:DB) => authorizeProgressiveRemoteStart(tx,{solverId,executionId:execution.executionId,contentSignature});
@@ -781,6 +795,61 @@ export async function verifyFastWakePilot(
     await db.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
       WHERE result_attempt_id IN (SELECT result_attempt_id FROM progressive_cfd_evidence WHERE attempt_token=${lease.token}::uuid)`);
     expect(await credited()).toBe(false);
+  });
+}
+
+export async function verifyPairedFastWakePilot(root: DB, envelope: Envelope) {
+  await rollback(root,"two failed anchors and one reviewed wake on an incomplete polar",async db => {
+    const { solverId,scope:{ generationId,epochId,units } } = envelope;
+    const [parent] = await db.execute(sql`SELECT campaign_id,plan_revision_id,scope_signature FROM progressive_generations
+      WHERE id=${generationId}::uuid`);
+    const campaign = { campaignId:String(parent.campaign_id),planRevisionId:String(parent.plan_revision_id),epochId };
+    const unitId = units[0].unitId;
+    const scope = { ...campaign,solverId,generationId,unitIds:[unitId],expiresAt:new Date(Date.now()+3600_000).toISOString() };
+    await diagnosticParent(db,envelope,"hard_solver",{ cold:true });
+    // Historical completion retries already went through requeue before adoption.
+    // Settlement alone leaves these two physical failures as gaps.
+    await pending(db,envelope);
+    expect(await db.execute(sql`SELECT u.id FROM progressive_cfd_units u JOIN progressive_cfd_attempts a ON a.unit_id=u.id
+      WHERE u.id IN (${unitIds(envelope)}) AND u.state='pending' AND u.attempts=1 AND a.outcome='failed'`)).toHaveLength(2);
+    const pass = await previewFastPassPolicy(db,campaign);
+    await activateFastPassPolicy(db,campaign,pass.reviewSha256);
+    const operation = outerOperation(db);
+    const { review,reviewSha256 } = await previewFastWakePolicy(operation,scope);
+    const { workId } = review.units[0];
+    expect(await activateFastWakePolicy(operation,scope,reviewSha256)).toMatchObject({ activated:true,enabled:true });
+    // Keep the entire unreviewed position and the original signed attempts for comparison after start.
+    const untouched = () => db.execute(sql`SELECT to_jsonb(u) AS row FROM progressive_cfd_units u
+      WHERE work_id=${workId}::uuid AND id<>${unitId}::uuid ORDER BY ordinal`);
+    const history = () => db.execute(sql`SELECT to_jsonb(a) AS row FROM progressive_cfd_attempts a
+      WHERE a.sim_job_id=${envelope.scope.executionId}::uuid ORDER BY a.token`);
+    const prior = await history();
+    let before: unknown;
+    await verifyDedicatedFastWindow(db,scope,reviewSha256,"wake",async () => {
+      const refresh = { ...campaign,generationId,scopeSignature:String(parent.scope_signature),
+        workIds:[workId],expiresAt:new Date(Date.now()+300_000).toISOString() };
+      const preview = await previewPausedFastPassRefresh(db,refresh);
+      expect(preview.review.targets).toMatchObject([{ required:26,credited:0,quota:2,
+        nominations:[{unitId},{unitId:null}] }]);
+      const applied = await applyPausedFastPassRefresh(db,refresh,preview.reviewSha256);
+      if (!applied.applied) throw Error("Paused FAST pair was not published");
+      const freshId = applied.nominations[1].unitId;
+      expect(await db.execute(sql`SELECT ready_ids FROM progressive_fast_pass_targets
+        WHERE work_id=${workId}::uuid AND NOT dirty AND NOT high`)).toEqual([{ready_ids:[unitId,freshId]}]);
+      before = await untouched();
+      expect(before).toMatchObject([{row:{id:units[1].unitId,state:"pending",attempts:1}},
+        {row:{id:freshId,state:"pending",attempts:0,active_seconds:0,purpose:"adaptive"}}]);
+      await rollback(db,"ordinary registration still gives the untouched angle priority",async tx=>{
+        await (await import("../src/campaigns")).resumeCampaign(tx,campaign.campaignId);
+        const batch = await claim(tx,envelope,false,true,1);
+        expect(batch).toMatchObject([{id:freshId,recipe:{mesh:{mesher:"blockmesh-cgrid"}}}]);
+      });
+      return freshId;
+    });
+    expect(await untouched()).toEqual(before);
+    expect(await history()).toEqual(prior);
+    expect(await db.execute(sql`SELECT dirty,ready_ids FROM progressive_fast_pass_targets WHERE work_id=${workId}::uuid`))
+      .toEqual([{ dirty:true,ready_ids:[] }]);
   });
 }
 
