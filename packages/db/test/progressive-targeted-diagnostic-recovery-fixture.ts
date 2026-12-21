@@ -780,7 +780,8 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string, f
     fastGasSelectorV2Workers: async () => ({...workers,...gateway}),
     fastGasSelectorWorkers: async () => ({...workers,fast_gas_selector_version:1,fast_gas_projection_version:1}),
   } as unknown as import("../../engine-client/src").EngineClient;
-  const samples: Array<{health:{sampledAt:string};metadata:{fastPilotDrainedAt:string|null}}> = [];
+  const samples: Array<{health:{sampledAt:string};metadata:{fastPilotDrainedAt?:string|null;
+    progressiveExecution:Record<string,unknown>;progressiveExecutionObservedAt:string}}> = [];
   await pilotWorker(db,solverId,token,async tx => {
     await tx.execute(sql`CREATE TEMP TABLE sim_jobs (LIKE public.sim_jobs) ON COMMIT DROP;
       CREATE TEMP TABLE sync_sweep_promises (LIKE public.sync_sweep_promises) ON COMMIT DROP`);
@@ -801,9 +802,13 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string, f
       await sendRemoteSolverFleetHeartbeat(tx);
       await tx.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`);
       await sendRemoteSolverFleetHeartbeat(tx);
+      // A missed demand header clears the serving-pool proof on the worker.
+      probe(tx,solverId,false);
+      await sendRemoteSolverFleetHeartbeat(tx);
     } finally { http.mockRestore(); }
   });
-  expect(samples).toHaveLength(2);
+  expect(samples).toHaveLength(3);
+  expect(samples[2].metadata).not.toHaveProperty("fastPilotDrainedAt");
   expect(samples[0].metadata.fastPilotDrainedAt).toBeNull();
   expect(samples[1].metadata.fastPilotDrainedAt).toBe(samples[1].health.sampledAt);
   return samples;
@@ -870,7 +875,7 @@ async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:s
   });
 }
 
-async function verifyPilotWithdrawal(db: DB, envelope: Envelope, campaignId: string) {
+async function verifyPilotWithdrawal(db: DB, envelope: Envelope, campaignId: string, postflight: (tx:DB)=>Promise<void>) {
   const {pilotDispatchesClosed} = await import("../src/registered-fast-pilot-drain");
   const {recoverStaleProgressiveRemoteDispatches} = await import("../src/progressive-remote-stale-recovery");
   const id = envelope.scope.executionId;
@@ -901,6 +906,7 @@ async function verifyPilotWithdrawal(db: DB, envelope: Envelope, campaignId: str
       await changed.execute(change);
       expect(await closed(changed)).toBe(false);
     });
+    await postflight(tx);
   });
 }
 
@@ -911,7 +917,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     | [family:"gas" | "gas-v2", verify: (envelope: Envelope) => Promise<void>]) {
   const {previewRegisteredShortWorkOnly, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
     registeredShortWorkOnlyStatus,verifyRegisteredFastPilot} = await import("../src/registered-short-work-only");
-  const {REGISTERED_FAST_PILOT} = await import("../src/registered-fast-pilot");
+  const {REGISTERED_FAST_PILOT,fastPilotDrained} = await import("../src/registered-fast-pilot");
   const {prepareProgressiveRemoteDispatch} = await import("../../../apps/sweeper/src/progressive-remote-admission");
   const {authorizeProgressiveRemoteStart} = await import("../src/progressive-remote-start");
   const {pauseCampaign,resumeCampaign} = await import("../src/campaigns");
@@ -926,7 +932,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
   try {
     process.env.AIRFOILFOAM_DEPLOYMENT_ROLE="hub";
     const until = new Date(Date.now()+600_000);
-    const [running,disabled] = await pilotWorkerObservation(db,solverId,token,family);
+    const [running,disabled,gatewayOnly] = await pilotWorkerObservation(db,solverId,token,family);
     await db.execute(sql`UPDATE registered_remote_solvers SET metadata='{}'::jsonb,
       auth_token_hash=${createHash("sha256").update(token).digest("hex")},credential_version=1,last_heartbeat_at=clock_timestamp()
       WHERE id=${solverId}::uuid`);
@@ -934,15 +940,15 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
       WHERE solver_implementation_id=${OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID}::uuid`);
     await db.execute(sql`UPDATE sync_api_permissions SET can_fetch=true WHERE data_type='sweeps'`);
     await db.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='polars'`);
-    const heartbeat = (tx:DB,sample:typeof running,expected:string) => withProgressiveSyncApi(tx,async app=>{
+    const heartbeat = (tx:DB,sample:typeof running,expected:string|undefined,demand=true) => withProgressiveSyncApi(tx,async app=>{
       const response = await app.inject({method:"POST",url:`/api/sync/v1/solvers/${solverId}/heartbeat`,
-        headers:{"x-xfoilfoam-solver-token":token,"x-xfoilfoam-fast-pilot-fence":"3"},payload:sample});
+        headers:{"x-xfoilfoam-solver-token":token,...(expected ? {"x-xfoilfoam-fast-pilot-fence":"3"} : {})},payload:sample});
       expect(response.statusCode,response.body).toBe(200);
       expect(response.headers["x-xfoilfoam-fast-pilot-fence"]).toBe(expected);
-      if (v2 && expected==="ordinary") {
-        expect(response.headers["x-xfoilfoam-fast-gas-selector-v2-probe"]).toBe("2");
-        expect(response.headers["x-xfoilfoam-fast-gas-selector-probe"]).toBeUndefined();
-      }
+      const names = {wake:"wake",rho:"rho-tail",gas:"gas-selector","gas-v2":"gas-selector-v2"};
+      for (const [kind,name] of Object.entries(names))
+        expect(response.headers[`x-xfoilfoam-fast-${name}-probe`],name)
+          .toBe(demand && kind===family ? (v2 ? "2" : "1") : undefined);
     });
     await heartbeat(db,running,"ordinary");
     const preview = (tx:DB) => previewRegisteredShortWorkOnly(tx,solverId,until,REGISTERED_FAST_PILOT,reviews);
@@ -999,10 +1005,16 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
       const plan = {...proposal.plan,wakeUnitIds:[freshId]};
       await tx.execute(sql`UPDATE registered_short_work_only_windows SET
         plan=${JSON.stringify(plan)}::jsonb,plan_sha256=${analysisContentHash(plan)} WHERE id=${windowId}::uuid`);
+      await heartbeat(tx,disabled,windowId,false);
       expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
+    });
+    await rollback(db,"bad window digest holds without falling back to grant demand",async tx=>{
+      await tx.execute(sql`UPDATE registered_short_work_only_windows SET plan_sha256=repeat('0',64) WHERE id=${windowId}::uuid`);
+      await heartbeat(tx,running,"hold",false);
     });
     await rollback(db,"worker drift while exclusively held",async tx=>{
       await tx.execute(sql`UPDATE registered_remote_solvers SET credential_version=2 WHERE id=${solverId}::uuid`);
+      await heartbeat(tx,disabled,windowId,false);
       expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
     });
     await rollback(db,"global pause is stronger",async tx=>{
@@ -1028,16 +1040,39 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
       expect(request.solver).not.toHaveProperty("fast_rho_tail_version");
       expect(request.airfoil.points[0]).toEqual(request.airfoil.points.at(-1));
     } else expect(request.solver).toMatchObject({flow_solver_family:"rhoSimpleFoam",fast_rho_tail_version:1});
-    await verifyPilotWithdrawal(db,dispatch.envelope,campaignId);
+    const disable = async (tx:DB) => {
+      if (family==="wake") await disableFastWakePolicy(tx,scope,digest);
+      else if (v2) await (await import("../src/progressive-fast-rho-tail-policy")).disableFastGasSelectorPolicyV2(tx,scope,digest);
+      else if (family==="gas") await (await import("../src/progressive-fast-rho-tail-policy")).disableFastGasSelectorPolicy(tx,scope,digest);
+      else await (await import("../src/progressive-fast-rho-tail-policy")).disableFastRhoTailPolicy(tx,scope,digest);
+    };
+    await verifyPilotWithdrawal(db,dispatch.envelope,campaignId,async tx=>{
+      // The claimed attempt is closed. Probe after spend and after disabling
+      // any remaining grants, even on fleet ticks without a fence request.
+      await heartbeat(tx,gatewayOnly,undefined);
+      await disable(tx);
+      await expect(verify(tx)).rejects.toThrow();
+      const stale = structuredClone(gatewayOnly);
+      stale.metadata.progressiveExecutionObservedAt = new Date(Date.now()-120_000).toISOString();
+      await heartbeat(tx,stale,windowId,false);
+      const unsupported = structuredClone(gatewayOnly);
+      delete unsupported.metadata.progressiveExecution[selector ? (v2 ? "fastGasSelectorV2GatewayVersion" : "fastGasSelectorGatewayVersion")
+        : family==="wake" ? "fastWakeGatewayVersion" : "fastRhoTailGatewayVersion"];
+      await heartbeat(tx,unsupported,windowId,false);
+      await heartbeat(tx,gatewayOnly,undefined);
+      expect(await fastPilotDrained(tx,solverId)).toBe(false);
+      await heartbeat(tx,disabled,windowId);
+      expect(await fastPilotDrained(tx,solverId)).toBe(true);
+      expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
+      await endRegisteredShortWorkOnly(tx,solverId,windowId);
+      await heartbeat(tx,disabled,"ordinary",false);
+    });
     const input = {solverId,executionId:execution.executionId,contentSignature};
     const start = (tx:DB) => authorizeProgressiveRemoteStart(tx,{...input,pilotWindowId:windowId});
     expect(await authorizeProgressiveRemoteStart(db,input)).toMatchObject({kind:"wait"});
     expect(await authorizeProgressiveRemoteStart(db,{...input,pilotWindowId:randomUUID()})).toMatchObject({kind:"wait"});
     await rollback(db,"review withdrawn before start",async tx=>{
-      if (family==="wake") await disableFastWakePolicy(tx,scope,digest);
-      else if (v2) await (await import("../src/progressive-fast-rho-tail-policy")).disableFastGasSelectorPolicyV2(tx,scope,digest);
-      else if (family==="gas") await (await import("../src/progressive-fast-rho-tail-policy")).disableFastGasSelectorPolicy(tx,scope,digest);
-      else await (await import("../src/progressive-fast-rho-tail-policy")).disableFastRhoTailPolicy(tx,scope,digest);
+      await disable(tx);
       expect(await start(tx)).toMatchObject({kind:"wait"});
     });
     if (selector) await rollback(db,"selector readiness lost before start",async tx=>{

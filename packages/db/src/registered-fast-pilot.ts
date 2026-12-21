@@ -1,7 +1,10 @@
+import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import { sql } from "drizzle-orm";
 import { analysisContentHash } from "./analysis-target";
 import type { DB } from "./client";
-import { steadyMaintenanceBinding } from "./registered-steady-maintenance";
+import { steadyMaintenanceBinding, type SteadyMaintenanceBinding } from "./registered-steady-maintenance";
+import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
+import type { registeredRemoteSolvers } from "./schema";
 import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT } from "./progressive-fast-wake";
 import { gasSelectorRequestVersion, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT } from "./progressive-fast-rho-tail";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
@@ -25,7 +28,8 @@ type PilotKind = "wake" | RhoPilotKind;
 const table = (kind: PilotKind, name: "policies" | "disables" | "claims" | "grants") =>
   kind==="wake" ? sql.identifier(`progressive_fast_wake_${name}`) : rhoPilot(kind)[name];
 
-async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: string, until: Date) {
+type Purpose = "admission" | "observation";
+async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: string, until: Date, purpose: Purpose) {
   if (!/^[0-9a-f]{64}$/.test(digest)) return null;
   const [row] = await db.execute(sql`
     SELECT policy.review, campaign.id AS campaign_id, generation.id AS generation_id,
@@ -34,17 +38,18 @@ async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: s
         WHERE permit.review_sha256=policy.review_sha256 ORDER BY permit.unit_id LIMIT 9)) AS ids
     FROM ${table(kind,"policies")} policy
     JOIN progressive_generations generation ON generation.id=policy.generation_id
-    JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+    JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id ${purpose==="observation" ? sql`` : sql`AND epoch.current`}
     JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
     JOIN campaign_fast_pass_policies passes ON passes.campaign_id=campaign.id AND passes.policy='steady-fast-passes-v1'
     WHERE policy.review_sha256=${digest} AND policy.solver_id=${solverId}::uuid
-      AND policy.expires_at>=${until.toISOString()}::timestamptz AND policy.expires_at>clock_timestamp()
+      AND policy.expires_at>=${until.toISOString()}::timestamptz
       AND policy.expires_at=(policy.review#>>'{scope,expiresAt}')::timestamptz
-      AND NOT EXISTS (SELECT FROM ${table(kind,"disables")} closed WHERE closed.review_sha256=policy.review_sha256)
-      AND generation.status='active' AND NOT generation.benchmark_only AND generation.retained_benchmark_campaign_id IS NULL
-      AND campaign.status='paused' AND campaign.current_plan_revision_id=generation.plan_revision_id
-      AND NOT EXISTS (SELECT FROM progressive_scope_requests pending WHERE pending.campaign_id=campaign.id
-        AND (pending.requested_version>pending.processed_version OR pending.error IS NOT NULL))
+      ${purpose==="observation" ? sql`` : sql`AND policy.expires_at>clock_timestamp()
+        AND NOT EXISTS (SELECT FROM ${table(kind,"disables")} closed WHERE closed.review_sha256=policy.review_sha256)
+        AND generation.status='active' AND NOT generation.benchmark_only AND generation.retained_benchmark_campaign_id IS NULL
+        AND campaign.status='paused' AND campaign.current_plan_revision_id=generation.plan_revision_id
+        AND NOT EXISTS (SELECT FROM progressive_scope_requests pending WHERE pending.campaign_id=campaign.id
+          AND (pending.requested_version>pending.processed_version OR pending.error IS NOT NULL))`}
   `);
   if (!row) return null;
   const review = row.review as {scope?: Record<string, unknown>; units?: {unitId:string}[]; mesher?:string; recipe?:string};
@@ -62,9 +67,20 @@ async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: s
 }
 
 /** The window restricts existing immutable grants. It cannot grant an attempt.
- * Pin registration, build, capacity and engine, but check the on-demand pool
- * probes independently: the other family may stop probing once exhausted. */
+ * Admission always requires live registration and current, enabled reviews. */
 export async function fastPilotBinding(db: DB, solverId: string, until: Date, reviews: FastPilotReviews) {
+  const worker = await steadyMaintenanceBinding(db,solverId,until);
+  return worker && buildPilotBinding(db,solverId,until,reviews,worker,"admission");
+}
+
+type PilotWorker = {
+  plan: Pick<SteadyMaintenanceBinding["plan"], "workerInstanceId" | "workerName" | "credentialVersion" |
+    "workerBuild" | "cpuCapacity" | "cpuBudget" | "maxActivePolarPromises" | "computePolicy" | "fastCaseMaxActiveSeconds">;
+  capabilities: SteadyMaintenanceBinding["capabilities"];
+};
+
+async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews: FastPilotReviews,
+  worker: PilotWorker, purpose: Purpose) {
   const {wakeReviewSha256: wakeDigest, rhoReviewSha256: rhoDigest, gasReviewSha256: gasDigest} = reviews;
   const v2Digest = reviews.gasV2ReviewSha256;
   const selectorDigest = v2Digest ?? gasDigest;
@@ -72,12 +88,10 @@ export async function fastPilotBinding(db: DB, solverId: string, until: Date, re
       (selectorDigest && (wakeDigest || rhoDigest)) ||
       [wakeDigest,rhoDigest,gasDigest,v2Digest].some(value =>
       value!=null && (typeof value!=="string" || !/^[0-9a-f]{64}$/.test(value)))) return null;
-  const worker = await steadyMaintenanceBinding(db,solverId,until);
-  if (!worker) return null;
-  const wake = wakeDigest ? await reviewedList(db,"wake",wakeDigest,solverId,until) : null;
-  const rho = rhoDigest ? await reviewedList(db,"rho_tail",rhoDigest,solverId,until) : null;
+  const wake = wakeDigest ? await reviewedList(db,"wake",wakeDigest,solverId,until,purpose) : null;
+  const rho = rhoDigest ? await reviewedList(db,"rho_tail",rhoDigest,solverId,until,purpose) : null;
   const gas = selectorDigest ? await reviewedList(db,v2Digest ? "gas_selector_v2" : "gas_selector",
-    selectorDigest,solverId,until) : null;
+    selectorDigest,solverId,until,purpose) : null;
   const scope = gas ?? wake ?? rho;
   if (!scope || (wakeDigest && !wake) || (rhoDigest && !rho) ||
       (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
@@ -107,6 +121,32 @@ export async function fastPilotBinding(db: DB, solverId: string, until: Date, re
 }
 
 export type FastPilotBinding = NonNullable<Awaited<ReturnType<typeof fastPilotBinding>>>;
+
+/** Observation only, for the authenticated heartbeat's unended V3 window.
+ * Rebuild the immutable binding even after expiry or withdrawal. A gateway
+ * can bootstrap a lost probe, but cannot attest pool readiness or idleness. */
+export async function fastPilotDrainProbes(db: DB, plan: FastPilotBinding["plan"],
+  solver: typeof registeredRemoteSolvers.$inferSelect, metadata: unknown) {
+  const capabilities = observedProgressiveRemoteCapabilities(metadata,new Date());
+  if (!capabilities || solver.id!==plan.solverId || solver.revokedAt || !solver.authTokenHash ||
+      solver.credentialVersion<=0 || !solver.lastHeartbeatAt || Date.now()-solver.lastHeartbeatAt.getTime()>=120_000)
+    return null;
+  const binding = await buildPilotBinding(db,solver.id,new Date(plan.expiresAt),plan,{
+    capabilities,plan:{
+      workerInstanceId:solver.instanceId,workerName:solver.instanceName,credentialVersion:solver.credentialVersion,
+      workerBuild:solver.buildVersion,cpuCapacity:solver.cpuCapacity,cpuBudget:solver.cpuBudget,
+      maxActivePolarPromises:solver.maxActivePolarPromises,computePolicy:PROGRESSIVE_COMPUTE_POLICY.version,
+      fastCaseMaxActiveSeconds:PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds,
+    },
+  },"observation");
+  if (!binding || analysisContentHash(binding.plan)!==analysisContentHash(plan)) return null;
+  return {
+    wake: !!plan.wakeReviewSha256 && capabilities.fastWakeGatewayVersion===1,
+    rho: !!plan.rhoReviewSha256 && capabilities.fastRhoTailGatewayVersion===1,
+    gas: !!plan.gasReviewSha256 && capabilities.fastGasSelectorGatewayVersion===1,
+    gasV2: !!plan.gasV2ReviewSha256 && capabilities.fastGasSelectorV2GatewayVersion===2,
+  };
+}
 
 /** Only at operator preview/enable. Activation and both legacy and progressive
  * promise creation serialize on the same solver row. Never recall an issued

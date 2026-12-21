@@ -81,6 +81,7 @@ import {
 } from "@aerodb/db";
 import { recordProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeRegisteredShortWorkOnly } from "@aerodb/db/registered-short-work-only";
+import { fastPilotDrainProbes } from "@aerodb/db/registered-fast-pilot";
 import { wantsFastGasSelectorProbe, wantsFastGasSelectorV2Probe, wantsFastRhoTailProbe, wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
 import {
   canonicalRemoteHubBaseUrl,
@@ -7801,22 +7802,33 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       .returning();
     if (!solver)
       return reply.code(404).send({ error: "registered solver not found" });
-    // A missing/unavailable pilot must never fail an ordinary fleet heartbeat.
-    if (await wantsFastWakeProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
+    // Fleet heartbeats also reset probe demand between admission ticks. A V3
+    // window owns that demand until explicit end, including after the last
+    // grant. Never fall back to another review on invalid or stale identity.
+    const advertised = body.metadata?.progressiveExecution;
+    const wantsFence = req.headers["x-xfoilfoam-fast-pilot-fence"] === "3";
+    const active = wantsFence || advertised
+      ? await activeRegisteredShortWorkOnly(db, authenticated.id, true).catch(() => undefined)
+      : undefined;
+    const sameRegistration = solver.credentialVersion === authenticated.credentialVersion &&
+      solver.instanceId === authenticated.instanceId && solver.authTokenHash === authenticated.authTokenHash && !solver.revokedAt;
+    const probes = sameRegistration && active?.plan.version === 3
+      ? await fastPilotDrainProbes(db, active.plan, solver, body.metadata).catch(() => null)
+      : null;
+    const ordinary = sameRegistration && active === null;
+    if (probes?.wake || (ordinary && await wantsFastWakeProbe(db, solver.id, advertised).catch(() => false)))
       reply.header("x-xfoilfoam-fast-wake-probe", "1");
-    if (await wantsFastRhoTailProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
+    if (probes?.rho || (ordinary && await wantsFastRhoTailProbe(db, solver.id, advertised).catch(() => false)))
       reply.header("x-xfoilfoam-fast-rho-tail-probe", "1");
-    if (await wantsFastGasSelectorProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
+    if (probes?.gas || (ordinary && await wantsFastGasSelectorProbe(db, solver.id, advertised).catch(() => false)))
       reply.header("x-xfoilfoam-fast-gas-selector-probe", "1");
-    if (await wantsFastGasSelectorV2Probe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
+    if (probes?.gasV2 || (ordinary && await wantsFastGasSelectorV2Probe(db, solver.id, advertised).catch(() => false)))
       reply.header("x-xfoilfoam-fast-gas-selector-v2-probe", "2");
     // The dedicated worker asks only on the admission tick. An expired
     // window still owns the worker until explicit end. This is a restriction,
     // never start authority. Keep telemetry live on a malformed window.
-    if (req.headers["x-xfoilfoam-fast-pilot-fence"] === "3") {
-      const fence = await activeRegisteredShortWorkOnly(db, authenticated.id, true)
-        .then(active => !active ? "ordinary" : active.plan.version === 3 ? active.id : "hold")
-        .catch(() => "hold");
+    if (wantsFence) {
+      const fence = active === null ? "ordinary" : active?.plan.version === 3 ? active.id : "hold";
       reply.header("x-xfoilfoam-fast-pilot-fence", fence);
     }
     return { ok: true, solver: remoteSolverStatusPayload(solver) };
