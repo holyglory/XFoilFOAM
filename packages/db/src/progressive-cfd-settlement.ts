@@ -864,16 +864,8 @@ export async function settleProgressiveCfdExecution(
     const pilot = wake || rho;
     const sources = await connection.execute(sql`
       SELECT receipt.result_attempt_id, raw.regime, raw.unsteady,
-        ${pilot ? sql`${rho ? fastRhoTailArchivedHoldSql(sql`raw`) : fastWakeArchivedHoldSql(sql`raw`)} AND EXISTS (
-          SELECT FROM progressive_remote_evidence_receipts delivery
-          JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=delivery.sim_job_id
-          WHERE delivery.sim_job_id=attempt.sim_job_id AND delivery.result_attempt_id=raw.id
-            AND NOT delivery.storage_only
-            AND ${rho ? sql`dispatch.envelope#>'{request,solver,fast_rho_tail_version}'='1'::jsonb
-              AND dispatch.envelope#>>'{request,solver,flow_solver_family}'='rhoSimpleFoam'
-              AND dispatch.envelope#>'{request,solver,n_iterations}'='2300'::jsonb`
-              : sql`dispatch.envelope#>>'{request,mesh,mesher}'=${FAST_WAKE_MESHER_V1}`}
-        )` : sql`false`} AS archived_hold,
+        ${pilot ? sql`raw.sim_job_id=attempt.sim_job_id AND
+          ${rho ? fastRhoTailArchivedHoldSql(sql`raw`) : fastWakeArchivedHoldSql(sql`raw`)}` : sql`false`} AS archived_hold,
         receipt.evidence_signature, ${attemptDigestColumns(sql`raw`, true)} FROM progressive_cfd_attempts attempt
       JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = attempt.token
       JOIN result_attempts raw ON raw.id = receipt.result_attempt_id WHERE attempt.sim_job_id = ${simJobId}

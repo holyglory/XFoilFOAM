@@ -25,6 +25,7 @@ import { readTargetedDiagnosticState } from "../src/progressive-targeted-diagnos
 import { composeProgressiveCfdJob } from "../../../apps/sweeper/src/progressive-cfd-jobs";
 import { applyProgressiveRemoteProgress } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressive-remote-settlement";
+import { classifyRetainedProgressiveEvidence } from "../../../apps/sweeper/src/progressive-retained-classification";
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../../../apps/sweeper/src/build-request";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
@@ -471,6 +472,8 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       expect(replay.json().progressiveEvidenceReceipts).toEqual([receipt]);
     }
     expect(await settleProgressiveRemoteJob(db,executionId)).toMatchObject({ kind:"waiting", reason:"archives" });
+    const classify = () => classifyRetainedProgressiveEvidence(db,{ jobIds:[executionId] });
+    expect(await classify()).toBe(0);
     const registration = archive(db,{ ...delivery,resultAttemptId:receipt.resultAttemptId }, fixture);
     if (scenario === "changed-log") await expect(registration).rejects.toThrow("differs from the verified archive members");
     else await registration;
@@ -489,6 +492,11 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       await expect(readProgressiveEvidenceCustodyReceipt(db, delivery, randomUUID()))
         .rejects.toThrow("requires a complete registered archive");
     }
+    expect(await classify()).toBe(scenario === "accepted" ? 1 : 0);
+    expect(await db.execute(sql`
+      SELECT classification.state FROM result_classifications classification
+      WHERE classification.result_attempt_id=${receipt.resultAttemptId}::uuid AND classification.state='accepted'
+    `)).toEqual(scenario === "accepted" ? [{ state:"accepted" }] : []);
   });
   if (scenario === "changed-log") {
     await expect(settleProgressiveRemoteJob(db,executionId)).rejects.toThrow("differs from the verified archive members");
@@ -511,19 +519,24 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     return;
   }
   expect(settled, JSON.stringify(settled)).toMatchObject({ kind:"settled", counts:{ complete:1 } });
-  // Shadow only the attempted payload in this read. Retain the real accepted
+  // Shadow one payload or generation in this read. Retain the real accepted
   // classification, signed receipt, current archive and immutable claim. Even
   // changing a guard AND its reported log together cannot move archive custody.
-  const credit = async (change: ReturnType<typeof sql>) => (await db.execute(sql`
+  const credit = async (change: ReturnType<typeof sql>, drift = false) => (await db.execute(sql`
     WITH result_attempts AS MATERIALIZED (
       SELECT (jsonb_populate_record(r, jsonb_build_object('evidence_payload',${change}))).*
       FROM public.result_attempts r WHERE r.sim_job_id=${executionId}::uuid
+    ), sync_brokered_evidence_uploads AS MATERIALIZED (
+      SELECT (jsonb_populate_record(u, jsonb_build_object('generation',CASE WHEN ${drift}
+        THEN '9007199254740993124' ELSE u.generation END))).*
+      FROM public.sync_brokered_evidence_uploads u WHERE u.engine_job_id=${executionId}
     )
     SELECT ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id
       JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${unit.unitId}::uuid
   `))[0].credited;
   expect(await credit(sql`r.evidence_payload`)).toBe(true);
+  expect(await credit(sql`r.evidence_payload`, true)).toBe(false);
   expect(await credit(sql`r.evidence_payload-${guard}::text`)).toBe(false);
   expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'k_bound_iterations'],'1')`)).toBe(false);
   if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,

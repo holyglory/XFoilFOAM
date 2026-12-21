@@ -1,10 +1,14 @@
 import { RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES } from "@aerodb/core/polar-fit";
 import { sql, type SQL } from "drizzle-orm";
+import { FAST_WAKE_MESHER_V1 } from "../../engine-client/src/fast-wake";
 
 /** Rebind the signed guard to this attempt's verified archive. The engine
  * checks the actual log and coefficient bytes. Registration authenticates
  * the member set. A prior generation, another point's log or the initial
- * segment of a continued hold must never stand in for the final window. */
+ * segment of a continued hold must never stand in for the final window.
+ * Custody passes the archive it just authenticated, including for storage
+ * only. Independent scientific readers must find the bound upload and its
+ * non-storage receipt for the same current object generation themselves. */
 export function fastWakeArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
   return archivedHoldSql(raw, "wake", archiveId);
 }
@@ -22,6 +26,7 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho", archiveId?: string): S
   return sql`EXISTS (
     SELECT FROM solver_evidence_archives custody
     JOIN solver_evidence_blobs blob ON blob.id=custody.blob_id AND blob."verifiedAt" IS NOT NULL
+      AND blob.backend='gcs' AND blob.compression='zstd' AND blob.mime_type='application/zstd'
     JOIN solver_evidence_artifact_members manifest ON manifest.archive_id=custody.id
       AND manifest.member_path='evidence_manifest.json'
     JOIN solver_evidence_artifacts document ON document.id=manifest.artifact_id AND document.kind='manifest'
@@ -38,7 +43,30 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho", archiveId?: string): S
     JOIN solver_evidence_artifacts force_file ON force_file.id=segment.artifact_id
       AND force_file.kind='force_coefficients' AND force_file.role='force_coefficients'
     WHERE custody.result_attempt_id=${raw}.id AND custody.result_id=${raw}.result_id AND custody.state='current'
-      ${archiveId === undefined ? sql`` : sql`AND custody.id=${archiveId}::uuid`}
+      ${archiveId === undefined ? sql`AND EXISTS (
+        SELECT FROM sync_brokered_evidence_uploads bound
+        JOIN progressive_remote_dispatches owner ON owner.sim_job_id=${raw}.sim_job_id
+          AND owner.solver_id=bound.solver_id AND owner.promise_id=bound.promise_id
+          AND ${rho ? sql`owner.envelope->'request' @> '{
+            "mesh":{"mesher":"blockmesh-cgrid"},
+            "solver":{"fast_rho_tail_version":1,"flow_solver_family":"rhoSimpleFoam","n_iterations":2300,
+              "force_transient":false,"transient_fallback":false},
+            "expected_mesh_recovery_version":3,"expected_solver_budget_version":2,
+            "resources":{"case_solver_budget_seconds":900}
+          }'::jsonb` : sql`owner.envelope#>>'{request,mesh,mesher}'=${FAST_WAKE_MESHER_V1}
+            AND NOT (owner.envelope#>'{request,solver}' ? 'fast_rho_tail_version')`}
+        JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id=owner.sim_job_id
+          AND receipt.result_attempt_id=custody.result_attempt_id AND NOT receipt.storage_only
+          AND receipt.remote_result_id=bound.remote_result_id AND receipt.remote_result_attempt_id=bound.remote_result_attempt_id
+        WHERE bound.canonical_artifact_id=custody.source_artifact_id AND bound.state='bound'
+          AND bound.verified_at IS NOT NULL AND bound.bound_at IS NOT NULL
+          AND bound.canonical_result_attempt_id=custody.result_attempt_id AND bound.canonical_result_id=custody.result_id
+          AND bound.engine_job_id=${raw}.engine_job_id AND bound.engine_case_slug=${raw}.engine_case_slug
+          AND bound.aoa_deg=${raw}.aoa_deg AND bound.manifest_sha256=document.sha256 AND bound.manifest_byte_size=document.byte_size
+          AND bound.bucket=blob.bucket AND bound.object_key=blob.object_key AND bound.generation=blob.generation
+          AND bound.stored_sha256=blob.sha256 AND bound.stored_byte_size=blob.byte_size AND bound.crc32c=blob.crc32c
+          AND bound.tar_sha256=blob.uncompressed_tar_sha256 AND bound.tar_byte_size=blob.uncompressed_tar_byte_size
+      )` : sql`AND custody.id=${archiveId}::uuid`}
       AND document.result_attempt_id=${raw}.id AND document.result_id=${raw}.result_id
       AND stdout.result_attempt_id=${raw}.id AND stdout.result_id=${raw}.result_id
       AND force_file.result_attempt_id=${raw}.id AND force_file.result_id=${raw}.result_id
