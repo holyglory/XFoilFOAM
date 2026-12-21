@@ -172,6 +172,52 @@ def test_fast_wake_requires_exact_numerical_reply_from_every_worker(monkeypatch,
     assert calls[0][1]["destination"] == ["one", "two"]
 
 
+def test_fast_wake_controller_probe_is_authenticated_explicit_and_never_uses_stale_workers(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from airfoilfoam.api import main as gateway
+    from airfoilfoam.openfoam.dialects import OPENCFD_2606
+
+    token = "controller-fixture-" * 3
+    settings = Settings(data_dir=tmp_path, control_plane_token=token)
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+    client = TestClient(gateway.create_app())
+    path = "/capabilities/fast-wake-workers"
+    headers = {"Authorization": f"Bearer {token}"}
+    pool = OPENCFD_2606.queue_name
+    proof = {"engine": OPENCFD_2606.identity.model_dump(mode="json"),
+             "execution_pool": pool, "fast_wake_version": 1}
+    replies = [{"one": proof}, {"two": proof}]
+    calls = install_control(monkeypatch, replies, bindings={
+        "one": [{"name": pool}], "two": [{"name": pool}], "other": [{"name": "unrelated"}],
+    })
+    inspect = celery_app.control.inspect
+    monkeypatch.setattr(celery_app.control, "inspect", lambda **_: pytest.fail("unexpected broker inspection"))
+    assert client.get("/health").json()["fast_wake_version"] == 1
+    assert client.get("/capabilities").json()["fast_wake_version"] == 1
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers={"Authorization": "Bearer incorrect"}).status_code == 401
+    assert not calls
+    monkeypatch.setattr(celery_app.control, "inspect", inspect)
+    result = client.get(path, headers=headers)
+    assert result.status_code == 200 and result.json() == proof
+    assert result.headers["cache-control"] == "no-store"
+    assert calls == [("airfoilfoam_numerical_capabilities", {
+        "destination": ["one", "two"], "reply": True, "timeout": 3, "limit": 2,
+    })]
+    for changed in ({"two": {**proof, "fast_wake_version": True}},
+                    {"two": {**proof, "execution_pool": "other"}},
+                    {"two": {"error": "old-worker-private-detail"}}, {"one": proof}, None):
+        replies[:] = [{"one": proof}] + ([changed] if changed else [])
+        result = client.get(path, headers=headers)
+        assert result.status_code == 503
+        assert result.json() == {"detail": {"code": "fast_wake_version_mismatch"}}
+        assert result.headers["cache-control"] == "no-store"
+    monkeypatch.setattr(Settings, "enabled_engine_key_set", lambda self: set())
+    before = len(calls)
+    assert client.get(path, headers=headers).status_code == 503
+    assert len(calls) == before
+
+
 def numerical_response(**changes):
     return {"engine": EngineIdentity().model_dump(mode="json"), "execution_pool": "selected-pool",
             "local_time_step_version": 1, **changes}

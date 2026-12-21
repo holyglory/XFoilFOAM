@@ -38,5 +38,6 @@ export function wakeFixture() {
     },
     resources: { cpu_budget: 1, case_concurrency: 1, case_solver_budget_seconds: 30 },
   };
-  return { health, inventory, request, engine, pool };
+  const workers = { engine, execution_pool: pool, fast_wake_version: 1 as const };
+  return { health, inventory, workers, request, engine, pool };
 }

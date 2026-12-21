@@ -83,7 +83,7 @@ async (initial, final, outcome) => {
   const metadata = (fastWakeVersion: unknown) => ({
     progressiveExecution: {
       version: 1, solverBudgetVersion: 2, meshRecoveryVersion: 3, uransRecoveryVersion: null,
-      engine, executionPools: [pool], fastWakeVersion,
+      engine, executionPools: [pool], fastWakeGatewayVersion: 1, fastWakeVersion,
     },
     progressiveExecutionObservedAt: new Date().toISOString(),
   });

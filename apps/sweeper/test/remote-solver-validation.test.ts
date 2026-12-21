@@ -64,6 +64,7 @@ const {
   reconcileRemoteSolverTick,
   remoteSolverTick,
   renewResultDeliveryClaim,
+  sendRemoteSolverFleetHeartbeat,
   startRemoteSolverFleetHeartbeatTimer,
   settleResultDelivery,
   startRemoteReclaimClaimLease,
@@ -9083,16 +9084,19 @@ describe("guarded remote whole-job disk submission", () => {
   it("withholds FAST wake before hub start and intent on 05399527, then submits the unchanged assignment once on v1", async () => {
     const job = await candidate("fast-wake", true, true);
     const grant = authorization([job.envelope]);
-    const engine = new EngineClient("http://isolated.invalid");
+    const engine = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
     vi.spyOn(engine, "maintenanceDisk").mockResolvedValue(disk);
     const { health, inventory, pool, engine: logical } = wakeFixture();
     let version: number | undefined;
+    let serving = false;
     const posts: unknown[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
       if (url.endsWith("/health"))
         return Response.json({ ...health, build_id: version ? "compatible" : "05399527", fast_wake_version: version });
       if (url.endsWith("/capabilities"))
         return Response.json({ ...inventory, fast_wake_version: version });
+      if (url.endsWith("/capabilities/fast-wake-workers"))
+        return serving ? Response.json(wakeFixture().workers) : Response.json({}, { status: 503 });
       expect(url).toBe("http://isolated.invalid/polars");
       posts.push(JSON.parse(String(options.body)));
       return Response.json({
@@ -9100,7 +9104,8 @@ describe("guarded remote whole-job disk submission", () => {
         requested_engine: logical, requested_execution_pool: pool,
       });
     }));
-    for (version of [undefined, 2]) {
+    // Include a fully updated gateway with an unconfirmed worker in its pool.
+    for (version of [undefined, 2, 1]) {
       await expect(submit(db, job, engine, grant)).resolves.toMatchObject({
         kind: "waiting", reason: expect.stringContaining("FAST wake"),
       });
@@ -9111,13 +9116,85 @@ describe("guarded remote whole-job disk submission", () => {
       expect(await db.execute(dsql`SELECT 1 FROM sim_jobs WHERE id = ${job.id}::uuid
         AND status = 'pending' AND engine_state IS NULL AND engine_job_id IS NULL AND error IS NULL`)).toHaveLength(1);
     }
-    version = 1;
+    serving = true;
     await expect(submit(db, job, engine, grant)).resolves.toMatchObject({ kind: "submitted" });
     await expect(submit(db, job, engine, grant)).resolves.toMatchObject({ kind: "observe" });
     expect(grant).toHaveBeenCalledOnce();
     expect(posts).toEqual([job.envelope.request]);
     expect(await db.execute(dsql`SELECT 1 FROM sim_jobs WHERE id = ${job.id}::uuid
       AND status = 'submitted' AND engine_job_id = ${job.id}`)).toHaveLength(1);
+  });
+
+  it("requests a FAST wake observation only for the selected pilot, including an issued but unstarted retry", async () => {
+    const { wantsFastWakeProbe } = await import("@aerodb/db/progressive-fast-wake-probe");
+    const job = await candidate("wake-probe", true, true);
+    const { solverId } = job.envelope;
+    const { health, inventory, workers } = wakeFixture();
+    const capabilityDb = {} as DB;
+    const engine = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
+    const observations: Record<string, unknown>[] = [];
+    let requestProbe = false;
+    let inspections = 0;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/health")) return Response.json(health);
+      if (url.endsWith("/capabilities")) return Response.json(inventory);
+      if (url.endsWith("/capabilities/fast-wake-workers")) {
+        inspections++;
+        return Response.json(workers);
+      }
+      expect(url).toMatch(new RegExp(`/solvers/${solverId}/heartbeat$`));
+      observations.push(JSON.parse(String(init.body)).metadata.progressiveExecution);
+      return Response.json({}, { headers: requestProbe ? { "x-xfoilfoam-fast-wake-probe": "1" } : {} });
+    });
+    const realNow = performance.now.bind(performance);
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => realNow() + elapsed);
+    await refreshProgressiveWorkerCapabilities(capabilityDb, engine, solverId);
+    await sendRemoteSolverFleetHeartbeat(db, capabilityDb);
+    expect(observations[0].fastWakeGatewayVersion).toBe(1);
+    expect(observations[0].fastWakeVersion).toBeUndefined();
+    expect(inspections).toBe(0);
+    await db.transaction(async source => {
+      const tx = source as unknown as DB;
+      // Isolated pilot tables in the hub session. The worker's pending job
+      // above remains a real migrated sim_jobs row. No installed policy changes.
+      await tx.execute(dsql`
+        CREATE TEMP TABLE progressive_fast_wake_policies (review_sha256 text, solver_id uuid, expires_at timestamptz) ON COMMIT DROP;
+        CREATE TEMP TABLE progressive_fast_wake_grants (review_sha256 text, unit_id uuid) ON COMMIT DROP;
+        CREATE TEMP TABLE progressive_fast_wake_disables (review_sha256 text) ON COMMIT DROP;
+        CREATE TEMP TABLE progressive_fast_wake_claims (unit_id uuid, attempt_token uuid) ON COMMIT DROP;
+        CREATE TEMP TABLE progressive_cfd_attempts (token uuid, unit_id uuid, sim_job_id uuid, outcome text, finished_at timestamptz) ON COMMIT DROP;
+        CREATE TEMP TABLE progressive_remote_dispatches (sim_job_id uuid, solver_id uuid) ON COMMIT DROP
+      `);
+      const demand = () => wantsFastWakeProbe(tx, solverId, observations[0]);
+      expect(await demand()).toBe(false);
+      const { unitId, token } = job.envelope.scope.units[0];
+      await tx.execute(dsql`INSERT INTO pg_temp.progressive_fast_wake_policies VALUES ('review',${solverId},now()+interval '1 hour')`);
+      await tx.execute(dsql`INSERT INTO pg_temp.progressive_fast_wake_grants VALUES ('review',${unitId})`);
+      expect(await wantsFastWakeProbe(tx, randomUUID(), observations[0])).toBe(false);
+      expect(await wantsFastWakeProbe(tx, solverId, { ...observations[0], fastWakeGatewayVersion: undefined })).toBe(false);
+      requestProbe = await demand();
+      expect(requestProbe).toBe(true);
+      await tx.execute(dsql`INSERT INTO pg_temp.progressive_fast_wake_disables VALUES ('review')`);
+      expect(await demand()).toBe(false);
+      await tx.execute(dsql`INSERT INTO pg_temp.progressive_fast_wake_claims VALUES (${unitId},${token})`);
+      await tx.execute(dsql`INSERT INTO pg_temp.progressive_cfd_attempts VALUES (${token},${unitId},${job.id},'running',NULL)`);
+      await tx.execute(dsql`INSERT INTO pg_temp.progressive_remote_dispatches VALUES (${job.id},${solverId})`);
+      expect(await demand()).toBe(true);
+      await tx.execute(dsql`UPDATE pg_temp.progressive_cfd_attempts SET finished_at = now()`);
+      expect(await demand()).toBe(false);
+    });
+    await sendRemoteSolverFleetHeartbeat(db, capabilityDb);
+    expect(inspections).toBe(0);
+    elapsed += 30_001;
+    await refreshProgressiveWorkerCapabilities(capabilityDb, engine, solverId);
+    requestProbe = false;
+    await sendRemoteSolverFleetHeartbeat(db, capabilityDb);
+    expect(observations.at(-1)?.fastWakeVersion).toBe(1);
+    expect(inspections).toBe(1);
+    await sendRemoteSolverFleetHeartbeat(db, capabilityDb);
+    expect(observations.at(-1)?.fastWakeVersion).toBeUndefined();
+    expect(inspections).toBe(1);
   });
 
   it("returns a timed-out pre-engine permit to the queue and releases only its exact intent", async () => {
