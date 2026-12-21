@@ -155,13 +155,94 @@ function selectorV2ProjectionSql(raw: SQL, guard: SQL): SQL {
   )`;
 }
 
+// A compact tail has one cold grid, projection and final integer field set.
+// The signed engine verifier checked the bytes and Mach. Rejoin each pin to
+// this archive and result attempt, including the role-to-catalog conversion.
+// Keep this work behind the V2 arm so ordinary credit never scans its inputs.
+function compactTailSql(raw: SQL, guard: SQL): SQL {
+  const artifacts = sql`${raw}.evidence_payload->'evidence_artifacts'`;
+  return sql`EXISTS (
+    WITH inputs AS MATERIALIZED (
+      SELECT item,substr(item->>'path',length('a0/evidence/')+1) AS path
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${artifacts})='array'
+        THEN ${artifacts} ELSE '[]'::jsonb END) item
+      WHERE starts_with(item->>'path','a0/evidence/')
+    ), scope AS (
+      SELECT 'openfoam/pressure_initialization/' || ${raw}.engine_case_slug || '/' ||
+          min(split_part(path,'/',4)) FILTER (WHERE starts_with(path,'openfoam/pressure_initialization/')) || '/' AS prefix,
+        'openfoam/logs/' || ${raw}.engine_case_slug || '/pressure-initialization.json' AS init,
+        'time_directories/' || ${raw}.iterations::text || '/' AS final_dir,
+        'VTK/' || ${raw}.engine_case_slug || '_' || ${raw}.iterations::text || '/internal.vtu' AS vtk,
+        min(path) FILTER (WHERE path LIKE 'openfoam/postProcessing/yPlus/%/yPlus.dat') AS yplus
+      FROM inputs
+      HAVING count(*)=count(DISTINCT path)
+        AND count(*) FILTER (WHERE path LIKE 'openfoam/postProcessing/yPlus/%/yPlus.dat')=1
+    ), required AS (
+      SELECT prefix || field AS path,'dictionary' AS role,NULL::text AS digest FROM scope,
+        unnest(${sql.param([...GAS_PROJECTION_FIELDS])}::text[]) field
+      UNION ALL SELECT prefix || 'log.potentialFoam','log',NULL FROM scope
+      UNION ALL SELECT prefix || 'pressure-initialization.json','quality_evidence',NULL FROM scope
+      UNION ALL SELECT prefix || ${GAS_TAIL_PASS},'quality_evidence',NULL FROM scope
+      UNION ALL SELECT init,'quality_evidence',NULL FROM scope
+      UNION ALL SELECT 'openfoam/constant/thermophysicalProperties','dictionary',NULL
+      UNION ALL SELECT 'openfoam/mesh_evidence/manifest.json','mesh_evidence',${guard}->>'mesh_manifest_sha256'
+      UNION ALL SELECT 'openfoam/mesh_evidence/' || name,'mesh_evidence',NULL FROM
+        unnest(ARRAY['system/blockMeshDict','logs/log.blockMesh','logs/log.checkMesh']) name
+      UNION ALL SELECT 'openfoam/constant/polyMesh/' || part,'mesh',NULL FROM
+        unnest(ARRAY['boundary','faces','neighbour','owner','points']) part
+      UNION ALL SELECT yplus,'y_plus',NULL FROM scope
+      UNION ALL SELECT vtk,'vtk_window',NULL FROM scope
+      UNION ALL SELECT final_dir || 'U','time_directory',${guard}->>'final_u_sha256' FROM scope
+      UNION ALL SELECT final_dir || 'T','time_directory',${guard}->>'final_t_sha256' FROM scope
+      UNION ALL SELECT final_dir || 'p','time_directory',${guard}->>'final_p_sha256' FROM scope
+    ), verified AS (
+      SELECT r.path, a.sha256, a.byte_size FROM required r
+      JOIN inputs i ON i.path=r.path OR (r.role='mesh' AND i.path=r.path || '.gz')
+      JOIN solver_evidence_artifact_members m ON m.archive_id=custody.id AND m.member_path=i.path
+      JOIN solver_evidence_artifacts a ON a.id=m.artifact_id AND a.result_id=${raw}.result_id
+        AND a.result_attempt_id=${raw}.id AND a.role=r.role
+        AND a.kind::text=CASE WHEN r.role IN ('quality_evidence','y_plus') THEN 'field_data'
+          WHEN r.role='mesh_evidence' THEN 'mesh' ELSE r.role END
+        AND a.sha256 ~ '^[0-9a-f]{64}$' AND a.byte_size BETWEEN 1 AND 9007199254740991
+      WHERE (r.digest IS NULL OR a.sha256=r.digest) AND i.item @> jsonb_build_object(
+        'kind',CASE WHEN r.role='mesh_evidence' THEN 'mesh_evidence' ELSE a.kind::text END,
+        'role',a.role,'sha256',a.sha256,'byte_size',a.byte_size)
+    ), proof AS (
+      SELECT jsonb_object_agg(path,jsonb_build_array(sha256,byte_size)) AS files
+      FROM verified HAVING count(*)=count(DISTINCT path) AND count(*)=(SELECT count(*) FROM required)
+    )
+    SELECT FROM scope,proof WHERE split_part(prefix,'/',4) ~ '^attempt-[0-9a-f]{32}$'
+      AND CASE WHEN yplus ~ '^openfoam/postProcessing/yPlus/(0|[1-9][0-9]{0,3})/yPlus[.]dat$'
+        THEN split_part(yplus,'/',4)::int<=${raw}.iterations ELSE false END
+      AND jsonb_typeof(${raw}.evidence_payload->'n_cells')='number'
+      AND ${raw}.evidence_payload->>'n_cells' ~ '^[1-9][0-9]{0,15}$'
+      AND ${raw}.evidence_payload->'n_cells'<='9007199254740991'::jsonb
+      AND jsonb_typeof(${guard}->'max_local_mach')='number'
+      AND ${guard}->'max_local_mach'>'0'::jsonb AND ${guard}->'max_local_mach'<'0.999999999999'::jsonb
+      AND ${guard}->>'mesh_manifest_sha256' ~ '^[0-9a-f]{64}$'
+      AND ${guard}->>'final_u_sha256' ~ '^[0-9a-f]{64}$'
+      AND ${guard}->>'final_t_sha256' ~ '^[0-9a-f]{64}$'
+      AND ${guard}->>'final_p_sha256' ~ '^[0-9a-f]{64}$'
+      AND NOT EXISTS (SELECT FROM inputs WHERE starts_with(path,'openfoam/fast_gas_selector/')
+        OR (starts_with(path,'time_directories/') AND NOT starts_with(path,final_dir))
+        OR (path LIKE '%/internal.vtu' AND path<>vtk)
+        OR (starts_with(path,'openfoam/pressure_initialization/') AND (NOT starts_with(path,prefix)
+          OR (right(path,5)='.json' AND path NOT IN (prefix || 'pressure-initialization.json',prefix || ${GAS_TAIL_PASS})))))
+      AND NOT EXISTS (SELECT FROM required r JOIN inputs i ON i.path=r.path || '.gz'
+        JOIN inputs plain ON plain.path=r.path WHERE r.role='mesh')
+      AND files->init=files->(prefix || 'pressure-initialization.json')
+      AND files->'openfoam/constant/thermophysicalProperties'=files->(prefix || 'original/constant/thermophysicalProperties')
+      AND files->(prefix || 'U.freestream')<>files->(prefix || 'U.applied')
+  )`;
+}
+
 function archivedHoldSql(raw: SQL, pilot: "wake" | "rho" | "gas", archiveId?: string): SQL {
   const rho = pilot !== "wake";
   const gas = pilot === "gas";
   const guard = gas ? sql`'fast_gas_selector_hold_guard'` :
     rho ? sql`'fast_rho_tail_hold_guard'` : sql`'fast_wake_hold_guard'`;
   const proof = sql`${raw}.evidence_payload->${guard}`;
-  const version = gas ? sql`${proof}->'version'` : sql`'1'::jsonb`;
+  const version = rho ? sql`${proof}->'version'` : sql`'1'::jsonb`;
   const start = sql`${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES - 1}::int`;
   const last = sql`'openfoam/postProcessing/forceCoeffs1/' ||
     (${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES}::int)::text || '/coefficient.dat'`;
@@ -198,7 +279,9 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho" | "gas", archiveId?: st
           AND ${gas ? sql`owner.envelope#>'{request,solver,fast_gas_selector_version}'=${version}
             AND NOT (owner.envelope#>'{request,solver}' ? 'fast_rho_tail_version')`
             : sql`NOT (owner.envelope#>'{request,solver}' ? 'fast_gas_selector_version')`}
-          AND ${rho ? sql`${gas ? sql`` : sql`owner.envelope#>'{request,solver,fast_rho_tail_version}'='1'::jsonb AND`}
+          AND ${rho ? sql`${gas ? sql`` : sql`owner.envelope#>'{request,solver,fast_rho_tail_version}'=${version}
+            AND (${version}='1'::jsonb OR (owner.envelope#>'{request,speeds}'='[90]'::jsonb
+              AND owner.envelope#>'{request,mesh,target_y_plus}'='40'::jsonb)) AND`}
             owner.envelope->'request' @> '{
             "mesh":{"mesher":"blockmesh-cgrid"},
             "solver":{"flow_solver_family":"rhoSimpleFoam","n_iterations":2300,
@@ -229,7 +312,10 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho" | "gas", archiveId?: st
         AND ${gas ? sql`CASE ${version}
           WHEN '1'::jsonb THEN ${gasProjectionSql(raw,true)}
           WHEN '2'::jsonb THEN ${selectorV2ProjectionSql(raw,proof)}
-          ELSE false END` : gasProjectionSql(raw,false)}
+          ELSE false END` : sql`CASE ${version}
+          WHEN '1'::jsonb THEN ${gasProjectionSql(raw,false)}
+          WHEN '2'::jsonb THEN ${compactTailSql(raw,proof)}
+          ELSE false END`}
         AND ${raw}.evidence_payload @> '{"solver_budget":{"version":1,"scope":"physical_case_v1","limit_seconds":900,"exhausted":false}}'::jsonb
         AND EXISTS (
           SELECT FROM solver_evidence_artifact_members member
@@ -255,7 +341,12 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho" | "gas", archiveId?: st
         ${gas ? sql`,'selected',${raw}.evidence_payload->${guard}->>'selected','selection_sha256',selection.sha256` : sql``})
         ${gas ? sql`|| CASE WHEN ${version}='2'::jsonb THEN jsonb_build_object(
           'trigger',${proof}->>'trigger','stock_decision_sha256',${proof}->>'stock_decision_sha256',
-          'selected_gate_sha256',${proof}->>'selected_gate_sha256') ELSE '{}'::jsonb END` : sql``})
+          'selected_gate_sha256',${proof}->>'selected_gate_sha256') ELSE '{}'::jsonb END` :
+          rho ? sql`|| CASE WHEN ${version}='2'::jsonb THEN jsonb_build_object(
+            'mesh_manifest_sha256',${proof}->>'mesh_manifest_sha256',
+            'final_u_sha256',${proof}->>'final_u_sha256','final_t_sha256',${proof}->>'final_t_sha256',
+            'final_p_sha256',${proof}->>'final_p_sha256','max_local_mach',${proof}->'max_local_mach',
+            'sonic_cells',0) ELSE '{}'::jsonb END` : sql``})
       AND ${raw}.evidence_payload @> jsonb_build_object(
         'case_slug',${raw}.engine_case_slug,'iterations',${raw}.iterations,'first_order_fallback',false,
         'mesh_recovery_version',3,'failure_disposition','none','method_key','openfoam.rans','fidelity','rans',

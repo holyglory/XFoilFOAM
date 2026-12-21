@@ -63,7 +63,7 @@ interface BoundUnit {
   has_case_history: boolean;
   requested_budget_seconds?: number;
   snapshot: {
-    mesh?: { mesher?: string };
+    mesh?: { mesher?: string; targetYPlus?: number };
     solver?: { fastRhoTailVersion?: number; fastGasSelectorVersion?: number };
     flowState: { speedMps: number };
     referenceGeometry: { referenceLengthM: number };
@@ -958,7 +958,8 @@ export async function recordProgressiveCfdEvidence(
       } else if (payload && Object.hasOwn(payload, "fast_gas_selector_hold_guard")) {
         throw new ProgressiveRemoteEvidenceConflict("FAST gas selector hold guard outside its assigned recipe");
       } else if (usesFastRhoTail(engineRequest) || tail !== undefined) {
-        if (!payload || tail !== 1 || engineRequest.solver?.fast_rho_tail_version !== 1 ||
+        if (!payload || (tail !== 1 && tail !== 2) || engineRequest.solver?.fast_rho_tail_version !== tail ||
+            (tail === 2 && (unit.snapshot.mesh?.targetYPlus !== 40 || unit.snapshot.flowState.speedMps !== 90)) ||
             mesher !== "blockmesh-cgrid" || payload.converged !== row.converged ||
             (row.valid_for_polar && payload.converged !== true))
           throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence differs from its immutable execution");

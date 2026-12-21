@@ -1,5 +1,5 @@
 import { isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector,
-  isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
+  isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail } from "./fast-rho-tail";
 import { isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import type { ProgressiveExecutionScope } from "./progressive-execution";
 import { parseRansHoldCertificate } from "./rans-hold-certificate";
@@ -81,26 +81,16 @@ export function hasFastGasSelectorHoldProof(value: unknown): boolean {
     hasGasProjection(point, guard.selected);
 }
 
-/** V2 requires the real, distinct archived stock and selected decisions.
- * The native hold replays the vectors. Custody must also bind these signed
- * references to the independently verified archive for this attempt. */
-export function hasFastGasSelectorHoldProofV2(value: unknown): boolean {
-  if (!hasGasHold(value, "gas", 2)) return false;
-  const point = value as PolarPoint;
-  const guard = point.fast_gas_selector_hold_guard!;
-  if (guard.version !== 2 || !digest(guard.selection_sha256) ||
-      !digest(guard.stock_decision_sha256) || !digest(guard.selected_gate_sha256)) return false;
-  const root = "a0/evidence/openfoam/";
-  const stock = root + "fast_gas_selector/stock/";
+function gasArchiveMembers(point: PolarPoint) {
   const members = new Map<string, EngineEvidenceArtifact>();
   for (const a of point.evidence_artifacts!) {
     if (members.has(a.path) || a.path.includes("\\") || a.path.split("/").some(part => !part || part === "." || part === ".."))
-      return false;
+      return null;
     members.set(a.path, a);
   }
   const one = (path: string, role: string, hash?: string) => {
     const entry = members.get(path);
-    return !!entry && entry.role === role && entry.kind === (role === "quality_evidence" ? "field_data" : role) &&
+    return !!entry && entry.role === role && entry.kind === (role === "quality_evidence" || role === "y_plus" ? "field_data" : role) &&
       digest(entry.sha256) && (hash === undefined || entry.sha256 === hash) &&
       Number.isSafeInteger(entry.byte_size) && entry.byte_size > 0;
   };
@@ -118,7 +108,7 @@ export function hasFastGasSelectorHoldProofV2(value: unknown): boolean {
           one(members.has(path) ? path : path + ".gz", "mesh");
       });
   }
-  function projection(base: string, scope: string, decision: string, hash: string) {
+  function projection(base: string, scope: string, decision: string, hash?: string) {
     const tree = base + "pressure_initialization/";
     const paths = [...members.keys()].filter(name => name.startsWith(tree));
     const attempt = paths[0]?.slice((tree + scope).length).split("/")[0];
@@ -131,6 +121,62 @@ export function hasFastGasSelectorHoldProofV2(value: unknown): boolean {
         !one(prefix + decision, "quality_evidence", hash) || !grid(base)) return null;
     return { prefix, attempt };
   }
+  return { members, one, same, projection };
+}
+
+// V2 retains the finite-edge V1 startup decision. There is only one grid
+// and one projection. The native verifier calculates Mach from every cell.
+// Bind its signed pins here and again to the broker's independent manifest.
+export function hasFastRhoTailHoldProofV2(value: unknown): boolean {
+  if (!hasGasHold(value, "rho", 2)) return false;
+  const point = value as PolarPoint;
+  const guard = point.fast_rho_tail_hold_guard!;
+  if (guard.version !== 2 || guard.sonic_cells !== 0 ||
+      !Number.isFinite(guard.max_local_mach) || !(guard.max_local_mach > 0 && 1 - guard.max_local_mach > 1e-12) ||
+      ![guard.mesh_manifest_sha256, guard.final_u_sha256, guard.final_t_sha256, guard.final_p_sha256].every(digest) ||
+      !Number.isSafeInteger(point.n_cells) || !(point.n_cells! > 0)) return false;
+  const lookup = gasArchiveMembers(point);
+  if (!lookup) return false;
+  const { members, one, same, projection } = lookup;
+  const root = "a0/evidence/openfoam/";
+  const selected = projection(root, point.case_slug + "/", GAS_TAIL_PASS);
+  if (!selected) return false;
+  const paths = [...members.keys()];
+  const yPlus = paths.filter(path => path.startsWith(root + "postProcessing/yPlus/") && path.endsWith("/yPlus.dat"));
+  const step = yPlus[0]?.slice((root + "postProcessing/yPlus/").length).split("/")[0];
+  const final = `a0/evidence/time_directories/${guard.end_iteration}/`;
+  const vtk = `a0/evidence/VTK/${point.case_slug}_${guard.end_iteration}/internal.vtu`;
+  const init = root + "logs/" + point.case_slug + "/pressure-initialization.json";
+  const thermo = root + "constant/thermophysicalProperties";
+  return !paths.some(path => path.startsWith(root + "fast_gas_selector/") ||
+      (path.endsWith("/internal.vtu") && path !== vtk) ||
+      (path.startsWith("a0/evidence/time_directories/") && !path.startsWith(final))) &&
+    one(init, "quality_evidence") && same(init, selected.prefix + "pressure-initialization.json") &&
+    one(thermo, "dictionary") && same(thermo, selected.prefix + "original/constant/thermophysicalProperties") &&
+    !same(selected.prefix + "U.freestream", selected.prefix + "U.applied") &&
+    one(root + "mesh_evidence/manifest.json", "mesh_evidence", guard.mesh_manifest_sha256) &&
+    one(root + "mesh_evidence/system/blockMeshDict", "mesh_evidence") &&
+    one(root + "mesh_evidence/logs/log.blockMesh", "mesh_evidence") &&
+    yPlus.length === 1 && /^(0|[1-9][0-9]{0,3})$/.test(step) && Number(step) <= guard.end_iteration &&
+    one(root + "postProcessing/yPlus/" + step + "/yPlus.dat", "y_plus") &&
+    one(vtk, "vtk_window") && one(final + "U", "time_directory", guard.final_u_sha256) &&
+    one(final + "T", "time_directory", guard.final_t_sha256) && one(final + "p", "time_directory", guard.final_p_sha256);
+}
+
+/** V2 requires the real, distinct archived stock and selected decisions.
+ * The native hold replays the vectors. Custody must also bind these signed
+ * references to the independently verified archive for this attempt. */
+export function hasFastGasSelectorHoldProofV2(value: unknown): boolean {
+  if (!hasGasHold(value, "gas", 2)) return false;
+  const point = value as PolarPoint;
+  const guard = point.fast_gas_selector_hold_guard!;
+  if (guard.version !== 2 || !digest(guard.selection_sha256) ||
+      !digest(guard.stock_decision_sha256) || !digest(guard.selected_gate_sha256)) return false;
+  const root = "a0/evidence/openfoam/";
+  const stock = root + "fast_gas_selector/stock/";
+  const lookup = gasArchiveMembers(point);
+  if (!lookup) return false;
+  const { members, one, same, projection } = lookup;
   const selection = root + "fast_gas_selector/selection.json";
   if (!one(selection, "quality_evidence", guard.selection_sha256) ||
       [...members.keys()].some(path => path.startsWith(root + "fast_gas_selector/") && path !== selection &&
@@ -177,7 +223,9 @@ function hasHoldProof(value: unknown, pilot: keyof typeof guards, version: 1 | 2
   if (Object.values(guards).some(key => key !== guards[pilot] && Object.hasOwn(point,key))) return false;
   const guard = point[guards[pilot]];
   const keys = pilot === "gas" ? [...guardKeys, "selected", "selection_sha256",
-    ...(version === 2 ? ["trigger", "stock_decision_sha256", "selected_gate_sha256"] : [])] : guardKeys;
+    ...(version === 2 ? ["trigger", "stock_decision_sha256", "selected_gate_sha256"] : [])] :
+    pilot === "rho" && version === 2 ? [...guardKeys, "mesh_manifest_sha256", "final_u_sha256",
+      "final_t_sha256", "final_p_sha256", "max_local_mach", "sonic_cells"] : guardKeys;
   if (!guard || typeof guard !== "object" || Array.isArray(guard) ||
       Object.keys(guard).length !== keys.length || !keys.every(key => Object.hasOwn(guard, key)) ||
       guard.version !== version || guard.sample_count !== 200 || guard.k_bound_iterations !== 0 ||
@@ -245,9 +293,12 @@ export function assertFastPilotPoint(
   }
   const p = point as PolarPoint;
   const v2 = gas && request.solver?.fast_gas_selector_version === 2;
-  const valid = v2 ? isFastGasSelectorRequestV2(request) :
-    gas ? isFastGasSelectorRequestV1(request) : isFastRhoTailRequestV1(request);
-  const proof = v2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof : hasFastRhoTailHoldProof;
+  const compact = !gas && request.solver?.fast_rho_tail_version === 2;
+  const valid = v2 ? isFastGasSelectorRequestV2(request) : gas ? isFastGasSelectorRequestV1(request) :
+    compact ? isFastRhoTailRequestV2(request) && request.execution_id === scope.executionId &&
+      request.aoa.angles?.[0] === p?.aoa_deg : isFastRhoTailRequestV1(request);
+  const proof = v2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof :
+    compact ? hasFastRhoTailHoldProofV2 : hasFastRhoTailHoldProof;
   if (!valid || !p || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
       scope.units[0].activeBudgetSeconds !== 900 || scope.units[0].alpha !== p.aoa_deg ||
       p.unsteady !== false || (p.fidelity != null && p.fidelity !== "rans") ||

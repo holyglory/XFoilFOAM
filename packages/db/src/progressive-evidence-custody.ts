@@ -17,6 +17,7 @@ import {
   ProgressiveRemoteEvidenceConflict,
   resolveProgressiveRemoteEvidence,
 } from "./progressive-remote-evidence";
+import { hasFastRhoTailHoldProofV2 } from "../../engine-client/src/fast-wake-hold";
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 
 export interface ProgressiveEvidenceCustodyReceipt {
@@ -176,10 +177,22 @@ export async function assertBoundReportedManifest(
   const guard = source.point[key];
   if (!guard || [wake,rho,gas].filter(Boolean).length!==1)
     throw new ProgressiveRemoteEvidenceConflict("Missing or ambiguous FAST pilot hold guard");
+  const compact = rho && guard.version === 2;
+  if (compact && !hasFastRhoTailHoldProofV2(source.point))
+    throw new ProgressiveRemoteEvidenceConflict("Incomplete compact FAST rho tail hold guard");
   const archived = gas ? fastGasSelectorArchivedHoldSql : rho ? fastRhoTailArchivedHoldSql : fastWakeArchivedHoldSql;
   const [verified] = await db.execute(sql`
     SELECT 1 FROM result_attempts raw WHERE raw.id=${attemptId}::uuid
       AND raw.evidence_payload->${key}::text=${JSON.stringify(guard)}::jsonb
+      ${compact ? sql`AND raw.evidence_payload->'evidence_artifacts'=${JSON.stringify(source.point.evidence_artifacts)}::jsonb
+        AND raw.evidence_payload->'n_cells'=to_jsonb(${source.point.n_cells}::bigint)
+        AND raw.aoa_deg=${source.point.aoa_deg} AND raw.engine_case_slug=${source.point.case_slug}
+        AND EXISTS (SELECT FROM progressive_remote_dispatches owner JOIN sim_jobs job ON job.id=owner.sim_job_id
+          WHERE owner.sim_job_id=raw.sim_job_id AND owner.envelope->'request'=job.request_payload->'engineRequest'
+            AND owner.envelope->'scope'=job.request_payload->'progressive'
+            AND owner.envelope#>'{request,solver,fast_rho_tail_version}'='2'::jsonb
+            AND owner.envelope#>'{request,speeds}'='[90]'::jsonb
+            AND owner.envelope#>'{request,mesh,target_y_plus}'='40'::jsonb)` : sql``}
       AND ${archived(sql`raw`, archiveId)}`);
   if (!verified)
     throw new ProgressiveRemoteEvidenceConflict(
