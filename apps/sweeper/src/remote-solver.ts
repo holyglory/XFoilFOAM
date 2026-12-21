@@ -1132,8 +1132,10 @@ async function heartbeat(
         AND NOT EXISTS (SELECT FROM sim_jobs job
           WHERE job.status IN ('pending','submitted','running','ingesting')
             OR (job.status='cancelled' AND job.engine_state IN ('cancelling','cancel_pending')))
+        -- An elapsed mirror can still receive an in-flight lease renewal.
+        -- Require closure of every locally active legacy promise.
         AND NOT EXISTS (SELECT FROM sync_sweep_promises p WHERE p.status='active'
-          AND p."expiresAt">clock_timestamp() AND p.request_payload->>'remoteSolver'='true'
+          AND p.request_payload->>'remoteSolver'='true'
           AND p.request_payload->>'executionContract' IS DISTINCT FROM 'progressive-cfd-v1')
     `).then(rows => rows.length === 1).catch(() => false);
   let response: Response;

@@ -9204,8 +9204,15 @@ describe("guarded remote whole-job disk submission", () => {
       await tx.update(simJobs).set({ status: "cancelled", engineState: "cancelled" }).where(eq(simJobs.id, job.id));
       await sendRemoteSolverFleetHeartbeat(tx, capabilityDb);
       expect(idleAt).toBeNull();
-      await tx.execute(dsql`UPDATE sync_sweep_promises SET request_payload = request_payload ||
-        '{"executionContract":"progressive-cfd-v1"}'::jsonb WHERE id=${job.envelope.promiseId}::uuid`);
+      // An elapsed mirror can still have a successful upstream renewal
+      // in transit. Its active owner must block the idle attestation too.
+      await tx.execute(dsql`UPDATE sync_sweep_promises SET "expiresAt"=clock_timestamp()-interval '1 minute'
+        WHERE id=${job.envelope.promiseId}::uuid`);
+      await sendRemoteSolverFleetHeartbeat(tx, capabilityDb);
+      expect(idleAt).toBeNull();
+      await tx.execute(dsql`UPDATE sync_sweep_promises SET "expiresAt"=clock_timestamp()+interval '1 hour',
+        request_payload = request_payload || '{"executionContract":"progressive-cfd-v1"}'::jsonb
+        WHERE id=${job.envelope.promiseId}::uuid`);
       await sendRemoteSolverFleetHeartbeat(tx, capabilityDb);
       expect(idleAt).toEqual(expect.any(String));
       expect(idleAt).toBe(sampleAt);
