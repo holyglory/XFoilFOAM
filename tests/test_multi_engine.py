@@ -494,6 +494,9 @@ def test_queue_reports_all_registered_routes_and_live_worker_consumers(
     )
 
     class FakeRedis:
+        def close(self):
+            pass
+
         @classmethod
         def from_url(cls, *_args, **_kwargs):
             return cls()
@@ -609,6 +612,9 @@ def test_queue_caches_runtime_inspection_until_worker_queue_binding_changes(
     settings = Settings(data_dir=tmp_path / "data")
 
     class FakeRedis:
+        def close(self):
+            pass
+
         @classmethod
         def from_url(cls, *_args, **_kwargs):
             return cls()
@@ -669,6 +675,151 @@ def test_queue_caches_runtime_inspection_until_worker_queue_binding_changes(
     assert changed["worker_queues"][0]["execution_pool"] == FOUNDATION_14.queue_name
 
 
+def test_queue_burst_observes_one_fresh_followup_after_the_running_poll(tmp_path, monkeypatch):
+    from collections import Counter
+    from concurrent.futures import Future, ThreadPoolExecutor
+    import threading
+    import redis as redis_module
+
+    settings = Settings(data_dir=tmp_path / "data")
+    started, release, joined = threading.Event(), threading.Event(), threading.Event()
+    counts = Counter()
+    lock = threading.Lock()
+    worker = "worker@engine"
+
+    class WaitingSample(Future):
+        def result(self, *args, **kwargs):
+            with lock:
+                counts["followers"] += 1
+                if counts["followers"] == 2:
+                    joined.set()
+            return super().result(*args, **kwargs)
+
+    class Inspector:
+        def __init__(self, timeout):
+            assert timeout == 1
+            self.thread = threading.get_ident()
+            self.used = False
+
+        def call(self, kind):
+            assert self.thread == threading.get_ident() and not self.used
+            self.used = True
+            with lock:
+                counts[kind] += 1
+                return counts[kind]
+
+        def active(self):
+            number = self.call("active")
+            if number == 1:
+                started.set()
+                assert release.wait(5)
+            return {worker: [{"id": str(number), "args": [f"job-{number}"]}]}
+
+        def reserved(self):
+            self.call("reserved")
+            return {worker: []}
+
+        def scheduled(self):
+            self.call("scheduled")
+            return {worker: []}
+
+        def active_queues(self):
+            self.call("bindings")
+            return {worker: [{"name": OPENCFD_2606.queue_name}]}
+
+        def conf(self):
+            self.call("conf")
+            return {worker: {"airfoilfoam_worker_runtime": {"execution_pool": OPENCFD_2606.queue_name,
+                    "engine": settings.engine_runtime_identity().model_dump(mode="json")}}}
+
+    class Depth:
+        def llen(self, _queue):
+            return 0
+
+        def close(self):
+            counts["closed"] += 1
+
+    monkeypatch.setattr(api_main, "get_settings", lambda: settings)
+    monkeypatch.setattr(api_main, "Future", WaitingSample)
+    monkeypatch.setattr(redis_module.Redis, "from_url", lambda *_: Depth())
+    monkeypatch.setattr(celery_app.control, "inspect", Inspector)
+    client = TestClient(api_main.create_app())
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        first = executor.submit(client.get, "/queue")
+        try:
+            assert started.wait(5)
+            later = [executor.submit(client.get, "/queue") for _ in range(3)]
+            assert joined.wait(5)
+            assert counts["active"] == 1
+        finally:
+            release.set()
+        assert first.result().json()["job_ids"] == ["job-1"]
+        replies = [poll.result().json() for poll in later]
+    assert all(r["job_ids"] == ["job-2"] and r["inspection_errors"] == {} for r in replies)
+    assert counts == Counter(active=2, reserved=2, scheduled=2, bindings=2, conf=1, followers=2, closed=2)
+    assert client.get("/queue").json()["job_ids"] == ["job-3"]
+    assert counts["conf"] == 1
+
+
+def test_queue_isolates_each_inspection_failure_and_recovers(tmp_path, monkeypatch):
+    import redis as redis_module
+
+    settings = Settings(data_dir=tmp_path / "data")
+    worker = "worker@engine"
+    failures = True
+
+    class Inspector:
+        def active(self):
+            if failures:
+                raise TimeoutError("active timed out")
+            return {worker: []}
+
+        def reserved(self):
+            return None if failures else {worker: []}
+
+        def scheduled(self):
+            return [] if failures else {worker: []}
+
+        def active_queues(self):
+            return {worker: [{"name": OPENCFD_2606.queue_name}]}
+
+        def conf(self):
+            if failures:
+                raise ConnectionError("runtime unavailable")
+            return {worker: {"airfoilfoam_worker_runtime": {"execution_pool": OPENCFD_2606.queue_name,
+                    "engine": settings.engine_runtime_identity().model_dump(mode="json")}}}
+
+    class BrokenDepth:
+        closed = 0
+
+        def llen(self, _queue):
+            raise ConnectionError("depth unavailable")
+
+        def close(self):
+            self.closed += 1
+
+    depth = BrokenDepth()
+    monkeypatch.setattr(api_main, "get_settings", lambda: settings)
+    monkeypatch.setattr(redis_module.Redis, "from_url", lambda *_: depth)
+    monkeypatch.setattr(celery_app.control, "inspect", lambda timeout: Inspector())
+    client = TestClient(api_main.create_app())
+    partial = client.get("/queue").json()
+    assert partial["inspection_errors"] == {
+        "active": "TimeoutError: active timed out",
+        "reserved": "Celery inspector returned no reserved task snapshot",
+        "scheduled": "Celery inspector returned an invalid scheduled task snapshot",
+    }
+    assert partial["worker_runtime_error"] == "ConnectionError: runtime unavailable"
+    assert not partial["inspection_workers"] and partial["worker_queues_error"] is None
+    assert partial["queue_depth"] is None and depth.closed == 1
+    failures = False
+    complete = client.get("/queue").json()
+    assert complete["worker_runtime_error"] is None and not complete["inspection_errors"]
+    assert complete["inspection_workers"] == {k: [worker] for k in ("active", "reserved", "scheduled")}
+    assert complete["worker_queues"][0]["engine"] == settings.engine_runtime_identity().model_dump(mode="json")
+    assert depth.closed == 2
+
+
 def test_queue_reports_incomplete_task_and_runtime_worker_coverage(
     tmp_path, monkeypatch
 ):
@@ -677,6 +828,9 @@ def test_queue_reports_incomplete_task_and_runtime_worker_coverage(
     settings = Settings(data_dir=tmp_path / "data")
 
     class FakeRedis:
+        def close(self):
+            pass
+
         @classmethod
         def from_url(cls, *_args, **_kwargs):
             return cls()
@@ -726,6 +880,9 @@ def test_queue_reports_unknown_worker_consumers_when_inspector_unavailable(
     settings = Settings(data_dir=tmp_path / "data")
 
     class FakeRedis:
+        def close(self):
+            pass
+
         @classmethod
         def from_url(cls, *_args, **_kwargs):
             return cls()

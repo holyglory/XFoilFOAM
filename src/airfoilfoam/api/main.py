@@ -11,11 +11,12 @@ import mimetypes
 import os
 import uuid
 from collections import Counter
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import ContextManager, Iterator, Literal
+from typing import Callable, ContextManager, Iterator, Literal
 
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException, Request, Response
@@ -832,6 +833,38 @@ def _summarize_tasks(tasks_by_worker: dict | None) -> list[dict]:
     return rows
 
 
+class _QueuePolls:
+    """Run one broker survey at a time, combining only callers waiting to start."""
+
+    def __init__(self) -> None:
+        self._running = Lock()
+        self._lock = Lock()
+        self._waiting: Future[dict] | None = None
+
+    def read(self, observe: Callable[[], dict]) -> dict:
+        with self._lock:
+            batch = self._waiting
+            leader = batch is None
+            if batch is None:
+                self._waiting = batch = Future()
+        if not leader:
+            return batch.result()
+
+        with self._running:
+            # A later reconciliation or drain check must never inherit a
+            # negative observation made before its request. Close enrollment
+            # before the first broadcast. Arrivals now share the next survey.
+            with self._lock:
+                self._waiting = None
+            try:
+                result = observe()
+            except BaseException as exc:
+                batch.set_exception(exc)
+                raise
+            batch.set_result(result)
+            return result
+
+
 def run_evidence_hydration_cache_maintenance_once(settings: Settings):
     """Reclaim expired/LRU hydration entries without requiring a media read."""
 
@@ -899,9 +932,8 @@ def create_app() -> FastAPI:
     # transport on the worker; polling it on every /queue request leaked
     # eventpoll descriptors until the worker reached RLIMIT_NOFILE. Cache only
     # a complete exact-binding snapshot and invalidate as soon as a worker or
-    # queue name changes. The lock is also a single-flight fence for concurrent
-    # queue requests.
-    worker_runtime_cache_lock = Lock()
+    # queue name changes. Queue surveys also serialize this cache's publication.
+    queue_polls = _QueuePolls()
     worker_runtime_cache_key: tuple[tuple[str, tuple[str, ...]], ...] | None = None
     worker_runtime_cache_value: dict[str, dict] | None = None
 
@@ -1307,16 +1339,29 @@ def create_app() -> FastAPI:
 
     @app.get("/queue")
     def queue_state() -> dict:
+        return queue_polls.read(observe_queue)
+
+    def observe_queue() -> dict:
         nonlocal worker_runtime_cache_key, worker_runtime_cache_value
         from ..celery_app import celery_app
 
-        inspect = celery_app.control.inspect(timeout=1.0)
         inspection_errors: dict[str, str] = {}
         inspection_workers: dict[str, list[str]] = {}
+        control = celery_app.control
+
+        def scan(kind: str):
+            # Each thread owns its Inspector and borrows one connection via
+            # SingleConnectionControl. No destination or reply limit: collect
+            # the full worker set independently for each command.
+            return getattr(control.inspect(timeout=1.0), kind)()
+
+        kinds = ("active", "reserved", "scheduled", "active_queues")
+        with ThreadPoolExecutor(max_workers=len(kinds), thread_name_prefix="queue-inspect") as pool:
+            replies = {kind: pool.submit(scan, kind) for kind in kinds}
 
         def inspect_tasks(kind: str) -> list[dict]:
             try:
-                snapshot = getattr(inspect, kind)()
+                snapshot = replies[kind].result()
                 if snapshot is None:
                     inspection_errors[kind] = (
                         f"Celery inspector returned no {kind} task snapshot"
@@ -1340,7 +1385,7 @@ def create_app() -> FastAPI:
         worker_queues_error: str | None = None
         worker_runtime_error: str | None = None
         try:
-            active_queue_replies = inspect.active_queues()
+            active_queue_replies = replies["active_queues"].result()
             if active_queue_replies is None:
                 worker_queues_error = "Celery inspector returned no active-queue snapshot"
             elif not isinstance(active_queue_replies, dict):
@@ -1370,45 +1415,40 @@ def create_app() -> FastAPI:
                             f"expected={sorted(expected_workers)!r}, "
                             f"observed={sorted(observed_workers)!r}"
                         )
-                # Keep the cold inspect, validation, and cache publication in
-                # one critical section. Concurrent queue polls must share one
-                # broker command rather than each leaking its own transport on
-                # the worker before the first response has populated the cache.
-                with worker_runtime_cache_lock:
-                    if (
-                        worker_runtime_cache_key == binding_key
-                        and worker_runtime_cache_value is not None
-                    ):
-                        config_replies = worker_runtime_cache_value
-                    else:
-                        try:
-                            config_replies = inspect.conf()
-                            if config_replies is None:
-                                worker_runtime_error = (
-                                    "Celery inspector returned no worker-runtime snapshot"
-                                )
-                                config_replies = {}
-                            elif not isinstance(config_replies, dict):
-                                worker_runtime_error = (
-                                    "Celery inspector returned an invalid worker-runtime snapshot"
-                                )
-                                config_replies = {}
-                            elif (
-                                set(str(worker) for worker in config_replies)
-                                != expected_workers
-                            ):
-                                worker_runtime_error = (
-                                    "Celery inspector worker-runtime coverage is incomplete: "
-                                    f"expected={sorted(expected_workers)!r}, "
-                                    "observed="
-                                    f"{sorted(str(worker) for worker in config_replies)!r}"
-                                )
-                            else:
-                                worker_runtime_cache_key = binding_key
-                                worker_runtime_cache_value = config_replies
-                        except Exception as exc:  # noqa: BLE001 - fail closed
-                            worker_runtime_error = f"{type(exc).__name__}: {exc}"
+                if (
+                    worker_runtime_cache_key == binding_key
+                    and worker_runtime_cache_value is not None
+                ):
+                    config_replies = worker_runtime_cache_value
+                else:
+                    try:
+                        config_replies = scan("conf")
+                        if config_replies is None:
+                            worker_runtime_error = (
+                                "Celery inspector returned no worker-runtime snapshot"
+                            )
                             config_replies = {}
+                        elif not isinstance(config_replies, dict):
+                            worker_runtime_error = (
+                                "Celery inspector returned an invalid worker-runtime snapshot"
+                            )
+                            config_replies = {}
+                        elif (
+                            set(str(worker) for worker in config_replies)
+                            != expected_workers
+                        ):
+                            worker_runtime_error = (
+                                "Celery inspector worker-runtime coverage is incomplete: "
+                                f"expected={sorted(expected_workers)!r}, "
+                                "observed="
+                                f"{sorted(str(worker) for worker in config_replies)!r}"
+                            )
+                        else:
+                            worker_runtime_cache_key = binding_key
+                            worker_runtime_cache_value = config_replies
+                    except Exception as exc:  # noqa: BLE001 - fail closed
+                        worker_runtime_error = f"{type(exc).__name__}: {exc}"
+                        config_replies = {}
                 worker_queues = [
                     {
                         "worker": worker,
@@ -1450,9 +1490,9 @@ def create_app() -> FastAPI:
         try:
             from redis import Redis
 
-            redis = Redis.from_url(settings.broker_url)
-            for queue_name in queue_depths:
-                queue_depths[queue_name] = int(redis.llen(queue_name))
+            with closing(Redis.from_url(settings.broker_url)) as redis:
+                for queue_name in queue_depths:
+                    queue_depths[queue_name] = int(redis.llen(queue_name))
             default_queue_depth = queue_depths.get(
                 get_openfoam_dialect(OPENCFD_2606_IDENTITY).queue_name
             )

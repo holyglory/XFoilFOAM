@@ -85,6 +85,84 @@ def test_application_control_uses_one_connection_without_weakening_task_pool(con
     assert '"ordinary_publisher_preserved": true' in result.stdout
 
 
+QUEUE = """
+import threading
+from pathlib import Path
+import sys
+import redis
+from fastapi.testclient import TestClient
+from kombu.pidbox import Mailbox
+from airfoilfoam import celery_app as broker
+from airfoilfoam.api import main
+from airfoilfoam.config import Settings
+
+settings = Settings(data_dir=Path(sys.argv[1]))
+main.get_settings = lambda: settings
+app = broker.celery_app = broker.make_celery()
+app.conf.update(broker_url="memory://", result_backend="cache+memory://", broker_pool_limit=4)
+pool = app.pool
+assert pool.limit == 4 and app.control.mailbox.producer_pool is None
+ready = threading.Barrier(4)
+original = Mailbox._publish
+seen = {}
+workers = ["worker-a", "worker-b"]
+route = settings.celery_queue
+runtime = {"execution_pool": route, "engine": settings.engine_runtime_identity().model_dump(mode="json")}
+
+class Depth:
+    def llen(self, name):
+        return int(name == route)
+
+    def close(self):
+        pass
+
+redis.Redis.from_url = lambda *_: Depth()
+
+def publish(self, command, arguments, destination, **kwargs):
+    assert destination is None and kwargs["timeout"] == 1.0 and kwargs["reply_ticket"]
+    original(self, command, arguments, destination, **kwargs)
+    if command != "conf":
+        seen[command] = (threading.get_ident(), id(self.connection), id(kwargs["channel"]),
+                         self.reply_queue.name, kwargs["reply_ticket"])
+        ready.wait(timeout=5)
+    for worker in workers:
+        if command == "active_queues":
+            value = [{"name": route}]
+        elif command == "conf":
+            value = {"airfoilfoam_worker_runtime": runtime}
+        else:
+            value = [{"id": worker + "-" + command, "args": [worker],
+                      "delivery_info": {"redelivered": command == "reserved"}}]
+        self._publish_reply({worker: value}, self.reply_exchange.name, self.oid,
+                            kwargs["reply_ticket"], channel=kwargs["channel"], serializer="json")
+
+Mailbox._publish = publish
+body = TestClient(main.create_app()).get("/queue").json()
+assert body["inspection_errors"] == {} and body["worker_queues_error"] is None, body
+assert body["worker_runtime_error"] is None and body["queue_depth"] == 1
+assert {w["worker"] for w in body["worker_queues"]} == set(workers)
+assert all(w["engine"] == runtime["engine"] for w in body["worker_queues"])
+assert set(seen) == {"active", "reserved", "scheduled", "active_queues"}
+assert all(len(set(column)) == 4 for column in zip(*seen.values()))
+for command in ("active", "reserved", "scheduled"):
+    assert body["inspection_workers"][command] == workers
+    assert sorted(t["task_id"] for t in body[command]) == [w+"-"+command for w in workers]
+assert body["duplicates"] == {worker: 3 for worker in workers}
+assert body["redelivered"] == body["reserved"] and body["job_ids"] == workers
+assert not pool._dirty and not app.control.mailbox.unclaimed
+assert not any(t.name.startswith("queue-inspect") for t in threading.enumerate())
+print("four isolated scans completed")
+"""
+
+
+def test_queue_uses_distinct_installed_control_channels_and_collects_every_worker(tmp_path):
+    environment = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+    result = subprocess.run([sys.executable, "-c", QUEUE, str(tmp_path)], env=environment,
+                            capture_output=True, timeout=20, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "four isolated scans completed" in result.stdout
+
+
 @pytest.mark.parametrize("field,value", [("job_id", "foreign"), ("execution_stopped", False),
                                         ("producer_stopped", False), ("namespace_verified", False),
                                         ("remaining", [1]), ("error", "unreadable"),
