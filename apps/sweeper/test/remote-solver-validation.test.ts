@@ -78,7 +78,7 @@ const { backfillLegacyBrokeredEvidence } =
 const { resetEngineBackoffForTests } = await import("../src/engine-backoff");
 const { refreshProgressiveWorkerCapabilities } =
   await import("../src/progressive-worker-capabilities");
-const { submitPendingJobWithLifecycleGuard } =
+const { GLOBAL_ADMISSION_WAIT_MS, submitPendingJobWithLifecycleGuard } =
   await import("../src/submit-lifecycle");
 const { submitProgressiveRemoteJob } = await import("../src/progressive-remote-submission");
 const { loadCandidateDiskAdmissionScope, refreshSubmissionDiskAdmission } = await import("../src/disk-admission");
@@ -8617,9 +8617,11 @@ describe("remote solver push validation regressions", () => {
     expect(candidateCount?.n).toBe(1);
 
     const acceptedTickStartedAt = performance.now();
-    await remoteSolverTick(db, { submitPolar } as unknown as EngineClient);
+    const maintenanceDisk = vi.fn(availableDisk);
+    await remoteSolverTick(db, { submitPolar, maintenanceDisk } as unknown as EngineClient);
     const acceptedTickMs = Math.round(performance.now() - acceptedTickStartedAt);
 
+    expect(maintenanceDisk).toHaveBeenCalled();
     expect(submitPolar).toHaveBeenCalledTimes(1);
     expect(submitPolar.mock.calls[0]?.[0].aoa.angles).toEqual([independentAoa]);
     expect(
@@ -8658,10 +8660,13 @@ describe("remote solver push validation regressions", () => {
     const submitRejected = vi.fn(async () => continuation);
 
     const rejectedTickStartedAt = performance.now();
+    maintenanceDisk.mockClear();
     await remoteSolverTick(db, {
       submitPolar: submitRejected,
+      maintenanceDisk,
     } as unknown as EngineClient);
 
+    expect(maintenanceDisk).toHaveBeenCalled();
     expect(submitRejected).toHaveBeenCalledTimes(1);
     expect(await resultForAoa(rejectedAoa)).toMatchObject({
       status: "queued",
@@ -9123,11 +9128,17 @@ describe("guarded remote whole-job disk submission", () => {
     const reservationObserved = new Promise<void>(resolve => { reservationCommitted = resolve; });
     const reservationGate = new Promise<void>(resolve => { releaseReservation = resolve; });
     let transactionCount = 0;
+    const realNow = performance.now.bind(performance);
+    let admissionDelay = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + admissionDelay);
     const observing = new Proxy(db, {
       get(target, key) {
         if (key === "transaction")
           return (work: (connection: DB) => Promise<unknown>) => {
             const call = ++transactionCount;
+            // The submit permit has established its deadline by the time it
+            // requests a connection. Diagnostics may read the clock earlier.
+            if (call === 3) admissionDelay = GLOBAL_ADMISSION_WAIT_MS + 1;
             const pending = target.transaction(work as never);
             if (call !== 2) return pending;
             return pending.then(async value => {
@@ -9139,25 +9150,14 @@ describe("guarded remote whole-job disk submission", () => {
         return Reflect.get(target, key);
       },
     }) as DB;
-    const realNow = performance.now.bind(performance);
-    let forceTimeout = false;
-    let timeoutClockRead = false;
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => {
-      if (!forceTimeout) return realNow();
-      if (!timeoutClockRead) {
-        timeoutClockRead = true;
-        return 0;
-      }
-      return 20_001;
-    });
     const running = submit(observing, job, f.engine, authorization([job.envelope]));
     try {
       await reservationObserved;
       expect(await db.execute(dsql`SELECT sim_job_id FROM progressive_worker_submission_intents
         WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(1);
-      forceTimeout = true;
       releaseReservation();
       await expect(running).resolves.toMatchObject({ kind: "waiting", reason: expect.stringContaining("timed out") });
+      expect(admissionDelay).toBe(GLOBAL_ADMISSION_WAIT_MS + 1);
       expect(f.submitPolar).not.toHaveBeenCalled();
       expect(await db.execute(dsql`SELECT sim_job_id FROM progressive_worker_submission_intents
         WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
