@@ -71,7 +71,7 @@ export function buildPolarRequest(opts: {
   airfoil: Airfoil;
   setup: SimulationSetupSnapshot;
   /** Only the reviewed progressive composer can use a pilot execution snapshot. */
-  fastRhoTailVersion?: 1;
+  fastRhoTailVersion?: 1 | 2;
   fastGasSelectorVersion?: 1 | 2;
   aoaList: number[];
   wave: number;
@@ -112,7 +112,9 @@ export function buildPolarRequest(opts: {
        setup.solver.nIterations !== 2300 || aoaList.length !== 1 || speeds !== undefined)))
     throw new Error("FAST gas selector snapshot requires its exact single-angle progressive assignment");
   if (tail !== opts.fastRhoTailVersion || (tail !== undefined &&
-      (tail !== 1 || wave !== 1 || solverFamily !== "rhoSimpleFoam" ||
+      ((tail !== 1 && tail !== 2) || wave !== 1 || solverFamily !== "rhoSimpleFoam" ||
+       (tail === 2 && (setup.flowState.speedMps !== 90 || setup.mesh.targetYPlus !== 40 ||
+         setup.mesh.mesher !== "blockmesh-cgrid" || setup.solver.timeCoordinate !== undefined)) ||
        setup.solver.nIterations !== 2300 || aoaList.length !== 1 || speeds !== undefined)))
     throw new Error("FAST rho tail snapshot requires its exact single-angle progressive assignment");
   const timeCoordinate = setup.solver.timeCoordinate;
@@ -207,7 +209,7 @@ export function buildPolarRequest(opts: {
       ? { urans_precalc_mesh: meshBlock(setup.uransPrecalcMesh) }
       : {}),
     solver: {
-      ...(tail === 1 ? { fast_rho_tail_version: tail } : {}),
+      ...(tail !== undefined ? { fast_rho_tail_version: tail } : {}),
       ...(selector !== undefined ? { fast_gas_selector_version: selector } : {}),
       ...(solverFamily
         ? { flow_solver_family: solverFamily }

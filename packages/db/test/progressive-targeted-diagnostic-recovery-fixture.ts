@@ -701,6 +701,8 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   const settled = await settleProgressiveRemoteJob(db,executionId);
   if (!hold) {
     if (clipped) {
+      if (envelope.request.solver?.fast_rho_tail_version)
+        await verifyStoppedTail(db,envelope);
       expect(await db.execute(sql`SELECT raw.cl,raw.cd,raw.cm,raw.error,
         raw.evidence_payload->'quality_warnings' AS warnings,
         raw.evidence_payload->>'failure_disposition' AS disposition,attempt.active_seconds,
@@ -863,23 +865,57 @@ async function stageCancelledMirror(tx: DB, envelope: Envelope) {
     })}::jsonb`);
 }
 
+// V1 can retain a recovery diagnosis. Neither a pending state nor a plan
+// admits an unsteady FAST assignment. Compact cannot create that plan at all.
+async function verifyStoppedTail(db: DB, envelope: Envelope) {
+  const {fastPassAllowsUnitSql,fastPassFrontierSql} = await import("../src/progressive-fast-pass-admission");
+  const {progressiveFastBindingSql} = await import("../src/progressive-execution-policy");
+  const {scope} = envelope;
+  const compact = envelope.request.solver?.fast_rho_tail_version === 2;
+  // The actual ordinary selector must also refuse this work when asked
+  // specifically for physical-time recovery.
+  expect(await claim(db,envelope,true,false)).toEqual([]);
+  const [closed] = await db.execute(sql`
+    WITH ${fastPassFrontierSql(scope.epochId)}
+    SELECT unit.attempts, unit.state, unit.lease_token,
+      EXISTS (SELECT FROM progressive_cfd_recovery_plans r
+        JOIN progressive_cfd_recovery_claims claim ON claim.recovery_plan_id=r.id WHERE r.unit_id=unit.id) AS claimed,
+      ${fastPassAllowsUnitSql()} AS nominated, ${progressiveFastBindingSql(sql`false`)} AS permits_transient,
+      (SELECT r.recipe#>>'{selection,solver}' FROM progressive_cfd_recovery_plans r
+        WHERE r.unit_id=unit.id AND r.parent_attempt_token=attempt.token) AS recovery,
+      (SELECT count(*)::int FROM progressive_cfd_attempts a WHERE a.unit_id=unit.id) AS issued
+    FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+    JOIN progressive_work work ON work.id=unit.work_id JOIN progressive_generations generation ON generation.id=work.generation_id
+    WHERE attempt.token=${scope.units[0].token}::uuid AND attempt.sim_job_id=${scope.executionId}::uuid`);
+  expect(closed).toMatchObject({attempts:1,issued:1,lease_token:null,claimed:false,nominated:false,permits_transient:false});
+  if (compact) expect(closed).toMatchObject({state:"gap",recovery:null});
+  else expect(closed.recovery).toBe("rhoPimpleFoam");
+}
+
 async function pilotWorkerObservation(db: DB, solverId: string, token: string,
-  family: "wake" | "rho" | "gas" | "gas-v2" | "mixed", fleet?: {staging?:Envelope}) {
+  family: "wake" | "rho" | "rho-v2" | "gas" | "gas-v2" | "mixed", fleet?: {staging?:Envelope}) {
   const {wakeFixture} = await import("../../../apps/sweeper/test/fast-wake-capability-fixture");
-  const {refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest,recordFastGasSelectorProbeRequest,recordFastGasSelectorV2ProbeRequest} =
+  const {refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest,
+    recordFastRhoTailV2ProbeRequest,recordFastGasSelectorProbeRequest,recordFastGasSelectorV2ProbeRequest} =
     await import("../../../apps/sweeper/src/progressive-worker-capabilities");
   const {sendRemoteSolverFleetHeartbeat} = await import("../../../apps/sweeper/src/remote-solver");
   const {health,inventory,workers} = wakeFixture();
+  const compact = family==="rho-v2";
   const v2 = family==="gas-v2";
   const selector = family==="gas" || v2;
-  const gateway = fleet
-    ? {fast_gas_projection_version:1,fast_gas_selector_v2_version:2,fast_gas_selector_version:1,fast_rho_tail_version:1}
-    : {fast_gas_projection_version:1, ...(v2 ? {fast_gas_selector_v2_version:2} : {}), ...(selector ? {fast_gas_selector_version:1} : {fast_rho_tail_version:1})};
+  const gateway = {
+    fast_gas_projection_version:1,
+    ...(compact ? {fast_rho_tail_v2_version:2} : {}),
+    ...(fleet || !selector ? {fast_rho_tail_version:1} : {}),
+    ...(fleet || selector ? {fast_gas_selector_version:1} : {}),
+    ...(fleet || v2 ? {fast_gas_selector_v2_version:2} : {}),
+  };
   const engine = {
     healthDetails: async () => ({...health,urans_recovery_version:14,...gateway}),
     capabilities: async () => ({...inventory,...gateway}),
     fastWakeWorkers: async () => workers,
     fastRhoTailWorkers: async () => ({...workers,fast_rho_tail_version:1,fast_gas_projection_version:1}),
+    fastRhoTailV2Workers: async () => ({...workers,...gateway}),
     fastGasSelectorV2Workers: async () => ({...workers,...gateway}),
     fastGasSelectorWorkers: async () => ({...workers,fast_gas_selector_version:1,fast_gas_projection_version:1}),
   } as unknown as import("../../engine-client/src").EngineClient;
@@ -892,9 +928,9 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
       await tx.execute(sql`UPDATE sync_api_settings SET remote_solver_cpu_budget=96 WHERE id=1`);
       await tx.execute(sql`UPDATE sweeper_state SET cpu_slots=96,max_concurrent_jobs=96 WHERE id=1`);
     }
-    const probe = v2 ? recordFastGasSelectorV2ProbeRequest : selector ? recordFastGasSelectorProbeRequest
+    const probe = compact ? recordFastRhoTailV2ProbeRequest : v2 ? recordFastGasSelectorV2ProbeRequest : selector ? recordFastGasSelectorProbeRequest
       : family==="wake" ? recordFastWakeProbeRequest : recordFastRhoTailProbeRequest;
-    const header = v2 ? "x-xfoilfoam-fast-gas-selector-v2-probe" : selector ? "x-xfoilfoam-fast-gas-selector-probe"
+    const header = compact ? "x-xfoilfoam-fast-rho-tail-v2-probe" : v2 ? "x-xfoilfoam-fast-gas-selector-v2-probe" : selector ? "x-xfoilfoam-fast-gas-selector-probe"
       : family==="wake" ? "x-xfoilfoam-fast-wake-probe" : "x-xfoilfoam-fast-rho-tail-probe";
     probe(tx,solverId,true);
     if (family==="mixed") recordFastWakeProbeRequest(tx,solverId,true);
@@ -903,7 +939,7 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
       expect(String(url)).toBe(`${pilotHub}/solvers/${solverId}/heartbeat`);
       expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
       samples.push(JSON.parse(String(init?.body)));
-      return Response.json({}, {headers:{[header]:v2 ? "2" : "1",
+      return Response.json({}, {headers:{[header]:compact || v2 ? "2" : "1",
         ...(family==="mixed" ? {"x-xfoilfoam-fast-wake-probe":"1"} : {})}});
     });
     try {
@@ -923,6 +959,14 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   });
   expect(samples).toHaveLength(fleet?.staging ? 4 : 3);
   expect(samples.at(-1)!.metadata).not.toHaveProperty("fastPilotDrainedAt");
+  if (compact) {
+    expect(samples.at(-1)!.metadata.progressiveExecution).not.toHaveProperty("fastRhoTailV2Version");
+    for (const {metadata} of samples.slice(0,-1)) {
+      expect(metadata.progressiveExecution).toMatchObject({fastRhoTailGatewayVersion:1,
+        fastRhoTailV2GatewayVersion:2,fastRhoTailV2Version:2,fastGasProjectionVersion:1});
+      expect(metadata.progressiveExecution).not.toHaveProperty("fastRhoTailVersion");
+    }
+  }
   if (fleet?.staging) expect(samples[2]).toMatchObject({status:"solving",activePromiseCount:1,
     health:{execution:{reservedCpuSlots:0,activeJobs:1}},metadata:{fastPilotDrainedAt:null}});
   expect(samples[0].metadata.fastPilotDrainedAt).toBeNull();
@@ -963,7 +1007,7 @@ async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:s
     expect(await submit()).toMatchObject({kind:"waiting"});
     expect(grant).not.toHaveBeenCalled();
     await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
-    if (gas) {
+    if (gas || envelope.request.solver?.fast_rho_tail_version===2) {
       expect(await submitProgressiveRemoteJob(tx,engine,id,grant)).toMatchObject({kind:"waiting"});
       expect(prepare).not.toHaveBeenCalled();
       expect(grant).not.toHaveBeenCalled();
@@ -996,6 +1040,28 @@ async function verifyPilotWithdrawal(db: DB, envelope: Envelope, campaignId: str
   const {recoverStaleProgressiveRemoteDispatches} = await import("../src/progressive-remote-stale-recovery");
   const id = envelope.scope.executionId;
   const closed = (tx: DB) => pilotDispatchesClosed(tx,envelope.solverId);
+  const tail = envelope.request.solver?.fast_rho_tail_version;
+  if (tail) await rollback(db,"the other rho pool proof cannot start this exact window",async tx=>{
+    const {authorizeProgressiveRemoteStart} = await import("../src/progressive-remote-start");
+    const [job] = await tx.execute(sql`SELECT request_payload->>'fastPilotWindowId' AS window_id
+      FROM sim_jobs WHERE id=${id}::uuid`);
+    expect(job.window_id).toEqual(expect.any(String));
+    // Give the registered claimant a real open window and matching pool.
+    // Recovery-only demand must not consume this or another nomination.
+    expect(await claimProgressiveCfdBatch(tx,{
+      owner:`remote-progressive-${envelope.solverId}`,remoteSolverId:envelope.solverId,requireSweeperEnabled:true,
+      leaseSeconds:120,solverBudgetVersion:2,allowedSolverFamilies:["rhoPimpleFoam"],
+      ...(tail===2 ? {fastRhoTailV2Version:2} : {fastRhoTailVersion:1}),
+    })).toEqual([]);
+    const other = tail===2 ? {fastRhoTailVersion:1} : {fastRhoTailV2GatewayVersion:2,fastRhoTailV2Version:2};
+    await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,'{progressiveExecution}',
+      ((metadata->'progressiveExecution') - 'fastRhoTailVersion' - 'fastRhoTailV2Version') || ${JSON.stringify(other)}::jsonb)
+      WHERE id=${envelope.solverId}::uuid`);
+    expect(await authorizeProgressiveRemoteStart(tx,{solverId:envelope.solverId,executionId:id,
+      contentSignature:envelope.contentSignature,pilotWindowId:String(job.window_id)})).toMatchObject({kind:"wait"});
+    expect(await tx.execute(sql`SELECT id FROM sim_jobs WHERE id=${id}::uuid
+      AND request_payload ? 'remoteStartAuthorization'`)).toHaveLength(0);
+  });
   await rollback(db,"withdrawn before authorization",async tx=>{
     await tx.execute(sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${envelope.promiseId}::uuid`);
     await tx.execute(sql`UPDATE sim_jobs SET "updatedAt"=clock_timestamp()-interval '7 hours' WHERE id=${id}::uuid`);
@@ -1061,7 +1127,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
         headers:{"x-xfoilfoam-solver-token":token,...(expected ? {"x-xfoilfoam-fast-pilot-fence":"3"} : {})},payload:sample});
       expect(response.statusCode,response.body).toBe(200);
       expect(response.headers["x-xfoilfoam-fast-pilot-fence"]).toBe(expected);
-      const names = {wake:"wake",rho:"rho-tail",gas:"gas-selector","gas-v2":"gas-selector-v2"};
+      const names = {wake:"wake",rho:"rho-tail","rho-v2":"rho-tail-v2",gas:"gas-selector","gas-v2":"gas-selector-v2"};
       for (const [kind,name] of Object.entries(names))
         expect(response.headers[`x-xfoilfoam-fast-${name}-probe`],name)
           .toBe(demand && kind===family ? (v2 ? "2" : "1") : undefined);

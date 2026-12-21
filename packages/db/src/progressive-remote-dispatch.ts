@@ -260,9 +260,12 @@ export async function bindProgressiveRemoteDispatch(
     const selector = usesFastGasSelector(envelope.request);
     if (selector || usesFastRhoTail(envelope.request)) {
       const { rhoTailWorkerReady } = await import("./progressive-fast-rho-tail-policy");
+      const compact = envelope.request.solver?.fast_rho_tail_version===2;
+      if (compact && (typeof payload.fastPilotWindowId!=="string" || job.admission_cpu_slots!==1))
+        throw new RhoTailAuthorityError("Compact FAST rho tail requires the exact dedicated window and one slot");
       if (!await rhoTailWorkerReady(connection,input.solverId,selector
         ? envelope.request.solver?.fast_gas_selector_version===2 ? "gas_selector_v2" : "gas_selector"
-        : "rho_tail"))
+        : compact ? "rho_tail_v2" : "rho_tail"))
         throw new RhoTailAuthorityError("Selected solver has no current FAST gas pilot readiness");
       await assertRhoTailExecutionOwner(connection, {
         request: envelope.request, scope: envelope.scope, remoteSolverId: input.solverId,

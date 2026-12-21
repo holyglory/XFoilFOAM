@@ -6,8 +6,8 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 import { isFastWakeRequestV1, usesFastWake } from "../../engine-client/src/fast-wake";
 import { assertRegisteredShortWorkOnlyDispatch, RegisteredShortWorkOnlyWait } from "./registered-short-work-only";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
-import { assertRhoTailExecutionOwner, gasSelectorRequestVersion, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
-import { usesFastRhoTail, isFastRhoTailRequestV1, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
+import { assertRhoTailExecutionOwner, gasSelectorRequestVersion, rhoTailRequestVersion, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
+import { usesFastRhoTail, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
 export const PROGRESSIVE_REMOTE_START_LEASE_SECONDS = 900;
@@ -81,6 +81,7 @@ export async function authorizeProgressiveRemoteStart(
         reason: "The campaign no longer owns this execution stage",
       };
     const rho = usesFastRhoTail(initialEnvelope.request);
+    const compact = initialEnvelope.request.solver?.fast_rho_tail_version === 2;
     const gas = usesFastGasSelector(initialEnvelope.request);
     const wake = usesFastWake(initialEnvelope.request);
     const [solver] = await connection.execute(sql`
@@ -179,6 +180,7 @@ export async function authorizeProgressiveRemoteStart(
       settings.remote_solver_enabled ||
       !solver.recent ||
       input.pilotWindowId !== pilotWindowId ||
+      (compact && typeof pilotWindowId!=="string") ||
       (generation.campaign_status === "paused") !== (pilotWindowId !== undefined)
     )
       return {
@@ -232,9 +234,12 @@ export async function authorizeProgressiveRemoteStart(
       sql`SELECT clock_timestamp() AS now`,
     );
     const now = new Date(clock.now as string | Date);
-    if (rho && (!solver.authenticated || !isFastRhoTailRequestV1(envelope.request) ||
-        observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastRhoTailVersion !== 1))
-      return { kind: "wait", reason: "Selected worker has not confirmed FAST rho tail v1" };
+    if (rho) {
+      const worker = observedProgressiveRemoteCapabilities(solver.metadata, now);
+      if (!solver.authenticated || rhoTailRequestVersion(envelope.request)!==(compact ? 2 : 1) ||
+          (compact ? worker?.fastRhoTailV2Version !== 2 || pilotDeadline===undefined : worker?.fastRhoTailVersion !== 1))
+        return { kind: "wait", reason: `Selected worker has not confirmed FAST rho tail v${compact ? 2 : 1}` };
+    }
     if (gas) {
       const version = gasSelectorRequestVersion(envelope.request);
       const worker = observedProgressiveRemoteCapabilities(solver.metadata, now);

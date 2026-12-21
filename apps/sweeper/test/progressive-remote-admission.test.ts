@@ -14,6 +14,7 @@ import {
   progressiveWorkerCapabilityMetadata,
   recordFastWakeProbeRequest,
   recordFastRhoTailProbeRequest,
+  recordFastRhoTailV2ProbeRequest,
   recordFastGasSelectorProbeRequest,
   recordFastGasSelectorV2ProbeRequest,
   refreshProgressiveWorkerCapabilities,
@@ -77,6 +78,7 @@ function serviceFixture() {
   });
   const fastWakeWorkers = vi.fn().mockResolvedValue(wakeFixture().workers);
   const fastRhoTailWorkers = vi.fn();
+  const fastRhoTailV2Workers = vi.fn();
   const fastGasSelectorWorkers = vi.fn();
   const fastGasSelectorV2Workers = vi.fn();
   return {
@@ -86,6 +88,7 @@ function serviceFixture() {
     inventory,
     fastWakeWorkers,
     fastRhoTailWorkers,
+    fastRhoTailV2Workers,
     fastGasSelectorWorkers,
     fastGasSelectorV2Workers,
     engine: {
@@ -93,6 +96,7 @@ function serviceFixture() {
       capabilities: inventory,
       fastWakeWorkers,
       fastRhoTailWorkers,
+      fastRhoTailV2Workers,
       fastGasSelectorWorkers,
       fastGasSelectorV2Workers,
     } as unknown as EngineClient,
@@ -133,19 +137,20 @@ describe("registered FAST wake capability", () => {
   const selected = "11111111-1111-4111-8111-111111111111";
   const read = (db: DB) => progressiveWorkerCapabilityMetadata(db, performance.now(), selected);
 
-  it.each(["rho tail", "gas selector", "gas selector v2"])("keeps %s readiness independent and registration-bound with no default worker probe", async family => {
+  it.each(["rho tail", "rho tail v2", "gas selector", "gas selector v2"])("keeps %s readiness independent and registration-bound with no default worker probe", async family => {
+    const compact = family === "rho tail v2";
     const gas = family === "gas selector";
-    const v2 = family === "gas selector v2";
+    const v2 = compact || family === "gas selector v2";
     const required = v2 ? 2 : 1;
-    const base = v2 ? {fast_gas_selector_version:1} : {};
-    const versionKey = v2 ? "fast_gas_selector_v2_version" : gas ? "fast_gas_selector_version" : "fast_rho_tail_version";
-    const gateway = v2 ? "fastGasSelectorV2GatewayVersion" : gas ? "fastGasSelectorGatewayVersion" : "fastRhoTailGatewayVersion";
-    const worker = v2 ? "fastGasSelectorV2Version" : gas ? "fastGasSelectorVersion" : "fastRhoTailVersion";
-    const probe = v2 ? recordFastGasSelectorV2ProbeRequest : gas ? recordFastGasSelectorProbeRequest : recordFastRhoTailProbeRequest;
+    const base = compact ? {fast_rho_tail_version:1} : v2 ? {fast_gas_selector_version:1} : {};
+    const versionKey = compact ? "fast_rho_tail_v2_version" : v2 ? "fast_gas_selector_v2_version" : gas ? "fast_gas_selector_version" : "fast_rho_tail_version";
+    const gateway = compact ? "fastRhoTailV2GatewayVersion" : v2 ? "fastGasSelectorV2GatewayVersion" : gas ? "fastGasSelectorGatewayVersion" : "fastRhoTailGatewayVersion";
+    const worker = compact ? "fastRhoTailV2Version" : v2 ? "fastGasSelectorV2Version" : gas ? "fastGasSelectorVersion" : "fastRhoTailVersion";
+    const probe = compact ? recordFastRhoTailV2ProbeRequest : v2 ? recordFastGasSelectorV2ProbeRequest : gas ? recordFastGasSelectorProbeRequest : recordFastRhoTailProbeRequest;
     vi.useFakeTimers();
     vi.spyOn(performance,"now").mockImplementation(()=>Date.now());
     const f = serviceFixture();
-    const lookup = v2 ? f.fastGasSelectorV2Workers : gas ? f.fastGasSelectorWorkers : f.fastRhoTailWorkers;
+    const lookup = compact ? f.fastRhoTailV2Workers : v2 ? f.fastGasSelectorV2Workers : gas ? f.fastGasSelectorWorkers : f.fastRhoTailWorkers;
     const {health,inventory,workers} = wakeFixture();
     f.healthDetails.mockResolvedValue({...health,...base,[versionKey]:required,fast_gas_projection_version:1});
     f.inventory.mockResolvedValue({...inventory,...base,[versionKey]:required,fast_gas_projection_version:1});
@@ -163,14 +168,33 @@ describe("registered FAST wake capability", () => {
       expect(read(f.db).progressiveExecution?.[worker]).toBe(expected);
       expect(read(f.db).progressiveExecution?.fastGasProjectionVersion).toBe(expected ? 1 : undefined);
       if (v2) expect(read(f.db).progressiveExecution?.fastGasSelectorVersion).toBeUndefined();
+      if (compact) expect(read(f.db).progressiveExecution?.fastRhoTailVersion).toBeUndefined();
       expect(read(f.db).progressiveExecution?.fastWakeVersion).toBeUndefined();
       expect(progressiveWorkerCapabilityMetadata(f.db,performance.now(),"other")
         .progressiveExecution?.[worker]).toBeUndefined();
     }
-    if (!v2) expect(f.fastGasSelectorV2Workers).not.toHaveBeenCalled();
+    if (!compact) expect(f.fastRhoTailV2Workers).not.toHaveBeenCalled();
+    if (!v2 || compact) expect(f.fastGasSelectorV2Workers).not.toHaveBeenCalled();
     if (!gas) expect(f.fastGasSelectorWorkers).not.toHaveBeenCalled();
     if (gas || v2) expect(f.fastRhoTailWorkers).not.toHaveBeenCalled();
     expect(f.fastWakeWorkers).not.toHaveBeenCalled();
+    if (compact) {
+      const sample = read(f.db);
+      for (const change of [
+        {fastRhoTailGatewayVersion:undefined}, {fastRhoTailV2GatewayVersion:undefined},
+        {fastRhoTailV2Version:"2"}, {fastRhoTailV2Version:1}, {fastGasProjectionVersion:undefined},
+        {engine:OPENCFD_2606_ENGINE}, {meshRecoveryVersion:4}, {executionPools:["other"]},
+      ]) expect(parseProgressiveRemoteCapabilities({...sample.progressiveExecution,...change})
+        ?.fastRhoTailV2Version).toBeUndefined();
+      expect(observedProgressiveRemoteCapabilities(sample,
+        new Date(Date.parse(sample.progressiveExecutionObservedAt!)+60_000))).toBeNull();
+      await vi.advanceTimersByTimeAsync(30_001);
+      probe(f.db,selected,true);
+      lookup.mockRejectedValueOnce(new Error("offline"));
+      await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
+      expect(read(f.db).progressiveExecution?.fastRhoTailV2Version).toBeUndefined();
+      expect(read(f.db).progressiveExecution?.fastRhoTailV2GatewayVersion).toBe(2);
+    }
     probe(f.db,selected,false);
     expect(read(f.db).progressiveExecution?.[worker]).toBeUndefined();
     expect(read(f.db).progressiveExecution?.fastGasProjectionVersion).toBeUndefined();
@@ -307,6 +331,18 @@ describe("registered FAST wake capability", () => {
         meshRecoveryVersion: 3, solverBudgetVersion: 2, cpuSlots: 1, ...extra,
       })).rejects.toThrow("FAST wake");
     }
+    const compact = { stage:2, remainingActiveSeconds:900, fastPilot:{solverId:"worker",windowId:"window"},
+      recipe:{recipe_id:"openfoam-fast-rho-tail-v2",mesh:{mesher:"blockmesh-cgrid"}} } as unknown as ProgressiveCfdLease;
+    const worker = {remoteSolverId:"worker",meshRecoveryVersion:3,solverBudgetVersion:2,cpuSlots:1,fastRhoTailV2Version:2};
+    for (const extra of [{fastPilot:undefined},{stage:3},{remainingActiveSeconds:899},
+      {budgetExtension:{}},{recoveryPlanId:"plan"},{localStepPolicyId:"local"}]) {
+      await expect(composeProgressiveCfdJob({transaction} as unknown as DB,
+        [{...compact,...extra} as ProgressiveCfdLease],worker)).rejects.toThrow("FAST rho tail");
+    }
+    await expect(composeProgressiveCfdJob({transaction} as unknown as DB,[compact],
+      {...worker,fastRhoTailV2Version:undefined,fastRhoTailVersion:1})).rejects.toThrow("FAST rho tail");
+    await expect(composeProgressiveCfdJob({transaction} as unknown as DB,[compact,compact],worker))
+      .rejects.toThrow("FAST rho tail");
     expect(transaction).not.toHaveBeenCalled();
   });
 
@@ -331,17 +367,27 @@ describe("registered FAST wake capability", () => {
     ]);
   });
 
-  it.each(["rho", "gas selector", "gas selector v2"])("refuses an older or changed %s execution, then posts only the single reviewed request", async family => {
-    const v2 = family==="gas selector v2";
-    const gas = family==="gas selector" || v2;
+  it.each(["rho", "rho v2", "gas selector", "gas selector v2"])("refuses an older or changed %s execution, then posts only the single reviewed request", async family => {
+    const compact = family==="rho v2";
+    const v2 = compact || family==="gas selector v2";
+    const gas = family==="gas selector" || family==="gas selector v2";
     const marker = gas ? "fast_gas_selector_version" : "fast_rho_tail_version";
-    const path = v2 ? "/capabilities/fast-gas-selector-workers?version=2" : gas ? "/capabilities/fast-gas-selector-workers" : "/capabilities/fast-rho-tail-workers";
+    const basePath = gas ? "/capabilities/fast-gas-selector-workers" : "/capabilities/fast-rho-tail-workers";
+    const path = basePath + (v2 ? "?version=2" : "");
     const { sourceAirModel } = await import("../../../packages/core/test/fixtures/source-air-model");
     const { request, health, inventory, workers, engine, pool } = wakeFixture();
     request.speeds = [90];
     if (gas) request.airfoil.points = [[2,0],[1,0.1],[0,0],[1,-0.1],[2,0]];
     request.fluid = { gas: sourceAirModel(), density: 1.225, kinematic_viscosity: 1.5e-5 };
     request.flow_state = { temperature_k: 288.15, pressure_pa: 101325 };
+    if (compact) {
+      const air = sourceAirModel();
+      const density = 101325/(air.gas_constant*288.15);
+      request.airfoil.points = [[1,0.001],[0.5,0.05],[0,0],[0.5,-0.05],[1,-0.001]];
+      request.fluid = {gas:air,density,kinematic_viscosity:air.reference_dynamic_viscosity/density};
+      request.roughness = {sand_grain_height:0,roughness_constant:0.5};
+      request.solver!.turbulence = {model:"kOmegaSST",intensity:0.001,viscosity_ratio:10};
+    }
     for (const mesh of [request.mesh!, request.urans_mesh!, request.urans_precalc_mesh!])
       mesh.mesher = "blockmesh-cgrid";
     Object.assign(request.solver!, {
@@ -351,10 +397,12 @@ describe("registered FAST wake capability", () => {
     const client = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
     let installed = false;
     let legacy = "";
-    const v2Markers = (side:string) => v2 && legacy !== "v2-"+side ? {fast_gas_selector_v2_version:2} : {};
+    const v2Markers = (side:string) => v2 && legacy !== "v2-"+side
+      ? compact ? {fast_rho_tail_v2_version:2} : {fast_gas_selector_v2_version:2} : {};
     const posted: unknown[] = [];
     const preflight = (candidate: typeof request) => gas
-      ? client.prepareFastGasSelectorSubmission(candidate) : client.submitPolar(candidate);
+      ? client.prepareFastGasSelectorSubmission(candidate) : compact
+      ? client.prepareFastRhoTailSubmission(candidate) : client.submitPolar(candidate);
     const calls: string[] = [];
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       calls.push(url);
@@ -372,7 +420,7 @@ describe("registered FAST wake capability", () => {
       posted.push(JSON.parse(String(init.body)));
       return Response.json({ state: "pending", requested_engine: engine, requested_execution_pool: pool });
     });
-    if (gas) {
+    if (gas || compact) {
       await expect(client.submitPolar(request)).rejects.toThrow("registered start authorization");
       expect(calls).toEqual([]);
     }
@@ -387,6 +435,18 @@ describe("registered FAST wake capability", () => {
       const bad = structuredClone(request);
       Object.assign(bad.solver!, edit);
       await expect(preflight(bad)).rejects.toMatchObject({ code: marker + "_mismatch" });
+    }
+    if (compact) {
+      for (const change of [
+        {speeds:[166]}, {aoa:{angles:[0,1]}}, {fluid:{...request.fluid,density:request.fluid!.density!*1.01}},
+        {roughness:{...request.roughness,sand_grain_height:0.001}},
+        {airfoil:{points:[[1,0],[0.5,0.05],[0,0],[0.5,-0.05],[1,0]] as [number,number][]}},
+        {mesh:{...request.mesh,target_y_plus:1},urans_mesh:undefined,urans_precalc_mesh:undefined},
+        {mesh:{...request.mesh,mesher:"blockmesh-cgrid-finite-compact-v1"}},
+        {urans_mesh:{...request.mesh,target_y_plus:1}},
+        {solver:{...request.solver,fast_gas_selector_version:2 as const}},
+        {resources:{...request.resources,case_solver_budget_seconds:901}},
+      ]) await expect(preflight({...request,...change})).rejects.toMatchObject({code:marker+"_mismatch"});
     }
     if (gas) {
       // BACJ repeats the first point after a finite vertical segment. Test
@@ -409,7 +469,7 @@ describe("registered FAST wake capability", () => {
     const send = gas ? await client.prepareFastGasSelectorSubmission(request) : await client.prepareFastRhoTailSubmission(request);
     if (v2) {
       expect(calls).toContain("http://isolated.invalid"+path);
-      expect(calls).not.toContain("http://isolated.invalid/capabilities/fast-gas-selector-workers");
+      expect(calls).not.toContain("http://isolated.invalid"+basePath);
     }
     request.speeds[0] = 166;
     await send();

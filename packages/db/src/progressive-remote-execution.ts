@@ -2,7 +2,7 @@ import {
   validateProgressiveExecutionScope,
   type ProgressiveExecutionScope,
 } from "../../engine-client/src/progressive-execution";
-import { isFastRhoTailRequestV1, usesFastRhoTail, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
+import { isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 
@@ -37,7 +37,8 @@ export function sealProgressiveRemoteExecution(input: {
   requireUuid(input.promiseId);
   const scope = validateProgressiveExecutionScope(input.request, input.scope);
   if (usesFastRhoTail(input.request) && (scope.stage!==2 || scope.units.length!==1 || scope.continuation ||
-      !isFastRhoTailRequestV1(input.request))) throw new Error("Invalid FAST rho tail assignment");
+      (!isFastRhoTailRequestV1(input.request) && !isFastRhoTailRequestV2(input.request))))
+    throw new Error("Invalid FAST rho tail assignment");
   if (usesFastGasSelector(input.request) && (scope.stage!==2 || scope.units.length!==1 || scope.continuation ||
       (!isFastGasSelectorRequestV1(input.request) && !isFastGasSelectorRequestV2(input.request)))) throw new Error("Invalid FAST gas selector assignment");
   const request = JSON.parse(
