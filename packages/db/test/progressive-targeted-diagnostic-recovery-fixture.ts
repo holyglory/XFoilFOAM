@@ -341,6 +341,22 @@ function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock
     JSON.stringify({ [selected ? "fast_gas_selector" : "fast_rho_tail"]: { version: 1, maximum_iterations: end } })));
   const selection = selected && file("openfoam/fast_gas_selector/selection.json","quality_evidence",
     JSON.stringify({ version:1, selected }));
+  if (selected) {
+    const root = `openfoam/pressure_initialization/${slug}/attempt-${"1".repeat(32)}/`;
+    for (const [field, bytes] of Object.entries({
+      "U.freestream":"internalField uniform (166 0 0);",
+      "U.potential":"internalField nonuniform List<vector> 2 ((166 0 0) (305 0 0));",
+      "U.applied":"internalField nonuniform List<vector> 2 ((166 0 0) (305 0 0));",
+      "original/0/T":"internalField uniform 288.15;", "original/0/p":"internalField uniform 101325;",
+      "original/constant/thermophysicalProperties":"thermo janaf;",
+    })) files.push(file(root + field,"dictionary",bytes));
+    files.push(file(root + "pressure-initialization.json","quality_evidence",JSON.stringify({ version:3,applied:true })));
+    if (selected === "stock")
+      files.push(file(root + "stock-subsonic-v1.json","quality_evidence",
+        JSON.stringify({ version:1,guard:"conserved_total_enthalpy_subsonic_v1",gate:{subsonic:true} })));
+    else files.push(file("openfoam/fast_gas_selector/stock/pressure-initialization.json","quality_evidence",
+      JSON.stringify({ version:3,applied:false,fallback_reason:"exceeds_available_stagnation_enthalpy" })));
+  }
   if (selection) files.push(selection);
   const manifest = Buffer.from(JSON.stringify({ files }));
   const evidenceBase = "a0/evidence";
@@ -424,6 +440,21 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     const [source] = progressiveReportedPointSources(refused.result!);
     expect(() => progressiveRemotePointProjection({ ...source, report: refused!, envelope })).toThrow(guardError);
     const proof = point[guard]!;
+    if (gas) {
+      const decision = selected === "stock" ? "/stock-subsonic-v1.json" :
+        "/fast_gas_selector/stock/pressure-initialization.json";
+      for (const suffix of [decision,"/U.applied","/U.potential","/U.freestream","/original/0/T"]) {
+        const missing = structuredClone(report);
+        const pruned = fixture.artifacts.filter(a => !a.path.endsWith(suffix));
+        expect(pruned).toHaveLength(fixture.artifacts.length - 1);
+        for (const item of [...missing.result!.polars[0].points,...missing.result!.polars[0].attempts!])
+          item.evidence_artifacts = pruned;
+        await expect(reportProtocol.validateStoredProgressiveReport(missing,envelope)).rejects.toThrow(guardError);
+        expect(() => reportProtocol.validateHistoricalProgressiveReport(missing,envelope)).toThrow(guardError);
+        const [incomplete] = progressiveReportedPointSources(missing.result!);
+        expect(() => progressiveRemotePointProjection({ ...incomplete, report:missing, envelope })).toThrow(guardError);
+      }
+    }
     const invalid = [
       ...(gas ? [{ selected:"fallback" }, { selected:null }, { selection_sha256:"b".repeat(64) },
         { selection_sha256:fixture.selection!.sha256.toUpperCase() }] : []),
@@ -444,6 +475,9 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       ...(rho ? [{ solver_active_seconds: 900 }, { solver_budget: null },
         { evidence_artifacts: fixture.artifacts.filter(a => a.role !== "force_coefficients") }] : []),
       ...(gas ? [
+        { evidence_artifacts:fixture.artifacts.map(a => a.path.endsWith("/U.applied")
+          ? {...a,path:a.path.replace("attempt-1","attempt-2")} : a) },
+        { evidence_artifacts:[...fixture.artifacts,fixture.artifacts.find(a=>a.path.endsWith("/U.potential"))] },
         { evidence_artifacts:fixture.artifacts.filter(a=>a.role!=="dictionary") },
         { evidence_artifacts:[...fixture.artifacts,fixture.artifacts.at(-1)] },
         { evidence_artifacts:fixture.artifacts.map(a=>a.role==="quality_evidence" ? {...a,kind:"dictionary"} : a) },
@@ -573,6 +607,14 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,
     ARRAY[${guard}::text,'pressure_limited_iterations'],'1')`)).toBe(false);
   if (gas) {
+    for (const suffix of ["/U.potential","/U.applied","/original/0/T",selected === "stock"
+      ? "/stock-subsonic-v1.json" : "/fast_gas_selector/stock/pressure-initialization.json"]) {
+      const index = fixture.artifacts.findIndex(a => a.path.endsWith(suffix));
+      expect(index).toBeGreaterThan(0);
+      expect(await credit(sql`r.evidence_payload #- ARRAY['evidence_artifacts',${String(index)}::text]`)).toBe(false);
+      expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],
+        to_jsonb(repeat('2',64)))`)).toBe(false);
+    }
     expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selected}',to_jsonb('other'::text))`))
       .toBe(false);
     expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selection_sha256}',

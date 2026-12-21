@@ -24,11 +24,14 @@ from ..models import CaseSpec, PolarRequest
 from . import potential_initialization as native
 from .budget import BudgetedRunner
 from .dialects import dialect_for_runner
+from .execution import CompressibleExecution
 from .rans_hold import root_entry
 from .runner import InfrastructureError, RunResult
 
 _SELECTION = "openfoam/fast_gas_selector/selection.json"
 _INIT = "potentialFoam -initialiseUBCs -pName pXfoilfoamInitial"
+_STOCK_PASS = "stock-subsonic-v1.json"
+_STOCK_REFUSAL = "stock-sonic-refusal-v1.json"
 
 
 def _require(ok, reason):
@@ -49,30 +52,40 @@ def _read(path):
     return path.read_bytes()
 
 
-def _replacement_gate(context, freestream_squared, peak_squared):
+def _projection_gate(context, freestream_squared, peak_squared):
     """For the pinned air model h(T) and a²(T) increase over this interval.
     The fastest cell has the lowest implied T and the largest Mach. This is
     an admissibility check only. Never clip U or change either p or T.
     """
+    _require(0 <= freestream_squared < math.inf and 0 <= peak_squared < math.inf, "projection velocity")
     gas = context.gas
     total = native._specific_enthalpy(context, context.state.temperature_k) + freestream_squared / 2
     target = total - peak_squared / 2
     lo, hi = gas.nasa7.minimum_temperature_k, gas.nasa7.maximum_temperature_k
-    _require(0 <= peak_squared < math.inf
-             and native._specific_enthalpy(context, lo) < target <= native._specific_enthalpy(context, hi),
-             "replacement enthalpy domain")
+    _require(native._specific_enthalpy(context, lo) < target <= native._specific_enthalpy(context, hi),
+             "projection enthalpy domain")
     temperature = native._temperature_from_enthalpy(context, target)
     sound_squared = gas.gamma_at(temperature) * gas.gas_constant * temperature
-    _require(lo < temperature <= hi and 0 < sound_squared < math.inf, "replacement temperature")
+    _require(lo < temperature <= hi and 0 < sound_squared < math.inf, "projection temperature")
     mach = math.sqrt(peak_squared / sound_squared)
+    _require(math.isfinite(mach), "projection local Mach")
     return dict(total_enthalpy_j_kg=total, implied_temperature_k=temperature,
                 local_sound_speed_m_s=math.sqrt(sound_squared), maximum_local_mach=mach,
                 subsonic=mach < 1 and not math.isclose(mach, 1, rel_tol=1e-12))
 
 
+def _stock_receipt(projection, gate):
+    return _encode(dict(version=1, guard="conserved_total_enthalpy_subsonic_v1",
+                        projection=projection, gate=gate))
+
+
 def _projection(case, context, spec, cells, result):
     _require(type(result) is RunResult and result.command == _INIT and result.ok and not result.timed_out
              and result.stdout.strip(), "potential command")
+    return _projection_evidence(case, context, spec, cells, result.stdout.encode())
+
+
+def _projection_evidence(case, context, spec, cells, log):
     raw = _read(case / "pressure-initialization.json")
     info = json.loads(raw)
     scope = info["attempt_directory"]
@@ -84,7 +97,7 @@ def _projection(case, context, spec, cells, result):
              and type(info["returncode"]) is int and info["returncode"] == 0
              and re.fullmatch(r"attempt-[0-9a-f]{32}", scope) and list(folder.iterdir()) == [attempt]
              and _read(attempt / "pressure-initialization.json") == raw
-             and _read(attempt / "log.potentialFoam") == result.stdout.encode(), "startup receipt")
+             and _read(attempt / "log.potentialFoam") == log, "startup receipt")
     protected = ("0/p", "0/T", "constant/thermophysicalProperties")
     _require(info["protected_sha256"] == {p: _sha(_read(attempt / "original" / p)) for p in protected}
              == {p: _sha(_read(case / p)) for p in protected}, "thermodynamic inputs")
@@ -113,7 +126,7 @@ def _projection(case, context, spec, cells, result):
                 fallback_reason=info["fallback_reason"], maximum_proposed_velocity=math.sqrt(peak2),
                 maximum_adiabatic_velocity=math.sqrt(limit2), freestream_sha256=_sha(original),
                 proposed_velocity_sha256=_sha(proposed), velocity_sha256=_sha(applied),
-                potential_log_sha256=_sha(result.stdout.encode())), free2, peak2
+                potential_log_sha256=_sha(log)), free2, peak2
 
 
 def _mesh(mesh, case, resolved, spec, requested, engine):
@@ -282,9 +295,17 @@ def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, canc
         _require(not replacement and grid["direct"] and grid["mesher"] == STOCK
                  and projection["fallback_reason"] == ENTHALPY_REFUSAL, "non-direct or second refusal")
         return False
+    gate = _projection_gate(runner.flow_execution, free2, peak2)
     if replacement:
-        gate = record["replacement_gate"] = _replacement_gate(runner.flow_execution, free2, peak2)
-        _require(gate["subsonic"], "replacement local Mach")
+        record["replacement_gate"] = gate
+    else:
+        # A stock sonic refusal is not the enthalpy fallback trigger. Preserve
+        # the applied projection and its decision, but never start a solver.
+        attempt = case / native.PRESSURE_INITIALIZATION_DIR / projection["attempt_directory"]
+        name = _STOCK_PASS if gate["subsonic"] else _STOCK_REFUSAL
+        with (attempt / name).open("xb") as stream:
+            stream.write(_stock_receipt(projection, gate))
+    _require(gate["subsonic"] is True, "replacement local Mach" if replacement else "stock local Mach")
     selection.capture(case, mesh, rejected=False)
     selection.selected = "segmented" if replacement else "stock"
     return True
@@ -348,14 +369,34 @@ def verify_gas_selection(directory: Path, outcome) -> tuple[str, str]:
     chosen = proof.starts[-1]
     _require(chosen["projection"]["applied"] is True and chosen["projection"]["fallback_reason"] is None
              and chosen["mesh"]["n_cells"] == outcome.n_cells, "selected projection")
+    # Replay the actual velocity vectors against the pinned request before
+    # issuing a positive hold. A plausible scalar in a receipt is insufficient.
+    request = proof.request
+    spec, = request.cases()
+    context = CompressibleExecution(request.solver.flow_solver_family, request.fluid.gas,
+                                    request.flow_state, request.solver.turbulent_prandtl)
+    scope = chosen["projection"]["attempt_directory"]
+    _require(re.fullmatch(r"attempt-[0-9a-f]{32}", scope), "selected attempt")
+    attempt = directory / native.PRESSURE_INITIALIZATION_DIR / scope
+    projection, free2, peak2 = _projection_evidence(
+        directory, context, spec, outcome.n_cells, _read(attempt / "log.potentialFoam"))
+    gate = _projection_gate(context, free2, peak2)
+    _require(_encode(projection) == _encode(chosen["projection"]) and gate["subsonic"] is True,
+             "selected local Mach")
     if proof.selected == "segmented":
         first = proof.starts[0]
         _require(first["mesh"]["direct"] and first["mesh"]["mesher"] == STOCK
                  and first["projection"]["applied"] is False
                  and first["projection"]["fallback_reason"] == ENTHALPY_REFUSAL
                  and chosen["mesh"]["direct"] and chosen["mesh"]["mesher"] == SEGMENTED
-                 and chosen["replacement_gate"]["subsonic"] is True
-                 and 0 <= chosen["replacement_gate"]["maximum_local_mach"] < 1, "selection policy")
+                 and _encode(chosen.get("replacement_gate")) == _encode(gate), "selection policy")
+    else:
+        # The versioned receipt is included in members_sha256, the selection
+        # digest and the archive. An old stock selection has no such proof.
+        member = f"openfoam/pressure_initialization/{directory.name}/{scope}/{_STOCK_PASS}"
+        receipt = _stock_receipt(projection, gate)
+        _require(proof.members.get(member) == (attempt / _STOCK_PASS, "quality_evidence", len(receipt), _sha(receipt)),
+                 "stock projection receipt")
     bundles = [a for a in outcome.evidence_artifacts if a.kind == "engine_bundle"]
     _require(len(bundles) == 1 and bundles[0].metadata.get("evidenceBase") == "a0/evidence", "archive scope")
     removed = bundles[0].metadata.get("rawLocalEvidenceDisposition") == "removed"
