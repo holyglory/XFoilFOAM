@@ -36,12 +36,14 @@ it("reads fragmented and combined messages without closing stdin after the first
 
 /** Replace ssh completely with a local real Node child. No host/container,
  * network service, remote endpoint or credential is accessed by these tests. */
-async function localHistoryChild(program: string) {
+async function localHistoryChild(program: string, runtime: "node" | "tsx" = "node") {
   const root = await mkdtemp(join(tmpdir(), "history-child-"));
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  // Only peers importing the real TypeScript wire need the loader.
+  const loader = runtime === "tsx" ? " --import tsx" : "";
   await writeFile(join(root, "peer.mjs"), program);
   await writeFile(join(root, "ssh"), "#!/bin/sh\nexec " + quote(process.execPath)
-    + " --import tsx " + quote(join(root, "peer.mjs")) + "\n", { mode: 0o700 });
+    + loader + " " + quote(join(root, "peer.mjs")) + "\n", { mode: 0o700 });
   vi.stubEnv("PATH", root + ":" + process.env.PATH);
   return { root, async close() { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); } };
 }
@@ -53,7 +55,7 @@ it("classifies a real peer's normal idle expiry without claiming a safe retry wi
     const { attemptRpc } = await import(${JSON.stringify(wire)});
     await attemptRpc(async () => ({ready:true}), 'worker');
     await writeFile(new URL('./expired', import.meta.url), 'closed');
-  `);
+  `, "tsx");
   const endpoint = new HistorySshEndpoint("fixture-worker", "fixture-sweeper", "/app/fixture.ts", false, "worker");
   try {
     expect(await endpoint.ask({ operation: "bound", attemptReadSession: "worker" })).toEqual({ ready: true });
@@ -154,7 +156,13 @@ it("retains an actual child termination signal without reopening its read sessio
   } finally { await session.close(); await fixture.close(); }
 });
 
-it("does not infer read expiry from a fresh channel, a missing acknowledgement, or a write", async () => {
+// A clean EOF requires a new process per scenario. Give each peer its own
+// normal test deadline and check the session state that produced the refusal.
+it.each([
+  ["a fresh channel", false, true, false],
+  ["a missing acknowledgement", true, false, false],
+  ["a write", true, true, true],
+] as const)("does not infer read expiry from %s", async (_name, first, ack, write) => {
   const fixture = await localHistoryChild(`
     import { createInterface } from 'node:readline';
     let count=0;
@@ -165,16 +173,18 @@ it("does not infer read expiry from a fresh channel, a missing acknowledgement, 
       else process.exit(0);
     }
   `);
+  const endpoint = new HistorySshEndpoint("fixture-worker", "fixture-sweeper", "/app/fixture.ts", write, "worker");
   try {
-    for (const [first, ack, write] of [[false, true, false], [true, false, false], [true, true, true]]) {
-      const endpoint = new HistorySshEndpoint("fixture-worker", "fixture-sweeper", "/app/fixture.ts", write, "worker");
-      try {
-        if (first) await endpoint.ask({ operation: "bound", first, ack, attemptReadSession: "worker" });
-        const error = await endpoint.ask({ operation: write ? "commit" : "prepare", attemptReadSession: "worker" }).catch(error => error);
-        expect(error).toMatchObject({ operation: "remote_helper", category: "input", retryable: false });
-      } finally { await endpoint.close(); }
+    if (first) {
+      expect(await endpoint.ask({ operation: "bound", first, ack, attemptReadSession: "worker" })).toEqual({ ready: true });
+      expect(endpoint.continuesAttemptReadSession).toBe(ack);
     }
-  } finally { await fixture.close(); }
+    const operation = write ? "commit" : "prepare";
+    const error = await endpoint.ask({ operation, attemptReadSession: "worker" }).catch(error => error);
+    expect(error).toMatchObject({ operation: "remote_helper", category: "input", retryable: false,
+      rpc: { operation, stage: "read", exitCode: 0, signal: null, reused: first,
+        completedMessages: first ? 1 : 0, readSessionAcknowledged: first && ack } });
+  } finally { await endpoint.close(); await fixture.close(); }
 });
 
 it("prints only bounded RPC diagnostics from the actual watch CLI when a real child crashes", async () => {
@@ -228,7 +238,7 @@ it.each([
       throw new HistoryOperationError(r.kind==="delivery" ? "attempt_confirm_delivery_active" :
         "attempt_confirm_ingest_active","database_busy",true);
     }, "worker");
-  `);
+  `, "tsx");
   const endpoint = new HistorySshEndpoint("fixture-worker","fixture-sweeper","/app/fixture.ts",true,"worker");
   try {
     const error = await endpoint.ask({operation:"confirm",kind,attemptId:"SECRET",
@@ -238,54 +248,46 @@ it.each([
   } finally { await endpoint.close(); await fixture.close(); }
 });
 
-it("keeps SQL lock and exact ingest-owner retries typed across the history wire without retrying integrity failures", async () => {
-  const root = await mkdtemp(join(tmpdir(), "history-replay-wire-"));
-  vi.stubEnv("PATH", root + ":" + process.env.PATH);
+it.each([
+  {
+    name: "SQL lock timeout",
+    wire: hzAttemptRpcFailure("attempt_replay", {cause:{code:"55P03"}}),
+    expected: {operation:"attempt_replay_lock_timeout",category:"database_busy",retryable:true},
+  },
+  {
+    name: "typed ingest owner",
+    wire: hzAttemptRpcFailure("attempt_replay", new HistoryOperationError("attempt_replay_ingest_active", "database_busy", true)),
+    expected: {operation:"attempt_replay_ingest_active",category:"database_busy",retryable:true},
+  },
+  {
+    name: "untyped ingest message",
+    wire: hzAttemptRpcFailure("attempt_replay", new Error("attempt_replay_ingest_active")),
+    expected: {operation:"attempt_replay",category:"integrity",retryable:false},
+  },
+  {
+    name: "integrity refusal",
+    wire: hzAttemptRpcFailure("attempt_replay", new HistoryOperationError("attempt_replay", "integrity")),
+    expected: {operation:"attempt_replay",category:"integrity",retryable:false},
+  },
+  {
+    name: "ingest operation with integrity category",
+    wire: {operation:"attempt_replay_ingest_active",category:"integrity",retryable:false},
+    expected: {operation:"attempt_replay_ingest_active",category:"integrity",retryable:false},
+  },
+])("preserves replay retry classification over the history wire for $name", async ({wire, expected}) => {
+  const fixture = await localHistoryChild(`
+    import { createInterface } from 'node:readline';
+    createInterface({input:process.stdin}).once('line', line => {
+      process.stdout.write(JSON.stringify({id:JSON.parse(line).id,error:${JSON.stringify(wire)}})+'\\n');
+      process.stdin.destroy();
+    });
+  `);
+  const endpoint = new HistorySshEndpoint("fixture-worker", "fixture-sweeper", "/app/fixture.ts");
   try {
-    const cases = [
-      {
-        wire: hzAttemptRpcFailure("attempt_replay", {cause:{code:"55P03"}}),
-        expected: {operation:"attempt_replay_lock_timeout",category:"database_busy",retryable:true},
-      },
-      {
-        wire: hzAttemptRpcFailure("attempt_replay", new HistoryOperationError("attempt_replay_ingest_active", "database_busy", true)),
-        expected: {operation:"attempt_replay_ingest_active",category:"database_busy",retryable:true},
-      },
-      {
-        wire: hzAttemptRpcFailure("attempt_replay", new Error("attempt_replay_ingest_active")),
-        expected: {operation:"attempt_replay",category:"integrity",retryable:false},
-      },
-      {
-        wire: hzAttemptRpcFailure("attempt_replay", new HistoryOperationError("attempt_replay", "integrity")),
-        expected: {operation:"attempt_replay",category:"integrity",retryable:false},
-      },
-      {
-        wire: {operation:"attempt_replay_ingest_active",category:"integrity",retryable:false},
-        expected: {operation:"attempt_replay_ingest_active",category:"integrity",retryable:false},
-      },
-    ];
-    for (const {wire, expected} of cases) {
-      // This executable replaces ssh entirely; only the real message codec
-      // and endpoint error decoder run, with no network or remote processes.
-      await writeFile(join(root, "ssh"), `#!${process.execPath}\nimport('node:readline').then(({createInterface}) => {
-        createInterface({input:process.stdin}).once('line', line => {
-          process.stdout.write(JSON.stringify({id:JSON.parse(line).id,error:${JSON.stringify(wire)}})+'\\n');
-          process.stdin.destroy();
-        });
-      });\n`, {mode:0o700});
-      const endpoint = new HistorySshEndpoint("fixture-worker", "fixture-sweeper", "/app/fixture.ts");
-      try {
-        const error = await endpoint.ask({operation:"replay"}).then(() => null, (error: unknown) => error);
-        expect(error).toBeInstanceOf(HistoryOperationError);
-        expect(error).toMatchObject(expected);
-      } finally {
-        await endpoint.close();
-      }
-    }
-  } finally {
-    vi.unstubAllEnvs();
-    await rm(root, {recursive:true,force:true});
-  }
+    const error = await endpoint.ask({operation:"replay"}).then(() => null, (error: unknown) => error);
+    expect(error).toBeInstanceOf(HistoryOperationError);
+    expect(error).toMatchObject({ ...expected, rpc: { operation:"replay", stage:"response", reused:false } });
+  } finally { await endpoint.close(); await fixture.close(); }
 });
 
 it("acknowledges the real hub handshake before any upload, keeps exact generations and refuses wrong account/corruption", async () => {
