@@ -22,14 +22,31 @@ export async function requestedRhoTailProbeVersion(db: DB, solverId: string, adv
   const capabilities = parseProgressiveRemoteCapabilities(advertised);
   if (capabilities?.fastRhoTailGatewayVersion !== 1) return null;
   if (await wantsPilotProbe(db, solverId, "progressive_fast_rho_tail")) return 1;
-  const [schema] = await db.execute(sql`SELECT to_regclass('progressive_fast_rho_cohorts') IS NOT NULL AS installed`);
+  const [schema] = await db.execute(sql`SELECT to_regclass('progressive_fast_rho_cohorts') IS NOT NULL AS installed,
+    to_regclass('progressive_fast_rho_rollouts') IS NOT NULL AS rollout`);
   if (!schema?.installed) return null;
   const demand = await db.execute(sql`
+    WITH pilot_demand AS (
     SELECT DISTINCT c.header->>'recipe' AS recipe FROM progressive_fast_rho_cohorts c WHERE c.solver_id=${solverId}::uuid
       AND c.expires_at>statement_timestamp()
       AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)
       AND EXISTS (SELECT FROM progressive_fast_rho_cohort_members m WHERE m.review_sha256=c.review_sha256
-        AND m.attempt_token IS NULL) LIMIT 2`);
+        AND m.attempt_token IS NULL))
+    SELECT recipe FROM pilot_demand
+    ${schema.rollout && capabilities.fastRhoRolloutVersion===1 ? sql`
+      UNION ALL SELECT DISTINCT r.header->>'recipe' AS recipe FROM progressive_fast_rho_rollouts r
+      WHERE r.solver_id=${solverId}::uuid AND r.expires_at>statement_timestamp()
+        AND NOT EXISTS (SELECT FROM pilot_demand)
+        AND r.header->>'engineBuild'=${capabilities.fastRhoRolloutEngineBuild}
+        AND NOT EXISTS (SELECT FROM progressive_fast_rho_rollout_disables d WHERE d.review_sha256=r.review_sha256)
+        AND EXISTS (
+          SELECT FROM progressive_fast_rho_rollout_members m JOIN progressive_cfd_attempts a ON a.token=m.attempt_token
+          LEFT JOIN sim_jobs j ON j.id=a.sim_job_id
+          WHERE m.review_sha256=r.review_sha256
+          HAVING count(*)<least((r.header->>'maxAttempts')::int,(r.header->>'maxSuccesses')::int)
+            OR bool_or(a.outcome='running' AND (a.sim_job_id IS NULL OR (j.status='pending' AND j.engine_job_id IS NULL)))
+        )` : sql``}
+    LIMIT 2`);
   if (demand.length!==1) return null;
   if (demand[0].recipe===FAST_RHO_TAIL_RECIPE) return 1;
   return demand[0].recipe===FAST_RHO_TAIL_RECIPE_V2 && capabilities.fastRhoTailV2GatewayVersion===2 ? 2 : null;

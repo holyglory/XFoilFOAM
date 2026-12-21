@@ -4,8 +4,10 @@ import { analysisContentHash } from "./analysis-target";
 import type { DB } from "./client";
 import { validateProgressiveExecutionStopProof } from "./progressive-execution-stop-proof";
 import type { FastRhoCohortScope } from "./progressive-fast-rho-cohort";
+import { fastRansCreditSql } from "./progressive-fast-rans-credit";
 import {
-  FAST_RHO_TAIL_RECIPE, REGISTERED_RHO_COHORT, rhoCohortBindingSql, rhoTailRequestVersion, RhoTailAuthorityError,
+  FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT,
+  rhoCohortBindingSql, rhoTailRequestVersion, RhoTailAuthorityError,
 } from "./progressive-fast-rho-tail";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 
@@ -13,6 +15,20 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 // retained outcome for every member, including rejected points. Never use
 // this proof for scientific credit or as authority to retry a V4 unit.
 export async function previousRhoCohort(db: DB, s: FastRhoCohortScope) {
+  return retainedCohort(db,s);
+}
+
+type PriorScope = Omit<FastRhoCohortScope,"unitIds"|"policy">;
+
+/** Ordinary rollout is a separate decision. V4 accepted retained failures as
+ * history. To authorize ordinary work the exact V5 run must also have credit
+ * and immutable runtime provenance for each member. */
+export function successfulCompactCohort(db: DB, s: PriorScope & {engineBuild:string;applicationSha256:string}) {
+  return retainedCohort(db,s,{build:s.engineBuild,application:s.applicationSha256});
+}
+
+async function retainedCohort(db: DB, s: PriorScope, compact?: {build:string;application:string}) {
+  const recipe = compact ? FAST_RHO_TAIL_RECIPE_V2 : FAST_RHO_TAIL_RECIPE;
   const [prior] = await db.execute(sql`
     SELECT w.plan,w.plan_sha256,c.header,c.review_sha256,to_jsonb(c.member_hashes) AS member_hashes,c.header->>'membersSha256' AS members_sha256
     FROM registered_short_work_only_windows w
@@ -21,16 +37,17 @@ export async function previousRhoCohort(db: DB, s: FastRhoCohortScope) {
     WHERE w.id=${s.pilotWindowId}::uuid AND w.solver_id=${s.solverId}::uuid AND w.ended_at>=disabled.disabled_at
       AND c.generation_id=${s.generationId}::uuid AND c.plan_revision_id=${s.planRevisionId}::uuid
       AND c.header->>'scopeSignature'=${s.scopeSignature} AND c.header->>'campaignId'=${s.campaignId}
-      AND c.header->>'epochId'=${s.epochId} AND c.header->>'policy'=${REGISTERED_RHO_COHORT}
-      AND c.header->>'recipe'=${FAST_RHO_TAIL_RECIPE} AND w.expires_at<=c.expires_at
+      AND c.header->>'epochId'=${s.epochId} AND c.header->>'policy'=${compact ? REGISTERED_RHO_COMPACT : REGISTERED_RHO_COHORT}
+      AND c.header->>'recipe'=${recipe} AND w.expires_at<=c.expires_at
       AND w.plan @> (c.header->'worker') AND (w.plan->>'expiresAt')::timestamptz=w.expires_at
-      AND w.plan @> jsonb_build_object('policy',c.header->>'policy','version',4,'solverId',c.solver_id,
+      AND w.plan @> jsonb_build_object('policy',c.header->>'policy','version',${compact ? 5 : 4}::int,'solverId',c.solver_id,
         'generationId',c.generation_id,'planRevisionId',c.plan_revision_id,'campaignId',c.header->>'campaignId',
         'epochId',c.header->>'epochId','memberCount',cardinality(c.member_hashes),'maxCases',1,'maxActiveSeconds',900)`);
   if (!prior || analysisContentHash(prior.plan)!==prior.plan_sha256 || analysisContentHash(prior.header)!==prior.review_sha256 ||
       !Array.isArray(prior.member_hashes) || prior.member_hashes.length<1 || prior.member_hashes.length>96 ||
       analysisContentHash(prior.member_hashes)!==prior.members_sha256)
-    throw new RhoTailAuthorityError("FAST compact requires the exact ended v4 window and approved membership");
+    throw new RhoTailAuthorityError(compact ? "Ordinary compact requires the exact disabled and ended V5 window" :
+      "FAST compact requires the exact ended v4 window and approved membership");
 
   const rows = await db.execute(sql`
     SELECT m.unit_id,m.position,m.receipt,m.receipt_sha256,m.target_id,u.aoa_deg,a.token,a.outcome,a.sim_job_id,
@@ -46,7 +63,7 @@ export async function previousRhoCohort(db: DB, s: FastRhoCohortScope) {
       AND ((a.outcome='complete' AND u.state='complete') OR (a.outcome='failed' AND u.state='gap'))
       AND a.owner='remote-progressive-'||${s.solverId}::text
     JOIN progressive_cfd_execution_recipes recipe ON recipe.id=a.execution_recipe_id
-      AND recipe.recipe->>'recipe_id'=${FAST_RHO_TAIL_RECIPE}
+      AND recipe.recipe->>'recipe_id'=${recipe}
     JOIN sim_jobs j ON j.id=a.sim_job_id AND j.engine_job_id=j.id::text AND j.campaign_id=g.campaign_id
       AND j.simulation_preset_revision_id=recipe.execution_revision_id AND j."ingestedAt" IS NOT NULL
       AND j.status IN ('done','failed','cancelled') AND j.engine_state IN ('completed','failed','cancelled')
@@ -73,10 +90,18 @@ export async function previousRhoCohort(db: DB, s: FastRhoCohortScope) {
       AND b.stored_sha256=blob.sha256 AND b.stored_byte_size=blob.byte_size AND b.crc32c=blob.crc32c
       AND b.tar_sha256=blob.uncompressed_tar_sha256 AND b.tar_byte_size=blob.uncompressed_tar_byte_size
     WHERE m.review_sha256=${prior.review_sha256} AND m.window_id=${s.pilotWindowId}::uuid
-      AND ${rhoCohortBindingSql(sql`a.token`,sql`u`,sql`work`,sql`g`,sql`a.execution_recipe_id`,sql`d.solver_id`)}
+      AND ${rhoCohortBindingSql(sql`a.token`,sql`u`,sql`work`,sql`g`,sql`a.execution_recipe_id`,sql`d.solver_id`,
+        compact ? "rho_tail_v2" : "rho_tail")}
+      ${compact ? sql`AND a.outcome='complete' AND j.status='done' AND j.engine_state='completed'
+        AND NOT (d.envelope ? 'fastRhoRollout') AND NOT (j.request_payload ? 'fastRhoRollout')
+        AND EXISTS (SELECT FROM solver_runtime_builds rb WHERE rb.id=raw.solver_runtime_build_id
+          AND rb.build_id=${compact.build} AND rb.application_source_sha256=${compact.application})
+        AND ${fastRansCreditSql("u","work","g")}` : sql``}
     ORDER BY m.position LIMIT 97`);
   const hashes = prior.member_hashes;
-  if (rows.length!==hashes.length) throw new RhoTailAuthorityError("Every v4 member needs a terminal retained execution");
+  if (rows.length!==hashes.length) throw new RhoTailAuthorityError(compact
+    ? "Every V5 member needs stopped, retained and credited evidence on the reviewed engine"
+    : "Every v4 member needs a terminal retained execution");
   const pins = rows.map(({envelope,receipt,proof,...pin},i)=>{
     const stop = proof as EngineExecutionStopProof;
     validateProgressiveExecutionStopProof(stop);
@@ -86,12 +111,13 @@ export async function previousRhoCohort(db: DB, s: FastRhoCohortScope) {
     const [unit] = scope.units;
     if (pin.position!==i || pin.receipt_sha256!==hashes[i] || analysisContentHash(receipt)!==hashes[i] ||
         stop.job_id!==pin.sim_job_id || stop.ownership_basis==="never_started_cancellation_fence" ||
-        analysisContentHash(stop)!==pin.proof_signature || rhoTailRequestVersion(request)!==1 ||
+        analysisContentHash(stop)!==pin.proof_signature || rhoTailRequestVersion(request)!==(compact ? 2 : 1) ||
         scope.epochId!==s.epochId || scope.generationId!==s.generationId || scope.targetId!==pin.target_id ||
         scope.stage!==2 || scope.continuation || scope.recipeId!==pin.execution_recipe_id || scope.units.length!==1 ||
         unit.unitId!==pin.unit_id || unit.token!==pin.token || unit.alpha!==pin.aoa_deg || unit.activeBudgetSeconds!==900)
-      throw new RhoTailAuthorityError("V4 execution, stop or retained membership changed");
+      throw new RhoTailAuthorityError(`${compact ? "V5" : "V4"} execution, stop or retained membership changed`);
     return pin;
   });
-  return {pilotReviewSha256:String(prior.review_sha256),pilotProofSha256:analysisContentHash([prior.plan_sha256,pins])};
+  return {pilotReviewSha256:String(prior.review_sha256),pilotProofSha256:analysisContentHash([prior.plan_sha256,pins]),
+    ...(compact ? {verifiedMembers:pins.length} : {})};
 }

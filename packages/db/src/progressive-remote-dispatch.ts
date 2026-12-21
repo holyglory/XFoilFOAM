@@ -246,12 +246,14 @@ export async function bindProgressiveRemoteDispatch(
       engineRequest: PolarRequest;
       progressive: unknown;
       fastPilotWindowId?: unknown;
+      fastRhoRollout?: ProgressiveRemoteExecutionEnvelope["fastRhoRollout"];
     };
     const envelope = sealProgressiveRemoteExecution({
       solverId: input.solverId,
       promiseId: input.promiseId,
       request: payload.engineRequest,
       scope: payload.progressive,
+      fastRhoRollout: payload.fastRhoRollout,
     });
     if (envelope.scope.executionId !== input.simJobId)
       throw new Error(
@@ -261,8 +263,9 @@ export async function bindProgressiveRemoteDispatch(
     if (selector || usesFastRhoTail(envelope.request)) {
       const { rhoTailWorkerReady } = await import("./progressive-fast-rho-tail-policy");
       const compact = envelope.request.solver?.fast_rho_tail_version===2;
-      if (compact && (typeof payload.fastPilotWindowId!=="string" || job.admission_cpu_slots!==1))
-        throw new RhoTailAuthorityError("Compact FAST rho tail requires the exact dedicated window and one slot");
+      if (compact && (job.admission_cpu_slots!==1 || (envelope.fastRhoRollout
+          ? payload.fastPilotWindowId!==undefined : typeof payload.fastPilotWindowId!=="string")))
+        throw new RhoTailAuthorityError("Compact FAST rho tail requires one exact authority and one slot");
       if (!await rhoTailWorkerReady(connection,input.solverId,selector
         ? envelope.request.solver?.fast_gas_selector_version===2 ? "gas_selector_v2" : "gas_selector"
         : compact ? "rho_tail_v2" : "rho_tail"))
@@ -351,7 +354,8 @@ export async function bindProgressiveRemoteDispatch(
         AND ${progressiveFastBindingSql(sql`${steady} AND unit.recipe#>>'{selection,solver}' = ${solverRequest?.flow_solver_family ?? null}`)}
         AND (${usesFastRhoTail(envelope.request)} OR NOT EXISTS (
           SELECT FROM progressive_fast_rho_tail_claims tail WHERE tail.attempt_token=attempt.token
-          UNION ALL SELECT FROM progressive_fast_rho_cohort_members cohort WHERE cohort.attempt_token=attempt.token))
+          UNION ALL SELECT FROM progressive_fast_rho_cohort_members cohort WHERE cohort.attempt_token=attempt.token
+          UNION ALL SELECT FROM progressive_fast_rho_rollout_members rollout WHERE rollout.attempt_token=attempt.token))
         AND (${usesFastGasSelector(envelope.request)} OR NOT EXISTS (
           SELECT FROM progressive_fast_gas_selector_claims selector WHERE selector.attempt_token=attempt.token))
         AND (${envelope.request.mesh?.mesher === FAST_WAKE_MESHER} OR NOT EXISTS (

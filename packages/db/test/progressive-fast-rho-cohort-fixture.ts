@@ -3,9 +3,12 @@ import { sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
 import { parseFastRhoCohortCli } from "../../../apps/sweeper/src/fast-rho-cohort-cli";
+import { parseFastRhoRolloutCli } from "../../../apps/sweeper/src/fast-rho-rollout-cli";
+import { activateFastRhoRollout, disableFastRhoRollout, inspectFastRhoRollout, previewFastRhoRollout } from "../src/progressive-fast-rho-rollout";
+import { verifyProgressiveRemoteExecution } from "../src/progressive-remote-execution";
 import { prepareProgressiveRemoteDispatch } from "../../../apps/sweeper/src/progressive-remote-admission";
 import { analysisContentHash } from "../src/analysis-target";
-import { pauseCampaign } from "../src/campaigns";
+import { pauseCampaign, resumeCampaign } from "../src/campaigns";
 import type { DB } from "../src/client";
 import { claimProgressiveCfdBatch } from "../src/progressive-cfd";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
@@ -37,7 +40,7 @@ type MixedHistory = {pilotReviewSha256:string; pilotProofSha256:string; sharpWin
   historySha256:string};
 const credential = (solverId:string)=>`isolated-targeted-diagnostic-recovery-${solverId}`;
 
-async function startThroughApi(db:DB, envelope:Envelope, windowId:string) {
+async function startThroughApi(db:DB, envelope:Envelope, windowId?:string) {
   const {solverId,scope:{executionId},contentSignature,promiseId} = envelope;
   expect(await bindProgressiveRemoteDispatch(db,{solverId,promiseId,simJobId:executionId}))
     .toEqual({replayed:true,envelope});
@@ -277,8 +280,13 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
   });
   // Exercise an independent closed V4 followed by V5 without consuming
   // any of the original 96-member journey or changing its signed history.
-  if (!history) await rollback(db,"a separate, explicit compact window",tx=>
-    verifyCompactCohort(tx,scope,archive,sample));
+  if (!history) {
+    await rollback(db,"a separate, explicit compact window",tx=>
+      verifyCompactCohort(tx,scope,archive,sample));
+    // The rollback also restores the pre-V5 registration. Sample the real
+    // V4 fixture again instead of using a heartbeat older than 60 seconds.
+    await sample(db,true,"ordinary",false);
+  }
   mark?.("v4 cohort activation");
   const {review,reviewSha256} = await previewFastRhoCohort(db,scope);
   if (history) expect(review.header).toMatchObject({pilotReviewSha256:history.pilotReviewSha256,
@@ -531,6 +539,23 @@ async function verifyCompactCohort(db:DB,scope:FastRhoCohortScope,archive:Report
   const end = ()=>endRegisteredShortWorkOnly(db,solverId,windowId);
   await expect(end()).rejects.toThrow("Disable");
 
+  // Keep the mixed V5 journey below. Independently validate a completely
+  // successful V5, including both actual signed reports and retained archives.
+  await rollback(db,"ordinary rollout only after successful V5 closeout",async tx=>{
+    for (const id of compact.unitIds) {
+      await observe(tx,false,windowId);
+      const next = await prepareProgressiveRemoteDispatch(tx,solverId);
+      if (next.kind!=="prepared") throw Error(next.reason);
+      expect(next.envelope.scope.units[0].unitId).toBe(id);
+      expect(next.envelope.fastRhoRollout).toBeUndefined();
+      await startThroughApi(tx,next.envelope,windowId);
+      await exerciseFastPilotReport(tx,next.envelope,archive,"accepted");
+    }
+    await disableFastRhoCohort(tx,compact,reviewSha256);
+    await observe(tx,true,windowId);
+    await verifyOrdinaryCompact(tx,compact,windowId,archive,observe);
+  });
+
   for (const [i,member] of review.units.entries()) {
     await observe(db,false,windowId);
     const next = await prepareProgressiveRemoteDispatch(db,solverId);
@@ -590,4 +615,150 @@ async function verifyCompactCohort(db:DB,scope:FastRhoCohortScope,archive:Report
     WHERE review_sha256=${v4.reviewSha256}`)).toEqual([{header:v4.review.header}]);
   await observe(db,true,"ordinary",false);
   expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
+  await expect(previewFastRhoRollout(db,rolloutScope(scope,windowId))).rejects.toThrow("Every V5 member");
+}
+
+function rolloutScope(scope:FastRhoCohortScope,pilotWindowId:string) {
+  const {campaignId,generationId,planRevisionId,epochId,scopeSignature,solverId,expiresAt} = scope;
+  return {campaignId,generationId,planRevisionId,epochId,scopeSignature,solverId,expiresAt,pilotWindowId,
+    engineBuild:"isolated-reported-evidence",applicationSha256:"d".repeat(64),maxInFlight:1,maxSuccesses:2,maxAttempts:3};
+}
+
+async function verifyOrdinaryCompact(db:DB,scope:FastRhoCohortScope,windowId:string,archive:Report[2],
+  observe:(tx:DB,disabled:boolean,fence:string,demand?:boolean)=>Promise<void>) {
+  const s = rolloutScope(scope,windowId);
+  const {solverId,campaignId} = s;
+  const input = ["--campaign-id",campaignId,"--epoch-id",s.epochId,"--generation-id",s.generationId,
+    "--plan-revision-id",s.planRevisionId,"--solver-id",solverId,"--scope-signature",s.scopeSignature,
+    "--expires-at",s.expiresAt,"--pilot-window-id",windowId,"--engine-build",s.engineBuild,
+    "--application-sha256",s.applicationSha256,"--max-in-flight","1","--max-attempts","3","--max-successes","2"];
+  expect(parseFastRhoRolloutCli(["preview",...input])).toEqual({action:"preview",scope:s});
+  for (const extra of [["--max-in-flight","2"],["--unit-id",scope.unitIds[0]],["--review-sha256","a".repeat(64)]])
+    expect(()=>parseFastRhoRolloutCli(["preview",...input,...extra])).toThrow();
+  expect(()=>parseFastRhoRolloutCli(["activate",...input])).toThrow();
+  await expect(previewFastRhoRollout(db,s)).rejects.toThrow("closed V5");
+  await endRegisteredShortWorkOnly(db,solverId,windowId);
+  await observe(db,true,"ordinary",false);
+  expect(await db.execute(sql`SELECT build_version,metadata#>>'{progressiveExecution,fastRhoRolloutEngineBuild}' AS engine
+    FROM registered_remote_solvers WHERE id=${solverId}::uuid`)).toEqual([
+    {build_version:"isolated-compact-controller",engine:s.engineBuild}]);
+  await rollback(db,"controller build is required",async tx=>{
+    await tx.execute(sql`UPDATE registered_remote_solvers SET build_version=NULL WHERE id=${solverId}::uuid`);
+    await expect(previewFastRhoRollout(tx,s)).rejects.toThrow("gateway");
+  });
+  await expect(previewFastRhoRollout(db,{...s,applicationSha256:"0".repeat(64)})).rejects.toThrow("Every V5 member");
+  await expect(previewFastRhoRollout(db,{...s,engineBuild:"different-build"})).rejects.toThrow("gateway");
+  await expect(previewFastRhoRollout(db,{...s,expiresAt:new Date(0).toISOString()})).rejects.toThrow("expiry");
+  await expect(previewFastRhoRollout(db,{...s,scopeSignature:"0".repeat(64)})).rejects.toThrow("current paused scope");
+  expect(()=>previewFastRhoRollout(db,{...s,maxAttempts:97})).toThrow("limits");
+  const {reviewSha256:digest,header} = await previewFastRhoRollout(db,s);
+  expect(header).toMatchObject({verifiedMembers:2,maxFailures:1,policy:"ordinary-fast-rho-compact-v1"});
+  const ordinary = async (tx:DB) => {
+    const result = await prepareProgressiveRemoteDispatch(tx,solverId);
+    if (result.kind!=="prepared") throw Error(`ordinary dispatch failed: ${result.reason}`);
+    return result.envelope;
+  };
+  // Keep only clean 90 m/s pages. Compare to the unmodified scheduler's
+  // locked head in a savepoint. No test creates a grant or credited page.
+  await refreshFastPassTargets(db,s.epochId);
+  await db.execute(sql`UPDATE progressive_fast_pass_targets p SET dirty=true,ready_ids='{}'
+    FROM polar_analysis_targets t WHERE t.id=p.target_id AND p.generation_id=${s.generationId}::uuid
+      AND t.physical#>>'{flow,speedMps}'<>'90'`);
+  let head:string|undefined;
+  await rollback(db,"no ordinary approval",async tx=>{
+    await resumeCampaign(tx,campaignId);
+    const base=await ordinary(tx);
+    expect(base.fastRhoRollout).toBeUndefined();
+    expect(base.request.solver?.fast_rho_tail_version).toBeUndefined();
+    head=base.scope.units[0].unitId;
+  });
+  await expect(activateFastRhoRollout(db,{...s,maxAttempts:4},digest)).rejects.toThrow("changed");
+  await rollback(db,"stale prior archive",async tx=>{
+    await tx.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
+      WHERE result_attempt_id IN (SELECT e.result_attempt_id FROM progressive_cfd_evidence e
+        JOIN progressive_fast_rho_cohort_members m ON m.attempt_token=e.attempt_token WHERE m.window_id=${windowId}::uuid)`);
+    await expect(activateFastRhoRollout(tx,s,digest)).rejects.toThrow("Every V5 member");
+  });
+  expect(await activateFastRhoRollout(db,s,digest)).toMatchObject({activated:true});
+  expect(await activateFastRhoRollout(db,s,digest)).toMatchObject({activated:false});
+  const usage = (tx:DB)=>inspectFastRhoRollout(tx,s,digest);
+  await observe(db,true,"ordinary");
+  expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
+  await resumeCampaign(db,campaignId);
+  await observe(db,false,"ordinary");
+  for (const field of ["fastRhoRolloutVersion","fastRhoTailV2Version","fastGasProjectionVersion"]) {
+    await rollback(db,field,async tx=>{
+      await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata #- ARRAY['progressiveExecution',${field}::text]
+        WHERE id=${solverId}::uuid`);
+      expect((await ordinary(tx)).fastRhoRollout).toBeUndefined();
+      expect((await usage(tx)).members).toEqual([]);
+    });
+  }
+  const first=await ordinary(db);
+  expect(first.fastRhoRollout).toMatchObject({version:1,reviewSha256:digest,engineBuild:s.engineBuild});
+  await expect(db.transaction(async tx=>tx.execute(sql`DELETE FROM progressive_fast_rho_rollout_members
+    WHERE attempt_token=${first.scope.units[0].token}::uuid`))).rejects.toThrow();
+  expect(first.scope.units).toEqual([expect.objectContaining({unitId:head,activeBudgetSeconds:900})]);
+  expect(first.request).toMatchObject({speeds:[90],mesh:{target_y_plus:40},solver:{fast_rho_tail_version:2,
+    flow_solver_family:"rhoSimpleFoam",n_iterations:2300,force_transient:false,transient_fallback:false}});
+  const start = {solverId,executionId:first.scope.executionId,contentSignature:first.contentSignature};
+  expect(()=>verifyProgressiveRemoteExecution({...first,fastRhoRollout:{...first.fastRhoRollout,engineBuild:"other"}},
+    {...start,promiseId:first.promiseId})).toThrow("immutable");
+  expect(await authorizeProgressiveRemoteStart(db,{...start,pilotWindowId:windowId})).toMatchObject({kind:"wait"});
+  await rollback(db,"withdrawn before start",async tx=>{
+    await disableFastRhoRollout(tx,s,digest);
+    expect(await authorizeProgressiveRemoteStart(tx,start)).toMatchObject({kind:"wait"});
+    expect(await activateFastRhoRollout(tx,s,digest)).toMatchObject({activated:false});
+  });
+  await rollback(db,"worker changed before start",async tx=>{
+    await tx.execute(sql`UPDATE registered_remote_solvers SET build_version='changed' WHERE id=${solverId}::uuid`);
+    expect(await authorizeProgressiveRemoteStart(tx,start)).toMatchObject({kind:"wait"});
+  });
+  await rollback(db,"obsolete registration",async tx=>{
+    await tx.execute(sql`UPDATE registered_remote_solvers SET credential_version=credential_version+1
+      WHERE id=${solverId}::uuid`);
+    expect(await authorizeProgressiveRemoteStart(tx,start)).toMatchObject({kind:"wait"});
+  });
+  await rollback(db,"stale worker observation",async tx=>{
+    await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,
+      '{progressiveExecutionObservedAt}',to_jsonb(clock_timestamp()-interval '61 seconds'))
+      WHERE id=${solverId}::uuid`);
+    expect(await authorizeProgressiveRemoteStart(tx,start)).toMatchObject({kind:"wait"});
+  });
+  await rollback(db,"no-start ends admission",async tx=>{
+    await tx.execute(sql`UPDATE progressive_cfd_attempts SET outcome='cancelled',finished_at=clock_timestamp()
+      WHERE token=${first.scope.units[0].token}::uuid`);
+    expect((await usage(tx)).withdrawn).toBe("cancelled");
+  });
+  await rollback(db,"in-flight cap",async tx=>{
+    expect((await ordinary(tx)).fastRhoRollout).toBeUndefined();
+    expect((await usage(tx)).members).toHaveLength(1);
+  });
+  await startThroughApi(db,first);
+  await rollback(db,"failed attempt closes all future admissions",async tx=>{
+    await exerciseFastPilotReport(tx,first,archive,"pressure-stop");
+    expect((await usage(tx)).withdrawn).toBe("failed");
+    expect((await ordinary(tx)).fastRhoRollout).toBeUndefined();
+  });
+  await exerciseFastPilotReport(db,first,archive,"accepted");
+  await observe(db,false,"ordinary");
+  const second=await ordinary(db);
+  expect(second.fastRhoRollout?.reviewSha256).toBe(digest);
+  expect(second.scope.units[0].unitId).not.toBe(head);
+  await observe(db,false,"ordinary");
+  await startThroughApi(db,second);
+  await rollback(db,"success cap removes probe demand",async tx=>{
+    await exerciseFastPilotReport(tx,second,archive,"accepted");
+    await observe(tx,false,"ordinary",false);
+    expect((await ordinary(tx)).fastRhoRollout).toBeUndefined();
+  });
+  await disableFastRhoRollout(db,s,digest);
+  expect(await authorizeProgressiveRemoteStart(db,{solverId,executionId:second.scope.executionId,
+    contentSignature:second.contentSignature})).toMatchObject({kind:"wait"});
+  await exerciseFastPilotReport(db,second,archive,"accepted");
+  const result = await usage(db);
+  expect(result.withdrawn).toBe("operator");
+  expect(result.members.map(m=>[m.outcome,m.attempt_token,m.content_signature])).toEqual(
+    [first,second].map(e=>["complete",e.scope.units[0].token,e.contentSignature]));
+  expect(result.members.every(m=>m.proof_signature && m.finished_at)).toBe(true);
 }

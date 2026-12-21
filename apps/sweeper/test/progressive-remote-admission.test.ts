@@ -7,11 +7,13 @@ import {
 } from "@aerodb/engine-client";
 import type { DB, ProgressiveCfdLease } from "@aerodb/db";
 import { wakeFixture } from "./fast-wake-capability-fixture";
+import * as submission from "../src/progressive-remote-submission";
 import { composeProgressiveCfdJob } from "../src/progressive-cfd-jobs";
 import { observedProgressiveRemoteCapabilities } from "../src/progressive-remote-capabilities";
 import { parseProgressiveRemoteCapabilities } from "../src/progressive-remote-admission";
 import {
   progressiveWorkerCapabilityMetadata,
+  ordinaryCompactProtocol,
   recordFastWakeProbeRequest,
   recordFastRhoTailProbeRequest,
   recordFastRhoTailV2ProbeRequest,
@@ -137,6 +139,17 @@ describe("registered FAST wake capability", () => {
   const selected = "11111111-1111-4111-8111-111111111111";
   const read = (db: DB) => progressiveWorkerCapabilityMetadata(db, performance.now(), selected);
 
+  it("only advertises ordinary compact submission on a supporting controller and exact gateway build", () => {
+    const supported = { FAST_RHO_ROLLOUT_SUBMISSION_VERSION: 1 };
+    for (const version of [undefined, null, false, 0, "1", 2])
+      expect(ordinaryCompactProtocol({ FAST_RHO_ROLLOUT_SUBMISSION_VERSION: version }, "engine")).toEqual({});
+    for (const build of [undefined, null, 1, "", "old engine"])
+      expect(ordinaryCompactProtocol(supported, build)).toEqual({});
+    expect(ordinaryCompactProtocol(supported, "engine")).toEqual({
+      fastRhoRolloutVersion: 1, fastRhoRolloutEngineBuild: "engine",
+    });
+  });
+
   it.each(["rho tail", "rho tail v2", "gas selector", "gas selector v2"])("keeps %s readiness independent and registration-bound with no default worker probe", async family => {
     const compact = family === "rho tail v2";
     const gas = family === "gas selector";
@@ -152,11 +165,16 @@ describe("registered FAST wake capability", () => {
     const f = serviceFixture();
     const lookup = compact ? f.fastRhoTailV2Workers : v2 ? f.fastGasSelectorV2Workers : gas ? f.fastGasSelectorWorkers : f.fastRhoTailWorkers;
     const {health,inventory,workers} = wakeFixture();
-    f.healthDetails.mockResolvedValue({...health,...base,[versionKey]:required,fast_gas_projection_version:1});
+    f.healthDetails.mockResolvedValue({...health,...base,[versionKey]:required,fast_gas_projection_version:1,
+      build_id:"controller-test-gateway"});
     f.inventory.mockResolvedValue({...inventory,...base,[versionKey]:required,fast_gas_projection_version:1});
     await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
     expect(lookup).not.toHaveBeenCalled();
     expect(read(f.db).progressiveExecution?.[gateway]).toBe(required);
+    const ordinary = compact && "FAST_RHO_ROLLOUT_SUBMISSION_VERSION" in submission &&
+      submission.FAST_RHO_ROLLOUT_SUBMISSION_VERSION===1;
+    expect(read(f.db).progressiveExecution?.fastRhoRolloutVersion).toBe(ordinary ? 1 : undefined);
+    expect(read(f.db).progressiveExecution?.fastRhoRolloutEngineBuild).toBe(ordinary ? "controller-test-gateway" : undefined);
     expect(read(f.db).progressiveExecution?.[worker]).toBeUndefined();
     for (const [version,projection] of [[undefined,1],[v2 ? 1 : 2,1],[true,1],[String(required),1],
       [required,undefined],[required,true],[required,2],[required,"1"],[required,1]]) {

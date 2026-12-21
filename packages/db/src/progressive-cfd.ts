@@ -103,6 +103,7 @@ export interface ProgressiveCfdLease {
   steadyMaintenanceWindowId?: string;
   /** Scheduling only. Every use rechecks the registered window and spent token. */
   fastPilot?: { windowId: string; solverId: string };
+  fastRhoRollout?: import("./progressive-remote-execution").FastRhoRolloutBinding;
   budgetExtension?: {
     id: string;
     sourceResultAttemptId: string;
@@ -300,6 +301,7 @@ export async function claimProgressiveCfdUnit(
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
     fastRhoTailV2Version?: number | null;
+    fastRhoRolloutVersion?: number | null;
     fastGasSelectorVersion?: number | null;
     fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
@@ -454,9 +456,10 @@ export async function claimProgressiveCfdUnit(
         WHERE review.parent_job_id = ${recoveryParent} AND review.state = 'pending'))`;
     // One compact attempt is final for this unit, even if an ordinary
     // recovery path later returns it to pending. V4 and V3 are unchanged.
-    const compactUnspent = sql`NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_members spent
+    const compactUnspent = sql`(NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_members spent
       WHERE spent.unit_id=unit.id AND spent.attempt_token IS NOT NULL
-        AND spent.receipt->'fastRhoTailVersion'='2'::jsonb)`;
+        AND spent.receipt->'fastRhoTailVersion'='2'::jsonb)
+      AND NOT EXISTS (SELECT FROM progressive_fast_rho_rollout_members spent WHERE spent.unit_id=unit.id))`;
     const attemptAvailable = sql`(${diagnosticReviewsCleared}
       AND (unit.attempts=0 OR work.stage<>2 OR ${compactUnspent})
       AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
@@ -1189,6 +1192,17 @@ export async function claimProgressiveCfdUnit(
         if (diversion && !steadyVacancyDiversion) nextCompletionCursor=null;
       }
     }
+    // Only specialize the ordinary winner, never reorder or rescan for it.
+    // No restricted window, fill, diversion, extension or retry can opt in.
+    const rollout = !registered && !input.sameTarget && !input.preferredWorkId && !input.checkpointContinuationsOnly &&
+      input.requireSweeperEnabled && input.remoteSolverId && input.owner===`remote-progressive-${input.remoteSolverId}` &&
+      input.solverBudgetVersion===2 && input.fastRhoTailV2Version===2 && input.fastRhoRolloutVersion===1 &&
+      fastOnly && campaign.fast_high===false && unit.stage===2 && !unit.wake && !unit.rhoPilot && !steadyVacancyDiversion &&
+      !unit.budget_extension_id && !unit.local_step_policy_id && !unit.recovery_plan_id && !unit.recovery_parent_job_id &&
+      !unit.publication_recovery && unit.attempts===0 && unit.remaining_active_seconds===900 &&
+      unit.physical.flow.speedMps===90 && (unit.recipe.selection as {solver?:string})?.solver==="rhoSimpleFoam"
+      ? await (await import("./progressive-fast-rho-rollout")).ordinaryCompactOffer(
+        connection,input.remoteSolverId,unit.generation_id,unit.id) : null;
     const token = randomUUID();
     const enabledGuard = input.requireSweeperEnabled
       ? sql`AND EXISTS (SELECT 1 FROM sweeper_state WHERE id = 1 AND enabled)`
@@ -1219,7 +1233,9 @@ export async function claimProgressiveCfdUnit(
       INSERT INTO progressive_cfd_attempts (token, unit_id, owner, lease_until)
       SELECT ${token}, id, lease_owner, lease_until FROM progressive_cfd_units WHERE id = ${unit.id}
     `);
-    if (cohortDigest && pilot && (unit.rhoPilot==="rho_tail" || unit.rhoPilot==="rho_tail_v2")) {
+    if (rollout) {
+      await (await import("./progressive-fast-rho-rollout")).spendOrdinaryCompact(connection,rollout,token);
+    } else if (cohortDigest && pilot && (unit.rhoPilot==="rho_tail" || unit.rhoPilot==="rho_tail_v2")) {
       const [spent] = await connection.execute(sql`
         UPDATE progressive_fast_rho_cohort_members m
         SET window_id=${registered!.id}::uuid,attempt_token=${token}::uuid
@@ -1313,7 +1329,8 @@ export async function claimProgressiveCfdUnit(
       alpha: unit.aoa_deg,
       token,
       owner: input.owner,
-      recipe: unit.recipe,
+      recipe: rollout?.variant ?? unit.recipe,
+      ...(rollout ? {fastRhoRollout:rollout.binding} : {}),
       physical: unit.physical,
       remainingActiveSeconds: unit.remaining_active_seconds,
       recoveryPlanId: unit.recovery_plan_id,
@@ -1349,6 +1366,7 @@ export async function claimProgressiveCfdBatch(
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
     fastRhoTailV2Version?: number | null;
+    fastRhoRolloutVersion?: number | null;
     fastGasSelectorVersion?: number | null;
     fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
@@ -1409,7 +1427,7 @@ export async function claimProgressiveCfdBatch(
       if (first.fastPilot?.windowId!==registered.id || batch.length!==1) throw emptyRegisteredBatch;
       return batch;
     }
-    if (first.fastPilot) throw emptyRegisteredBatch;
+    if (first.fastPilot || (first.fastRhoRollout && (registered || batch.length!==1))) throw emptyRegisteredBatch;
     const shortOnly = registered;
     if ((shortOnly?.plan.version === 2 ? shortOnly.id : undefined) !== first.steadyMaintenanceWindowId)
       throw emptyRegisteredBatch;

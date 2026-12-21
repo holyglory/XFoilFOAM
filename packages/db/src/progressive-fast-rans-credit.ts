@@ -5,6 +5,7 @@ import { localStepRecipeSql } from "./campaign-local-step-policy";
 import { PROGRESSIVE_BENCHMARK_PUBLICATION } from "./progressive-recipe-policy";
 import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, FAST_RHO_TAIL_RECIPE, type RhoPilotKind, closedFastGasTipSql, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
 import { FAST_RHO_TAIL_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
+import { rhoRolloutRuntimeSql } from "./progressive-fast-rho-rollout-binding";
 import { fastWakeBindingSql, fastWakeRecipeSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 
@@ -245,6 +246,9 @@ function rhoTailCreditSql(u: SQLWrapper,w: SQLWrapper,g: SQLWrapper,kind: "rho_t
           AND ${selector ? sql`CASE WHEN ${version}='2'::jsonb THEN ${binding("gas_selector_v2")}
             ELSE ${binding("gas_selector")} END` : sql`CASE WHEN ${version}='2'::jsonb THEN
             ${binding("rho_tail_v2")}
+            AND CASE WHEN fr_job.request_payload ? 'fastRhoRollout'
+              THEN ${rhoRolloutRuntimeSql(sql`fr_owner.token`,sql`fr_raw`)}
+              ELSE NOT (fr_dispatch.envelope ? 'fastRhoRollout') END
             AND fr_target.physical#>'{flow,speedMps}'='90'::jsonb
             AND fr_rev.snapshot#>'{flowState,speedMps}'='90'::jsonb
             AND fr_rev.snapshot#>'{mesh,targetYPlus}'='40'::jsonb

@@ -520,6 +520,14 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       namespace_verified:true,remaining:[],observed_at:new Date().toISOString(),error:null,
       fence:"terminal_result",ownership_basis:"recorded_execution_namespace" },
   };
+  if (envelope.fastRhoRollout) {
+    const {validateProgressiveRemoteReport} = await import("../src/progressive-remote-report");
+    for (const field of ["build_id","application_source_sha256"] as const) {
+      const bad = structuredClone(report);
+      bad.status.engine = {...bad.status.engine!,[field]:field==="build_id" ? "unreviewed-engine" : "a".repeat(64)};
+      expect(()=>validateProgressiveRemoteReport(bad,envelope)).toThrow("reviewed worker runtime");
+    }
+  }
   let refused: ProgressiveRemoteReport | undefined;
   if (scenario==="changed-mesh" || scenario==="changed-final") {
     // The signed report and guard agree. Only independent archive custody
@@ -902,7 +910,7 @@ async function verifyStoppedTail(db: DB, envelope: Envelope) {
 async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   family: "wake" | "rho" | "rho-v2" | "gas" | "gas-v2" | "mixed", fleet?: {staging?:Envelope}) {
   const {wakeFixture} = await import("../../../apps/sweeper/test/fast-wake-capability-fixture");
-  const {refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest,
+  const {ordinaryCompactProtocol,refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest,
     recordFastRhoTailV2ProbeRequest,recordFastGasSelectorProbeRequest,recordFastGasSelectorV2ProbeRequest} =
     await import("../../../apps/sweeper/src/progressive-worker-capabilities");
   const {sendRemoteSolverFleetHeartbeat} = await import("../../../apps/sweeper/src/remote-solver");
@@ -918,7 +926,8 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
     ...(fleet || v2 ? {fast_gas_selector_v2_version:2} : {}),
   };
   const engine = {
-    healthDetails: async () => ({...health,urans_recovery_version:14,...gateway}),
+    healthDetails: async () => ({...health,urans_recovery_version:14,...gateway,
+      ...(compact ? {build_id:"isolated-reported-evidence"} : {})}),
     capabilities: async () => ({...inventory,...gateway}),
     fastWakeWorkers: async () => workers,
     fastRhoTailWorkers: async () => ({...workers,fast_rho_tail_version:1,fast_gas_projection_version:1}),
@@ -929,6 +938,9 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   const samples: Array<{health:{sampledAt:string};metadata:{fastPilotDrainedAt?:string|null;
     progressiveExecution:Record<string,unknown>;progressiveExecutionObservedAt:string}}> = [];
   await pilotWorker(db,solverId,token,async tx => {
+    // pilotWorker restores the environment after this isolated heartbeat.
+    // The control process and the numerical gateway have different builds.
+    if (compact) process.env.AIRFOILFOAM_BUILD_ID="isolated-compact-controller";
     await tx.execute(sql`CREATE TEMP TABLE sim_jobs (LIKE public.sim_jobs) ON COMMIT DROP;
       CREATE TEMP TABLE sync_sweep_promises (LIKE public.sync_sweep_promises) ON COMMIT DROP`);
     if (fleet) {
@@ -968,9 +980,16 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   expect(samples.at(-1)!.metadata).not.toHaveProperty("fastPilotDrainedAt");
   if (compact) {
     expect(samples.at(-1)!.metadata.progressiveExecution).not.toHaveProperty("fastRhoTailV2Version");
+    // The isolated worker stands in for a controller with the ordinary
+    // submission protocol. Its gateway, demand and pool observations above
+    // still go through the real worker and authenticated heartbeat handlers.
+    for (const {metadata} of samples)
+      Object.assign(metadata.progressiveExecution, ordinaryCompactProtocol(
+        {FAST_RHO_ROLLOUT_SUBMISSION_VERSION:1}, "isolated-reported-evidence"));
     for (const {metadata} of samples.slice(0,-1)) {
       expect(metadata.progressiveExecution).toMatchObject({fastRhoTailGatewayVersion:1,
-        fastRhoTailV2GatewayVersion:2,fastRhoTailV2Version:2,fastGasProjectionVersion:1});
+        fastRhoTailV2GatewayVersion:2,fastRhoTailV2Version:2,fastGasProjectionVersion:1,
+        fastRhoRolloutVersion:1,fastRhoRolloutEngineBuild:"isolated-reported-evidence"});
       expect(metadata.progressiveExecution).not.toHaveProperty("fastRhoTailVersion");
     }
   }

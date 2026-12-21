@@ -2,6 +2,7 @@ import type { DB } from "@aerodb/db";
 import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { canonicalAnalysisJson } from "@aerodb/db";
+import * as submission from "./progressive-remote-submission";
 import type { EngineClient } from "@aerodb/engine-client";
 import {
   ENGINE_IDENTITY_MISMATCH_CODE,
@@ -44,6 +45,17 @@ const rhoRequests: ProbeRequests = new WeakMap();
 const rhoV2Requests: ProbeRequests = new WeakMap();
 const gasRequests: ProbeRequests = new WeakMap();
 const gasV2Requests: ProbeRequests = new WeakMap();
+
+// A V5-capable engine may still sit behind a pilot-only worker. Require
+// the submitting controller itself to advertise the ordinary fence protocol.
+// Neither the engine version nor the presence of a reviewed policy implies it.
+export function ordinaryCompactProtocol(controller: object, build: unknown) {
+  return "FAST_RHO_ROLLOUT_SUBMISSION_VERSION" in controller &&
+    controller.FAST_RHO_ROLLOUT_SUBMISSION_VERSION === 1 &&
+    typeof build === "string" && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(build)
+    ? { fastRhoRolloutVersion: 1 as const, fastRhoRolloutEngineBuild: build }
+    : {};
+}
 
 /** A successful authenticated heartbeat can request observation, never admission.
  * The existing refresh loop owns all broker work. No timer or job is created. */
@@ -223,6 +235,7 @@ export async function refreshProgressiveWorkerCapabilities(
           } : {}),
           ...(fastRhoTailV2GatewayReady(health, inventory) ? {
             fastRhoTailV2GatewayVersion: 2,
+            ...ordinaryCompactProtocol(submission, health.build_id),
             ...(rhoV2Probe && fastRhoTailV2WorkersReady(rhoV2Workers)
               ? { fastRhoTailV2Version: 2, fastGasProjectionVersion: 1 } : {}),
           } : {}),
@@ -279,6 +292,8 @@ export async function refreshProgressiveWorkerCapabilities(
       const retained = { ...previous.capabilities };
       delete retained.fastRhoTailVersion;
       delete retained.fastRhoTailV2Version;
+      delete retained.fastRhoRolloutVersion;
+      delete retained.fastRhoRolloutEngineBuild;
       delete retained.fastGasSelectorVersion;
       delete retained.fastGasSelectorV2Version;
       delete retained.fastGasProjectionVersion;

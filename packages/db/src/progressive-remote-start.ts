@@ -180,7 +180,7 @@ export async function authorizeProgressiveRemoteStart(
       settings.remote_solver_enabled ||
       !solver.recent ||
       input.pilotWindowId !== pilotWindowId ||
-      (compact && typeof pilotWindowId!=="string") ||
+      (compact && (envelope.fastRhoRollout ? pilotWindowId!==undefined : typeof pilotWindowId!=="string")) ||
       (generation.campaign_status === "paused") !== (pilotWindowId !== undefined)
     )
       return {
@@ -198,6 +198,8 @@ export async function authorizeProgressiveRemoteStart(
         reason: "The existing sweep or polar transfer permission is disabled",
       };
     if (
+      canonicalAnalysisJson((job.request_payload as Record<string,unknown>).fastRhoRollout ?? null) !==
+        canonicalAnalysisJson(envelope.fastRhoRollout ?? null) ||
       canonicalAnalysisJson(
         (job.request_payload as Record<string, unknown>).engineRequest,
       ) !== canonicalAnalysisJson(envelope.request) ||

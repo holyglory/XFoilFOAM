@@ -104,7 +104,7 @@ describe("explicit finite-edge compact FAST rho tail v2", () => {
       fast_rho_tail_v2_version:missing === probe+"-v2" ? undefined : 2,
     });
     vi.stubGlobal("fetch", async (url:string, init:RequestInit) => {
-      if (url.endsWith("/health")) return Response.json({...health,...caps("health")});
+      if (url.endsWith("/health")) return Response.json({...health,...caps("health"),build_id:"reviewed-compact-engine"});
       if (url.endsWith("/capabilities")) return Response.json({...inventory,...caps("inventory")});
       if (url.includes("-workers")) {
         expect(init.method ?? "GET").toBe("GET");
@@ -153,7 +153,10 @@ describe("explicit finite-edge compact FAST rho tail v2", () => {
       const original = structuredClone(request);
       expect(isFastRhoTailRequestV2(request)).toBe(true);
       expect(isFastRhoTailRequestV1(request)).toBe(false);
-      const send = await client.prepareFastRhoTailSubmission(request);
+      await expect(client.prepareFastRhoTailSubmission(request,{expectedRolloutEngineBuild:"stale-build"}))
+        .rejects.toThrow("gateway build");
+      expect(posted).toEqual([]);
+      const send = await client.prepareFastRhoTailSubmission(request,{expectedRolloutEngineBuild:"reviewed-compact-engine"});
       request.solver!.fast_rho_tail_version = 1;
       expect(isFastRhoTailRequestV2(request)).toBe(false);
       expect(isFastRhoTailRequestV1(request)).toBe(true);
@@ -161,7 +164,7 @@ describe("explicit finite-edge compact FAST rho tail v2", () => {
       expect(send).toThrow("expired");
       expect(posted).toEqual([original]);
       const route = "http://isolated.invalid/capabilities/fast-rho-tail-workers";
-      expect(probes).toEqual(Array(10).fill(route+"?version=2"));
+      expect(probes).toEqual(Array(11).fill(route+"?version=2"));
       missing = "workers-v2";
       await client.prepareFastRhoTailSubmission(request);
       expect(probes.at(-1)).toBe(route);

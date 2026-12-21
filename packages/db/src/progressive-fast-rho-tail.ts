@@ -8,6 +8,7 @@ import {
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
 import type { DB } from "./client";
+import { rhoRolloutBindingSql } from "./progressive-fast-rho-rollout-binding";
 
 export { FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2, FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 };
 
@@ -93,7 +94,7 @@ export function rhoTailRecipeSql(original: SQL, kind: RhoPilotKind = "rho_tail")
 // from local, short-window and same-target fills. Disable/expiry restores
 // ordinary admission of unspent units without touching already leased work.
 export function rhoTailOffersSql(solverId?: string, kind: RhoPilotKind = "rho_tail") {
-  // V2 is never an ordinary or v3 offer. It has only exact v5 cohort grants.
+  // Neither V5 nor ordinary rollout authority is a v3 offer or a preferred head.
   if (kind==="rho_tail_v2") return sql`SELECT NULL::uuid AS unit_id WHERE false`;
   const pilot = rhoPilot(kind);
   return sql`SELECT permit.unit_id FROM ${pilot.policies} policy
@@ -140,7 +141,8 @@ export function rhoCohortBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g:
 export function rhoTailBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: SQLWrapper,
                                   recipeId?: SQL, solverId?: SQL, kind: RhoPilotKind = "rho_tail") {
   const pilot = rhoPilot(kind);
-  if (kind==="rho_tail_v2") return rhoCohortBindingSql(token,u,w,g,recipeId,solverId,kind);
+  if (kind==="rho_tail_v2") return sql`(${rhoCohortBindingSql(token,u,w,g,recipeId,solverId,kind)}
+    OR ${rhoRolloutBindingSql(token,u,w,g,recipeId,solverId)})`;
   const singleList = sql`EXISTS (SELECT FROM ${pilot.claims} spent
     JOIN ${pilot.grants} permit USING(unit_id)
     JOIN ${pilot.policies} policy USING(review_sha256)

@@ -300,6 +300,7 @@ async function prepareRemoteDispatch(
         fastWakeVersion: capabilities.fastWakeVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
         fastRhoTailV2Version: capabilities.fastRhoTailV2Version,
+        fastRhoRolloutVersion: capabilities.fastRhoRolloutVersion,
         fastGasSelectorVersion: capabilities.fastGasSelectorVersion,
         fastGasSelectorV2Version: capabilities.fastGasSelectorV2Version,
         // A registered worker must be able to stage its own archived inputs
@@ -351,6 +352,7 @@ async function prepareRemoteDispatch(
         fastWakeVersion: capabilities.fastWakeVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
         fastRhoTailV2Version: capabilities.fastRhoTailV2Version,
+        fastRhoRolloutVersion: capabilities.fastRhoRolloutVersion,
         fastGasSelectorVersion: capabilities.fastGasSelectorVersion,
         fastGasSelectorV2Version: capabilities.fastGasSelectorV2Version,
       }));

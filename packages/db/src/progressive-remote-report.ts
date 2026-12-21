@@ -429,6 +429,10 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
         !sameEngineIdentity(item.engine, expectedEngine))
     )
       throw new Error("Remote report lacks matching real runtime provenance");
+    const pinned = envelope.fastRhoRollout;
+    if (pinned && item.engine!=null && (!isEngineRuntimeIdentity(item.engine) ||
+        item.engine.build_id!==pinned.engineBuild || item.engine.application_source_sha256!==pinned.applicationSha256))
+      throw new Error("Remote compact FAST report changed the reviewed worker runtime");
     if (
       (item.execution_pool != null && item.execution_pool !== expectedPool) ||
       (item.requested_execution_pool != null &&

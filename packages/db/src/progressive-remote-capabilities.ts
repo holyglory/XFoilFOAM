@@ -8,6 +8,10 @@ export interface ProgressiveRemoteCapabilities {
   fastRhoTailVersion?: 1;
   fastRhoTailV2GatewayVersion?: 2;
   fastRhoTailV2Version?: 2;
+  /** Ordinary compact protocol support on this controller. A live pool
+   * observation is separately required to consume or start an assignment. */
+  fastRhoRolloutVersion?: 1;
+  fastRhoRolloutEngineBuild?: string;
   fastGasSelectorGatewayVersion?: 1;
   fastGasSelectorVersion?: 1;
   fastGasSelectorV2GatewayVersion?: 2;
@@ -63,6 +67,9 @@ export function parseProgressiveRemoteCapabilities(
           fastRhoTailGatewayVersion: 1 as const,
           ...(raw.fastRhoTailV2GatewayVersion === 2 ? {
             fastRhoTailV2GatewayVersion: 2 as const,
+            ...(raw.fastRhoRolloutVersion===1 && typeof raw.fastRhoRolloutEngineBuild==="string" &&
+                /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(raw.fastRhoRolloutEngineBuild)
+              ? {fastRhoRolloutVersion:1 as const,fastRhoRolloutEngineBuild:raw.fastRhoRolloutEngineBuild} : {}),
             ...(raw.fastRhoTailV2Version === 2 && raw.fastGasProjectionVersion === 1
               ? { fastRhoTailV2Version: 2 as const, fastGasProjectionVersion: 1 as const } : {}),
           } : {}),

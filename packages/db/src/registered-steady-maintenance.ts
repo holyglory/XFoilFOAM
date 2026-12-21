@@ -35,6 +35,9 @@ export async function steadyMaintenanceBinding(db: DB, solverId: string, until: 
   if (!solver) return null;
   const capabilities = observedProgressiveRemoteCapabilities(solver.metadata, new Date(String(solver.checked_at)));
   if (!capabilities) return null;
+  // Ordinary compact protocol advertisements must never change a previously
+  // reviewed maintenance digest or act as a grant within such a window.
+  const {fastRhoRolloutVersion:_ordinaryProtocol,fastRhoRolloutEngineBuild:_ordinaryGateway,...maintenance} = capabilities;
   const plan = {
     version: 2, policy: REGISTERED_STEADY_MAINTENANCE, solverId,
     workerInstanceId: String(solver.instance_id), workerName: String(solver.instance_name),
@@ -42,7 +45,7 @@ export async function steadyMaintenanceBinding(db: DB, solverId: string, until: 
     workerBuild: solver.build_version == null ? null : String(solver.build_version),
     cpuCapacity: Number(solver.cpu_capacity), cpuBudget: Number(solver.cpu_budget),
     maxActivePolarPromises: Number(solver.max_active_polar_promises),
-    workerCapabilitiesSha256: analysisContentHash(capabilities),
+    workerCapabilitiesSha256: analysisContentHash(maintenance),
     expiresAt: until.toISOString(), maxWindowSeconds: STEADY_MAINTENANCE_WINDOW_SECONDS,
     maxCases: STEADY_MAINTENANCE_MAX_CASES, computePolicy: PROGRESSIVE_COMPUTE_POLICY.version,
     fastCaseMaxActiveSeconds: PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds,

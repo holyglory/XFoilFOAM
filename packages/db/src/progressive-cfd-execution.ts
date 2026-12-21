@@ -79,6 +79,10 @@ export async function lockProgressiveCfdExecution(
   const tail = rhoTailRecipeVersion(lease.recipe.recipe_id);
   const compact = tail===2;
   const tailKind = compact ? "rho_tail_v2" : "rho_tail";
+  const rollout = lease.fastRhoRollout;
+  if (rollout && (!compact || lease.fastPilot || lease.steadyMaintenanceWindowId || lease.budgetExtension ||
+      lease.stage!==2 || rollout.version!==1))
+    throw new Error("Ordinary compact receipt conflicts with execution scope");
   if (lease.fastPilot) {
     const {windowId,solverId} = lease.fastPilot;
     const window = await registeredWindowForNewClaim(db,solverId,true);
@@ -89,13 +93,14 @@ export async function lockProgressiveCfdExecution(
         !await ownsFastPilotClaim(db,window.pilot,selector ? selectorKind : tail ? tailKind : "wake",
           lease.id,lease.token))
       throw new RegisteredShortWorkOnlyWait("Dedicated FAST lease no longer matches the paused study");
-  } else if (selector || compact || !campaign || !["active", "attention"].includes(String(campaign.status)))
+  } else if (selector || (compact && !rollout) || !campaign || !["active", "attention"].includes(String(campaign.status)))
     throw new Error("Campaign does not admit new CFD execution");
   const [unit] = await db.execute(sql`
     SELECT coalesce(${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}, CASE WHEN local_policy.id IS NOT NULL
       THEN ${localStepRecipeSql(sql`unit.recipe`, sql`local_policy.smoothing`)} END,
       CASE WHEN selector.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`,selectorKind)} END,
-      CASE WHEN tail.attempt_token IS NOT NULL OR cohort.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`,tailKind)} END,
+      CASE WHEN tail.attempt_token IS NOT NULL OR cohort.attempt_token IS NOT NULL OR rollout.attempt_token IS NOT NULL
+        THEN ${rhoTailRecipeSql(sql`unit.recipe`,tailKind)} END,
       CASE WHEN wake.attempt_token IS NOT NULL THEN ${fastWakeRecipeSql(sql`unit.recipe`)} END, unit.recipe) AS recipe,
       local_policy.id AS local_step_policy_id, recovery.id AS recovery_plan_id,
       recovery.parent_job_id AS recovery_parent_job_id, target.physical, scope.revision_id, attempt.sim_job_id, attempt.execution_recipe_id,
@@ -118,6 +123,7 @@ export async function lockProgressiveCfdExecution(
     LEFT JOIN progressive_fast_gas_selector_claims selector ON selector.attempt_token=attempt.token
     LEFT JOIN progressive_fast_rho_tail_claims tail ON tail.attempt_token=attempt.token
     LEFT JOIN progressive_fast_rho_cohort_members cohort ON cohort.attempt_token=attempt.token
+    LEFT JOIN progressive_fast_rho_rollout_members rollout ON rollout.attempt_token=attempt.token
     LEFT JOIN progressive_fast_wake_claims wake ON wake.attempt_token=attempt.token
     LEFT JOIN progressive_cfd_recovery_claims recovery_claim ON recovery_claim.attempt_token = attempt.token
     LEFT JOIN progressive_cfd_recovery_plans recovery ON recovery.id = recovery_claim.recovery_plan_id AND recovery.unit_id = unit.id
@@ -134,7 +140,15 @@ export async function lockProgressiveCfdExecution(
       AND generation.status = 'active' AND ${effectiveProgressiveStageSql()} = work.stage AND work.stage = ${lease.stage}
       AND (attempt.sim_job_id IS NOT NULL OR ${progressiveFastBindingSql()})
       AND (selector.attempt_token IS NOT NULL)=${selector}
-      ${compact ? sql`AND cohort.attempt_token IS NOT NULL AND unit.attempts=1
+      AND (rollout.attempt_token IS NOT NULL)=${Boolean(rollout)}
+      ${rollout ? sql`AND cohort.attempt_token IS NULL AND tail.attempt_token IS NULL
+        AND rollout.review_sha256=${rollout.reviewSha256} AND rollout.receipt_sha256=${rollout.receiptSha256}
+        AND EXISTS (SELECT FROM progressive_fast_rho_rollouts rp WHERE rp.review_sha256=rollout.review_sha256
+          AND rp.header->>'engineBuild'=${rollout.engineBuild}
+          AND rp.header->>'applicationSha256'=${rollout.applicationSha256}
+          AND (attempt.sim_job_id IS NOT NULL OR (rp.expires_at>clock_timestamp() AND NOT EXISTS (
+            SELECT FROM progressive_fast_rho_rollout_disables d WHERE d.review_sha256=rp.review_sha256))))` : sql``}
+      ${compact ? sql`AND (cohort.attempt_token IS NOT NULL OR rollout.attempt_token IS NOT NULL) AND unit.attempts=1
         AND unit.active_seconds=0 AND unit.active_budget_seconds=900 AND attempt.active_seconds=0
         AND NOT EXISTS (SELECT FROM progressive_cfd_attempts prior WHERE prior.unit_id=unit.id AND prior.token<>attempt.token)` : sql``}
       AND (selector.attempt_token IS NULL OR (tail.attempt_token IS NULL AND wake.attempt_token IS NULL
@@ -142,7 +156,8 @@ export async function lockProgressiveCfdExecution(
         AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,undefined,undefined,selectorKind)}))
       AND (cohort.attempt_token IS NULL OR (selector.attempt_token IS NULL AND tail.attempt_token IS NULL
         AND cohort.window_id=${lease.fastPilot?.windowId ?? null}::uuid))
-      AND ((tail.attempt_token IS NULL AND cohort.attempt_token IS NULL) OR (wake.attempt_token IS NULL AND recovery_claim.attempt_token IS NULL
+      AND ((tail.attempt_token IS NULL AND cohort.attempt_token IS NULL AND rollout.attempt_token IS NULL)
+        OR (wake.attempt_token IS NULL AND recovery_claim.attempt_token IS NULL
         AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
         AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,undefined,undefined,tailKind)}))
       AND (wake.attempt_token IS NULL OR (recovery_claim.attempt_token IS NULL AND extension.unit_id IS NULL

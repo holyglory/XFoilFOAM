@@ -29,6 +29,8 @@ export * from "./progressive-cfd-numerical-recovery";
 export * from "./progressive-cfd-stages";
 export * from "./progressive-fast-pass-policy";
 export { previewFastRhoTailPolicy, activateFastRhoTailPolicy, disableFastRhoTailPolicy, type FastRhoTailScope } from "./progressive-fast-rho-tail-policy";
+export { previewFastRhoRollout, activateFastRhoRollout, disableFastRhoRollout, inspectFastRhoRollout,
+  validateFastRhoRollout, type FastRhoRolloutScope } from "./progressive-fast-rho-rollout";
 export { previewFastRhoCohort, activateFastRhoCohort, disableFastRhoCohort, validateFastRhoCohort,
   REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, type FastRhoCohortScope } from "./progressive-fast-rho-cohort";
 export { previewFastGasSelectorPolicy, activateFastGasSelectorPolicy, disableFastGasSelectorPolicy,
