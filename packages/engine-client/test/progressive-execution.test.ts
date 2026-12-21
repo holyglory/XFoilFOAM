@@ -177,7 +177,25 @@ describe("explicit sharp gas selector v2", () => {
       {stock_decision_sha256:"f".repeat(64)}, {selected_gate_sha256:"e".repeat(64)}, {omega_bound_iterations:1}])
       expect(hasFastGasSelectorHoldProofV2({...point,fast_gas_selector_hold_guard:{...guard,...change}})).toBe(false);
     expect(hasFastGasSelectorHoldProofV2({...point,solver_active_seconds:900})).toBe(false);
+    // A clipped primary has an archived log and all startup decisions, but
+    // no hold, coefficients or signed permission to publish a solved point.
+    const failed = {
+      aoa_deg: point.aoa_deg, case_slug: point.case_slug, method_key: point.method_key,
+      fidelity: "rans", unsteady: false, converged: false, first_order_fallback: false,
+      failure_disposition: "hard_solver", cl: null, cd: null, cm: null, rans_hold_certificate: null,
+      solver_active_seconds: 4.5, solver_budget: point.solver_budget,
+      error: "HardSolverError: pressure_limited at rhoSimpleFoam startup step 2",
+      quality_warnings: ["FAST gas selector guard v2 rejected: pressure_limited"],
+      evidence_artifacts: files.filter(f => f.role !== "force_coefficients"),
+    };
+    expect(() => assertFastPilotPoint(request, scope, failed, 3)).not.toThrow();
+    expect(hasFastGasSelectorHoldProofV2(failed)).toBe(false);
+    expect(() => assertFastPilotPoint(request, scope, {...failed, converged:true}, 3)).toThrow("selection evidence");
+    expect(() => assertFastPilotPoint(request, scope, {...failed, fast_gas_selector_hold_guard:guard}, 3))
+      .toThrow("selection evidence");
     request.solver!.fast_gas_selector_version = 1;
+    expect(() => assertFastPilotPoint(request, scope, {...failed,
+      quality_warnings:["FAST gas selector guard v1 rejected: pressure_limited"]}, 3)).not.toThrow();
     expect(() => assertFastPilotPoint(request,scope,point,3)).toThrow("selection evidence");
   });
 });

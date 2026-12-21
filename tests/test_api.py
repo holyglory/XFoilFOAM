@@ -1661,6 +1661,10 @@ def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, 
     (90, [], "negative_volume", None),
     (90, [900, 305], "bound", "segmented"),
     (90, [900, 305], "pressure", "segmented"),
+    (90, [305], "early_min", "stock"),
+    (166, [900, 318], "early_max", "segmented"),
+    (90, [900, 305], "early_hash", "segmented"),
+    (90, [305], "early_material", "stock"),
     (90, [900, 305], "rho_exit", "segmented"),
     (90, [900], "receipt", None),
     (90, [900, 305], "stock_hash", "segmented"),
@@ -1700,6 +1704,11 @@ def test_gas_selector_single_physical_trajectory(
     (90, [400, 305], "missing_v2_archive_gate", "segmented"),
     (90, [400, 305], "bound", "segmented"),
     (90, [400, 305], "pressure", "segmented"),
+    (90, [305], "early_min", "stock"),
+    (90, [900, 305], "early_enthalpy", "segmented"),
+    (166, [400, 318], "early_max", "segmented"),
+    (90, [400, 305], "early_missing_gate", "segmented"),
+    (90, [400, 305], "early_budget", "segmented"),
     (90, [400, 305], "rho_exit", "segmented"),
 ])
 def test_selector_v2_binds_both_cold_starts_to_the_one_trajectory(
@@ -1715,6 +1724,7 @@ def test_selector_v2_binds_both_cold_starts_to_the_one_trajectory(
     (90, 900, None, False), (90, 250, "crossflow", False),
     (90, 305, "missing_tail_proof", True), (90, 305, "changed_tail_velocity", True),
     (90, 305, "changed_tail_receipt", True),
+    (166, 318, "early_tail", True),
 ])
 def test_finite_rho_tail_requires_the_selected_subsonic_projection(
     tmp_path, monkeypatch, rho_tail_request, speed, peak, fault, starts,
@@ -1726,12 +1736,15 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     """Only substitute binary exits. Keep both grids, startup, budgets, hold and storage real."""
     import hashlib
     import math
+    import shlex
+    import signal
+    import sys
 
     from airfoilfoam import pipeline
     from airfoilfoam.api import main as gateway
     from airfoilfoam.config import Settings
     from airfoilfoam.openfoam import fast_gas_selector as selector
-    from airfoilfoam.openfoam.runner import DeterministicMeshError, Runner, RunResult
+    from airfoilfoam.openfoam.runner import DeterministicMeshError, LocalRunner, RunResult
     from test_rans_hold_continuation import RhoTailRunner
 
     payload["speeds"] = [speed]
@@ -1762,8 +1775,42 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         from types import SimpleNamespace
         from airfoilfoam.openfoam import budget
         monkeypatch.setattr(budget, "time", SimpleNamespace(monotonic=lambda: 900.0 if projections else 0.0))
+    early = (fault or "").startswith("early_")
+    step = {"early_min": 1, "early_tail": 2, "early_enthalpy": 2}.get(fault, 3)
+    line = "pressureControl: p " + ("max 2.10123e+05\n" if fault == "early_max" else "min -2431.8135\n")
+    trace = tmp_path / "command.stdout"
+    if early:
+        # Generate the same native prefix as the normal fixture, outside the
+        # case. A stopped solver has no final fields or completed force window.
+        reference = tmp_path / "prefix"
+        reference.mkdir()
+        raw = RhoTailRunner(step, {step: line}, None).solver(reference, "rhoSimpleFoam", 1, 900).stdout
+        trace.write_text(raw[:raw.index(line) + len(line)])
+    if early or fault in (None, "hold_restart"):
+        # Keep the actual local shell, pipe reader, process group, budget and
+        # archive boundary for the clipped AND successful control trajectories.
+        bashrc = tmp_path / "fixture-bashrc"
+        child = (
+            "import pathlib, sys, time\n"
+            "sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())\n"
+            "sys.stdout.flush()\n"
+        )
+        if early:
+            if fault == "early_material":
+                child = (
+                    "import signal, os\n"
+                    "def flush_warning(sig, frame):\n"
+                    "    print('attempt to use janafThermo<EquationOfState> out of temperature range', flush=True)\n"
+                    "    signal.signal(sig, signal.SIG_DFL)\n"
+                    "    os.kill(os.getpid(), sig)\n"
+                    "signal.signal(signal.SIGTERM, flush_warning)\n"
+                ) + child
+            child += "time.sleep(3)\npathlib.Path('unexpected-work').touch()\n"
+        command = shlex.join([sys.executable, "-c", child, str(trace)])
+        bashrc.write_text(f"rhoSimpleFoam() {{ exec {command}; }}\n")
+        settings.openfoam_bashrc = str(bashrc)
 
-    class Applications(Runner):
+    class Applications(LocalRunner):
         def run(self, case_dir, command, timeout=7200, monitor=None):
             app = command.split()[0]
             if app == "blockMesh":
@@ -1790,10 +1837,17 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
                 result = RunResult(command, int(fault == "potential_exit"), "Calculating potential flow\nEnd\n")
             elif command == "rhoSimpleFoam":
                 physical.append(timeout)
-                if fault == "rho_exit":
+                if early:
+                    return super().run(case_dir, command, timeout=min(timeout, 8), monitor=monitor)
+                elif fault == "rho_exit":
                     result = RunResult(command, 1, "failed physical command\n")
                 else:
                     result = history.solver(case_dir, command, 1, timeout, restart=bool(history.invocations))
+                    if fault in (None, "hold_restart"):
+                        trace.write_text(result.stdout)
+                        actual = super().run(case_dir, command, timeout=min(timeout, 8), monitor=monitor)
+                        assert actual == result and self.fast_rho_startup_case is None
+                        return actual
             elif "yPlus" in command:
                 result = history.run(case_dir, command)
             else:
@@ -1855,19 +1909,25 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
 
         monkeypatch.setattr(pipeline, "write_shared_mesh_evidence", recovered)
 
-    if fault in {"stock_hash", "selection_hash", "selection_bytes", "missing_tail_proof",
-                 "changed_stock_velocity", "missing_v2_archive_gate",
+    if fault in {"stock_hash", "selection_hash", "selection_bytes", "missing_tail_proof", "early_hash",
+                 "changed_stock_velocity", "missing_v2_archive_gate", "early_missing_gate", "early_budget",
                  "changed_tail_velocity", "changed_tail_receipt"}:
         archive = pipeline._archive_case_evidence
 
         def altered(directory, post, outcome, **kwargs):
             archive(directory, post, outcome, **kwargs)
+            if fault == "early_budget":
+                outcome.gas_selection.startup_seconds = 0
+                return
             if fault == "changed_stock_velocity":
                 (grids[0] / "selector-startup/0/U").write_bytes(b"internalField uniform (80 0 0);")
                 return
-            if fault == "missing_v2_archive_gate":
+            if fault in {"missing_v2_archive_gate", "early_missing_gate"}:
                 member, = [a for a in outcome.evidence_artifacts if a.path.endswith("/stock-sonic-refusal-v2.json")]
                 outcome.evidence_artifacts.remove(member)
+                return
+            if fault == "early_hash":
+                next(a for a in outcome.evidence_artifacts if a.path.endswith("/log.a0")).sha256 = "f"*64
                 return
             if fault == "missing_tail_proof":
                 outcome.rho_tail_projection = None
@@ -1908,6 +1968,65 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     artifacts = {a.path: a for a in point.evidence_artifacts}
     prefix = "a0/evidence/openfoam/fast_gas_selector/"
     directory = store.job_dir(job) / "cases" / point.case_slug
+    if early:
+        assert result.state == "failed" and not polar.points and not point.converged
+        assert polar.rans_precalc_promotion is None and not history.invocations
+        assert point.rans_hold_certificate is point.fast_gas_selector_hold_guard is point.fast_rho_tail_hold_guard is None
+        assert point.cl is point.cd is point.cm is point.force_history is point.iterations is None
+        assert point.solver_budget.limit_seconds == 900 and not point.solver_budget.exhausted
+        assert not (directory / "unexpected-work").exists()
+        log = artifacts[f"a0/evidence/openfoam/logs/{point.case_slug}/log.a0"]
+        raw = (directory / "log.a0").read_bytes()
+        assert log.role == "log" and log.byte_size == len(raw) and raw.startswith(trace.read_bytes())
+        assert any(p.endswith("/U.potential") for p in artifacts)
+        if selected == "rho":
+            assert any(p.endswith("/rho-tail-subsonic-v1.json") for p in artifacts)
+        else:
+            selection = artifacts[prefix + "selection.json"]
+            original = (directory / selection.path).read_bytes()
+            data = json.loads(original)
+            assert data["selected"] == selected and data["version"] == version
+            assert data["execution_id"] == job and data["recipe_id"] == f"openfoam-fast-gas-selector-v{version}"
+            assert data["request_sha256"] == hashlib.sha256(source.model_dump_json().encode()).hexdigest()
+            assert hashlib.sha256(original).hexdigest() == selection.sha256
+            startup = sum(start["active_seconds"] for start in data["starts"])
+            assert 0 < startup < point.solver_active_seconds < 900
+            assert physical[0] == pytest.approx(900 - startup, abs=1e-8)
+        if fault in {"early_missing_gate", "early_budget"}:
+            assert point.failure_disposition == "infrastructure"
+            assert ("missing selector member" if fault == "early_missing_gate" else "scope or budget") in point.error
+            assert all("pressure_limited" not in msg for msg in point.quality_warnings)
+            return
+        if fault == "early_hash":
+            assert point.failure_disposition == "infrastructure" and "Unverified FAST gas startup" in point.error
+            return
+        assert hashlib.sha256(raw).hexdigest() == log.sha256
+        if fault == "early_material":
+            assert point.failure_disposition == "material_domain" and b"out of temperature range" in raw
+            assert any(p.endswith("/material-domain-diagnostic.json") for p in artifacts)
+            return
+        assert point.failure_disposition == "hard_solver", point.error
+        name = "rho tail" if selected == "rho" else "gas selector"
+        assert [msg for msg in point.quality_warnings if "pressure_limited" in msg] == [
+            f"FAST {name} guard v{version or 1} rejected: pressure_limited"
+        ]
+        assert point.error == (
+            f"HardSolverError: pressure_limited at rhoSimpleFoam startup step {step}, {line.strip()} Pa, "
+            f"line_sha256={hashlib.sha256(line.encode()).hexdigest()}, exit={-signal.SIGTERM}"
+        )
+        if version == 2:
+            _check_v2_selection_archive(directory, data, selected, peaks, point, artifacts)
+        monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+        with TestClient(gateway.create_app()) as api:
+            published = api.get(f"/jobs/{job}/result").json()["polars"][0]
+            assert not published["points"]
+            failed, = published["attempts"]
+            assert failed["failure_disposition"] == "hard_solver" and failed["error"] == point.error
+            assert failed["quality_warnings"] == point.quality_warnings
+            assert failed["solver_active_seconds"] == point.solver_active_seconds
+            assert "fast_gas_selector_hold_guard" not in failed and "fast_rho_tail_hold_guard" not in failed
+            assert api.get(log.url).content == raw
+        return
     if source.solver.fast_rho_tail_version is not None:
         assert not any(path.startswith(prefix) for path in artifacts)
         assert point.fast_gas_selector_hold_guard is None
@@ -1958,6 +2077,8 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         assert not point.converged and point.rans_hold_certificate is None
         assert "fast_gas_selector_hold_guard" not in point.model_dump()
         assert all(not other.converged for other in polar.points)
+        if fault == "pressure":
+            assert f"FAST gas selector guard v{version} rejected: pressure_limited" in point.quality_warnings
         if fault == "startup_exhausted":
             assert point.solver_active_seconds == 900 and point.solver_budget.exhausted
         if fault in ("prior_physical", "missing_v2_refusal", "forged_v2_gate") or (
@@ -2021,30 +2142,10 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     assert point.solver_budget.limit_seconds == 900 and not point.solver_budget.exhausted
     assert "replacement_gate" not in starts[0]
     if version == 2:
-        from airfoilfoam.evidence_store import verify_local_archive_manifest_members
-        evidence = directory / "a0/evidence"
-        verify_local_archive_manifest_members(evidence / "engine_evidence.tar.zst",
-                                              expected_manifest=(evidence / "evidence_manifest.json").read_bytes())
-        trigger = "none" if selected == "stock" else "enthalpy" if peaks[0] == 900 else "stock_sonic"
-        assert data["trigger"] == guard.trigger == trigger
-        assert starts[0]["setup_sha256"] == starts[-1]["setup_sha256"]
+        _check_v2_selection_archive(directory, data, selected, peaks, point, artifacts)
+        assert data["trigger"] == guard.trigger
         assert starts[0]["decision_sha256"] == guard.stock_decision_sha256
         assert starts[-1]["decision_sha256"] == guard.selected_gate_sha256
-        for i, start in enumerate(starts):
-            root = "a0/evidence/openfoam/"
-            scope = start["projection"]["attempt_directory"]
-            if i == 0 and selected == "segmented":
-                root = prefix + "stock/"
-                name = "stock-sonic-refusal-v2.json" if trigger == "stock_sonic" else "stock-enthalpy-refusal-v2.json"
-                path = root + f"pressure_initialization/{scope}/{name}"
-            else:
-                path = root + f"pressure_initialization/{point.case_slug}/{scope}/{selected}-subsonic-v2.json"
-            stamp = json.loads((directory / (root + "constant/numericalExecution.json")).read_bytes())
-            assert stamp["fast_gas_selector"]["recipe_id"] == data["recipe_id"]
-            decision = (directory / path).read_bytes()
-            assert hashlib.sha256(decision).hexdigest() == artifacts[path].sha256 == start["decision_sha256"]
-            assert json.loads(decision)["projection"] == start["projection"]
-            assert json.loads(decision)["gate"] == start["replacement_gate" if i else "stock_gate"]
     else:
         assert "trigger" not in data and "trigger" not in guard.model_dump()
     if selected == "stock":
@@ -2071,3 +2172,33 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         assert 0 < replacement["replacement_gate"]["maximum_local_mach"] < 1
         assert replacement["projection"]["freestream_sha256"] == stock["projection"]["freestream_sha256"]
     assert not any("upwind" in warning.lower() for warning in point.quality_warnings)
+
+
+def _check_v2_selection_archive(directory, data, selected, peaks, point, artifacts):
+    import hashlib
+    from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+
+    starts = data["starts"]
+    assert len(starts) == len(peaks)
+    prefix = "a0/evidence/openfoam/fast_gas_selector/"
+    evidence = directory / "a0/evidence"
+    verify_local_archive_manifest_members(evidence / "engine_evidence.tar.zst",
+                                          expected_manifest=(evidence / "evidence_manifest.json").read_bytes())
+    trigger = "none" if selected == "stock" else "enthalpy" if peaks[0] == 900 else "stock_sonic"
+    assert data["trigger"] == trigger
+    assert starts[0]["setup_sha256"] == starts[-1]["setup_sha256"]
+    for i, start in enumerate(starts):
+        root = "a0/evidence/openfoam/"
+        scope = start["projection"]["attempt_directory"]
+        if i == 0 and selected == "segmented":
+            root = prefix + "stock/"
+            name = "stock-sonic-refusal-v2.json" if trigger == "stock_sonic" else "stock-enthalpy-refusal-v2.json"
+            path = root + f"pressure_initialization/{scope}/{name}"
+        else:
+            path = root + f"pressure_initialization/{point.case_slug}/{scope}/{selected}-subsonic-v2.json"
+        stamp = json.loads((directory / (root + "constant/numericalExecution.json")).read_bytes())
+        assert stamp["fast_gas_selector"]["recipe_id"] == data["recipe_id"]
+        decision = (directory / path).read_bytes()
+        assert hashlib.sha256(decision).hexdigest() == artifacts[path].sha256 == start["decision_sha256"]
+        assert json.loads(decision)["projection"] == start["projection"]
+        assert json.loads(decision)["gate"] == start["replacement_gate" if i else "stock_gate"]

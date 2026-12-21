@@ -126,6 +126,7 @@ from .openfoam.runner import (
     DeterministicMeshError,
     HardSolverError,
     InfrastructureError,
+    LocalRunner,
     MaterialDomainError,
     OpenFOAMError,
     RunResult,
@@ -165,7 +166,7 @@ from .postprocess.aperiodic import reduce_aperiodic_mean
 from .postprocess.residuals import parse_convergence, parse_local_steady_convergence
 from .openfoam.local_startup import solve_cold_steady
 from .openfoam.fast_wake_hold import guard_fast_wake_hold
-from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fast_rho_tail_hold
+from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fast_rho_tail_hold, reject_startup_pressure
 from .openfoam.fast_gas_selector import (
     GasSelection, RhoTailProjection, prepare_gas_startup, prepare_rho_tail_projection,
 )
@@ -8724,6 +8725,18 @@ def _archive_case_evidence(
             )
 
 
+def _gas_selector_scope_valid(solver_params, resolved, outcome, runner, spec) -> bool:
+    """Same registered cold selection and accounting for a stop or a completed hold."""
+    version = solver_params.fast_gas_selector_version
+    selection = outcome.gas_selection
+    return (type(version) is int and version in (1, 2) and solver_params.fast_rho_tail_version is None
+            and isinstance(selection, GasSelection) and selection.request.solver.fast_gas_selector_version == version
+            and solver_params.flow_solver_family == "rhoSimpleFoam" and solver_params.n_iterations == 2300
+            and resolved.mesher != FAST_WAKE_MESHER and isinstance(runner, BudgetedRunner)
+            and runner.limit(spec) == 900 and 0 < runner.consumed(spec) < 900
+            and (version == 1 or 0 < selection.startup_seconds < runner.consumed(spec)))
+
+
 def _finalize_outcome(
     case_dir, outcome, airfoil, resolved, spec, fluid, roughness, solver_params,
     runner, n_proc, render_images, solver_timeout, transient_subdir="transient", image_subdir="",
@@ -9578,14 +9591,8 @@ def _finalize_outcome(
     tail_version = getattr(solver_params, "fast_rho_tail_version", None)
     selector_version = getattr(solver_params, "fast_gas_selector_version", None)
     if selector_version is not None:
-        if (type(selector_version) is not int or selector_version not in (1, 2) or tail_version is not None
-                or not isinstance(outcome.gas_selection, GasSelection)
-                or outcome.gas_selection.request.solver.fast_gas_selector_version != selector_version
-                or solver_params.flow_solver_family != "rhoSimpleFoam" or solver_params.n_iterations != 2300
-                or resolved.mesher == FAST_WAKE_MESHER or y_plus_result.returncode != 0 or y_plus_result.timed_out
-                or not isinstance(runner, BudgetedRunner) or runner.limit(spec) != 900
-                or not 0 < runner.consumed(spec) < 900
-                or (selector_version == 2 and not 0 < outcome.gas_selection.startup_seconds < runner.consumed(spec))):
+        if (not _gas_selector_scope_valid(solver_params, resolved, outcome, runner, spec)
+                or y_plus_result.returncode != 0 or y_plus_result.timed_out):
             raise InfrastructureError("Invalid FAST gas selector hold scope, budget or yPlus")
         guard_fast_gas_selector_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff)
     elif tail_version is not None:
@@ -11404,6 +11411,21 @@ def solve_polar_marched(
                             polar_dir, spec, steady_solver_params, runner, steady_timeout, n_proc=n_proc,
                             cancel_check=cancel_check,
                         )
+                    if ((selector or rans_solver.fast_rho_tail_version == 1)
+                            and isinstance(runner, BudgetedRunner) and isinstance(runner.inner, LocalRunner)
+                            and (event := runner.inner.take_pressure_stop(polar_dir, res)) is not None):
+                        # The observed step may be incomplete. Preserve all bytes
+                        # and billed time, without reducing forces or starting a hold.
+                        if not selector:
+                            (polar_dir / "log.a0").write_bytes(res.stdout.encode())
+                        _check_cancel(cancel_check)
+                        check_material_domain(polar_dir, res)
+                        finalizing = True
+                        _archive_case_evidence(polar_dir, polar_dir, outcome, image_subdir="a0",
+                                               cpu_tokens_held=cpu_tokens_held)
+                        if selector and not _gas_selector_scope_valid(rans_solver, resolved, outcome, runner, spec):
+                            raise InfrastructureError("Invalid FAST gas selector startup scope or budget")
+                        reject_startup_pressure(polar_dir, outcome, res, event, selector=selector)
                     if not solver_params.force_transient and not is_density_based(runner):
                         res = complete_rans_hold(polar_dir, res, runner, rans_solver, spec, n_proc,
                                                  steady_timeout, lambda: _check_cancel(cancel_check))
