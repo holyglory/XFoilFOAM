@@ -1955,7 +1955,12 @@ async function cfdEvidenceFixture(
       await storeNeuralFoilPrediction(
         db,
         nextBaseline,
-        predictionFixture(nextBaseline),
+        {
+          ...predictionFixture(nextBaseline),
+          ...(dispatchFixture.minimumCriticalMach != null ? {
+            compressibility_diagnostics: { critical_mach: nextBaseline.angles.map(() => dispatchFixture.minimumCriticalMach) },
+          } : {}),
+        },
       );
     }
   }
@@ -12440,6 +12445,7 @@ describe("bounded progressive numerical recovery", () => {
     verify: (envelope: ProgressiveRemoteExecutionEnvelope, fixture: Awaited<ReturnType<typeof cfdEvidenceFixture>>) => Promise<void>,
     minimumCriticalMach?: number,
     stage: 2 | 3 = 2,
+    competition?: { grid: number[]; extraSpeeds: number[] },
   ) {
     let fixture: Awaited<ReturnType<typeof cfdEvidenceFixture>>;
     if (stage === 3) {
@@ -12465,7 +12471,8 @@ describe("bounded progressive numerical recovery", () => {
       fixture = await cfdEvidenceFixture(speed, 3, [], angles, false, { campaignId: fast.campaignId, leases },
         { chordM: 1.19402 }, angles.length, true, angles.length > 1);
     } else {
-      fixture = await cfdEvidenceFixture(speed, 2, [], angles, false, undefined, { chordM: 1.19402 }, angles.length,
+      fixture = await cfdEvidenceFixture(speed, 2, competition?.extraSpeeds ?? [], competition?.grid ?? angles,
+        false, undefined, { chordM: 1.19402 }, angles.length,
         true, false, 1, { minimumCriticalMach });
     }
     expect(fixture.leases.map((unit) => unit.alpha).sort((a, b) => a - b)).toEqual(angles);
@@ -12504,8 +12511,7 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
-  it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
-    const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+  async function withFastWakeFixture(verify: (envelope: ProgressiveRemoteExecutionEnvelope) => Promise<void>, competition = false) {
     const [profile] = await db.select({ implementation: solverProfiles.solverImplementationId })
       .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
     const finite = points.map((point,index) => ({ ...point,
@@ -12514,19 +12520,29 @@ describe("bounded progressive numerical recovery", () => {
     try {
       await db.update(solverProfiles).set({ solverImplementationId: OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID })
         .where(eq(solverProfiles.id,numerics.solverProfileId));
-      await withFreshDiagnosticExecution(32.19731,[-4,9],async (envelope,fixture) => {
+      await withFreshDiagnosticExecution(competition ? 32.19732 : 32.19731,[-4,9],async (envelope,fixture) => {
         // The historical fixture materializes scope directly. Process its
         // outstanding request through the service before adopting FAST passes.
         expect(await reconcileProgressiveGenerationRequest(db)).toMatchObject({
           campaignId:fixture.campaignId,generationId:null,profiles:0,error:null,
         });
-        await verifyFastWakePilot(db,envelope,retainStorageRecoveryArchive);
-      },0.8);
+        await verify(envelope);
+      },0.8,2,competition ? { grid: [-4,9,13], extraSpeeds: [47.19733] } : undefined);
     } finally {
       await db.update(solverProfiles).set({ solverImplementationId: profile.implementation })
         .where(eq(solverProfiles.id,numerics.solverProfileId));
       await db.update(airfoils).set({ points }).where(eq(airfoils.id,originalId));
     }
+  }
+
+  it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
+    const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFastWakeFixture(envelope => verifyFastWakePilot(db,envelope,retainStorageRecoveryArchive));
+  },240_000);
+
+  it("progressive remote dispatch pins a reviewed FAST wake ahead of other fresh polars only at its current quota", async () => {
+    const { verifyFastWakePreference } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFastWakeFixture(envelope => verifyFastWakePreference(db,envelope),true);
   },240_000);
 
   // Use real report validation, measured progress, diagnostic acknowledgements

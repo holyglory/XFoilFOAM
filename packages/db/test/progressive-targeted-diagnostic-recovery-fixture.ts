@@ -30,7 +30,7 @@ import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressiv
 import { activateFastWakePolicy, disableFastWakePolicy, previewFastWakePolicy } from "../src/progressive-fast-wake-policy";
 import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
 import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
-import { FAST_WAKE_MESHER } from "../src/progressive-fast-wake";
+import { fastWakeHeadsSql, FAST_WAKE_MESHER } from "../src/progressive-fast-wake";
 import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
 
 type Failure = "hard_solver" | "material_domain" | "infrastructure" | "deterministic_mesh";
@@ -488,6 +488,76 @@ export async function verifyFastWakePilot(
     await db.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
       WHERE result_attempt_id IN (SELECT result_attempt_id FROM progressive_cfd_evidence WHERE attempt_token=${lease.token}::uuid)`);
     expect(await credited()).toBe(false);
+  });
+}
+
+export async function verifyFastWakePreference(root: DB, envelope: Envelope) {
+  await rollback(root,"current pass FAST wake preference",async db => {
+    const operation = outerOperation(db);
+    const { solverId,scope:{ generationId,epochId,units } } = envelope;
+    const [parent] = await db.execute(sql`SELECT campaign_id,plan_revision_id FROM progressive_generations
+      WHERE id=${generationId}::uuid`);
+    const campaign = { campaignId:String(parent.campaign_id),planRevisionId:String(parent.plan_revision_id),epochId };
+    const unitId = units[0].unitId;
+    const scope = { ...campaign,solverId,generationId,unitIds:[unitId],expiresAt:new Date(Date.now()+3600_000).toISOString() };
+    const heads = fastWakeHeadsSql(campaign.campaignId,campaign.planRevisionId,epochId,solverId);
+    const select = (tx: DB,fastWakeVersion?: number) => claimProgressiveCfdBatch(tx,{
+      owner:"registered-fast-preference",leaseSeconds:120,maximumUnits:1,remoteSolverId:solverId,
+      solverBudgetVersion:2,localTimeStepVersion:1,fastWakeVersion,acquireAdmissionAfterCampaign:true,
+    });
+    await diagnosticParent(db,envelope,"hard_solver",{ cold:true });
+    const pass = await previewFastPassPolicy(db,campaign);
+    await activateFastPassPolicy(db,campaign,pass.reviewSha256);
+    await refreshFastPassTargets(db,epochId);
+    expect(await db.execute(heads)).toEqual([]);
+    const [empty] = await db.execute(sql`EXPLAIN (ANALYZE,FORMAT JSON,TIMING OFF) ${heads}`);
+    expect(JSON.stringify(empty)).not.toMatch(/progressive_cfd_units|progressive_fast_pass_targets/);
+    const { review,reviewSha256 } = await previewFastWakePolicy(operation,scope);
+    const { workId } = review.units[0];
+    await activateFastWakePolicy(operation,scope,reviewSha256);
+    await refreshFastPassTargets(db,epochId);
+    const [other] = await db.execute(sql`SELECT work_id,ready_ids FROM progressive_fast_pass_targets
+      WHERE generation_id=${generationId}::uuid AND work_id<>${workId}::uuid AND NOT dirty AND NOT high`);
+    expect(other.ready_ids).toHaveLength(2);
+    const pilotPage = sql`SELECT ready_ids FROM progressive_fast_pass_targets
+      WHERE work_id=${workId}::uuid AND NOT dirty AND NOT high`;
+    const [page] = await db.execute(pilotPage);
+    expect(page.ready_ids).toEqual([expect.any(String),unitId]);
+    // Both positions fit at quota two. The untouched position on this polar
+    // must keep its turn even with an executor that can use the grant.
+    const [fresh] = await claim(db,envelope,false,true,1);
+    expect(fresh).toMatchObject({ workId,alpha:13,recipe:{ mesh:{ mesher:"blockmesh-cgrid" } } });
+    await refreshFastPassTargets(db,epochId);
+    expect(await db.execute(pilotPage)).toEqual([{ ready_ids:[unitId] }]);
+    const expectOtherFresh = async (tx: DB,version?: number) => {
+      const batch = await select(tx,version);
+      expect(batch).toHaveLength(1);
+      expect(batch[0]).toMatchObject({ stage:2,workId:other.work_id,recipe:{ mesh:{ mesher:"blockmesh-cgrid" } } });
+      expect(other.ready_ids).toContain(batch[0].id);
+    };
+    await rollback(db,"unsupported registered worker keeps ordinary supply",tx => expectOtherFresh(tx));
+    await rollback(db,"later quota cannot jump the frontier",async tx => {
+      // Exercise a clean but out-of-pass scheduler projection only. The other
+      // polar still pins quota two. No result or evidence row is created.
+      await tx.execute(sql`UPDATE progressive_fast_pass_targets SET credited=2 WHERE work_id=${workId}::uuid`);
+      await expectOtherFresh(tx,1);
+    });
+    await rollback(db,"reviewed metadata drift releases the preferred position",async tx => {
+      await tx.execute(sql`UPDATE progressive_cfd_units SET error='changed after review' WHERE id=${unitId}::uuid`);
+      await refreshFastPassTargets(tx,epochId);
+      expect(await tx.execute(pilotPage)).toEqual([{ ready_ids:[unitId] }]);
+      await expectOtherFresh(tx,1);
+      expect(await tx.execute(heads)).toEqual([{ unit_id:unitId }]);
+    });
+    const preferred = await select(db,1);
+    expect(preferred).toHaveLength(1);
+    expect(preferred[0]).toMatchObject({ id:unitId,workId,stage:2,remainingActiveSeconds:893,
+      recipe:{ mesh:{ mesher:FAST_WAKE_MESHER } } });
+    expect(await db.execute(heads)).toEqual([]);
+    await refreshFastPassTargets(db,epochId);
+    await expectOtherFresh(db,1);
+    expect(await db.execute(sql`SELECT attempt_token FROM progressive_fast_wake_claims WHERE unit_id=${unitId}::uuid`))
+      .toEqual([{ attempt_token:preferred[0].token }]);
   });
 }
 

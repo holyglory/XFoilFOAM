@@ -6,6 +6,22 @@ import { FAST_WAKE_MESHER_V1 as FAST_WAKE_MESHER, isFastWakeRequestV1 } from "..
 
 export { FAST_WAKE_MESHER };
 export class FastWakeAuthorityError extends Error {}
+export const FAST_WAKE_REVIEW_LIMIT = 8;
+
+// Probe the grant ledger first, after the campaign mutex. The empty path
+// never joins the ready population. Each ID must still win a locked, exact
+// ordinary admission at the current pass before the review can be spent.
+export function fastWakeHeadsSql(campaignId: string, planRevisionId: string, epochId: string, solverId: string) {
+  return sql`SELECT permit.unit_id FROM progressive_fast_wake_policies policy
+    JOIN progressive_fast_wake_grants permit USING(review_sha256)
+    WHERE policy.solver_id=${solverId}::uuid AND policy.expires_at>statement_timestamp()
+      AND policy.generation_id IN (SELECT id FROM progressive_generations
+        WHERE campaign_id=${campaignId}::uuid AND plan_revision_id=${planRevisionId}::uuid
+          AND epoch_id=${epochId}::uuid AND status='active' AND NOT benchmark_only)
+      AND NOT EXISTS (SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=policy.review_sha256)
+      AND NOT EXISTS (SELECT FROM progressive_fast_wake_claims spent WHERE spent.unit_id=permit.unit_id)
+    ORDER BY policy.expires_at,permit.unit_id LIMIT ${FAST_WAKE_REVIEW_LIMIT}`;
+}
 
 export function fastWakeRecipeSql(recipe: SQL) {
   return sql`jsonb_set(${recipe},'{mesh,mesher}',to_jsonb(${FAST_WAKE_MESHER}::text),false)`;
