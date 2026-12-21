@@ -6,6 +6,8 @@ import {
   assertRhoTailExecutionOwner,
   gasSelectorRecipeVersion,
   gasSelectorRequestVersion,
+  rhoTailRecipeVersion,
+  rhoTailRequestVersion,
   canonicalAnalysisJson,
   lockProgressiveCfdExecution,
   materializeProgressiveCfdExecution,
@@ -17,8 +19,6 @@ import {
 } from "@aerodb/db";
 import {
   FAST_WAKE_MESHER_V1,
-  FAST_RHO_TAIL_RECIPE,
-  isFastRhoTailRequestV1,
   usesFastRhoTail,
   usesFastGasSelector,
   isFastWakeMesher,
@@ -103,6 +103,7 @@ export async function composeProgressiveCfdJob(
     localTimeStepVersion?: number | null;
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
+    fastRhoTailV2Version?: number | null;
     fastGasSelectorVersion?: number | null;
     fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
@@ -125,10 +126,13 @@ export async function composeProgressiveCfdJob(
       input.fastWakeVersion !== 1 || input.meshRecoveryVersion !== 3 ||
       leases.length !== 1 || first.stage !== 2 || continuation))
     throw new FastWakeCapabilityUnavailable("FAST wake requires one eligible registered v1 executor");
-  const rho = first.recipe.recipe_id===FAST_RHO_TAIL_RECIPE;
-  if (rho && (!input.remoteSolverId || input.fastRhoTailVersion!==1 || input.meshRecoveryVersion!==3 ||
+  const rho = rhoTailRecipeVersion(first.recipe.recipe_id);
+  if (rho && (!input.remoteSolverId || input.meshRecoveryVersion!==3 ||
+      (rho===2 ? !first.fastPilot || input.fastRhoTailV2Version!==2 || input.solverBudgetVersion!==2 ||
+        first.recoveryPlanId || first.recoveryParentJobId || first.localStepPolicyId || first.steadyMaintenanceWindowId ||
+        mesher!=="blockmesh-cgrid" : input.fastRhoTailVersion!==1) ||
       leases.length!==1 || first.stage!==2 || continuation || first.remainingActiveSeconds!==900 || wake))
-    throw new FastWakeCapabilityUnavailable("FAST rho tail requires one eligible registered v1 executor");
+    throw new FastWakeCapabilityUnavailable(`FAST rho tail requires one eligible registered v${rho} executor`);
   const gas = gasSelectorRecipeVersion(first.recipe.recipe_id);
   if (gas && (!first.fastPilot || !input.remoteSolverId ||
       (gas===2 ? input.fastGasSelectorV2Version : input.fastGasSelectorVersion)!==gas ||
@@ -140,7 +144,7 @@ export async function composeProgressiveCfdJob(
   function verifyPilotBinding(request: PolarRequest) {
     if (gas ? gasSelectorRequestVersion(request)!==gas : usesFastGasSelector(request))
       throw new FastWakeCapabilityUnavailable("FAST gas selector request differs from the leased execution contract");
-    if (rho ? !isFastRhoTailRequestV1(request) : usesFastRhoTail(request))
+    if (rho ? rhoTailRequestVersion(request)!==rho : usesFastRhoTail(request))
       throw new FastWakeCapabilityUnavailable("FAST rho tail request differs from the leased execution contract");
     if (wake ? !isFastWakeRequestV1(request) : usesFastWake(request))
       throw new FastWakeCapabilityUnavailable("FAST wake request differs from the leased execution contract");
@@ -284,7 +288,7 @@ export async function composeProgressiveCfdJob(
       },
       setup: execution.snapshot,
       ...(gas ? { fastGasSelectorVersion: gas } : {}),
-      ...(rho ? { fastRhoTailVersion: 1 as const } : {}),
+      ...(rho ? { fastRhoTailVersion: rho } : {}),
       aoaList: angles,
       wave: transient ? 2 : 1,
       uransFidelity: fidelity,

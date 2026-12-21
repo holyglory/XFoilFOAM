@@ -1,6 +1,7 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { sql, type SQL } from "drizzle-orm";
 import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
+import { FAST_RHO_TAIL_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import { assertProgressiveCfdEvidenceJob, readProgressiveDiagnosticRecoveryTrigger } from "./progressive-cfd-evidence";
@@ -21,6 +22,9 @@ export function progressiveMaterialDomainRecipe(
   recipe: Record<string, unknown>,
   stage: 2 | 3,
 ): Record<string, unknown> | null {
+  // The compact experiment has exactly one steady trajectory. Its terminal
+  // diagnosis remains evidence, including when a later reader replays it.
+  if (recipe.recipe_id === FAST_RHO_TAIL_RECIPE_V2) return null;
   const selection = recipe.selection as Record<string, unknown> | undefined;
   if (selection?.solver !== "rhoSimpleFoam") return null;
   const solver = { ...(recipe.solver as Record<string, unknown> | undefined) };
@@ -129,6 +133,7 @@ export function progressiveUnsteadyRecipe(
   recipe: Record<string, unknown>,
   reason: "hard_solver" | "needs_urans",
 ): Record<string, unknown> | null {
+  if (recipe.recipe_id === FAST_RHO_TAIL_RECIPE_V2) return null;
   const selection = recipe.selection as Record<string, unknown> | undefined;
   const family = selection?.solver;
   if (selection?.reason === "bounded_hard_solver_recovery") return null;

@@ -1,6 +1,6 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, rhoCohortBindingSql } from "./progressive-fast-rho-tail";
-import { hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2, hasFastRhoTailHoldProof, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
+import { hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2, hasFastRhoTailHoldProof, hasFastRhoTailHoldProofV2, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/fast-wake";
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 import { randomUUID } from "node:crypto";
@@ -863,6 +863,7 @@ export async function settleProgressiveCfdExecution(
     }
     const wake = isFastWakeMesher(job.mesher);
     const rho = job.rho_tail != null;
+    const compact = job.rho_tail === 2;
     const gas = job.gas_selector != null;
     const pilot = wake || rho || gas;
     const archived = gas ? fastGasSelectorArchivedHoldSql : rho ? fastRhoTailArchivedHoldSql : fastWakeArchivedHoldSql;
@@ -892,7 +893,8 @@ export async function settleProgressiveCfdExecution(
         source.regime === "rans" && source.unsteady !== true &&
         hasAmbiguousRansForceGeneration(source.evidence_payload))
       .map((source) => String(source.result_attempt_id));
-    const proof = job.gas_selector === 2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof : rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
+    const proof = job.gas_selector === 2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof :
+      compact ? hasFastRhoTailHoldProofV2 : rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
     const proved = pilot ? sources.filter(source => source.archived_hold === true &&
       proof(source.evidence_payload)).map(source => String(source.result_attempt_id)) : [];
     const units = await connection.execute(sql`
@@ -905,12 +907,13 @@ export async function settleProgressiveCfdExecution(
         ) AS gas_recipe,
         EXISTS (SELECT FROM progressive_fast_gas_selector_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS gas_claim,
-        EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit WHERE permit.unit_id=unit.id
-          AND permit.attempt_token=attempt.token UNION ALL SELECT FROM progressive_fast_rho_cohort_members cohort
-          WHERE cohort.attempt_token=attempt.token) AS rho_claim,
-        (NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_members cohort WHERE cohort.attempt_token=attempt.token)
+        (cohort.attempt_token IS NOT NULL OR EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit
+          WHERE permit.unit_id=unit.id AND permit.attempt_token=attempt.token)) AS rho_claim,
+        cohort.receipt->'fastRhoTailVersion'='2'::jsonb AS compact_claim,
+        (cohort.attempt_token IS NULL
           OR ${rhoCohortBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
-            sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`)}) AS cohort_valid,
+            sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`,
+            compact ? "rho_tail_v2" : "rho_tail")}) AS cohort_valid,
         EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS wake_claim,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
@@ -955,6 +958,7 @@ export async function settleProgressiveCfdExecution(
       JOIN progressive_generations generation ON generation.id = work.generation_id
       JOIN calculation_epochs epoch ON epoch.id = generation.epoch_id
       JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
+      LEFT JOIN progressive_fast_rho_cohort_members cohort ON cohort.attempt_token=attempt.token
       LEFT JOIN LATERAL (
         SELECT count(*)::int AS count,
           coalesce(bool_or(raw.status = 'done' AND raw.valid_for_polar AND classification.state = 'accepted'
@@ -983,6 +987,9 @@ export async function settleProgressiveCfdExecution(
     for (const unit of units) {
       if (options.recoverStoredEvidence && unit.historical_recovery !== true)
         continue;
+      // An execution marker and the spent V5 token must agree. Neither a
+      // missing marker nor a failed proof can give this unit another try.
+      const singleUse = compact || unit.compact_claim === true;
       const neverStarted =
         (stop.proof as EngineExecutionStopProof).ownership_basis ===
           "never_started_cancellation_fence" &&
@@ -1071,7 +1078,9 @@ export async function settleProgressiveCfdExecution(
             job.mesher === "blockmesh-cgrid" && !rho && !unit.rho_claim && !unit.wake_claim &&
             unit.gas_claim === true && unit.stage === 2 && unit.accepted === true
           : rho || unit.rho_claim
-          ? job.rho_tail === 1 && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
+          ? (singleUse ? compact && unit.compact_claim === true && units.length === 1 &&
+              unit.attempts === 1 && unit.recorded_attempts === 1 && unit.count === 1
+            : job.rho_tail === 1) && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
             unit.rho_claim === true && unit.cohort_valid === true && unit.stage === 2 && unit.accepted === true
           : wake || unit.wake_claim
           ? job.mesher === FAST_WAKE_MESHER_V1 && unit.wake_claim === true && unit.stage === 2 && unit.accepted === true
@@ -1087,7 +1096,7 @@ export async function settleProgressiveCfdExecution(
         continue;
       }
       const budgetExtensionAdmitted =
-        !complete &&
+        !singleUse && !complete &&
         unit.repeated_material_failure !== true &&
         (unit.stage === 2 || unit.stage === 3) &&
         unit.latest_attempt === true &&
@@ -1115,14 +1124,14 @@ export async function settleProgressiveCfdExecution(
       const ordinaryRetryHistoryAvailable =
         unit.ordinary_retry_history_available === true;
       const budgetExtensionRetry =
-        !complete &&
+        !singleUse && !complete &&
         budgetExtensionPending &&
         (budgetExtensionAdmitted || unit.material_plan_consumption_allows_attempt === true) &&
         (unit.stage === 2 || unit.stage === 3) &&
         ordinaryAttempts === 2 &&
         Number(unit.active_seconds) < effectiveBudget;
       const retry =
-        unit.repeated_material_failure !== true && (budgetExtensionRetry ||
+        !singleUse && unit.repeated_material_failure !== true && (budgetExtensionRetry ||
         (!complete &&
         unit.material_plan_consumption_allows_attempt === true &&
         !exhausted &&
@@ -1145,6 +1154,8 @@ export async function settleProgressiveCfdExecution(
         ? null
         : unit.ambiguous === true && !retry
           ? "ambiguous-rans-force-generation"
+        : singleUse
+          ? "single-use compact FAST attempt closed without an accepted hold"
         : budgetExtensionRetry
           ? "bounded URANS budget continuation admitted"
         : retry

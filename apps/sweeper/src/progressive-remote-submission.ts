@@ -197,6 +197,8 @@ async function submitTimedRemoteJob(
     };
   if (usesFastGasSelector(envelope.request) && pilotWindowId === undefined)
     return { kind: "waiting", reason: "FAST gas selector requires a dedicated window" };
+  if (envelope.request.solver?.fast_rho_tail_version === 2 && pilotWindowId === undefined)
+    return { kind: "waiting", reason: "Compact FAST rho tail requires a dedicated window" };
   if (pilotWindowId !== undefined && !usesFastWake(envelope.request) && !usesFastRhoTail(envelope.request) &&
       !usesFastGasSelector(envelope.request))
     return { kind: "waiting", reason: "Dedicated FAST window excludes ordinary work" };
@@ -254,7 +256,7 @@ async function submitTimedRemoteJob(
       if (typeof pilotSubmission !== "function")
         return { kind: "waiting", reason: "Selected engine has no FAST rho tail preflight" };
     } catch {
-      return { kind: "waiting", reason: "Selected engine has not confirmed FAST rho tail v1" };
+      return { kind: "waiting", reason: `Selected engine has not confirmed FAST rho tail v${envelope.request.solver?.fast_rho_tail_version}` };
     }
   } else if (usesFastWake(envelope.request)) {
     if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)

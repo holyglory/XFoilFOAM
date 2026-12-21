@@ -82,7 +82,7 @@ import {
 import { recordProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeRegisteredShortWorkOnly } from "@aerodb/db/registered-short-work-only";
 import { fastPilotDrainProbes } from "@aerodb/db/registered-fast-pilot";
-import { wantsFastGasSelectorProbe, wantsFastGasSelectorV2Probe, wantsFastRhoTailProbe, wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
+import { wantsFastGasSelectorProbe, wantsFastGasSelectorV2Probe, requestedRhoTailProbeVersion, wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
 import {
   canonicalRemoteHubBaseUrl,
   parseGasThermodynamicModel,
@@ -7812,7 +7812,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       : undefined;
     const sameRegistration = solver.credentialVersion === authenticated.credentialVersion &&
       solver.instanceId === authenticated.instanceId && solver.authTokenHash === authenticated.authTokenHash && !solver.revokedAt;
-    const dedicated = active && (active.plan.version === 3 || active.plan.version === 4)
+    const dedicated = active && (active.plan.version === 3 || active.plan.version === 4 || active.plan.version === 5)
       ? {id:active.id,plan:active.plan} : null;
     const probes = sameRegistration && dedicated
       ? await fastPilotDrainProbes(db, dedicated.plan, solver, body.metadata).catch(() => null)
@@ -7820,8 +7820,13 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
     const ordinary = sameRegistration && active === null;
     if (probes?.wake || (ordinary && await wantsFastWakeProbe(db, solver.id, advertised).catch(() => false)))
       reply.header("x-xfoilfoam-fast-wake-probe", "1");
-    if (probes?.rho || (ordinary && await wantsFastRhoTailProbe(db, solver.id, advertised).catch(() => false)))
+    const rhoProbe = ordinary
+      ? await requestedRhoTailProbeVersion(db, solver.id, advertised).catch(() => null)
+      : probes?.rhoV2 ? 2 : probes?.rho ? 1 : null;
+    if (rhoProbe === 1)
       reply.header("x-xfoilfoam-fast-rho-tail-probe", "1");
+    if (rhoProbe === 2)
+      reply.header("x-xfoilfoam-fast-rho-tail-v2-probe", "2");
     if (probes?.gas || (ordinary && await wantsFastGasSelectorProbe(db, solver.id, advertised).catch(() => false)))
       reply.header("x-xfoilfoam-fast-gas-selector-probe", "1");
     if (probes?.gasV2 || (ordinary && await wantsFastGasSelectorV2Probe(db, solver.id, advertised).catch(() => false)))

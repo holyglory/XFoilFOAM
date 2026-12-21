@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
-import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
+import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2,
+  FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
 import type { DB } from "./client";
 import { parseProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 
@@ -12,18 +13,26 @@ export async function wantsFastWakeProbe(db: DB, solverId: string, advertised: u
 }
 
 export async function wantsFastRhoTailProbe(db: DB, solverId: string, advertised: unknown) {
-  if (parseProgressiveRemoteCapabilities(advertised)?.fastRhoTailGatewayVersion !== 1)
-    return false;
-  if (await wantsPilotProbe(db, solverId, "progressive_fast_rho_tail")) return true;
+  return (await requestedRhoTailProbeVersion(db,solverId,advertised)) === 1;
+}
+
+// Before opening a window, ask for a fresh observation only for the reviewed
+// recipe. Keep the existing single cohort lookup per authenticated heartbeat.
+export async function requestedRhoTailProbeVersion(db: DB, solverId: string, advertised: unknown): Promise<1 | 2 | null> {
+  const capabilities = parseProgressiveRemoteCapabilities(advertised);
+  if (capabilities?.fastRhoTailGatewayVersion !== 1) return null;
+  if (await wantsPilotProbe(db, solverId, "progressive_fast_rho_tail")) return 1;
   const [schema] = await db.execute(sql`SELECT to_regclass('progressive_fast_rho_cohorts') IS NOT NULL AS installed`);
-  if (!schema?.installed) return false;
-  const [demand] = await db.execute(sql`
-    SELECT 1 FROM progressive_fast_rho_cohorts c WHERE c.solver_id=${solverId}::uuid
+  if (!schema?.installed) return null;
+  const demand = await db.execute(sql`
+    SELECT DISTINCT c.header->>'recipe' AS recipe FROM progressive_fast_rho_cohorts c WHERE c.solver_id=${solverId}::uuid
       AND c.expires_at>statement_timestamp()
       AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)
       AND EXISTS (SELECT FROM progressive_fast_rho_cohort_members m WHERE m.review_sha256=c.review_sha256
-        AND m.attempt_token IS NULL) LIMIT 1`);
-  return !!demand;
+        AND m.attempt_token IS NULL) LIMIT 2`);
+  if (demand.length!==1) return null;
+  if (demand[0].recipe===FAST_RHO_TAIL_RECIPE) return 1;
+  return demand[0].recipe===FAST_RHO_TAIL_RECIPE_V2 && capabilities.fastRhoTailV2GatewayVersion===2 ? 2 : null;
 }
 
 export async function wantsFastGasSelectorProbe(db: DB, solverId: string, advertised: unknown) {
