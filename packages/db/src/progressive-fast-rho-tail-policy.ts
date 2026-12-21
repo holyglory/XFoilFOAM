@@ -54,7 +54,7 @@ async function lockScope(db: DB, scope: FastRhoTailScope) {
 
 // Unattempted means no attempt at all, including a no-start. Only the exact
 // clean nominations at the current pass can be reviewed or claimed.
-async function inspectMembers(db: DB, scope: FastRhoTailScope, lock: boolean, kind: RhoPilotKind, cohort = false) {
+async function inspectMembers(db: DB, scope: FastRhoTailScope, lock: boolean, kind: RhoPilotKind, cohort = false, ordinary = false) {
   requireTail(kind!=="rho_tail_v2" || cohort,"compact requires a dedicated cohort");
   const pilot = rhoPilot(kind);
   const rows = await db.execute<DiagnosticRow>(sql`
@@ -96,13 +96,14 @@ async function inspectMembers(db: DB, scope: FastRhoTailScope, lock: boolean, ki
         AND NOT polar_geometry_requires_preservation(target.physical->'geometry')
         AND NOT EXISTS (SELECT FROM progressive_fast_rho_tail_grants conflict WHERE conflict.unit_id=unit.id)`
         : sql`polar_geometry_requires_preservation(target.physical->'geometry')`}
-      ${cohort ? sql`AND campaign.status='paused' AND generation.status='active'
+      ${cohort ? sql`AND ${ordinary ? sql`campaign.status IN ('active','attention')` : sql`campaign.status='paused'`}
+        AND generation.status='active'
         AND NOT EXISTS (SELECT FROM progressive_fast_rho_tail_grants conflict WHERE conflict.unit_id=unit.id)
         AND NOT EXISTS (SELECT FROM progressive_fast_gas_selector_grants conflict WHERE conflict.unit_id=unit.id)` : sql``}
       ${kind==="rho_tail_v2" ? sql`AND NOT EXISTS (
         SELECT FROM progressive_fast_rho_cohort_members prior
         JOIN progressive_fast_rho_cohorts c USING(review_sha256)
-        WHERE prior.unit_id=unit.id AND c.header->>'policy'<>${REGISTERED_RHO_COMPACT})` : sql``}
+        WHERE prior.unit_id=unit.id ${ordinary ? sql`` : sql`AND c.header->>'policy'<>${REGISTERED_RHO_COMPACT}`})` : sql``}
       AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.unit_id=unit.id)
       AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans r WHERE r.unit_id=unit.id)
       AND NOT EXISTS (SELECT FROM progressive_publication_recoveries r WHERE r.unit_id=unit.id)
@@ -200,6 +201,13 @@ function inspectRecipe(row: DiagnosticRow, kind: RhoPilotKind, cohort: boolean) 
 
 export function inspectRhoCohort(db: DB, scope: FastRhoTailScope, lock: boolean, kind: RhoTailKind = "rho_tail") {
   return inspectMembers(db,scope,lock,kind,true);
+}
+
+// Only the already chosen ordinary head may change recipe. Reuse every
+// V5 physical, history, page, quota, results and promise check under lock.
+export async function inspectOrdinaryCompactUnit(db: DB, scope: Omit<FastRhoTailScope,"unitIds">, unitId:string) {
+  const [member] = await inspectMembers(db,{...scope,unitIds:[unitId]},true,"rho_tail_v2",true,true);
+  return member;
 }
 
 type Receipt = ReturnType<typeof inspectRecipe>["receipt"];

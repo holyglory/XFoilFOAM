@@ -105,6 +105,7 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
   if (!scope || (wakeDigest && !wake) || (rhoDigest && !rho) ||
       (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
   const {fastWakeVersion, fastRhoTailVersion, fastRhoTailV2Version, fastRhoTailV2GatewayVersion,
+    fastRhoRolloutVersion:_ordinaryProtocol,fastRhoRolloutEngineBuild:_ordinaryGateway,
     fastGasSelectorVersion, fastGasSelectorGatewayVersion,
     fastGasSelectorV2Version, fastGasSelectorV2GatewayVersion, fastGasProjectionVersion: _liveProjection, ...stable} = worker.capabilities;
   if (gas && (v2Digest ? fastGasSelectorV2GatewayVersion!==2 : fastGasSelectorGatewayVersion!==1)) return null;

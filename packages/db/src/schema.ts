@@ -9211,6 +9211,37 @@ export const progressiveFastRhoCohortMembers = pgTable("progressive_fast_rho_coh
   ready: index("progressive_fast_rho_cohort_ready_idx").on(t.reviewSha256,t.position).where(sql`${t.attemptToken} IS NULL`),
 }));
 
+// Ordinary compact authorization never creates, edits or reopens a pilot window.
+export const progressiveFastRhoRollouts = pgTable("progressive_fast_rho_rollouts", {
+  reviewSha256: text("review_sha256").primaryKey(),
+  planRevisionId: uuid("plan_revision_id").notNull().unique().references(() => simCampaignPlanRevisions.id, { onDelete:"cascade" }),
+  generationId: uuid("generation_id").notNull().references(() => progressiveGenerations.id, { onDelete:"cascade" }),
+  solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id),
+  pilotWindowId: uuid("pilot_window_id").notNull().unique().references(() => registeredShortWorkOnlyWindows.id),
+  pilotReviewSha256: text("pilot_review_sha256").notNull().unique().references(() => progressiveFastRhoCohorts.reviewSha256, { onDelete:"cascade" }),
+  header: jsonb("header").notNull(),
+  activatedAt: timestamp("activated_at", { withTimezone:true }).notNull().default(sql`clock_timestamp()`),
+  expiresAt: timestamp("expires_at", { withTimezone:true }).notNull(),
+}, t => ({ probe:index("progressive_fast_rho_rollouts_probe_idx").on(t.solverId,t.expiresAt) }));
+
+export const progressiveFastRhoRolloutDisables = pgTable("progressive_fast_rho_rollout_disables", {
+  reviewSha256: text("review_sha256").primaryKey().references(() => progressiveFastRhoRollouts.reviewSha256, { onDelete:"cascade" }),
+  reason: text("reason").notNull(),
+  disabledAt: timestamp("disabled_at", { withTimezone:true }).notNull().default(sql`clock_timestamp()`),
+});
+
+export const progressiveFastRhoRolloutMembers = pgTable("progressive_fast_rho_rollout_members", {
+  unitId: uuid("unit_id").primaryKey().references(() => progressiveCfdUnits.id, { onDelete:"cascade" }),
+  reviewSha256: text("review_sha256").notNull().references(() => progressiveFastRhoRollouts.reviewSha256, { onDelete:"cascade" }),
+  position: integer("position").notNull(),
+  workId: uuid("work_id").notNull().references(() => progressiveWork.id, { onDelete:"cascade" }),
+  targetId: text("target_id").notNull().references(() => polarAnalysisTargets.id),
+  receipt: jsonb("receipt").notNull(),
+  receiptSha256: text("receipt_sha256").notNull(),
+  attemptToken: uuid("attempt_token").notNull().unique().references(() => progressiveCfdAttempts.token),
+  claimedAt: timestamp("claimed_at", { withTimezone:true }).notNull().default(sql`clock_timestamp()`),
+}, t => ({ position:unique().on(t.reviewSha256,t.position) }));
+
 export const progressiveWorkerReports = pgTable(
   "progressive_worker_reports",
   {

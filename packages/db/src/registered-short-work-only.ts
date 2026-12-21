@@ -459,7 +459,16 @@ export async function assertRegisteredShortWorkOnlyDispatch(
   db: DB, envelope: ProgressiveRemoteExecutionEnvelope, steadyMaintenanceWindowId?: string,
   pilotWindowId?: unknown, pilotOnly = false,
 ) {
-  const active = await registeredWindowForNewClaim(db, envelope.solverId, pilotOnly);
+  const active = await registeredWindowForNewClaim(db, envelope.solverId, pilotOnly && !envelope.fastRhoRollout);
+  if (envelope.fastRhoRollout) {
+    if (active || steadyMaintenanceWindowId!==undefined || pilotWindowId!==undefined ||
+        envelope.request.solver?.fast_rho_tail_version!==2)
+      throw new RegisteredShortWorkOnlyWait("Ordinary compact FAST excludes every restricted window");
+    const {ordinaryCompactDeadline} = await import("./progressive-fast-rho-rollout");
+    const deadline = await ordinaryCompactDeadline(db,envelope);
+    if (deadline===null) throw new RegisteredShortWorkOnlyWait("Ordinary compact FAST approval or worker changed");
+    return deadline;
+  }
   if (active && "pilot" in active) {
     if (steadyMaintenanceWindowId !== undefined || pilotWindowId!==active.id ||
         !await matchesFastPilotDispatch(db,envelope,active.pilot))

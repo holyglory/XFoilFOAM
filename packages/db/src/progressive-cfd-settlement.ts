@@ -1,5 +1,6 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, rhoCohortBindingSql } from "./progressive-fast-rho-tail";
+import { rhoRolloutBindingSql, rhoRolloutRuntimeSql } from "./progressive-fast-rho-rollout-binding";
 import { hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2, hasFastRhoTailHoldProof, hasFastRhoTailHoldProofV2, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/fast-wake";
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
@@ -909,13 +910,18 @@ export async function settleProgressiveCfdExecution(
         ) AS gas_recipe,
         EXISTS (SELECT FROM progressive_fast_gas_selector_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS gas_claim,
-        (cohort.attempt_token IS NOT NULL OR EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit
+        (rollout.attempt_token IS NOT NULL OR cohort.attempt_token IS NOT NULL OR EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit
           WHERE permit.unit_id=unit.id AND permit.attempt_token=attempt.token)) AS rho_claim,
-        cohort.receipt->'fastRhoTailVersion'='2'::jsonb AS compact_claim,
-        (cohort.attempt_token IS NULL
+        (rollout.attempt_token IS NOT NULL OR cohort.receipt->'fastRhoTailVersion'='2'::jsonb) AS compact_claim,
+        CASE WHEN rollout.attempt_token IS NOT NULL THEN cohort.attempt_token IS NULL AND
+          ${rhoRolloutBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
+            sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`)}
+          AND EXISTS (SELECT FROM progressive_cfd_evidence re JOIN result_attempts rr_raw ON rr_raw.id=re.result_attempt_id
+            WHERE re.attempt_token=attempt.token AND ${rhoRolloutRuntimeSql(sql`attempt.token`,sql`rr_raw`)})
+        ELSE (cohort.attempt_token IS NULL
           OR ${rhoCohortBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
             sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`,
-            compact ? "rho_tail_v2" : "rho_tail")}) AS cohort_valid,
+            compact ? "rho_tail_v2" : "rho_tail")}) END AS cohort_valid,
         EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS wake_claim,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
@@ -961,6 +967,7 @@ export async function settleProgressiveCfdExecution(
       JOIN calculation_epochs epoch ON epoch.id = generation.epoch_id
       JOIN sim_campaigns campaign ON campaign.id = generation.campaign_id
       LEFT JOIN progressive_fast_rho_cohort_members cohort ON cohort.attempt_token=attempt.token
+      LEFT JOIN progressive_fast_rho_rollout_members rollout ON rollout.attempt_token=attempt.token
       LEFT JOIN LATERAL (
         SELECT count(*)::int AS count,
           coalesce(bool_or(raw.status = 'done' AND raw.valid_for_polar AND classification.state = 'accepted'

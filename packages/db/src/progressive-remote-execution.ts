@@ -6,12 +6,34 @@ import { isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail, isFast
 import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 
+/** A scheduling receipt, outside the physical/numerical request. Only the
+ * ordinary, single-unit compact path can carry it. Existing envelopes retain
+ * their original bytes, signatures and closed set of keys. */
+export interface FastRhoRolloutBinding {
+  version: 1;
+  reviewSha256: string;
+  receiptSha256: string;
+  engineBuild: string;
+  applicationSha256: string;
+}
+
+function rolloutBinding(value: FastRhoRolloutBinding, request: PolarRequest) {
+  if (!value || Object.keys(value).sort().join()!=="applicationSha256,engineBuild,receiptSha256,reviewSha256,version" ||
+      value.version!==1 || ![value.reviewSha256,value.receiptSha256,value.applicationSha256].every(
+        digest=>typeof digest==="string" && /^[0-9a-f]{64}$/.test(digest)) ||
+      typeof value.engineBuild!=="string" || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(value.engineBuild) ||
+      !isFastRhoTailRequestV2(request))
+    throw new Error("Invalid ordinary compact FAST receipt");
+  return {...value};
+}
+
 export interface ProgressiveRemoteExecutionEnvelope {
   version: 1;
   solverId: string;
   promiseId: string;
   scope: ProgressiveExecutionScope;
   request: PolarRequest;
+  fastRhoRollout?: FastRhoRolloutBinding;
   contentSignature: string;
 }
 
@@ -32,6 +54,7 @@ export function sealProgressiveRemoteExecution(input: {
   promiseId: string;
   scope: unknown;
   request: PolarRequest;
+  fastRhoRollout?: FastRhoRolloutBinding;
 }): ProgressiveRemoteExecutionEnvelope {
   requireUuid(input.solverId);
   requireUuid(input.promiseId);
@@ -50,6 +73,7 @@ export function sealProgressiveRemoteExecution(input: {
     promiseId: input.promiseId,
     scope,
     request,
+    ...(input.fastRhoRollout!==undefined ? {fastRhoRollout:rolloutBinding(input.fastRhoRollout,request)} : {}),
   };
   return { ...payload, contentSignature: analysisContentHash(payload) };
 }
@@ -72,6 +96,7 @@ export function verifyProgressiveRemoteExecution(
     "promiseId",
     "scope",
     "request",
+    ...(Object.hasOwn(value,"fastRhoRollout") && value.fastRhoRollout!==undefined ? ["fastRhoRollout"] : []),
     "contentSignature",
   ];
   if (
@@ -99,6 +124,7 @@ export function verifyProgressiveRemoteExecution(
     promiseId: value.promiseId as string,
     scope: value.scope,
     request: value.request as unknown as PolarRequest,
+    fastRhoRollout:value.fastRhoRollout as FastRhoRolloutBinding | undefined,
   });
   if (
     sealed.scope.executionId !== expected.executionId ||

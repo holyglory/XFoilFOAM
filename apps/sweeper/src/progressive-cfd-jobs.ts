@@ -104,6 +104,7 @@ export async function composeProgressiveCfdJob(
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
     fastRhoTailV2Version?: number | null;
+    fastRhoRolloutVersion?: number | null;
     fastGasSelectorVersion?: number | null;
     fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
@@ -127,8 +128,11 @@ export async function composeProgressiveCfdJob(
       leases.length !== 1 || first.stage !== 2 || continuation))
     throw new FastWakeCapabilityUnavailable("FAST wake requires one eligible registered v1 executor");
   const rho = rhoTailRecipeVersion(first.recipe.recipe_id);
+  if (first.fastRhoRollout && (first.fastPilot || rho!==2 || input.fastRhoRolloutVersion!==1 ||
+      first.owner!==`remote-progressive-${input.remoteSolverId}`))
+    throw new FastWakeCapabilityUnavailable("Ordinary compact FAST requires its registered controller");
   if (rho && (!input.remoteSolverId || input.meshRecoveryVersion!==3 ||
-      (rho===2 ? !first.fastPilot || input.fastRhoTailV2Version!==2 || input.solverBudgetVersion!==2 ||
+      (rho===2 ? (!first.fastPilot && !first.fastRhoRollout) || input.fastRhoTailV2Version!==2 || input.solverBudgetVersion!==2 ||
         first.recoveryPlanId || first.recoveryParentJobId || first.localStepPolicyId || first.steadyMaintenanceWindowId ||
         mesher!=="blockmesh-cgrid" : input.fastRhoTailVersion!==1) ||
       leases.length!==1 || first.stage!==2 || continuation || first.remainingActiveSeconds!==900 || wake))
@@ -232,10 +236,12 @@ export async function composeProgressiveCfdJob(
       const payload = job?.requestPayload as {
         engineRequest?: PolarRequest;
         progressive?: { tokens?: string[] };
+        fastRhoRollout?: ProgressiveCfdLease["fastRhoRollout"];
       } | null;
       if (
         !job ||
         !payload?.engineRequest ||
+        canonicalAnalysisJson(payload.fastRhoRollout ?? null)!==canonicalAnalysisJson(first.fastRhoRollout ?? null) ||
         canonicalAnalysisJson(
           [...(payload.progressive?.tokens ?? [])].sort(),
         ) !== canonicalAnalysisJson(leases.map((lease) => lease.token).sort())
@@ -437,6 +443,7 @@ export async function composeProgressiveCfdJob(
         engineRequest: request,
         progressive,
         ...(first.fastPilot ? {fastPilotWindowId:first.fastPilot.windowId} : {}),
+        ...(first.fastRhoRollout ? {fastRhoRollout:first.fastRhoRollout} : {}),
       },
     });
     const claimed = await claimAoas(

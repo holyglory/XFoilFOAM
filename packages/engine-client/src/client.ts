@@ -556,11 +556,11 @@ export class EngineClient {
     return this.preparePilotSubmission(pinned, "wake", opts);
   }
 
-  async prepareFastRhoTailSubmission(request: PolarRequest, opts?: EngineCallOptions) {
+  async prepareFastRhoTailSubmission(request: PolarRequest, opts?: EngineCallOptions & {expectedRolloutEngineBuild?: string}) {
     const pinned = structuredClone(request);
     if (!isFastRhoTailRequestV1(pinned) && !isFastRhoTailRequestV2(pinned))
       throw new EngineError("Invalid FAST rho tail execution contract", undefined, "fast_rho_tail_version_mismatch");
-    return this.preparePilotSubmission(pinned, "rho_tail", opts);
+    return this.preparePilotSubmission(pinned, "rho_tail", opts, opts?.expectedRolloutEngineBuild);
   }
 
   async prepareFastGasSelectorSubmission(request: PolarRequest, opts?: EngineCallOptions) {
@@ -572,6 +572,7 @@ export class EngineClient {
 
   private async preparePilotSubmission(
     pinned: PolarRequest, pilot: "wake" | "rho_tail" | "gas_selector", opts?: EngineCallOptions,
+    expectedRolloutEngineBuild?: string,
   ) {
     const probe = {
       expectedEngine: pinned.expected_engine,
@@ -590,6 +591,9 @@ export class EngineClient {
       throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v2", undefined, "fast_gas_selector_version_mismatch");
     if (pilot === "gas_selector" && !gasV2 && (!fastGasSelectorGatewayReady(health, inventory) || !fastGasSelectorWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v1", undefined, "fast_gas_selector_version_mismatch");
+    if (expectedRolloutEngineBuild !== undefined && (!rhoV2 || !expectedRolloutEngineBuild ||
+        expectedRolloutEngineBuild !== health.build_id))
+      throw new EngineError("Compact FAST gateway build differs from the reviewed build", undefined, "fast_rho_tail_version_mismatch");
     if (rhoV2 && (!fastRhoTailV2GatewayReady(health, inventory) || !fastRhoTailV2WorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST rho tail v2", undefined, "fast_rho_tail_version_mismatch");
     if (pilot === "rho_tail" && !rhoV2 && (!fastRhoTailGatewayReady(health, inventory) || !fastRhoTailWorkersReady(workers)))
