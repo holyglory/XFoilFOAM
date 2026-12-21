@@ -808,8 +808,12 @@ export async function withGlobalAdmissionPermit<Value>(
   operation: (connection: DB) => Promise<Value>,
   options: {
     engine?: EngineClient;
-    beforeSubmit?: (connection: DB) => Promise<string | null>;
+    beforeSubmit?: (connection: DB, remoteSlots: number) => Promise<string | null>;
     phase?: (phase: PermitPhase) => void;
+    /** Exact, indivisible, signed single-slot requests sharing this turn. */
+    pilotGroup?: { requests: readonly PolarRequest[]; solverId: string; upstream: string };
+    /** Gathering siblings spends the same queue budget as a singleton. */
+    queuedAt?: number;
   } = {},
 ): Promise<GlobalAdmissionResult<Value>> {
   let acceptedValue: Value | undefined;
@@ -818,7 +822,18 @@ export async function withGlobalAdmissionPermit<Value>(
   let operationError: unknown;
   let waitExpired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = performance.now() + GLOBAL_ADMISSION_WAIT_MS;
+  const now = performance.now();
+  const deadline = Math.min(now, options.queuedAt ?? now) + GLOBAL_ADMISSION_WAIT_MS;
+  const group = options.pilotGroup?.requests;
+  if (group && (
+    admissionLane !== "remote" || configuredDeploymentRole() !== "remote-solver" ||
+    group.length < 2 || group.length > 4 || group[0] !== request ||
+    request.execution_id !== jobId || new Set(group.map(member => member.execution_id)).size !== group.length ||
+    group.some(member => !member.execution_id || (member.resources?.solver_processes ?? 1) !== 1)
+  )) return { kind: "denied", error: "Invalid dedicated FAST admission group" };
+  const ids = group?.map(member => member.execution_id!);
+  const groupIds = ids && sql.join(ids.map(id => sql`${id}::uuid`), sql`, `);
+  const otherJob = groupIds ? sql`job.id NOT IN (${groupIds})` : sql`job.id <> ${jobId}`;
   const phase = (name: PermitPhase) => {
     try { options.phase?.(name); } catch { /* diagnostics cannot affect ownership */ }
   };
@@ -849,6 +864,10 @@ export async function withGlobalAdmissionPermit<Value>(
         };
       }
       phase("capacity");
+      // The signed worker path builds the same large reservation set as
+      // the disk forecast. Avoid per-turn JIT compilation on this connection.
+      if (admissionLane === "remote" && request.execution_id === jobId)
+        await tx.execute(sql`SET LOCAL jit = off`);
       let jobLane: { remote_solver: string | null } | undefined;
       if (!admissionLane) {
         [jobLane] = (await tx.execute(sql`
@@ -882,8 +901,8 @@ export async function withGlobalAdmissionPermit<Value>(
             "operator canary requires a paused scheduler with zero durable capacity",
         };
       }
-      const [jobCapacity] = (await tx.execute(sql`
-        SELECT COALESCE(admission_cpu_slots, 1)::integer AS admission_cpu_slots,
+      const capacities = (await tx.execute(sql`
+        SELECT admission_cpu_slots,
                COALESCE(
                  request_payload ->> 'remoteSolver' = 'true'
                  OR request_payload ? 'syncPromiseId'
@@ -891,13 +910,16 @@ export async function withGlobalAdmissionPermit<Value>(
                  false
                ) AS remote_solver_claim
         FROM sim_jobs
-        WHERE id = ${jobId}
-        LIMIT 1
+        WHERE ${groupIds ? sql`id IN (${groupIds})` : sql`id = ${jobId}`}
       `)) as unknown as Array<{
-        admission_cpu_slots: number;
+        admission_cpu_slots: number | null;
         remote_solver_claim: boolean;
       }>;
-      let requestedSlots = Math.max(
+      if (ids && (!scheduler.enabled || capacities.length !== ids.length ||
+          capacities.some(row => row.admission_cpu_slots !== 1 || !row.remote_solver_claim)))
+        return { kind: "denied" as const, error: "Dedicated FAST capacity or ownership changed" };
+      const [jobCapacity] = capacities;
+      let requestedSlots = ids?.length ?? Math.max(
         1,
         Number(jobCapacity?.admission_cpu_slots ?? 1),
       );
@@ -947,6 +969,7 @@ export async function withGlobalAdmissionPermit<Value>(
       };
       const activeReservationPredicate = sql`(job.id IN (${solverCpuReservedJobIdsSql()}) AND ${solverLocalExecutionSql("job")})`;
       let sharedSlots: number | undefined;
+      let remoteSlots = 0;
       if (effectiveAdmissionLane === "remote") {
         const [remotePolicy] = (await tx.execute(sql`
           SELECT remote_solver_cpu_budget::integer AS cap,
@@ -967,6 +990,9 @@ export async function withGlobalAdmissionPermit<Value>(
             error: "remote solver CPU cap is zero or unavailable",
           };
         }
+        if (options.pilotGroup && (remotePolicy.registered_solver_id !== options.pilotGroup.solverId ||
+            remotePolicy.upstream_base_url !== options.pilotGroup.upstream))
+          return { kind: "denied" as const, error: "Dedicated FAST registration changed" };
         const remoteOwnerPredicate = remotePolicy?.registered_solver_id
           ? sql`(
               job.request_payload ->> 'upstreamBaseUrl' = ${remotePolicy.upstream_base_url ?? ""}
@@ -995,20 +1021,20 @@ export async function withGlobalAdmissionPermit<Value>(
         // Signed starts cannot be resized between capacity checks. Take both
         // sums over one fresh reservation set under this permit's scheduler
         // lock. Never reuse that snapshot for the intent or engine permit.
-        const grouped = scheduler.enabled && request.execution_id === jobId;
+        const combinedSums = scheduler.enabled && request.execution_id === jobId;
         const remote = sql`job.request_payload ->> 'remoteSolver' = 'true' AND ${remoteOwnerPredicate}`;
         const [remotePressure] = (await tx.execute(sql`
           WITH reserved_jobs AS MATERIALIZED (
             SELECT job.id, job.request_payload, job.admission_cpu_slots FROM sim_jobs job
-            WHERE job.id <> ${jobId} AND ${activeReservationPredicate}
+            WHERE ${otherJob} AND ${activeReservationPredicate}
           )
           SELECT COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1))
-            ${grouped ? sql`FILTER (WHERE ${remote})` : sql``}, 0)::integer AS slots
-            ${grouped ? sql`, COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS shared` : sql``}
+            ${combinedSums ? sql`FILTER (WHERE ${remote})` : sql``}, 0)::integer AS slots
+            ${combinedSums ? sql`, COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS shared` : sql``}
           FROM reserved_jobs job
-          ${grouped ? sql`` : sql`WHERE ${remote}`}
+          ${combinedSums ? sql`` : sql`WHERE ${remote}`}
         `)) as unknown as Array<{ slots: number; shared?: number }>;
-        if (grouped) sharedSlots = remotePressure.shared;
+        if (combinedSums) sharedSlots = remotePressure.shared;
         const remoteReservedSlots = Number(remotePressure.slots);
         if (!Number.isSafeInteger(remoteReservedSlots) || remoteReservedSlots < 0)
           throw new Error("Remote admission pressure is unavailable");
@@ -1022,6 +1048,7 @@ export async function withGlobalAdmissionPermit<Value>(
             error: `remote solver CPU cap is full (${remoteReservedSlots}+${attemptedSlots}/${remoteCap})`,
           };
         }
+        remoteSlots = remoteReservedSlots + requestedSlots;
       }
       if (
         (effectiveAdmissionLane === "remote" ||
@@ -1042,7 +1069,7 @@ export async function withGlobalAdmissionPermit<Value>(
           const [pressure] = await tx.execute(sql`
             SELECT COALESCE(SUM(GREATEST(job.admission_cpu_slots, 1)), 0)::integer AS slots
             FROM sim_jobs job
-            WHERE job.id <> ${jobId} AND ${activeReservationPredicate}
+            WHERE ${otherJob} AND ${activeReservationPredicate}
           `);
           sharedSlots = Number(pressure.slots);
         }
@@ -1082,7 +1109,7 @@ export async function withGlobalAdmissionPermit<Value>(
         const disk = await refreshSubmissionDiskAdmission(
           tx,
           options.engine,
-          jobId,
+          ids ?? jobId,
           effectiveAdmissionLane === "remote",
         );
         if (!disk.allowed)
@@ -1090,7 +1117,7 @@ export async function withGlobalAdmissionPermit<Value>(
       }
       if (options.beforeSubmit) {
         phase("recheck");
-        const reason = await options.beforeSubmit(tx);
+        const reason = await options.beforeSubmit(tx, remoteSlots);
         if (reason) return { kind: "denied" as const, error: reason };
       }
       phase("operation");

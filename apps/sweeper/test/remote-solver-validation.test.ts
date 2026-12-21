@@ -9115,7 +9115,7 @@ describe("guarded remote whole-job disk submission", () => {
     }
   });
 
-  async function candidate(label: string, worker = true, wake = false) {
+  async function candidate(label: string, worker = true, wake: boolean | PolarRequest = false) {
     // Active claims are unique by airfoil, revision and angle, not promise ID.
     // Allocate disjoint pairs for both submission paths within each scenario.
     const firstAngle = nextCandidateAngle;
@@ -9129,7 +9129,9 @@ describe("guarded remote whole-job disk submission", () => {
       aoaDeg, status: "active",
     })));
     const id = randomUUID();
-    const units = aoas.map(alpha => ({ alpha, unitId: randomUUID(), token: randomUUID(), activeBudgetSeconds: 30 }));
+    const pilot = typeof wake === "object" ? wake : null;
+    const units = aoas.map(alpha => ({ alpha, unitId: randomUUID(), token: randomUUID(),
+      activeBudgetSeconds: pilot?.resources?.case_solver_budget_seconds ?? 30 }));
     const envelope = sealProgressiveRemoteExecution({
       solverId: promise.registeredSolverId!, promiseId: promise.id,
       scope: {
@@ -9137,7 +9139,9 @@ describe("guarded remote whole-job disk submission", () => {
         epochId: randomUUID(), generationId: randomUUID(), targetId: "a".repeat(64), recipeId: "b".repeat(64),
         stage: wake ? 2 : 3, units, tokens: units.map(unit => unit.token),
       },
-      request: wake ? {
+      request: pilot ? {
+        ...pilot, execution_id: id, chord_lengths: [CHORD], aoa: { angles: aoas },
+      } : wake ? {
         ...wakeFixture().request, execution_id: id, airfoil: { name: airfoilSlug },
         chord_lengths: [CHORD], speeds: [SPEED], aoa: { angles: aoas },
       } : {
@@ -9171,11 +9175,11 @@ describe("guarded remote whole-job disk submission", () => {
     return { id, envelope, worker };
   }
 
-  function authorization(envelopes: ProgressiveRemoteExecutionEnvelope[], duration = 10_000) {
+  function authorization(envelopes: ProgressiveRemoteExecutionEnvelope[], duration = 10_000, pilotWindowId?: string) {
     return vi.fn<typeof fetch>(async (url, options) => {
       const envelope = envelopes.find(entry => String(url).endsWith(`/progressive-executions/${entry.scope.executionId}/start`));
       expect(envelope).toBeDefined();
-      expect(JSON.parse(String(options?.body))).toEqual({ contentSignature: envelope!.contentSignature });
+      expect(JSON.parse(String(options?.body))).toEqual({ contentSignature: envelope!.contentSignature, pilotWindowId });
       const now = Date.now();
       return Response.json({ checkedAt: new Date(now).toISOString(), decision: {
         kind: "authorized", executionId: envelope!.scope.executionId, contentSignature: envelope!.contentSignature,
@@ -9198,6 +9202,285 @@ describe("guarded remote whole-job disk submission", () => {
       : submitPendingJobWithLifecycleGuard({ db: source, engine, jobId: job.id, admissionLane: "remote",
         campaignId: null, request: job.envelope.request, connectionErrorPrefix: "disk fixture connection: ", submitErrorPrefix: "disk fixture submit: " });
   }
+
+  async function pilotWave(count = 4) {
+    // Match the R99 v2 wire contract at the existing EngineClient boundary.
+    const { sourceAirModel } = await import("../../../packages/core/test/fixtures/source-air-model");
+    const { evaluateGasState } = await import("@aerodb/core");
+    const { request, health, inventory, workers, pool, engine: logical } = wakeFixture();
+    const gas = sourceAirModel();
+    const air = evaluateGasState(gas, 288.15, 101325);
+    request.airfoil.points = [[1,0.001],[0.5,0.05],[0,0],[0.5,-0.05],[1,-0.001]];
+    request.speeds = [90];
+    request.fluid = { gas, density: air.density, kinematic_viscosity: air.kinematicViscosity };
+    request.flow_state = { temperature_k: 288.15, pressure_pa: 101325 };
+    request.roughness = { sand_grain_height: 0, roughness_constant: 0.5 };
+    request.solver = { ...request.solver, fast_rho_tail_version: 2, n_iterations: 2300,
+      flow_solver_family: "rhoSimpleFoam", turbulent_prandtl: 0.85,
+      turbulence: { model: "kOmegaSST", intensity: 0.001, viscosity_ratio: 10 } };
+    for (const mesh of [request.mesh!, request.urans_mesh!, request.urans_precalc_mesh!])
+      mesh.mesher = "blockmesh-cgrid";
+    request.resources!.case_solver_budget_seconds = 900;
+    const jobs: Array<Awaited<ReturnType<typeof candidate>>> = [];
+    for (let i = 0; i < count; i++) jobs.push(await candidate(`compact-${i}`, true, request));
+    const solverId = jobs[0].envelope.solverId;
+    const pilotWindowId = randomUUID();
+    vi.stubEnv("SWEEPER_ACTIVE_RECONCILE_CONCURRENCY", "4");
+    await db.update(sweeperState).set({ cpuSlots: count }).where(eq(sweeperState.id, 1));
+    await db.update(syncApiSettings).set({ remoteSolverCpuBudget: count }).where(eq(syncApiSettings.id, 1));
+    const engine = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
+    const sample = vi.spyOn(engine, "maintenanceDisk").mockImplementation(availableDisk);
+    const caps = { fast_rho_tail_version: 1, fast_rho_tail_v2_version: 2, fast_gas_projection_version: 1 };
+    const probes = vi.fn(() => Response.json({ ...workers, ...caps }));
+    const grants = authorization(jobs.map(job => job.envelope), 30_000, pilotWindowId);
+    const start = vi.fn<typeof fetch>(grants);
+    const ack = (id: string) => Response.json({
+      job_id: id, state: "pending", total_cases: 1, completed_cases: 0,
+      requested_engine: logical, requested_execution_pool: pool,
+    });
+    const post = vi.fn(async (request: PolarRequest) => ack(request.execution_id!));
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/health")) return Response.json({ ...health, ...caps });
+      if (url.endsWith("/capabilities")) return Response.json({ ...inventory, ...caps });
+      if (url.endsWith("/capabilities/fast-rho-tail-workers?version=2")) return probes();
+      if (url.endsWith("/start")) return start(url, init);
+      if (url === "http://isolated.invalid/polars") return post(JSON.parse(String(init.body)));
+      throw new Error("Unrecognized pilot route");
+    });
+    const tick = (connection = db, diskCandidateFallback = false) => admitRemoteSolverTick(connection, engine, {
+      kind: "allow", meshRecoveryVersion: 3, diskCandidateFallback, fence: { observed: { solverId, pilotWindowId } },
+    });
+    const rows = () => db.execute(dsql`
+      SELECT j.id,j.status,j.engine_state,j.engine_job_id,i.token,i.assignment_signature,i."authorization"
+      FROM sim_jobs j LEFT JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
+      WHERE j.id IN (${dsql.join(jobs.map(job => dsql`${job.id}::uuid`), dsql`, `)})`);
+    return { jobs, sample, probes, start, grants, post, ack, tick, rows, engine, pilotWindowId };
+  }
+
+  it.each(["remote", "shared"])("recounts the entire dedicated FAST group against the fresh %s cap after independent hub grants", async lane => {
+    const f = await pilotWave();
+    f.start.mockImplementationOnce(async (url, init) => {
+      // This write must finish while authorizing, outside the scheduler lock.
+      if (lane === "shared") await db.update(sweeperState).set({ cpuSlots: 3 }).where(eq(sweeperState.id, 1));
+      else await db.update(syncApiSettings).set({ remoteSolverCpuBudget: 3 }).where(eq(syncApiSettings.id, 1));
+      return f.grants(url, init);
+    });
+    expect(await f.tick()).toBe(false);
+    expect(f.start).toHaveBeenCalledTimes(4);
+    expect(f.post).not.toHaveBeenCalled();
+    expect((await f.rows()).every(row => row.token === null && row.engine_state === null)).toBe(true);
+  }, 120_000);
+
+  it("observes a worker CPU cap cut during the final disk measurement", async () => {
+    const f = await pilotWave(2);
+    f.sample.mockImplementationOnce(availableDisk).mockImplementationOnce(async () => {
+      await db.update(syncApiSettings).set({ remoteSolverCpuBudget: 1 }).where(eq(syncApiSettings.id, 1));
+      return availableDisk();
+    });
+    expect(await f.tick()).toBe(false);
+    expect(f.sample).toHaveBeenCalledTimes(2);
+    expect(f.post).not.toHaveBeenCalled();
+    expect((await f.rows()).filter(row => row.token && row.engine_state === "cancel_pending")).toHaveLength(2);
+  }, 120_000);
+
+  it("withholds the whole group before sampling if an intent lacks its exact remaining disk exposure", async () => {
+    const f = await pilotWave(2);
+    const changed = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") return (work: (tx: DB) => Promise<unknown>) => target.transaction(async raw => {
+          const tx = raw as unknown as DB;
+          const value = await work(tx);
+          await tx.execute(dsql`UPDATE sim_jobs SET completed_cases=1
+            WHERE id=${f.jobs[0].id}::uuid AND engine_state='submitting'`);
+          return value;
+        });
+        return Reflect.get(target, key);
+      },
+    });
+    expect(await f.tick(changed)).toBe(false);
+    expect(f.sample).toHaveBeenCalledOnce(); // initial forecast only
+    expect(f.post).not.toHaveBeenCalled();
+    expect((await f.rows()).filter(row => row.token && row.engine_state === "cancel_pending")).toHaveLength(2);
+  }, 120_000);
+
+  it("does not convert a grouped fleet denial to a cheap single candidate or widen a fallback pass", async () => {
+    const f = await pilotWave();
+    // Enough for the floor plus three cases, short by a quarter GiB for four.
+    f.sample.mockImplementationOnce(availableDisk).mockResolvedValue({ ...disk, free_bytes: 21 * GIB });
+    expect(await f.tick()).toBe(false);
+    expect(f.sample).toHaveBeenCalledTimes(2);
+    expect(f.post).not.toHaveBeenCalled();
+    expect((await f.rows()).filter(row => row.token && row.engine_state === "cancel_pending")).toHaveLength(4);
+  }, 120_000);
+
+  it("keeps a dedicated pilot fallback pass to a single independently verified candidate", async () => {
+    const f = await pilotWave();
+    expect(await f.tick(db, true)).toBe(true);
+    expect(f.start).toHaveBeenCalledOnce();
+    expect(f.post).toHaveBeenCalledOnce();
+    expect((await f.rows()).filter(row => row.token)).toHaveLength(1);
+  }, 120_000);
+
+  it("rechecks every intent after the final sample and isolates a stale member from a foreign and an uncertain acknowledgement", async () => {
+    const f = await pilotWave();
+    const [changed, foreign, uncertain, valid] = f.jobs;
+    const other = randomUUID();
+    f.sample.mockImplementationOnce(availableDisk).mockImplementationOnce(async () => {
+      await db.execute(dsql`UPDATE sim_jobs SET request_payload = jsonb_set(request_payload,
+        '{engineRequest,aoa,angles}', '[99]'::jsonb) WHERE id=${changed.id}::uuid`);
+      return availableDisk();
+    });
+    f.post.mockImplementation(async request => {
+      if (request.execution_id === uncertain.id) throw new TypeError("response lost after POST");
+      return f.ack(request.execution_id === foreign.id ? other : request.execution_id!);
+    });
+    expect(await f.tick()).toBe(true);
+    expect(f.post.mock.calls.map(([r]) => r.execution_id).sort()).toEqual([valid.id, foreign.id, uncertain.id].sort());
+    const rows = await f.rows();
+    expect(rows.filter(row => row.token)).toHaveLength(4);
+    expect(rows.find(row => row.id === changed.id)).toMatchObject({ engine_state: "cancel_pending" });
+    expect(rows.find(row => row.id === foreign.id)).toMatchObject({
+      engine_state: "submission_identity_conflict", engine_job_id: other,
+    });
+    expect(rows.find(row => row.id === uncertain.id)).toMatchObject({ engine_state: "submitting", engine_job_id: null });
+    expect(rows.find(row => row.id === valid.id)).toMatchObject({ status: "submitted", engine_job_id: valid.id });
+    expect(await f.tick()).toBe(false);
+    expect(f.post).toHaveBeenCalledTimes(3);
+  }, 120_000);
+
+  it("allows ready siblings through a slow hub grant and withholds an unconfirmed worker before spending a grant", async () => {
+    const f = await pilotWave();
+    f.probes.mockReturnValueOnce(Response.json({}, { status: 503 }));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.start.mockImplementationOnce(async () => {
+      await gate;
+      return Response.json({ decision: { kind: "wait" } });
+    });
+    const tick = f.tick();
+    try {
+      await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(2), { timeout: 10_000 });
+    } finally {
+      release();
+      await tick;
+    }
+    expect(f.start).toHaveBeenCalledTimes(3);
+    expect(f.post).toHaveBeenCalledTimes(2);
+    expect((await f.rows()).filter(row => row.token === null && row.engine_state === null)).toHaveLength(2);
+  }, 120_000);
+
+  it("releases only an uncalled expired preflight and keeps an uncertain sibling reserved", async () => {
+    const f = await pilotWave(2);
+    const prepared = vi.spyOn(f.engine, "prepareFastRhoTailSubmission").mockImplementationOnce(async () => () => {
+      throw new EngineError("fixture expired", undefined, "fast_rho_tail_preflight_expired");
+    });
+    f.post.mockRejectedValueOnce(new TypeError("response lost after POST"));
+    expect(await f.tick()).toBe(false);
+    expect(f.start).toHaveBeenCalledTimes(2);
+    expect(f.post).toHaveBeenCalledOnce();
+    const rows = await f.rows();
+    const uncalled = prepared.mock.calls[0][0].execution_id;
+    expect(rows.find(row => row.id === uncalled)).toMatchObject({ token: null, engine_state: null });
+    expect(rows.find(row => row.id !== uncalled)).toMatchObject({ token: expect.any(String), engine_state: "submitting" });
+    expect(await f.tick()).toBe(true);
+    expect(f.post.mock.calls[1][0].execution_id).toBe(uncalled);
+  }, 120_000);
+
+  it("applies each exact authorization deadline through the shared disk read", async () => {
+    const f = await pilotWave(2);
+    const now = performance.now.bind(performance);
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+    const shorter = authorization(f.jobs.map(job => job.envelope), 8_000, f.pilotWindowId);
+    f.start.mockImplementation((url, init) => String(url).includes(f.jobs[0].id) ? shorter(url, init) : f.grants(url, init));
+    f.sample.mockImplementationOnce(availableDisk).mockImplementationOnce(async () => {
+      elapsed = 9_000;
+      return availableDisk();
+    });
+    expect(await f.tick()).toBe(true);
+    expect(f.post.mock.calls.map(([r]) => r.execution_id)).toEqual([f.jobs[1].id]);
+    expect((await f.rows()).find(row => row.id === f.jobs[0].id)).toMatchObject({
+      token: expect.any(String), engine_state: "cancel_pending",
+    });
+  }, 120_000);
+
+  it("retains each intent if the grouped final permit fails to commit after the POSTs", async () => {
+    const f = await pilotWave(2);
+    const failing = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") return (work: (tx: DB) => Promise<unknown>) => target.transaction(async raw => {
+          const value = await work(raw as unknown as DB);
+          if (f.post.mock.calls.length) throw new Error("fixture commit loss");
+          return value;
+        });
+        return Reflect.get(target, key);
+      },
+    });
+    expect(await f.tick(failing)).toBe(false);
+    expect(f.post).toHaveBeenCalledTimes(2);
+    expect((await f.rows()).filter(row => row.token && row.engine_state === "submitting")).toHaveLength(2);
+    for (const job of f.jobs)
+      expect(await submitProgressiveRemoteJob(db, f.engine, job.id, fetch, f.pilotWindowId)).toMatchObject({ kind: "observe" });
+    expect(f.post).toHaveBeenCalledTimes(2);
+  }, 120_000);
+
+  it("admits four independent compact FAST starts with three fresh turns and one final fleet sample, holding the lock through the last POST", async () => {
+    const f = await pilotWave();
+    const log = vi.spyOn(console, "log");
+    const phases: string[] = [];
+    const observing = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") return (work: (tx: DB) => Promise<unknown>) => target.transaction(async raw => {
+          const tx = raw as unknown as DB;
+          const value = await work(tx);
+          const [jit] = await tx.execute(dsql`SHOW jit`);
+          phases.push(String(jit.jit));
+          return value;
+        });
+        return Reflect.get(target, key);
+      },
+    });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.post.mockImplementation(async request => {
+      if (f.post.mock.calls.length === 1) await gate;
+      return f.ack(request.execution_id!);
+    });
+    const tick = f.tick(observing);
+    try {
+      await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(4), { timeout: 10_000 });
+      // One connection is still inside final acceptance. The other sees all
+      // four immutable intents, but cannot take the hazard/scheduler lock.
+      expect(await db.execute(dsql`SELECT id FROM sweeper_state WHERE id=1 FOR UPDATE SKIP LOCKED`)).toHaveLength(0);
+      const rows = await f.rows();
+      expect(new Set(rows.map(row => row.token)).size).toBe(4);
+      for (const { id, envelope } of f.jobs) {
+        expect(rows.find(row => row.id === id)).toMatchObject({
+          status: "pending", engine_state: "submitting", token: expect.any(String),
+          assignment_signature: envelope.contentSignature,
+          authorization: expect.objectContaining({ executionId: id, contentSignature: envelope.contentSignature }),
+        });
+      }
+    } finally {
+      release();
+      await tick;
+    }
+    expect(await tick).toBe(true);
+    expect(f.probes).toHaveBeenCalledTimes(4);
+    expect(f.start).toHaveBeenCalledTimes(4);
+    expect(f.sample).toHaveBeenCalledTimes(2); // loop and final
+    expect(phases).toEqual(["off", "off", "off", "off"]); // forecast, ready, intent, final
+    for (const { id, envelope } of f.jobs) {
+      expect(f.post.mock.calls.filter(([r]) => r.execution_id === id)).toEqual([[envelope.request]]);
+      expect((await f.rows()).find(row => row.id === id)).toMatchObject({ status: "submitted", engine_job_id: id });
+    }
+    const starts = log.mock.calls.map(([line]) => String(line)).filter(line => line.includes('"component":"progressive-remote-start"'));
+    expect(starts).toHaveLength(4);
+    for (const line of starts) expect(JSON.parse(line).phasesMs).toMatchObject({
+      capability_preparation: expect.any(Number), ready_capacity: expect.any(Number),
+      intent_capacity: expect.any(Number), submit_capacity: expect.any(Number),
+    });
+  }, 120_000);
 
   it("withholds FAST wake before hub start and intent on 05399527, then submits the unchanged assignment once on v1", async () => {
     const job = await candidate("fast-wake", true, true);

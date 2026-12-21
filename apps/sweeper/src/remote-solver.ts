@@ -90,7 +90,7 @@ import {
 } from "./progressive-worker-archive-delivery";
 import { progressiveWorkerEvidenceReference } from "./progressive-worker-evidence-delivery";
 import { mirrorProgressiveRemoteJob } from "./progressive-remote-jobs";
-import { submitProgressiveRemoteJob } from "./progressive-remote-submission";
+import { PilotAdmissionBatch, submitProgressiveRemoteJob } from "./progressive-remote-submission";
 import {
   progressiveWorkerCapabilityMetadata,
   recordFastRhoTailProbeRequest,
@@ -8019,10 +8019,10 @@ async function admitRemoteSolverTickRun(
       const starting = new Map<string, { id: string; slots: number; done: Promise<void> }>();
       let writeFailure: { error: unknown } | undefined;
 
-      const submit = async (jobId: string) => {
+      const submit = async (jobId: string, batch?: PilotAdmissionBatch) => {
         let submitted = false;
         try {
-          const outcome = await submitProgressiveRemoteJob(db, engine, jobId, fetch, pilotWindowId);
+          const outcome = await submitProgressiveRemoteJob(db, engine, jobId, fetch, pilotWindowId, batch);
           submitted = outcome.kind === "submitted";
           if (!submitted) lastOutcome = outcome.kind;
           if (outcome.kind === "stop_required") {
@@ -8042,8 +8042,8 @@ async function admitRemoteSolverTickRun(
         await db.update(simJobs).set({ updatedAt: new Date() }).where(eq(simJobs.id, jobId));
         return submitted;
       };
-      const launch = (id: string, slots: number) => {
-        const done = submit(id).then((submitted) => {
+      const launch = (id: string, slots: number, batch?: PilotAdmissionBatch) => {
+        const done = submit(id, batch).then((submitted) => {
           if (submitted) {
             admitted = true;
             submittedCount++;
@@ -8094,8 +8094,12 @@ async function admitRemoteSolverTickRun(
             break;
           }
           if (remoteDiskCandidateAttempted()) break;
+          // Several group members can finish together during the pressure
+          // read. Refresh only the free launch lanes. Keep charging the full
+          // earlier snapshot against CPU, inspection and per-tick budgets.
+          const occupied = rolling && pilotWindowId ? starting.size : pending.length;
           const concurrency = Math.min(
-            width - pending.length, remaining, MAX_ASSIGNMENT_INSPECTIONS_PER_TICK - attempt, availableSlots,
+            width - occupied, remaining, MAX_ASSIGNMENT_INSPECTIONS_PER_TICK - attempt, availableSlots,
           );
           const assigned = await db.execute(sql`
             SELECT job.id, job.admission_cpu_slots FROM sim_jobs job JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
@@ -8136,7 +8140,17 @@ async function admitRemoteSolverTickRun(
             });
             outcomes.skipped += assigned.length - affordable.length;
             attempt += assigned.length;
-            for (const job of affordable) launch(String(job.id), Number(job.admission_cpu_slots));
+            const pilots = rolling && pilotWindowId
+              ? affordable.filter(job => job.admission_cpu_slots === 1).map(job => String(job.id))
+              : [];
+            const batch = pilots.length > 1 ? new PilotAdmissionBatch(db, pilots, {
+              solverId: decision.fence!.observed!.solverId, upstream: syncBase(settings),
+              authToken: settings.remoteSolverAuthToken!,
+            }) : undefined;
+            for (const job of affordable) {
+              const id = String(job.id);
+              launch(id, Number(job.admission_cpu_slots), pilots.includes(id) ? batch : undefined);
+            }
             if (singleCandidate) break;
             if (!rolling) await drain();
             else if (starting.size === width || (affordable.length > 0 &&
