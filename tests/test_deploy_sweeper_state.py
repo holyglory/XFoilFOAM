@@ -4014,3 +4014,257 @@ def test_control_plane_deploy_report_compaction_accepts_explicit_longer_bounded_
     sql = next(args for args in _compaction_calls(env) if args[-1] == 'VACUUM (FULL, ANALYZE) public.progressive_remote_reports;')
     assert 'statement_timeout=900000' in sql[2]
     _assert_compaction_restored(env, (True,) * 4)
+
+
+def test_control_plane_deploy_hz_transfer_refuses_hub(tmp_path: Path) -> None:
+    env = _deploy_harness(tmp_path, sweeper_state="running")
+    env.update(HZ_CONTROL_TRANSFER_CUTOVER="a" * 40, HZ_CONTROL_SWEEPER_ID="b" * 64)
+    result = subprocess.run([ROOT / "scripts/deploy/vps-redeploy.sh"], env=env, capture_output=True)
+    assert result.returncode == 12 and b"complete HZ control" in result.stderr
+    assert Path(env["CALL_LOG"]).read_text().splitlines() == ["compose version"]
+
+
+@pytest.fixture
+def hz_control_handoff(tmp_path: Path):
+    """Run the canonical promotion and real psql. Only Compose and host services are fake."""
+    import hashlib
+    from uuid import uuid4
+
+    from test_remote_solver_2606_deploy import _attestation, _pending_env, _remote_env, _volume_receipt
+
+    env = _deploy_harness(tmp_path, sweeper_state="running")
+    state = Path(env["AIRFOILS_PRO_STATE_DIR"])
+    state.mkdir(mode=0o700, exist_ok=True)
+    override = state / "docker-compose.remote-solver.yml"
+    override.write_text("services: {}\n")
+    override.chmod(0o644)
+
+    def proof(name, body):
+        path = state / ("remote-solver-2606-" + name + ".json")
+        path.write_text(json.dumps(body))
+        path.chmod(0o600)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    receipt = proof("canary-receipt", _volume_receipt())
+    attestation = proof("attestation", _attestation(receipt))
+    complete = dict(line.split("=", 1) for line in _pending_env(
+        receipt_sha=receipt, attestation_sha=attestation
+    ).splitlines())
+    complete.pop("AIRFOILFOAM_DEPLOYMENT_ROLE")
+    for key in complete:
+        if not key.endswith("_SHA256") or key.endswith("SOURCE_TREE_SHA256"):
+            complete[key] = ""
+    complete.update(REMOTE_SOLVER2606_CUTOVER_PENDING="0", REMOTE_SOLVER2606_CUTOVER_COMPLETE="1",
+                    AIRFOILFOAM_BUILD_ID="old-build", ENGINE_EXPECTED_BUILD_ID="old-build")
+    settings = state / ".env.deploy"
+    settings.write_text(_remote_env(state, capacity="96") + "".join(f"{k}={v}\n" for k, v in complete.items()))
+    settings.chmod(0o600)
+
+    stage = tmp_path / "stage"
+    deploy = stage / "scripts/deploy"
+    deploy.mkdir(parents=True)
+    for name in (
+        "deployment-compose-profile.sh", "promote-and-redeploy.sh", "vps-redeploy.sh",
+        "source-rsync-excludes.txt", "atomic-release-switch.py", "fsync-release.py",
+        "deployment-env-preflight.py", "bootstrap-opencfd-env.py", "opencfd2606_cutover_state.py",
+        "remote-solver2606-cutover-state.py", "deployment-source-manifest.py",
+        "hz-control-transfer.py", "rebuild-remote-solver-engine.sh",
+    ):
+        shutil.copy2(ROOT / "scripts/deploy" / name, deploy / name)
+    _write_executable(deploy / "install-docker-storage-prune-timer.sh", "#!/bin/sh\nexit 0\n")
+    (stage / "docker-compose.deploy.yml").write_text("services: {}\n")
+    revision = "a" * 40
+    subprocess.run([sys.executable, deploy / "deployment-source-manifest.py", "--create",
+                    "--root", stage, "--manifest", stage / ".deployment-source.json", "--revision", revision],
+                   capture_output=True, check=True)
+    schema = "control_transfer_" + uuid4().hex
+    env.pop("COMPOSE_FILE")
+    env.update(STAGING_DIR=str(stage), EXPECTED_SOURCE_REVISION=revision, ENV_FILE=str(settings),
+               HZ_CONTROL_TRANSFER_CUTOVER=revision, HZ_CONTROL_SWEEPER_ID="b" * 64,
+               PGOPTIONS=f"-c search_path={schema}", FAKE_HZ_FAULT="none",
+               FAKE_NEW_ID="c" * 64, HZ_CONTROL_TRANSFER_TIMEOUT_SECONDS="20")
+    docker = tmp_path / "bin/docker"
+    docker.rename(docker.with_name("base-docker"))
+    _write_executable(docker, r"""#!/usr/bin/env bash
+set -euo pipefail
+db() { psql -X -qAt -v ON_ERROR_STOP=1 "$@"; }
+intent="$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json"
+case "$*" in
+  *" exec -T postgres psql "*)
+    if [[ -f "$intent" && "$FAKE_HZ_FAULT" == unknown ]]; then exit 31; fi
+    # Keep interactive stdin so the intent must land before the real COMMIT.
+    IFS= read -r line
+    IFS= read -r first
+    if [[ "$first" == BEGIN* ]]; then
+      if [[ "$FAKE_HZ_FAULT" == rollback ]]; then
+        { printf '%s\n' "$line" "$first"; sed -u 's/^COMMIT;$/ROLLBACK;/'; } | db
+        exit 32
+      fi
+      { printf '%s\n' "$line" "$first"; cat; } | db
+      [[ "$FAKE_HZ_FAULT" != lost-ack ]] || exit 32
+    else
+      sql=$(printf '%s\n%s\n' "$line" "$first"; cat)
+      if [[ "$FAKE_HZ_FAULT" == restore-failed && "$sql" == *"SET remote_solver_transfer_paused=false"* ]]; then exit 33; fi
+      db -c "$sql"
+      if [[ "$FAKE_HZ_FAULT" == drain && "$sql" == *"brokered_reclaims"* && ! -f "$CALL_LOG.drained" ]]; then
+        db -c "UPDATE sync_remote_result_deliveries SET state='delivered';
+          UPDATE sync_remote_promise_cancellations SET state='delivered';
+          UPDATE sync_remote_hub_binding_receipts SET reclaim_state='complete';
+          UPDATE progressive_worker_evidence_delivery_claims SET claim_expires_at=now();
+          UPDATE progressive_worker_archive_deliveries SET claim_expires_at=now();
+          UPDATE progressive_worker_archive_reclaims SET completed_at=now();"
+        : >"$CALL_LOG.drained"
+      fi
+    fi
+    exit 0 ;;
+  "inspect --format {{.HostConfig.ShmSize}} hz-solver2-postgres-1") echo 1073741824; exit 0 ;;
+  "exec "*" node -e "*)
+    [[ "$FAKE_HZ_FAULT" != bad-proof ]] || exit 89
+    # Independent eight-file fingerprints of R99 and R100e. Both containers
+    # must keep the original engine build, including on migration rollback.
+    original=3afbe6017e6410120dddeddf01f6e65cb4cb85bb25d652ca7321502d511e96d5
+    replacement=5df8bb1ab21962972288dec6d0ee1658aca696f69176b1bea29cfd8b40ba8967
+    if [[ "$2" == "$HZ_CONTROL_SWEEPER_ID" ]]; then
+      digest=$original
+      if [[ "$FAKE_HZ_FAULT" == replacement-on-original ]]; then digest=$replacement; fi
+    else
+      [[ "$2" == "$FAKE_NEW_ID" ]] || exit 89
+      digest=$replacement
+      if [[ "$FAKE_HZ_FAULT" == original-on-replacement ]]; then digest=$original; fi
+    fi
+    printf '["old-build","%s"]\n' "$digest"
+    exit 0 ;;
+  *" ps --status running -q sweeper")
+    if [[ -f "$CALL_LOG.stopped" ]]; then exit 0; fi
+    if [[ ( -f "$CALL_LOG.new" && "$FAKE_HZ_FAULT" != not-replaced ) ||
+          ( "$FAKE_HZ_FAULT" == changed && -f "$CALL_LOG.built" ) ]]; then
+      echo "$FAKE_NEW_ID"
+    else
+      echo "$HZ_CONTROL_SWEEPER_ID"
+    fi
+    exit 0 ;;
+  *" build node-api web sweeper media-repair") : >"$CALL_LOG.built" ;;
+  *" stop sweeper")
+    [[ -s "$intent" && "$(db -c 'SELECT remote_solver_transfer_paused FROM sync_api_settings')" == t ]] || exit 91
+    : >"$CALL_LOG.stopped"
+    if [[ "$FAKE_HZ_FAULT" == late ]]; then
+      db -c "INSERT INTO progressive_worker_archive_deliveries VALUES (now()+interval '30 minutes')"
+    fi ;;
+  *" start sweeper") rm -f "$CALL_LOG.stopped" ;;
+  *" up -d --no-deps sweeper") rm -f "$CALL_LOG.stopped"; : >"$CALL_LOG.new" ;;
+esac
+exec "$(dirname "$0")/base-docker" "$@"
+""")
+
+    def query(statement):
+        return subprocess.run(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", statement],
+                              env=env, text=True, capture_output=True, check=True).stdout.strip()
+
+    query(f"""CREATE SCHEMA {schema};
+        CREATE TABLE sweeper_state (id int PRIMARY KEY, enabled bool, cpu_slots int);
+        INSERT INTO sweeper_state VALUES (1,false,96);
+        CREATE TABLE sync_api_settings (id int PRIMARY KEY, instance_id uuid, remote_solver_registered_id uuid,
+          remote_solver_cpu_budget int, remote_solver_transfer_paused bool, remote_solver_auth_token text,
+          upstream_base_url text, "updatedAt" timestamptz);
+        INSERT INTO sync_api_settings VALUES (1,gen_random_uuid(),gen_random_uuid(),96,false,'test-only','fixture',now());
+        CREATE TABLE sync_remote_result_deliveries (state text, claim_expires_at timestamptz);
+        CREATE TABLE sync_remote_promise_cancellations (state text);
+        CREATE TABLE sync_remote_hub_binding_receipts (reclaim_state text, reclaim_claim_expires_at timestamptz);
+        CREATE TABLE progressive_worker_evidence_delivery_claims (claim_expires_at timestamptz);
+        CREATE TABLE progressive_worker_archive_deliveries (claim_expires_at timestamptz);
+        CREATE TABLE progressive_worker_archive_reclaims (claim_expires_at timestamptz, completed_at timestamptz);
+    """)
+    try:
+        yield env, query
+    finally:
+        query(f"DROP SCHEMA {schema} CASCADE")
+
+
+@pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="requires governed PostgreSQL")
+@pytest.mark.parametrize("fault", [
+    "drain", "already", "bad-proof", "changed", "timeout", "late", "migration",
+    "lost-ack", "rollback", "restore-failed", "unknown",
+    "replacement-on-original", "original-on-replacement", "not-replaced",
+])
+def test_control_plane_deploy_hz_transfer_handoff(hz_control_handoff, fault):
+    import hashlib
+
+    env, query = hz_control_handoff
+    env["FAKE_HZ_FAULT"] = fault
+    env["FAKE_MIGRATION_FAIL"] = "1" if fault == "migration" else "0"
+    if fault == "already":
+        query("UPDATE sync_api_settings SET remote_solver_transfer_paused=true")
+    if fault == "drain":
+        query("""INSERT INTO sync_remote_result_deliveries VALUES ('pushing',NULL);
+          INSERT INTO sync_remote_promise_cancellations VALUES ('pending');
+          INSERT INTO sync_remote_hub_binding_receipts VALUES ('claiming',now()+interval '1 minute');
+          INSERT INTO progressive_worker_evidence_delivery_claims VALUES (now()+interval '2 minutes');
+          INSERT INTO progressive_worker_archive_deliveries VALUES (now()+interval '30 minutes');
+          INSERT INTO progressive_worker_archive_reclaims VALUES (now()+interval '30 minutes',NULL);""")
+    if fault == "timeout":
+        query("INSERT INTO progressive_worker_archive_deliveries VALUES (now()+interval '30 minutes')")
+        env["HZ_CONTROL_TRANSFER_TIMEOUT_SECONDS"] = "1"
+    if fault == "already":
+        query("INSERT INTO progressive_worker_archive_deliveries VALUES (now()-interval '1 second')")
+    snapshot = "SELECT row_to_json(s) FROM sync_api_settings s"
+    before, xmin = query(snapshot), query("SELECT xmin FROM sync_api_settings")
+    settings = Path(env["ENV_FILE"]).read_bytes()
+    marker = Path(env["AIRFOILS_PRO_STATE_DIR"]) / "hz-control-transfer.json"
+    app = Path(env["APP_DIR"])
+    promote = Path(env["STAGING_DIR"]) / "scripts/deploy/promote-and-redeploy.sh"
+    result = subprocess.run([promote], env=env, text=True, capture_output=True, timeout=60)
+    log = result.stdout + result.stderr
+    assert Path(env["CALL_LOG"]).exists(), log
+    calls = Path(env["CALL_LOG"]).read_text()
+    assert "test-only" not in log and "control-plane-token" not in log
+    assert (result.returncode == 0) == (fault in ("drain", "already")), log
+    migration_attempted = fault in (
+        "drain", "already", "migration", "restore-failed", "original-on-replacement", "not-replaced",
+    )
+    assert (" stop sweeper" in calls) == (migration_attempted or fault == "late"), log
+    assert (" run --rm --no-deps node-api" in calls) == migration_attempted
+    assert not any(action in calls for action in ("recreate postgres", " api worker", " exec -T worker", " exec -T api "))
+    if fault in ("bad-proof", "replacement-on-original"):
+        assert not app.is_symlink() and " build " not in calls
+    if fault in ("replacement-on-original", "original-on-replacement"):
+        assert "unreviewed HZ transfer writer" in log
+    if fault in ("changed", "not-replaced"):
+        assert "changed HZ sweeper" in log
+    if fault == "already":
+        assert query("SELECT xmin FROM sync_api_settings") == xmin
+    if fault == "drain":
+        for counter in ("unsettled_deliveries", "unsettled_cancellations", "progressive_archive_claims",
+                        "progressive_reclaim_claims", "brokered_reclaims", "evidence_deliveries"):
+            assert f"'{counter}': 1" in log
+    if fault == "timeout":
+        assert "quiescence timed out" in log
+        assert query("SELECT claim_expires_at>now() FROM progressive_worker_archive_deliveries") == "t"
+    if fault in ("late", "migration"):
+        assert " start sweeper" in calls
+    if fault in ("lost-ack", "rollback"):
+        assert "commit acknowledgement missing" in log
+        assert (query("SELECT xmin FROM sync_api_settings") == xmin) == (fault == "rollback")
+    if fault in ("unknown", "restore-failed", "original-on-replacement", "not-replaced"):
+        assert marker.stat().st_mode & 0o777 == 0o600
+        assert query("SELECT remote_solver_transfer_paused FROM sync_api_settings") == "t"
+        intent = marker.read_bytes()
+        assert b"test-only" not in intent
+        assert subprocess.run([promote], env=env, capture_output=True).returncode == 12
+        recover = [app / "scripts/deploy/vps-redeploy.sh", "--reconcile-hz-transfer"]
+        env["HZ_CONTROL_TRANSFER_RECONCILE"] = "0"*64
+        assert subprocess.run(recover, env=env, capture_output=True).returncode == 12
+        assert marker.read_bytes() == intent
+        env["HZ_CONTROL_TRANSFER_RECONCILE"] = hashlib.sha256(intent).hexdigest()
+        if fault == "original-on-replacement":
+            assert subprocess.run(recover, env=env, capture_output=True).returncode == 12
+            assert marker.read_bytes() == intent
+        env["FAKE_HZ_FAULT"] = "none"
+        query("UPDATE sweeper_state SET enabled=true")
+        assert subprocess.run(recover, env=env, capture_output=True).returncode == 12
+        assert marker.read_bytes() == intent
+        query("UPDATE sweeper_state SET enabled=false")
+        restored = subprocess.run(recover, env=env, text=True, capture_output=True)
+        assert restored.returncode == 0, restored.stderr
+        assert Path(env["CALL_LOG"]).read_text().count(" build ") == 1
+    assert not marker.exists() and query(snapshot) == before
+    assert Path(env["ENV_FILE"]).read_bytes() == settings

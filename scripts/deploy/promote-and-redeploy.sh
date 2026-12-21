@@ -216,6 +216,24 @@ python3 "$release_dir/scripts/deploy/fsync-release.py" \
   --release "$release_dir" \
   --parent "$RELEASES_DIR"
 
+if [[ -n "${HZ_CONTROL_TRANSFER_RECONCILE:-}" ]]; then
+  echo "Transfer reconciliation cannot promote a release." >&2
+  exit 12
+fi
+if [[ "$deployment_role" == remote-solver &&
+      ( -e "$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json" || -L "$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json" ) ]]; then
+  echo "Previous HZ transfer handoff needs reconciliation before promotion." >&2
+  exit 12
+fi
+if [[ -n "${HZ_CONTROL_TRANSFER_CUTOVER:-}" || -n "${HZ_CONTROL_SWEEPER_ID:-}" ]]; then
+  [[ "$deployment_role" == remote-solver && "$EXPECTED_SOURCE_REVISION" == "$source_revision" ]] || exit 12
+  # Prove the existing writer before switching the pointer. The real cutover
+  # rechecks it under the same lock immediately after the image build.
+  DEPLOY_LOCK_HELD=1 DEPLOY_SOURCE_REVISION="$source_revision" DEPLOY_SOURCE_TREE_SHA256="$source_tree_sha256" \
+    APP_DIR="$release_dir" AIRFOILS_PRO_STATE_DIR="$AIRFOILS_PRO_STATE_DIR" ENV_FILE="$SHARED_ENV_FILE" \
+    LOCK_FILE="$LOCK_FILE" bash "$release_dir/scripts/deploy/vps-redeploy.sh" --preflight-hz-transfer
+fi
+
 legacy_destination="$RELEASES_DIR/legacy-pre-versioned-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 python3 "$switch_tool" \
   --app "$APP_DIR" \
