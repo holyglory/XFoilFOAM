@@ -159,6 +159,7 @@ const MEDIA_DIR = process.env.MEDIA_DIR ?? "/data/airfoilfoam";
 // the existing failure handling (remoteSolverTick's catch → setStatus error).
 const REMOTE_POLL_TIMEOUT_MS = 15_000;
 export const REMOTE_FLEET_HEARTBEAT_INTERVAL_MS = 30_000;
+const FLEET_OUTCOME_INTERVAL_MS = 10 * 60_000;
 const REMOTE_PUSH_STALL_TIMEOUT_MS = Number(
   process.env.REMOTE_PUSH_STALL_TIMEOUT_MS ?? 120_000,
 );
@@ -1272,11 +1273,16 @@ async function remoteOutcomeCounters(db: DB, settings: Settings, started: number
   }, { accessMode: "read only" });
 }
 
-// Only the independent timer owns samples. Each successful pulse can start
-// one read on the ordinary pool. Neither heartbeat ever waits for history.
+// The historical join can take seconds even on an idle worker. Defer the
+// first read, space later ones from completion and never catch up missed
+// samples. Clearing a registration must not reset the load limit.
 function createRemoteOutcomeSampler(db: DB) {
+  let nextAt: number | undefined;
+  let interval = FLEET_OUTCOME_INTERVAL_MS;
   const run = createSingleFlightBackgroundRunner(() => {
     // The timed step records the failure without logging the query or owner.
+    interval = Math.min(interval * 2, 4 * FLEET_OUTCOME_INTERVAL_MS);
+    nextAt = performance.now() + interval;
   });
   let stopped = false;
   let owner: { key: string } | undefined;
@@ -1307,10 +1313,15 @@ function createRemoteOutcomeSampler(db: DB) {
     refresh(settings: Settings) {
       const current = owner;
       if (!current) return;
+      const now = performance.now();
+      nextAt ??= now + interval;
+      if (now < nextAt) return;
       run(async () => {
         const started = performance.now();
         const counts = await measureRemoteReconciliationStep("fleet_outcome_counters",
           () => remoteOutcomeCounters(db, settings, started));
+        interval = FLEET_OUTCOME_INTERVAL_MS;
+        nextAt = performance.now() + interval;
         if (owner === current) ready = { started, counts };
       });
     },

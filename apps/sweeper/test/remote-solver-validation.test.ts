@@ -2258,27 +2258,40 @@ describe("remote solver submit lifecycle", () => {
       expect(body).not.toHaveProperty("solvedCount");
       expect(body).not.toHaveProperty("pushedCount");
     };
+    const minute = 60_000;
+    const now = performance.now.bind(performance);
+    let elapsed = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const stop = startRemoteSolverFleetHeartbeatTimer(db, 30_000, ordinary.db);
     let released = false;
     try {
-      const next = async () => {
+      // Run only the next real heartbeat callback after each clock advance.
+      // Missing intervals must not queue additional historical queries.
+      const next = async (advance = 30_000) => {
+        elapsed += advance;
         const index = reports().length;
         await vi.advanceTimersByTimeAsync(30_000);
         await vi.waitFor(() => expect(reports()).toHaveLength(index + 1));
         return reports()[index].body;
       };
-      const sampled = async (count: number) => {
+      const sampled = async (count: number, failure?: string) => {
         await vi.waitFor(() => expect(samples).toHaveBeenCalledTimes(count));
-        await samples.mock.results[count - 1].value;
+        const result = samples.mock.results[count - 1].value;
+        if (failure) await expect(result).rejects.toThrow(failure);
+        else await result;
         await new Promise(resolve => setImmediate(resolve));
       };
-      await vi.waitFor(() => expect(samples).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(reports()).toHaveLength(1));
       expect(reports()[0].body.health.execution).toMatchObject({
         activeJobs: 1, activeAoaCount: 3, reservedCpuSlots: 2,
       });
       missing(reports()[0].body);
       expect(statements().filter(q => q.includes("reservation_worker_intents"))).toHaveLength(1);
+      missing(await next(9 * minute));
+      expect(samples).not.toHaveBeenCalled();
+      missing(await next(minute));
+      await vi.waitFor(() => expect(samples).toHaveBeenCalledOnce());
       const fence: import("../src/remote-solver").RemoteAdmissionFence = {};
       expect(await reconcileRemoteSolverTick(db, {} as EngineClient, fence)).toBe(false);
       expect(fence.observed).toEqual({ solverId: promise.registeredSolverId, pilotWindowId: pilot });
@@ -2292,22 +2305,33 @@ describe("remote solver submit lifecycle", () => {
       expect(samples).toHaveBeenCalledOnce();
       held.release();
       released = true;
-      await sampled(1);
+      await sampled(1, "missed its interval");
+      missing(await next(19 * minute));
+      expect(samples).toHaveBeenCalledOnce();
+      missing(await next(minute));
+      await sampled(2);
       const expected = { solvedCount: 2, pushedCount: receipts.count };
       expect(await next()).toMatchObject(expected);
-      await sampled(2);
+      missing(await next(9 * minute));
+      expect(samples).toHaveBeenCalledTimes(2);
+      missing(await next());
+      await sampled(3);
       // Same registration, rotated credential. No old sample can cross it.
       await db.update(syncApiSettings).set({ remoteSolverAuthToken: `${PREFIX}-rotated` })
         .where(eq(syncApiSettings.id, 1));
       missing(await next());
-      await sampled(3);
-      const now = performance.now.bind(performance);
-      vi.spyOn(performance, "now").mockImplementation(() => now() + 61_000);
-      samples.mockRejectedValueOnce(new Error("history unavailable"));
-      missing(await next());
-      await vi.waitFor(() => expect(samples).toHaveBeenCalledTimes(4));
-      missing(await next());
-      await sampled(5);
+      missing(await next(10 * minute));
+      await sampled(4);
+      missing(await next(61_000)); // Completed sample is now too old.
+      for (const [attempt, wait] of [[5, 20], [6, 40], [7, 40]] as const) {
+        samples.mockRejectedValueOnce(new Error("history unavailable"));
+        missing(await next(attempt === 5 ? 9 * minute : minute));
+        await sampled(attempt, "history unavailable");
+        missing(await next((wait - 1) * minute));
+        expect(samples).toHaveBeenCalledTimes(attempt);
+      }
+      missing(await next(minute));
+      await sampled(8);
       expect(await next()).toMatchObject(expected);
     } finally {
       if (!released) held.release();
