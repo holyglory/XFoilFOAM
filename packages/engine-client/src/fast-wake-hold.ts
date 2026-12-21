@@ -1,4 +1,5 @@
-import { isFastGasSelectorRequestV1, usesFastGasSelector, isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
+import { isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector,
+  isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
 import { isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import type { ProgressiveExecutionScope } from "./progressive-execution";
 import { parseRansHoldCertificate } from "./rans-hold-certificate";
@@ -37,6 +38,10 @@ export const GAS_PROJECTION_FIELDS = [
 export const GAS_STOCK_PASS = "stock-subsonic-v1.json";
 export const GAS_TAIL_PASS = "rho-tail-subsonic-v1.json";
 export const GAS_REPLACED_STOCK = "openfoam/fast_gas_selector/stock/pressure-initialization.json";
+export const GAS_V2_STOCK_PASS = "stock-subsonic-v2.json";
+export const GAS_V2_SEGMENTED_PASS = "segmented-subsonic-v2.json";
+export const GAS_V2_SONIC = "stock-sonic-refusal-v2.json";
+export const GAS_V2_ENTHALPY = "stock-enthalpy-refusal-v2.json";
 
 function hasGasProjection(point: PolarPoint, branch: "rho" | "stock" | "segmented") {
   const artifacts = point.evidence_artifacts!;
@@ -72,11 +77,85 @@ export function hasFastGasSelectorHoldProof(value: unknown): boolean {
     selection.length === 1 && selection[0].kind === "field_data" && selection[0].role === "quality_evidence" &&
     selection[0].sha256 === guard.selection_sha256 &&
     Number.isSafeInteger(selection[0].byte_size) && selection[0].byte_size > 0 &&
+    !point.evidence_artifacts!.some(a => /\/(?:stock|segmented)-[^/]+-v2\.json$/.test(a.path)) &&
     hasGasProjection(point, guard.selected);
 }
 
-function hasGasHold(value: unknown, pilot: "rho" | "gas") {
-  if (!hasHoldProof(value, pilot)) return false;
+/** V2 requires the real, distinct archived stock and selected decisions.
+ * The native hold replays the vectors. Custody must also bind these signed
+ * references to the independently verified archive for this attempt. */
+export function hasFastGasSelectorHoldProofV2(value: unknown): boolean {
+  if (!hasGasHold(value, "gas", 2)) return false;
+  const point = value as PolarPoint;
+  const guard = point.fast_gas_selector_hold_guard!;
+  if (guard.version !== 2 || !digest(guard.selection_sha256) ||
+      !digest(guard.stock_decision_sha256) || !digest(guard.selected_gate_sha256)) return false;
+  const root = "a0/evidence/openfoam/";
+  const stock = root + "fast_gas_selector/stock/";
+  const members = new Map<string, EngineEvidenceArtifact>();
+  for (const a of point.evidence_artifacts!) {
+    if (members.has(a.path) || a.path.includes("\\") || a.path.split("/").some(part => !part || part === "." || part === ".."))
+      return false;
+    members.set(a.path, a);
+  }
+  const one = (path: string, role: string, hash?: string) => {
+    const entry = members.get(path);
+    return !!entry && entry.role === role && entry.kind === (role === "quality_evidence" ? "field_data" : role) &&
+      digest(entry.sha256) && (hash === undefined || entry.sha256 === hash) &&
+      Number.isSafeInteger(entry.byte_size) && entry.byte_size > 0;
+  };
+  const same = (left: string, right: string) => {
+    const a = members.get(left), b = members.get(right);
+    return !!a && !!b && a.sha256 === b.sha256 && a.byte_size === b.byte_size;
+  };
+  function grid(base: string) {
+    return one(base + "constant/numericalExecution.json", "dictionary") &&
+      one(base + "mesh_evidence/manifest.json", "mesh_evidence") &&
+      one(base + "mesh_evidence/logs/log.checkMesh", "mesh_evidence") &&
+      ["boundary", "faces", "neighbour", "owner", "points"].every(name => {
+        const path = base + "constant/polyMesh/" + name;
+        return members.has(path) !== members.has(path + ".gz") &&
+          one(members.has(path) ? path : path + ".gz", "mesh");
+      });
+  }
+  function projection(base: string, scope: string, decision: string, hash: string) {
+    const tree = base + "pressure_initialization/";
+    const paths = [...members.keys()].filter(name => name.startsWith(tree));
+    const attempt = paths[0]?.slice((tree + scope).length).split("/")[0];
+    if (!attempt || !/^attempt-[0-9a-f]{32}$/.test(attempt)) return null;
+    const prefix = tree + scope + attempt + "/";
+    if (!paths.every(path => path.startsWith(prefix) && (!path.endsWith(".json") ||
+          path === prefix + decision || path === prefix + "pressure-initialization.json")) ||
+        !GAS_PROJECTION_FIELDS.every(name => one(prefix + name, "dictionary")) ||
+        !one(prefix + "log.potentialFoam", "log") || !one(prefix + "pressure-initialization.json", "quality_evidence") ||
+        !one(prefix + decision, "quality_evidence", hash) || !grid(base)) return null;
+    return { prefix, attempt };
+  }
+  const selection = root + "fast_gas_selector/selection.json";
+  if (!one(selection, "quality_evidence", guard.selection_sha256) ||
+      [...members.keys()].some(path => path.startsWith(root + "fast_gas_selector/") && path !== selection &&
+        !(guard.selected === "segmented" && path.startsWith(stock)))) return false;
+  const selected = projection(root, point.case_slug + "/",
+    guard.selected === "stock" ? GAS_V2_STOCK_PASS : GAS_V2_SEGMENTED_PASS, guard.selected_gate_sha256);
+  if (!selected || same(selected.prefix + "U.freestream", selected.prefix + "U.applied")) return false;
+  if (guard.selected === "stock")
+    return guard.trigger === "none" && guard.stock_decision_sha256 === guard.selected_gate_sha256;
+  if (guard.selected !== "segmented" || (guard.trigger !== "stock_sonic" && guard.trigger !== "enthalpy") ||
+      guard.stock_decision_sha256 === guard.selected_gate_sha256) return false;
+  const original = projection(stock, "", guard.trigger === "enthalpy" ? GAS_V2_ENTHALPY : GAS_V2_SONIC,
+    guard.stock_decision_sha256);
+  return !!original && original.attempt !== selected.attempt &&
+    members.get(stock + "mesh_evidence/manifest.json")!.sha256 !== members.get(root + "mesh_evidence/manifest.json")!.sha256 &&
+    one(stock + "pressure-initialization.json", "quality_evidence") &&
+    same(stock + "pressure-initialization.json", original.prefix + "pressure-initialization.json") &&
+    one(stock + "0/U", "dictionary") && same(stock + "0/U", original.prefix + "U.applied") &&
+    same(original.prefix + "U.freestream", original.prefix + "U.applied") === (guard.trigger === "enthalpy") &&
+    GAS_PROJECTION_FIELDS.filter(name => name === "U.freestream" || name.startsWith("original/"))
+      .every(name => same(original.prefix + name, selected.prefix + name));
+}
+
+function hasGasHold(value: unknown, pilot: "rho" | "gas", version: 1 | 2 = 1) {
+  if (!hasHoldProof(value, pilot, version)) return false;
   const point = value as PolarPoint;
   const budget = point.solver_budget;
   const numerical = point.evidence_artifacts!.filter(entry =>
@@ -92,15 +171,16 @@ const guards = {
 } as const;
 
 // Only a single matching family may attest to a final window.
-function hasHoldProof(value: unknown, pilot: keyof typeof guards): boolean {
+function hasHoldProof(value: unknown, pilot: keyof typeof guards, version: 1 | 2 = 1): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const point = value as PolarPoint;
   if (Object.values(guards).some(key => key !== guards[pilot] && Object.hasOwn(point,key))) return false;
   const guard = point[guards[pilot]];
-  const keys = pilot === "gas" ? [...guardKeys, "selected", "selection_sha256"] : guardKeys;
+  const keys = pilot === "gas" ? [...guardKeys, "selected", "selection_sha256",
+    ...(version === 2 ? ["trigger", "stock_decision_sha256", "selected_gate_sha256"] : [])] : guardKeys;
   if (!guard || typeof guard !== "object" || Array.isArray(guard) ||
       Object.keys(guard).length !== keys.length || !keys.every(key => Object.hasOwn(guard, key)) ||
-      guard.version !== 1 || guard.sample_count !== 200 || guard.k_bound_iterations !== 0 ||
+      guard.version !== version || guard.sample_count !== 200 || guard.k_bound_iterations !== 0 ||
       guard.omega_bound_iterations !== 0 || guard.pressure_limited_iterations !== 0 ||
       !Number.isSafeInteger(guard.start_iteration) || guard.start_iteration < 1 ||
       !Number.isSafeInteger(guard.end_iteration) || guard.end_iteration > (pilot === "wake" ? 1500 : 2300) ||
@@ -164,8 +244,10 @@ export function assertFastPilotPoint(
     return;
   }
   const p = point as PolarPoint;
-  const valid = gas ? isFastGasSelectorRequestV1(request) : isFastRhoTailRequestV1(request);
-  const proof = gas ? hasFastGasSelectorHoldProof : hasFastRhoTailHoldProof;
+  const v2 = gas && request.solver?.fast_gas_selector_version === 2;
+  const valid = v2 ? isFastGasSelectorRequestV2(request) :
+    gas ? isFastGasSelectorRequestV1(request) : isFastRhoTailRequestV1(request);
+  const proof = v2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof : hasFastRhoTailHoldProof;
   if (!valid || !p || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
       scope.units[0].activeBudgetSeconds !== 900 || scope.units[0].alpha !== p.aoa_deg ||
       p.unsteady !== false || (p.fidelity != null && p.fidelity !== "rans") ||

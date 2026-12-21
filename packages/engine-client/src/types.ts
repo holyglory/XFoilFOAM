@@ -88,6 +88,7 @@ export interface EngineCapabilities {
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
   fast_gas_selector_version?: number | null;
+  fast_gas_selector_v2_version?: number | null;
   solver_budget_version?: number;
   local_time_step_version?: number;
   engine?: EngineRuntimeIdentity | null;
@@ -181,7 +182,7 @@ export const ALL_IMAGE_FIELDS: ImageFieldName[] = [
 
 export interface SolverParams {
   fast_rho_tail_version?: 1;
-  fast_gas_selector_version?: 1;
+  fast_gas_selector_version?: 1 | 2;
   flow_solver_family?: ProgressiveSolverFamily;
   turbulent_prandtl?: number;
   local_time_step_smoothing?: number;
@@ -409,6 +410,10 @@ export interface FastGasSelectorWorkerReadiness {
   fast_gas_selector_version: 1;
 }
 
+export interface FastGasSelectorV2WorkerReadiness extends FastGasSelectorWorkerReadiness {
+  fast_gas_selector_v2_version: 2;
+}
+
 export interface FastWakeWorkerReadiness {
   engine: EngineIdentity;
   execution_pool: string;
@@ -420,6 +425,7 @@ export interface EngineHealth {
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
   fast_gas_selector_version?: number | null;
+  fast_gas_selector_v2_version?: number | null;
   neuralfoil_geometry_fit_version?: number;
   status: string;
   role?: string | null;
@@ -963,7 +969,7 @@ export interface PolarPoint {
   /** Same strict final-window fields, independently validated against the rho log grammar. */
   fast_rho_tail_hold_guard?: FastWakeHoldGuard;
   /** Positive final hold and the immutable startup decision for the same case. */
-  fast_gas_selector_hold_guard?: FastGasSelectorHoldGuard;
+  fast_gas_selector_hold_guard?: FastGasSelectorHoldGuard | FastGasSelectorHoldGuardV2;
   /** Fidelity ladder echo (pinned contract 1): the tier this point was solved
    *  at. Absent on legacy engine versions that predate the ladder. */
   fidelity?: PointFidelity | null;
@@ -1008,6 +1014,13 @@ export interface FastWakeHoldGuard {
 export interface FastGasSelectorHoldGuard extends FastWakeHoldGuard {
   selected: "stock" | "segmented";
   selection_sha256: string;
+}
+
+export interface FastGasSelectorHoldGuardV2 extends Omit<FastGasSelectorHoldGuard, "version"> {
+  version: 2;
+  trigger: "none" | "enthalpy" | "stock_sonic";
+  stock_decision_sha256: string;
+  selected_gate_sha256: string;
 }
 
 export interface EngineEvidenceArtifact {

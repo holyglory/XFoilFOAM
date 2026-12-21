@@ -16,7 +16,7 @@ import re
 from .. import physics
 from ..cache import EngineCache
 from ..fast_gas_selector_admission import (
-    ENTHALPY_REFUSAL, FAST_GAS_SELECTOR_RECIPE, SEGMENTED, STOCK,
+    ENTHALPY_REFUSAL, FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, SEGMENTED, STOCK,
     gas_selector_stamp, validate_fast_gas_selector_request,
 )
 from ..meshing.base import get_mesher
@@ -32,6 +32,10 @@ _SELECTION = "openfoam/fast_gas_selector/selection.json"
 _INIT = "potentialFoam -initialiseUBCs -pName pXfoilfoamInitial"
 _STOCK_PASS = "stock-subsonic-v1.json"
 _STOCK_REFUSAL = "stock-sonic-refusal-v1.json"
+_V2_STOCK_PASS = "stock-subsonic-v2.json"
+_V2_SONIC = "stock-sonic-refusal-v2.json"
+_V2_ENTHALPY = "stock-enthalpy-refusal-v2.json"
+_V2_SEGMENTED_PASS = "segmented-subsonic-v2.json"
 _TAIL_PASS = "rho-tail-subsonic-v1.json"
 _TAIL_REFUSAL = "rho-tail-sonic-refusal-v1.json"
 
@@ -236,6 +240,12 @@ class GasSelection:
     starts: list[dict] = field(default_factory=list)
     selected: str | None = None
     replacement_built: bool = False
+    trigger: str | None = None
+    startup_seconds: float = 0.0
+    # Private in-memory sources for a second replay of both cold starts.
+    # These paths never enter the evidence or identify another job.
+    sources: list[tuple[Path, Path]] = field(default_factory=list)
+    sealed_selection: bytes | None = None
     # Archive-relative name -> (original path, role, size, hash). Only the
     # refused stock case needs a separate prefix. The selected case uses the
     # normal evidence writer and paths checked by the existing rho guard.
@@ -243,7 +253,9 @@ class GasSelection:
 
     def document(self):
         spec, = self.request.cases()
-        return _encode(dict(version=1, recipe_id=FAST_GAS_SELECTOR_RECIPE,
+        version = self.request.solver.fast_gas_selector_version
+        return _encode(dict(version=version, recipe_id=FAST_GAS_SELECTOR_RECIPE_V2 if version == 2 else FAST_GAS_SELECTOR_RECIPE,
+                            **({"trigger": self.trigger} if version == 2 else {}),
                             execution_id=str(self.request.execution_id),
                             request_sha256=_sha(self.request.model_dump_json().encode()),
                             chord=spec.chord, speed=spec.speed, aoa_deg=spec.aoa_deg,
@@ -287,6 +299,8 @@ class GasSelection:
                 if path.name not in ("polyMesh", "numericalExecution.json"):
                     add(path, f"constant/{path.name}", "dictionary")
         self.starts[-1]["members_sha256"] = _sha(_encode(fingerprints))
+        if self.request.solver.fast_gas_selector_version == 2:
+            self.sources.append((case, mesh))
 
     def stage(self, evidence_dir: Path, entries: list):
         from .. import pipeline as p
@@ -308,10 +322,86 @@ class GasSelection:
         entries.append(p._file_entry(evidence_dir, path, "quality_evidence"))
 
 
+def _setup_digest(case, freestream_sha256):
+    """The two independent grids may change only the mesh and projected U."""
+    files = ("0/p", "0/T", "0/k", "0/omega", "0/nut", "0/alphat",
+             "constant/thermophysicalProperties", "constant/turbulenceProperties",
+             "constant/aerodynamicReference.json", "system/controlDict", "system/fvSchemes", "system/fvSolution")
+    return _sha(_encode({"U.freestream": freestream_sha256, **{name: _sha(_read(case / name)) for name in files}}))
+
+
+def _decision_v2(projection, gate, *, replacement):
+    """Keep the original thermodynamic refusal distinct from an applied, sonic field."""
+    if not projection["applied"]:
+        _require(not replacement and projection["fallback_reason"] == ENTHALPY_REFUSAL and gate is None,
+                 "non-direct or second refusal")
+        name, decision = _V2_ENTHALPY, "enthalpy"
+    elif gate["subsonic"] is True:
+        name = _V2_SEGMENTED_PASS if replacement else _V2_STOCK_PASS
+        decision = "none"
+    else:
+        # A value marginally below 1 rejected by the conservative v1
+        # near-sonic guard cannot establish a measured sonic trigger.
+        _require(not replacement and 1 <= gate["maximum_local_mach"] < math.inf,
+                 "replacement local Mach" if replacement else "stock local Mach")
+        name, decision = _V2_SONIC, "stock_sonic"
+    return name, decision, _encode(dict(version=2, guard="conserved_total_enthalpy_subsonic_v1",
+                                        decision=decision, projection=projection, gate=gate))
+
+
+def verify_gas_start_v2(selection: GasSelection, index: int, engine, *, cold: bool) -> None:
+    """Reconstruct decisions from native files before CFD and before issuing a hold."""
+    from .. import pipeline as p
+
+    request = selection.request
+    spec, = request.cases()
+    context = CompressibleExecution(request.solver.flow_solver_family, request.fluid.gas,
+                                    request.flow_state, request.solver.turbulent_prandtl)
+    record = selection.starts[index]
+    case, mesh = selection.sources[index]
+    replacement = index == 1
+    rejected = not replacement and selection.trigger != "none"
+    if cold or rejected:
+        _require(all(path.name in {"0", "system", "constant", "mesh-evidence", "pressure_initialization",
+                                   "pressure-initialization.json"} for path in case.iterdir()), "prior physical work")
+    resolved = p.resolve_mesh_params(request.mesh, spec, request.fluid)
+    if replacement:
+        resolved = resolved.model_copy(update={"mesher": SEGMENTED})
+    grid = _mesh(mesh, case, resolved, spec, resolved, engine)
+    _require(grid["direct"] and _encode(grid) == _encode(record["mesh"])
+             and grid["mesher"] == (SEGMENTED if replacement else STOCK), "changed direct grid")
+    scope = record["projection"]["attempt_directory"]
+    _require(re.fullmatch(r"attempt-[0-9a-f]{32}", scope), "startup attempt")
+    attempt = case / native.PRESSURE_INITIALIZATION_DIR / scope
+    log = _read(attempt / "log.potentialFoam")
+    projection, free2, peak2 = _projection_evidence(case, context, spec, grid["n_cells"], log)
+    _require(log.strip() and _encode(projection) == _encode(record["projection"])
+             and _setup_digest(case, projection["freestream_sha256"]) == record["setup_sha256"]
+             == selection.starts[0]["setup_sha256"], "changed startup inputs")
+    gate = _projection_gate(context, free2, peak2) if projection["applied"] else None
+    name, decision, receipt = _decision_v2(projection, gate, replacement=replacement)
+    _require(_encode(gate) == _encode(record["replacement_gate" if replacement else "stock_gate"])
+             and (replacement or decision == selection.trigger)
+             and {path.name for path in attempt.glob("*.json")} == {"pressure-initialization.json", name}
+             and _read(attempt / name) == receipt and _sha(receipt) == record["decision_sha256"],
+             "changed startup decision")
+    prefix = "openfoam/fast_gas_selector/stock" if rejected else "openfoam"
+    scope_path = "" if rejected else f"/{case.name}"
+    member = f"{prefix}/pressure_initialization{scope_path}/{scope}/{name}"
+    _require(selection.members.get(member) == (attempt / name, "quality_evidence", len(receipt), _sha(receipt)),
+             "missing startup decision")
+    if replacement:
+        first = selection.starts[0]
+        _require(first["projection"]["attempt_directory"] != scope
+                 and all(first["mesh"][k] != grid[k] for k in ("recipe_sha256", "content_sha256")),
+                 "reused startup")
+
+
 def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, cancel_check, *, replacement):
     from .. import pipeline as p
 
     request = selection.request
+    version = request.solver.fast_gas_selector_version
     p._check_cancel(cancel_check)
     _require(not case.is_symlink() and not any(case.iterdir()), "nonempty cold case")
     dialect = dialect_for_runner(runner)
@@ -323,7 +413,7 @@ def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, canc
     _require(purge.ok and not purge.timed_out, "purgeWrite")
     control = _read(case / "system/controlDict").decode()
     stamp = json.loads(_read(case / "constant/numericalExecution.json"))
-    _require(float(root_entry(control, "endTime")) == 2300 and stamp.get("fast_gas_selector") == gas_selector_stamp()
+    _require(float(root_entry(control, "endTime")) == 2300 and stamp.get("fast_gas_selector") == gas_selector_stamp(version)
              and "fast_rho_tail" not in stamp, "generated controls")
     requested = p.resolve_mesh_params(request.mesh, spec, request.fluid)
     if replacement:
@@ -338,6 +428,11 @@ def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, canc
     p._check_cancel(cancel_check)
     before = runner.consumed(spec)
     _require(0 <= before < 900, "remaining allocation")
+    if version == 2:
+        _require(before == selection.startup_seconds, "startup budget changed")
+        setup = _setup_digest(case, _sha(_read(case / "0/U")))
+        if replacement:
+            _require(setup == selection.starts[0]["setup_sha256"], "replacement setup")
     result = p._potential_initialization(case, runner, patches, dialect, request.solver)
     p._checked_initialization_result(case, result, stage="potentialFoam")
     projection, free2, peak2 = _projection(case, runner.flow_execution, spec, grid["n_cells"], result)
@@ -346,23 +441,42 @@ def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, canc
     selection.starts.append(record)
     _require(before < active < 900, "startup budget")
     p._check_cancel(cancel_check)
-    if not projection["applied"]:
+    if version == 2:
+        selection.startup_seconds = active
+        record["setup_sha256"] = setup
+        gate = _projection_gate(runner.flow_execution, free2, peak2) if projection["applied"] else None
+        record["replacement_gate" if replacement else "stock_gate"] = gate
+        name, decision, receipt = _decision_v2(projection, gate, replacement=replacement)
+        attempt = case / native.PRESSURE_INITIALIZATION_DIR / projection["attempt_directory"]
+        with (attempt / name).open("xb") as stream:
+            stream.write(receipt)
+        record["decision_sha256"] = _sha(receipt)
+        if not replacement:
+            selection.trigger = decision
+            if decision != "none":
+                return False
+    elif not projection["applied"]:
         _require(not replacement and grid["direct"] and grid["mesher"] == STOCK
                  and projection["fallback_reason"] == ENTHALPY_REFUSAL, "non-direct or second refusal")
         return False
-    gate = _projection_gate(runner.flow_execution, free2, peak2)
-    if replacement:
-        record["replacement_gate"] = gate
     else:
-        # A stock sonic refusal is not the enthalpy fallback trigger. Preserve
-        # the applied projection and its decision, but never start a solver.
-        attempt = case / native.PRESSURE_INITIALIZATION_DIR / projection["attempt_directory"]
-        name = _STOCK_PASS if gate["subsonic"] else _STOCK_REFUSAL
-        with (attempt / name).open("xb") as stream:
-            stream.write(_gate_receipt(projection, gate))
-    _require(gate["subsonic"] is True, "replacement local Mach" if replacement else "stock local Mach")
+        gate = _projection_gate(runner.flow_execution, free2, peak2)
+        if replacement:
+            record["replacement_gate"] = gate
+        else:
+            # V1 preserves the applied projection and refuses a sonic start.
+            attempt = case / native.PRESSURE_INITIALIZATION_DIR / projection["attempt_directory"]
+            name = _STOCK_PASS if gate["subsonic"] else _STOCK_REFUSAL
+            with (attempt / name).open("xb") as stream:
+                stream.write(_gate_receipt(projection, gate))
+        _require(gate["subsonic"] is True, "replacement local Mach" if replacement else "stock local Mach")
     selection.capture(case, mesh, rejected=False)
+    if version == 2:
+        for index in range(len(selection.starts)):
+            verify_gas_start_v2(selection, index, outcome.engine, cold=True)
     selection.selected = "segmented" if replacement else "stock"
+    if version == 2:
+        selection.sealed_selection = selection.document()
     return True
 
 
@@ -382,13 +496,15 @@ def prepare_gas_startup(case, mesh, resolved, airfoil, request, runner, outcome,
         return mesh, resolved
 
     # No physical solver has run. The native initializer has exited, written
-    # its complete receipt and restored freestream. Preserve the entire case
+    # its complete receipt and retained the exact applied U. Preserve the entire case
     # and build a different recipe alongside the original mesh, without cache.
     rejected = mesh / "selector-startup"
     _require(not rejected.exists() and not rejected.is_symlink(), "prior stock case")
     case.rename(rejected)
     case.mkdir()
     selection.capture(rejected, mesh, rejected=True)
+    if request.solver.fast_gas_selector_version == 2:
+        verify_gas_start_v2(selection, 0, outcome.engine, cold=True)
     alternative = resolved.model_copy(update={"mesher": SEGMENTED})
     mesher = get_mesher(SEGMENTED)
     key = EngineCache.mesh_key(airfoil, spec.chord, alternative, mesher=mesher)
@@ -438,7 +554,13 @@ def verify_gas_selection(directory: Path, outcome) -> tuple[str, str]:
     gate = _projection_gate(context, free2, peak2)
     _require(_encode(projection) == _encode(chosen["projection"]) and gate["subsonic"] is True,
              "selected local Mach")
-    if proof.selected == "segmented":
+    if request.solver.fast_gas_selector_version == 2:
+        _require(proof.sealed_selection == proof.document() and len(proof.sources) == len(proof.starts)
+                 and proof.sources[-1][0] == directory and (proof.trigger != "none") == proof.replacement_built,
+                 "changed v2 selection")
+        for index in range(len(proof.starts)):
+            verify_gas_start_v2(proof, index, outcome.engine, cold=False)
+    elif proof.selected == "segmented":
         first = proof.starts[0]
         _require(first["mesh"]["direct"] and first["mesh"]["mesher"] == STOCK
                  and first["projection"]["applied"] is False

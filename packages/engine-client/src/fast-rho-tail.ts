@@ -1,5 +1,6 @@
 import { FAST_WAKE_POOL, fastPilotRouteReady, isFastWakeEngine, usesFastWake } from "./fast-wake";
-import type { EngineCapabilities, EngineHealth, FastRhoTailWorkerReadiness, FastGasSelectorWorkerReadiness, PolarRequest } from "./types";
+import type { EngineCapabilities, EngineHealth, FastRhoTailWorkerReadiness, FastGasSelectorWorkerReadiness,
+  FastGasSelectorV2WorkerReadiness, PolarRequest } from "./types";
 
 export const FAST_RHO_TAIL_RECIPE = "openfoam-fast-rho-tail-v1";
 
@@ -17,6 +18,16 @@ export function fastRhoTailWorkersReady(value: unknown): value is FastRhoTailWor
 }
 
 export const FAST_GAS_SELECTOR_RECIPE = "openfoam-fast-gas-selector-v1";
+export const FAST_GAS_SELECTOR_RECIPE_V2 = "openfoam-fast-gas-selector-v2";
+
+export function fastGasSelectorV2GatewayReady(health: EngineHealth, inventory: EngineCapabilities) {
+  return health.fast_gas_selector_v2_version === 2 && inventory.fast_gas_selector_v2_version === 2 &&
+    fastGasSelectorGatewayReady(health, inventory);
+}
+
+export function fastGasSelectorV2WorkersReady(value: unknown): value is FastGasSelectorV2WorkerReadiness {
+  return fastGasSelectorWorkersReady(value) && (value as Partial<FastGasSelectorV2WorkerReadiness>).fast_gas_selector_v2_version === 2;
+}
 
 export function fastGasSelectorGatewayReady(health: EngineHealth, inventory: EngineCapabilities) {
   return health.fast_gas_selector_version === 1 && inventory.fast_gas_selector_version === 1 &&
@@ -72,7 +83,13 @@ export function isFastGasSelectorRequestV1(request: PolarRequest): boolean {
     steadyGasRequest(request, "fast_gas_selector_version");
 }
 
-function steadyGasRequest(request: PolarRequest, marker: "fast_rho_tail_version" | "fast_gas_selector_version") {
+export function isFastGasSelectorRequestV2(request: PolarRequest): boolean {
+  return request.airfoil?.coordinates == null && closedFastGasGeometry(request.airfoil?.points) &&
+    request.airfoil.points.length >= 5 && Number.isFinite(request.chord_lengths?.[0]) &&
+    steadyGasRequest(request, "fast_gas_selector_version", 2);
+}
+
+function steadyGasRequest(request: PolarRequest, marker: "fast_rho_tail_version" | "fast_gas_selector_version", version: 1 | 2 = 1) {
   const { solver, mesh, resources, flow_state: state } = request;
   const gas = request.fluid?.gas;
   const aliases = [request.urans_mesh, request.urans_precalc_mesh];
@@ -94,7 +111,7 @@ function steadyGasRequest(request: PolarRequest, marker: "fast_rho_tail_version"
     mesh.farfield_radius_chords === 15 && mesh.wake_length_chords === 12 &&
     aliases.every(alias => alias == null || (Object.keys(alias).length === Object.keys(mesh).length &&
       (Object.keys(mesh) as (keyof typeof mesh)[]).every(k => Object.hasOwn(alias,k) && alias[k] === mesh[k]))) &&
-    solver?.[marker] === 1 && Object.keys(solver).every(key => key === marker || solverKeys.has(key)) &&
+    solver?.[marker] === version && Object.keys(solver).every(key => key === marker || solverKeys.has(key)) &&
     solver.flow_solver_family === "rhoSimpleFoam" &&
     solver.n_iterations === 2300 && solver.momentum_scheme === "linearUpwind" &&
     solver.turbulent_prandtl === 0.85 && solver.turbulence?.model === "kOmegaSST" &&

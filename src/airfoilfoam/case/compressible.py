@@ -124,7 +124,7 @@ class CompressibleCaseBuilder(CaseBuilder):
         pilot = {}
         if self.solver.fast_gas_selector_version is not None:
             from ..fast_gas_selector_admission import gas_selector_stamp
-            pilot = {"fast_gas_selector": gas_selector_stamp()}
+            pilot = {"fast_gas_selector": gas_selector_stamp(self.solver.fast_gas_selector_version)}
         if self.solver.fast_rho_tail_version is not None:
             from ..fast_rho_tail_admission import AIR_MODEL_SHA256, FAST_RHO_TAIL_RECIPE
             pilot = {"fast_rho_tail": {

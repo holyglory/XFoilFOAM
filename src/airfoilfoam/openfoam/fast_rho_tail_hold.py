@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 from ..material_warning import MATERIAL_DOMAIN_WARNING
-from ..models import FailureDisposition, FastGasSelectorHoldGuard, FastRhoTailHoldGuard
+from ..models import FailureDisposition, FastGasSelectorHoldGuard, FastGasSelectorHoldGuardV2, FastRhoTailHoldGuard
 from .runner import InfrastructureError
 from ..postprocess.forces import (
     RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES, analyze_rans_hold,
@@ -271,9 +271,15 @@ def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
 
                     _require(outcome.fast_rho_tail_hold_guard is None, "competing_pilot")
                     selected, digest = verify_gas_selection(directory, outcome)
-                    outcome.fast_gas_selector_hold_guard = FastGasSelectorHoldGuard(
-                        **proof.model_dump(), selected=selected, selection_sha256=digest,
-                    )
+                    selection = outcome.gas_selection
+                    fields = dict(proof.model_dump(), selected=selected, selection_sha256=digest)
+                    if selection.request.solver.fast_gas_selector_version == 2:
+                        fields.update(version=2, trigger=selection.trigger,
+                                      stock_decision_sha256=selection.starts[0]["decision_sha256"],
+                                      selected_gate_sha256=selection.starts[-1]["decision_sha256"])
+                        outcome.fast_gas_selector_hold_guard = FastGasSelectorHoldGuardV2(**fields)
+                    else:
+                        outcome.fast_gas_selector_hold_guard = FastGasSelectorHoldGuard(**fields)
                 else:
                     from .fast_gas_selector import verify_rho_tail_projection
 
@@ -299,4 +305,5 @@ def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
     if outcome.failure_disposition == FailureDisposition.none:
         outcome.failure_disposition = disposition
     pilot = "gas selector" if selector else "rho tail"
-    outcome.quality_warnings.append(f"FAST {pilot} guard v1 rejected: {reason}")
+    version = outcome.gas_selection.request.solver.fast_gas_selector_version if selector and outcome.gas_selection else 1
+    outcome.quality_warnings.append(f"FAST {pilot} guard v{version} rejected: {reason}")

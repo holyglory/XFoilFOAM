@@ -9578,11 +9578,14 @@ def _finalize_outcome(
     tail_version = getattr(solver_params, "fast_rho_tail_version", None)
     selector_version = getattr(solver_params, "fast_gas_selector_version", None)
     if selector_version is not None:
-        if (type(selector_version) is not int or selector_version != 1 or tail_version is not None
+        if (type(selector_version) is not int or selector_version not in (1, 2) or tail_version is not None
+                or not isinstance(outcome.gas_selection, GasSelection)
+                or outcome.gas_selection.request.solver.fast_gas_selector_version != selector_version
                 or solver_params.flow_solver_family != "rhoSimpleFoam" or solver_params.n_iterations != 2300
                 or resolved.mesher == FAST_WAKE_MESHER or y_plus_result.returncode != 0 or y_plus_result.timed_out
                 or not isinstance(runner, BudgetedRunner) or runner.limit(spec) != 900
-                or not 0 < runner.consumed(spec) < 900):
+                or not 0 < runner.consumed(spec) < 900
+                or (selector_version == 2 and not 0 < outcome.gas_selection.startup_seconds < runner.consumed(spec))):
             raise InfrastructureError("Invalid FAST gas selector hold scope, budget or yPlus")
         guard_fast_gas_selector_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff)
     elif tail_version is not None:

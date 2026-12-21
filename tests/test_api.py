@@ -1532,11 +1532,12 @@ def gas_selector_request(rho_tail_request, sharp_naca0012_selig_text):
     return request
 
 
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("reverse,scale,reflect", [
     (False, 1, 1), (True, 1, 1), (False, 7, -1), (True, 0.125, -1),
 ])
 def test_selector_refuses_explicit_vertical_closure_on_real_bacj(
-    client, gas_selector_request, reverse, scale, reflect,
+    client, gas_selector_request, reverse, scale, reflect, version,
 ):
     from airfoilfoam.airfoil import parse_airfoil
 
@@ -1545,6 +1546,7 @@ def test_selector_refuses_explicit_vertical_closure_on_real_bacj(
     assert len(points) == 100 and points[0] == points[-1] == [1, 0.00095]
     assert points[-2] == [1, -0.00041]
     request = gas_selector_request
+    request["solver"]["fast_gas_selector_version"] = version
     request["airfoil"] = dict(name="BACJ", points=[
         [x * scale, reflect * y * scale] for x, y in (points[::-1] if reverse else points)
     ])
@@ -1559,7 +1561,8 @@ def test_selector_refuses_explicit_vertical_closure_on_real_bacj(
 
 @pytest.mark.parametrize("scope,change", [
     ("solver", {"fast_rho_tail_version": 1}), ("solver", {"fast_gas_selector_version": True}),
-    ("solver", {"fast_gas_selector_version": None}), ("solver", {"fast_gas_selector_version": 2}),
+    ("solver", {"fast_gas_selector_version": None}), ("solver", {"fast_gas_selector_version": 3}),
+    ("solver", {"fast_gas_selector_version": "2"}), ("solver", {"fast_gas_selector_version": 2.0}),
     ("solver", {"n_iterations": 1500}), ("solver", {"momentum_scheme": "upwind"}),
     ("solver", {"flow_solver_family": "simpleFoam"}), ("solver", {"transient_fallback": True}),
     ("mesh", {"mesher": "blockmesh-cgrid-fast-wake-v1"}),
@@ -1569,8 +1572,10 @@ def test_selector_refuses_explicit_vertical_closure_on_real_bacj(
     ("aoa", {"angles": [-5, 0]}), ("flow_state", {"pressure_pa": 101326}),
     (None, {"speeds": [91]}), (None, {"execution_id": None}), (None, {"expected_solver_budget_version": None}),
 ])
-def test_selector_refuses_incompatible_envelopes(client, gas_selector_request, scope, change):
+@pytest.mark.parametrize("version", [1, 2])
+def test_selector_refuses_incompatible_envelopes(client, gas_selector_request, scope, change, version):
     payload = gas_selector_request
+    payload["solver"]["fast_gas_selector_version"] = version
     (payload[scope] if scope else payload).update(change)
     assert client.post("/polars", json=payload).status_code == 422
 
@@ -1582,12 +1587,14 @@ def test_selector_requires_both_exact_source_endpoints(client, gas_selector_requ
     assert client.post("/polars", json=payload).status_code == 422
 
 
-def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, monkeypatch):
+@pytest.mark.parametrize("version", [1, 2])
+def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, monkeypatch, version):
     from types import SimpleNamespace
     from airfoilfoam import fast_gas_selector_admission as pilot, tasks, worker_control
     from airfoilfoam.openfoam.runner import InfrastructureError
 
     payload = gas_selector_request
+    payload["solver"]["fast_gas_selector_version"] = version
     request = PolarRequest.model_validate(payload)
     job = str(request.execution_id)
     store = JobStore()
@@ -1613,10 +1620,13 @@ def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, 
     refused = client.post("/polars", json=payload)
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "fast_gas_selector_version_mismatch"
     assert not store.exists(job)
-    monkeypatch.setattr(worker_control, "require_fast_gas_selector_workers", lambda *_: calls.append("verified"))
+    monkeypatch.setattr(worker_control, "require_fast_gas_selector_workers", lambda *args: calls.append(args[2]))
     assert client.post("/polars", json=payload).status_code == 202
     assert client.post("/polars", json=payload).status_code == 202
-    assert calls == ["verified", "dispatch"]
+    assert calls == [version, "dispatch"]
+    changed = dict(payload, solver=dict(payload["solver"], fast_gas_selector_version=3 - version))
+    assert client.post("/polars", json=changed).status_code == 409
+    assert calls == [version, "dispatch"]
     assert store.read_request(job) == request
     monkeypatch.setattr(jobs, "get_runner", lambda *_: pytest.fail("unexpected solve"))
     with pytest.raises(InfrastructureError, match="registered execution"):
@@ -1664,6 +1674,41 @@ def test_gas_selector_single_physical_trajectory(
     _gas_trajectory(tmp_path, monkeypatch, gas_selector_request, speed, peaks, fault, selected)
 
 
+@pytest.mark.parametrize("speed,peaks,fault,selected", [
+    (90, [305], None, "stock"),
+    (166, [318], None, "stock"),
+    (90, [900, 305], None, "segmented"),  # independent enthalpy decision
+    (90, [318, 305], None, "segmented"),  # subsonic at ambient T but sonic at the conserved h
+    (90, [400, 305], "hold_restart", "segmented"),
+    (166, [400, 318], None, "segmented"),
+    (90, [400, 900], None, None),
+    (90, [400, "sonic"], None, None),
+    (90, [400, "nan"], None, None),
+    (90, ["inf"], None, None),
+    (90, [400], "potential_exit", None),
+    (90, [400], "receipt", None),
+    (90, [], "recovered_mesh", None),
+    (90, [], "negative_volume", None),
+    (90, [400], "prior_physical", None),
+    (90, [400], "missing_v2_refusal", None),
+    (90, [400], "forged_v2_gate", None),
+    (90, [400], "startup_exhausted", None),
+    (90, [400, 305], "changed_replacement_gate", None),
+    (90, [400, 305], "changed_stock_velocity", "segmented"),
+    (90, [400, 305], "stock_hash", "segmented"),
+    (90, [400, 305], "selection_bytes", "segmented"),
+    (90, [400, 305], "missing_v2_archive_gate", "segmented"),
+    (90, [400, 305], "bound", "segmented"),
+    (90, [400, 305], "pressure", "segmented"),
+    (90, [400, 305], "rho_exit", "segmented"),
+])
+def test_selector_v2_binds_both_cold_starts_to_the_one_trajectory(
+    archive_tmp_path, monkeypatch, gas_selector_request, speed, peaks, fault, selected,
+):
+    gas_selector_request["solver"]["fast_gas_selector_version"] = 2
+    _gas_trajectory(archive_tmp_path, monkeypatch, gas_selector_request, speed, peaks, fault, selected)
+
+
 @pytest.mark.parametrize("speed,peak,fault,starts", [
     (90, 305, None, True), (166, 318, None, True), (90, 318, None, False),
     (90, "sonic", None, False), (90, "nan", None, False), (90, "inf", None, False),
@@ -1691,6 +1736,7 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
 
     payload["speeds"] = [speed]
     source = PolarRequest.model_validate(payload)
+    version = source.solver.fast_gas_selector_version
     if "sonic" in peaks:
         # Solve h(T*) + a(T*)²/2 = h(T_inf) + U_inf²/2 independently,
         # then exercise the actual initialization and archive at Mach one.
@@ -1712,6 +1758,10 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         "pressure": {1: "pressureControl: p min -2431\n"},
     }.get(fault, {}), None)
     projections, physical, grids = [], [], []
+    if fault == "startup_exhausted":
+        from types import SimpleNamespace
+        from airfoilfoam.openfoam import budget
+        monkeypatch.setattr(budget, "time", SimpleNamespace(monotonic=lambda: 900.0 if projections else 0.0))
 
     class Applications(Runner):
         def run(self, case_dir, command, timeout=7200, monitor=None):
@@ -1751,13 +1801,26 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
             return result
 
     monkeypatch.setattr(jobs, "get_runner", Applications)
-    if fault in {"missing_stock_gate", "changed_stock_gate", "changed_replacement_gate"}:
+    if fault in {"missing_stock_gate", "changed_stock_gate", "changed_replacement_gate",
+                 "missing_v2_refusal", "forged_v2_gate", "prior_physical"}:
         capture = selector.GasSelection.capture
 
         def altered_start(self, case, mesh, *, rejected):
             # Even a self-consistent manifest/selection must be checked
             # against the actual vectors, not just a plausible scalar.
-            if not rejected:
+            if rejected and fault == "prior_physical":
+                (case / "log.a0").write_bytes(b"Time = 1\n")
+            elif rejected and fault in {"missing_v2_refusal", "forged_v2_gate"}:
+                decision, = (case / "pressure_initialization").glob("*/stock-sonic-refusal-v2.json")
+                if fault == "missing_v2_refusal":
+                    decision.unlink()
+                else:
+                    data = json.loads(decision.read_bytes())
+                    data["gate"]["maximum_local_mach"] = 2.5
+                    self.starts[0]["stock_gate"] = data["gate"]
+                    decision.write_bytes(selector._encode(data))
+                    self.starts[0]["decision_sha256"] = selector._sha(decision.read_bytes())
+            elif not rejected:
                 if fault == "changed_replacement_gate":
                     self.starts[-1]["replacement_gate"]["maximum_local_mach"] = 0.1
                 else:
@@ -1793,11 +1856,19 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         monkeypatch.setattr(pipeline, "write_shared_mesh_evidence", recovered)
 
     if fault in {"stock_hash", "selection_hash", "selection_bytes", "missing_tail_proof",
+                 "changed_stock_velocity", "missing_v2_archive_gate",
                  "changed_tail_velocity", "changed_tail_receipt"}:
         archive = pipeline._archive_case_evidence
 
         def altered(directory, post, outcome, **kwargs):
             archive(directory, post, outcome, **kwargs)
+            if fault == "changed_stock_velocity":
+                (grids[0] / "selector-startup/0/U").write_bytes(b"internalField uniform (80 0 0);")
+                return
+            if fault == "missing_v2_archive_gate":
+                member, = [a for a in outcome.evidence_artifacts if a.path.endswith("/stock-sonic-refusal-v2.json")]
+                outcome.evidence_artifacts.remove(member)
+                return
             if fault == "missing_tail_proof":
                 outcome.rho_tail_projection = None
                 return
@@ -1875,7 +1946,7 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     assert point.fast_rho_tail_hold_guard is None
     selection = artifacts[prefix + "selection.json"]
     assert selection.kind == "field_data" and selection.role == "quality_evidence"
-    if len(peaks) == 2:
+    if len(peaks) == 2 or fault in {"prior_physical", "missing_v2_refusal", "forged_v2_gate"}:
         assert prefix + "stock/pressure-initialization.json" in artifacts
         assert prefix + "stock/constant/polyMesh/points" in artifacts
         assert prefix + "stock/constant/numericalExecution.json" in artifacts
@@ -1887,8 +1958,15 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         assert not point.converged and point.rans_hold_certificate is None
         assert "fast_gas_selector_hold_guard" not in point.model_dump()
         assert all(not other.converged for other in polar.points)
-        if fault in ("stock_hash", "selection_hash", "selection_bytes", "missing_stock_gate",
-                     "changed_stock_gate", "changed_replacement_gate"):
+        if fault == "startup_exhausted":
+            assert point.solver_active_seconds == 900 and point.solver_budget.exhausted
+        if fault in ("prior_physical", "missing_v2_refusal", "forged_v2_gate") or (
+                version == 2 and fault == "changed_replacement_gate"):
+            assert not physical and not polar.points and point.failure_disposition == "infrastructure"
+            assert not (directory / "log.a0").exists()
+            assert json.loads((directory / selection.path).read_bytes())["selected"] is None
+        if selected and fault in ("stock_hash", "selection_hash", "selection_bytes", "missing_stock_gate",
+                     "changed_stock_gate", "changed_replacement_gate", "changed_stock_velocity", "missing_v2_archive_gate"):
             assert any("unverified_startup" in warning for warning in point.quality_warnings)
         if (fault in (None, "crossflow") and not selected and peaks[-1] != 900):
             assert not physical and not polar.points and point.failure_disposition == "infrastructure"
@@ -1916,7 +1994,7 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     assert point.converged and point.rans_hold_certificate, point.quality_warnings
     guard = point.fast_gas_selector_hold_guard
     assert guard and guard == polar.points[0].fast_gas_selector_hold_guard
-    assert guard.version == 1 and guard.selected == selected and guard.selection_sha256 == selection.sha256
+    assert guard.version == version and guard.selected == selected and guard.selection_sha256 == selection.sha256
     assert guard.end_iteration == 260 and guard.sample_count == 200
     assert history.invocations == ([(0, 60), (60, 260)] if fault == "hold_restart" else [(0, 260)])
     raw = (directory / selection.path).read_bytes()
@@ -1929,7 +2007,8 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
             assert "fast_rho_tail_hold_guard" not in item and "fast_wake_hold_guard" not in item
         assert api.get(selection.url).content == raw
     data = json.loads(raw)
-    assert data["execution_id"] == job and data["recipe_id"] == "openfoam-fast-gas-selector-v1"
+    assert data["execution_id"] == job and data["recipe_id"] == f"openfoam-fast-gas-selector-v{version}"
+    assert data["version"] == version
     assert data["request_sha256"] == hashlib.sha256(source.model_dump_json().encode()).hexdigest()
     assert data["selected"] == selected and data["speed"] == speed and data["aoa_deg"] == -5
     starts = data["starts"]
@@ -1941,19 +2020,51 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         assert 0 < physical[1] < physical[0]
     assert point.solver_budget.limit_seconds == 900 and not point.solver_budget.exhausted
     assert "replacement_gate" not in starts[0]
+    if version == 2:
+        from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+        evidence = directory / "a0/evidence"
+        verify_local_archive_manifest_members(evidence / "engine_evidence.tar.zst",
+                                              expected_manifest=(evidence / "evidence_manifest.json").read_bytes())
+        trigger = "none" if selected == "stock" else "enthalpy" if peaks[0] == 900 else "stock_sonic"
+        assert data["trigger"] == guard.trigger == trigger
+        assert starts[0]["setup_sha256"] == starts[-1]["setup_sha256"]
+        assert starts[0]["decision_sha256"] == guard.stock_decision_sha256
+        assert starts[-1]["decision_sha256"] == guard.selected_gate_sha256
+        for i, start in enumerate(starts):
+            root = "a0/evidence/openfoam/"
+            scope = start["projection"]["attempt_directory"]
+            if i == 0 and selected == "segmented":
+                root = prefix + "stock/"
+                name = "stock-sonic-refusal-v2.json" if trigger == "stock_sonic" else "stock-enthalpy-refusal-v2.json"
+                path = root + f"pressure_initialization/{scope}/{name}"
+            else:
+                path = root + f"pressure_initialization/{point.case_slug}/{scope}/{selected}-subsonic-v2.json"
+            stamp = json.loads((directory / (root + "constant/numericalExecution.json")).read_bytes())
+            assert stamp["fast_gas_selector"]["recipe_id"] == data["recipe_id"]
+            decision = (directory / path).read_bytes()
+            assert hashlib.sha256(decision).hexdigest() == artifacts[path].sha256 == start["decision_sha256"]
+            assert json.loads(decision)["projection"] == start["projection"]
+            assert json.loads(decision)["gate"] == start["replacement_gate" if i else "stock_gate"]
+    else:
+        assert "trigger" not in data and "trigger" not in guard.model_dump()
     if selected == "stock":
         scope = starts[0]["projection"]["attempt_directory"]
-        path = f"a0/evidence/openfoam/pressure_initialization/{point.case_slug}/{scope}/stock-subsonic-v1.json"
+        path = f"a0/evidence/openfoam/pressure_initialization/{point.case_slug}/{scope}/stock-subsonic-v{version}.json"
         data = (directory / path).read_bytes()
         assert hashlib.sha256(data).hexdigest() == artifacts[path].sha256
         receipt = json.loads(data)
-        assert receipt["version"] == 1 and receipt["projection"] == starts[0]["projection"]
+        assert receipt["version"] == version and receipt["projection"] == starts[0]["projection"]
         assert receipt["gate"]["subsonic"] is True and 0 < receipt["gate"]["maximum_local_mach"] < 1
     if selected == "segmented":
         assert not any(path.endswith("/stock-subsonic-v1.json") for path in artifacts)
         stock, replacement = starts
-        assert stock["projection"]["fallback_reason"] == "exceeds_available_stagnation_enthalpy"
-        assert not stock["projection"]["applied"]
+        if version == 2 and guard.trigger == "stock_sonic":
+            assert stock["projection"]["applied"] and stock["projection"]["fallback_reason"] is None
+            assert not stock["stock_gate"]["subsonic"] and stock["stock_gate"]["maximum_local_mach"] >= 1
+            assert not (grids[0] / "selector-startup/log.a0").exists()
+        else:
+            assert stock["projection"]["fallback_reason"] == "exceeds_available_stagnation_enthalpy"
+            assert not stock["projection"]["applied"]
         assert stock["mesh"]["direct"] and replacement["mesh"]["direct"]
         assert replacement["mesh"]["content_sha256"] != stock["mesh"]["content_sha256"]
         assert replacement["mesh"]["recipe_sha256"] != stock["mesh"]["recipe_sha256"]

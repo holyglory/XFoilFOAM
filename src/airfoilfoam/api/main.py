@@ -69,7 +69,8 @@ from ..fast_rho_tail_admission import (
     FAST_GAS_PROJECTION_VERSION, FAST_RHO_TAIL_VERSION, rho_tail_available, validate_fast_rho_tail_request,
 )
 from ..fast_gas_selector_admission import (
-    FAST_GAS_SELECTOR_VERSION, gas_selector_available, validate_fast_gas_selector_request,
+    FAST_GAS_SELECTOR_VERSION, FAST_GAS_SELECTOR_V2_VERSION, gas_selector_available, gas_selector_v2_available,
+    validate_fast_gas_selector_request,
 )
 from ..fast_wake_admission import validate_fast_wake_request
 from ..meshing.base import list_meshers
@@ -944,6 +945,7 @@ def create_app() -> FastAPI:
             "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if OPENCFD_2606 in enabled else None,
             "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in enabled and rho_tail_available() else None,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION if OPENCFD_2606 in enabled and gas_selector_available() else None,
+            "fast_gas_selector_v2_version": FAST_GAS_SELECTOR_V2_VERSION if OPENCFD_2606 in enabled and gas_selector_v2_available() else None,
             "urans_recovery_version": URANS_RECOVERY_VERSION,
             "checkpoint_archive_version": 1,
             "urans_initialization_version": URANS_INITIALIZATION_VERSION,
@@ -994,6 +996,7 @@ def create_app() -> FastAPI:
             "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if OPENCFD_2606 in dialects else None,
             "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in dialects and rho_tail_available() else None,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION if OPENCFD_2606 in dialects and gas_selector_available() else None,
+            "fast_gas_selector_v2_version": FAST_GAS_SELECTOR_V2_VERSION if OPENCFD_2606 in dialects and gas_selector_v2_available() else None,
             "local_time_step_version": LOCAL_TIME_STEP_VERSION,
             "solver_budget_version": SOLVER_BUDGET_VERSION,
             "turbulence_models": [m.value for m in TurbulenceModel],
@@ -1054,15 +1057,17 @@ def create_app() -> FastAPI:
         }
 
     @app.get("/capabilities/fast-gas-selector-workers", include_in_schema=False)
-    def fast_gas_selector_workers(response: Response, authorization: str | None = Header(default=None)) -> dict:
+    def fast_gas_selector_workers(response: Response, authorization: str | None = Header(default=None),
+                                  version: Literal["1", "2"] = "1") -> dict:
         _require_control_plane_bearer(settings.control_plane_token, authorization)
         response.headers["Cache-Control"] = "no-store"
         from ..worker_control import require_fast_gas_selector_workers
 
         try:
-            if OPENCFD_2606 not in enabled_dialects() or not gas_selector_available():
+            if (OPENCFD_2606 not in enabled_dialects() or not gas_selector_available()
+                    or (version == "2" and not gas_selector_v2_available())):
                 raise RuntimeError("FAST gas selector unavailable")
-            require_fast_gas_selector_workers(OPENCFD_2606.queue_name, OPENCFD_2606.identity)
+            require_fast_gas_selector_workers(OPENCFD_2606.queue_name, OPENCFD_2606.identity, int(version))
         except Exception as error:
             raise HTTPException(
                 status_code=503, detail={"code": "fast_gas_selector_version_mismatch"},
@@ -1072,6 +1077,7 @@ def create_app() -> FastAPI:
             "engine": OPENCFD_2606.identity.model_dump(mode="json"),
             "execution_pool": OPENCFD_2606.queue_name,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION,
+            **({"fast_gas_selector_v2_version": FAST_GAS_SELECTOR_V2_VERSION} if version == "2" else {}),
             "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION,
         }
 
@@ -1224,7 +1230,8 @@ def create_app() -> FastAPI:
             if gas_selector:
                 from ..worker_control import require_fast_gas_selector_workers
                 try:
-                    require_fast_gas_selector_workers(dialect.queue_name, requested_engine)
+                    require_fast_gas_selector_workers(dialect.queue_name, requested_engine,
+                                                      request.solver.fast_gas_selector_version)
                 except Exception as error:
                     raise SubmissionError("fast_gas_selector_version_mismatch",
                                           "The serving worker pool has not confirmed FAST gas selector support") from error

@@ -15,6 +15,7 @@ import type {
   FastWakeWorkerReadiness,
   FastRhoTailWorkerReadiness,
   FastGasSelectorWorkerReadiness,
+  FastGasSelectorV2WorkerReadiness,
   EngineIdentity,
   EngineMaintenanceDiskResponse,
   EngineMaintenanceJobsResponse,
@@ -42,6 +43,7 @@ import type {
 } from "./types";
 import { parseArchiveCleanCycleRecoveryProgress } from "./types";
 import { fastGasSelectorGatewayReady, fastGasSelectorWorkersReady, isFastGasSelectorRequestV1, usesFastGasSelector,
+  fastGasSelectorV2GatewayReady, fastGasSelectorV2WorkersReady, isFastGasSelectorRequestV2,
   fastRhoTailGatewayReady, fastRhoTailWorkersReady, isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
 import { fastWakeGatewayReady, fastWakeWorkersReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import {
@@ -518,10 +520,15 @@ export class EngineClient {
     return fastGasSelectorWorkersReady(proof) ? proof : null;
   }
 
-  private async pilotWorkers(name: "fast-wake" | "fast-rho-tail" | "fast-gas-selector", opts?: EngineCallOptions) {
+  async fastGasSelectorV2Workers(opts?: EngineCallOptions): Promise<FastGasSelectorV2WorkerReadiness | null> {
+    const proof = await this.pilotWorkers("fast-gas-selector", opts, 2);
+    return fastGasSelectorV2WorkersReady(proof) ? proof : null;
+  }
+
+  private async pilotWorkers(name: "fast-wake" | "fast-rho-tail" | "fast-gas-selector", opts?: EngineCallOptions, version: 1 | 2 = 1) {
     if (!this.controlPlaneToken) return null;
     return this.json<unknown>(
-      `/capabilities/${name}-workers`, Math.min(opts?.timeoutMs ?? 5000, 5000), {
+      `/capabilities/${name}-workers${version === 2 ? "?version=2" : ""}`, Math.min(opts?.timeoutMs ?? 5000, 5000), {
         headers: {
           authorization: `Bearer ${this.controlPlaneToken}`,
           "cache-control": "no-store, no-cache",
@@ -552,7 +559,7 @@ export class EngineClient {
 
   async prepareFastGasSelectorSubmission(request: PolarRequest, opts?: EngineCallOptions) {
     const pinned = structuredClone(request);
-    if (!isFastGasSelectorRequestV1(pinned))
+    if (!isFastGasSelectorRequestV1(pinned) && !isFastGasSelectorRequestV2(pinned))
       throw new EngineError("Invalid FAST gas selector execution contract", undefined, "fast_gas_selector_version_mismatch");
     return this.preparePilotSubmission(pinned, "gas_selector", opts);
   }
@@ -565,13 +572,16 @@ export class EngineClient {
       timeoutMs: Math.min(opts?.timeoutMs ?? 5000, 5000),
     };
     const checkedAt = performance.now();
+    const gasV2 = pilot === "gas_selector" && pinned.solver?.fast_gas_selector_version === 2;
     const [health, inventory, workers] = await Promise.all([
       this.healthDetails(probe),
       this.capabilities(probe),
-      pilot === "gas_selector" ? this.fastGasSelectorWorkers(probe) :
+      gasV2 ? this.fastGasSelectorV2Workers(probe) : pilot === "gas_selector" ? this.fastGasSelectorWorkers(probe) :
         pilot === "rho_tail" ? this.fastRhoTailWorkers(probe) : this.fastWakeWorkers(probe),
     ]);
-    if (pilot === "gas_selector" && (!fastGasSelectorGatewayReady(health, inventory) || !fastGasSelectorWorkersReady(workers)))
+    if (gasV2 && (!fastGasSelectorV2GatewayReady(health, inventory) || !fastGasSelectorV2WorkersReady(workers)))
+      throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v2", undefined, "fast_gas_selector_version_mismatch");
+    if (pilot === "gas_selector" && !gasV2 && (!fastGasSelectorGatewayReady(health, inventory) || !fastGasSelectorWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v1", undefined, "fast_gas_selector_version_mismatch");
     if (pilot === "rho_tail" && (!fastRhoTailGatewayReady(health, inventory) || !fastRhoTailWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST rho tail v1", undefined, "fast_rho_tail_version_mismatch");

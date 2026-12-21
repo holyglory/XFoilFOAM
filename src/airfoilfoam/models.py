@@ -468,7 +468,7 @@ class SolverParams(BaseModel):
         description="Explicit cold FAST rhoSimpleFoam pilot. An iteration count alone never opts in.",
     )
     fast_gas_selector_version: Optional[int] = Field(
-        default=None, strict=True, ge=1, le=1, exclude_if=lambda value: value is None,
+        default=None, strict=True, ge=1, le=2, exclude_if=lambda value: value is None,
         description="Explicit closed-edge FAST gas mesh selection before one steady trajectory.",
     )
     urans_initialization_iterations: Optional[int] = Field(
@@ -1664,6 +1664,22 @@ class FastGasSelectorHoldGuard(FastRhoTailHoldGuard):
     selection_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class FastGasSelectorHoldGuardV2(FastGasSelectorHoldGuard):
+    """A signed selection binds both the original decision and the selected start."""
+
+    version: int = Field(ge=2, le=2)
+    trigger: Literal["none", "enthalpy", "stock_sonic"]
+    stock_decision_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    selected_gate_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def matching_decisions(self) -> "FastGasSelectorHoldGuardV2":
+        stock = self.selected == "stock"
+        if (self.trigger == "none") != stock or (self.stock_decision_sha256 == self.selected_gate_sha256) != stock:
+            raise ValueError("FAST gas selection does not match the two startup decisions")
+        return self
+
+
 class PolarPoint(BaseModel):
     solver_budget: Optional[CaseSolverBudget] = None
     solver_active_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False,
@@ -1746,7 +1762,7 @@ class PolarPoint(BaseModel):
     fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = Field(
         default=None, exclude_if=lambda value: value is None,
     )
-    fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuard] = Field(
+    fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuardV2 | FastGasSelectorHoldGuard] = Field(
         default=None, exclude_if=lambda value: value is None,
     )
     fidelity: Literal["rans", "urans_precalc", "urans_full"] = Field(

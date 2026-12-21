@@ -1,5 +1,10 @@
-import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { createHash, randomUUID } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import { wakeFixture } from "../../../apps/sweeper/test/fast-wake-capability-fixture";
+import { sourceAirModel } from "../../core/test/fixtures/source-air-model";
+import { EngineClient } from "../src/client";
+import { isFastGasSelectorRequestV1, isFastGasSelectorRequestV2 } from "../src/fast-rho-tail";
+import { assertFastPilotPoint, hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2 } from "../src/fast-wake-hold";
 import { OPENCFD_2606_ENGINE } from "../src/engine-identity";
 import {
   validateProgressiveExecutionScope,
@@ -50,6 +55,132 @@ function fixture() {
   };
   return { request, scope };
 }
+
+function selectorV2Fixture() {
+  const setup = wakeFixture();
+  const { request } = setup;
+  const { scope } = fixture();
+  request.airfoil.points = [[2,0],[1,0.1],[0,0],[1,-0.1],[2,0]];
+  request.flow_state = { temperature_k: 288.15, pressure_pa: 101325 };
+  request.fluid = { gas: sourceAirModel(), density: 1.225, kinematic_viscosity: 1.5e-5 };
+  request.speeds = [90];
+  for (const mesh of [request.mesh!, request.urans_mesh!, request.urans_precalc_mesh!])
+    mesh.mesher = "blockmesh-cgrid";
+  request.solver = { ...request.solver, fast_gas_selector_version: 2, n_iterations: 2300,
+    flow_solver_family: "rhoSimpleFoam", turbulent_prandtl: 0.85 };
+  request.resources!.case_solver_budget_seconds = 900;
+  scope.executionId = request.execution_id!;
+  scope.units = [{ ...scope.units[0], activeBudgetSeconds: 900 }];
+  scope.tokens = [scope.units[0].token];
+  return { ...setup, scope: validateProgressiveExecutionScope(request, scope) };
+}
+
+describe("explicit sharp gas selector v2", () => {
+  it("requires independent gateway, inventory and serving pool support, preserving v1 and one-shot dispatch", async () => {
+    const { request, health, inventory, workers, engine, pool } = selectorV2Fixture();
+    const client = new EngineClient("http://isolated.invalid", {controlPlaneToken: "fixture"});
+    let missing = "";
+    const posted: unknown[] = [];
+    const caps = (probe: string) => ({ fast_gas_selector_version: 1, fast_gas_projection_version: 1,
+      fast_gas_selector_v2_version: missing === probe ? undefined : 2 });
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/health")) return Response.json({...health, ...caps("health")});
+      if (url.endsWith("/capabilities")) return Response.json({...inventory, ...caps("inventory")});
+      if (url.includes("-workers")) {
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture");
+        expect(url).toBe("http://isolated.invalid/capabilities/fast-gas-selector-workers?version=2");
+        return Response.json({...workers, ...caps("workers")});
+      }
+      expect(url).toBe("http://isolated.invalid/polars");
+      posted.push(JSON.parse(String(init.body)));
+      return Response.json({state:"pending", requested_engine:engine, requested_execution_pool:pool});
+    });
+    try {
+      expect(isFastGasSelectorRequestV2(request)).toBe(true);
+      expect(isFastGasSelectorRequestV1(request)).toBe(false);
+      await expect(client.submitPolar(request)).rejects.toThrow("registered start authorization");
+      for (missing of ["health", "inventory", "workers"])
+        await expect(client.prepareFastGasSelectorSubmission(request)).rejects.toThrow("selector v2");
+      expect(posted).toEqual([]);
+      missing = "";
+      const original = structuredClone(request);
+      const send = await client.prepareFastGasSelectorSubmission(request);
+      request.solver!.fast_gas_selector_version = 1;
+      expect(isFastGasSelectorRequestV2(request)).toBe(false);
+      expect(isFastGasSelectorRequestV1(request)).toBe(true);
+      await send();
+      expect(send).toThrow("expired");
+      expect(posted).toEqual([original]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["none", "enthalpy", "stock_sonic"] as const)("requires every signed cold-start member for %s", trigger => {
+    const { request, scope } = selectorV2Fixture();
+    const replaced = trigger !== "none";
+    const files: {path:string; role:string; kind:string; sha256:string; byte_size:number}[] = [];
+    function file(name: string, role: string, data = name) {
+      const sha256 = createHash("sha256").update(data).digest("hex");
+      files.push({path:"a0/evidence/" + name, role, kind:role === "quality_evidence" ? "field_data" : role,
+        sha256, byte_size:Buffer.byteLength(data)});
+      return sha256;
+    }
+    function start(original: boolean, decision: string) {
+      const base = original ? "openfoam/fast_gas_selector/stock/" : "openfoam/";
+      file(base + "constant/numericalExecution.json", "dictionary");
+      for (const path of ["manifest.json", "logs/log.checkMesh"]) file(base + "mesh_evidence/" + path, "mesh_evidence");
+      for (const path of ["boundary", "owner", "neighbour", "faces", "points"]) file(base + "constant/polyMesh/" + path, "mesh");
+      const path = base + "pressure_initialization/" + (original ? "" : "c0p1_u90/") +
+        "attempt-" + (original ? "a" : "b").repeat(32) + "/";
+      const applied = original && trigger === "enthalpy" ? "free" : path + "U.applied";
+      for (const field of ["original/0/T", "original/0/p", "original/constant/thermophysicalProperties"])
+        file(path + field, "dictionary", field);
+      file(path + "U.freestream", "dictionary", "free");
+      file(path + "U.potential", "dictionary");
+      file(path + "U.applied", "dictionary", applied);
+      file(path + "log.potentialFoam", "log");
+      file(path + "pressure-initialization.json", "quality_evidence", path);
+      if (original) {
+        file(base + "0/U", "dictionary", applied);
+        file(base + "pressure-initialization.json", "quality_evidence", path);
+      }
+      return file(path + decision, "quality_evidence");
+    }
+    const selected = start(false, replaced ? "segmented-subsonic-v2.json" : "stock-subsonic-v2.json");
+    const original = replaced ? start(true, trigger === "enthalpy" ? "stock-enthalpy-refusal-v2.json" :
+      "stock-sonic-refusal-v2.json") : selected;
+    file("evidence_manifest.json", "manifest");
+    file("openfoam/postProcessing/forceCoeffs1/0/coefficient.dat", "force_coefficients");
+    const window = {start_iteration:61, end_iteration:260, sample_count:200};
+    const channel = (mean:number) => ({mean, min_value:mean, max_value:mean, peak_to_peak:0, relative_spread:0});
+    const guard = {version:2, ...window, selected:replaced ? "segmented" : "stock", trigger,
+      selection_sha256:file("openfoam/fast_gas_selector/selection.json","quality_evidence"),
+      stock_decision_sha256:original, selected_gate_sha256:selected,
+      log_sha256:file("openfoam/logs/c0p1_u90/log.a0","log"),
+      coefficient_sha256:file("openfoam/postProcessing/forceCoeffs1/60/coefficient.dat","force_coefficients"),
+      k_bound_iterations:0, omega_bound_iterations:0, pressure_limited_iterations:0};
+    const point = {aoa_deg:0, case_slug:"c0p1_u90", method_key:"openfoam.rans", fidelity:"rans", unsteady:false,
+      iterations:260, first_order_fallback:false, converged:true, failure_disposition:"none", cl:0.4, cd:0.01, cm:0,
+      rans_hold_certificate:{...window, reducer_version:"rans-hold-v1", required_sample_count:200,
+        relative_tolerance:0.0025, absolute_floor:0.001, certified:true, cl:channel(0.4), cd:channel(0.01), cm:channel(0)},
+      solver_active_seconds:125, solver_budget:{version:1,scope:"physical_case_v1",limit_seconds:900,exhausted:false},
+      fast_gas_selector_hold_guard:guard, evidence_artifacts:files};
+    expect(hasFastGasSelectorHoldProofV2(point)).toBe(true);
+    expect(hasFastGasSelectorHoldProof(point)).toBe(false);
+    expect(() => assertFastPilotPoint(request,scope,point,3)).not.toThrow();
+    for (const entry of files) {
+      expect(hasFastGasSelectorHoldProofV2({...point,evidence_artifacts:files.filter(f => f !== entry)}), entry.path).toBe(false);
+      expect(hasFastGasSelectorHoldProofV2({...point,evidence_artifacts:[...files,entry]})).toBe(false);
+    }
+    for (const change of [{version:1}, {trigger:trigger === "enthalpy" ? "stock_sonic" : "enthalpy"},
+      {stock_decision_sha256:"f".repeat(64)}, {selected_gate_sha256:"e".repeat(64)}, {omega_bound_iterations:1}])
+      expect(hasFastGasSelectorHoldProofV2({...point,fast_gas_selector_hold_guard:{...guard,...change}})).toBe(false);
+    expect(hasFastGasSelectorHoldProofV2({...point,solver_active_seconds:900})).toBe(false);
+    request.solver!.fast_gas_selector_version = 1;
+    expect(() => assertFastPilotPoint(request,scope,point,3)).toThrow("selection evidence");
+  });
+});
 
 describe("shared progressive execution ownership", () => {
   it("retains distinct case budgets and returns scope independent of mutable input", () => {
