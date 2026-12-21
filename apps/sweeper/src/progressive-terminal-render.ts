@@ -8,12 +8,14 @@ import {
   storedProgressivePointReceipt,
   validateProgressiveRemoteReport,
   validateProgressiveRemoteReportOrder,
+  verifyProgressiveRemoteExecution,
   type DB,
   type ProgressiveRemoteExecutionEnvelope,
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
 import {
   failedContinuationCustodyUnchanged,
+  isIntermediateRenderHeartbeat,
   isProgressiveFailedContinuationSource,
   progressiveFailedReceiptHashExtras,
   progressiveFailedContinuationCase,
@@ -37,7 +39,7 @@ const maxHeaders = 128;
 const maxOriginals = 64;
 type Receipt = ReturnType<typeof storedProgressivePointReceipt>;
 type OriginalReport = { original: unknown; version: string; body: string | null };
-type LocalFailedReceiptProof = ProgressiveFailedReceiptProof & { cellVersion: string };
+type LocalFailedReceiptProof = ProgressiveFailedReceiptProof & { cellVersion: string; releasedOwnerVersion?: string };
 type OrdinaryReceiptOwner = {
   jobVersion: string;
   promiseVersion: string;
@@ -188,6 +190,46 @@ function isRenderSource(source: ReturnType<typeof progressiveReportedPointSource
     (point.evidence_artifacts === undefined || (Array.isArray(point.evidence_artifacts) && !point.evidence_artifacts.length)) &&
     [point.images, point.mean_images, point.video].every(media =>
       media == null || (record(media) && !Object.keys(media).length));
+}
+
+// ingest.ts appends this exact local annotation outside the signed payload
+// when ensureIngestCell finds another owner. Never infer ownership from text.
+const releasedWarning = "released-cell failure quarantined: cell was failed under another job at ingest; canonical row not changed";
+const releasedOwnerVersion = sql`concat_ws('/',other.id,other.xmin,other.ctid,prior.xmin,prior.ctid)`;
+
+async function pinReleasedRenderOwner(
+  db: DB,
+  envelope: ProgressiveRemoteExecutionEnvelope,
+  attempt: typeof resultAttempts.$inferSelect,
+  proof: LocalFailedReceiptProof,
+) {
+  const { scope } = envelope;
+  const unit = scope.units.find(item => item.token === proof.attemptToken);
+  if (!unit || scope.stage !== 2 || scope.continuation || envelope.request.continue_from ||
+    attempt.methodKey !== "openfoam.rans" || attempt.stalled !== true) return null;
+  const [owner] = await db.execute(sql`SELECT other.id,other.request_payload->>'syncPromiseId' AS promise,
+      other.request_payload->'remoteProgressiveExecution' AS assignment,prior.assignment_signature,
+      ${releasedOwnerVersion} AS version
+    FROM results cell JOIN sim_jobs other ON other.id=cell.sim_job_id
+    JOIN progressive_worker_submission_intents prior ON prior.sim_job_id=other.id
+    WHERE cell.id=${attempt.resultId}::uuid AND cell.xmin::text||'/'||cell.ctid::text=${proof.cellVersion}
+      AND cell.status='failed' AND cell.source='queued' AND cell.regime='rans'
+      AND cell.converged IS FALSE AND cell.unsteady IS FALSE AND cell.bc_id=${attempt.bcId}::uuid
+      AND other.id<>${scope.executionId}::uuid AND other.engine_job_id=other.id::text
+      AND cell.engine_job_id=other.engine_job_id AND other.status='cancelled' AND other.engine_state='failed'
+      AND other."ingestedAt" IS NOT NULL AND other.airfoil_id=cell.airfoil_id
+      AND other.simulation_preset_revision_id=cell.simulation_preset_revision_id AND other.bc_ids ? cell.bc_id::text
+      AND other.request_payload->'engineRequest'=other.request_payload#>'{remoteProgressiveExecution,request}'`);
+  if (!owner || typeof owner.version !== "string" || owner.promise === envelope.promiseId) return null;
+  const previous = verifyProgressiveRemoteExecution(owner.assignment, {
+    executionId: String(owner.id), solverId: envelope.solverId, promiseId: String(owner.promise),
+    contentSignature: String(owner.assignment_signature),
+  }).scope;
+  if (previous.epochId !== scope.epochId || previous.generationId !== scope.generationId ||
+    previous.stage !== scope.stage || previous.targetId !== scope.targetId || previous.recipeId !== scope.recipeId ||
+    !previous.units.some(item => item.unitId === unit.unitId && item.alpha === unit.alpha && item.token !== unit.token))
+    return null;
+  return owner.version;
 }
 
 function localOrdinaryReceiptProof(
@@ -421,6 +463,9 @@ export async function readTerminalRenderReceipts(
     if (occurrences !== sources.length || sources.length !== associations.length || sources.length > maxPositions ||
       (sources.length > 0 && header.staged_version == null) ||
       (report.result === null && (associations.length || header.staged_version != null || header.result_payload_hash != null))) return null;
+    if (known.size && report.result === null &&
+      !isIntermediateRenderHeartbeat(report, previous, known.size, terminal.sequence)) return null;
+    if (report.result && [...known].some(point => !sources.some(source => source.contentSignature === point))) return null;
     const present = new Set<string>();
     for (const source of sources) {
       const point = source.contentSignature;
@@ -439,7 +484,20 @@ export async function readTerminalRenderReceipts(
           const projection = progressiveRemotePointProjection({ ...source, envelope, report });
           if (projection.regime !== "rans" || projection.status !== "failed" || projection.converged !== false) return null;
           if (continuation && !isProgressiveFailedContinuationSource({ ...source, envelope, report }, projection)) return null;
-          assertProgressivePointMatchesAttempt(attempt, projection, payloadHashes.get(attempt.id));
+          // Reconstruct only the worker column for an ordinary failed render.
+          // The complete signed payload and all other fields still compare exactly.
+          const warnings = projection.qualityWarnings;
+          if (!continuation && warnings?.length && attempt.qualityWarnings?.length === warnings.length + 1 &&
+            attempt.qualityWarnings.at(-1) === releasedWarning) {
+            const proof = pins.find(pin => pin.point === point)?.proof;
+            if (!proof || warnings.some(warning => warning.startsWith("released-cell failure quarantined")) ||
+              analysisContentHash(warnings) !== analysisContentHash(source.point.quality_warnings ?? null)) return null;
+            const owner = proof.releasedOwnerVersion ?? await pinReleasedRenderOwner(db, envelope, attempt, proof);
+            if (!owner) return null;
+            proof.releasedOwnerVersion = owner;
+            assertProgressivePointMatchesAttempt(attempt, { ...projection, qualityWarnings: [...warnings, releasedWarning] },
+              payloadHashes.get(attempt.id));
+          } else assertProgressivePointMatchesAttempt(attempt, projection, payloadHashes.get(attempt.id));
         } catch { return null; }
       } else if (!diagnostics.pins.some(pin => pin.point === point && pin.attempt === attempt.id &&
         pin.reports.some(report => report.sequence === sequence && report.signature === value.contentSignature))) return null;
@@ -531,6 +589,9 @@ export function provenTerminalRenderReceipt(verified: TerminalRenderReceipts | n
             unit(token uuid,alpha double precision)
           WHERE cell.id=a.result_id
             AND cell.xmin::text||'/'||cell.ctid::text=proof.proof->>'cellVersion'
+            AND (NOT (proof.proof ? 'releasedOwnerVersion') OR EXISTS(
+              SELECT FROM sim_jobs other JOIN progressive_worker_submission_intents prior ON prior.sim_job_id=other.id
+              WHERE other.id=cell.sim_job_id AND ${releasedOwnerVersion}=proof.proof->>'releasedOwnerVersion'))
             AND cell.airfoil_id=a.airfoil_id AND cell.simulation_preset_revision_id=a.simulation_preset_revision_id
             AND cell.aoa_deg=a.aoa_deg
             AND unit.token=(proof.proof->>'attemptToken')::uuid AND unit.alpha=a.aoa_deg
