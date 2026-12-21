@@ -6355,6 +6355,77 @@ def _worker_retirement_vtk_fixture(solver, encoding="ascii", fault=None, time_fo
     return members
 
 
+def _retirement_pressure_start(case, variant, fault):
+    """Use the native projection writer and gate encoders with the isolated potentialFoam fixture."""
+    from test_potential_initialization import fixture
+    from test_rans_hold_continuation import reviewed_rho_air
+    from airfoilfoam.openfoam import fast_gas_selector as gas
+    from airfoilfoam.openfoam.potential_initialization import initialize_compressible_velocity
+
+    case.mkdir(parents=True)
+    runner, patches = fixture(case)
+    runner.flow_execution.gas, runner.flow_execution.state = reviewed_rho_air()
+    _write(case / "0/U", b"internalField uniform (166 0 0);")
+    for name in ("controlDict", "fvSchemes", "fvSolution"):
+        _write(case / "system" / name, name.encode())
+    result = initialize_compressible_velocity(case, runner, patches, "potentialFoam -initialiseUBCs")
+    spec = CaseSpec(chord=0.05, speed=166, aoa_deg=0)
+    projection, free, peak = gas._projection(case, runner.flow_execution, spec, 2, result)
+    gate = gas._projection_gate(runner.flow_execution, free, peak)
+    assert gate["subsonic"]
+    directory = case / "pressure_initialization" / projection["attempt_directory"]
+    if fault == "wrong-source":
+        projection["attempt_directory"] = "attempt-" + "0" * 32
+    if fault == "wrong-witness":
+        init = json.loads((case / "pressure-initialization.json").read_bytes())
+        init["attempt_directory"] = "attempt-" + "0" * 32
+        for root in (case, directory):
+            _write_json(root / "pressure-initialization.json", init)
+        projection["receipt_sha256"] = hashlib.sha256((case / "pressure-initialization.json").read_bytes()).hexdigest()
+    family, version = variant.split("-")
+    guard = dict(version=int(version), start_iteration=1, end_iteration=200, sample_count=200,
+                 k_bound_iterations=0, omega_bound_iterations=0, pressure_limited_iterations=0,
+                 log_sha256="1" * 64, coefficient_sha256="2" * 64)
+    if family == "tail" or version == "1":
+        name = gas._TAIL_PASS if family == "tail" else gas._STOCK_PASS
+        data = gas._gate_receipt(projection, gate)
+    else:
+        name, _, data = gas._decision_v2(projection, gate, replacement=family == "segmented")
+    selector_members = {}
+    if family == "tail":
+        if version == "2":
+            guard.update(mesh_manifest_sha256="3" * 64, final_u_sha256="4" * 64, final_t_sha256="5" * 64,
+                         final_p_sha256="6" * 64, max_local_mach=0.6, sonic_cells=0)
+        point = {"fast_rho_tail_hold_guard": guard}
+    else:
+        document = gas._encode(dict(version=int(version), selected=family, starts=[dict(projection=projection)]))
+        selector_members[gas._SELECTION] = document
+        guard.update(selected=family, selection_sha256=hashlib.sha256(document).hexdigest())
+        if version == "2":
+            digest = hashlib.sha256(data).hexdigest()
+            guard.update(trigger="none", selected_gate_sha256=digest, stock_decision_sha256=digest)
+            if family == "segmented":
+                previous = "attempt-" + "7" * 32
+                previous_gate = gas._projection_gate(runner.flow_execution, free, 400**2)
+                refusal, trigger, raw = gas._decision_v2({**projection, "attempt_directory": previous},
+                                                       previous_gate, replacement=False)
+                assert trigger == "stock_sonic"
+                guard.update(trigger=trigger, stock_decision_sha256=hashlib.sha256(raw).hexdigest())
+                if fault != "missing-stock":
+                    selector_members[f"openfoam/fast_gas_selector/stock/pressure_initialization/{previous}/{refusal}"] = raw
+        point = {"fast_gas_selector_hold_guard": guard}
+    if fault == "unknown":
+        name = "rho-tail-subsonic-v2.json"
+    if fault == "refused":
+        name = gas._TAIL_REFUSAL
+    if fault == "duplicate-key":
+        data = b'{"version":1,' + data[1:]
+    path = _write(directory / name, data)
+    if fault == "two-decisions":
+        _write(directory / gas._STOCK_PASS, data)
+    return path, point, selector_members
+
+
 @pytest.fixture
 def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     """The native stdin/controller boundary with eight real, fully restored archives.
@@ -6382,10 +6453,12 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     legacy_count = options.get("legacyAccepted") if isinstance(options, dict) else None
     partial_count = options.get("cancelledPartial") if isinstance(options, dict) else None
     material_diagnostic_count = options.get("materialDiagnostics", 0) if isinstance(options, dict) else 0
+    pressure = options.get("pressure") if isinstance(options, dict) else None
+    pressure_fault = options.get("pressureFault") if pressure else None
     cancelled_partial = isinstance(partial_count, int) and partial_count > 0
     empty = options == "failed-no-media"
     legacy_rans = options == "closed-stripped-rans"
-    rans = marched or options == "accepted-rans" or legacy_rans or bool(legacy_count) or (
+    rans = marched or bool(pressure) or options == "accepted-rans" or legacy_rans or bool(legacy_count) or (
         isinstance(options, dict) and options.get("acceptedRans", False))
     job = "8810be0c-7dae-4539-9024-a738a4950e7b"
     root = tmp_path / "jobs" / job
@@ -6427,12 +6500,14 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                     "recorded_at": "2026-01-01", "request_sha256": "1" * 64})
     _write_json(root / "request.json", {"execution_id": job})
     state = "cancelled" if cancelled_partial else ("failed" if empty else "completed")
-    case_count = partial_count or legacy_count or material_diagnostic_count or 8
+    case_count = 1 if pressure else partial_count or legacy_count or material_diagnostic_count or 8
     total_cases = 5 if cancelled_partial else case_count
     _write_json(root / "status.json", {"job_id": job, "state": state, "phase": state,
                 "completed_cases": case_count, "total_cases": total_cases, "active_pids": [], "cpu_tokens_held": 0,
                 "cpu_tokens_waiting": 0, "active_solver": None, "active_case_slug": None})
     mesh_dir = root / "cases/c0p05_u166/constant/polyMesh"
+    if pressure:
+        decision, pressure_point, selector_members = _retirement_pressure_start(mesh_dir.parents[1], pressure, pressure_fault)
     if marched:
         shared = root / "meshes/c0p05" / ("recipe-" + "7" * 64) / "constant/polyMesh"
         shared.mkdir(parents=True)
@@ -6448,6 +6523,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
               "pressure", "pressure_coefficient", "velocity_magnitude")
     for index, angle in enumerate(range(-5, -5 + case_count)):
+        if pressure:
+            angle = 0
         if index == 7 and isinstance(options, dict) and "angle" in options:
             angle = options["angle"]
         case = root / "cases/c0p05_u166"
@@ -6477,6 +6554,21 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         members = {} if marched else {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
         for name, raw in members.items():
             _write(solver / Path(name).relative_to("time_directories"), raw)
+        pressure_roles = {}
+        if pressure:
+            slug = "other" if pressure_fault == "wrong-case" else case.name
+            for path in (case / "pressure_initialization").rglob("*"):
+                if path.is_file() and not (pressure_fault == "partial" and path.name == "U.freestream"):
+                    name = f"openfoam/pressure_initialization/{slug}/{path.relative_to(case / 'pressure_initialization')}"
+                    members[name] = path.read_bytes()
+                    pressure_roles[name] = pipeline._initialization_evidence_role(path)
+                    if path == decision and pressure_fault == "role":
+                        pressure_roles[name] = "dictionary"
+            witness = f"openfoam/logs/{case.name}/pressure-initialization.json"
+            members[witness] = (case / "pressure-initialization.json").read_bytes()
+            pressure_roles[witness] = "quality_evidence"
+            members.update(selector_members)
+            pressure_roles.update(dict.fromkeys(selector_members, "quality_evidence"))
         if material_diagnostic_count:
             diagnostic_log = f"material-domain diagnostic {index}\n".encode()
             diagnostic_log_sha = sha(diagnostic_log)
@@ -6537,7 +6629,9 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
             members.update(_worker_retirement_vtk_fixture(solver, options.get("vtkEncoding", "ascii"), vtk_fault,
                 options.get("vtkTime", "16g"), options.get("vtkTimeType", "Float32"), options.get("vtkSeries"),
                 options.get("vtkOrder"), options.get("vtkNeighbour")))
+        excluded_start = pressure_fault == "excluded"
         manifest_path = _write_json(folder / "evidence_manifest.json", {"casePath": str(case), "postPath": str(solver),
+            **({"bundleExcludes": ["openfoam"]} if excluded_start else {}),
             "aoaDeg": float(angle), "methodKey": "openfoam.rans" if rans else "openfoam.urans", "unsteady": False if rans else not success,
             **({"windowStart": None, "windowEnd": None, "bundleExcludes": ["frames"]} if marched else
                {"windowStart": 0.04 if options.get("vtkTime") in {"12g", "17g"} else 1.5 if options.get("vtkTime") == "15g" else 600.1061888607696,
@@ -6546,12 +6640,15 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                if vtk and index == 3 else {}),
             "media": {"instantaneous": images}, "files": [
                 {"path": name, "sha256": sha(raw), "byteSize": len(raw),
-                 **({"role": ("vtk_window" if name.startswith("VTK/") else "mesh" if "polyMesh" in name else
+                 **({"role": pressure_roles[name]} if name in pressure_roles else
+                    {"role": ("vtk_window" if name.startswith("VTK/") else "mesh" if "polyMesh" in name else
                               "log" if name.startswith("openfoam/logs/") else "dictionary" if name.startswith("openfoam/system/")
                               else "time_directory")}
                     if marched or vtk and index == 3 and vtk_fault != "missing-roles" else {})}
                 for name, raw in sorted(members.items())]})
         manifest_raw = manifest_path.read_bytes()
+        if excluded_start:
+            members = {name: raw for name, raw in members.items() if not name.startswith("openfoam/")}
         source = tmp_path / "canonical-payloads" / str(index)
         _write(source / "evidence_manifest.json", manifest_raw)
         for name, raw in members.items():
@@ -6590,11 +6687,18 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                       "sha256": sha(manifest_raw), "byte_size": len(manifest_raw)},
                      {"kind": "engine_bundle", "path": f"a{index}/evidence/engine_evidence.tar.zst",
                       "sha256": record.stored_sha256, "byte_size": record.stored_size}]
+        if pressure and not excluded_start:
+            for name, role in pressure_roles.items():
+                artifacts.append({"kind": pipeline._artifact_kind_for_role(role), "role": role,
+                                  "path": f"a0/evidence/{name}", "sha256": sha(members[name]),
+                                  "byte_size": len(members[name])})
         proof["catalogSha256"] = sha("\n".join(sorted(f"{a['kind']}\tjobs/{job}/cases/{case.name}/{a['path']}\t{a['byte_size']}\t{a['sha256']}"
                                                       for a in artifacts)).encode())
         attempts.append({"case_slug": case.name, "aoa_deg": float(angle), "method_key": "openfoam.rans" if rans else "openfoam.urans",
                          "unsteady": False if rans else not success, "converged": success, "error": None if success else "retained failed attempt",
                          "images": images, "mean_images": {}, "video": {}, "evidence_artifacts": artifacts})
+        if pressure:
+            attempts[-1].update(pressure_point)
         if legacy_count:
             attempts[-1].update(cl=0.43, cd=0.018, cm=-0.03)
         restored = restore_archive(root, {"archive": archive, "manifest": proof, "captureRansTime": marched},
@@ -6631,7 +6735,9 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         from airfoilfoam.models import PolarPoint
         for attempt in attempts:
             for artifact in attempt["evidence_artifacts"]:
-                artifact["mime_type"] = "application/json" if artifact["kind"] == "manifest" else "application/zstd"
+                artifact["mime_type"] = ("application/json" if artifact["kind"] == "manifest" else
+                                         pipeline._evidence_mime(Path(artifact["path"])) if pressure and artifact.get("role")
+                                         else "application/zstd")
         attempts = [PolarPoint.model_validate(attempt).model_dump(mode="json") for attempt in attempts]
     polar_attempts = attempts
     if legacy_count:
@@ -7575,6 +7681,8 @@ print(json.dumps(dict(receipt=result, entries=count, elapsed=elapsed, cpu=used, 
 
 
 @pytest.mark.parametrize("worker_retirement_job", [None, "failed-no-media", "accepted-rans",
+    *(pytest.param({"pressure": variant}, id=variant)
+      for variant in ("tail-1", "tail-2", "stock-1", "stock-2", "segmented-2")),
     pytest.param({"marchedRans": True, "encoding": "binary-split"}, id="marched-rans"),
     pytest.param({"angle": 0.125, "wireAngle": "0.125"}, id="fractional-angle"),
     pytest.param({"angle": 1e-6, "wireAngle": "0.000001"}, id="decimal-angle"),
@@ -7597,8 +7705,18 @@ def test_worker_retirement_stdin_rechecks_all_archives_and_originals(worker_reti
     assert _retention_snapshot(state.fence) == fence and state.other.read_bytes() == b"another execution"
     assert all(path.is_file() for path in state.archive_paths)
     assert state.call({**applied, "action": "recover"})["result"] == result
+    if "cases/c0p05_u166/pressure_initialization" in before:
+        assert len(state.originals) == 8 and len(state.archive_paths) == 1
+        destination = state.volume / "independent-readback"
+        extract_verified_evidence_archive(state.archive_paths[0], destination, compression="zstd",
+            expected_manifest=before["cases/c0p05_u166/a0/evidence/evidence_manifest.json"][1])
+        tree = destination / "openfoam/pressure_initialization/c0p05_u166"
+        prefix = "cases/c0p05_u166/pressure_initialization/"
+        expected = {name.removeprefix(prefix): raw for name, (kind, raw) in before.items()
+                    if name.startswith(prefix) and kind == "file"}
+        assert len(expected) == 14
+        assert {p.relative_to(tree).as_posix(): p.read_bytes() for p in tree.rglob("*") if p.is_file()} == expected
     if "ransTimes" in state.packet:
-        from airfoilfoam.evidence_store import extract_verified_evidence_archive
         # Re-read the canonical bytes even after removal of every live file.
         for index, (proof, path) in enumerate(zip(state.packet["manifests"], state.archive_paths, strict=True)):
             destination = state.volume / "independent-readback" / str(index)
@@ -7607,6 +7725,77 @@ def test_worker_retirement_stdin_rechecks_all_archives_and_originals(worker_reti
                 expected_manifest=before[proof["directory"] + "/evidence_manifest.json"][1])
             assert (destination / name).read_bytes() == base64.b64decode(state.packet["ransTimes"][proof["brokeredUploadId"]])
             assert len(list((destination / "VTK").glob("*/internal.vtu"))) == index + 1
+
+
+@pytest.mark.parametrize("worker_retirement_job", [
+    pytest.param({"pressure": "tail-1", "pressureFault": fault}, id=fault)
+    for fault in ("unknown", "refused", "role", "wrong-case", "wrong-source", "wrong-witness", "two-decisions", "duplicate-key",
+                  "excluded", "partial")
+] + [{"pressure": "segmented-2", "pressureFault": "missing-stock"}], indirect=True)
+def test_worker_retirement_refuses_unowned_pressure_archive(worker_retirement_job):
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    assert "refused" in state.call()
+    assert _retention_snapshot(state.root) == before
+    assert not (state.fence / ".retirement-intent").exists()
+
+
+@pytest.mark.parametrize("worker_retirement_job", [{"pressure": "tail-1"}], indirect=True)
+def test_worker_retirement_pins_exact_pressure_start_before_detach(worker_retirement_job):
+    state = worker_retirement_job
+    case = state.root / "cases/c0p05_u166"
+    decision, = (case / "pressure_initialization").glob("*/rho-tail-subsonic-v1.json")
+    receipt = decision.parent / "pressure-initialization.json"
+    preview = state.call()
+    assert "result" in preview, preview
+
+    def held():
+        before = _retention_snapshot(state.root)
+        assert "refused" in state.call()
+        assert "refused" in state.call({**state.packet, **preview["result"], "action": "apply"})
+        assert _retention_snapshot(state.root) == before
+        assert not (state.fence / ".retirement-intent").exists() and not (state.fence / ".retiring").exists()
+
+    for path in (decision, receipt, case / receipt.name, decision.parent / "log.potentialFoam",
+                 decision.parent / "original/0/T", decision.parent / "system/fvSchemes"):
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        held()
+        path.unlink()
+        held()
+        path.write_bytes(raw)
+    outside = _write(state.volume / "same-bytes", decision.read_bytes())
+    decision.unlink()
+    for link in (decision.symlink_to, decision.hardlink_to):
+        link(outside)
+        held()
+        decision.unlink()
+    decision.write_bytes(outside.read_bytes())
+    for extra in (case / decision.name, decision.parent / "U", decision.parent / "system" / "p"):
+        _write(extra, decision.read_bytes())
+        held()
+        extra.unlink()
+    result_path = state.root / "result.json"
+    raw = result_path.read_bytes()
+    for fault in ("duplicate", "role", "source"):
+        result = json.loads(raw)
+        for rows in result["polars"][0]["points"], result["polars"][0]["attempts"]:
+            artifacts = rows[0]["evidence_artifacts"]
+            record, = (a for a in artifacts if a["path"].endswith("/" + decision.name))
+            if fault == "duplicate":
+                artifacts.append(record)
+            elif fault == "role":
+                record["role"] = "log"
+            else:
+                del rows[0]["fast_rho_tail_hold_guard"]
+        _write_json(result_path, result)
+        held()
+        if fault == "source":
+            decision.unlink()
+            held()
+            decision.write_bytes(outside.read_bytes())
+    result_path.write_bytes(raw)
+    assert state.call()["result"]["status"] == "planned"
 
 
 @pytest.mark.parametrize("worker_retirement_job", [
