@@ -121,7 +121,7 @@ def _values(directory, outcome, end, field, units):
     return values * outcome.n_cells if uniform else values
 
 
-def final_mach(directory, outcome, end, gas, mesh_manifest_sha256):
+def final_mach(directory, outcome, end, gas, mesh_manifest_sha256, *, compact=False):
     """Return max Mach and sonic cell count only after all cells are authenticated."""
     _require(type(end) is int and end == outcome.iterations > 0, "final_iteration")
     _mesh(directory, outcome, mesh_manifest_sha256)
@@ -132,6 +132,11 @@ def final_mach(directory, outcome, end, gas, mesh_manifest_sha256):
     _require(min(pressure) > 0, "nonphysical_p")
     if min(temperature) < gas.nasa7.minimum_temperature_k or max(temperature) > gas.nasa7.maximum_temperature_k:
         raise MaterialDomainError("Final FAST gas temperature outside the NASA7 domain")
+    if compact:
+        # Match the frozen compact comparison. Even a silent limit at the
+        # last write or a temperature outside the studied branch is ineligible.
+        _require(10132.5 < min(pressure) <= max(pressure) < 202650
+                 and max(temperature) <= gas.nasa7.common_temperature_k, "compact_final_domain")
     peak, sonic = 0.0, 0
     for velocity, kelvin in zip(speed, temperature, strict=True):
         # gamma_at uses this cell's Cp(T)/(Cp(T) - R) and the correct NASA7 branch.

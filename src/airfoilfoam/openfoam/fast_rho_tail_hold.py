@@ -13,7 +13,10 @@ import signal
 from typing import NoReturn
 
 from ..material_warning import MATERIAL_DOMAIN_WARNING
-from ..models import FailureDisposition, FastGasSelectorHoldGuard, FastGasSelectorHoldGuardV2, FastRhoTailHoldGuard
+from ..models import (
+    FailureDisposition, FastGasSelectorHoldGuard, FastGasSelectorHoldGuardV2,
+    FastRhoTailHoldGuard, FastRhoTailHoldGuardV2,
+)
 from .fast_gas_fields import final_mach
 from .fast_rho_pressure import FirstPressureSteps, PressureEvent
 from .runner import HardSolverError, InfrastructureError, MaterialDomainError, RunResult
@@ -230,9 +233,51 @@ def _prove(directory, outcome, stdout, coefficient):
     ), None
 
 
-def guard_fast_rho_tail_hold(directory: Path, outcome, stdout: str | None, coefficient: Path | None) -> None:
+def compact_hold_proof(directory, outcome, proof, mesh_pin, peak):
+    """Bind the final cell calculation to the exact validated members of this attempt."""
+    from ..capabilities import FAST_RHO_COMPACT_CACHE, FAST_RHO_COMPACT_MESHER
+    from ..fast_rho_tail_admission import rho_tail_stamp
+    from ..meshing.fast_wake import verify_rho_compact_boundary
+    from .fast_gas_fields import _member as archived
+
+    stamp = json.loads(archived(directory, outcome, "constant/numericalExecution.json",
+                                "openfoam/constant/numericalExecution.json", "dictionary"))
+    _require(stamp.get("fast_rho_tail") == rho_tail_stamp(2) and "fast_gas_selector" not in stamp
+             and stamp["solver_family"] == "rhoSimpleFoam" and stamp["physical_time_history"] is False
+             and stamp["compressible_startup"] == "potential"
+             and stamp["compressible_farfield_boundary"] == "static_freestream", "compact_stamp")
+    manifest = json.loads(archived(directory, outcome, "mesh-evidence/manifest.json",
+                                   "openfoam/mesh_evidence/manifest.json", "mesh_evidence"))
+    _require(manifest["actualMesh"]["mesher"] == {"name": FAST_RHO_COMPACT_MESHER,
+                                                  "cacheVersion": FAST_RHO_COMPACT_CACHE}
+             and manifest["actualMesh"]["params"]["target_y_plus"] == 40
+             and len(manifest["attempts"]) == 1 and manifest["source"]["cacheHit"] is False
+             and outcome.spec.speed == 90, "compact_grid")
+    verify_rho_compact_boundary(directory, outcome.n_cells)
+    for record in manifest["artifacts"].values():
+        if record:
+            path = record["path"]
+            data = archived(directory, outcome, "mesh-evidence/" + path,
+                            "openfoam/mesh_evidence/" + path, "mesh_evidence")
+            _require(hashlib.sha256(data).hexdigest() == record["sha256"], "compact_mesh_member")
+    export = f"VTK/{directory.name}_{proof.end_iteration}/internal.vtu"
+    _require([a.path for a in outcome.evidence_artifacts if a.kind == "vtk_window"
+              and a.path.endswith("/internal.vtu")] == ["a0/evidence/" + export]
+             and archived(directory, outcome, export, export, "vtk_window"), "compact_export")
+    # final_mach already authenticated every byte, role, count and dimension.
+    hashes = {}
+    for field in ("U", "T", "p"):
+        path = f"a0/evidence/time_directories/{proof.end_iteration}/{field}"
+        member, = [a for a in outcome.evidence_artifacts if a.path == path]
+        hashes[f"final_{field.lower()}_sha256"] = member.sha256
+    return FastRhoTailHoldGuardV2(**dict(proof.model_dump(), version=2), mesh_manifest_sha256=mesh_pin,
+                                  max_local_mach=peak, sonic_cells=0, **hashes)
+
+
+def guard_fast_rho_tail_hold(directory: Path, outcome, stdout: str | None, coefficient: Path | None,
+                             *, version: int = 1) -> None:
     """Gate the admitted cold rho march after archive and before either callback."""
-    _guard(directory, outcome, stdout, coefficient, selector=False)
+    _guard(directory, outcome, stdout, coefficient, selector=False, tail_version=version)
 
 
 def guard_fast_gas_selector_hold(directory: Path, outcome, stdout: str | None, coefficient: Path | None) -> None:
@@ -274,7 +319,7 @@ def reject_startup_pressure(directory: Path, outcome, result: RunResult, event: 
     raise HardSolverError(f"pressure_limited at {event.diagnostic()}, exit={result.returncode}")
 
 
-def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
+def _guard(directory, outcome, stdout, coefficient, *, selector: bool, tail_version=1):
     disposition = FailureDisposition.hard_solver
     if _material_failure(directory, stdout):
         disposition = FailureDisposition.material_domain
@@ -309,14 +354,18 @@ def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
                     _require(outcome.fast_gas_selector_hold_guard is None and outcome.gas_selection is None,
                              "competing_pilot")
                     verify_rho_tail_projection(directory, outcome)
+                    _require(outcome.rho_tail_projection.version == tail_version, "tail_version")
                     gas = outcome.rho_tail_projection.context.gas
                     mesh_pin = outcome.rho_tail_projection.mesh_manifest_sha256
-                peak, sonic = final_mach(directory, outcome, proof.end_iteration, gas, mesh_pin)
+                peak, sonic = final_mach(directory, outcome, proof.end_iteration, gas, mesh_pin,
+                                         compact=tail_version == 2)
                 if sonic:
                     reason = f"final_local_mach maximum={peak:.12g} sonic_cells={sonic}"
                 else:
                     if selector:
                         outcome.fast_gas_selector_hold_guard = proof
+                    elif tail_version == 2:
+                        outcome.fast_rho_tail_hold_guard = compact_hold_proof(directory, outcome, proof, mesh_pin, peak)
                     else:
                         outcome.fast_rho_tail_hold_guard = proof
                     return
@@ -344,5 +393,6 @@ def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
 
 def _warn_rejection(outcome, selector: bool, reason: str) -> None:
     pilot = "gas selector" if selector else "rho tail"
-    version = outcome.gas_selection.request.solver.fast_gas_selector_version if selector and outcome.gas_selection else 1
+    version = (outcome.gas_selection.request.solver.fast_gas_selector_version if selector and outcome.gas_selection
+               else getattr(outcome.rho_tail_projection, "version", 1))
     outcome.quality_warnings.append(f"FAST {pilot} guard v{version} rejected: {reason}")

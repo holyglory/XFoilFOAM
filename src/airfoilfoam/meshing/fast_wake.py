@@ -12,7 +12,7 @@ import math
 import re
 from pathlib import Path
 
-from ..capabilities import FAST_WAKE_MESHER
+from ..capabilities import FAST_RHO_COMPACT_CACHE, FAST_RHO_COMPACT_MESHER, FAST_WAKE_MESHER
 from ..openfoam.dialects import OPENCFD_2606, dialect_for_runner
 from ..openfoam.execution import is_compressible
 from ..openfoam.runner import DeterministicMeshError, InfrastructureError
@@ -95,13 +95,11 @@ def _opposed(a, b):
     return f"{a} {b} {b} {a}"
 
 
-class FastWakeCGrid(BlockMeshCGrid):
+class _CompactWakeGrid(BlockMeshCGrid):
     """Reuse the actual finite-edge generator up to its final assembly step."""
 
     def __init__(self) -> None:
         super().__init__(topology=FINITE_EDGE_TOPOLOGY)
-        self.name = FAST_WAKE_MESHER
-        self.cache_version = "finite-edge-fast-wake-compact-v1"
 
     @staticmethod
     def _boundary_block(airfoil, inlet, outlet, front_back, wake_upper, wake_lower):
@@ -250,6 +248,13 @@ class FastWakeCGrid(BlockMeshCGrid):
             text = text.replace("mergePatchPairs ();", "mergePatchPairs\n(\n" + "\n".join(joins) + "\n);")
         return text
 
+
+class FastWakeCGrid(_CompactWakeGrid):
+    def __init__(self) -> None:
+        super().__init__()
+        self.name = FAST_WAKE_MESHER
+        self.cache_version = "finite-edge-fast-wake-compact-v1"
+
     def run_mesh(self, case_dir, params, runner):
         if is_compressible(runner) or dialect_for_runner(runner) != OPENCFD_2606:
             raise ValueError("Expected the original incompressible OpenCFD 2606 runner")
@@ -258,6 +263,43 @@ class FastWakeCGrid(BlockMeshCGrid):
             raise InfrastructureError("Compact wake requires a positive measured cell count")
         verify_wake_boundary(case_dir)
         return result
+
+
+class FastRhoCompactCGrid(_CompactWakeGrid):
+    """Same assembly, independently named and restricted to the gas tail v2."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.name = FAST_RHO_COMPACT_MESHER
+        self.cache_version = FAST_RHO_COMPACT_CACHE
+
+    def run_mesh(self, case_dir, params, runner):
+        if (not is_compressible(runner) or runner.flow_execution.family != "rhoSimpleFoam"
+                or dialect_for_runner(runner).identity != OPENCFD_2606.identity
+                or params.mesher != self.name or params.target_y_plus != 40):
+            raise ValueError("Compact FAST gas requires the reviewed steady OpenCFD 2606 runner")
+        result = super().run_mesh(case_dir, params, runner)
+        verify_rho_compact_boundary(case_dir, result.n_cells)
+        return result
+
+
+def verify_rho_compact_boundary(case_dir: Path, cells: int) -> None:
+    """Check all four physical patches and the two empty faces per extruded cell."""
+    verify_wake_boundary(case_dir)
+    path = case_dir / "constant/polyMesh/boundary"
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", path.read_text(), flags=re.S)
+    match = re.fullmatch(r"\s*FoamFile\s*\{[^{}]*\}\s*4\s*\((.*)\)\s*", text, re.S)
+    if not match or not re.fullmatch(r"(?:\s*\w+\s*\{[^{}]*\}){4}\s*", match[1]):
+        raise DeterministicMeshError("Malformed compact wake boundary")
+    stop = None
+    for name, body in re.findall(r"(\w+)\s*\{([^{}]*)\}", match[1]):
+        sizes = re.findall(r"\bnFaces\s+(\d+)\s*;", body)
+        starts = re.findall(r"\bstartFace\s+(\d+)\s*;", body)
+        if (len(starts) != 1 or len(sizes) != 1 or not 0 < int(sizes[0])
+                or (stop is not None and int(starts[0]) != stop)
+                or (name == "frontAndBack" and int(sizes[0]) != 2 * cells)):
+            raise DeterministicMeshError("Invalid compact wake face partition")
+        stop = int(starts[0]) + int(sizes[0])
 
 
 def verify_wake_boundary(case_dir: Path) -> None:
@@ -276,3 +318,4 @@ def verify_wake_boundary(case_dir: Path) -> None:
 
 
 register_mesher(FastWakeCGrid())
+register_mesher(FastRhoCompactCGrid())

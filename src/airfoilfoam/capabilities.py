@@ -19,6 +19,10 @@ MESH_RECOVERY_VERSION = 3
 FAST_WAKE_VERSION = 1
 FAST_WAKE_MESHER = f"blockmesh-cgrid-fast-wake-v{FAST_WAKE_VERSION}"
 
+# Internal only. The signed request still names the stock blockmesh-cgrid recipe.
+FAST_RHO_COMPACT_MESHER = "blockmesh-cgrid-finite-compact-v1"
+FAST_RHO_COMPACT_CACHE = "finite-edge-compact-v1"
+
 # Version 1 records the exact mesh that produced every new result as a stable
 # content fingerprint plus a separate resolved-recipe fingerprint.  The mesh
 # recovery ladder remains version 2: this is provenance/compatibility

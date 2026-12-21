@@ -302,30 +302,29 @@ def test_fast_gas_pilots_require_independent_all_worker_probe(monkeypatch, tmp_p
     assert client.get("/capabilities").json()["fast_gas_projection_version"] == 1
     assert not calls
     assert client.get(path, headers=headers).json() == proof
-    if pilot == "fast_gas_selector":
-        v2 = path + "?version=2"
-        marker = "fast_gas_selector_v2_version"
-        capable = {**proof, marker: 2}
-        assert client.get(v2).status_code == 401
+    v2 = path + "?version=2"
+    marker = f"{pilot}_v2_version"
+    capable = {**proof, marker: 2}
+    assert client.get(v2).status_code == 401
+    assert client.get(v2, headers=headers).status_code == 503
+    assert client.get(path + "?version=3", headers=headers).status_code == 422
+    replies[0] = {"one": capable}
+    for field, value in ((marker, None), (marker, "2"), (marker, True), (marker, 1),
+                         ("fast_gas_projection_version", None), (key, True)):
+        replies[1] = {"two": {**capable, field: value}}
         assert client.get(v2, headers=headers).status_code == 503
-        assert client.get(path + "?version=3", headers=headers).status_code == 422
-        replies[0] = {"one": capable}
-        for field, value in ((marker, None), (marker, "2"), (marker, True), (marker, 1),
-                             ("fast_gas_projection_version", None), (key, True)):
-            replies[1] = {"two": {**capable, field: value}}
-            assert client.get(v2, headers=headers).status_code == 503
-        replies[1] = {"two": proof}
+    replies[1] = {"two": proof}
+    assert client.get(path, headers=headers).json() == proof
+    assert client.get(v2, headers=headers).status_code == 503
+    replies[1] = {"two": capable}
+    assert client.get(v2, headers=headers).json() == capable
+    assert client.get("/health").json()[marker] == client.get("/capabilities").json()[marker] == 2
+    with monkeypatch.context() as m:
+        m.setattr(gateway, availability.replace("_available", "_v2_available"), lambda: False)
+        assert client.get(v2, headers=headers).status_code == 503
         assert client.get(path, headers=headers).json() == proof
-        assert client.get(v2, headers=headers).status_code == 503
-        replies[1] = {"two": capable}
-        assert client.get(v2, headers=headers).json() == capable
-        assert client.get("/health").json()[marker] == client.get("/capabilities").json()[marker] == 2
-        with monkeypatch.context() as m:
-            m.setattr(gateway, "gas_selector_v2_available", lambda: False)
-            assert client.get(v2, headers=headers).status_code == 503
-            assert client.get(path, headers=headers).json() == proof
-            assert client.get("/health").json()[marker] is None
-        replies[0] = {"one": proof}
+        assert client.get("/health").json()[marker] is None
+    replies[0] = {"one": proof}
     replies[1] = {"two": {k: v for k, v in proof.items() if k != "fast_gas_projection_version"}}
     assert client.get(path, headers=headers).status_code == 503
     for bad in (None, True, 2, "1"):

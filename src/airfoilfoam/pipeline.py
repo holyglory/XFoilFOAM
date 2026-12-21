@@ -29,6 +29,7 @@ from . import physics
 from .airfoil import Airfoil, max_concave_curvature
 from .cache import EngineCache, SeedHit
 from .capabilities import (
+    FAST_RHO_COMPACT_MESHER,
     FAST_WAKE_MESHER,
     MESH_IDENTITY_VERSION,
     MESH_RECOVERY_VERSION,
@@ -78,6 +79,7 @@ from .models import (
     RansFailurePolicy,
     FastWakeHoldGuard,
     FastRhoTailHoldGuard,
+    FastRhoTailHoldGuardV2,
     FastGasSelectorHoldGuard,
     PolarRequest,
     RansHoldCertificate,
@@ -330,7 +332,7 @@ class CaseOutcome:
     #: omission and intentionally handled fail-closed by the control plane.
     rans_hold_certificate: Optional[RansHoldCertificate] = None
     fast_wake_hold_guard: Optional[FastWakeHoldGuard] = None
-    fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = None
+    fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuardV2 | FastRhoTailHoldGuard] = None
     fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuard] = None
     gas_selection: Optional[GasSelection] = None
     rho_tail_projection: Optional[RhoTailProjection] = None
@@ -9341,6 +9343,12 @@ def _finalize_outcome(
     )
     expected_artifacts = 0
     rans_media_rejection: Optional[HardSolverError] = None
+    if (getattr(solver_params, "fast_rho_tail_version", None) == 2
+            and not (render_images and solver_params.write_images)):
+        # A compact hold needs an independent final field export even when
+        # the caller requested no PNGs. The ordinary render path exports once.
+        runner.application(post_dir, dialect.vtk_latest_time_command).check()
+        _check_cancel(cancel_check)
     if render_images and solver_params.write_images and urans_rejection is None:
         img_out = (case_dir / image_subdir / "images") if image_subdir else (case_dir / "images")
         prefix = f"{image_subdir}/" if image_subdir else ""
@@ -9596,13 +9604,16 @@ def _finalize_outcome(
             raise InfrastructureError("Invalid FAST gas selector hold scope, budget or yPlus")
         guard_fast_gas_selector_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff)
     elif tail_version is not None:
-        if (type(tail_version) is not int or tail_version != 1
+        if (type(tail_version) is not int or tail_version not in (1, 2)
+                or (resolved.mesher == FAST_RHO_COMPACT_MESHER) != (tail_version == 2)
+                or (tail_version == 2 and (not isinstance(runner, BudgetedRunner)
+                    or runner.limit(spec) != 900 or not 0 < runner.consumed(spec) < 900))
                 or solver_params.flow_solver_family != "rhoSimpleFoam"
                 or solver_params.n_iterations != 2300 or resolved.mesher == FAST_WAKE_MESHER):
             raise InfrastructureError("Invalid FAST rho tail hold scope")
         if y_plus_result.returncode != 0 or y_plus_result.timed_out:
             raise InfrastructureError("FAST rho tail requires successful yPlus")
-        guard_fast_rho_tail_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff)
+        guard_fast_rho_tail_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff, version=tail_version)
     elif resolved.mesher == FAST_WAKE_MESHER:
         guard_fast_wake_hold(case_dir, outcome, fast_wake_stdout, steady_coeff)
 
@@ -10409,6 +10420,11 @@ def prepare_mesh(
         if cache is not None
         else None
     )
+    if resolved.mesher == FAST_RHO_COMPACT_MESHER:
+        # A fresh v2 mesh still records its independently reproducible key.
+        if cache is not None:
+            raise InfrastructureError("Compact FAST gas requires a fresh mesh")
+        mesh_key = EngineCache.mesh_key(airfoil, chord, resolved, mesher=mesher)
     if cache is not None and mesh_key is not None:
         manifest = cache.fetch_mesh(
             mesh_key,
@@ -10841,11 +10857,18 @@ def _solve_cold_marched(
         ).write(polar_dir)
         _link_mesh(polar_dir, mesh_dir, runner)
         # keep only a few time dirs (warm-starts need just the latest as a seed)
-        runner.application(polar_dir, "foamDictionary -entry purgeWrite -set 3 system/controlDict")
+        purge = runner.application(polar_dir, "foamDictionary -entry purgeWrite -set 3 system/controlDict")
+        if sp.fast_rho_tail_version == 2 and (not purge.ok or purge.timed_out):
+            raise InfrastructureError("Compact FAST gas requires verified purgeWrite setup")
 
     def solve_once(sp):
         _check_cancel(cancel_check)
         write_case(sp)
+        compact_pin = None
+        if sp.fast_rho_tail_version == 2:
+            from .openfoam.fast_gas_selector import check_compact_start
+
+            compact_pin = check_compact_start(polar_dir, mesh_dir, airfoil, resolved, outcome, fluid, sp, runner)
         clear_divergence_condemnation(polar_dir)
         seeded = _try_seed_initial_field(
             polar_dir, airfoil, spec.chord, resolved, spec, fluid, roughness, sp,
@@ -10864,7 +10887,9 @@ def _solve_cold_marched(
         if solver_params.fast_rho_tail_version is not None:
             if seeded or potential is None or n_proc != 1 or outcome.rho_tail_projection is not None:
                 raise InfrastructureError("FAST rho tail requires one cold potential projection")
-            outcome.rho_tail_projection = prepare_rho_tail_projection(polar_dir, runner, outcome, potential)
+            outcome.rho_tail_projection = prepare_rho_tail_projection(
+                polar_dir, runner, outcome, potential, compact_pin=compact_pin,
+            )
         _check_cancel(cancel_check)
         res = solve_cold_steady(
             polar_dir, runner, sp, n_proc, solver_timeout, seeded=seeded,
@@ -11411,7 +11436,7 @@ def solve_polar_marched(
                             polar_dir, spec, steady_solver_params, runner, steady_timeout, n_proc=n_proc,
                             cancel_check=cancel_check,
                         )
-                    if ((selector or rans_solver.fast_rho_tail_version == 1)
+                    if ((selector or rans_solver.fast_rho_tail_version in (1, 2))
                             and isinstance(runner, BudgetedRunner) and isinstance(runner.inner, LocalRunner)
                             and (event := runner.inner.take_pressure_stop(polar_dir, res)) is not None):
                         # The observed step may be incomplete. Preserve all bytes

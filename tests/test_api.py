@@ -1419,9 +1419,9 @@ def rho_tail_request(fast_wake_request):
     return request
 
 
-@pytest.mark.parametrize("speed", [90, 166])
+@pytest.mark.parametrize("speed,version", [(90, 1), (166, 1), (90, 2)])
 def test_fast_rho_tail_pinned_gateway_worker_and_generator(
-    client, rho_tail_request, speed, tmp_path, monkeypatch,
+    client, rho_tail_request, speed, version, tmp_path, monkeypatch,
 ):
     from types import SimpleNamespace
     from airfoilfoam import fast_rho_tail_admission as pilot, tasks, worker_control
@@ -1431,12 +1431,13 @@ def test_fast_rho_tail_pinned_gateway_worker_and_generator(
 
     payload = rho_tail_request
     payload["speeds"] = [speed]
+    payload["solver"]["fast_rho_tail_version"] = version
     request = PolarRequest.model_validate(payload)
     foil = jobs.load_airfoil(request.airfoil.name, request.airfoil.coordinates, None, request.airfoil.format)
     job = str(request.execution_id)
     monkeypatch.setattr(pilot, "rho_tail_available", lambda: False)
     assert client.post("/polars", json=payload).status_code == 422
-    with pytest.raises(ValueError, match="archived hold"):
+    with pytest.raises(ValueError, match="archived (hold|field)"):
         jobs.execute_job(job, request)
     assert not JobStore().exists(job)
     # This fixture is independent of the separately versioned native parser.
@@ -1456,10 +1457,14 @@ def test_fast_rho_tail_pinned_gateway_worker_and_generator(
     refused = client.post("/polars", json=payload)
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "fast_rho_tail_version_mismatch"
     assert not JobStore().exists(job)
-    monkeypatch.setattr(worker_control, "require_fast_rho_tail_workers", lambda *_: calls.append("verified"))
+    monkeypatch.setattr(worker_control, "require_fast_rho_tail_workers", lambda *args: calls.append(args[2]))
     assert client.post("/polars", json=payload).status_code == 202
     assert client.post("/polars", json=payload).status_code == 202
-    assert calls == ["verified", "dispatch"]
+    assert calls == [version, "dispatch"]
+    other = dict(payload, solver=dict(payload["solver"], fast_rho_tail_version=3-version))
+    if speed == 90:
+        assert client.post("/polars", json=other).status_code == 409
+        assert calls == [version, "dispatch"]
     store = JobStore()
     assert store.read_request(job) == request
     from airfoilfoam.openfoam.runner import InfrastructureError
@@ -1485,6 +1490,8 @@ def test_fast_rho_tail_pinned_gateway_worker_and_generator(
         assert f"endTime {cap};" in control and f"writeInterval {cap};" in control
         numerical = json.loads((directory / "constant/numericalExecution.json").read_text())
         if cap == 2300:
+            assert numerical["fast_rho_tail"]["recipe_id"] == f"openfoam-fast-rho-tail-v{version}"
+            assert numerical["fast_rho_tail"]["version"] == version
             assert numerical["fast_rho_tail"]["maximum_iterations"] == cap
             assert numerical["fast_rho_tail"]["maximum_solver_seconds"] == 900
         else:
@@ -1738,6 +1745,69 @@ def test_finite_rho_tail_requires_the_selected_subsonic_projection(
     _gas_trajectory(tmp_path, monkeypatch, rho_tail_request, speed, [peak], fault, "rho" if starts else None)
 
 
+@pytest.mark.parametrize("change", [
+    {"speeds": [166]}, {"speeds": [90.000001]}, {"mesh": {"target_y_plus": 1}},
+    {"mesh": {"first_cell_height_chords": 1e-4}}, {"mesh": {"n_wake": 41}},
+    {"fluid": {"density": 1.2250159925165}}, {"fluid": {"kinematic_viscosity": 1.46656388539e-5}},
+    {"solver": {"fast_gas_selector_version": 2}}, {"solver": {"fast_rho_tail_version": 3}},
+    {"solver": {"turbulence": {"model": "kOmegaSST", "intensity": 0.02}}},
+    {"roughness": {"sand_grain_height": 1e-6}}, {"flow_state": {"pressure_pa": 101326}},
+    {"solver": {"n_iterations": 1500}}, {"solver": {"force_transient": True}},
+    {"solver": {"transient_fallback": True}}, {"resources": {"case_solver_budget_seconds": 899}},
+    {"aoa": {"angles": [-5, -4]}}, {"expected_solver_budget_version": None},
+])
+def test_compact_tail_refuses_drift_before_persistence(client, rho_tail_request, change, monkeypatch):
+    from airfoilfoam import worker_control
+
+    payload = rho_tail_request
+    payload["solver"]["fast_rho_tail_version"] = 2
+    payload["speeds"] = [90]
+    for key, value in change.items():
+        if isinstance(value, dict):
+            payload.setdefault(key, {}).update(value)
+        else:
+            payload[key] = value
+    monkeypatch.setattr(worker_control, "require_fast_rho_tail_workers", lambda *_: pytest.fail("worker probe"))
+    assert client.post("/polars", json=payload).status_code in (409, 422)
+    assert not JobStore().exists(payload["execution_id"])
+
+
+@pytest.mark.parametrize("slot", ["mesh", "urans_mesh", "urans_precalc_mesh"])
+def test_compact_mesher_is_never_an_input(client, rho_tail_request, slot):
+    from airfoilfoam.capabilities import FAST_RHO_COMPACT_MESHER
+    from airfoilfoam.meshing.base import list_meshers
+
+    assert FAST_RHO_COMPACT_MESHER not in list_meshers()
+    payload = rho_tail_request
+    del payload["solver"]["fast_rho_tail_version"]
+    payload[slot]["mesher"] = FAST_RHO_COMPACT_MESHER
+    assert client.post("/polars", json=payload).status_code == 422
+    with pytest.raises(ValueError, match="internal"):
+        jobs.execute_job(payload["execution_id"], PolarRequest.model_validate(payload))
+    assert not JobStore().exists(payload["execution_id"])
+
+
+@pytest.mark.parametrize("peaks,fault,starts", [
+    ([305], None, True), ([305], "hold_restart", True),
+    ([], "negative_volume", False), ([], "open_join", False), ([], "recovered_mesh", False),
+    ([], "missing_cell_proof", False), ([], "bad_partition", False),
+    ([900], None, False), (["sonic"], None, False), ([305], "early_tail", True),
+    ([305], "bound", True), ([305], "pressure", True), ([305], "final_supersonic", True),
+    ([305], "final_bad_count", True), ([305], "changed_tail_receipt", True),
+    ([305], "missing_export", True), ([305], "compact_mesh_hash", True),
+    ([305], "compact_stamp", True), ([305], "compact_pressure", True),
+])
+def test_compact_tail_only_one_cold_mesh_and_trajectory(
+    archive_tmp_path, monkeypatch, rho_tail_request, peaks, fault, starts,
+):
+    rho_tail_request["solver"]["fast_rho_tail_version"] = 2
+    if fault == "hold_restart":
+        foil = rho_tail_request["airfoil"]
+        rows = foil.pop("coordinates").splitlines()[1:]
+        foil.update(format="selig", points=[list(map(float, row.split())) for row in rows])
+    _gas_trajectory(archive_tmp_path, monkeypatch, rho_tail_request, 90, peaks, fault, "rho" if starts else None)
+
+
 def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selected):
     """Only substitute binary exits. Keep both grids, startup, budgets, hold and storage real."""
     import hashlib
@@ -1756,6 +1826,7 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     payload["speeds"] = [speed]
     source = PolarRequest.model_validate(payload)
     version = source.solver.fast_gas_selector_version
+    compact = source.solver.fast_rho_tail_version == 2
     if "sonic" in peaks:
         # Solve h(T*) + a(T*)²/2 = h(T_inf) + U_inf²/2 independently,
         # then exercise the actual initialization and archive at Mach one.
@@ -1825,11 +1896,28 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
                 poly.mkdir(parents=True, exist_ok=True)
                 for name in ("points", "faces", "owner", "neighbour", "boundary"):
                     (poly / name).write_text(f"{name} fixture {len(projections)}\n")
+                if compact:
+                    boundary = """FoamFile { class polyBoundaryMesh; }
+4
+(
+airfoil { type wall; nFaces 2; startFace 1; }
+inlet { type patch; nFaces 1; startFace 3; }
+outlet { type patch; nFaces 1; startFace 4; }
+frontAndBack { type empty; nFaces 4; startFace 5; }
+)
+"""
+                    (poly / "boundary").write_text(
+                        boundary.replace("outlet", "wakeFine3") if fault == "open_join" else
+                        boundary.replace("startFace 5;", "startFace 6;") if fault == "bad_partition" else boundary)
                 result = RunResult(command, 0, "nCells: 2\n")
             elif app == "checkMesh":
                 if fault == "negative_volume":
                     return RunResult(command, 1, "negative volume\nFailed 1 mesh checks.\n")
-                result = RunResult(command, 0, "Mesh non-orthogonality Max: 36 average: 8\nMesh OK.\n")
+                checks = ""
+                if compact and fault != "missing_cell_proof":
+                    checks = ("cells: 2\nBoundary openness (0 0 0) OK.\nMax cell openness = 0 OK.\n"
+                              "Cell volumes OK.\nFace pyramids OK.\n")
+                result = RunResult(command, 0, checks + "Mesh non-orthogonality Max: 36 average: 8\nMesh OK.\n")
             elif app == "foamDictionary":
                 assert command == "foamDictionary -entry purgeWrite -set 3 system/controlDict"
                 result = RunResult(command, 0, "")
@@ -1856,6 +1944,13 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
                         return actual
             elif "yPlus" in command:
                 result = history.run(case_dir, command)
+            elif compact and app == "foamToVTK":
+                assert command == OPENCFD_2606.vtk_latest_time_command
+                if fault != "missing_export":
+                    export = case_dir / "VTK" / f"{case_dir.name}_260"
+                    export.mkdir(parents=True)
+                    (export / "internal.vtu").write_bytes(b"fixture exported field")
+                result = RunResult(command, 0, "")
             else:
                 pytest.fail(command)
             return result
@@ -1917,11 +2012,19 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
 
     if fault in {"stock_hash", "selection_hash", "selection_bytes", "missing_tail_proof", "early_hash",
                  "changed_stock_velocity", "missing_v2_archive_gate", "early_missing_gate", "early_budget",
-                 "changed_tail_velocity", "changed_tail_receipt"}:
+                 "changed_tail_velocity", "changed_tail_receipt", "compact_mesh_hash", "compact_pressure",
+                 "compact_stamp"}:
         archive = pipeline._archive_case_evidence
 
         def altered(directory, post, outcome, **kwargs):
             archive(directory, post, outcome, **kwargs)
+            if fault.startswith("compact_"):
+                suffix = {"compact_mesh_hash": "/mesh_evidence/system/blockMeshDict",
+                          "compact_stamp": "/numericalExecution.json",
+                          "compact_pressure": "/time_directories/260/p"}[fault]
+                member, = [a for a in outcome.evidence_artifacts if a.path.endswith(suffix)]
+                member.sha256 = "f"*64
+                return
             if fault == "early_budget":
                 outcome.gas_selection.startup_seconds = 0
                 return
@@ -1955,11 +2058,16 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     job = str(source.execution_id)
     store = JobStore(settings)
     store.create(job, source)
-    if fault == "negative_volume":
+    if fault in ("negative_volume", "open_join", "bad_partition"):
         with pytest.raises(DeterministicMeshError):
             jobs.execute_job(job, source, settings=settings, store=store)
         assert len(grids) == 1 and not projections and not physical
-        assert "negative volume" in (grids[0] / "log.checkMesh").read_text()
+        if fault == "negative_volume":
+            assert "negative volume" in (grids[0] / "log.checkMesh").read_text()
+        elif fault == "open_join":
+            assert "wakeFine3" in (grids[0] / "constant/polyMesh/boundary").read_text()
+        else:
+            assert "startFace 6;" in (grids[0] / "constant/polyMesh/boundary").read_text()
         return
     result = jobs.execute_job(job, source, settings=settings, store=store)
     assert store.read_result(job) == result and store.read_request(job) == source
@@ -2014,7 +2122,7 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         assert point.failure_disposition == "hard_solver", point.error
         name = "rho tail" if selected == "rho" else "gas selector"
         assert [msg for msg in point.quality_warnings if "pressure_limited" in msg] == [
-            f"FAST {name} guard v{version or 1} rejected: pressure_limited"
+            f"FAST {name} guard v{version or source.solver.fast_rho_tail_version} rejected: pressure_limited"
         ]
         assert point.error == (
             f"HardSolverError: pressure_limited at rhoSimpleFoam startup step {step}, {line.strip()} Pa, "
@@ -2059,12 +2167,22 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     if source.solver.fast_rho_tail_version is not None:
         assert not any(path.startswith(prefix) for path in artifacts)
         assert point.fast_gas_selector_hold_guard is None
+        if compact and fault in ("recovered_mesh", "missing_cell_proof"):
+            assert not physical and not point.converged and point.failure_disposition == "infrastructure"
+            assert not point.fast_rho_tail_hold_guard and not polar.points
+            return
         assert any(path.endswith("/U.potential") for path in artifacts)
-        if not selected or fault:
+        if compact and fault in ("bound", "pressure"):
+            assert not point.converged and not point.fast_rho_tail_hold_guard
+            assert point.failure_disposition == "hard_solver" and point.rans_hold_certificate is None
+            assert not any(p.converged for p in polar.points)
+            return
+        if not selected or fault not in (None, "hold_restart"):
             assert not point.converged and point.rans_hold_certificate is None
             assert point.fast_rho_tail_hold_guard is None and point.failure_disposition == "infrastructure"
             if selected:
-                assert any("guard v1 rejected" in warning for warning in point.quality_warnings)
+                assert any(f"guard v{source.solver.fast_rho_tail_version} rejected" in warning
+                           for warning in point.quality_warnings), point
                 return
             assert not polar.points and not (directory / "log.a0").exists()
             assert not any(path.endswith("/rho-tail-subsonic-v1.json") for path in artifacts)
@@ -2084,6 +2202,11 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
             return
         assert point.converged and point.fast_rho_tail_hold_guard and point.rans_hold_certificate, point
         assert point == polar.points[0]
+        if compact:
+            _check_compact_archive(source, store, job, directory, point, grids[0], artifacts, settings, monkeypatch)
+        else:
+            assert point.fast_rho_tail_hold_guard.version == 1
+            assert "final_u_sha256" not in point.fast_rho_tail_hold_guard.model_dump()
         receipt, = [path for path in artifacts if path.endswith("/rho-tail-subsonic-v1.json")]
         raw = (directory / receipt).read_bytes()
         assert hashlib.sha256(raw).hexdigest() == artifacts[receipt].sha256
@@ -2201,6 +2324,52 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         assert 0 < replacement["replacement_gate"]["maximum_local_mach"] < 1
         assert replacement["projection"]["freestream_sha256"] == stock["projection"]["freestream_sha256"]
     assert not any("upwind" in warning.lower() for warning in point.quality_warnings)
+
+
+def _check_compact_archive(source, store, job, directory, point, mesh, artifacts, settings, monkeypatch):
+    import hashlib
+    import math
+    from airfoilfoam import pipeline
+    from airfoilfoam.api import main as gateway
+    from airfoilfoam.cache import EngineCache
+    from airfoilfoam.capabilities import FAST_RHO_COMPACT_MESHER, FAST_WAKE_MESHER
+    from airfoilfoam.meshing.base import get_mesher
+
+    proof = point.fast_rho_tail_hold_guard
+    assert proof.version == 2 and proof.sonic_cells == 0
+    gas = source.fluid.gas
+    assert proof.max_local_mach == pytest.approx(250 / math.sqrt(gas.gamma_at(290)*gas.gas_constant*290))
+    assert point.iterations == proof.end_iteration == 260 and proof.sample_count == 200
+    assert source.mesh.mesher == "blockmesh-cgrid" and store.read_request(job) == source
+    foil = jobs.load_airfoil(source.airfoil.name, source.airfoil.coordinates, source.airfoil.points, source.airfoil.format)
+    spec, = source.cases()
+    stock = pipeline.resolve_mesh_params(source.mesh, spec, source.fluid)
+    resolved = stock.model_copy(update={"mesher": FAST_RHO_COMPACT_MESHER})
+    key = EngineCache.mesh_key(foil, spec.chord, resolved)
+    assert mesh.name == f"recipe-{key}"
+    assert key != EngineCache.mesh_key(foil, spec.chord, stock)
+    assert key != EngineCache.mesh_key(foil, spec.chord, stock.model_copy(update={"mesher":"blockmesh-cgrid-finite-edge"}))
+    # The independent simpleFoam compact version and this grid share only
+    # their geometry. No changes to the first height, wall or airfoil blocks.
+    expected = get_mesher(FAST_WAKE_MESHER).build_dict(foil, stock, spec.chord)
+    assert (mesh / "system/blockMeshDict").read_text() == expected
+    manifest_path = "a0/evidence/openfoam/mesh_evidence/manifest.json"
+    manifest = json.loads((directory / manifest_path).read_bytes())
+    assert manifest["source"] == {"cacheHit": False, "meshCacheKey": key}
+    assert manifest["actualMesh"]["params"] == resolved.model_dump(mode="json")
+    assert manifest["actualMesh"]["mesher"] == {
+        "name": FAST_RHO_COMPACT_MESHER, "cacheVersion": "finite-edge-compact-v1"}
+    assert len(manifest["attempts"]) == 1 and manifest["attempts"][0]["qaVerified"] is True
+    pins = {manifest_path: proof.mesh_manifest_sha256}
+    for field in ("U", "T", "p"):
+        pins[f"a0/evidence/time_directories/260/{field}"] = getattr(proof, f"final_{field.lower()}_sha256")
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+    with TestClient(gateway.create_app()) as api:
+        published = api.get(f"/jobs/{job}/result").json()["polars"][0]
+        assert published["points"] == published["attempts"]
+        assert published["points"][0]["fast_rho_tail_hold_guard"] == proof.model_dump()
+        for path, digest in pins.items():
+            assert digest == artifacts[path].sha256 == hashlib.sha256(api.get(artifacts[path].url).content).hexdigest()
 
 
 def _check_v2_selection_archive(directory, data, selected, peaks, point, artifacts):

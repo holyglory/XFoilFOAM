@@ -141,9 +141,46 @@ class RhoTailProjection:
     scope: str
     digest: str
     mesh_manifest_sha256: str
+    version: int = 1
 
 
-def prepare_rho_tail_projection(directory, runner, outcome, result) -> RhoTailProjection:
+def check_compact_start(case, mesh, airfoil, resolved, outcome, fluid, solver, runner):
+    """Rebuild the expected input from the stock wall resolution before potentialFoam."""
+    from .. import pipeline as p
+    from ..capabilities import FAST_RHO_COMPACT_MESHER
+    from ..fast_rho_tail_admission import require_rho_tail_solver, rho_tail_stamp
+    from ..models import MeshParams
+
+    require_rho_tail_solver(solver)
+    spec = outcome.spec
+    _require(solver.fast_rho_tail_version == 2 and spec.speed == 90 and airfoil.has_finite_trailing_edge
+             and isinstance(runner, BudgetedRunner) and runner.limit(spec) == 900
+             and runner.consumed(spec) == 0, "compact scope")
+    stock = MeshParams(n_surface=84, n_radial=52, n_wake=40, target_y_plus=40)
+    expected = p.resolve_mesh_params(stock, spec, fluid).model_copy(update={"mesher": FAST_RHO_COMPACT_MESHER})
+    _require(resolved == expected, "compact wall resolution")
+    grid = _mesh(mesh, case, resolved, spec, expected, outcome.engine)
+    mesher = get_mesher(FAST_RHO_COMPACT_MESHER)
+    key = EngineCache.mesh_key(airfoil, spec.chord, expected, mesher=mesher)
+    manifest = json.loads(_read(case / "mesh-evidence/manifest.json"))
+    log = _read(case / "mesh-evidence/logs/log.checkMesh")
+    _require(re.findall(rb"(?m)^\s*cells:\s*(\d+)\s*$", log) == [str(outcome.n_cells).encode()]
+             and re.search(rb"Boundary openness [^\n]+ OK\.", log)
+             and re.search(rb"Max cell openness = [^\n]+ OK\.", log)
+             and b"Cell volumes OK." in log and b"Face pyramids OK." in log, "compact cell verification")
+    _require(grid["direct"] and outcome.n_cells == grid["n_cells"]
+             and mesh.name == "recipe-" + key and manifest["source"]["meshCacheKey"] == key
+             and manifest["qaVerdict"]["failedChecks"] == 0
+             and _read(case / "mesh-evidence/system/blockMeshDict") ==
+             mesher.build_dict(airfoil, expected, spec.chord).encode(), "compact mesh")
+    stamp = json.loads(_read(case / "constant/numericalExecution.json"))
+    _require(stamp.get("fast_rho_tail") == rho_tail_stamp(2) and "fast_gas_selector" not in stamp
+             and float(root_entry(_read(case / "system/controlDict").decode(), "endTime")) == 2300,
+             "compact controls")
+    return grid["manifest_sha256"]
+
+
+def prepare_rho_tail_projection(directory, runner, outcome, result, *, compact_pin=None) -> RhoTailProjection:
     """Finite-edge FAST has one cold projection and no alternative mesh."""
     spec = outcome.spec
     if (not isinstance(runner, BudgetedRunner) or runner.limit(spec) != 900
@@ -166,7 +203,8 @@ def prepare_rho_tail_projection(directory, runner, outcome, result) -> RhoTailPr
         manifest = _read(directory / "mesh-evidence/manifest.json")
     except OSError as exc:
         raise InfrastructureError("Missing FAST rho tail mesh evidence") from exc
-    return RhoTailProjection(context, scope, _sha(receipt), _sha(manifest))
+    _require(compact_pin is None or _sha(manifest) == compact_pin, "changed compact mesh")
+    return RhoTailProjection(context, scope, _sha(receipt), _sha(manifest), 2 if compact_pin else 1)
 
 
 def verify_rho_tail_projection(directory, outcome):
