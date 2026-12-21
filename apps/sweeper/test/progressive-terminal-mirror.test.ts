@@ -57,7 +57,7 @@ import { archiveAttemptEvidence } from "../src/attempt-evidence-service";
 import { createAttemptEvidenceSettlementDependencies, settleAttemptEvidenceHistory } from "../src/attempt-evidence-settlement";
 import { setAttemptEvidenceStoragePolicy } from "@aerodb/db/attempt-evidence-projection";
 import { createAttemptServerDependencyVerifier } from "@aerodb/db/attempt-evidence-dependency-verifier";
-import { withRegisteredRoundDatabases } from "../../../packages/db/test/registered-replacement-db-fixture";
+import { dumpRegisteredFixture, withRegisteredRoundDatabases } from "../../../packages/db/test/registered-replacement-db-fixture";
 import { databaseUrl } from "../../../packages/db/src/env";
 import { AttemptEvidenceStore } from "../src/attempt-evidence-store";
 import { SettlementGcs } from "../test-support/attempt-settlement-fixture";
@@ -2770,6 +2770,26 @@ async function verifySkippedSnapshotStaging(db: DB, parentExecutionId: string, p
   expect(await scientificState()).toEqual(before);
 }
 
+// Keep a real, committed scratch table visible throughout discovery and
+// locking. This deterministically exposes inheritance without racing a DROP.
+async function installMirrorScratch(source: typeof client, scratch: string) {
+  await source.sql.begin(async tx => {
+    await tx`CREATE SCHEMA ${tx(scratch)}`;
+    await tx`CREATE TABLE ${tx(scratch)}.fixture_owner (id text PRIMARY KEY)`;
+    await tx`INSERT INTO ${tx(scratch)}.fixture_owner VALUES (${scratch})`;
+  });
+}
+
+async function mirrorCopyInventory(source: typeof client, scratch: string) {
+  const [inventory] = await source.sql`SELECT
+    to_regnamespace(${scratch}) IS NULL AS isolated,
+    'public.sim_jobs'::regclass::text AS jobs,
+    ARRAY(SELECT hash FROM drizzle.__drizzle_migrations ORDER BY id) AS migrations,
+    ARRAY(SELECT extname || ':' || extversion FROM pg_extension ORDER BY extname) AS extensions`;
+  expect(inventory!.isolated).toBe(true);
+  return inventory;
+}
+
 /** The archive release suite shares its seeded aerodb database. Give the
  * two-server fixture its own committed source, using the same lossless
  * pg_dump/psql copy path as withRegisteredRoundDatabases. Never terminate
@@ -2796,17 +2816,36 @@ async function withFailedRenderDatabases(run: Parameters<typeof withRegisteredRo
     PGUSER: decodeURIComponent(sourceUrl.username), PGPASSWORD: decodeURIComponent(sourceUrl.password) };
   let created = false;
   try {
-    const dump = execFileSync("pg_dump", ["--no-owner", "--no-privileges", "--dbname", origin], {
-      env: pgEnv, encoding: "utf8", maxBuffer: 160 * 1024 * 1024, timeout: 60_000,
-    });
+    const scratch = "attempt_settle_" + randomUUID().replaceAll("-", "");
+    const expected = await mirrorCopyInventory(client, scratch);
+    await installMirrorScratch(client, scratch);
+    let dump: string;
+    try {
+      dump = dumpRegisteredFixture(origin, pgEnv);
+      expect(await client.sql`SELECT id FROM ${client.sql(scratch)}.fixture_owner`).toEqual([{ id: scratch }]);
+    } finally {
+      await client.sql`DROP SCHEMA ${client.sql(scratch)} CASCADE`;
+    }
     await admin.sql`CREATE DATABASE ${admin.sql(name)}`;
     created = true;
-    // Match the existing PG17-client / PG16-server compatibility handling.
-    const supported = dump.replace(/^SET transaction_timeout = 0;\r?$/m, "");
     execFileSync("psql", ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--dbname", name], {
-      env: pgEnv, input: supported, stdio: ["pipe", "ignore", "pipe"], timeout: 90_000,
+      env: pgEnv, input: dump, stdio: ["pipe", "ignore", "pipe"], timeout: 90_000,
     });
-    await withRegisteredRoundDatabases(isolated.db, run);
+    expect(await mirrorCopyInventory(isolated, scratch)).toEqual(expected);
+
+    // Exercise the independent registered copy too. A similar-looking
+    // namespace in our private source must survive both restores intact.
+    const kept = scratch + "_keep";
+    await installMirrorScratch(isolated, scratch);
+    await installMirrorScratch(isolated, kept);
+    await withRegisteredRoundDatabases(isolated.db, async (hub, worker, base, requests) => {
+      for (const copy of [hub, worker]) {
+        expect(await mirrorCopyInventory(copy, scratch)).toEqual(expected);
+        expect(await copy.sql`SELECT id FROM ${copy.sql(kept)}.fixture_owner`).toEqual([{ id: kept }]);
+      }
+      expect(await isolated.sql`SELECT id FROM ${isolated.sql(scratch)}.fixture_owner`).toEqual([{ id: scratch }]);
+      await run(hub, worker, base, requests);
+    });
   } finally {
     try { await isolated.sql.end(); }
     finally {
