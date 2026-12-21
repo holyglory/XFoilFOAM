@@ -8,7 +8,7 @@ from ..airfoil import Airfoil
 from ..meshing.base import BoundaryPatch
 from ..models import CaseSpec, FluidProperties, MeshParams, RoughnessParams, SolverParams
 from ..openfoam.dialects import OPENCFD_2606, OpenFoamDialect
-from ..openfoam.foam_dict import Raw, dimensions, render_field, vector, write_foam_dict
+from ..openfoam.foam_dict import Raw, dimensions, render_field, render_foam_dict, vector, write_foam_dict
 from .turbulence import build_turbulence
 
 
@@ -154,6 +154,13 @@ class CaseBuilder:
         return {}
 
     def _write_fv_schemes(self, turb) -> None:
+        write_foam_dict(self._p("system", "fvSchemes"), "dictionary", "fvSchemes", self._fv_schemes(turb))
+
+    def render_fv_schemes(self) -> str:
+        """Regenerate just this angle's schemes, without writing any case state."""
+        return render_foam_dict("dictionary", "fvSchemes", self._fv_schemes(self._turbulence()))
+
+    def _fv_schemes(self, turb) -> dict:
         u_scheme = (
             "bounded Gauss upwind"
             if self.solver.momentum_scheme == "upwind"
@@ -165,24 +172,19 @@ class CaseBuilder:
             "div((nuEff*dev2(T(grad(U)))))": "Gauss linear",
         }
         div.update(turb.div_schemes)
-        write_foam_dict(
-            self._p("system", "fvSchemes"),
-            "dictionary",
-            "fvSchemes",
-            {
-                "ddtSchemes": {"default": "steadyState"},
-                "gradSchemes": {
-                    "default": "Gauss linear",
-                    "grad(U)": "cellLimited Gauss linear 1",
-                    "limitedGrad": "cellLimited Gauss linear 1",
-                },
-                "divSchemes": div,
-                "laplacianSchemes": {"default": "Gauss linear corrected"},
-                "interpolationSchemes": {"default": "linear"},
-                "snGradSchemes": {"default": "corrected"},
-                "wallDist": {"method": "meshWave"},
+        return {
+            "ddtSchemes": {"default": "steadyState"},
+            "gradSchemes": {
+                "default": "Gauss linear",
+                "grad(U)": "cellLimited Gauss linear 1",
+                "limitedGrad": "cellLimited Gauss linear 1",
             },
-        )
+            "divSchemes": div,
+            "laplacianSchemes": {"default": "Gauss linear corrected"},
+            "interpolationSchemes": {"default": "linear"},
+            "snGradSchemes": {"default": "corrected"},
+            "wallDist": {"method": "meshWave"},
+        }
 
     def _write_fv_solution(self, turb) -> None:
         turb_vars = "|".join(turb.solver_vars)

@@ -172,7 +172,7 @@ from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fas
 from .openfoam.fast_gas_selector import (
     GasSelection, RhoTailProjection, prepare_gas_startup, prepare_rho_tail_projection,
 )
-from .openfoam.rans_hold import HOLD_MARKER, complete_rans_hold
+from .openfoam.rans_hold import HOLD_MARKER, atomic_dictionary, complete_rans_hold
 from .postprocess.unsteady import (
     CLEAN_CYCLE_CERTIFICATION_VERSION,
     DRIFT_ABS_FLOOR,
@@ -346,6 +346,9 @@ class CaseOutcome:
     quality_warnings: list[str] = field(default_factory=list)
     failure_disposition: FailureDisposition = FailureDisposition.none
     error: Optional[str] = None
+    # Internal launch pin only. The existing authenticated dictionary member
+    # and first_order_fallback flag carry this evidence across the wire.
+    _steady_schemes_sha256: Optional[str] = field(default=None, init=False, repr=False)
 
 
 def _rans_hold_certificate_from_raw(
@@ -8338,6 +8341,11 @@ def _archive_case_evidence(
     if getattr(outcome, "gas_selection", None) is not None:
         outcome.gas_selection.stage(evidence_dir, entries)
     _copy_tree_files(case_dir / "system", raw_dir / "system", entries, "dictionary", manifest_base=evidence_dir)
+    if outcome._steady_schemes_sha256 is not None:
+        schemes = [entry["sha256"] for entry in entries
+                   if entry["role"] == "dictionary" and entry["path"] == "openfoam/system/fvSchemes"]
+        if schemes != [outcome._steady_schemes_sha256]:
+            raise InfrastructureError("Archived fvSchemes differs from the steady march launch")
     _copy_tree_files_classified(
         case_dir / "constant",
         raw_dir / "constant",
@@ -10831,6 +10839,23 @@ def _publish_steady_seed(
         logger.warning("seed publish failed for %s: %s", case_dir, exc)
 
 
+def _read_march_schemes(path: Path) -> bytes:
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise InfrastructureError("Missing or indirect fvSchemes in steady march")
+    return path.read_bytes()
+
+
+def _pin_march_schemes(polar_dir: Path, outcome: CaseOutcome, expected: str) -> None:
+    """Bind the SIMPLE launch to the angle's eventual dictionary archive."""
+    executed = _read_march_schemes(polar_dir / "system/fvSchemes")
+    if executed != expected.encode():
+        raise InfrastructureError("Steady march fvSchemes differs from its generated recipe")
+    # A forced URANS initializer can be retired to its own failed-pass
+    # archive. Only a primary steady result uses this launch as its proof.
+    if outcome.method_key == "openfoam.rans":
+        outcome._steady_schemes_sha256 = hashlib.sha256(executed).hexdigest()
+
+
 def _solve_cold_marched(
     polar_dir, mesh_dir, airfoil, patches, resolved, spec, fluid, roughness,
     solver_params, runner, solver_timeout, outcome, n_proc=1, cancel_check: CancelCheck = None,
@@ -10843,7 +10868,7 @@ def _solve_cold_marched(
 
     def write_case(sp):
         _check_cancel(cancel_check)
-        _case_builder(
+        builder = _case_builder(
             runner,
             airfoil,
             patches,
@@ -10854,16 +10879,18 @@ def _solve_cold_marched(
             sp,
             n_proc=n_proc,
             dialect=dialect,
-        ).write(polar_dir)
+        )
+        builder.write(polar_dir)
         _link_mesh(polar_dir, mesh_dir, runner)
         # keep only a few time dirs (warm-starts need just the latest as a seed)
         purge = runner.application(polar_dir, "foamDictionary -entry purgeWrite -set 3 system/controlDict")
         if sp.fast_rho_tail_version == 2 and (not purge.ok or purge.timed_out):
             raise InfrastructureError("Compact FAST gas requires verified purgeWrite setup")
+        return builder
 
     def solve_once(sp):
         _check_cancel(cancel_check)
-        write_case(sp)
+        builder = write_case(sp)
         compact_pin = None
         if sp.fast_rho_tail_version == 2:
             from .openfoam.fast_gas_selector import check_compact_start
@@ -10891,6 +10918,8 @@ def _solve_cold_marched(
                 polar_dir, runner, outcome, potential, compact_pin=compact_pin,
             )
         _check_cancel(cancel_check)
+        if not is_density_based(runner):
+            _pin_march_schemes(polar_dir, outcome, builder.render_fv_schemes())
         res = solve_cold_steady(
             polar_dir, runner, sp, n_proc, solver_timeout, seeded=seeded,
             cancel_check=lambda: _check_cancel(cancel_check),
@@ -10927,9 +10956,25 @@ def _solve_cold_marched(
     return res
 
 
-def _solve_warm(polar_dir, spec, solver_params, runner, solver_timeout, n_proc=1, cancel_check: CancelCheck = None):
-    """Warm-start one AoA: rewrite only the velocity BC + lift/drag dirs at the
-    latest (previous-AoA) field and continue simpleFoam from it."""
+def _solve_warm(
+    polar_dir, spec, solver_params, runner, solver_timeout, n_proc=1, cancel_check: CancelCheck = None,
+    *, outcome: CaseOutcome, build_case: Callable[[SolverParams], CaseBuilder],
+):
+    """Carry the accepted field into a fresh angle with its own requested schemes."""
+    _check_cancel(cancel_check)
+    require_steady_retry_custody(polar_dir)
+    # Either the live state or an accepted checkpoint can contain a previous
+    # angle's upwind retry. Only replace that known generated dictionary, while
+    # the solver is stopped. The same generator also selects h/e, K and Ekp.
+    requested = build_case(solver_params).render_fv_schemes()
+    path = polar_dir / "system/fvSchemes"
+    carried = _read_march_schemes(path)
+    if carried != requested.encode():
+        fallback = solver_params.model_copy(update={"momentum_scheme": "upwind"})
+        if carried != build_case(fallback).render_fv_schemes().encode():
+            raise InfrastructureError("Unrecognized fvSchemes in steady march")
+        _check_cancel(cancel_check)
+        atomic_dictionary(path, requested)
     fv = physics.freestream_vector(spec.speed, spec.aoa_deg)
     clear_divergence_condemnation(polar_dir)
     lt_dir = _latest_time_dir(polar_dir)
@@ -10947,6 +10992,7 @@ def _solve_warm(polar_dir, spec, solver_params, runner, solver_timeout, n_proc=1
         _check_cancel(cancel_check)
         runner.application(polar_dir, cmd).check()
     _check_cancel(cancel_check)
+    _pin_march_schemes(polar_dir, outcome, requested)
     res = runner.solver(
         polar_dir,
         dialect_for_runner(runner).steady_solver_command,
@@ -11434,7 +11480,11 @@ def solve_polar_marched(
                     else:
                         res = _solve_warm(
                             polar_dir, spec, steady_solver_params, runner, steady_timeout, n_proc=n_proc,
-                            cancel_check=cancel_check,
+                            cancel_check=cancel_check, outcome=outcome,
+                            build_case=lambda params: _case_builder(
+                                runner, airfoil, patches, resolved, spec, fluid, roughness, params,
+                                n_proc=n_proc, dialect=dialect_for_runner(runner),
+                            ),
                         )
                     if ((selector or rans_solver.fast_rho_tail_version in (1, 2))
                             and isinstance(runner, BudgetedRunner) and isinstance(runner.inner, LocalRunner)
