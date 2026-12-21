@@ -7,6 +7,7 @@ import { FAST_RHO_TAIL_RECIPE, RHO_TAIL_LIMIT } from "./progressive-fast-rho-tai
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
 import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
 import { isFastRhoTailRequestV1 } from "../../engine-client/src/fast-rho-tail";
+import { pilotDispatchesClosed } from "./registered-fast-pilot-drain";
 
 export const REGISTERED_FAST_PILOT = "paused-fast-pilot-only-v3";
 export interface FastPilotReviews {
@@ -95,6 +96,7 @@ export type FastPilotBinding = NonNullable<Awaited<ReturnType<typeof fastPilotBi
  * promise creation serialize on the same solver row. Never recall an issued
  * authorization or infer a physical stop from an expired promise. */
 export async function fastPilotDrained(db: DB, solverId: string) {
+  if (!await pilotDispatchesClosed(db, solverId)) return false;
   const [idle] = await db.execute(sql`
     SELECT solver.metadata->>'fastPilotDrainedAt' AS observed_at,clock_timestamp() AS checked_at
     FROM registered_remote_solvers solver
@@ -106,9 +108,6 @@ export async function fastPilotDrained(db: DB, solverId: string) {
         WHERE (p.registered_solver_id=solver.id OR (p.registered_solver_id IS NULL
           AND p.request_payload->>'solverId'=solver.id::text))
         AND p.status='active' AND p."expiresAt">clock_timestamp())
-      AND NOT EXISTS (SELECT FROM progressive_remote_dispatches d WHERE d.solver_id=solver.id
-      AND NOT EXISTS (SELECT FROM progressive_cfd_execution_stops stopped
-        WHERE stopped.sim_job_id=d.sim_job_id AND stopped.engine_job_id=d.sim_job_id::text))
   `);
   if (!idle || typeof idle.observed_at!=="string") return false;
   const age = new Date(idle.checked_at as string | Date).getTime()-Date.parse(idle.observed_at);

@@ -367,6 +367,12 @@ export type RemoteEngineAdmissionHoldReason =
 /** A remote promise is reconciled independently from admitting new local
  * OpenFOAM work. The allow branch carries the exact live mesh-recovery
  * capability that the engine request and durable job payload must pin. */
+/** Fresh on each dedicated-worker scheduler tick. Missing/invalid replies
+ * hold new work only. Never cache across registrations or across ticks. */
+export interface RemoteAdmissionFence {
+  observed?: { solverId: string; pilotWindowId: string | null };
+}
+
 export type RemoteEngineAdmissionDecision =
   | {
       kind: "allow";
@@ -374,6 +380,7 @@ export type RemoteEngineAdmissionDecision =
       uransRecoveryVersion?: number | null;
       /** Loop-level hint only; the submit permit refreshes the complete proof. */
       diskCandidateFallback?: boolean;
+      fence?: RemoteAdmissionFence;
     }
   | { kind: "hold"; reason: RemoteEngineAdmissionHoldReason };
 
@@ -1111,6 +1118,7 @@ async function heartbeat(
   solvedCount?: number,
   pushedCount?: number,
   capabilityDb?: DB,
+  fence?: RemoteAdmissionFence,
 ): Promise<RemoteSolverHeartbeatResult> {
   if (!settings.remoteSolverRegisteredId) return "transient_failure";
   const solverId = settings.remoteSolverRegisteredId;
@@ -1126,7 +1134,8 @@ async function heartbeat(
     activeAoaCount === 0 && telemetry.execution.reservedCpuSlots === 0 &&
     await db.execute(sql`
       SELECT FROM sweeper_state state JOIN sync_api_settings cfg ON cfg.id=1
-      WHERE state.id=1 AND NOT state.enabled AND cfg.remote_solver_enabled
+      WHERE state.id=1 AND NOT state.enabled AND NOT state.admission_fence_active
+        AND cfg.remote_solver_enabled AND NOT cfg.remote_solver_transfer_paused
         AND cfg.remote_solver_registered_id=${solverId}::uuid
         AND NOT EXISTS (${solverCpuReservedJobIdsSql()})
         AND NOT EXISTS (SELECT FROM sim_jobs job
@@ -1145,7 +1154,10 @@ async function heartbeat(
       {
         method: "POST",
         signal: AbortSignal.timeout(REMOTE_POLL_TIMEOUT_MS),
-        headers: headers(settings),
+        headers: {
+          ...headers(settings),
+          ...(fence ? { "x-xfoilfoam-fast-pilot-fence": "3" } : {}),
+        },
         body: JSON.stringify({
           status,
           activePromiseCount,
@@ -1167,6 +1179,11 @@ async function heartbeat(
     return "transient_failure";
   }
   if (response.status === 404) return "not_found";
+  if (fence && response.ok) {
+    const value = response.headers?.get?.("x-xfoilfoam-fast-pilot-fence");
+    if (value === "ordinary" || (value && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)))
+      fence.observed = { solverId, pilotWindowId: value === "ordinary" ? null : value };
+  }
   if (response.ok && capabilityDb) {
     recordFastWakeProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-wake-probe") === "1");
     recordFastRhoTailProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-rho-tail-probe") === "1");
@@ -1251,7 +1268,7 @@ async function remoteOutcomeCounters(db: DB, settings: Settings) {
 async function reportRemoteSolverFleetHeartbeat(
   db: DB,
   settings: Settings,
-  options: { includeOutcomeCounters: boolean },
+  options: { includeOutcomeCounters: boolean; fence?: RemoteAdmissionFence },
   capabilityDb: DB = db,
 ): Promise<{
   remoteCap: number;
@@ -1280,6 +1297,7 @@ async function reportRemoteSolverFleetHeartbeat(
     counters?.solvedCount,
     counters?.pushedCount,
     capabilityDb,
+    options.fence,
   );
   return { remoteCap, reservedCpuSlots, heartbeatResult };
 }
@@ -7537,7 +7555,9 @@ async function reopenResolvedConflictDeliveries(
 export async function reconcileRemoteSolverTick(
   db: DB,
   engine: EngineClient,
+  fence?: RemoteAdmissionFence,
 ): Promise<boolean> {
+  if (fence) delete fence.observed;
   const [settings] = await db
     .select()
     .from(syncApiSettings)
@@ -7599,13 +7619,14 @@ export async function reconcileRemoteSolverTick(
       await measureRemoteReconciliationStep("fleet_heartbeat", () =>
         reportRemoteSolverFleetHeartbeat(db, settings, {
           includeOutcomeCounters: true,
+          fence,
         }),
       );
     if (heartbeatResult === "not_found") {
       await clearStaleRemoteSolverRegistration(db, settings);
       return false;
     }
-    return remoteCap > 0 && reservedCpuSlots < remoteCap;
+    return (!fence || !!fence.observed) && remoteCap > 0 && reservedCpuSlots < remoteCap;
   } catch (e) {
     await setStatus(db, "error", e instanceof Error ? e.message : String(e));
     return false;
@@ -7852,6 +7873,9 @@ async function admitRemoteSolverTickRun(
       await setStatus(db, "idle", remoteAdmissionHoldMessage(decision.reason));
       return false;
     }
+    if (decision.fence && (!decision.fence.observed ||
+        decision.fence.observed.solverId !== settings.remoteSolverRegisteredId)) return false;
+    const pilotWindowId = decision.fence?.observed?.pilotWindowId ?? undefined;
     const meshRecoveryVersion = parsedMeshRecoveryVersion(
       decision.meshRecoveryVersion,
     );
@@ -7902,7 +7926,7 @@ async function admitRemoteSolverTickRun(
       const submit = async (jobId: string) => {
         let submitted = false;
         try {
-          const outcome = await submitProgressiveRemoteJob(db, engine, jobId);
+          const outcome = await submitProgressiveRemoteJob(db, engine, jobId, fetch, pilotWindowId);
           submitted = outcome.kind === "submitted";
           if (!submitted) lastOutcome = outcome.kind;
           if (outcome.kind === "stop_required") {
@@ -7961,11 +7985,11 @@ async function admitRemoteSolverTickRun(
             break;
           }
           if (pending.length) {
-            if (await remotePromisePrecalcRecoveryDue(db, decision.uransRecoveryVersion)) {
+            if (!pilotWindowId && await remotePromisePrecalcRecoveryDue(db, decision.uransRecoveryVersion)) {
               await drain();
               continue;
             }
-          } else if (await submitRemotePromisePrecalcRecoveries(
+          } else if (!pilotWindowId && await submitRemotePromisePrecalcRecoveries(
             db, engine, meshRecoveryVersion, decision.uransRecoveryVersion,
           )) {
             admitted = true;
@@ -8025,6 +8049,7 @@ async function admitRemoteSolverTickRun(
             continue;
           }
           // No legacy claim or serial recovery may race an unresolved start.
+          if (pilotWindowId) break;
           if (pending.length) {
             await drain();
             continue;

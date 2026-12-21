@@ -562,15 +562,146 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
 
 // Run inside the pilot journey's real rollback boundary. Use the same
 // admission, promise, dispatch and start code as the registered fleet.
+// Run the worker half against a rollback-only copy of this fixture's settings.
+// The hub's own jobs are not jobs in the worker's namespace.
+const pilotHub = "https://isolated-pilot.invalid/api/sync/v1";
+async function pilotWorker(db: DB, solverId: string, token: string, run: (tx: DB) => Promise<void>) {
+  const prior = process.env;
+  try {
+    process.env = {...prior, AIRFOILFOAM_DEPLOYMENT_ROLE:"remote-solver",
+      ENGINE_CONTROL_PLANE_TOKEN:"isolated-fixture-control-plane-token-only",
+      AIRFOILFOAM_EVIDENCE_BUCKET:"",AIRFOILFOAM_EVIDENCE_REMOTE_ONLY:"false"};
+    await rollback(db,"isolated pilot worker", async tx => {
+      await tx.execute(sql`UPDATE sync_api_settings SET remote_solver_registered_id=${solverId}::uuid,
+        remote_solver_enabled=true,remote_solver_transfer_paused=false,remote_solver_cpu_budget=8,
+        remote_solver_auth_token=${token},upstream_base_url=${pilotHub} WHERE id=1`);
+      await tx.execute(sql`UPDATE sweeper_state SET enabled=false,cpu_slots=8,max_concurrent_jobs=8 WHERE id=1`);
+      await run(tx);
+    });
+  } finally { process.env = prior; }
+}
+
+async function pilotWorkerObservation(db: DB, solverId: string, token: string, family: "wake" | "rho") {
+  const {wakeFixture} = await import("../../../apps/sweeper/test/fast-wake-capability-fixture");
+  const {refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest} =
+    await import("../../../apps/sweeper/src/progressive-worker-capabilities");
+  const {sendRemoteSolverFleetHeartbeat} = await import("../../../apps/sweeper/src/remote-solver");
+  const {health,inventory,workers} = wakeFixture();
+  const engine = {
+    healthDetails: async () => ({...health,urans_recovery_version:14,fast_rho_tail_version:1}),
+    capabilities: async () => ({...inventory,fast_rho_tail_version:1}),
+    fastWakeWorkers: async () => workers,
+    fastRhoTailWorkers: async () => ({...workers,fast_rho_tail_version:1}),
+  } as unknown as import("../../engine-client/src").EngineClient;
+  const samples: Array<{health:{sampledAt:string};metadata:{fastPilotDrainedAt:string|null}}> = [];
+  await pilotWorker(db,solverId,token,async tx => {
+    await tx.execute(sql`CREATE TEMP TABLE sim_jobs (LIKE public.sim_jobs) ON COMMIT DROP;
+      CREATE TEMP TABLE sync_sweep_promises (LIKE public.sync_sweep_promises) ON COMMIT DROP`);
+    const wake = family==="wake";
+    (wake ? recordFastWakeProbeRequest : recordFastRhoTailProbeRequest)(tx,solverId,true);
+    await refreshProgressiveWorkerCapabilities(tx,engine,solverId);
+    const http = vi.spyOn(globalThis,"fetch").mockImplementation(async (url, init) => {
+      expect(String(url)).toBe(`${pilotHub}/solvers/${solverId}/heartbeat`);
+      expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+      samples.push(JSON.parse(String(init?.body)));
+      return Response.json({}, {headers:{[wake ? "x-xfoilfoam-fast-wake-probe" : "x-xfoilfoam-fast-rho-tail-probe"]:"1"}});
+    });
+    try {
+      await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
+      await sendRemoteSolverFleetHeartbeat(tx);
+      await tx.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`);
+      await sendRemoteSolverFleetHeartbeat(tx);
+    } finally { http.mockRestore(); }
+  });
+  expect(samples).toHaveLength(2);
+  expect(samples[0].metadata.fastPilotDrainedAt).toBeNull();
+  expect(samples[1].metadata.fastPilotDrainedAt).toBe(samples[1].health.sampledAt);
+  return samples;
+}
+
+async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:string,startBody:string) {
+  const {submitProgressiveRemoteJob} = await import("../../../apps/sweeper/src/progressive-remote-submission");
+  const id = envelope.scope.executionId;
+  await pilotWorker(db,envelope.solverId,token,async tx=>{
+    await tx.execute(sql`UPDATE sync_sweep_promises SET source_base_url=${pilotHub}
+      WHERE id=${envelope.promiseId}::uuid`);
+    await tx.execute(sql`UPDATE sim_jobs SET request_payload=${JSON.stringify({
+      remoteSolver:true,syncPromiseId:envelope.promiseId,upstreamBaseUrl:pilotHub,
+      engineRequest:envelope.request,remoteProgressiveExecution:envelope,
+    })}::jsonb WHERE id=${id}::uuid`);
+    const native = vi.fn(async () => ({
+      job_id:id,state:"pending",total_cases:1,completed_cases:0,
+      requested_engine:envelope.request.expected_engine,requested_execution_pool:envelope.request.expected_execution_pool,
+    }));
+    const prepare = vi.fn(async () => native);
+    const engine = {prepareFastWakeSubmission:prepare,prepareFastRhoTailSubmission:prepare,
+      maintenanceDisk: async () => ({total_bytes:2**40,free_bytes:2**39,used_pct:50}),
+    } as unknown as import("../../engine-client/src").EngineClient;
+    let pauseDuringAuthorization = false;
+    const grant = vi.fn(async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      expect(String(url)).toBe(`${pilotHub}/progressive-executions/${id}/start`);
+      expect(JSON.parse(String(init?.body))).toEqual({contentSignature:envelope.contentSignature,pilotWindowId:windowId});
+      if (pauseDuringAuthorization) await tx.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`);
+      return new Response(startBody,{status:200,headers:{"content-type":"application/json"}});
+    });
+    const submit = () => submitProgressiveRemoteJob(tx,engine,id,grant,windowId);
+    expect(await submit()).toMatchObject({kind:"waiting"});
+    expect(grant).not.toHaveBeenCalled();
+    await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
+    pauseDuringAuthorization=true;
+    await submit();
+    expect(grant).toHaveBeenCalledOnce();
+    expect(native).not.toHaveBeenCalled();
+    expect(await tx.execute(sql`SELECT FROM progressive_worker_submission_intents WHERE sim_job_id=${id}::uuid`)).toHaveLength(0);
+    pauseDuringAuthorization=false;
+    await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
+    expect(await submit()).toMatchObject({kind:"submitted"});
+    expect(await submit()).toMatchObject({kind:"observe"});
+    expect(native).toHaveBeenCalledOnce();
+  });
+}
+
+async function verifyPilotWithdrawal(db: DB, envelope: Envelope, campaignId: string) {
+  const {pilotDispatchesClosed} = await import("../src/registered-fast-pilot-drain");
+  const {recoverStaleProgressiveRemoteDispatches} = await import("../src/progressive-remote-stale-recovery");
+  const id = envelope.scope.executionId;
+  const closed = (tx: DB) => pilotDispatchesClosed(tx,envelope.solverId);
+  await rollback(db,"withdrawn before authorization",async tx=>{
+    await tx.execute(sql`UPDATE sync_sweep_promises SET status='expired' WHERE id=${envelope.promiseId}::uuid`);
+    await tx.execute(sql`UPDATE sim_jobs SET "updatedAt"=clock_timestamp()-interval '7 hours' WHERE id=${id}::uuid`);
+    expect(await closed(tx)).toBe(false);
+    expect(await recoverStaleProgressiveRemoteDispatches(tx,{campaignId,expectedJobs:1}))
+      .toMatchObject({releasedJobs:[id]});
+    expect(await tx.execute(sql`SELECT FROM results WHERE sim_job_id=${id}::uuid
+      AND status='queued' AND source='queued' AND engine_job_id IS NULL`)).toHaveLength(1);
+    expect(await closed(tx)).toBe(true);
+    expect(await tx.execute(sql`SELECT FROM progressive_cfd_execution_stops WHERE sim_job_id=${id}::uuid`)).toHaveLength(0);
+    for (const change of [
+      sql`UPDATE sim_jobs SET engine_job_id=id::text WHERE id=${id}::uuid`,
+      sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${id}::uuid`,
+      sql`UPDATE sim_jobs SET request_payload=request_payload||'{"remoteStartAuthorization":null}'::jsonb WHERE id=${id}::uuid`,
+      sql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL WHERE sim_job_id=${id}::uuid`,
+      sql`UPDATE progressive_cfd_attempts SET active_seconds=1 WHERE sim_job_id=${id}::uuid`,
+      sql`UPDATE progressive_cfd_attempts SET owner='unknown' WHERE sim_job_id=${id}::uuid`,
+      sql`UPDATE results SET engine_job_id=${randomUUID()} WHERE sim_job_id=${id}::uuid`,
+      sql`UPDATE results SET iterations=1 WHERE sim_job_id=${id}::uuid`,
+      sql`UPDATE sync_sweep_promises SET response_payload=response_payload-'authoritativeLeaseLoss' WHERE id=${envelope.promiseId}::uuid`,
+      sql`UPDATE sync_sweep_promise_points SET status='active' WHERE promise_id=${envelope.promiseId}::uuid`,
+    ]) await rollback(tx,"incomplete withdrawal",async changed=>{
+      await changed.execute(change);
+      expect(await closed(changed)).toBe(false);
+    });
+  });
+}
+
 async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressive-fast-wake-policy").FastWakePolicyScope,
   digest: string, family: "wake" | "rho") {
   const {previewRegisteredShortWorkOnly, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
-    registeredShortWorkOnlyStatus} = await import("../src/registered-short-work-only");
+    registeredShortWorkOnlyStatus,verifyRegisteredFastPilot} = await import("../src/registered-short-work-only");
   const {REGISTERED_FAST_PILOT} = await import("../src/registered-fast-pilot");
   const {prepareProgressiveRemoteDispatch} = await import("../../../apps/sweeper/src/progressive-remote-admission");
   const {authorizeProgressiveRemoteStart} = await import("../src/progressive-remote-start");
   const {pauseCampaign,resumeCampaign} = await import("../src/campaigns");
-  const {OPENCFD_2606_NUMERICS2_ENGINE} = await import("../../engine-client/src/engine-identity");
   const {OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID} = await import("../src/solver-implementations");
   const {solverId,campaignId} = scope;
   const reviews = family==="wake" ? {wakeReviewSha256:digest} : {rhoReviewSha256:digest};
@@ -579,24 +710,27 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
   try {
     process.env.AIRFOILFOAM_DEPLOYMENT_ROLE="hub";
     const until = new Date(Date.now()+600_000);
-    const sampledAt = new Date().toISOString();
-    const metadata = {fastPilotDrainedAt:sampledAt,
-      health:{sampledAt,execution:{activeJobs:0,reservedCpuSlots:0,activeAoaCount:0}},
-      progressiveExecution:{version:1,solverBudgetVersion:2,meshRecoveryVersion:3,uransRecoveryVersion:14,
-      engine:OPENCFD_2606_NUMERICS2_ENGINE,executionPools:["openfoam-opencfd-2606-numerics-2"],
-      ...(family==="wake" ? {fastWakeGatewayVersion:1,fastWakeVersion:1} : {fastRhoTailGatewayVersion:1,fastRhoTailVersion:1})},
-      progressiveExecutionObservedAt:new Date().toISOString()};
-    await db.execute(sql`UPDATE registered_remote_solvers SET metadata=${JSON.stringify(metadata)}::jsonb,
+    const [running,disabled] = await pilotWorkerObservation(db,solverId,token,family);
+    await db.execute(sql`UPDATE registered_remote_solvers SET metadata='{}'::jsonb,
       auth_token_hash=${createHash("sha256").update(token).digest("hex")},credential_version=1,last_heartbeat_at=clock_timestamp()
       WHERE id=${solverId}::uuid`);
     await db.execute(sql`UPDATE solver_execution_pools SET enabled=true
       WHERE solver_implementation_id=${OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID}::uuid`);
     await db.execute(sql`UPDATE sync_api_permissions SET can_fetch=true WHERE data_type='sweeps'`);
     await db.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='polars'`);
+    const heartbeat = (tx:DB,sample:typeof running,expected:string) => withProgressiveSyncApi(tx,async app=>{
+      const response = await app.inject({method:"POST",url:`/api/sync/v1/solvers/${solverId}/heartbeat`,
+        headers:{"x-xfoilfoam-solver-token":token,"x-xfoilfoam-fast-pilot-fence":"3"},payload:sample});
+      expect(response.statusCode,response.body).toBe(200);
+      expect(response.headers["x-xfoilfoam-fast-pilot-fence"]).toBe(expected);
+    });
+    await heartbeat(db,running,"ordinary");
     const preview = (tx:DB) => previewRegisteredShortWorkOnly(tx,solverId,until,REGISTERED_FAST_PILOT,reviews);
     await expect(preview(db)).rejects.toThrow("paused campaign");
     await pauseCampaign(db,campaignId);
     expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
+    await expect(preview(db)).rejects.toThrow("idle registered solver");
+    await heartbeat(db,disabled,"ordinary");
     await rollback(db,"worker has not attested a fresh local drain",async tx=>{
       await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata-'fastPilotDrainedAt'
         WHERE id=${solverId}::uuid`);
@@ -609,6 +743,11 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     expect(opened).toMatchObject({current:true,pilot_hold:true,plan:proposal.plan});
     const windowId = String(opened!.id);
     expect(await enable(proposal.planSha256)).toMatchObject({id:windowId});
+    const verify = (tx: DB,id=windowId) => verifyRegisteredFastPilot(tx,solverId,id,proposal.planSha256);
+    expect(await verify(db)).toMatchObject({id:windowId,current:true,pilot_hold:true});
+    await expect(verify(db,randomUUID())).rejects.toThrow();
+    await heartbeat(db,running,windowId);
+    expect(await verify(db)).toMatchObject({id:windowId});
     const legacy = async (tx: DB) => withProgressiveSyncApi(tx,async app => {
       const response = await app.inject({method:"POST",url:"/api/sync/v1/sweeps/claim",
         headers:{"x-xfoilfoam-solver-token":token},payload:{solverId,limit:1}});
@@ -631,15 +770,26 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     expect(scope.unitIds).toContain(execution.units[0].unitId);
     if (family==="wake") expect(isFastWakeRequestV1(request)).toBe(true);
     else expect(request.solver).toMatchObject({flow_solver_family:"rhoSimpleFoam",fast_rho_tail_version:1});
-    const start = (tx:DB) => authorizeProgressiveRemoteStart(tx,{solverId,executionId:execution.executionId,contentSignature});
+    await verifyPilotWithdrawal(db,dispatch.envelope,campaignId);
+    const input = {solverId,executionId:execution.executionId,contentSignature};
+    const start = (tx:DB) => authorizeProgressiveRemoteStart(tx,{...input,pilotWindowId:windowId});
+    expect(await authorizeProgressiveRemoteStart(db,input)).toMatchObject({kind:"wait"});
+    expect(await authorizeProgressiveRemoteStart(db,{...input,pilotWindowId:randomUUID()})).toMatchObject({kind:"wait"});
     await rollback(db,"review withdrawn before start",async tx=>{
       if (family==="wake") await disableFastWakePolicy(tx,scope,digest);
       else await (await import("../src/progressive-fast-rho-tail-policy")).disableFastRhoTailPolicy(tx,scope,digest);
       expect(await start(tx)).toMatchObject({kind:"wait"});
     });
-    const authorized = await start(db);
+    const startBody = await withProgressiveSyncApi(db,async app=>{
+      const response = await app.inject({method:"POST",url:`/api/sync/v1/progressive-executions/${execution.executionId}/start`,
+        headers:{"x-xfoilfoam-solver-token":token},payload:{contentSignature,pilotWindowId:windowId}});
+      expect(response.statusCode,response.body).toBe(200);
+      return response.body;
+    });
+    const authorized = JSON.parse(startBody).decision;
     expect(authorized).toMatchObject({kind:"authorized",expiresAt:until.toISOString()});
     expect(await start(db)).toEqual(authorized);
+    await verifyPilotResume(db,dispatch.envelope,token,windowId,startBody);
     await rollback(db,"expired exclusive window cannot issue, replay or release itself",async tx=>{
       const past = new Date(Date.now()-60_000).toISOString();
       const plan = {...proposal.plan,expiresAt:past};
@@ -647,6 +797,8 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
         expires_at=${past}::timestamptz,plan=${JSON.stringify(plan)}::jsonb,plan_sha256=${analysisContentHash(plan)}
         WHERE id=${windowId}::uuid`);
       expect(await registeredShortWorkOnlyStatus(tx,solverId)).toMatchObject({current:false,pilot_hold:true});
+      await expect(verify(tx)).rejects.toThrow();
+      await heartbeat(tx,running,windowId);
       expect(await start(tx)).toMatchObject({kind:"wait"});
       expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
       await legacy(tx);

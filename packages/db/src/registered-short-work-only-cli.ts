@@ -3,7 +3,7 @@ import { createClient } from "./client";
 import { REGISTERED_FAST_PILOT } from "./registered-fast-pilot";
 import { REGISTERED_STEADY_MAINTENANCE } from "./registered-steady-maintenance";
 import {
-  enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
+  enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly, verifyRegisteredFastPilot,
   previewRegisteredShortWorkOnly, registeredShortWorkOnlyStatus, isRegisteredShortWorkOnlyTargetedPolicy,
 } from "./registered-short-work-only";
 
@@ -14,8 +14,8 @@ async function main() {
     "expect-sha256": { type: "string" }, window: { type: "string" }, policy: { type: "string" },
   } });
   const [action] = positionals;
-  if (positionals.length !== 1 || !action || !["preview","enable","status","end"].includes(action) || !values.solver)
-    throw new Error("Usage: registered-short-work-only preview|enable|status|end --solver UUID (preview/enable: --until UTC; enable: --expect-sha256 SHA; end: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA])");
+  if (positionals.length !== 1 || !action || !["preview","enable","status","verify-pilot","end"].includes(action) || !values.solver)
+    throw new Error("Usage: registered-short-work-only preview|enable|status|verify-pilot|end --solver UUID (preview/enable: --until UTC; enable/verify-pilot: --expect-sha256 SHA; end/verify-pilot: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA])");
   if ((action === "preview" || action === "enable") && (!values.until || !values.until.endsWith("Z")))
     throw new Error("An explicit absolute UTC expiry ending in Z is required");
   const reviews = values["wake-review-sha256"]!==undefined || values["rho-review-sha256"]!==undefined
@@ -34,6 +34,10 @@ async function main() {
       if (count > 1) throw new Error("Explicit preview/enable requires unambiguous single options");
     }
   }
+  if (action === "verify-pilot" && (values.until !== undefined ||
+      ["solver","window","expect-sha256"].some(option =>
+        process.argv.slice(2).filter(arg => arg === `--${option}` || arg.startsWith(`--${option}=`)).length !== 1)))
+    throw new Error("verify-pilot requires only --solver UUID --window UUID --expect-sha256 SHA");
   const client = createClient();
   try {
     let result;
@@ -45,6 +49,11 @@ async function main() {
         break;
       case "enable":
         result = await enableRegisteredShortWorkOnly(client.db, values.solver, new Date(values.until!), values["expect-sha256"] ?? "", values.policy, reviews);
+        break;
+      case "verify-pilot":
+        result = await client.db.transaction(tx => verifyRegisteredFastPilot(
+          tx as unknown as typeof client.db, values.solver!, values.window!, values["expect-sha256"]!,
+        ), { isolationLevel: "repeatable read", accessMode: "read only" });
         break;
       case "status": result = await registeredShortWorkOnlyStatus(client.db, values.solver); break;
       case "end": result = await endRegisteredShortWorkOnly(client.db, values.solver, values.window ?? ""); break;

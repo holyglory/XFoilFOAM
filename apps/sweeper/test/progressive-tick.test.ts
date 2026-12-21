@@ -160,7 +160,11 @@ afterEach(() => vi.unstubAllEnvs());
 describe("progressive controller tick", () => {
   it("considers one guarded remote candidate while reconciliation and ingestion remain live", async () => {
     vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
-    hooks.remoteReconcile.mockResolvedValue(true);
+    const observed = {solverId:"registered-worker",pilotWindowId:null};
+    hooks.remoteReconcile.mockImplementation(async (_db,_engine,fence) => {
+      fence.observed=observed;
+      return true;
+    });
     hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: true });
     const scope = fixture();
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -178,6 +182,7 @@ describe("progressive controller tick", () => {
     expect(hooks.remoteAdmit).toHaveBeenCalledTimes(1);
     expect(hooks.remoteAdmit).toHaveBeenCalledWith(scope.db, scope.engine, {
       kind: "allow", meshRecoveryVersion: 1, uransRecoveryVersion: 14, diskCandidateFallback: true,
+      fence: {observed},
     });
     expect(hooks.remotePrepare).not.toHaveBeenCalled();
     expect(hooks.admission).not.toHaveBeenCalled();
@@ -185,11 +190,35 @@ describe("progressive controller tick", () => {
     expect(hooks.tickCompleted).toHaveBeenCalledTimes(1);
   });
 
+  it("uses only the fresh dedicated FAST window and never falls through to ordinary work", async () => {
+    vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+    const scope = fixture();
+    const observed = {solverId:"registered-worker",pilotWindowId:"9388c9ef-d13e-48f8-b9c3-87be90a648b4"};
+    hooks.remoteReconcile.mockImplementationOnce(async (_db,_engine,fence) => {
+      fence.observed=observed;
+      return true;
+    }).mockResolvedValueOnce(true); // next tick lacks an authenticated fence
+    await tick(scope.db,scope.engine);
+    await tick(scope.db,scope.engine);
+    expect(hooks.remoteAdmit).toHaveBeenCalledTimes(1);
+    expect(hooks.remoteAdmit).toHaveBeenCalledWith(scope.db,scope.engine,{
+      kind:"allow",meshRecoveryVersion:1,uransRecoveryVersion:14,fence:{observed},
+    });
+    expect(hooks.transfer).toHaveBeenCalledTimes(2);
+    expect(hooks.remotePrepare).not.toHaveBeenCalled();
+    expect(hooks.correction).not.toHaveBeenCalled();
+    expect(hooks.admission).not.toHaveBeenCalled();
+    expect(hooks.tickCompleted).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["hub", "unknown", "unsafe-disk", "safety", "capacity", "paused"])(
     "does not turn a standby refusal into a remote start for %s",
     async (reason) => {
       vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", reason === "hub" ? "hub" : "remote-solver");
-      hooks.remoteReconcile.mockResolvedValue(reason !== "unknown");
+      hooks.remoteReconcile.mockImplementation(async (_db,_engine,fence) => {
+        if (fence && reason !== "unknown") fence.observed={solverId:"registered-worker",pilotWindowId:null};
+        return reason !== "unknown";
+      });
       hooks.disk.mockResolvedValue({ allowed: false, candidateFallbackEligible: reason !== "unsafe-disk" });
       if (reason === "safety") hooks.fence.mockResolvedValue({ active: true, hazardPresent: false });
       if (reason === "capacity") hooks.slots = 3;

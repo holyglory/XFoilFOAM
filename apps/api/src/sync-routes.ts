@@ -7433,7 +7433,10 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
         .object({ executionId: z.string().uuid() })
         .safeParse(req.params);
       const body = z
-        .object({ contentSignature: z.string().regex(/^[a-f0-9]{64}$/) })
+        .object({
+          contentSignature: z.string().regex(/^[a-f0-9]{64}$/),
+          pilotWindowId: z.string().uuid().optional(),
+        })
         .strict()
         .safeParse(req.body);
       if (!params.success || !body.success)
@@ -7464,6 +7467,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
         solverId: solver.id,
         executionId: params.data.executionId,
         contentSignature: body.data.contentSignature,
+        pilotWindowId: body.data.pilotWindowId,
       });
       const [clock] = await db.execute(sql`SELECT clock_timestamp() AS at`);
       return reply.code(decision.kind === "stop" ? 409 : 200).send({
@@ -7799,6 +7803,15 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       reply.header("x-xfoilfoam-fast-wake-probe", "1");
     if (await wantsFastRhoTailProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
       reply.header("x-xfoilfoam-fast-rho-tail-probe", "1");
+    // The dedicated worker asks only on the admission tick. An expired
+    // window still owns the worker until explicit end. This is a restriction,
+    // never start authority. Keep telemetry live on a malformed window.
+    if (req.headers["x-xfoilfoam-fast-pilot-fence"] === "3") {
+      const fence = await activeRegisteredShortWorkOnly(db, authenticated.id, true)
+        .then(active => !active ? "ordinary" : active.plan.version === 3 ? active.id : "hold")
+        .catch(() => "hold");
+      reply.header("x-xfoilfoam-fast-pilot-fence", fence);
+    }
     return { ok: true, solver: remoteSolverStatusPayload(solver) };
   });
 

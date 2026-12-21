@@ -6,6 +6,7 @@ import { pauseCampaign } from "../src/campaigns";
 import { authorizeProgressiveRemoteStart } from "../src/progressive-remote-start";
 import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import { listProgressiveRemoteAssignments } from "../src/progressive-remote-delivery";
+import { pilotDispatchesClosed } from "../src/registered-fast-pilot-drain";
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
 import { EngineError, type EngineClient } from "../../engine-client/src";
 import { receiveProgressiveCampaignAssignments } from "../../../apps/sweeper/src/remote-solver";
@@ -68,6 +69,9 @@ async function expiredRound(
       const pause = await pauseCampaign(hub.db, campaignId, { actor: "staff", reason: "maintenance" });
       expect(pause.campaign.status).toBe("paused");
       expect(pause.cancelledPendingJobs).toBe(1);
+      await worker.sql`INSERT INTO sweeper_state (id,enabled) VALUES(1,false)
+        ON CONFLICT(id) DO UPDATE SET enabled=false`;
+      expect(await pilotDispatchesClosed(hub.db,solverId)).toBe(false);
       expect(await hub.sql`SELECT status,engine_state,engine_job_id,error,
         request_payload ? 'remoteStartAuthorization' AS authorized FROM sim_jobs WHERE id=${executionId}`)
         .toEqual([{ status: "cancelled", engine_state: "cancelled", engine_job_id: null,
@@ -415,6 +419,8 @@ async function expiredRound(
       expect(await hub.sql`SELECT status FROM sim_campaigns WHERE id=${campaignId}`).toEqual([{ status: "paused" }]);
       expect(await hub.sql`SELECT proof->>'ownership_basis' AS basis FROM progressive_cfd_execution_stops
         WHERE sim_job_id=${executionId}`).toEqual([{ basis: "never_started_cancellation_fence" }]);
+      expect(await pilotDispatchesClosed(hub.db,solverId)).toBe(true);
+      expect(await worker.sql`SELECT enabled FROM sweeper_state WHERE id=1`).toEqual([{enabled:false}]);
       expect((await feed()).body.items).toHaveLength(0);
       expect(engine.submitPolar).not.toHaveBeenCalled();
     }

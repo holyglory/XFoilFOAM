@@ -47,6 +47,10 @@ async function localSubmissionReady(
     WHERE job.id = ${envelope.scope.executionId}::uuid AND job.status = 'pending' AND job.engine_job_id IS NULL
       AND ${token ? sql`job.engine_state = 'submitting' AND EXISTS (SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id AND intent.token = ${token}::uuid)` : sql`job.engine_state IS NULL`}
       AND settings.remote_solver_enabled AND settings.remote_solver_registered_id = ${envelope.solverId}::uuid
+      ${usesFastWake(envelope.request) || usesFastRhoTail(envelope.request)
+        ? sql`AND NOT settings.remote_solver_transfer_paused AND EXISTS (
+            SELECT FROM sweeper_state WHERE id=1 AND enabled AND NOT admission_fence_active)`
+        : sql``}
       AND promise.id = ${envelope.promiseId}::uuid AND promise.registered_solver_id = ${envelope.solverId}::uuid
       AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp()
       AND promise.source_base_url = settings.upstream_base_url
@@ -128,11 +132,12 @@ export async function submitProgressiveRemoteJob(
   engine: EngineClient,
   executionId: string,
   fetcher: typeof fetch = fetch,
+  pilotWindowId?: string,
 ): Promise<ProgressiveWorkerSubmitOutcome> {
   const timing = new RemoteStartTiming();
   let outcome: ProgressiveWorkerSubmitOutcome | undefined;
   try {
-    outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing);
+    outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing, pilotWindowId);
     return outcome;
   } finally {
     timing.finish(outcome?.kind ?? "error");
@@ -145,6 +150,7 @@ async function submitTimedRemoteJob(
   executionId: string,
   fetcher: typeof fetch,
   timing: RemoteStartTiming,
+  pilotWindowId?: string,
 ): Promise<ProgressiveWorkerSubmitOutcome> {
   const [owned] = await db.execute(sql`
     SELECT job.request_payload, promise.id AS promise_id, promise.source_base_url,
@@ -189,6 +195,8 @@ async function submitTimedRemoteJob(
       reason:
         "The durable submission intent requires exact engine reconciliation",
     };
+  if (pilotWindowId !== undefined && !usesFastWake(envelope.request) && !usesFastRhoTail(envelope.request))
+    return { kind: "waiting", reason: "Dedicated FAST window excludes ordinary work" };
   timing.enter("checkpoint");
   const checkpoint = await pollProgressiveCheckpointStage(db, envelope, {
     baseUrl,
@@ -259,7 +267,7 @@ async function submitTimedRemoteJob(
         "content-type": "application/json",
         "x-xfoilfoam-solver-token": String(owned.auth_token),
       },
-      body: JSON.stringify({ contentSignature: envelope.contentSignature }),
+      body: JSON.stringify({ contentSignature: envelope.contentSignature, pilotWindowId }),
     },
   );
   const body = (await response.json()) as {

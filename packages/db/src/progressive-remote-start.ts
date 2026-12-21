@@ -26,7 +26,7 @@ export type ProgressiveRemoteStartDecision =
 
 export async function authorizeProgressiveRemoteStart(
   db: DB,
-  input: { solverId: string; executionId: string; contentSignature: string },
+  input: { solverId: string; executionId: string; contentSignature: string; pilotWindowId?: string },
 ): Promise<ProgressiveRemoteStartDecision> {
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
@@ -177,6 +177,7 @@ export async function authorizeProgressiveRemoteStart(
       !settings?.enabled ||
       settings.remote_solver_enabled ||
       !solver.recent ||
+      input.pilotWindowId !== pilotWindowId ||
       (generation.campaign_status === "paused") !== (pilotWindowId !== undefined)
     )
       return {
