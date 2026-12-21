@@ -1,0 +1,59 @@
+import { RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES } from "@aerodb/core/polar-fit";
+import { sql, type SQL } from "drizzle-orm";
+
+/** Rebind the signed guard to this attempt's verified archive. The engine
+ * checks the actual log and coefficient bytes. Registration authenticates
+ * the member set. A prior generation, another point's log or the initial
+ * segment of a continued hold must never stand in for the final window. */
+export function fastWakeArchivedHoldSql(raw: SQL): SQL {
+  const start = sql`${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES - 1}::int`;
+  const last = sql`'openfoam/postProcessing/forceCoeffs1/' ||
+    (${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES}::int)::text || '/coefficient.dat'`;
+  return sql`EXISTS (
+    SELECT FROM solver_evidence_archives custody
+    JOIN solver_evidence_blobs blob ON blob.id=custody.blob_id AND blob."verifiedAt" IS NOT NULL
+    JOIN solver_evidence_artifact_members manifest ON manifest.archive_id=custody.id
+      AND manifest.member_path='evidence_manifest.json'
+    JOIN solver_evidence_artifacts document ON document.id=manifest.artifact_id AND document.kind='manifest'
+    JOIN solver_evidence_artifact_members log ON log.archive_id=custody.id
+      AND log.member_path='openfoam/logs/' || ${raw}.engine_case_slug || '/log.a0'
+    JOIN solver_evidence_artifacts stdout ON stdout.id=log.artifact_id
+      AND stdout.kind='log' AND stdout.role='log'
+    JOIN LATERAL (
+      SELECT member_path,artifact_id FROM solver_evidence_artifact_members m
+      WHERE m.archive_id=custody.id AND m.member_path IN
+        ('openfoam/postProcessing/forceCoeffs1/0/coefficient.dat', ${last})
+      ORDER BY (m.member_path=${last}) DESC LIMIT 1
+    ) segment ON true
+    JOIN solver_evidence_artifacts force_file ON force_file.id=segment.artifact_id
+      AND force_file.kind='force_coefficients' AND force_file.role='force_coefficients'
+    WHERE custody.result_attempt_id=${raw}.id AND custody.result_id=${raw}.result_id AND custody.state='current'
+      AND document.result_attempt_id=${raw}.id AND document.result_id=${raw}.result_id
+      AND stdout.result_attempt_id=${raw}.id AND stdout.result_id=${raw}.result_id
+      AND force_file.result_attempt_id=${raw}.id AND force_file.result_id=${raw}.result_id
+      AND stdout.byte_size>0 AND force_file.byte_size>0 AND document.byte_size>0
+      AND stdout.sha256 ~ '^[0-9a-f]{64}$' AND force_file.sha256 ~ '^[0-9a-f]{64}$'
+      AND ${raw}.iterations BETWEEN 200 AND 1500 AND NOT ${raw}.first_order_fallback
+      AND ${raw}.evidence_payload->'fast_wake_hold_guard'=jsonb_build_object(
+        'version',1,'sample_count',200,'start_iteration',${start},'end_iteration',${raw}.iterations,
+        'k_bound_iterations',0,'omega_bound_iterations',0,'pressure_limited_iterations',0,
+        'log_sha256',stdout.sha256,'coefficient_sha256',force_file.sha256)
+      AND ${raw}.evidence_payload @> jsonb_build_object(
+        'case_slug',${raw}.engine_case_slug,'iterations',${raw}.iterations,'first_order_fallback',false,
+        'mesh_recovery_version',3,'failure_disposition','none','method_key','openfoam.rans','fidelity','rans',
+        'converged',true,'unsteady',false,'cl',${raw}.cl,'cd',${raw}.cd,'cm',${raw}.cm,
+        'rans_hold_certificate',jsonb_build_object(
+          'reducer_version',${RANS_HOLD_CERTIFICATE_VERSION}::text,'certified',true,
+          'required_sample_count',200,'sample_count',200,'start_iteration',${start},'end_iteration',${raw}.iterations,
+          'relative_tolerance',0.0025,'absolute_floor',0.001,
+          'cl',jsonb_build_object('mean',${raw}.cl),'cd',jsonb_build_object('mean',${raw}.cd),
+          'cm',jsonb_build_object('mean',${raw}.cm)),
+        'evidence_artifacts',jsonb_build_array(
+          jsonb_build_object('kind','manifest','path','a0/evidence/evidence_manifest.json',
+            'sha256',document.sha256,'byte_size',document.byte_size),
+          jsonb_build_object('kind','log','role','log','path','a0/evidence/' || log.member_path,
+            'sha256',stdout.sha256,'byte_size',stdout.byte_size),
+          jsonb_build_object('kind','force_coefficients','role','force_coefficients','path','a0/evidence/' || segment.member_path,
+            'sha256',force_file.sha256,'byte_size',force_file.byte_size)))
+  )`;
+}

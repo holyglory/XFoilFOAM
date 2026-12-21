@@ -1,5 +1,6 @@
 import { verifySpentMaterialPages } from "../test-support/spent-material-pages";
 import { createHash, randomUUID } from "node:crypto";
+import { parseEvidenceManifest } from "../src/evidence-archive-manifest";
 import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
 import {
   adoptProgressiveSubsonicPriority,
@@ -16582,7 +16583,11 @@ describe("persistent progressive polar cache", () => {
 async function retainStorageRecoveryArchive(
   connection: DB,
   delivery: Parameters<typeof recordProgressiveRemoteEvidenceReceipt>[1],
+  fixture?: { manifest: Buffer; evidenceBase: string },
 ) {
+  const memberSet = fixture ? parseEvidenceManifest(fixture.manifest).memberSet : progressiveArchiveMembers;
+  const storedSha256 = fixture ? createHash("sha256").update("isolated-wake-bundle").update(fixture.manifest).digest("hex")
+    : "c".repeat(64);
   const [attempt] = await connection
     .select()
     .from(resultAttempts)
@@ -16596,17 +16601,17 @@ async function retainStorageRecoveryArchive(
   const uploadId = randomUUID();
   const identity = {
     bucket: "isolated-storage-recovery",
-    objectKey: `solver-evidence/v1/sha256/cc/${"c".repeat(64)}.tar.zst`,
+    objectKey: `solver-evidence/v1/sha256/${storedSha256.slice(0, 2)}/${storedSha256}.tar.zst`,
     generation: "9007199254740993123",
     crc32c: "ImIEBA==",
-    storedSha256: "c".repeat(64),
+    storedSha256,
     storedByteSize: 500,
     tarSha256: "d".repeat(64),
     tarByteSize: 1500,
-    manifestSha256: progressiveArchiveManifestSha256,
-    manifestByteSize: progressiveArchiveManifestBytes.byteLength,
+    manifestSha256: fixture ? createHash("sha256").update(fixture.manifest).digest("hex") : progressiveArchiveManifestSha256,
+    manifestByteSize: (fixture?.manifest ?? progressiveArchiveManifestBytes).byteLength,
     zstdLevel: 3,
-    bundledFileCount: 1,
+    bundledFileCount: memberSet.length - 1,
     verifiedAt: new Date(),
   };
   const owner = {
@@ -16681,9 +16686,9 @@ async function retainStorageRecoveryArchive(
     resultAttemptId: attempt.id,
     sourceArtifactId: bundle.id,
     manifestArtifactId: manifest.id,
-    evidenceBase: "isolated-case",
+    evidenceBase: fixture?.evidenceBase ?? "isolated-case",
     identity,
-    memberSet: progressiveArchiveMembers,
+    memberSet,
   });
   expect(
     await readProgressiveEvidenceCustodyReceipt(connection, delivery, uploadId),

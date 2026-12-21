@@ -3,6 +3,7 @@ import type {
   JobResult,
   JobStatus,
 } from "../../engine-client/src/types";
+import { assertFastWakePoint } from "../../engine-client/src/fast-wake-hold";
 import {
   isEngineRuntimeIdentity,
   isEngineIdentity,
@@ -554,6 +555,7 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
           point.solver_active_seconds,
         );
         validateProvenance(point, true);
+        assertFastWakePoint(envelope.request, envelope.scope, point, result.mesh_recovery_version);
         if (point.solver_budget != null) {
           const guard = point.solver_budget;
           if (

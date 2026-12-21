@@ -1,4 +1,7 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
+import { hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
+import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/fast-wake";
+import { fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
@@ -793,7 +796,8 @@ export async function settleProgressiveCfdExecution(
         AND attempt.outcome = 'running' AND unit.state = 'leased'
         AND unit.lease_token = attempt.token AND unit.lease_until <= clock_timestamp()`);
     const [job] = await connection.execute(
-      sql`SELECT status, "ingestedAt" FROM sim_jobs WHERE id = ${simJobId}`,
+      sql`SELECT status, "ingestedAt", request_payload#>>'{engineRequest,mesh,mesher}' AS mesher
+        FROM sim_jobs WHERE id = ${simJobId}`,
     );
     if (
       !job ||
@@ -854,8 +858,15 @@ export async function settleProgressiveCfdExecution(
       )
         return { ...counts, waiting: 1 };
     }
+    const wake = isFastWakeMesher(job.mesher);
     const sources = await connection.execute(sql`
       SELECT receipt.result_attempt_id, raw.regime, raw.unsteady,
+        ${wake ? sql`${fastWakeArchivedHoldSql(sql`raw`)} AND EXISTS (
+          SELECT FROM progressive_remote_evidence_receipts delivery
+          JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=delivery.sim_job_id
+          WHERE delivery.sim_job_id=attempt.sim_job_id AND delivery.result_attempt_id=raw.id
+            AND NOT delivery.storage_only AND dispatch.envelope#>>'{request,mesh,mesher}'=${FAST_WAKE_MESHER_V1}
+        )` : sql`false`} AS archived_hold,
         receipt.evidence_signature, ${attemptDigestColumns(sql`raw`, true)} FROM progressive_cfd_attempts attempt
       JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = attempt.token
       JOIN result_attempts raw ON raw.id = receipt.result_attempt_id WHERE attempt.sim_job_id = ${simJobId}
@@ -878,8 +889,12 @@ export async function settleProgressiveCfdExecution(
         source.regime === "rans" && source.unsteady !== true &&
         hasAmbiguousRansForceGeneration(source.evidence_payload))
       .map((source) => String(source.result_attempt_id));
+    const provedWake = wake ? sources.filter(source => source.archived_hold === true &&
+      hasFastWakeHoldProof(source.evidence_payload)).map(source => String(source.result_attempt_id)) : [];
     const units = await connection.execute(sql`
       SELECT attempt.token, attempt.outcome, attempt.active_seconds AS attempt_active_seconds,
+        EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
+          AND permit.attempt_token=attempt.token) AS wake_claim,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
         ${progressiveCfdEffectiveBudgetSql(sql`unit`)} AS effective_budget_seconds, work.id AS work_id,
         (SELECT extension.state FROM progressive_cfd_budget_extensions extension
@@ -925,6 +940,7 @@ export async function settleProgressiveCfdExecution(
       LEFT JOIN LATERAL (
         SELECT count(*)::int AS count,
           coalesce(bool_or(raw.status = 'done' AND raw.valid_for_polar AND classification.state = 'accepted'
+            ${wake ? sql`AND raw.id=ANY(${sql.param(provedWake)}::uuid[])` : sql``}
             AND NOT (raw.id = ANY(${sql.param(ambiguousAttempts)}::uuid[]))
             AND (work.stage = 2 OR raw.regime = 'rans' OR raw.evidence_payload->>'fidelity' = 'urans_full')
             AND coalesce((SELECT review.verdict FROM result_review_verdicts review WHERE review.result_id = raw.result_id
@@ -1028,10 +1044,12 @@ export async function settleProgressiveCfdExecution(
         throw new Error(
           "Progressive CFD settlement has no exclusive current unit ownership",
         );
-      const complete =
-        unit.numerical_recovery !== true &&
-        (unit.accepted === true ||
-          (unit.stage === 2 && unit.informative === true));
+      // A fitted contributor or a stale classification alone cannot complete
+      // this registered-only experiment. Keep rejected attempts and receipts.
+      const complete = unit.numerical_recovery !== true &&
+        (wake || unit.wake_claim
+          ? job.mesher === FAST_WAKE_MESHER_V1 && unit.wake_claim === true && unit.stage === 2 && unit.accepted === true
+          : unit.accepted === true || (unit.stage === 2 && unit.informative === true));
       if (
         (!complete || recoverableStoredEvidence) &&
         unit.numerical_recovery !== true &&
