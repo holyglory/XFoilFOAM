@@ -411,6 +411,12 @@ def _rho_tail(tmp_path, monkeypatch, *, initial=60, events=None, fault=None, ver
              _params, runner, timeout, outcome, **kwargs):
         (directory / "system").mkdir()
         (directory / "system/controlDict").write_text(CONTROL.replace("endTime 500;", "endTime 2300;"))
+        # Exercise the real generator stamp in the same archive as the hold.
+        from airfoilfoam.case.compressible import CompressibleCaseBuilder
+        (directory / "constant").mkdir(exist_ok=True)
+        CompressibleCaseBuilder._write_numerical_execution(SimpleNamespace(
+            solver=_params, solver_family="rhoSimpleFoam", local_steady=False, _p=directory.joinpath,
+        ))
         (directory / "system/fvSolution").write_text(SOLUTION)
         attempt = "attempt-" + "0" * 32
         source = directory / "pressure_initialization" / attempt
@@ -475,6 +481,8 @@ def test_rho_tail_guard_binds_exact_native_and_continued_holds(tmp_path, monkeyp
         point["error"], point["quality_warnings"])
     assert calls == ([(0, 260)] if initial == 260 else [(0, 2100), (2100, 2300)])
     case = tmp_path / "steady"
+    from test_rans_hold_certificate import assert_signed_pilot_members
+    assert_signed_pilot_members(case, point, find_force_coefficient_files(case)[-1], rho=True)
     proof = point["fast_rho_tail_hold_guard"]
     assert proof == {
         "version": 1, "start_iteration": end-199, "end_iteration": end, "sample_count": 200,
