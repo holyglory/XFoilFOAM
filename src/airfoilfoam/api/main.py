@@ -30,7 +30,7 @@ from ..archive_reduction import (
     reduce_remote_archive_clean_cycles,
 )
 from ..cache import EngineCache
-from ..capabilities import LOCAL_TIME_STEP_VERSION, MESH_RECOVERY_VERSION, SOLVER_BUDGET_VERSION, URANS_INITIALIZATION_VERSION, URANS_RECOVERY_VERSION
+from ..capabilities import FAST_WAKE_VERSION, LOCAL_TIME_STEP_VERSION, MESH_RECOVERY_VERSION, SOLVER_BUDGET_VERSION, URANS_INITIALIZATION_VERSION, URANS_RECOVERY_VERSION
 from ..config import Settings, get_settings
 from ..evidence_runtime import (
     ARCHIVE_MIME_TYPE,
@@ -65,6 +65,7 @@ from ..evidence_upload_broker import (
     settle_brokered_upload_session_intent,
     verify_brokered_upload,
 )
+from ..fast_wake_admission import validate_fast_wake_request
 from ..meshing.base import list_meshers
 from ..models import (
     AirfoilInput,
@@ -78,6 +79,7 @@ from ..models import (
     TurbulenceModel,
 )
 from ..openfoam.dialects import (
+    OPENCFD_2606,
     OPENCFD_2606_IDENTITY,
     UnsupportedEngineIdentity,
     get_openfoam_dialect,
@@ -932,6 +934,7 @@ def create_app() -> FastAPI:
             "version": __version__,
             "build_id": settings.build_id,
             "mesh_recovery_version": MESH_RECOVERY_VERSION,
+            "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in enabled else None,
             "urans_recovery_version": URANS_RECOVERY_VERSION,
             "checkpoint_archive_version": 1,
             "urans_initialization_version": URANS_INITIALIZATION_VERSION,
@@ -978,6 +981,7 @@ def create_app() -> FastAPI:
         ]
         return {
             "meshers": list_meshers(),
+            "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in dialects else None,
             "local_time_step_version": LOCAL_TIME_STEP_VERSION,
             "solver_budget_version": SOLVER_BUDGET_VERSION,
             "turbulence_models": [m.value for m in TurbulenceModel],
@@ -1116,14 +1120,26 @@ def create_app() -> FastAPI:
             )
         # validate airfoil up-front so bad geometry fails fast with 422
         try:
-            load_airfoil(
+            airfoil = load_airfoil(
                 request.airfoil.name, request.airfoil.coordinates,
                 request.airfoil.points, request.airfoil.format,
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=422, detail=f"Invalid airfoil: {exc}")
 
+        try:
+            fast_wake = validate_fast_wake_request(request, airfoil)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail={"code": "invalid_fast_wake_request", "message": str(exc)}) from exc
+
         def worker_preflight() -> None:
+            if fast_wake:
+                from ..worker_control import require_fast_wake_workers
+                try:
+                    require_fast_wake_workers(dialect.queue_name, requested_engine)
+                except Exception as error:
+                    raise SubmissionError("fast_wake_version_mismatch",
+                                          "The serving worker pool has not confirmed FAST wake support") from error
             if request.solver.local_time_step_smoothing is not None:
                 from ..worker_control import require_local_time_step_workers
                 try:
