@@ -9,7 +9,9 @@ import {
   progressiveRemotePointProjection,
   readProgressiveRemoteAssignment,
   sealProgressiveRemoteExecution,
+  settleProgressiveWorkerExpiredFinalReport,
   signProgressiveEvidenceCustodyReceipt,
+  solverInFlightSql,
   syncApiSettings,
   validateProgressiveRemoteReport,
   type DB,
@@ -17,6 +19,7 @@ import {
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
 import { type ArchiveFixture } from "./progressive-report-archive-fixture";
+import { archiveReportFixture } from "../../../packages/db/test-support/progressive-report-archive-fixture";
 import { reconcileTerminalProgressiveMirror } from "../src/progressive-terminal-mirror";
 import { releaseUnacceptedPromiseResults } from "../src/remote-solver";
 
@@ -27,7 +30,7 @@ export async function verifyCompletedResultMirror(
   template: ProgressiveRemoteExecutionEnvelope,
   base: string,
   token: string,
-  count: 2 | 3,
+  count: 1 | 2 | 3,
 ) {
   const { db } = fixture;
   const id = randomUUID(),
@@ -104,7 +107,10 @@ export async function verifyCompletedResultMirror(
     ],
   }));
   const proof = { ...terminal.stopProof!, job_id: id };
-  const reports = [1, 2].map((sequence) =>
+  // A single FAST point may arrive only on the final report. The other
+  // fixtures deliver from an earlier running report and repeat at the stop.
+  const finalSequence = count === 1 ? 1 : 2;
+  const reports = (count === 1 ? [1] : [1, 2]).map((sequence) =>
     validateProgressiveRemoteReport(
       {
         ...original,
@@ -115,17 +121,17 @@ export async function verifyCompletedResultMirror(
         status: {
           ...original.status,
           job_id: id,
-          state: sequence === 1 ? "running" : "completed",
+          state: sequence === finalSequence ? "completed" : "running",
           total_cases: count,
           completed_cases: count,
         },
         result: {
           ...original.result!,
           job_id: id,
-          state: sequence === 1 ? "running" : "completed",
+          state: sequence === finalSequence ? "completed" : "running",
           polars: [{ ...original.result!.polars[0]!, points, attempts: [] }],
         },
-        stopProof: sequence === 2 ? proof : null,
+        stopProof: sequence === finalSequence ? proof : null,
       },
       envelope,
     ),
@@ -244,9 +250,9 @@ export async function verifyCompletedResultMirror(
       FROM results WHERE id=${result}::uuid`);
   }
   const rollback = new Error("independent completed-result fixture");
-  async function fork(op: (c: DB) => Promise<void>) {
+  async function fork(op: (c: DB) => Promise<void>, parent = db) {
     try {
-      await db.transaction(async (t) => {
+      await parent.transaction(async (t) => {
         await op(t as unknown as DB);
         throw rollback;
       });
@@ -432,6 +438,103 @@ export async function verifyCompletedResultMirror(
     (SELECT to_jsonb(job) FROM sim_jobs job WHERE job.id=${id}::uuid) AS job,
     (SELECT jsonb_agg(to_jsonb(intent) ORDER BY intent.sim_job_id) FROM progressive_worker_submission_intents intent
       WHERE intent.sim_job_id=${id}::uuid) AS intents`);
+  // End-to-end handoff: the authenticated hub retired the scheduling promise
+  // while the completed worker result and scientific receipts stay unchanged.
+  await fork(async (c) => {
+    await c.execute(sql`UPDATE results SET status='done',source='solved' WHERE sim_job_id=${id}::uuid`);
+    await c.execute(sql`INSERT INTO result_classifications(result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,
+      aoa_deg,regime,classifier_version,state)
+      SELECT id,current_result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,'terminal-completion-fixture','accepted'
+      FROM results WHERE sim_job_id=${id}::uuid`);
+    const { job: beforeJob, ...beforeScience } = (await snapshot(c))[0]!;
+    expect(await run(c)).toMatchObject({ outcome: "reconciled", sequence: finalSequence });
+    const closed = await promise(c);
+    expect(closed!.value).toMatchObject({ status: "cancelled", response_payload: {
+      registeredTerminalMirror: { executionId: id, completedReportBinding: expect.stringMatching(/^[a-f0-9]{64}$/) },
+    } });
+    const state = (tx: DB) => tx.execute(sql`SELECT status,engine_state,error,"ingestedAt" IS NOT NULL AS ingested,
+      total_cases,completed_cases FROM sim_jobs WHERE id=${id}::uuid`);
+    if (count === 1) {
+      for (const field of ["completedReportBinding", "assignmentSignature", "reportSignature", "stopProofSignature",
+        "executionId", "engineJobId", "solverId", "sequence"]) {
+        await fork(async tx => {
+          await tx.execute(sql`UPDATE sync_sweep_promises SET response_payload=response_payload
+            #- ARRAY['registeredTerminalMirror',${field}::text] WHERE id=${promiseId}::uuid`);
+          expect(await settleProgressiveWorkerExpiredFinalReport(tx, id)).toBe(true);
+          expect((await state(tx))[0], field).toMatchObject({ status: "cancelled", error: null });
+        }, c);
+      }
+      for (const change of [
+        sql`UPDATE sync_sweep_promises SET response_payload=response_payload||'{"authoritativeLeaseLoss":true}'::jsonb WHERE id=${promiseId}::uuid`,
+        sql`UPDATE registered_remote_solvers SET revoked_at=clock_timestamp() WHERE id=${envelope.solverId}::uuid`,
+        sql`UPDATE sim_jobs SET status='cancelled' WHERE id=${id}::uuid`,
+        sql`UPDATE sim_jobs SET status='failed',engine_state='failed' WHERE id=${id}::uuid`,
+        sql`UPDATE sim_jobs SET completed_cases=0 WHERE id=${id}::uuid`,
+        sql`INSERT INTO progressive_worker_staging_failures(sim_job_id,sequence,attempt_count,retry_after,last_error)
+          VALUES(${id}::uuid,1,1,clock_timestamp(),'fixture refusal')`,
+        sql`INSERT INTO progressive_worker_evidence_delivery_claims(sim_job_id,sequence,result_attempt_id,point_content_signature,claim_token,claim_expires_at)
+          VALUES(${id}::uuid,1,${first.attempt}::uuid,${first.point},gen_random_uuid(),clock_timestamp()+interval '1 minute')`,
+        sql`DELETE FROM progressive_worker_archive_receipts WHERE sim_job_id=${id}::uuid`,
+      ]) await fork(async tx => {
+        await tx.execute(change);
+        expect(await settleProgressiveWorkerExpiredFinalReport(tx, id)).toBe(true);
+        expect((await state(tx))[0]).toMatchObject({ status: "cancelled", error: null });
+      }, c);
+      await fork(async tx => {
+        await tx.execute(sql`INSERT INTO progressive_worker_report_conflicts(sim_job_id,sequence,content_signature,report,reason)
+          VALUES(${id}::uuid,1,${reports[0]!.contentSignature},${JSON.stringify(reports[0]!.report)}::jsonb,'report conflict')`);
+        expect(await settleProgressiveWorkerExpiredFinalReport(tx, id)).toBe(true);
+        expect((await state(tx))[0]).toMatchObject({
+          status: "cancelled", error: "Remote scope closed with recorded evidence conflicts",
+        });
+      }, c);
+      await fork(async tx => {
+        await tx.execute(sql`DELETE FROM progressive_worker_hub_receipts WHERE sim_job_id=${id}::uuid`);
+        expect(await settleProgressiveWorkerExpiredFinalReport(tx, id)).toBe(false);
+        expect((await state(tx))[0]).toMatchObject({ ingested: false });
+      }, c);
+      await fork(async tx => {
+        const later = validateProgressiveRemoteReport({ ...reports[0]!.report, sequence: 2 }, envelope);
+        await tx.execute(sql`INSERT INTO progressive_worker_reports(sim_job_id,sequence,content_signature,report)
+          VALUES(${id}::uuid,2,${later.contentSignature},${JSON.stringify(later.report)}::jsonb)`);
+        expect(await settleProgressiveWorkerExpiredFinalReport(tx, id)).toBe(false);
+        await acknowledgeProgressiveWorkerReport(tx, { executionId: id, solverId: envelope.solverId,
+          sequence: 2, contentSignature: later.contentSignature });
+        expect(await settleProgressiveWorkerExpiredFinalReport(tx, id)).toBe(true);
+        expect((await state(tx))[0]).toMatchObject({ status: "cancelled", error: null });
+      }, c);
+    } else {
+      await fork(async tx => {
+        // Earlier deliveries still exist. A missing final link must not pass.
+        await tx.execute(sql`DELETE FROM progressive_worker_evidence_attempts WHERE sim_job_id=${id}::uuid
+          AND sequence=${finalSequence} AND result_attempt_id=${first.attempt}::uuid`);
+        expect(await settleProgressiveWorkerExpiredFinalReport(tx, id)).toBe(true);
+        expect((await state(tx))[0]).toMatchObject({ status: "cancelled", error: null });
+      }, c);
+    }
+    expect(await settleProgressiveWorkerExpiredFinalReport(c, id)).toBe(true);
+    expect(await state(c)).toEqual([{ status: "done", engine_state: "completed", ingested: true,
+      error: null, total_cases: count, completed_cases: count }]);
+    expect(await settleProgressiveWorkerExpiredFinalReport(c, id)).toBe(false);
+    const { job: afterJob, ...afterScience } = (await snapshot(c))[0]!;
+    expect(afterScience).toEqual(beforeScience);
+    expect(afterJob).toEqual({ ...(beforeJob as object), ingestedAt: expect.any(String),
+      finishedAt: expect.any(String), updatedAt: expect.any(String) });
+    expect(await promise(c)).toEqual(closed);
+
+    // Archive a private copy and exercise the real drain selector with the
+    // predecessor from settlement. A cancelled predecessor must still veto it.
+    await c.execute(sql`CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
+      SELECT * FROM public.progressive_worker_reports WHERE sim_job_id=${id}::uuid`);
+    await archiveReportFixture(c, "worker", id, finalSequence);
+    await c.execute(sql`UPDATE sim_jobs SET ingest_lease_previous_status=status,status='ingesting',
+      ingest_lease_claimed_at=clock_timestamp(),ingest_lease_expires_at=clock_timestamp()+interval '1 minute',
+      ingest_lease_token=gen_random_uuid()::text WHERE id=${id}::uuid`);
+    const active = () => c.execute(sql`SELECT ${solverInFlightSql()} AS busy FROM sim_jobs WHERE id=${id}::uuid`);
+    expect(await active()).toEqual([{ busy: false }]);
+    await c.execute(sql`UPDATE sim_jobs SET ingest_lease_previous_status='cancelled' WHERE id=${id}::uuid`);
+    expect(await active()).toEqual([{ busy: true }]);
+  });
   for (const layout of ["result-owned", "attempt-only", "paired"] as const) await fork(async (c) => {
     const resultOwner = layout === "result-owned";
     await c.execute(sql`INSERT INTO result_classifications(result_id,result_attempt_id,airfoil_id,simulation_preset_revision_id,

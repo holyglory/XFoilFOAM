@@ -3,7 +3,8 @@ import { sql } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import type { DB } from "./client";
-import { canonicalAnalysisJson } from "./analysis-target";
+import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
+import { validateProgressiveExecutionStopProof } from "./progressive-execution-stop-proof";
 import {
   MAX_PROGRESSIVE_PUBLICATION_REPORTS,
   canRepeatLiveReport,
@@ -227,6 +228,122 @@ export async function settleProgressiveWorkerFinalReport(
   });
 }
 
+// The registered mirror verifies every distinct original result before closing
+// its promise. Bind that scan to the same report versions and exact staged
+// associations through the subsequent ingestion transaction, without reading
+// any scientific body again. A changed row invalidates the handoff.
+export const workerMirrorReportStamp = sql`sha256(pg_catalog.record_send(ROW(r.sequence,r.content_signature,r.assignment_signature,
+    r.tableoid,r.xmin::text,r.ctid,e.content_signature,links.points)))`;
+export const workerMirrorStagingReceipt = sql`LEFT JOIN progressive_worker_evidence_receipts e ON e.sim_job_id=r.sim_job_id AND e.sequence=r.sequence
+  LEFT JOIN LATERAL (SELECT string_agg(a.point_content_signature||':'||a.result_attempt_id::text,',' ORDER BY a.point_content_signature COLLATE "C",a.result_attempt_id) AS points
+    FROM progressive_worker_evidence_attempts a WHERE a.sim_job_id=r.sim_job_id AND a.sequence=r.sequence) links ON true`;
+export function workerMirrorReportBinding(jobId: ReturnType<typeof sql>) {
+  return sql`(SELECT encode(sha256(string_agg(${workerMirrorReportStamp},''::bytea ORDER BY r.sequence)),'hex')
+    FROM progressive_worker_reports r ${workerMirrorStagingReceipt} WHERE r.sim_job_id=${jobId})`;
+}
+
+// Only retain an existing successful projection. Neither a closed scheduling
+// lease, a conflict acknowledgement nor a count of received rows proves it.
+function keepCompletedMirror(executionId: string, candidate: Record<string, unknown>) {
+  if (candidate.status !== "done" || candidate.engine_state !== "completed" ||
+      candidate.promise_status !== "cancelled" || !candidate.completed_binding)
+    return sql`false`;
+  const stop = candidate.stop_proof as ProgressiveRemoteReport["stopProof"];
+  if (stop?.job_id !== executionId || stop.fence !== "terminal_result" ||
+      stop.ownership_basis !== "recorded_execution_namespace") return sql`false`;
+  let envelope;
+  try {
+    validateProgressiveExecutionStopProof(stop);
+    envelope = verifyProgressiveRemoteExecution(candidate.envelope, {
+      executionId, solverId: String(candidate.solver_id), promiseId: String(candidate.promise_id),
+      contentSignature: String(candidate.assignment_signature),
+    });
+  } catch {
+    return sql`false`;
+  }
+  return sql`EXISTS (
+    SELECT FROM sync_sweep_promises p
+    JOIN sync_api_settings cfg ON cfg.id=1 AND cfg.remote_solver_enabled AND NOT cfg.remote_solver_transfer_paused
+      AND cfg.remote_solver_auth_token<>'' AND cfg.remote_solver_registered_id=p.registered_solver_id
+      AND cfg.upstream_base_url=p.source_base_url
+    JOIN registered_remote_solvers solver ON solver.id=p.registered_solver_id
+      AND solver.instance_id=cfg.instance_id::text AND solver.revoked_at IS NULL
+    JOIN progressive_worker_submission_intents i ON i.sim_job_id=j.id
+    CROSS JOIN LATERAL (SELECT sequence,report,content_signature,assignment_signature,stopped_engine_job_id,acknowledged_at
+      FROM progressive_worker_reports WHERE sim_job_id=j.id ORDER BY sequence DESC LIMIT 1) last_report
+    JOIN progressive_worker_evidence_receipts staged ON staged.sim_job_id=j.id
+      AND staged.sequence=last_report.sequence AND staged.content_signature=last_report.content_signature
+    WHERE j.status='done' AND j.engine_state='completed' AND j.engine_job_id=j.id::text
+      AND j.completed_cases=j.total_cases AND j.total_cases=${envelope.scope.units.length} AND j.total_cases>0
+      AND j.request_payload->'engineRequest'=j.request_payload#>'{remoteProgressiveExecution,request}'
+      AND p.id=${envelope.promiseId}::uuid AND p.status='cancelled' AND p."cancelledAt" IS NOT NULL
+      AND p.registered_solver_id=${envelope.solverId}::uuid AND p.source_base_url=j.request_payload->>'upstreamBaseUrl'
+      AND p.request_payload->>'progressiveExecutionId'=j.id::text AND p.request_payload->>'executionContract'='progressive-cfd-v1'
+      AND p.request_payload->>'solverId'=solver.id::text AND p.request_payload->>'upstreamBaseUrl'=cfg.upstream_base_url
+      AND p.request_payload->>'remoteSolver'='true' AND p.airfoil_id=j.airfoil_id
+      AND p.simulation_preset_revision_id=j.simulation_preset_revision_id AND p.aoa_count=j.total_cases
+      AND coalesce(p.response_payload->'authoritativeLeaseLoss','false'::jsonb)='false'::jsonb
+      AND NOT (p.response_payload ? 'remoteCancellation')
+      AND i.assignment_signature=${envelope.contentSignature} AND last_report.assignment_signature=i.assignment_signature
+      AND last_report.stopped_engine_job_id=j.engine_job_id AND last_report.acknowledged_at IS NOT NULL
+      AND last_report.report->'stopProof'=${JSON.stringify(stop)}::jsonb
+      AND last_report.report->>'executionId'=j.id::text AND last_report.report->>'promiseId'=p.id::text
+      AND last_report.report->>'solverId'=solver.id::text AND last_report.report->>'sequence'=last_report.sequence::text
+      AND last_report.report#>>'{status,job_id}'=j.id::text AND last_report.report#>>'{status,state}'='completed'
+      AND last_report.report#>>'{result,state}'='completed'
+      AND last_report.report#>>'{status,total_cases}'=j.total_cases::text
+      AND last_report.report#>>'{status,completed_cases}'=j.completed_cases::text
+      AND p.response_payload->'registeredTerminalMirror' @> jsonb_build_object(
+        'executionId',j.id::text,'engineJobId',j.engine_job_id,'solverId',solver.id::text,
+        'assignmentSignature',i.assignment_signature,'sequence',last_report.sequence,
+        'reportSignature',last_report.content_signature,'stopProofSignature',${analysisContentHash(stop)}::text,
+        'completedReportBinding',${workerMirrorReportBinding(sql`j.id`)})
+      AND NOT EXISTS (SELECT FROM progressive_remote_dispatches WHERE sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_attempts WHERE sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_report_conflicts WHERE sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_staging_failures WHERE sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_delivery_failures WHERE sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM progressive_worker_archive_deliveries WHERE sim_job_id=j.id)
+      AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries d WHERE (d.promise_id=p.id OR d.sim_job_id=j.id)
+        AND d.state NOT IN ('delivered','superseded'))
+      AND NOT EXISTS (SELECT FROM sync_remote_promise_cancellations c WHERE c.promise_id=p.id AND c.state<>'delivered')
+      AND NOT EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=j.id
+        AND (claim_expires_at IS NULL OR claim_expires_at>clock_timestamp()))
+      AND (SELECT count(*)=j.total_cases AND count(DISTINCT a.aoa_deg)=j.total_cases
+        FROM progressive_worker_evidence_attempts f JOIN result_attempts a ON a.id=f.result_attempt_id
+        WHERE f.sim_job_id=j.id AND f.sequence=last_report.sequence)
+      -- An earlier report may own the delivery of the exact same point. Check
+      -- each unique attempt once even when many reports repeat it.
+      AND NOT EXISTS (
+        SELECT FROM (SELECT DISTINCT sim_job_id,result_attempt_id,point_content_signature
+          FROM progressive_worker_evidence_attempts WHERE sim_job_id=j.id) s
+        LEFT JOIN progressive_worker_hub_receipts h ON h.sim_job_id=s.sim_job_id
+          AND h.result_attempt_id=s.result_attempt_id AND h.point_content_signature=s.point_content_signature
+        LEFT JOIN result_attempts a ON a.id=s.result_attempt_id AND a.sim_job_id=j.id AND a.engine_job_id=j.engine_job_id
+        WHERE (a.status='done' AND a.airfoil_id=j.airfoil_id
+          AND a.aoa_deg=ANY(${sql.param(envelope.scope.units.map(unit => unit.alpha))}::double precision[])
+          AND a.simulation_preset_revision_id=j.simulation_preset_revision_id AND j.bc_ids ? a.bc_id::text
+          AND a.result_id IS NOT NULL AND h.receipt @> jsonb_build_object(
+            'kind','retained-progressive-attempt','version',1,'storageOnly',false,
+            'executionId',j.id::text,'sequence',h.sequence,'pointContentSignature',s.point_content_signature,
+            'remoteResultAttemptId',a.id::text,'remoteResultId',a.result_id::text)
+          AND EXISTS (SELECT FROM progressive_worker_archive_receipts ar
+            JOIN progressive_worker_reports anchor ON anchor.sim_job_id=ar.sim_job_id AND anchor.sequence=h.sequence
+            WHERE ar.sim_job_id=h.sim_job_id AND ar.point_content_signature=h.point_content_signature
+              AND ar.receipt#>>'{receipt,source,engineJobId}'=j.id::text
+              AND ar.receipt#>>'{receipt,source,promiseId}'=p.id::text
+              AND ar.receipt#>>'{receipt,source,solverId}'=solver.id::text
+              AND ar.receipt#>>'{receipt,source,remoteResultId}'=a.result_id::text
+              AND ar.receipt#>>'{receipt,source,remoteResultAttemptId}'=a.id::text
+              AND ar.receipt#>>'{receipt,source,progressiveEvidence,sequence}'=h.sequence::text
+              AND ar.receipt#>>'{receipt,source,progressiveEvidence,reportContentSignature}'=anchor.content_signature
+              AND ar.receipt#>>'{receipt,source,progressiveEvidence,pointContentSignature}'=h.point_content_signature
+              AND ar.receipt#>>'{receipt,canonical,resultId}'=h.receipt->>'resultId'
+              AND ar.receipt#>>'{receipt,canonical,resultAttemptId}'=h.receipt->>'resultAttemptId')
+        ) IS NOT TRUE)
+  )`;
+}
+
 /**
  * Release a worker execution whose scheduling promise closed after a terminal
  * report was durably received. Every produced evidence point must already be
@@ -240,7 +357,10 @@ export async function settleProgressiveWorkerExpiredFinalReport(
   return db.transaction(async (transaction) => {
     const connection = transaction as unknown as DB;
     const [candidate] = await connection.execute(sql`
-      SELECT job.id
+      SELECT job.id,job.status,job.engine_state,promise.id AS promise_id,promise.status AS promise_status,
+        promise.registered_solver_id AS solver_id,promise.response_payload#>>'{registeredTerminalMirror,completedReportBinding}' AS completed_binding,
+        job.request_payload->'remoteProgressiveExecution' AS envelope,
+        latest.report->'stopProof' AS stop_proof,latest.report->>'assignmentSignature' AS assignment_signature
       FROM sim_jobs job
       JOIN sync_sweep_promises promise
         ON promise.id::text = job.request_payload->>'syncPromiseId'
@@ -269,12 +389,15 @@ export async function settleProgressiveWorkerExpiredFinalReport(
     `);
     if (!candidate) return false;
     const [released] = await connection.execute(sql`
-      UPDATE sim_jobs SET
-        status = 'cancelled',
+      UPDATE sim_jobs j SET
+        status = CASE WHEN ${keepCompletedMirror(executionId, candidate)} THEN j.status ELSE 'cancelled'::sim_job_status END,
         "ingestedAt" = coalesce("ingestedAt", clock_timestamp()),
         "finishedAt" = coalesce("finishedAt", clock_timestamp()),
         "updatedAt" = clock_timestamp(),
-        error = coalesce(error, 'Remote scope closed after terminal evidence; unresolved evidence conflicts retained'),
+        error = coalesce(j.error, CASE WHEN
+          EXISTS (SELECT FROM progressive_worker_delivery_failures WHERE sim_job_id=j.id AND state='conflict')
+          OR EXISTS (SELECT FROM progressive_worker_report_conflicts WHERE sim_job_id=j.id)
+          THEN 'Remote scope closed with recorded evidence conflicts' END),
         ingest_lease_token = NULL,
         ingest_lease_previous_status = NULL,
         ingest_lease_claimed_at = NULL,

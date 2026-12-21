@@ -4620,7 +4620,7 @@ describe("registered terminal progressive mirror reconciliation", () => {
   type MirrorScenario =
     | { kind: "base" }
     | ({ kind: "diagnostic-repeat"; shape: Parameters<typeof verifyDiagnosticRepeatChain>[7]; maintenance?: boolean } & DiagnosticChainHistory)
-    | { kind: "completed-result"; count: 2 | 3 };
+    | { kind: "completed-result"; count: 1 | 2 | 3 };
 
   // Every named case owns the same real worker transaction and role teardown.
   // Only the independent scenario changes; no fixture state crosses cases.
@@ -5163,7 +5163,7 @@ describe("registered terminal progressive mirror reconciliation", () => {
     );
   }
 
-  it.each([2, 3] as const)(
+  it.each([1, 2, 3] as const)(
     "settles independent completed-result snapshots and staging (results %s)",
     (count) => verifyMirror(true, true, { kind: "completed-result", count }),
     120_000,

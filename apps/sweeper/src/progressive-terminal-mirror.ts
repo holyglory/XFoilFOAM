@@ -4,6 +4,9 @@ import { canonicalRemoteHubBaseUrl } from "@aerodb/core";
 import {
   analysisContentHash,
   progressiveReportedPointSources,
+  workerMirrorReportBinding,
+  workerMirrorReportStamp as reportStamp,
+  workerMirrorStagingReceipt as stagingReceipt,
   validateProgressiveRemoteReport,
   verifyProgressiveRemoteExecution,
   type ProgressiveRemoteExecutionEnvelope,
@@ -270,11 +273,6 @@ async function cancelledAtHub(
 // receipt-less observation may still get staged normally after a lease closes.
 // It can represent no new delivery only if the same assignment has already
 // staged that exact SHA and length and positively delivered its evidence.
-const reportStamp = sql`sha256(pg_catalog.record_send(ROW(r.sequence,r.content_signature,r.assignment_signature,
-    r.tableoid,r.xmin::text,r.ctid,e.content_signature,links.points)))`;
-const stagingReceipt = sql`LEFT JOIN progressive_worker_evidence_receipts e ON e.sim_job_id=r.sim_job_id AND e.sequence=r.sequence
-  LEFT JOIN LATERAL (SELECT string_agg(a.point_content_signature||':'||a.result_attempt_id::text,',' ORDER BY a.point_content_signature COLLATE "C",a.result_attempt_id) AS points
-    FROM progressive_worker_evidence_attempts a WHERE a.sim_job_id=r.sim_job_id AND a.sequence=r.sequence) links ON true`;
 function startScan(
   m: Mirror,
   diagnostics: TerminalDiagnostics,
@@ -751,8 +749,7 @@ async function reconcileTerminalMirror(
       : { failedRenderReceipts: renders.pins.length, failedRenderSetSignature: renders.signature } : {}),
   };
   const qualified = sql`SELECT p.id ${owner} WHERE ${binding(m)} AND ${terminal} AND ${obligations}
-    AND (SELECT encode(sha256(string_agg(${reportStamp},''::bytea ORDER BY r.sequence)),'hex')
-      FROM progressive_worker_reports r ${stagingReceipt} WHERE r.sim_job_id=j.id)=${proof}`;
+    AND ${workerMirrorReportBinding(sql`j.id`)}=${proof}`;
   if (options.preview) {
     const [valid] = await db.execute(qualified);
     return {
@@ -781,6 +778,9 @@ async function reconcileTerminalMirror(
           'completedResultReceipts',${completed.length}::int,
           'completedResultReceiptSetSignature',${completed.length ? analysisContentHash(completed) : null}::text,
           'diagnosticReceiptSetSignature',${diagnostics.signature}::text)
+          || ${m.status === "done" && m.engine === "completed"
+            ? sql`jsonb_build_object('completedReportBinding',${proof}::text)`
+            : sql`'{}'::jsonb`}
           || ${JSON.stringify(renders ? options.failedContinuationReceipts
             ? { failedContinuationSetSignature: renders.signature }
             : { failedRenderSetSignature: renders.signature } : {})}::jsonb)

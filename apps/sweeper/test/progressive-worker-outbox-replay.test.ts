@@ -2502,9 +2502,10 @@ it("releases an expired terminal worker scope only after every evidence point is
     await connection.execute(sql`UPDATE sim_jobs SET status='ingesting', engine_state='failed'
       WHERE id=${input.executionId}::uuid`);
     expect(await settleProgressiveWorkerExpiredFinalReport(connection, input.executionId)).toBe(true);
-    const [job] = await connection.execute(sql`SELECT status,"ingestedAt",ingest_lease_token
+    const [job] = await connection.execute(sql`SELECT status,"ingestedAt",ingest_lease_token,error
       FROM sim_jobs WHERE id=${input.executionId}::uuid`);
     expect(job.status).toBe("cancelled");
+    expect(job.error).toBe("Remote scope closed with recorded evidence conflicts");
     expect(job.ingestedAt).not.toBeNull();
     expect(job.ingest_lease_token).toBeNull();
     expect(await settleProgressiveWorkerExpiredFinalReport(connection, input.executionId)).toBe(false);
@@ -2748,7 +2749,7 @@ it("reconciliation reaches terminal worker mirrors after final projection", asyn
   await withFixture(async ({ connection, input }) => {
     await connection.execute(sql`UPDATE sync_sweep_promises
       SET status='expired', "expiresAt"=clock_timestamp()-interval '1 second'`);
-    await connection.execute(sql`UPDATE sim_jobs SET status='failed', engine_state='failed',
+    await connection.execute(sql`UPDATE sim_jobs SET status='failed', engine_state='failed',error='original engine failure',
       "ingestedAt"=NULL, "finishedAt"=clock_timestamp() WHERE id=${input.executionId}::uuid`);
     const engine = {
       getJob: vi.fn(),
@@ -2762,9 +2763,10 @@ it("reconciliation reaches terminal worker mirrors after final projection", asyn
       {jobIds:[input.executionId]},
     );
     expect(result).toMatchObject({inspected:1, stopped:1, errors:[]});
-    const [job] = await connection.execute(sql`SELECT status,"ingestedAt"
+    const [job] = await connection.execute(sql`SELECT status,"ingestedAt",error
       FROM sim_jobs WHERE id=${input.executionId}::uuid`);
     expect(job.status).toBe("cancelled");
+    expect(job.error).toBe("original engine failure");
     expect(job.ingestedAt).not.toBeNull();
     for (const operation of Object.values(engine)) expect(operation).not.toHaveBeenCalled();
   });
@@ -2873,6 +2875,7 @@ it("reports a drained worker only for positively closed historical staging, inde
 
         // Each counterexample starts with the same exact archived receipt.
         for (const [change, cpu] of [
+          [sql`UPDATE sim_jobs SET ingest_lease_previous_status='cancelled'`, 0],
           [sql`UPDATE sim_jobs SET ingest_lease_previous_status='failed'`, 0],
           [sql`UPDATE sim_jobs SET "ingestedAt"=NULL`, 0],
           [sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL`, 0],
