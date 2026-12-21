@@ -11,10 +11,12 @@ export const FAST_WAKE_REVIEW_LIMIT = 8;
 // Probe the grant ledger first, after the campaign mutex. The empty path
 // never joins the ready population. Each ID must still win a locked, exact
 // ordinary admission at the current pass before the review can be spent.
-export function fastWakeHeadsSql(campaignId: string, planRevisionId: string, epochId: string, solverId: string) {
+export function fastWakeHeadsSql(campaignId: string, planRevisionId: string, epochId: string, solverId: string,
+                                 reviewSha256?: string | null) {
   return sql`SELECT permit.unit_id FROM progressive_fast_wake_policies policy
     JOIN progressive_fast_wake_grants permit USING(review_sha256)
     WHERE policy.solver_id=${solverId}::uuid AND policy.expires_at>statement_timestamp()
+      ${reviewSha256 ? sql`AND policy.review_sha256=${reviewSha256}` : sql``}
       AND policy.generation_id IN (SELECT id FROM progressive_generations
         WHERE campaign_id=${campaignId}::uuid AND plan_revision_id=${planRevisionId}::uuid
           AND epoch_id=${epochId}::uuid AND status='active' AND NOT benchmark_only)

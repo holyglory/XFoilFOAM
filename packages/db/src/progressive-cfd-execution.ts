@@ -20,6 +20,8 @@ import {
   normalizeProgressiveMaterialDomainRecoveryRecipe,
   normalizeProgressiveMaterialDomainRecoveryRecipeSql,
 } from "./progressive-cfd-numerical-recovery";
+import { registeredWindowForNewClaim, RegisteredShortWorkOnlyWait } from "./registered-short-work-only";
+import { ownsFastPilotClaim } from "./registered-fast-pilot";
 import type { ProgressiveCfdLease } from "./progressive-cfd";
 import { progressiveContinuationExecutionRecipe } from "./progressive-cfd-continuation-recipe";
 import {
@@ -71,7 +73,16 @@ export async function lockProgressiveCfdExecution(
   const [campaign] = await db.execute(
     sql`SELECT status, current_plan_revision_id FROM sim_campaigns WHERE id = ${lease.campaignId} FOR UPDATE`,
   );
-  if (!campaign || !["active", "attention"].includes(String(campaign.status)))
+  if (lease.fastPilot) {
+    const {windowId,solverId} = lease.fastPilot;
+    const window = await registeredWindowForNewClaim(db,solverId,true);
+    if (!window || !("pilot" in window) || window.id!==windowId || campaign?.status!=="paused" ||
+        lease.owner!==`remote-progressive-${solverId}` || lease.stage!==2 || lease.budgetExtension ||
+        window.pilot.plan.generationId!==lease.generationId || window.pilot.plan.campaignId!==lease.campaignId ||
+        !await ownsFastPilotClaim(db,window.pilot,lease.recipe.recipe_id===FAST_RHO_TAIL_RECIPE ? "rho_tail" : "wake",
+          lease.id,lease.token))
+      throw new RegisteredShortWorkOnlyWait("Dedicated FAST lease no longer matches the paused study");
+  } else if (!campaign || !["active", "attention"].includes(String(campaign.status)))
     throw new Error("Campaign does not admit new CFD execution");
   const [unit] = await db.execute(sql`
     SELECT coalesce(${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}, CASE WHEN local_policy.id IS NOT NULL

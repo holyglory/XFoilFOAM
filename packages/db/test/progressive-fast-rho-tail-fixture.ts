@@ -66,6 +66,12 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
       await tx.execute(sql`UPDATE progressive_cfd_units SET attempts=1 WHERE id=${units[0].id}::uuid`);
       await expect(activateFastRhoTailPolicy(tx,scope,reviewSha256)).rejects.toThrow("fresh exact");
     });
+    await rollback(db,"dedicated paused gas tail with an ordinary fresh sibling",async tx=>{
+      const one = {...scope,unitIds:[scope.unitIds[0]]};
+      const {reviewSha256:digest} = await previewFastRhoTailPolicy(tx,one);
+      await activateFastRhoTailPolicy(tx,one,digest);
+      await pilotFixture.verifyDedicatedFastWindow(tx,one,digest,"rho");
+    });
     expect(await activateFastRhoTailPolicy(db,scope,reviewSha256)).toMatchObject({activated:true,enabled:true});
     expect(await activateFastRhoTailPolicy(db,scope,reviewSha256)).toMatchObject({activated:false,enabled:true});
     expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(true);

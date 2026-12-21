@@ -245,6 +245,7 @@ export async function bindProgressiveRemoteDispatch(
     const payload = job.request_payload as {
       engineRequest: PolarRequest;
       progressive: unknown;
+      fastPilotWindowId?: unknown;
     };
     const envelope = sealProgressiveRemoteExecution({
       solverId: input.solverId,
@@ -347,7 +348,8 @@ export async function bindProgressiveRemoteDispatch(
         AND (${envelope.request.mesh?.mesher === FAST_WAKE_MESHER} OR NOT EXISTS (
           SELECT FROM progressive_fast_wake_claims wake WHERE wake.attempt_token=attempt.token))
         AND work.target_id = ${envelope.scope.targetId} AND work.state = 'pending'
-        AND generation.plan_revision_id = campaign.current_plan_revision_id AND campaign.status IN ('active', 'attention')
+        AND generation.plan_revision_id = campaign.current_plan_revision_id
+        AND ${payload.fastPilotWindowId!==undefined ? sql`campaign.status='paused'` : sql`campaign.status IN ('active', 'attention')`}
       ORDER BY attempt.token FOR UPDATE OF generation, work, unit, attempt
     `);
     const [attemptCount] = await connection.execute(sql`
@@ -414,7 +416,7 @@ export async function bindProgressiveRemoteDispatch(
       throw new Error(
         "The hub stopped remote campaign dispatch during exact binding",
       );
-    await assertRegisteredShortWorkOnlyDispatch(connection, envelope, input.steadyMaintenanceWindowId);
+    await assertRegisteredShortWorkOnlyDispatch(connection, envelope, input.steadyMaintenanceWindowId, payload.fastPilotWindowId);
     await connection.execute(sql`
       INSERT INTO progressive_remote_dispatches (sim_job_id, promise_id, solver_id, cpu_slots, content_signature, envelope)
       VALUES (${input.simJobId}::uuid, ${input.promiseId}::uuid, ${input.solverId}::uuid, ${slots},

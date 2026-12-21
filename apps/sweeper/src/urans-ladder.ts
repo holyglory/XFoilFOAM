@@ -15,6 +15,7 @@
 // Tier 3 (global lowest): verify-queue items (contract 4) — one cell re-solved
 //   at FULL fidelity; deltas recorded at ingest (reconcile settle path).
 
+import { legacyPromiseDestinationSql } from "./legacy-promise-destination";
 import {
   airfoils,
   activeCampaignOwnersForUransRequest,
@@ -697,6 +698,7 @@ async function remoteProvenanceForPromotionObligations(
       AND remote_promise."expiresAt" > now()
       AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
       AND remote_promise.source_base_url IS NOT NULL
+      AND ${legacyPromiseDestinationSql("remote_promise")}
       AND NOT EXISTS (
         SELECT 1
         FROM sim_precalc_obligations obligation
@@ -1419,6 +1421,7 @@ async function dueReplacementPromisePromotionPoints(
         AND current_promise.request_payload ->> 'remoteSolver' = 'true'
         AND current_promise.source_base_url IS NOT NULL
         AND current_promise.id IS DISTINCT FROM promotion.sync_promise_id
+        AND ${legacyPromiseDestinationSql("current_promise")}
       ORDER BY current_promise."createdAt", current_promise.id
       LIMIT 1
     ) current_owner ON true
@@ -1521,6 +1524,7 @@ async function dueRemotePromisePrecalcRecoveryParents(
      AND remote_promise.status = 'active'
      AND remote_promise."expiresAt" > now()
      AND remote_promise.request_payload ->> 'remoteSolver' = 'true'
+     AND ${legacyPromiseDestinationSql("remote_promise")}
     JOIN sync_sweep_promise_points promise_point
       ON promise_point.promise_id = remote_promise.id
      AND promise_point.status = 'active'

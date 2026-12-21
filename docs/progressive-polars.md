@@ -180,6 +180,41 @@ preview again. Repeating an unchanged adoption preserves progress. Check
 the live claim stream on both hosts, verify that accepted historical FAST
 points still count, and compare the reported pass with the per-polar counts.
 
+### Dedicated registered worker for reviewed FAST studies
+
+Keep the campaign paused. The hub's global scheduler, sync permissions and
+admission gates must still permit remote work. First review and activate the
+exact gas tail or compact wake grants for the same worker, campaign, epoch,
+plan and active generation. Allow the paused FAST pages to refresh. The
+worker must run the matching remote sweeper with its local scheduler off,
+transfer enabled and no prior jobs or ordinary promises outstanding. The hub
+requires a fresh authenticated idle observation and physical stops for prior
+dispatches before enabling the study.
+
+Use the hub operator with one reviewed hash per family. Omit the option for
+an unused family. The absolute UTC deadline must fit within both the grant
+expiries and 24 hours.
+
+```bash
+operator=(node --import tsx packages/db/src/registered-short-work-only-cli.ts)
+scope=(--solver "$solver_id" --until "$until_utc" --policy paused-fast-pilot-only-v3
+       --rho-review-sha256 "$rho_review" --wake-review-sha256 "$wake_review")
+"${operator[@]}" preview "${scope[@]}"
+# Review the complete returned plan and pin its planSha256.
+"${operator[@]}" enable "${scope[@]}" --expect-sha256 "$plan_sha256"
+"${operator[@]}" status --solver "$solver_id"
+```
+
+Only one reviewed angle per job may start at its existing subsonic FAST pass.
+The window never creates a grant or changes a solver setting. A missing,
+disabled, stale or exhausted review cannot fall back to an ordinary job.
+Expiry prevents new starts and leaves `pilot_hold` true. Existing executions
+keep their evidence and stop obligations. Close any unspent approvals with
+their original policy operator before restoring ordinary service. Only an
+explicit `"${operator[@]}" end --solver "$solver_id" --window "$window_id"`
+releases the worker. Campaign resume is independent and requires its own
+authorization.
+
 ### Earlier subsonic priority without steady FAST passes
 
 Decision `subsonic-through-precise-priority-20261002` (`ncf57defef73ae0e3`) permits

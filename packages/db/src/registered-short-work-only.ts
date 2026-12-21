@@ -5,6 +5,10 @@ import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
+import {
+  REGISTERED_FAST_PILOT, fastPilotBinding, fastPilotDrained, fastPilotFenceSql, matchesFastPilotDispatch,
+  type FastPilotReviews, type FastPilotBinding,
+} from "./registered-fast-pilot";
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressive-cfd-numerical-recovery";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
@@ -62,15 +66,28 @@ function shortWorkOnlyPolicy(policy: string = REGISTERED_SHORT_WORK_ONLY_POLICY)
 }
 
 function windowPolicy(policy?: string) {
-  return policy === REGISTERED_STEADY_MAINTENANCE ? policy : shortWorkOnlyPolicy(policy);
+  return policy === REGISTERED_STEADY_MAINTENANCE || policy === REGISTERED_FAST_PILOT ? policy : shortWorkOnlyPolicy(policy);
 }
 
 /** Read-only policy preview, not a reservation or a claim that work is eligible. */
-export async function previewRegisteredShortWorkOnly(db: DB, solverId: string, until: Date, policy?: string) {
+export async function previewRegisteredShortWorkOnly(
+  db: DB, solverId: string, until: Date, policy?: string, reviews?: FastPilotReviews,
+) {
   hubOperator();
   const selectedPolicy = windowPolicy(policy);
   solverId = solverIdentity(solverId);
   if (!Number.isFinite(until.getTime())) throw new Error("An absolute expiry is required");
+  if (selectedPolicy === REGISTERED_FAST_PILOT) {
+    const binding = reviews && await fastPilotBinding(db,solverId,until,reviews);
+    if (!binding || (binding.plan.wakeReviewSha256 && binding.fastWakeVersion!==1) ||
+        (binding.plan.rhoReviewSha256 && binding.fastRhoTailVersion!==1))
+      throw new Error("Dedicated FAST requires matching active reviews, a paused campaign and a current capable worker");
+    const prior = await registeredShortWorkOnlyStatus(db,solverId);
+    if (prior?.current || prior?.pilot_hold || !await fastPilotDrained(db,solverId))
+      throw new Error("Dedicated FAST requires an idle registered solver with no outstanding window, promise or unstopped assignment");
+    return { plan:binding.plan,planSha256:analysisContentHash(binding.plan) };
+  }
+  if (reviews) throw new Error("Review hashes require dedicated FAST mode");
   if (selectedPolicy === REGISTERED_STEADY_MAINTENANCE) {
     const binding = await steadyMaintenanceBinding(db, solverId, until);
     if (!binding) throw new Error("Steady maintenance requires a current authenticated worker, no competing preference and expiry within 24 hours");
@@ -113,7 +130,8 @@ export async function registeredShortWorkOnlyStatus(db: DB, solverId: string) {
   solverId = solverIdentity(solverId);
   const [row] = await db.execute(sql`
     SELECT id,solver_id,plan,plan_sha256,opened_at,expires_at,ended_at,
-      ended_at IS NULL AND expires_at>clock_timestamp() AS current
+      ended_at IS NULL AND expires_at>clock_timestamp() AS current,
+      ended_at IS NULL AND coalesce(${fastPilotFenceSql},false) AS pilot_hold
     FROM registered_short_work_only_windows WHERE solver_id=${solverId}::uuid
     ORDER BY opened_at DESC,id LIMIT 1
   `);
@@ -121,11 +139,13 @@ export async function registeredShortWorkOnlyStatus(db: DB, solverId: string) {
 }
 
 export async function enableRegisteredShortWorkOnly(
-  db: DB, solverId: string, until: Date, digest: string, policy?: string,
+  db: DB, solverId: string, until: Date, digest: string, policy?: string, reviews?: FastPilotReviews,
 ) {
   hubOperator();
   const selectedPolicy = windowPolicy(policy);
   solverId = solverIdentity(solverId);
+  if ((selectedPolicy===REGISTERED_FAST_PILOT)!==Boolean(reviews))
+    throw new Error("Dedicated FAST requires its exact policy and review hashes");
   if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isFinite(until.getTime()))
     throw new Error("An exact preview digest and absolute expiry are required");
   return db.transaction(async raw => {
@@ -137,11 +157,19 @@ export async function enableRegisteredShortWorkOnly(
     await tx.execute(sql`SELECT id FROM registered_remote_solvers WHERE id=${solverId}::uuid ${progressiveSolverOwnerLock}`);
     const [replay] = await tx.execute(sql`
       SELECT id,solver_id,plan,plan_sha256,opened_at,expires_at,ended_at,
-        ended_at IS NULL AND expires_at>clock_timestamp() AS current
+        ended_at IS NULL AND expires_at>clock_timestamp() AS current,
+        ended_at IS NULL AND coalesce(${fastPilotFenceSql},false) AS pilot_hold
       FROM registered_short_work_only_windows WHERE solver_id=${solverId}::uuid AND plan_sha256=${digest}
     `);
     if (replay && (replay.plan as { policy?: unknown })?.policy !== selectedPolicy)
       throw new Error("The short-work-only preview changed: policy mismatch");
+    if (selectedPolicy===REGISTERED_FAST_PILOT && replay) {
+      const prior = replay.plan as FastPilotBinding["plan"];
+      if (!reviews || prior.wakeReviewSha256!==(reviews.wakeReviewSha256 ?? null) ||
+          prior.rhoReviewSha256!==(reviews.rhoReviewSha256 ?? null) || analysisContentHash(prior)!==digest ||
+          prior.expiresAt!==until.toISOString() || prior.solverId!==solverId)
+        throw new Error("Dedicated FAST preview changed");
+    }
     if (replay && new Date(replay.expires_at as Date | string).getTime() === until.getTime()) {
       if (selectedPolicy === REGISTERED_STEADY_MAINTENANCE && replay.current
           && (await registeredWindowForNewClaim(tx, solverId))?.id !== replay.id)
@@ -150,11 +178,12 @@ export async function enableRegisteredShortWorkOnly(
     }
     // A replay never extends, reopens or replaces an ended/expired window.
     const prior = await registeredShortWorkOnlyStatus(tx, solverId);
-    if (prior?.current) throw new Error("The solver already has an active short-work-only mode");
-    const preview = await previewRegisteredShortWorkOnly(tx, solverId, until, selectedPolicy);
+    if (prior?.current || prior?.pilot_hold) throw new Error("The solver already has an active short-work-only mode");
+    const preview = await previewRegisteredShortWorkOnly(tx, solverId, until, selectedPolicy, reviews);
     if (preview.planSha256 !== digest) throw new Error("The short-work-only preview changed");
     await tx.execute(sql`UPDATE registered_short_work_only_windows SET ended_at=clock_timestamp()
-      WHERE solver_id=${solverId}::uuid AND ended_at IS NULL AND expires_at<=clock_timestamp()`);
+      WHERE solver_id=${solverId}::uuid AND ended_at IS NULL AND expires_at<=clock_timestamp()
+        AND NOT coalesce(${fastPilotFenceSql},false)`);
     await tx.execute(sql`
       INSERT INTO registered_short_work_only_windows(id,solver_id,plan,plan_sha256,expires_at)
       VALUES(${randomUUID()}::uuid,${solverId}::uuid,${JSON.stringify(preview.plan)}::jsonb,${digest},${until.toISOString()}::timestamptz)
@@ -185,15 +214,23 @@ export async function endRegisteredShortWorkOnly(db: DB, solverId: string, windo
 
 /** The legacy claim route must still return an empty offer when a worker's
  * capabilities go stale. Presence of an active plan only fences that route. */
-export async function activeRegisteredShortWorkOnly(db: DB, solverId: string) {
+export async function activeRegisteredShortWorkOnly(db: DB, solverId: string, pilotOnly = false) {
   const [row] = await db.execute(sql`
     SELECT id,plan,plan_sha256,expires_at,
       expires_at<=opened_at+${STEADY_MAINTENANCE_WINDOW_SECONDS}*interval '1 second'
         AND expires_at=date_trunc('milliseconds',expires_at) AND opened_at<=clock_timestamp() AS maintenance_deadline
     FROM registered_short_work_only_windows
-    WHERE solver_id=${solverId}::uuid AND ended_at IS NULL AND expires_at>clock_timestamp()
+    WHERE solver_id=${solverId}::uuid AND ended_at IS NULL
+      AND (${fastPilotFenceSql} ${pilotOnly ? sql`` : sql`OR expires_at>clock_timestamp()`})
   `);
   if (!row) return null;
+  if ((row.plan as { version?: unknown })?.version === 3) {
+    const plan = row.plan as FastPilotBinding["plan"];
+    if (!row.maintenance_deadline || plan.policy!==REGISTERED_FAST_PILOT || plan.solverId!==solverId ||
+        plan.expiresAt!==new Date(row.expires_at as Date | string).toISOString() || analysisContentHash(plan)!==row.plan_sha256)
+      throw new RegisteredShortWorkOnlyWait("Invalid dedicated FAST window");
+    return {id:String(row.id),plan};
+  }
   if ((row.plan as { version?: unknown })?.version === 2) {
     const plan = row.plan as SteadyMaintenanceBinding["plan"];
     if (!row.maintenance_deadline || plan.policy !== REGISTERED_STEADY_MAINTENANCE || plan.solverId !== solverId
@@ -215,13 +252,20 @@ export async function activeRegisteredShortWorkOnly(db: DB, solverId: string) {
 
 /** Rebuild all signed fields at discovery, fill and binding. A stale worker
  * cannot claim progressive work or fall back to a legacy assignment. */
-export async function registeredWindowForNewClaim(db: DB, solverId: string): Promise<
+export async function registeredWindowForNewClaim(db: DB, solverId: string, pilotOnly = false): Promise<
+  | { id: string; pilot: FastPilotBinding }
   | { id: string; plan: RegisteredShortWorkOnlyPlan }
   | ({ id: string } & SteadyMaintenanceBinding)
   | null
 > {
-  const active = await activeRegisteredShortWorkOnly(db, solverId);
+  const active = await activeRegisteredShortWorkOnly(db, solverId, pilotOnly);
   if (!active) return null;
+  if (active.plan.version===3) {
+    const pilot = await fastPilotBinding(db,solverId,new Date(active.plan.expiresAt),active.plan);
+    if (!pilot || analysisContentHash(pilot.plan)!==analysisContentHash(active.plan))
+      throw new RegisteredShortWorkOnlyWait("Dedicated FAST paused or unavailable. Ordinary work remains fenced");
+    return { id:active.id,pilot };
+  }
   if (active.plan.version === 1) return { id: active.id, plan: active.plan };
   const binding = await steadyMaintenanceBinding(db, solverId, new Date(active.plan.expiresAt));
   if (!binding || analysisContentHash(binding.plan) !== analysisContentHash(active.plan))
@@ -333,8 +377,16 @@ export function registeredShortWorkOnlyCandidateSql(input: {
  * dispatch is inserted. Existing assignments bypass this restriction on replay. */
 export async function assertRegisteredShortWorkOnlyDispatch(
   db: DB, envelope: ProgressiveRemoteExecutionEnvelope, steadyMaintenanceWindowId?: string,
+  pilotWindowId?: unknown, pilotOnly = false,
 ) {
-  const active = await registeredWindowForNewClaim(db, envelope.solverId);
+  const active = await registeredWindowForNewClaim(db, envelope.solverId, pilotOnly);
+  if (active && "pilot" in active) {
+    if (steadyMaintenanceWindowId !== undefined || pilotWindowId!==active.id ||
+        !await matchesFastPilotDispatch(db,envelope,active.pilot))
+      throw new RegisteredShortWorkOnlyWait("Only an exact dedicated FAST grant can start on this solver");
+    return Date.parse(active.pilot.plan.expiresAt);
+  }
+  if (pilotWindowId!==undefined) throw new RegisteredShortWorkOnlyWait("Dedicated FAST window is no longer open");
   if (steadyMaintenanceWindowId !== undefined && (active?.id !== steadyMaintenanceWindowId || active.plan.version !== 2))
     throw new RegisteredShortWorkOnlyWait("Steady maintenance changed before assignment");
   if (!active) return;
