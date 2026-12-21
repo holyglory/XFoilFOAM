@@ -126,13 +126,8 @@ class CompressibleCaseBuilder(CaseBuilder):
             from ..fast_gas_selector_admission import gas_selector_stamp
             pilot = {"fast_gas_selector": gas_selector_stamp(self.solver.fast_gas_selector_version)}
         if self.solver.fast_rho_tail_version is not None:
-            from ..fast_rho_tail_admission import AIR_MODEL_SHA256, FAST_RHO_TAIL_RECIPE
-            pilot = {"fast_rho_tail": {
-                "version": self.solver.fast_rho_tail_version, "recipe_id": FAST_RHO_TAIL_RECIPE,
-                "maximum_iterations": self.solver.n_iterations, "initialization": "cold_potential",
-                "maximum_solver_seconds": 900, "air_model_sha256": AIR_MODEL_SHA256,
-                "pressure_relaxation": 0.3, "velocity_relaxation": 0.3,
-            }}
+            from ..fast_rho_tail_admission import rho_tail_stamp
+            pilot = {"fast_rho_tail": rho_tail_stamp(self.solver.fast_rho_tail_version)}
         self._p("constant", "numericalExecution.json").write_text(json.dumps({
             **pilot,
             "version": 1, "solver_family": self.solver_family,

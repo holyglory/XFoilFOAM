@@ -1,4 +1,4 @@
-"""Cold FAST rhoSimpleFoam v1. The HUB additionally owns the one-use grant."""
+"""Cold FAST rhoSimpleFoam. The HUB additionally owns the one-use grant."""
 from __future__ import annotations
 
 import hashlib
@@ -6,16 +6,18 @@ import math
 import struct
 
 from .airfoil import Airfoil
-from .capabilities import MESH_RECOVERY_VERSION, SOLVER_BUDGET_VERSION
+from .capabilities import FAST_RHO_COMPACT_CACHE, FAST_RHO_COMPACT_MESHER, MESH_RECOVERY_VERSION, SOLVER_BUDGET_VERSION
 from .models import MeshParams, PolarPoint, PolarRequest, RansFailurePolicy, SolverParams, TurbulenceModel, UransFidelity
 from .openfoam.dialects import OPENCFD_2606
 
 FAST_RHO_TAIL_VERSION = 1
+FAST_RHO_TAIL_V2_VERSION = 2
 # Independent of the request and recipe. Earlier v1 workers could solve
 # through a sonic projection and only certify the final window.
 FAST_GAS_PROJECTION_VERSION = 1
 FAST_RHO_TAIL_ITERATIONS = 2300
 FAST_RHO_TAIL_RECIPE = "openfoam-fast-rho-tail-v1"
+FAST_RHO_TAIL_RECIPE_V2 = "openfoam-fast-rho-tail-v2"
 # Source audit 92e5e597, IEEE-754 network order, same value tuple as the HUB.
 AIR_MODEL_SHA256 = "2fc72e3e9208e931ca2acf3143c4e1411a5bddffaea73cf27c6085f8877bfce1"
 
@@ -32,9 +34,43 @@ def rho_tail_available() -> bool:
     return all(callable(f) for f in (prepare_rho_tail_projection, verify_rho_tail_projection, guard_fast_rho_tail_hold))
 
 
+def rho_tail_v2_available() -> bool:
+    if not rho_tail_available():
+        return False
+    try:
+        from .meshing.base import get_mesher
+        from .meshing.fast_wake import FastRhoCompactCGrid
+        from .models import FastRhoTailHoldGuardV2
+        from .openfoam.fast_gas_selector import check_compact_start
+        from .openfoam.fast_rho_tail_hold import compact_hold_proof
+
+        grid = get_mesher(FAST_RHO_COMPACT_MESHER)
+        return (type(grid) is FastRhoCompactCGrid and grid.cache_version == FAST_RHO_COMPACT_CACHE
+                and grid.name == FAST_RHO_COMPACT_MESHER and not grid.user_selectable
+                and callable(check_compact_start) and callable(compact_hold_proof)
+                and "final_u_sha256" in FastRhoTailHoldGuardV2.model_fields)
+    except (ImportError, KeyError, ValueError):
+        return False
+
+
+def rho_tail_stamp(version: int) -> dict:
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unsupported FAST rho tail version")
+    return {
+        "version": version, "recipe_id": FAST_RHO_TAIL_RECIPE_V2 if version == 2 else FAST_RHO_TAIL_RECIPE,
+        "maximum_iterations": FAST_RHO_TAIL_ITERATIONS, "initialization": "cold_potential",
+        "maximum_solver_seconds": 900, "air_model_sha256": AIR_MODEL_SHA256,
+        "pressure_relaxation": 0.3, "velocity_relaxation": 0.3,
+        **({"mesher": FAST_RHO_COMPACT_MESHER, "cache_version": FAST_RHO_COMPACT_CACHE} if version == 2 else {}),
+    }
+
+
 def require_rho_tail_solver(solver: SolverParams) -> None:
-    if solver.fast_rho_tail_version != FAST_RHO_TAIL_VERSION or solver.fast_gas_selector_version is not None:
-        raise ValueError("FAST rho tail requires its own exclusive v1 option")
+    version = solver.fast_rho_tail_version
+    if (type(version) is not int or version not in (FAST_RHO_TAIL_VERSION, FAST_RHO_TAIL_V2_VERSION)
+            or solver.fast_gas_selector_version is not None
+            or (version == 2 and "fast_gas_selector_version" in solver.model_fields_set)):
+        raise ValueError("FAST rho tail requires its own exclusive version")
     require_fast_rho_controls(solver)
 
 
@@ -57,14 +93,37 @@ def require_fast_rho_controls(solver: SolverParams) -> None:
 
 def validate_fast_rho_tail_request(request: PolarRequest, airfoil: Airfoil) -> bool:
     solver = request.solver
+    if any(m is not None and m.mesher == FAST_RHO_COMPACT_MESHER
+           for m in (request.mesh, request.urans_mesh, request.urans_precalc_mesh)):
+        raise ValueError("The compact FAST gas mesher is internal to the v2 stock recipe")
     if solver.fast_rho_tail_version is None:
         if "fast_rho_tail_version" in solver.model_fields_set:
-            raise ValueError("FAST rho tail version must be omitted or explicitly v1")
+            raise ValueError("FAST rho tail version must be omitted or explicitly v1 or v2")
         return False
     require_rho_tail_solver(solver)
     if not airfoil.has_finite_trailing_edge:
         raise ValueError("FAST rho tail requires the unmodified finite-edge FAST grid")
     require_fast_rho_inputs(request)
+    if solver.fast_rho_tail_version == 2:
+        from .pipeline import resolve_mesh_params
+
+        gas, state = request.fluid.gas, request.flow_state
+        if (gas is None or state is None or gas.reference_temperature_k != state.temperature_k
+                or gas.reference_dynamic_viscosity != gas.dynamic_viscosity(state.temperature_k)
+                or request.fluid.density != gas.density(state) or request.fluid.dynamic_viscosity is not None
+                or request.fluid.nu != gas.reference_dynamic_viscosity / request.fluid.density):
+            raise ValueError("Compact FAST gas requires the reviewed ambient density and transport")
+        if (request.speeds != [90] or request.mesh.target_y_plus != 40
+                or request.roughness.sand_grain_height != 0 or request.roughness.roughness_constant != 0.5
+                or solver.turbulence.intensity != 0.001 or solver.turbulence.viscosity_ratio != 10
+                or (request.airfoil.points is not None and request.airfoil.coordinates is not None)):
+            raise ValueError("Compact FAST gas requires the reviewed 90 m/s smooth y+40 SST setup")
+        spec, = request.cases()
+        height = resolve_mesh_params(request.mesh, spec, request.fluid).first_cell_height_chords
+        if height is None or not 0 < height * spec.chord < math.inf:
+            raise ValueError("Compact FAST gas requires the original resolved first cell")
+        if not rho_tail_v2_available():
+            raise ValueError("Compact FAST gas requires its mesh and archived field verifier")
     if not rho_tail_available():
         raise ValueError("FAST rho tail requires the archived hold validator")
     return True

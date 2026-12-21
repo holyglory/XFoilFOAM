@@ -12,7 +12,7 @@ from . import physics
 from .airfoil import load_airfoil
 from .cache import EngineCache
 from .cancellation import JobCancelled
-from .capabilities import LOCAL_TIME_STEP_VERSION, MESH_RECOVERY_VERSION, SOLVER_BUDGET_VERSION, URANS_INITIALIZATION_VERSION, URANS_RECOVERY_VERSION
+from .capabilities import FAST_RHO_COMPACT_MESHER, LOCAL_TIME_STEP_VERSION, MESH_RECOVERY_VERSION, SOLVER_BUDGET_VERSION, URANS_INITIALIZATION_VERSION, URANS_RECOVERY_VERSION
 from .config import Settings, get_settings
 from .evidence_runtime import staged_continuation_input
 from .evidence_store import EvidenceIntegrityError
@@ -244,7 +244,10 @@ def execute_job(
     )
     fast_wake = validate_fast_wake_request(request, airfoil)
     rho_tail = validate_fast_rho_tail_request(request, airfoil)
+    compact = rho_tail and request.solver.fast_rho_tail_version == 2
     gas_selector = validate_fast_gas_selector_request(request, airfoil)
+    if compact and (job_id != str(request.execution_id) or store.read_request(job_id) != request):
+        raise InfrastructureError("Compact FAST gas requires the original registered execution")
     if gas_selector and (job_id != str(request.execution_id)
                          or store.read_request(job_id) != request):
         raise InfrastructureError("FAST gas selection requires the original registered execution")
@@ -261,6 +264,8 @@ def execute_job(
             raise InfrastructureError("FAST wake requires a fresh job without previous mesh, case or result files")
     mesher = get_mesher(request.mesh.mesher)
     runner = get_runner(settings)
+    if compact and not isinstance(runner, LocalRunner):
+        raise InfrastructureError("Compact FAST gas requires a monitored local solver")
     from .openfoam.execution import configure_flow_execution
     configure_flow_execution(runner, request)
     if request.resources.case_solver_budget_seconds is not None or request.resources.case_solver_allocations is not None:
@@ -456,6 +461,10 @@ def execute_job(
                 ensure_not_cancelled()
                 qa_spec = CaseSpec(chord=chord, speed=speed, aoa_deg=0.0)
                 resolved = resolve_mesh_params(job_mesh, qa_spec, request.fluid)
+                if compact:
+                    # Preserve the resolved stock wall spacing. Key the work directory
+                    # by the actual compact grid and build it cold without a repair ladder.
+                    resolved = resolved.model_copy(update={"mesher": FAST_RHO_COMPACT_MESHER})
                 requested_mesher = get_mesher(resolved.mesher)
                 # This key includes airfoil bytes, chord, all resolved mesh
                 # params, and the selected mesher implementation.  It is a
@@ -528,10 +537,10 @@ def execute_job(
                                 raise InfrastructureError("FAST wake requires a verified shared checkMesh result")
                             return verified
 
-                        if gas_selector:
-                            # The ordinary recovery ladder itself can choose
-                            # segmented-normal-20 or change wall height. Only
-                            # a direct stock projection may authorize a switch.
+                        if gas_selector or compact:
+                            # No recovery ladder or wall-height substitution.
+                            # The selector alone may later change a direct stock
+                            # grid after an authenticated projection refusal.
                             actual_resolved = resolved
                             mr = prepare_mesh(
                                 mesh_dir, airfoil, resolved, chord, requested_mesher, runner,
@@ -872,14 +881,16 @@ def execute_job(
                     ),
                 ),
             ) as held_cpu_tokens:
-                # Only the reviewed v1 tail and v1/v2 selector reject clipping
+                # Only the reviewed tail and selector reject clipping
                 # in *any* step, even after an otherwise successful continued hold.
-                screen_pressure = ((rho_tail and request.solver.fast_rho_tail_version == 1)
+                screen_pressure = ((rho_tail and request.solver.fast_rho_tail_version in (1, 2))
                                    or (gas_selector and request.solver.fast_gas_selector_version in (1, 2)))
                 if (screen_pressure and isinstance(runner, BudgetedRunner)
                         and isinstance(runner.inner, LocalRunner) and held_cpu_tokens == 1
                         and job_id == str(request.execution_id) and store.read_request(job_id) == request):
                     runner.inner.fast_rho_startup_case = polar_dir
+                elif compact:
+                    raise InfrastructureError("Compact FAST gas lost its registered serial pressure monitor")
                 march = solve_polar_marched(
                     polar_dir, mesh_dir, airfoil, chord, speed, request.fluid, request.roughness,
                     resolved, request.solver, mesh_mesher, runner, aoas, n_cells=n_cells,

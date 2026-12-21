@@ -464,8 +464,8 @@ class SolverParams(BaseModel):
     turbulence: TurbulenceParams = Field(default_factory=TurbulenceParams)
     n_iterations: int = Field(default=3000, ge=50, le=20000, description="Max SIMPLE iterations.")
     fast_rho_tail_version: Optional[int] = Field(
-        default=None, strict=True, ge=1, le=1, exclude_if=lambda value: value is None,
-        description="Explicit cold FAST rhoSimpleFoam pilot. An iteration count alone never opts in.",
+        default=None, strict=True, ge=1, le=2, exclude_if=lambda value: value is None,
+        description="Explicit cold FAST rhoSimpleFoam pilot. Only v2 selects the compact finite-edge wake.",
     )
     fast_gas_selector_version: Optional[int] = Field(
         default=None, strict=True, ge=1, le=2, exclude_if=lambda value: value is None,
@@ -1657,6 +1657,18 @@ class FastRhoTailHoldGuard(BaseModel, extra="forbid", strict=True):
         return self
 
 
+class FastRhoTailHoldGuardV2(FastRhoTailHoldGuard):
+    """Same native hold and a binding to the compact mesh and last archived fields."""
+
+    version: int = Field(ge=2, le=2)
+    mesh_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    final_u_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    final_t_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    final_p_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    max_local_mach: float = Field(gt=0, lt=1, allow_inf_nan=False)
+    sonic_cells: int = Field(ge=0, le=0)
+
+
 class FastGasSelectorHoldGuard(FastRhoTailHoldGuard):
     """Same final window, with a separate binding to the measured startup decision."""
 
@@ -1759,7 +1771,7 @@ class PolarPoint(BaseModel):
     fast_wake_hold_guard: Optional[FastWakeHoldGuard] = Field(
         default=None, exclude_if=lambda value: value is None,
     )
-    fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = Field(
+    fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuardV2 | FastRhoTailHoldGuard] = Field(
         default=None, exclude_if=lambda value: value is None,
     )
     fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuardV2 | FastGasSelectorHoldGuard] = Field(
