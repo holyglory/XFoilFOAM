@@ -9,6 +9,31 @@ import { sql } from "drizzle-orm";
 import { createClient, type DB } from "../src/client";
 import { databaseUrl } from "../src/env";
 
+// pg_dump discovers tables before taking ACCESS SHARE locks. A sibling may
+// drop its private schema between those steps. Filter at discovery, including
+// tables created while the dump starts. A public/drizzle allowlist would lose
+// extensions and unrelated schemas. Match only test-owned UUIDv4 namespaces.
+const scratchPrefixes = [
+  "attempt_settle", "attempt_gcs", "force_history_storage", "result_history",
+  "hz_histories", "cancel_charge", "spent_material", "report_backfill",
+  "report_obligation_race", "archive_reclaim_idle", "progressive_pacing",
+  "delivery_race", "unused_checkpoint", "interrupted_package",
+  "hub_time_preview", "auto_retention", "reverification", "legacy_adoption",
+  "cancelled_partial", "cancelled_partial_hub", "held_unpacked",
+];
+const scratchSchema = "(" + scratchPrefixes.join("|") + ")_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}";
+
+export function dumpRegisteredFixture(from: string, env: NodeJS.ProcessEnv, empty: string[] = []) {
+  const dump = execFileSync(
+    "pg_dump",
+    ["--no-owner", "--no-privileges", "--dbname", from, "--exclude-schema", scratchSchema,
+      ...empty.map((name) => `--exclude-table-data=public.${name}`)],
+    { env, encoding: "utf8", maxBuffer: 160 * 1024 * 1024, timeout: 60_000 },
+  );
+  // PG17 dump clients include this session setting even for a PG16 source.
+  return dump.replace(/^SET transaction_timeout = 0;\r?$/m, "");
+}
+
 export async function withRegisteredRoundDatabases(
   source: DB,
   run: (
@@ -59,26 +84,15 @@ export async function withRegisteredRoundDatabases(
     // The campaign's pool stays usable. Copy a consistent committed snapshot
     // without terminating another check's connections to obtain a template.
     async function copyDatabase(from: string, to: string, empty: string[] = []) {
-      const dump = execFileSync(
-        "pg_dump",
-        ["--no-owner", "--no-privileges", "--dbname", from, ...empty.map((name) => `--exclude-table-data=public.${name}`)],
-        {
-          env: pgEnv,
-          encoding: "utf8",
-          maxBuffer: 160 * 1024 * 1024,
-          timeout: 60000,
-        },
-      );
+      const dump = dumpRegisteredFixture(from, pgEnv, empty);
       await admin.sql`CREATE DATABASE ${admin.sql(to)}`;
       copies.push(to);
-      // PG17 dump clients include this session setting even for a PG16 source.
-      const supported = dump.replace(/^SET transaction_timeout = 0;\r?$/m, "");
       execFileSync(
         "psql",
         ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--dbname", to],
         {
           env: pgEnv,
-          input: supported,
+          input: dump,
           stdio: ["pipe", "ignore", "pipe"],
           timeout: 90000,
         },
