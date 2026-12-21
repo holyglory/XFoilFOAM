@@ -9171,19 +9171,23 @@ export const registeredShortWorkOnlyWindows = pgTable(
   }),
 );
 
-// Paused registered research authority. The numerical recipe stays rho-tail v1.
+// Separate paused V4 and V5 authorities. A unit can belong to just one cohort.
 export const progressiveFastRhoCohorts = pgTable("progressive_fast_rho_cohorts", {
   reviewSha256: text("review_sha256").primaryKey(),
-  planRevisionId: uuid("plan_revision_id").notNull().unique().references(() => simCampaignPlanRevisions.id, { onDelete: "cascade" }),
+  planRevisionId: uuid("plan_revision_id").notNull().references(() => simCampaignPlanRevisions.id, { onDelete: "cascade" }),
   generationId: uuid("generation_id").notNull().references(() => progressiveGenerations.id, { onDelete: "cascade" }),
   solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id),
   pilotWindowId: uuid("pilot_window_id").notNull().unique().references(() => registeredShortWorkOnlyWindows.id),
-  pilotReviewSha256: text("pilot_review_sha256").notNull().unique().references(() => progressiveFastRhoTailPolicies.reviewSha256, { onDelete: "cascade" }),
+  predecessorReviewSha256: text("predecessor_review_sha256").unique().references((): AnyPgColumn => progressiveFastRhoCohorts.reviewSha256, { onDelete: "cascade" }),
+  pilotReviewSha256: text("pilot_review_sha256").unique().references(() => progressiveFastRhoTailPolicies.reviewSha256, { onDelete: "cascade" }),
   header: jsonb("header").notNull(),
   memberHashes: text("member_hashes").array().notNull(),
   activatedAt: timestamp("activated_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-}, t => ({ probe: index("progressive_fast_rho_cohorts_probe_idx").on(t.solverId,t.expiresAt) }));
+}, t => ({
+  probe: index("progressive_fast_rho_cohorts_probe_idx").on(t.solverId,t.expiresAt),
+  planPolicy: uniqueIndex("progressive_fast_rho_cohorts_plan_policy_idx").on(t.planRevisionId, sql`(${t.header}->>'policy')`),
+}));
 
 export const progressiveFastRhoCohortDisables = pgTable("progressive_fast_rho_cohort_disables", {
   reviewSha256: text("review_sha256").primaryKey().references(() => progressiveFastRhoCohorts.reviewSha256, { onDelete: "cascade" }),

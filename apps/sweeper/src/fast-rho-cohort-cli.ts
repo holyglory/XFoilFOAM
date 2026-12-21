@@ -1,15 +1,17 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { validateFastRhoCohort } from "@aerodb/db";
+import { REGISTERED_RHO_COMPACT, validateFastRhoCohort } from "@aerodb/db";
 
 const HELP = `HUB only. Sponsor one exact finite-edge rho-tail cohort on a paused plan.
 node --import tsx src/fast-rho-cohort-cli.ts preview|activate|disable
   --campaign-id UUID --epoch-id UUID --generation-id UUID --plan-revision-id UUID
   --scope-signature SHA256 --solver-id UUID --pilot-window-id UUID
   --expires-at YYYY-MM-DDTHH:mm:ss.sssZ --unit-id UUID [--unit-id UUID ...]
-  [--review-sha256 SHA256]
-Use 1–96 distinct untried nominated targets in review order and the ended v3 rho window.
+  [--policy paused-fast-rho-compact-v5] [--review-sha256 SHA256]
+Use 1–96 distinct untried nominated targets in review order.
+Default V4 requires the ended v3 rho window. Compact V5 requires the ended V4
+window, all its retained outcomes and fresh 90 m/s y+40 nominations.
 Both mutations require the exact preview digest. This never enables a window or dispatches work.`;
 
 const option = {type:"string",multiple:true} as const;
@@ -18,13 +20,15 @@ export function parseFastRhoCohortCli([action,...args]: string[]) {
   const {values} = parseArgs({args,strict:true,allowPositionals:false,options:{
     "campaign-id":option, "epoch-id":option, "generation-id":option, "plan-revision-id":option,
     "scope-signature":option, "solver-id":option, "pilot-window-id":option, "expires-at":option,
-    "unit-id":option, "review-sha256":option,
+    "unit-id":option, "review-sha256":option, policy:option,
   }});
   function one(entries?: string[]) {
     if (entries?.length!==1) throw Error(HELP);
     return entries[0];
   }
+  if (values.policy && one(values.policy)!==REGISTERED_RHO_COMPACT) throw Error(HELP);
   const scope = validateFastRhoCohort({
+    ...(values.policy ? {policy:REGISTERED_RHO_COMPACT} : {}),
     campaignId:one(values["campaign-id"]), epochId:one(values["epoch-id"]),
     generationId:one(values["generation-id"]), planRevisionId:one(values["plan-revision-id"]),
     scopeSignature:one(values["scope-signature"]), solverId:one(values["solver-id"]),
@@ -50,7 +54,7 @@ export async function runFastRhoCohortCli(args: string[]) {
     const result = action==="preview" ? await previewFastRhoCohort(client.db,scope)
       : action==="activate" ? await activateFastRhoCohort(client.db,scope,command.reviewSha256)
       : await disableFastRhoCohort(client.db,scope,command.reviewSha256);
-    return {version:4,action,result};
+    return {version:scope.policy===REGISTERED_RHO_COMPACT ? 5 : 4,action,result};
   } finally { await client.sql.end({timeout:5}); }
 }
 

@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { createClient } from "./client";
 import { REGISTERED_FAST_PILOT } from "./registered-fast-pilot";
-import { REGISTERED_RHO_COHORT } from "./progressive-fast-rho-cohort";
+import { isRhoCohortPolicy } from "./progressive-fast-rho-cohort";
 import { REGISTERED_STEADY_MAINTENANCE } from "./registered-steady-maintenance";
 import {
   enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly, verifyRegisteredFastPilot,
@@ -17,15 +17,15 @@ async function main() {
   } });
   const [action] = positionals;
   if (positionals.length !== 1 || !action || !["preview","enable","status","verify-pilot","end"].includes(action) || !values.solver)
-    throw new Error("Usage: registered-short-work-only preview|enable|status|verify-pilot|end --solver UUID (preview/enable: --until UTC; enable/verify-pilot: --expect-sha256 SHA; end/verify-pilot: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA] or --gas-review-sha256 SHA or --gas-v2-review-sha256 SHA; v4: --policy paused-fast-rho-cohort-v4 --cohort-review-sha256 SHA)");
+    throw new Error("Usage: registered-short-work-only preview|enable|status|verify-pilot|end --solver UUID (preview/enable: --until UTC; enable/verify-pilot: --expect-sha256 SHA; end/verify-pilot: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA] or --gas-review-sha256 SHA or --gas-v2-review-sha256 SHA; v4/v5: --policy paused-fast-rho-cohort-v4|paused-fast-rho-compact-v5 --cohort-review-sha256 SHA)");
   if ((action === "preview" || action === "enable") && (!values.until || !values.until.endsWith("Z")))
     throw new Error("An explicit absolute UTC expiry ending in Z is required");
   const cohortDigest = values["cohort-review-sha256"];
   const singleLists = values["wake-review-sha256"]!==undefined || values["rho-review-sha256"]!==undefined || values["gas-review-sha256"]!==undefined || values["gas-v2-review-sha256"]!==undefined
     ? {gasV2ReviewSha256:values["gas-v2-review-sha256"],gasReviewSha256:values["gas-review-sha256"],wakeReviewSha256:values["wake-review-sha256"],rhoReviewSha256:values["rho-review-sha256"]} : undefined;
-  if ((values.policy===REGISTERED_RHO_COHORT)!==(cohortDigest!==undefined)
+  if (isRhoCohortPolicy(values.policy)!==(cohortDigest!==undefined)
       || (cohortDigest!==undefined && (singleLists || !/^[a-f0-9]{64}$/.test(cohortDigest))))
-    throw new Error("paused-fast-rho-cohort-v4 requires only the exact --cohort-review-sha256 SHA");
+    throw new Error("Each paused rho cohort requires only the exact --cohort-review-sha256 SHA");
   if ((values.policy===REGISTERED_FAST_PILOT)!==Boolean(singleLists) ||
       ((singleLists?.gasV2ReviewSha256 || singleLists?.gasReviewSha256) &&
         (singleLists.wakeReviewSha256 || singleLists.rhoReviewSha256 || (singleLists.gasReviewSha256 && singleLists.gasV2ReviewSha256))) ||
@@ -34,7 +34,7 @@ async function main() {
   const reviews = cohortDigest ? {cohortReviewSha256:cohortDigest} : singleLists;
   if (values.policy !== undefined) {
     if (!["preview", "enable"].includes(action) || (values.policy !== REGISTERED_STEADY_MAINTENANCE
-      && values.policy !== REGISTERED_FAST_PILOT && values.policy !== REGISTERED_RHO_COHORT && !isRegisteredShortWorkOnlyTargetedPolicy(values.policy)))
+      && values.policy !== REGISTERED_FAST_PILOT && !isRhoCohortPolicy(values.policy) && !isRegisteredShortWorkOnlyTargetedPolicy(values.policy)))
       throw new Error("An explicit supported policy is available only for preview/enable");
     if (values.window !== undefined || (action === "preview" && values["expect-sha256"] !== undefined))
       throw new Error("Explicit preview/enable cannot mix options from another action");

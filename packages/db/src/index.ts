@@ -30,10 +30,11 @@ export * from "./progressive-cfd-stages";
 export * from "./progressive-fast-pass-policy";
 export { previewFastRhoTailPolicy, activateFastRhoTailPolicy, disableFastRhoTailPolicy, type FastRhoTailScope } from "./progressive-fast-rho-tail-policy";
 export { previewFastRhoCohort, activateFastRhoCohort, disableFastRhoCohort, validateFastRhoCohort,
-  type FastRhoCohortScope } from "./progressive-fast-rho-cohort";
+  REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, type FastRhoCohortScope } from "./progressive-fast-rho-cohort";
 export { previewFastGasSelectorPolicy, activateFastGasSelectorPolicy, disableFastGasSelectorPolicy,
   previewFastGasSelectorPolicyV2, activateFastGasSelectorPolicyV2, disableFastGasSelectorPolicyV2, type FastGasSelectorScope } from "./progressive-fast-rho-tail-policy";
-export { assertRhoTailExecutionOwner, gasSelectorRecipeVersion, gasSelectorRequestVersion } from "./progressive-fast-rho-tail";
+export { assertRhoTailExecutionOwner, gasSelectorRecipeVersion, gasSelectorRequestVersion,
+  rhoTailRecipeVersion, rhoTailRequestVersion } from "./progressive-fast-rho-tail";
 export { previewFastWakePolicy, activateFastWakePolicy, disableFastWakePolicy, type FastWakePolicyScope } from "./progressive-fast-wake-policy";
 export * from "./progressive-cfd-recovery";
 export * from "./progressive-fast-no-start-gap-recovery";

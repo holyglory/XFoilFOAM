@@ -1933,6 +1933,13 @@
       "when": 1797843600000,
       "tag": "0275_paused_fast_rho_cohort",
       "breakpoints": true
+    },
+    {
+      "idx": 276,
+      "version": "7",
+      "when": 1797876000000,
+      "tag": "0276_paused_fast_rho_compact",
+      "breakpoints": true
     }
   ]
 }

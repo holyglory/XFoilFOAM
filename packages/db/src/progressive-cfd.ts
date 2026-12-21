@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { gasSelectorRecipeVersion, FAST_RHO_TAIL_RECIPE, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, rhoTailOffersSql } from "./progressive-fast-rho-tail";
+import { gasSelectorRecipeVersion, rhoTailRecipeVersion, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, rhoTailOffersSql } from "./progressive-fast-rho-tail";
 import { fastWakeCandidateSql, fastWakeHeadsSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import {
   effectiveProgressiveStageSql,
@@ -299,6 +299,7 @@ export async function claimProgressiveCfdUnit(
     localTimeStepVersion?: number | null;
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
+    fastRhoTailV2Version?: number | null;
     fastGasSelectorVersion?: number | null;
     fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
@@ -386,16 +387,17 @@ export async function claimProgressiveCfdUnit(
       !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion === 2 && input.fastWakeVersion === 1 ? input.remoteSolverId ?? "" : "";
     // A selector claim requires its own exclusive paused window.
-    const rhoKind: RhoPilotKind = pilot?.plan.gasV2ReviewSha256 ? "gas_selector_v2" : pilot?.plan.gasReviewSha256 ? "gas_selector" : "rho_tail";
+    const rhoKind: RhoPilotKind = pilot?.plan.version===5 ? "rho_tail_v2" :
+      pilot?.plan.gasV2ReviewSha256 ? "gas_selector_v2" : pilot?.plan.gasReviewSha256 ? "gas_selector" : "rho_tail";
     const family = rhoPilot(rhoKind);
-    const cohortDigest = pilot?.plan.version===4 ? pilot.plan.cohortReviewSha256 : undefined;
+    const cohortDigest = pilot && pilot.plan.version!==3 ? pilot.plan.cohortReviewSha256 : undefined;
     const rhoDigest = family.selector ? pilot?.plan.gasV2ReviewSha256 ?? pilot?.plan.gasReviewSha256
       : cohortDigest ?? pilot?.plan.rhoReviewSha256;
     const rhoSolver = (!pilot || (rhoDigest && pilot[family.capability]===family.version)) &&
       !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion===2 && input[family.capability]===family.version ? input.remoteSolverId ?? "" : "";
     if (pilot && !wakeSolver && !rhoSolver) return null;
-    // A v4 offer is never a v3 grant. Probe the indexed member for the exact
+    // A cohort offer is never a v3 grant. Probe the indexed member for the exact
     // candidate. Do not fetch a list or rehash other members on a claim.
     const cohortOffer = sql`EXISTS (SELECT FROM progressive_fast_rho_cohort_members m
       JOIN progressive_fast_rho_cohorts c USING(review_sha256)
@@ -450,7 +452,13 @@ export async function claimProgressiveCfdUnit(
         WHERE review.unit_id = unit.id)
       AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review
         WHERE review.parent_job_id = ${recoveryParent} AND review.state = 'pending'))`;
+    // One compact attempt is final for this unit, even if an ordinary
+    // recovery path later returns it to pending. V4 and V3 are unchanged.
+    const compactUnspent = sql`NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_members spent
+      WHERE spent.unit_id=unit.id AND spent.attempt_token IS NOT NULL
+        AND spent.receipt->'fastRhoTailVersion'='2'::jsonb)`;
     const attemptAvailable = sql`(${diagnosticReviewsCleared}
+      AND (unit.attempts=0 OR work.stage<>2 OR ${compactUnspent})
       AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
       AND CASE WHEN unit.attempts = 0 THEN true ELSE (
       unit.attempts < 4 AND ((${progressiveCfdOrdinaryRetryHistoryAvailableSql()}
@@ -1010,7 +1018,8 @@ export async function claimProgressiveCfdUnit(
       if (!locked) return null;
       const current = await registeredWindowForNewClaim(connection,pilot.plan.solverId,true);
       if (!current || !("pilot" in current) || current.id!==registered!.id ||
-          (cohortDigest && (current.pilot.plan.version!==4 || current.pilot.plan.cohortReviewSha256!==cohortDigest)) ||
+          (cohortDigest && (current.pilot.plan.version===3 || current.pilot.plan.version!==pilot.plan.version ||
+            current.pilot.plan.cohortReviewSha256!==cohortDigest)) ||
           (unit.wake ? current.pilot.fastWakeVersion!==1 : current.pilot[family.capability]!==family.version)) return null;
     }
     // Resolve ALL policy keys through the unchanged ordinary selector first.
@@ -1202,6 +1211,7 @@ export async function claimProgressiveCfdUnit(
           ${cohortDigest ? cohortOffer : sql`unit.id IN (${rhoTailOffersSql(rhoSolver,rhoKind)})`}`
           : fastOnly && unit.attempts===0 ? sql`AND ${ordinaryFresh}` : sql``}
         AND ${diagnosticReviewsCleared} ${enabledGuard} ${recheckPass}
+        ${unit.stage===2 ? sql`AND ${compactUnspent}` : sql``}
       RETURNING unit.id
     `);
     if (!leased) return null;
@@ -1209,18 +1219,20 @@ export async function claimProgressiveCfdUnit(
       INSERT INTO progressive_cfd_attempts (token, unit_id, owner, lease_until)
       SELECT ${token}, id, lease_owner, lease_until FROM progressive_cfd_units WHERE id = ${unit.id}
     `);
-    if (cohortDigest && pilot && unit.rhoPilot==="rho_tail") {
+    if (cohortDigest && pilot && (unit.rhoPilot==="rho_tail" || unit.rhoPilot==="rho_tail_v2")) {
       const [spent] = await connection.execute(sql`
         UPDATE progressive_fast_rho_cohort_members m
         SET window_id=${registered!.id}::uuid,attempt_token=${token}::uuid
         FROM progressive_fast_rho_cohorts c
         WHERE m.unit_id=${unit.id}::uuid AND m.review_sha256=${cohortDigest} AND m.attempt_token IS NULL
           AND c.review_sha256=m.review_sha256 AND c.solver_id=${rhoSolver}::uuid
+          AND c.header->>'policy'=${pilot.plan.policy} AND c.header->>'recipe'=${family.recipe}
           AND clock_timestamp()<${pilot.plan.expiresAt}::timestamptz AND c.expires_at>clock_timestamp()
           AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)
         RETURNING m.attempt_token`);
       if (!spent) throw Error("FAST rho cohort closed before attempt creation");
     } else if (unit.rhoPilot) {
+      if (unit.rhoPilot==="rho_tail_v2") throw Error("Compact FAST requires an exact cohort spend");
       const [spent] = await connection.execute(sql`
         INSERT INTO ${family.claims}(unit_id,attempt_token)
         SELECT permit.unit_id,${token}::uuid FROM ${family.grants} permit
@@ -1336,6 +1348,7 @@ export async function claimProgressiveCfdBatch(
     localTimeStepVersion?: number | null;
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
+    fastRhoTailV2Version?: number | null;
     fastGasSelectorVersion?: number | null;
     fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
@@ -1367,7 +1380,7 @@ export async function claimProgressiveCfdBatch(
     const maximum = first.steadyMaintenanceWindowId
       ? Math.min(requested, STEADY_MAINTENANCE_MAX_CASES) : requested;
     const batch = [first];
-    while (!first.budgetExtension && first.recipe.recipe_id!==FAST_RHO_TAIL_RECIPE &&
+    while (!first.budgetExtension && !rhoTailRecipeVersion(first.recipe.recipe_id) &&
            !gasSelectorRecipeVersion(first.recipe.recipe_id) &&
       (first.recipe.mesh as { mesher?: string } | undefined)?.mesher !== FAST_WAKE_MESHER &&
       batch.length < maximum) {
