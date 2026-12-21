@@ -228,7 +228,7 @@ async function targetsToCheck(db: DB, epochId: string) {
   // A large first grid is indivisible for publication, but not for proof reads.
   let angles = 0;
   let candidates = 0;
-  const page: Target[] = [];
+  const page: RotatingTarget[] = [];
   for (const row of rows) {
     if (page.length && (page.length === CHECK_PAGE || angles + row.required > MAX_PAGE_ANGLES
       || candidates + row.candidates > MAX_CREDIT_CANDIDATES)) break;
@@ -477,7 +477,7 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
   return projection;
 }
 
-async function preparePage(db: DB, selected: Target[]) {
+async function preparePage<T extends Target>(db: DB, selected: T[]) {
   const grids = new Map((await readGrids(db, selected)).map(row => [row.work_id, row]));
   const page = selected.filter(pass => grids.has(pass.work_id));
   const additions: Addition[] = [];
