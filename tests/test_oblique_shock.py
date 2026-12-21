@@ -1,3 +1,4 @@
+import hashlib
 import math
 
 import pytest
@@ -148,7 +149,24 @@ def test_steady_pressure_cannot_hide_unsteady_density(tmp_path):
 
 @pytest.mark.parametrize("physical_time", [False, True])
 def test_captured_benchmark_numerics_match_current_application_generator(tmp_path, physical_time):
+    """Replay the exact capture and require only the six later diffusion updates in the application."""
     root = Path(__file__).parents[1]
+    recipe = root / "tests/fixtures/oblique-shock"
+    # Pin the original deployment, case and both dictionary digests together.
+    # The benchmark writer verifies each captured file against this manifest.
+    assert hashlib.sha256((recipe / "provenance.json").read_bytes()).hexdigest() == (
+        "af1b1e17fbea31a9d36b36fa0b7e787c8f444b5267b1a4cec1ed472374c041f8"
+    )
+    benchmark = tmp_path / "benchmark"
+    write_case(benchmark, 64, recipe, mach=3, physical_time=physical_time)
+    schemes = (recipe / "fvSchemes").read_bytes()
+    if physical_time:
+        assert schemes.count(b"localEuler") == 1
+        schemes = schemes.replace(b"localEuler", b"Euler", 1)
+    captured_solution = (recipe / "fvSolution").read_bytes()
+    assert (benchmark / "system/fvSchemes").read_bytes() == schemes
+    assert (benchmark / "system/fvSolution").read_bytes() == captured_solution
+
     gas = GasThermodynamics(gas_constant=287.05, heat_capacity_cp=1005, transport_model="constant",
         reference_dynamic_viscosity=1.7894e-5, reference_temperature_k=288.15, prandtl=0.71,
         provenance="Isolated numerical-generator parity fixture")
@@ -161,9 +179,20 @@ def test_captured_benchmark_numerics_match_current_application_generator(tmp_pat
         SolverParams(force_transient=physical_time, transient_fallback=False, momentum_scheme="upwind"),
         gas=gas, state=state, solver_family="rhoCentralFoam", turbulent_prandtl=0.85,
         time_window=CompressibleTimeWindow(start_time=0,end_time=0.01,delta_t=1e-8,maximum_delta_t=1e-6,write_interval=1e-4,maximum_courant=0.5) if physical_time else None)
-    builder.write(tmp_path)
-    for name in ["fvSchemes", "fvSolution"]:
-        expected = (root / "tests/fixtures/oblique-shock" / name).read_text()
-        if name == "fvSchemes" and physical_time:
-            expected = expected.replace("localEuler", "Euler")
-        assert (tmp_path / "system" / name).read_text() == expected
+    application = tmp_path / "application"
+    builder.write(application)
+    assert (application / "system/fvSchemes").read_bytes() == schemes
+
+    # Since a7c3beb2 a small global residual must not skip the local wall-cell
+    # diffusion update. Require the exact insertion in each named solver.
+    expected_solution = captured_solution
+    for field in ("U", "UFinal", "e", "eFinal", "h", "hFinal"):
+        prefix = (
+            f"    {field}\n    {{\n"
+            "        solver          smoothSolver;\n"
+            "        smoother        symGaussSeidel;\n"
+            "        nSweeps         2;\n"
+        ).encode("ascii")
+        assert captured_solution.count(prefix) == 1
+        expected_solution = expected_solution.replace(prefix, prefix + b"        minIter         1;\n", 1)
+    assert (application / "system/fvSolution").read_bytes() == expected_solution
