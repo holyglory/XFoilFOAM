@@ -273,7 +273,10 @@ def test_incomplete_binding_observation_cannot_authorize_new_numerics(monkeypatc
     assert calls == []
 
 
-def test_fast_rho_tail_requires_independent_all_worker_probe(monkeypatch, tmp_path):
+@pytest.mark.parametrize("pilot,availability", [
+    ("fast_rho_tail", "rho_tail_available"), ("fast_gas_selector", "gas_selector_available"),
+])
+def test_fast_gas_pilots_require_independent_all_worker_probe(monkeypatch, tmp_path, pilot, availability):
     from fastapi.testclient import TestClient
     from airfoilfoam.api import main as gateway
     from airfoilfoam.openfoam.dialects import OPENCFD_2606
@@ -281,21 +284,22 @@ def test_fast_rho_tail_requires_independent_all_worker_probe(monkeypatch, tmp_pa
     settings = Settings(data_dir=tmp_path, control_plane_token="controller-fixture-" * 3)
     monkeypatch.setattr(gateway, "get_settings", lambda: settings)
     client = TestClient(gateway.create_app())
-    path = "/capabilities/fast-rho-tail-workers"
+    path = f"/capabilities/{pilot.replace('_', '-')}-workers"
+    key = f"{pilot}_version"
     headers = {"Authorization": f"Bearer {settings.control_plane_token}"}
     pool = OPENCFD_2606.queue_name
     proof = {"engine": OPENCFD_2606.identity.model_dump(mode="json"),
-             "execution_pool": pool, "fast_rho_tail_version": 1}
+             "execution_pool": pool, key: 1}
     replies = [{"one": proof}, {"two": proof}]
     calls = install_control(monkeypatch, replies, bindings={"one": [{"name": pool}], "two": [{"name": pool}]})
-    monkeypatch.setattr(gateway, "rho_tail_available", lambda: False)
+    monkeypatch.setattr(gateway, availability, lambda: False)
     assert client.get(path).status_code == 401
     assert client.get(path, headers=headers).status_code == 503
-    assert client.get("/health").json()["fast_rho_tail_version"] is None
-    monkeypatch.setattr(gateway, "rho_tail_available", lambda: True)
-    assert client.get("/capabilities").json()["fast_rho_tail_version"] == 1
+    assert client.get("/health").json()[key] is None
+    monkeypatch.setattr(gateway, availability, lambda: True)
+    assert client.get("/capabilities").json()[key] == 1
     assert not calls
     assert client.get(path, headers=headers).json() == proof
     for bad in (None, True, 2, "1"):
-        replies[1] = {"two": {**proof, "fast_wake_version": 1, "fast_rho_tail_version": bad}}
+        replies[1] = {"two": {**proof, "fast_wake_version": 1, key: bad}}
         assert client.get(path, headers=headers).status_code == 503

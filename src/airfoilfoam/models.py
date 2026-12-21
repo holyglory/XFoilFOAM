@@ -467,6 +467,10 @@ class SolverParams(BaseModel):
         default=None, strict=True, ge=1, le=1, exclude_if=lambda value: value is None,
         description="Explicit cold FAST rhoSimpleFoam pilot. An iteration count alone never opts in.",
     )
+    fast_gas_selector_version: Optional[int] = Field(
+        default=None, strict=True, ge=1, le=1, exclude_if=lambda value: value is None,
+        description="Explicit closed-edge FAST gas mesh selection before one steady trajectory.",
+    )
     urans_initialization_iterations: Optional[int] = Field(
         default=None,
         strict=True,
@@ -1653,6 +1657,13 @@ class FastRhoTailHoldGuard(BaseModel, extra="forbid", strict=True):
         return self
 
 
+class FastGasSelectorHoldGuard(FastRhoTailHoldGuard):
+    """Same final window, with a separate binding to the measured startup decision."""
+
+    selected: Literal["stock", "segmented"]
+    selection_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class PolarPoint(BaseModel):
     solver_budget: Optional[CaseSolverBudget] = None
     solver_active_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False,
@@ -1733,6 +1744,9 @@ class PolarPoint(BaseModel):
         default=None, exclude_if=lambda value: value is None,
     )
     fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuard] = Field(
         default=None, exclude_if=lambda value: value is None,
     )
     fidelity: Literal["rans", "urans_precalc", "urans_full"] = Field(

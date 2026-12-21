@@ -1,0 +1,384 @@
+"""One cold stock projection and at most one sharp-edge gas replacement.
+
+Both starts use the same physical-case BudgetedRunner. The selected case is
+the only CFD trajectory. Bind the original projection and mesh to its archive
+without adding another result, job, grant, or recoverable field seed.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+
+from .. import physics
+from ..cache import EngineCache
+from ..fast_gas_selector_admission import (
+    ENTHALPY_REFUSAL, FAST_GAS_SELECTOR_RECIPE, SEGMENTED, STOCK,
+    gas_selector_stamp, validate_fast_gas_selector_request,
+)
+from ..meshing.base import get_mesher
+from ..models import CaseSpec, PolarRequest
+from . import potential_initialization as native
+from .budget import BudgetedRunner
+from .dialects import dialect_for_runner
+from .rans_hold import root_entry
+from .runner import InfrastructureError, RunResult
+
+_SELECTION = "openfoam/fast_gas_selector/selection.json"
+_INIT = "potentialFoam -initialiseUBCs -pName pXfoilfoamInitial"
+
+
+def _require(ok, reason):
+    if not ok:
+        raise InfrastructureError("FAST gas selector refused " + reason)
+
+
+def _encode(data):
+    return (json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read(path):
+    _require(path.resolve(strict=True) == path.absolute() and path.is_file(), "unsafe proof member")
+    return path.read_bytes()
+
+
+def _replacement_gate(context, freestream_squared, peak_squared):
+    """For the pinned air model h(T) and a²(T) increase over this interval.
+    The fastest cell has the lowest implied T and the largest Mach. This is
+    an admissibility check only. Never clip U or change either p or T.
+    """
+    gas = context.gas
+    total = native._specific_enthalpy(context, context.state.temperature_k) + freestream_squared / 2
+    target = total - peak_squared / 2
+    lo, hi = gas.nasa7.minimum_temperature_k, gas.nasa7.maximum_temperature_k
+    _require(0 <= peak_squared < math.inf
+             and native._specific_enthalpy(context, lo) < target <= native._specific_enthalpy(context, hi),
+             "replacement enthalpy domain")
+    temperature = native._temperature_from_enthalpy(context, target)
+    sound_squared = gas.gamma_at(temperature) * gas.gas_constant * temperature
+    _require(lo < temperature <= hi and 0 < sound_squared < math.inf, "replacement temperature")
+    mach = math.sqrt(peak_squared / sound_squared)
+    return dict(total_enthalpy_j_kg=total, implied_temperature_k=temperature,
+                local_sound_speed_m_s=math.sqrt(sound_squared), maximum_local_mach=mach,
+                subsonic=mach < 1 and not math.isclose(mach, 1, rel_tol=1e-12))
+
+
+def _projection(case, context, spec, cells, result):
+    _require(type(result) is RunResult and result.command == _INIT and result.ok and not result.timed_out
+             and result.stdout.strip(), "potential command")
+    raw = _read(case / "pressure-initialization.json")
+    info = json.loads(raw)
+    scope = info["attempt_directory"]
+    folder = case / native.PRESSURE_INITIALIZATION_DIR
+    attempt = folder / scope
+    _require(info["version"] == 3 and info["kind"] == "velocity-only-potential-initialization"
+             and info["startup_mode"] == "potential" and info["aerodynamic_evidence"] is False
+             and info["thermodynamic_seed"] is None and info["error"] is None
+             and type(info["returncode"]) is int and info["returncode"] == 0
+             and re.fullmatch(r"attempt-[0-9a-f]{32}", scope) and list(folder.iterdir()) == [attempt]
+             and _read(attempt / "pressure-initialization.json") == raw
+             and _read(attempt / "log.potentialFoam") == result.stdout.encode(), "startup receipt")
+    protected = ("0/p", "0/T", "constant/thermophysicalProperties")
+    _require(info["protected_sha256"] == {p: _sha(_read(attempt / "original" / p)) for p in protected}
+             == {p: _sha(_read(case / p)) for p in protected}, "thermodynamic inputs")
+    original, proposed, applied = (_read(attempt / f"U.{suffix}") for suffix in ("freestream", "potential", "applied"))
+    vector = physics.freestream_vector(spec.speed, spec.aoa_deg)
+    _, (free,) = native.velocity_internal_vectors(original, require_uniform=True)
+    kind, velocities = native.velocity_internal_vectors(proposed)
+    _require(free == (vector.ux, vector.uy, vector.uz) and kind == "nonuniform" and len(velocities) == cells
+             and _sha(proposed) == info["proposed_velocity_sha256"]
+             and _sha(applied) == info["velocity_sha256"] and _read(case / "0/U") == applied,
+             "velocity evidence")
+    free2 = sum(v * v for v in free)
+    peak2 = max(sum(v * v for v in u) for u in velocities)
+    limit2 = native.adiabatic_velocity_limit_squared(context, free2)
+    accepted = peak2 < limit2
+    expected = original
+    if accepted:
+        text, before = native.velocity_internal_entry(original)
+        _, after = native.velocity_internal_entry(proposed)
+        expected = (text[:before.start()] + after[0] + text[before.end():]).encode()
+    _require(info["maximum_proposed_velocity"] == math.sqrt(peak2)
+             and info["maximum_adiabatic_velocity"] == math.sqrt(limit2)
+             and info["applied"] is accepted and info["fallback_reason"] == (None if accepted else ENTHALPY_REFUSAL)
+             and expected == applied, "enthalpy decision")
+    return dict(receipt_sha256=_sha(raw), attempt_directory=scope, applied=accepted,
+                fallback_reason=info["fallback_reason"], maximum_proposed_velocity=math.sqrt(peak2),
+                maximum_adiabatic_velocity=math.sqrt(limit2), freestream_sha256=_sha(original),
+                proposed_velocity_sha256=_sha(proposed), velocity_sha256=_sha(applied),
+                potential_log_sha256=_sha(result.stdout.encode())), free2, peak2
+
+
+def _mesh(mesh, case, resolved, spec, requested, engine):
+    from .. import pipeline as p
+
+    _require(p.shared_mesh_qa_verified(mesh) and p.shared_mesh_evidence_verified(mesh)
+             and p.shared_mesh_evidence_verified(case), "unverified mesh")
+    raw = _read(mesh / "mesh-evidence/manifest.json")
+    manifest = json.loads(raw)
+    actual, attempts = manifest["actualMesh"], manifest["attempts"]
+    mesher = get_mesher(resolved.mesher)
+    identity = p.resolved_mesh_identity(mesh, resolved, mesher, spec.chord)
+    attached = case / "constant/polyMesh"
+    if attached.is_symlink():
+        _require(attached.resolve(strict=True) == (mesh / "constant/polyMesh").absolute(), "mesh attachment")
+    else:
+        _require(p.resolved_mesh_identity(case, resolved, mesher, spec.chord) == identity, "copied mesh")
+    _require(manifest["status"] == "verified" and manifest["source"]["cacheHit"] is False
+             and manifest["engine"] == engine.model_dump(mode="json")
+             and manifest["resolvedMeshIdentity"] == identity and actual["chordM"] == spec.chord
+             and actual["params"] == resolved.model_dump(mode="json")
+             and actual["mesher"] == {"name": mesher.name, "cacheVersion": mesher.cache_version}
+             and _read(case / "mesh-evidence/manifest.json") == raw and actual["nCells"] > 0
+             and attempts[-1]["disposition"] == "accepted" and attempts[-1]["qaVerified"] is True,
+             "mesh provenance")
+    log = _read(mesh / "log.checkMesh")
+    qa = p._parse_check_mesh_output(log.decode())
+    marker = json.loads(_read(mesh / p.SHARED_MESH_QA_MARKER))
+    _require(_sha(log) == manifest["artifacts"]["checkMeshLog"]["sha256"]
+             and marker == manifest["qaVerdict"] and marker["failedChecks"] == qa.failed_checks
+             and marker["maxNonOrthogonalityDeg"] == qa.max_non_ortho_deg
+             and marker["aspectRatioOnlyFailure"] == qa.aspect_ratio_only_failure
+             and marker["maxAspectRatio"] == qa.max_aspect_ratio and marker["highAspectCells"] == qa.high_aspect_cells
+             and not qa.negative_volume and qa.max_non_ortho_deg is not None and qa.max_non_ortho_deg >= 0
+             and len(p._CHECKMESH_NON_ORTHO_RE.findall(log.decode())) == 1
+             and ((qa.failed_checks == 0 and re.search(rb"(?m)^\s*Mesh OK\.\s*$", log))
+                  or (qa.failed_checks == 1 and qa.aspect_ratio_only_failure
+                      and qa.max_aspect_ratio and qa.high_aspect_cells)), "checkMesh")
+    count = re.search(rb"(?m)^\s*cells:\s*(\d+)\s*$", log)
+    _require(not count or int(count[1]) == actual["nCells"], "cell count")
+    for member in ("points", "faces", "owner", "neighbour", "boundary"):
+        _require(any((mesh / "constant/polyMesh" / name).is_file()
+                     for name in (member, member + ".gz")), "incomplete polyMesh")
+    return dict(mesher=mesher.name, n_cells=actual["nCells"], recipe_sha256=identity["recipeSha256"],
+                content_sha256=identity["contentSha256"], manifest_sha256=_sha(raw),
+                direct=resolved == requested and len(attempts) == 1 and attempts[0]["attemptNumber"] == 1)
+
+
+@dataclass
+class GasSelection:
+    request: PolarRequest
+    starts: list[dict] = field(default_factory=list)
+    selected: str | None = None
+    replacement_built: bool = False
+    # Archive-relative name -> (original path, role, size, hash). Only the
+    # refused stock case needs a separate prefix. The selected case uses the
+    # normal evidence writer and paths checked by the existing rho guard.
+    members: dict[str, tuple[Path, str, int, str]] = field(default_factory=dict)
+
+    def document(self):
+        spec, = self.request.cases()
+        return _encode(dict(version=1, recipe_id=FAST_GAS_SELECTOR_RECIPE,
+                            execution_id=str(self.request.execution_id),
+                            request_sha256=_sha(self.request.model_dump_json().encode()),
+                            chord=spec.chord, speed=spec.speed, aoa_deg=spec.aoa_deg,
+                            selected=self.selected, starts=self.starts))
+
+    def capture(self, case, mesh, *, rejected):
+        from .. import pipeline as p
+
+        base = "openfoam/fast_gas_selector/stock" if rejected else "openfoam"
+        scope = "" if rejected else f"/{case.name}"
+        fingerprints = {}
+
+        def add(source, relative, role):
+            raw = _read(source)
+            name = f"{base}/{relative}"
+            _require(name not in self.members, "duplicate startup member")
+            digest = _sha(raw)
+            self.members[name] = (source, role, len(raw), digest)
+            fingerprints[relative] = (role, len(raw), digest)
+
+        def tree(source, prefix, classify):
+            _require(source.is_dir() and not source.is_symlink(), "startup directory")
+            for path in source.rglob("*"):
+                _require(not path.is_symlink(), "indirect startup member")
+                if not path.is_dir():
+                    rel = path.relative_to(source)
+                    add(path, f"{prefix}/{rel}", classify(rel))
+
+        tree(case / native.PRESSURE_INITIALIZATION_DIR, "pressure_initialization" + scope,
+             p._initialization_evidence_role)
+        tree(case / "mesh-evidence", "mesh_evidence", lambda _: "mesh_evidence")
+        tree(mesh / "constant/polyMesh", "constant/polyMesh", lambda _: "mesh")
+        add(case / "pressure-initialization.json",
+            ("pressure-initialization.json" if rejected else f"logs/{case.name}/pressure-initialization.json"),
+            "quality_evidence")
+        add(case / "constant/numericalExecution.json", "constant/numericalExecution.json", "dictionary")
+        if rejected:
+            tree(case / "0", "0", lambda _: "dictionary")
+            tree(case / "system", "system", lambda _: "dictionary")
+            for path in (case / "constant").iterdir():
+                if path.name not in ("polyMesh", "numericalExecution.json"):
+                    add(path, f"constant/{path.name}", "dictionary")
+        self.starts[-1]["members_sha256"] = _sha(_encode(fingerprints))
+
+    def stage(self, evidence_dir: Path, entries: list):
+        from .. import pipeline as p
+
+        for name, (source, role, size, digest) in self.members.items():
+            if not name.startswith("openfoam/fast_gas_selector/stock/"):
+                continue
+            raw = _read(source)
+            _require(len(raw) == size and _sha(raw) == digest, "changed stock evidence")
+            target = evidence_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as stream:
+                stream.write(raw)
+            entries.append(p._file_entry(evidence_dir, target, role))
+        path = evidence_dir / _SELECTION
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(self.document())
+        entries.append(p._file_entry(evidence_dir, path, "quality_evidence"))
+
+
+def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, cancel_check, *, replacement):
+    from .. import pipeline as p
+
+    request = selection.request
+    p._check_cancel(cancel_check)
+    _require(not case.is_symlink() and not any(case.iterdir()), "nonempty cold case")
+    dialect = dialect_for_runner(runner)
+    patches = get_mesher(resolved.mesher).patches(resolved)
+    p._case_builder(runner, airfoil, patches, resolved, spec, request.fluid, request.roughness,
+                    request.solver, n_proc=1, dialect=dialect).write(case)
+    p._link_mesh(case, mesh, runner)
+    purge = runner.application(case, "foamDictionary -entry purgeWrite -set 3 system/controlDict")
+    _require(purge.ok and not purge.timed_out, "purgeWrite")
+    control = _read(case / "system/controlDict").decode()
+    stamp = json.loads(_read(case / "constant/numericalExecution.json"))
+    _require(float(root_entry(control, "endTime")) == 2300 and stamp.get("fast_gas_selector") == gas_selector_stamp()
+             and "fast_rho_tail" not in stamp, "generated controls")
+    requested = p.resolve_mesh_params(request.mesh, spec, request.fluid)
+    if replacement:
+        requested = requested.model_copy(update={"mesher": SEGMENTED})
+    grid = _mesh(mesh, case, resolved, spec, requested, outcome.engine)
+    _require(grid["direct"] and outcome.n_cells == grid["n_cells"], "indirect or mismatched mesh")
+    if replacement:
+        first = selection.starts[0]["mesh"]
+        _require(grid["direct"] and first["direct"] and grid["mesher"] == SEGMENTED
+                 and grid["recipe_sha256"] != first["recipe_sha256"]
+                 and grid["content_sha256"] != first["content_sha256"], "replacement identity")
+    p._check_cancel(cancel_check)
+    before = runner.consumed(spec)
+    _require(0 <= before < 900, "remaining allocation")
+    result = p._potential_initialization(case, runner, patches, dialect, request.solver)
+    p._checked_initialization_result(case, result, stage="potentialFoam")
+    projection, free2, peak2 = _projection(case, runner.flow_execution, spec, grid["n_cells"], result)
+    active = runner.consumed(spec)
+    record = dict(mesh=grid, projection=projection, active_seconds=active - before)
+    selection.starts.append(record)
+    _require(before < active < 900, "startup budget")
+    p._check_cancel(cancel_check)
+    if not projection["applied"]:
+        _require(not replacement and grid["direct"] and grid["mesher"] == STOCK
+                 and projection["fallback_reason"] == ENTHALPY_REFUSAL, "non-direct or second refusal")
+        return False
+    if replacement:
+        gate = record["replacement_gate"] = _replacement_gate(runner.flow_execution, free2, peak2)
+        _require(gate["subsonic"], "replacement local Mach")
+    selection.capture(case, mesh, rejected=False)
+    selection.selected = "segmented" if replacement else "stock"
+    return True
+
+
+def prepare_gas_startup(case, mesh, resolved, airfoil, request, runner, outcome, cancel_check):
+    """Run inside the existing serial CPU lease and active-case budget."""
+    from .. import pipeline as p
+
+    spec = outcome.spec
+    _require(isinstance(runner, BudgetedRunner) and runner.limit(spec) == 900 and runner.consumed(spec) == 0
+             and runner.flow_execution.family == "rhoSimpleFoam" and runner.flow_execution.gas == request.fluid.gas
+             and runner.flow_execution.state == request.flow_state
+             and validate_fast_gas_selector_request(request, airfoil)
+             and (spec.chord, spec.speed, spec.aoa_deg) == (request.chord_lengths[0], request.speeds[0], request.aoa.angles[0]),
+             "cold owner")
+    selection = outcome.gas_selection = GasSelection(request)
+    if _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, cancel_check, replacement=False):
+        return mesh, resolved
+
+    # No physical solver has run. The native initializer has exited, written
+    # its complete receipt and restored freestream. Preserve the entire case
+    # and build a different recipe alongside the original mesh, without cache.
+    rejected = mesh / "selector-startup"
+    _require(not rejected.exists() and not rejected.is_symlink(), "prior stock case")
+    case.rename(rejected)
+    case.mkdir()
+    selection.capture(rejected, mesh, rejected=True)
+    alternative = resolved.model_copy(update={"mesher": SEGMENTED})
+    mesher = get_mesher(SEGMENTED)
+    key = EngineCache.mesh_key(airfoil, spec.chord, alternative, mesher=mesher)
+    directory = mesh.parent / f"recipe-{key}"
+    _require(not directory.exists() and not directory.is_symlink(), "prior replacement mesh")
+    qa_spec = CaseSpec(chord=spec.chord, speed=spec.speed, aoa_deg=0)
+
+    def validate(path, params):
+        passed = p.validate_shared_mesh(path, airfoil, params, qa_spec, request.fluid, request.roughness,
+                                        request.solver, runner, 1, outcome.quality_warnings)
+        _require(passed, "replacement checkMesh")
+        return True
+
+    p._check_cancel(cancel_check)
+    generated = p.prepare_mesh(directory, airfoil, alternative, spec.chord, mesher, runner,
+                               cancel_check=cancel_check, validate=validate)
+    selection.replacement_built = True
+    outcome.n_cells = generated.n_cells
+    _start(selection, case, directory, alternative, spec, airfoil, runner, outcome, cancel_check, replacement=True)
+    return directory, alternative
+
+
+def verify_gas_selection(directory: Path, outcome) -> tuple[str, str]:
+    """Bind the pre-solve inputs to exact members even after remote-only upload."""
+    from .. import pipeline as p
+
+    proof = outcome.gas_selection
+    _require(isinstance(proof, GasSelection) and proof.selected in ("stock", "segmented")
+             and proof.replacement_built == (proof.selected == "segmented")
+             and proof.members and len(proof.starts) == (2 if proof.replacement_built else 1)
+             and proof.starts[0]["mesh"]["direct"] and proof.starts[0]["mesh"]["mesher"] == STOCK,
+             "selection scope")
+    chosen = proof.starts[-1]
+    _require(chosen["projection"]["applied"] is True and chosen["projection"]["fallback_reason"] is None
+             and chosen["mesh"]["n_cells"] == outcome.n_cells, "selected projection")
+    if proof.selected == "segmented":
+        first = proof.starts[0]
+        _require(first["mesh"]["direct"] and first["mesh"]["mesher"] == STOCK
+                 and first["projection"]["applied"] is False
+                 and first["projection"]["fallback_reason"] == ENTHALPY_REFUSAL
+                 and chosen["mesh"]["direct"] and chosen["mesh"]["mesher"] == SEGMENTED
+                 and chosen["replacement_gate"]["subsonic"] is True
+                 and 0 <= chosen["replacement_gate"]["maximum_local_mach"] < 1, "selection policy")
+    bundles = [a for a in outcome.evidence_artifacts if a.kind == "engine_bundle"]
+    _require(len(bundles) == 1 and bundles[0].metadata.get("evidenceBase") == "a0/evidence", "archive scope")
+    removed = bundles[0].metadata.get("rawLocalEvidenceDisposition") == "removed"
+    expected = dict(proof.members)
+    raw = proof.document()
+    expected[_SELECTION] = (None, "quality_evidence", len(raw), _sha(raw))
+    seen = set()
+    for artifact in outcome.evidence_artifacts:
+        name = artifact.path.removeprefix("a0/evidence/")
+        if name not in expected:
+            _require(not name.startswith("openfoam/fast_gas_selector/"), "unknown selector member")
+            continue
+        path, role, size, digest = expected[name]
+        _require(artifact.path == "a0/evidence/" + name and name not in seen
+                 and artifact.kind == p._artifact_kind_for_role(role) and artifact.role == role
+                 and artifact.byte_size == size and artifact.sha256 == digest, "archive binding")
+        if path is not None:
+            _require(_sha(_read(path)) == digest, "changed startup member")
+        # A verified remote-only handoff may have removed the unpacked
+        # copies. Source and manifest fingerprints remain mandatory above.
+        local = directory / artifact.path
+        if not removed or local.exists() or local.is_symlink():
+            _require(_sha(_read(local)) == digest, "changed archived startup member")
+        seen.add(name)
+    _require(seen == expected.keys(), "missing selector member")
+    return proof.selected, _sha(raw)
