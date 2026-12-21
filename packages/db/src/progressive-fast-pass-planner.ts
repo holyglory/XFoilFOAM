@@ -1,5 +1,6 @@
 import { nextEvenFastAngle, PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import { sql, type SQL } from "drizzle-orm";
+import { analysisContentHash } from "./analysis-target";
 import type { DB } from "./client";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import {
@@ -15,10 +16,12 @@ import {
   progressiveCfdAdmissionSql,
   progressiveLowPreciseOutstandingSql,
   progressiveSpeedAdmissionSql,
+  SUBSONIC_THROUGH_PRECISE_POLICY,
 } from "./progressive-execution-policy";
-import { fastPassFrontierSql } from "./progressive-fast-pass-admission";
+import { fastPassAllowsUnitSql, fastPassFrontierSql } from "./progressive-fast-pass-admission";
 import { fastRansCreditSql } from "./progressive-fast-rans-credit";
 import { fastWakeOfferSql, fastWakeRecipeSql } from "./progressive-fast-wake";
+import { assertProgressiveStorageEvidenceRecoveryHost } from "./progressive-storage-recovery-scope";
 
 const POLICY = "steady-fast-passes-v1";
 const PROJECT_PAGE = 256;
@@ -85,10 +88,10 @@ export function fastPassInitializationSql(epochId: string) {
   return { frontier: fastPassFrontierSql(epochId), managed, eligible };
 }
 
-const current = (epochId: string) => sql`
+const current = (epochId: string, paused = false) => sql`
   FROM campaign_fast_pass_policies policy
   JOIN sim_campaigns campaign ON campaign.id = policy.campaign_id
-    AND policy.policy = ${POLICY} AND campaign.status IN ('active', 'attention')
+    AND policy.policy = ${POLICY} AND ${paused ? sql`campaign.status = 'paused'` : sql`campaign.status IN ('active', 'attention')`}
   JOIN progressive_generations generation ON generation.campaign_id = campaign.id
     AND generation.epoch_id = ${epochId}::uuid
     AND generation.plan_revision_id = campaign.current_plan_revision_id
@@ -167,18 +170,23 @@ interface Target {
   dirty: boolean;
   quota: number | null;
   candidates: number;
+}
+
+interface RotatingTarget extends Target {
   active_band: boolean;
   overdue: boolean;
 }
 
+const atFrontier = sql`generation.stage >= 2
+  AND work.state = 'pending' AND NOT frontier.fast_complete
+  AND frontier.high = pass.high AND frontier.quota = greatest(2, pass.credited + 1)
+  AND pass.credited < pass.required`;
+
 async function targetsToCheck(db: DB, epochId: string) {
   // Keep the page search on scalar projection fields. Recheck the full
   // existing admission barriers for the selected targets before supply.
-  const frontier = sql`(generation.status = 'active' AND generation.stage >= 2
-    AND work.state = 'pending' AND NOT frontier.fast_complete
-    AND frontier.high = pass.high AND frontier.quota = greatest(2, pass.credited + 1)
-    AND pass.credited < pass.required)`;
-  const rows = await db.execute<Target & Record<string, unknown>>(sql`
+  const frontier = sql`(generation.status = 'active' AND ${atFrontier})`;
+  const rows = await db.execute<RotatingTarget & Record<string, unknown>>(sql`
     WITH ${fastPassFrontierSql(epochId)}, locked_page AS MATERIALIZED (
     SELECT pass.work_id, pass.required, pass.credited, to_jsonb(pass.ready_ids) AS ready_ids, pass.dirty,
       pass.checked_at, (pass.checked_at < statement_timestamp() - interval '30 seconds') IS TRUE AS overdue,
@@ -220,7 +228,7 @@ async function targetsToCheck(db: DB, epochId: string) {
   // A large first grid is indivisible for publication, but not for proof reads.
   let angles = 0;
   let candidates = 0;
-  const page: Target[] = [];
+  const page: RotatingTarget[] = [];
   for (const row of rows) {
     if (page.length && (page.length === CHECK_PAGE || angles + row.required > MAX_PAGE_ANGLES
       || candidates + row.candidates > MAX_CREDIT_CANDIDATES)) break;
@@ -469,14 +477,15 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
   return projection;
 }
 
-async function refreshPage(db: DB, epochId: string): Promise<number> {
-  const { page: selected, more, dirtyAhead } = await targetsToCheck(db, epochId);
-  if (!selected.length) return 0;
+async function preparePage<T extends Target>(db: DB, selected: T[]) {
   const grids = new Map((await readGrids(db, selected)).map(row => [row.work_id, row]));
   const page = selected.filter(pass => grids.has(pass.work_id));
-  if (!page.length) return 0;
   const additions: Addition[] = [];
   const plans = page.map(pass => planTarget(pass, grids.get(pass.work_id)!, additions));
+  return { page, grids, additions, plans };
+}
+
+async function publishPage(db: DB, { plans, additions }: Awaited<ReturnType<typeof preparePage>>) {
   if (additions.length) {
     const inserted = await db.execute(sql`
       INSERT INTO progressive_cfd_units
@@ -506,6 +515,15 @@ async function refreshPage(db: DB, epochId: string): Promise<number> {
     WHERE pass.work_id = plan.work_id RETURNING pass.work_id
   `);
   if (updated.length !== plans.length) throw new Error("Missing FAST pass projection");
+}
+
+async function refreshPage(db: DB, epochId: string): Promise<number> {
+  const { page: selected, more, dirtyAhead } = await targetsToCheck(db, epochId);
+  if (!selected.length) return 0;
+  const prepared = await preparePage(db, selected);
+  const { page, additions, plans } = prepared;
+  if (!page.length) return 0;
+  await publishPage(db, prepared);
   const changed = additions.length + plans.filter((plan, index) => {
     const prior = page[index];
     return prior.dirty || prior.credited !== plan.credited ||
@@ -516,6 +534,21 @@ async function refreshPage(db: DB, epochId: string): Promise<number> {
   // Continue if dirty active work is waiting or this turn retired overdue
   // checks. Freshly inspected but unfillable targets cannot self-schedule.
   return changed || (dirtyAhead || (more && page.some(pass => pass.overdue)) ? 1 : 0);
+}
+
+async function plannerLimits(connection: DB) {
+  const settings = await connection.execute(sql`
+    SELECT name, current_setting(name) AS value, setting FROM pg_settings
+    WHERE name IN ('lock_timeout','statement_timeout','jit')
+  `);
+  const cap = (name: string, maximum: number) =>
+    Math.min(maximum, Number(settings.find(row => row.name === name)!.setting) || maximum) + "ms";
+  await connection.execute(sql`SELECT set_config('jit','off',true),
+    set_config('lock_timeout',${cap("lock_timeout", 50)},true),
+    set_config('statement_timeout',${cap("statement_timeout", 2000)},true)`);
+  // Nested transactions may commit a savepoint. Restore successful calls too.
+  return () => connection.execute(sql`SELECT ${sql.join(settings.map(row =>
+    sql`set_config(${row.name},${row.value},true)`), sql`,`)}`);
 }
 
 export async function refreshFastPassTargets(db: DB, epochId: string): Promise<number> {
@@ -531,24 +564,13 @@ export async function refreshFastPassTargets(db: DB, epochId: string): Promise<n
         FOR SHARE SKIP LOCKED
       `);
       if (!epoch) return 0;
-      const settings = await connection.execute(sql`
-        SELECT name, current_setting(name) AS value, setting FROM pg_settings
-        WHERE name IN ('lock_timeout','statement_timeout','jit')
-      `);
-      const cap = (name: string, maximum: number) =>
-        Math.min(maximum, Number(settings.find(row => row.name === name)!.setting) || maximum) + "ms";
-      await connection.execute(sql`SELECT set_config('jit','off',true),
-        set_config('lock_timeout',${cap("lock_timeout", 50)},true),
-        set_config('statement_timeout',${cap("statement_timeout", 2000)},true)`);
+      const restore = await plannerLimits(connection);
       const refreshed = await refreshPage(connection, epochId);
       // Other transactions cannot invalidate a projection that is still
       // invisible to them. Commit new rows dirty, then lock and verify them
       // on a later turn in a fresh READ COMMITTED statement.
       const projectedCount = await projectMissing(connection, epochId);
-      // A caller may already be inside a transaction. Restore successful
-      // savepoints too. Failed transactions restore their own settings.
-      await connection.execute(sql`SELECT ${sql.join(settings.map(row =>
-        sql`set_config(${row.name},${row.value},true)`), sql`,`)}`);
+      await restore();
       return refreshed + projectedCount;
     });
   } catch (error) {
@@ -556,4 +578,166 @@ export async function refreshFastPassTargets(db: DB, epochId: string): Promise<n
     if ((failure.code ?? failure.cause?.code) === "55P03") return 0;
     throw error;
   }
+}
+
+export interface PausedFastPassScope {
+  campaignId: string;
+  epochId: string;
+  generationId: string;
+  planRevisionId: string;
+  scopeSignature: string;
+  workIds: readonly string[];
+  expiresAt: string;
+}
+
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const SHA256 = /^[a-f0-9]{64}$/;
+
+export function validatePausedFastPassScope(input: PausedFastPassScope): PausedFastPassScope {
+  if (Object.keys(input).sort().join() !== "campaignId,epochId,expiresAt,generationId,planRevisionId,scopeSignature,workIds" ||
+      !Array.isArray(input.workIds) || !input.workIds.length || input.workIds.length > 8 ||
+      new Set(input.workIds).size !== input.workIds.length ||
+      ![input.campaignId, input.epochId, input.generationId, input.planRevisionId, ...input.workIds]
+        .every(id => typeof id === "string" && UUID.test(id)) ||
+      typeof input.scopeSignature !== "string" || !SHA256.test(input.scopeSignature) ||
+      typeof input.expiresAt !== "string" || !Number.isFinite(Date.parse(input.expiresAt)) ||
+      new Date(input.expiresAt).toISOString() !== input.expiresAt)
+    throw Error("Exact paused FAST scope and 1–8 distinct work IDs required");
+  return { ...input, workIds: [...input.workIds] };
+}
+
+// No sweep, initialization or fallback. A missing, locked or ineligible member
+// refuses the whole list. Only already adopted dirty low pages can be refreshed.
+async function pausedTargets(tx: DB, s: PausedFastPassScope) {
+  await assertProgressiveStorageEvidenceRecoveryHost(tx);
+  const [epoch] = await tx.execute(sql`SELECT id FROM calculation_epochs
+    WHERE current AND id = ${s.epochId}::uuid FOR SHARE NOWAIT`);
+  if (!epoch || !await tryProgressiveAdmissionLock(tx)) throw Error("Obsolete epoch or busy FAST admission");
+  const [owner] = await tx.execute(sql`
+    SELECT concat_ws('/', c.xmin, c.ctid, g.xmin, g.ctid, p.xmin, e.xmin) AS version
+    FROM sim_campaigns c JOIN progressive_generations g ON g.campaign_id = c.id
+    JOIN campaign_fast_pass_policies p ON p.campaign_id = c.id AND p.policy = ${POLICY}
+    JOIN campaign_progressive_execution_policies e ON e.campaign_id = c.id
+      AND e.policy = ${SUBSONIC_THROUGH_PRECISE_POLICY}
+    WHERE c.id = ${s.campaignId}::uuid AND c.status = 'paused'
+      AND c.current_plan_revision_id = ${s.planRevisionId}::uuid
+      AND g.id = ${s.generationId}::uuid AND g.epoch_id = ${s.epochId}::uuid
+      AND g.plan_revision_id = c.current_plan_revision_id AND g.scope_signature = ${s.scopeSignature}
+      AND g.status = 'active' AND NOT g.benchmark_only AND g.retained_benchmark_campaign_id IS NULL
+      AND ${s.expiresAt}::timestamptz > clock_timestamp()
+      AND ${s.expiresAt}::timestamptz <= clock_timestamp() + interval '10 minutes'
+    FOR UPDATE OF c, g NOWAIT FOR SHARE OF p, e NOWAIT`);
+  if (!owner) throw Error("Current paused FAST scope and fresh expiry required");
+  const [request] = await tx.execute(sql`SELECT requested_version, processed_version, error
+    FROM progressive_scope_requests WHERE campaign_id = ${s.campaignId}::uuid FOR SHARE NOWAIT`);
+  if (request && (request.error !== null || request.requested_version !== request.processed_version))
+    throw Error("Unresolved FAST scope request");
+
+  const rows = await tx.execute<Target & Record<string, unknown> & {
+    target_id: string; revision_id: string; version: string;
+  }>(sql`
+    WITH ${fastPassFrontierSql(s.epochId)}
+    SELECT pass.work_id, pass.target_id, pass.required, pass.credited, pass.dirty,
+      to_jsonb(pass.ready_ids) AS ready_ids, least(pass.required, frontier.quota) AS quota,
+      scope.revision_id, concat_ws('/', work.xmin, work.ctid, pass.xmin, pass.ctid, scope.xmin) AS version,
+      (SELECT count(*)::int FROM progressive_cfd_units u
+        WHERE u.work_id = work.id AND u.state = 'complete') AS candidates
+    ${current(s.epochId, true)}
+    ${projected}
+    ${scoped}
+    JOIN fast_pass_frontier frontier ON frontier.campaign_id = campaign.id
+    JOIN polar_analysis_targets physical ON physical.id = work.target_id
+    WHERE campaign.id = ${s.campaignId}::uuid AND generation.id = ${s.generationId}::uuid
+      AND work.id = ANY(${sql.param(s.workIds)}::uuid[]) AND pass.dirty AND NOT pass.high
+      AND physical.mach >= 0 AND physical.mach < 1 AND pass.required = cardinality(scope.angles)
+      AND work.lease_token IS NULL AND work.lease_owner IS NULL AND work.lease_until IS NULL
+      AND ${atFrontier} AND ${allowedCohort}
+    ORDER BY work.id FOR UPDATE OF work, pass NOWAIT FOR SHARE OF scope, physical NOWAIT`);
+  if (rows.length !== s.workIds.length ||
+      rows.reduce((n, p) => n + p.required, 0) > MAX_PAGE_ANGLES ||
+      rows.reduce((n, p) => n + p.candidates, 0) > MAX_CREDIT_CANDIDATES)
+    throw Error("Exact dirty low FAST pages within one proof budget required");
+  return {
+    version: [owner.version, request?.requested_version ?? null],
+    selected: s.workIds.map(id => rows.find(p => p.work_id === id)!),
+  };
+}
+
+async function pausedRefresh(db: DB, scope: PausedFastPassScope, approval?: string) {
+  return db.transaction(async raw => {
+    const tx = raw as unknown as DB;
+    const restore = await plannerLimits(tx);
+    const { selected, version } = await pausedTargets(tx, scope);
+    const prepared = await preparePage(tx, selected);
+    if (prepared.page.length !== selected.length) throw Error("Incomplete locked FAST grid");
+    const units = await tx.execute(sql`
+      SELECT id, work_id, recipe, concat_ws('/', xmin, ctid) AS version,
+        state = 'leased' OR lease_token IS NOT NULL OR lease_owner IS NOT NULL OR lease_until IS NOT NULL AS busy
+      FROM progressive_cfd_units WHERE work_id = ANY(${sql.param(scope.workIds)}::uuid[]) ORDER BY id`);
+    const targets = selected.map((pass, index) => {
+      const grid = prepared.grids.get(pass.work_id)!;
+      const source = units.filter(u => u.work_id === pass.work_id);
+      if (!grid.template_id || source.length !== grid.positions.length || source.some(u => u.busy))
+        throw Error("Unleased FAST grid with exact initial template required");
+      const plan = prepared.plans[index];
+      const recipeId = (id: string) => analysisContentHash({
+        sourceRevisionId: pass.revision_id, recipe: source.find(u => u.id === id)!.recipe,
+      });
+      const nominations = [
+        ...plan.ready_ids.map(id => ({
+          unitId: id as string | null, alpha: grid.positions.find(p => p.id === id)!.angle,
+          originalRecipeId: recipeId(id),
+        })),
+        ...prepared.additions.filter(a => a.work_id === pass.work_id).map(a => ({
+          unitId: null, alpha: a.angle, originalRecipeId: recipeId(a.template_id),
+        })),
+      ];
+      return {
+        workId: pass.work_id, targetId: pass.target_id, sourceRevisionId: pass.revision_id,
+        required: pass.required, quota: pass.quota, credited: plan.credited, nominations,
+        sourceSha256: analysisContentHash({ version, pass, grid, source }),
+      };
+    });
+    const review = { operation: "paused-fast-pass-refresh-v1", scope, targets };
+    const reviewSha256 = analysisContentHash(review);
+    if (approval !== undefined && approval !== reviewSha256) throw Error("Paused FAST review changed");
+    const fresh = async () => {
+      const [row] = await tx.execute(sql`SELECT 1 WHERE clock_timestamp() < ${scope.expiresAt}::timestamptz`);
+      if (!row) throw Error("Paused FAST review expired");
+    };
+    await fresh();
+    if (approval === undefined) {
+      await restore();
+      return { applied: false as const, review, reviewSha256 };
+    }
+    await publishPage(tx, prepared);
+    // Resolve every generated UUID from actual clean membership. Never predict
+    // UUIDs, rely on INSERT order, or substitute a template for an angle.
+    const ready = await tx.execute(sql`
+      WITH ${fastPassFrontierSql(scope.epochId)}
+      SELECT unit.id, unit.work_id, unit.aoa_deg, unit.recipe
+      FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_generations generation ON generation.id = work.generation_id
+      WHERE work.id = ANY(${sql.param(scope.workIds)}::uuid[]) AND ${fastPassAllowsUnitSql()}`);
+    const nominations = targets.flatMap(t => t.nominations.map(n => {
+      const matches = ready.filter(u => u.work_id === t.workId && u.aoa_deg === n.alpha);
+      if (matches.length !== 1 || (n.unitId !== null && n.unitId !== matches[0].id) ||
+          analysisContentHash({ sourceRevisionId: t.sourceRevisionId, recipe: matches[0].recipe }) !== n.originalRecipeId)
+        throw Error("Paused FAST nomination changed");
+      return { workId: t.workId, targetId: t.targetId, ...n, unitId: String(matches[0].id) };
+    }));
+    if (ready.length !== nominations.length) throw Error("Unexpected paused FAST nomination");
+    await fresh();
+    await restore();
+    return { applied: true as const, review, reviewSha256, nominations };
+  });
+}
+
+export function previewPausedFastPassRefresh(db: DB, input: PausedFastPassScope) {
+  return pausedRefresh(db, validatePausedFastPassScope(input));
+}
+
+export function applyPausedFastPassRefresh(db: DB, input: PausedFastPassScope, reviewSha256: string) {
+  if (typeof reviewSha256 !== "string" || !SHA256.test(reviewSha256)) throw Error("Exact paused FAST digest required");
+  return pausedRefresh(db, validatePausedFastPassScope(input), reviewSha256);
 }

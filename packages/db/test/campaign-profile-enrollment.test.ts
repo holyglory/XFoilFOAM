@@ -21305,6 +21305,83 @@ describe("subsonic through precise priority", () => {
       const sibling = anchors.find(row => row.id !== lease.id)!;
       await db.execute(sql`UPDATE progressive_cfd_units SET retry_after = clock_timestamp() + interval '1 hour'
         WHERE id = ${sibling.id}::uuid`);
+      // Exercise the same failed/held grid first in a paused, rolled-back
+      // operator turn. Then compare with the unchanged foreground planner.
+      await completionRollback(async connection => {
+        const { previewPausedFastPassRefresh: preview, applyPausedFastPassRefresh: apply } =
+          await import("../src/progressive-fast-pass-planner");
+        const { parsePausedFastPassRefresh: parse } =
+          await import("../../../apps/sweeper/src/paused-fast-pass-refresh-cli");
+        const [owner] = await connection.execute(sql`SELECT plan_revision_id, scope_signature
+          FROM progressive_generations WHERE id = ${fixture.generationId}::uuid`);
+        const args = ["--campaign-id", fixture.campaignId, "--epoch-id", fixture.epochId,
+          "--generation-id", fixture.generationId, "--plan-revision-id", String(owner.plan_revision_id),
+          "--scope-signature", String(owner.scope_signature), "--work-id", lease.workId,
+          "--expires-at", new Date(Date.now() + 300_000).toISOString()];
+        const { scope: exact } = parse(["preview", ...args]);
+        expect(() => parse(["apply", ...args])).toThrow();
+        expect(() => parse(["preview", ...args, "--review-sha256", "a".repeat(64)])).toThrow();
+        expect(() => parse(["preview", ...args, "--epoch-id", fixture.epochId])).toThrow();
+        expect(() => preview(connection, { ...exact, workIds: [lease.workId, lease.workId] })).toThrow();
+        expect(() => preview(connection, { ...exact, workIds: Array.from({ length: 9 }, () => randomUUID()) })).toThrow();
+        const previousRole = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+        try {
+          process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "remote-solver";
+          await expect(preview(connection, exact)).rejects.toThrow("hub-only");
+          process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = "hub";
+          await connection.execute(sql`UPDATE sync_api_settings SET remote_solver_enabled = false WHERE id = 1`);
+          await expect(preview(connection, exact)).rejects.toThrow("paused FAST scope");
+          await connection.execute(sql`UPDATE sim_campaigns SET status = 'paused' WHERE id = ${fixture.campaignId}`);
+          const pages = () => connection.execute(sql`SELECT * FROM progressive_fast_pass_targets
+            WHERE campaign_id = ${fixture.campaignId} ORDER BY work_id`);
+          const before = await pages();
+          const units = () => connection.execute(sql`SELECT * FROM progressive_cfd_units
+            WHERE work_id = ${lease.workId} ORDER BY ordinal`);
+          const original = await units();
+          expect(original).toHaveLength(2);
+          await refreshFastPassTargets(connection, fixture.epochId);
+          await expect(preview(connection, { ...exact, planRevisionId: randomUUID() })).rejects.toThrow("scope");
+          await expect(preview(connection, { ...exact, scopeSignature: "0".repeat(64) })).rejects.toThrow("scope");
+          await expect(preview(connection, { ...exact, expiresAt: new Date(0).toISOString() })).rejects.toThrow("expiry");
+          await expect(preview(connection, { ...exact, workIds: [lease.workId, String(before.find(p => p.high)!.work_id)] }))
+            .rejects.toThrow("dirty low FAST");
+          const first = await preview(connection, exact);
+          expect(first.review.targets).toMatchObject([{ workId: lease.workId, credited: 0,
+            nominations: [{ unitId: null, alpha: -2 }, { unitId: null, alpha: 9 }] }]);
+          await expect(apply(connection, exact, "0".repeat(64))).rejects.toThrow("review changed");
+          expect(await pages()).toEqual(before);
+          expect(await units()).toEqual(original);
+          // Even drift with the same two proposed angles requires a new review.
+          await connection.execute(sql`UPDATE progressive_cfd_units SET retry_after = retry_after + interval '1 hour'
+            WHERE id = ${sibling.id}`);
+          await expect(apply(connection, exact, first.reviewSha256)).rejects.toThrow("review changed");
+          const fresh = await preview(connection, exact);
+          const command = parse(["apply", ...args, "--review-sha256", fresh.reviewSha256]);
+          if (command.action !== "apply") throw Error("Missing paused FAST approval");
+          const receipt = await apply(connection, command.scope, command.reviewSha256);
+          if (!receipt.applied) throw Error("Missing paused FAST publication");
+          expect(receipt.review).toEqual(fresh.review);
+          expect(await connection.execute(sql`SELECT * FROM progressive_cfd_units WHERE id = ${lease.id}`))
+            .toEqual([prior]);
+          const added = (await units()).filter(u => u.purpose === "adaptive");
+          expect(added).toHaveLength(2);
+          expect(receipt.nominations.map(n => [n.unitId, n.alpha])).toEqual(added.map(u => [u.id, u.aoa_deg]));
+          expect(added).toMatchObject([-2, 9].map(aoa_deg => ({
+            aoa_deg, recipe: prior.recipe, active_budget_seconds: 900, attempts: 0, state: "pending", lease_token: null,
+          })));
+          const after = await pages();
+          expect(after.filter(p => p.high)).toEqual(before.filter(p => p.high));
+          expect(after.find(p => !p.high)).toMatchObject({ dirty: false, credited: 0 });
+          expect(await connection.execute(sql`SELECT status FROM sim_campaigns WHERE id = ${fixture.campaignId}`))
+            .toEqual([{ status: "paused" }]);
+          expect(await claimProgressiveCfdUnit(connection, { owner: "paused", leaseSeconds: 120,
+            preferredWorkId: lease.workId, solverBudgetVersion: 2 })).toBeNull();
+          await expect(apply(connection, exact, fresh.reviewSha256)).rejects.toThrow("dirty low FAST");
+        } finally {
+          if (previousRole === undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+          else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE = previousRole;
+        }
+      });
       await refresh();
       const replacements = await ready();
       expect(replacements.map(row => row.aoa_deg)).toEqual([-2, 9]);
