@@ -126,6 +126,7 @@ from .openfoam.runner import (
     DeterministicMeshError,
     HardSolverError,
     InfrastructureError,
+    LocalRunner,
     MaterialDomainError,
     OpenFOAMError,
     RunResult,
@@ -165,7 +166,7 @@ from .postprocess.aperiodic import reduce_aperiodic_mean
 from .postprocess.residuals import parse_convergence, parse_local_steady_convergence
 from .openfoam.local_startup import solve_cold_steady
 from .openfoam.fast_wake_hold import guard_fast_wake_hold
-from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fast_rho_tail_hold
+from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fast_rho_tail_hold, reject_startup_pressure
 from .openfoam.fast_gas_selector import (
     GasSelection, RhoTailProjection, prepare_gas_startup, prepare_rho_tail_projection,
 )
@@ -11401,6 +11402,19 @@ def solve_polar_marched(
                             polar_dir, spec, steady_solver_params, runner, steady_timeout, n_proc=n_proc,
                             cancel_check=cancel_check,
                         )
+                    if ((selector or rans_solver.fast_rho_tail_version == 1)
+                            and isinstance(runner, BudgetedRunner) and isinstance(runner.inner, LocalRunner)
+                            and (event := runner.inner.take_pressure_stop(polar_dir, res)) is not None):
+                        # The observed step may be incomplete. Preserve all bytes
+                        # and billed time, without reducing forces or starting a hold.
+                        if not selector:
+                            (polar_dir / "log.a0").write_bytes(res.stdout.encode())
+                        _check_cancel(cancel_check)
+                        check_material_domain(polar_dir, res)
+                        finalizing = True
+                        _archive_case_evidence(polar_dir, polar_dir, outcome, image_subdir="a0",
+                                               cpu_tokens_held=cpu_tokens_held)
+                        reject_startup_pressure(polar_dir, outcome, res, event, selector=selector)
                     if not solver_params.force_transient and not is_density_based(runner):
                         res = complete_rans_hold(polar_dir, res, runner, rans_solver, spec, n_proc,
                                                  steady_timeout, lambda: _check_cancel(cancel_check))

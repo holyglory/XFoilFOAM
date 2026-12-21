@@ -20,6 +20,7 @@ from typing import Callable, Mapping
 from ..config import Settings, get_settings
 from ..material_warning import MATERIAL_DOMAIN_WARNING
 from ._native_rank import NativeMpiCapture
+from .fast_rho_pressure import FirstPressureSteps, PressureEvent
 
 
 class OpenFOAMError(RuntimeError):
@@ -191,6 +192,7 @@ def _run_subprocess(
     monitor_interval: float = 10.0,
     abort_on_material_domain: bool = False,
     _native_capture: NativeMpiCapture | None = None,
+    _fast_rho_startup: FirstPressureSteps | None = None,
 ) -> RunResult:
     proc = subprocess.Popen(
         args,
@@ -223,18 +225,28 @@ def _run_subprocess(
                 return RunResult(command=command, returncode=124, stdout=(stdout or "") + msg, timed_out=True)
 
         chunks: list[str] = []
-        material_failure = threading.Event()
+        abort_requested = threading.Event()
+        pressure = (_fast_rho_startup if abort_on_material_domain
+                    and command == "rhoSimpleFoam" and monitor is None and _native_capture is None else None)
+        event = None
+        drained = False
 
         def read_stdout() -> None:
+            nonlocal event, drained
             recent_output = ""
             if proc.stdout is None:
                 return
             for line in proc.stdout:
                 chunks.append(line)
-                if abort_on_material_domain and not material_failure.is_set():
+                if abort_on_material_domain and not abort_requested.is_set():
                     recent_output = (recent_output + line)[-2048:]
                     if MATERIAL_DOMAIN_WARNING.search(recent_output):
-                        material_failure.set()
+                        abort_requested.set()
+                    elif pressure is not None and not pressure.closed:
+                        event = pressure.read(line)
+                        if event is not None:
+                            abort_requested.set()
+            drained = True
 
         reader = threading.Thread(target=read_stdout, name="openfoam-stdout-reader", daemon=True)
         reader.start()
@@ -243,16 +255,24 @@ def _run_subprocess(
         timed_out = False
         while proc.poll() is None:
             now = time.monotonic()
-            if material_failure.is_set():
+            if abort_requested.is_set() and (event is None or now - started < timeout):
                 if _native_capture is not None:
                     _native_capture.invalidate()
+                sent = signal.SIGTERM
                 _terminate_process_group(pgid, signal.SIGTERM)
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
+                    sent = signal.SIGKILL
                     _terminate_process_group(pgid, signal.SIGKILL)
                     proc.wait()
+                if event is not None and sent == signal.SIGTERM:
+                    # The leader may have exited before a helper which ignored TERM.
+                    _terminate_process_group(pgid, signal.SIGKILL)
                 reader.join(timeout=2)
+                # Never infer a pressure stop from text or an external exit alone.
+                if pressure is not None and drained and proc.returncode == -sent:
+                    pressure.stopped = event
                 return RunResult(command=command, returncode=proc.returncode or 1, stdout="".join(chunks))
             if now - started >= timeout:
                 timed_out = True
@@ -263,7 +283,7 @@ def _run_subprocess(
                 except Exception as exc:  # noqa: BLE001 - monitoring must not crash solver process
                     chunks.append(f"\n[monitor error] {type(exc).__name__}: {exc}\n")
                 next_monitor = now + max(0.5, monitor_interval)
-            material_failure.wait(0.1)
+            abort_requested.wait(0.1)
         if timed_out:
             if _native_capture is not None:
                 _native_capture.invalidate()
@@ -277,7 +297,7 @@ def _run_subprocess(
             msg = f"\nCommand timed out after {timeout}s"
             return RunResult(command=command, returncode=124, stdout="".join(chunks) + msg, timed_out=True)
         reader.join(timeout=2)
-        if _native_capture is not None and (material_failure.is_set() or reader.is_alive()):
+        if _native_capture is not None and (abort_requested.is_set() or reader.is_alive()):
             _native_capture.invalidate()
         return RunResult(command=command, returncode=proc.returncode or 0, stdout="".join(chunks))
     finally:
@@ -390,6 +410,19 @@ class Runner:
 
 
 class LocalRunner(Runner):
+    # Each job owns a fresh runner. Only a validated singleton can arm one
+    # directory, and potentialFoam, yPlus and hold restarts never consume it.
+    fast_rho_startup_case: Path | None = None
+    _pressure_stop: tuple[Path, RunResult, str, int, PressureEvent] | None = None
+
+    def take_pressure_stop(self, directory: Path, result: RunResult) -> PressureEvent | None:
+        # A copied RunResult, log replay or later exit cannot claim this stop.
+        proof, self._pressure_stop = self._pressure_stop, None
+        if (proof and directory == proof[0] and result is proof[1] and result.stdout == proof[2]
+                and result.returncode == proof[3] and result.command == "rhoSimpleFoam" and not result.timed_out):
+            return proof[4]
+        return None
+
     def _parallel_solver(
         self, case_dir: Path, app: str, n_proc: int, timeout: int = 7200,
         monitor: RunMonitor | None = None, *, preparation: str | None = None,
@@ -430,14 +463,22 @@ class LocalRunner(Runner):
     ) -> RunResult:
         bashrc = self.settings.openfoam_bashrc
         full = f"source {shlex.quote(bashrc)} >/dev/null 2>&1; {command}"
-        return _run_subprocess(
+        startup = None
+        if command == "rhoSimpleFoam" and self.fast_rho_startup_case == case_dir:
+            self.fast_rho_startup_case = None
+            startup = FirstPressureSteps()
+        result = _run_subprocess(
             ["bash", "-lc", full],
             cwd=str(case_dir),
             timeout=timeout,
             command=command,
             monitor=monitor,
             abort_on_material_domain=getattr(self, "flow_execution", None) is not None,
+            _fast_rho_startup=startup,
         )
+        if startup is not None and startup.stopped is not None:
+            self._pressure_stop = (case_dir, result, result.stdout, result.returncode, startup.stopped)
+        return result
 
 
 class DockerRunner(Runner):

@@ -35,7 +35,7 @@ from .models import (
     PolarPoint,
     PolarRequest,
 )
-from .openfoam.runner import EngineIdentityMismatch, InfrastructureError, OpenFOAMError, get_runner
+from .openfoam.runner import EngineIdentityMismatch, InfrastructureError, LocalRunner, OpenFOAMError, get_runner
 from .openfoam.dialects import OPENCFD_2606_IDENTITY, get_openfoam_dialect
 from .pipeline import (
     CaseOutcome,
@@ -872,6 +872,12 @@ def execute_job(
                     ),
                 ),
             ) as held_cpu_tokens:
+                # Only these admitted v1 singleton marches reject clipping in
+                # *any* step, even after an otherwise successful continued hold.
+                if ((rho_tail or gas_selector) and isinstance(runner, BudgetedRunner)
+                        and isinstance(runner.inner, LocalRunner) and held_cpu_tokens == 1
+                        and job_id == str(request.execution_id) and store.read_request(job_id) == request):
+                    runner.inner.fast_rho_startup_case = polar_dir
                 march = solve_polar_marched(
                     polar_dir, mesh_dir, airfoil, chord, speed, request.fluid, request.roughness,
                     resolved, request.solver, mesh_mesher, runner, aoas, n_cells=n_cells,

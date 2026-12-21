@@ -9,10 +9,13 @@ import json
 import math
 from pathlib import Path
 import re
+import signal
+from typing import NoReturn
 
 from ..material_warning import MATERIAL_DOMAIN_WARNING
 from ..models import FailureDisposition, FastGasSelectorHoldGuard, FastRhoTailHoldGuard
-from .runner import InfrastructureError
+from .fast_rho_pressure import FirstPressureSteps, PressureEvent
+from .runner import HardSolverError, InfrastructureError, MaterialDomainError, RunResult
 from ..postprocess.forces import (
     RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES, analyze_rans_hold,
 )
@@ -252,10 +255,44 @@ def guard_fast_gas_selector_hold(directory: Path, outcome, stdout: str | None, c
     _guard(directory, outcome, stdout, coefficient, selector=True)
 
 
+def _material_failure(directory, stdout):
+    return (MATERIAL_DOMAIN_WARNING.search(stdout or "") or "out of temperature range" in (stdout or "")
+            or (directory / "material-domain-diagnostic.json").exists())
+
+
+def reject_startup_pressure(directory: Path, outcome, result: RunResult, event: PressureEvent, *, selector: bool) -> NoReturn:
+    """Recheck the witnessed event against the archived primary, never a hold restart."""
+    from .fast_gas_selector import verify_gas_selection, verify_rho_tail_projection
+
+    if _material_failure(directory, result.stdout):
+        raise MaterialDomainError("FAST gas material domain failure during startup")
+    try:
+        _require(result.command == "rhoSimpleFoam" and not result.timed_out
+                 and result.returncode in (-signal.SIGTERM, -signal.SIGKILL)
+                 and not outcome.first_order_fallback, "startup_stop")
+        log = _member(directory, outcome, "log.a0", f"openfoam/logs/{directory.name}/log.a0", "log")
+        _require(log == result.stdout.encode() and _PRESSURE.search(event.line), "startup_log")
+        replay = FirstPressureSteps()
+        observed = None
+        for line in result.stdout.splitlines(keepends=True):
+            observed = replay.read(line)
+            if replay.closed:
+                break
+        _require(observed == event and _startup(directory, outcome), "startup_event")
+        if selector:
+            verify_gas_selection(directory, outcome)
+        else:
+            verify_rho_tail_projection(directory, outcome)
+    except (_Unproven, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+        raise InfrastructureError("Unverified FAST gas startup pressure evidence") from exc
+    pilot = "gas selector" if selector else "rho tail"
+    outcome.quality_warnings.append(f"FAST {pilot} guard v1 rejected: pressure_limited")
+    raise HardSolverError(f"pressure_limited at {event.diagnostic()}, exit={result.returncode}")
+
+
 def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
     disposition = FailureDisposition.hard_solver
-    if (MATERIAL_DOMAIN_WARNING.search(stdout or "") or "out of temperature range" in (stdout or "")
-            or (directory / "material-domain-diagnostic.json").exists()):
+    if _material_failure(directory, stdout):
         disposition = FailureDisposition.material_domain
         reason = "material_domain"
     elif outcome.first_order_fallback:

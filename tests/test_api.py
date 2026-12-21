@@ -1651,6 +1651,10 @@ def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, 
     (90, [], "negative_volume", None),
     (90, [900, 305], "bound", "segmented"),
     (90, [900, 305], "pressure", "segmented"),
+    (90, [305], "early_min", "stock"),
+    (166, [900, 318], "early_max", "segmented"),
+    (90, [900, 305], "early_hash", "segmented"),
+    (90, [305], "early_material", "stock"),
     (90, [900, 305], "rho_exit", "segmented"),
     (90, [900], "receipt", None),
     (90, [900, 305], "stock_hash", "segmented"),
@@ -1670,6 +1674,7 @@ def test_gas_selector_single_physical_trajectory(
     (90, 900, None, False), (90, 250, "crossflow", False),
     (90, 305, "missing_tail_proof", True), (90, 305, "changed_tail_velocity", True),
     (90, 305, "changed_tail_receipt", True),
+    (166, 318, "early_tail", True),
 ])
 def test_finite_rho_tail_requires_the_selected_subsonic_projection(
     tmp_path, monkeypatch, rho_tail_request, speed, peak, fault, starts,
@@ -1681,12 +1686,15 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     """Only substitute binary exits. Keep both grids, startup, budgets, hold and storage real."""
     import hashlib
     import math
+    import shlex
+    import signal
+    import sys
 
     from airfoilfoam import pipeline
     from airfoilfoam.api import main as gateway
     from airfoilfoam.config import Settings
     from airfoilfoam.openfoam import fast_gas_selector as selector
-    from airfoilfoam.openfoam.runner import DeterministicMeshError, Runner, RunResult
+    from airfoilfoam.openfoam.runner import DeterministicMeshError, LocalRunner, RunResult
     from test_rans_hold_continuation import RhoTailRunner
 
     payload["speeds"] = [speed]
@@ -1712,8 +1720,42 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
         "pressure": {1: "pressureControl: p min -2431\n"},
     }.get(fault, {}), None)
     projections, physical, grids = [], [], []
+    early = (fault or "").startswith("early_")
+    step = {"early_min": 1, "early_tail": 2}.get(fault, 3)
+    line = "pressureControl: p " + ("max 2.10123e+05\n" if fault == "early_max" else "min -2431.8135\n")
+    trace = tmp_path / "command.stdout"
+    if early:
+        # Generate the same native prefix as the normal fixture, outside the
+        # case. A stopped solver has no final fields or completed force window.
+        reference = tmp_path / "prefix"
+        reference.mkdir()
+        raw = RhoTailRunner(step, {step: line}, None).solver(reference, "rhoSimpleFoam", 1, 900).stdout
+        trace.write_text(raw[:raw.index(line) + len(line)])
+    if early or fault in (None, "hold_restart"):
+        # Keep the actual local shell, pipe reader, process group, budget and
+        # archive boundary for the clipped AND successful control trajectories.
+        bashrc = tmp_path / "fixture-bashrc"
+        child = (
+            "import pathlib, sys, time\n"
+            "sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())\n"
+            "sys.stdout.flush()\n"
+        )
+        if early:
+            if fault == "early_material":
+                child = (
+                    "import signal, os\n"
+                    "def flush_warning(sig, frame):\n"
+                    "    print('attempt to use janafThermo<EquationOfState> out of temperature range', flush=True)\n"
+                    "    signal.signal(sig, signal.SIG_DFL)\n"
+                    "    os.kill(os.getpid(), sig)\n"
+                    "signal.signal(signal.SIGTERM, flush_warning)\n"
+                ) + child
+            child += "time.sleep(3)\npathlib.Path('unexpected-work').touch()\n"
+        command = shlex.join([sys.executable, "-c", child, str(trace)])
+        bashrc.write_text(f"rhoSimpleFoam() {{ exec {command}; }}\n")
+        settings.openfoam_bashrc = str(bashrc)
 
-    class Applications(Runner):
+    class Applications(LocalRunner):
         def run(self, case_dir, command, timeout=7200, monitor=None):
             app = command.split()[0]
             if app == "blockMesh":
@@ -1740,10 +1782,17 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
                 result = RunResult(command, int(fault == "potential_exit"), "Calculating potential flow\nEnd\n")
             elif command == "rhoSimpleFoam":
                 physical.append(timeout)
-                if fault == "rho_exit":
+                if early:
+                    return super().run(case_dir, command, timeout=min(timeout, 8), monitor=monitor)
+                elif fault == "rho_exit":
                     result = RunResult(command, 1, "failed physical command\n")
                 else:
                     result = history.solver(case_dir, command, 1, timeout, restart=bool(history.invocations))
+                    if fault in (None, "hold_restart"):
+                        trace.write_text(result.stdout)
+                        actual = super().run(case_dir, command, timeout=min(timeout, 8), monitor=monitor)
+                        assert actual == result and self.fast_rho_startup_case is None
+                        return actual
             elif "yPlus" in command:
                 result = history.run(case_dir, command)
             else:
@@ -1792,12 +1841,15 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
 
         monkeypatch.setattr(pipeline, "write_shared_mesh_evidence", recovered)
 
-    if fault in {"stock_hash", "selection_hash", "selection_bytes", "missing_tail_proof",
+    if fault in {"stock_hash", "selection_hash", "selection_bytes", "missing_tail_proof", "early_hash",
                  "changed_tail_velocity", "changed_tail_receipt"}:
         archive = pipeline._archive_case_evidence
 
         def altered(directory, post, outcome, **kwargs):
             archive(directory, post, outcome, **kwargs)
+            if fault == "early_hash":
+                next(a for a in outcome.evidence_artifacts if a.path.endswith("/log.a0")).sha256 = "f"*64
+                return
             if fault == "missing_tail_proof":
                 outcome.rho_tail_projection = None
                 return
@@ -1837,6 +1889,37 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     artifacts = {a.path: a for a in point.evidence_artifacts}
     prefix = "a0/evidence/openfoam/fast_gas_selector/"
     directory = store.job_dir(job) / "cases" / point.case_slug
+    if early:
+        assert result.state == "failed" and not polar.points and not point.converged
+        assert polar.rans_precalc_promotion is None and not history.invocations
+        assert point.rans_hold_certificate is point.fast_gas_selector_hold_guard is point.fast_rho_tail_hold_guard is None
+        assert point.cl is point.cd is point.cm is point.force_history is point.iterations is None
+        assert point.solver_budget.limit_seconds == 900 and not point.solver_budget.exhausted
+        assert not (directory / "unexpected-work").exists()
+        log = artifacts[f"a0/evidence/openfoam/logs/{point.case_slug}/log.a0"]
+        raw = (directory / "log.a0").read_bytes()
+        assert log.role == "log" and log.byte_size == len(raw) and raw.startswith(trace.read_bytes())
+        assert any(p.endswith("/U.potential") for p in artifacts)
+        if selected == "rho":
+            assert any(p.endswith("/rho-tail-subsonic-v1.json") for p in artifacts)
+        else:
+            assert json.loads((directory / (prefix + "selection.json")).read_bytes())["selected"] == selected
+        if fault == "early_hash":
+            assert point.failure_disposition == "infrastructure" and "Unverified FAST gas startup" in point.error
+            return
+        assert hashlib.sha256(raw).hexdigest() == log.sha256
+        if fault == "early_material":
+            assert point.failure_disposition == "material_domain" and b"out of temperature range" in raw
+            assert any(p.endswith("/material-domain-diagnostic.json") for p in artifacts)
+            return
+        assert point.failure_disposition == "hard_solver", point.error
+        name = "rho tail" if selected == "rho" else "gas selector"
+        assert f"FAST {name} guard v1 rejected: pressure_limited" in point.quality_warnings
+        assert point.error == (
+            f"HardSolverError: pressure_limited at rhoSimpleFoam startup step {step}, {line.strip()} Pa, "
+            f"line_sha256={hashlib.sha256(line.encode()).hexdigest()}, exit={-signal.SIGTERM}"
+        )
+        return
     if source.solver.fast_rho_tail_version is not None:
         assert not any(path.startswith(prefix) for path in artifacts)
         assert point.fast_gas_selector_hold_guard is None
