@@ -29,6 +29,23 @@ const isolated = vi.hoisted(() => ({
   advisorySql: null as Sql | null,
 }));
 
+const transactionLimits = sql`SELECT current_setting('statement_timeout') AS statement_timeout,
+  current_setting('lock_timeout') AS lock_timeout`;
+
+// The service normally commits a top-level transaction. Inside a rollback fixture
+// a successful savepoint leaves SET LOCAL in force for the next request.
+function isolatedApiTransaction(db: DB): DB["transaction"] {
+  return (run, options) => db.transaction(async (tx) => {
+    const [prior] = await tx.execute(transactionLimits);
+    const result = await run(tx);
+    // On error postgres.js rolls back the savepoint, including both settings.
+    await tx.execute(sql`SELECT
+      set_config('statement_timeout', ${String(prior.statement_timeout)}, true),
+      set_config('lock_timeout', ${String(prior.lock_timeout)}, true)`);
+    return result;
+  }, options);
+}
+
 vi.mock("../src/db", () => {
   const connection = new Proxy(
     {},
@@ -36,6 +53,8 @@ vi.mock("../src/db", () => {
       get(_target, property) {
         if (!isolated.connection)
           throw new Error("Isolated API database is not assigned");
+        if (property === "transaction" && is(isolated.connection, PgTransaction))
+          return isolatedApiTransaction(isolated.connection);
         const value = Reflect.get(isolated.connection, property);
         return typeof value === "function"
           ? value.bind(isolated.connection)
@@ -556,7 +575,9 @@ export async function verifyProgressivePolarImport(
     } finally {
       isolated.connection = db;
     }
+    const limits = is(db, PgTransaction) ? await db.execute(transactionLimits) : null;
     const imported = await push(payload, new Map());
+    if (limits) expect(await db.execute(transactionLimits)).toEqual(limits);
     expect(imported.conflictIds).toEqual([]);
     expect(imported.attempts).toBe(1);
     expect(imported.fulfilledAoas).toEqual([]);
