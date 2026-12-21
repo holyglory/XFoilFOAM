@@ -5,6 +5,7 @@ import { analysisContentHash } from "./analysis-target";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { fastPassAllowsUnitSql, fastPassFrontierSql } from "./progressive-fast-pass-admission";
 import {
+  REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, type RhoTailKind,
   closedFastGasTipSql, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, reviewedRhoAir, RhoTailAuthorityError,
 } from "./progressive-fast-rho-tail";
 import { closedFastGasGeometry } from "../../engine-client/src/fast-rho-tail";
@@ -54,6 +55,7 @@ async function lockScope(db: DB, scope: FastRhoTailScope) {
 // Unattempted means no attempt at all, including a no-start. Only the exact
 // clean nominations at the current pass can be reviewed or claimed.
 async function inspectMembers(db: DB, scope: FastRhoTailScope, lock: boolean, kind: RhoPilotKind, cohort = false) {
+  requireTail(kind!=="rho_tail_v2" || cohort,"compact requires a dedicated cohort");
   const pilot = rhoPilot(kind);
   const rows = await db.execute<DiagnosticRow>(sql`
     WITH ${fastPassFrontierSql(scope.epochId)}
@@ -97,6 +99,10 @@ async function inspectMembers(db: DB, scope: FastRhoTailScope, lock: boolean, ki
       ${cohort ? sql`AND campaign.status='paused' AND generation.status='active'
         AND NOT EXISTS (SELECT FROM progressive_fast_rho_tail_grants conflict WHERE conflict.unit_id=unit.id)
         AND NOT EXISTS (SELECT FROM progressive_fast_gas_selector_grants conflict WHERE conflict.unit_id=unit.id)` : sql``}
+      ${kind==="rho_tail_v2" ? sql`AND NOT EXISTS (
+        SELECT FROM progressive_fast_rho_cohort_members prior
+        JOIN progressive_fast_rho_cohorts c USING(review_sha256)
+        WHERE prior.unit_id=unit.id AND c.header->>'policy'<>${REGISTERED_RHO_COMPACT})` : sql``}
       AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.unit_id=unit.id)
       AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans r WHERE r.unit_id=unit.id)
       AND NOT EXISTS (SELECT FROM progressive_publication_recoveries r WHERE r.unit_id=unit.id)
@@ -119,11 +125,11 @@ async function inspectMembers(db: DB, scope: FastRhoTailScope, lock: boolean, ki
   const [free] = await db.execute(sql`
     WITH requested AS (
       SELECT * FROM jsonb_to_recordset(${JSON.stringify(members.map(m => m.cell))}::jsonb)
-        AS cell(airfoil uuid,alpha float8,revision uuid,original text,variant text)
+        AS cell(airfoil uuid,alpha float8,revision uuid,original text,variant text,tail_v1 text)
     ), revisions AS (
       SELECT airfoil,alpha,revision AS id FROM requested UNION ALL
       SELECT cell.airfoil,cell.alpha,r.execution_revision_id FROM requested cell
-      JOIN progressive_cfd_execution_recipes r ON r.id IN (cell.original,cell.variant)
+      JOIN progressive_cfd_execution_recipes r ON r.id IN (cell.original,cell.variant,cell.tail_v1)
     )
     SELECT 1 WHERE NOT EXISTS (SELECT FROM results cell JOIN revisions r ON r.id=cell.simulation_preset_revision_id
       WHERE cell.airfoil_id=r.airfoil AND cell.aoa_deg=r.alpha
@@ -173,11 +179,18 @@ function inspectRecipe(row: DiagnosticRow, kind: RhoPilotKind, cohort: boolean) 
     mesh.mesher==="blockmesh-cgrid" && mesh.nSurface===84 && mesh.nRadial===52 && mesh.nWake===40 &&
     [1,40].includes(mesh.targetYPlus) && mesh.spanChords===0.1 && mesh.farfieldRadiusChords===15 && mesh.wakeLengthChords===12,
   "requires the original unmodified FAST rhoSimpleFoam selection, mesh and controls");
+  const compact = kind==="rho_tail_v2";
+  if (compact) requireTail(flow.speedMps===90 && mesh.targetYPlus===40 &&
+    same(physical.boundary,{sandGrainHeight:0,roughnessConstant:0.5,turbulenceIntensity:0.001,viscosityRatio:10}),
+  "compact requires the exact 90 m/s smooth y+40 FAST boundary");
   const variant = { ...recipe, recipe_id: pilot.recipe, solver: { ...solver,nIterations:2300 } };
   const id = (values: unknown) => analysisContentHash({ sourceRevisionId: row.revision_id, recipe: values });
   const recipeId = id(variant);
   return { variant, cell: {airfoil:physical.airfoilId,alpha:unit.aoa_deg,revision:row.revision_id,
-    original:id(recipe),variant:recipeId}, receipt: {
+    original:id(recipe),variant:recipeId,
+    ...(compact ? {tail_v1:id({...variant,recipe_id:rhoPilot("rho_tail").recipe})} : {})}, receipt: {
+    ...(compact ? {fastRhoTailVersion:2 as const,targetYPlus:40 as const,
+      actualMesher:"blockmesh-cgrid-finite-compact-v1",meshCacheVersion:"finite-edge-compact-v1"} : {}),
     unitId, workId: String(unit.work_id), targetId: String(row.target_id), alpha: Number(unit.aoa_deg),
     originalRecipeId: id(recipe), recipeId, remainingSeconds: 900, speedMps: Number(flow.speedMps),
     mach: Number(row.mach), required: Number(row.required), credited: Number(row.credited), quota: Number(row.quota),
@@ -185,8 +198,8 @@ function inspectRecipe(row: DiagnosticRow, kind: RhoPilotKind, cohort: boolean) 
   } };
 }
 
-export function inspectRhoCohort(db: DB, scope: FastRhoTailScope, lock: boolean) {
-  return inspectMembers(db,scope,lock,"rho_tail",true);
+export function inspectRhoCohort(db: DB, scope: FastRhoTailScope, lock: boolean, kind: RhoTailKind = "rho_tail") {
+  return inspectMembers(db,scope,lock,kind,true);
 }
 
 type Receipt = ReturnType<typeof inspectRecipe>["receipt"];
@@ -271,12 +284,16 @@ export async function rhoTailWorkerReady(db: DB,solverId: string,kind: RhoPilotK
     SELECT metadata, clock_timestamp() AS checked_at FROM registered_remote_solvers
     WHERE id=${solverId}::uuid AND revoked_at IS NULL AND auth_token_hash IS NOT NULL AND credential_version>0
       AND last_heartbeat_at>clock_timestamp()-interval '2 minutes'`);
-  return !!worker && observedProgressiveRemoteCapabilities(worker.metadata,
-    new Date(worker.checked_at as string | Date))?.[rhoPilot(kind).capability]===rhoPilot(kind).version;
+  if (!worker) return false;
+  const capabilities = observedProgressiveRemoteCapabilities(worker.metadata,new Date(worker.checked_at as string | Date));
+  return !!capabilities && capabilities[rhoPilot(kind).capability]===rhoPilot(kind).version &&
+    (kind!=="rho_tail_v2" || (capabilities.fastRhoTailGatewayVersion===1 &&
+      capabilities.fastRhoTailV2GatewayVersion===2 && capabilities.fastGasProjectionVersion===1));
 }
 
 export async function tryRhoTailGrant(db: DB,solverId: string,read: (tx: DB)=>Promise<DiagnosticRow|undefined>,
                                       kind: RhoPilotKind = "rho_tail", cohortDigest?: string) {
+  if (kind==="rho_tail_v2" && !cohortDigest) return null;
   const pilot = rhoPilot(kind);
   try {
     return await db.transaction(async transaction => {
@@ -287,18 +304,20 @@ export async function tryRhoTailGrant(db: DB,solverId: string,read: (tx: DB)=>Pr
         !selected.budget_extension_id && !selected.recovery_plan_id && !selected.publication_recovery &&
         selected.attempts===0 && selected.remaining_active_seconds===900,"competing authority");
       if (cohortDigest) {
-        requireTail(kind==="rho_tail","wrong cohort recipe");
+        requireTail(kind==="rho_tail" || kind==="rho_tail_v2","wrong cohort recipe");
         const [pin] = await tx.execute(sql`
           SELECT m.receipt,m.receipt_sha256,c.header FROM progressive_fast_rho_cohort_members m
           JOIN progressive_fast_rho_cohorts c USING(review_sha256)
           WHERE m.unit_id=${selected.id}::uuid AND m.review_sha256=${cohortDigest}
             AND c.solver_id=${solverId}::uuid
+            AND c.header->>'policy'=${kind==="rho_tail_v2" ? REGISTERED_RHO_COMPACT : REGISTERED_RHO_COHORT}
+            AND c.header->>'recipe'=${pilot.recipe} AND c.member_hashes[m.position+1]=m.receipt_sha256
             AND m.attempt_token IS NULL AND c.expires_at>clock_timestamp()
             AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)
           FOR UPDATE OF m FOR SHARE OF c`);
         requireTail(pin && analysisContentHash(pin.header)===cohortDigest &&
           analysisContentHash(pin.receipt)===pin.receipt_sha256,"missing or changed cohort member");
-        const [checked] = await inspectRhoCohort(tx,{...pin.header as FastRhoTailScope,unitIds:[String(selected.id)]},true);
+        const [checked] = await inspectRhoCohort(tx,{...pin.header as FastRhoTailScope,unitIds:[String(selected.id)]},true,kind);
         requireTail(same(pin.receipt,checked.receipt) && await rhoTailWorkerReady(tx,solverId,kind),
           "cohort member, owner or serving worker changed");
         return {...selected,recipe:checked.variant,rhoPilot:kind};
