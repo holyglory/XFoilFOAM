@@ -1,5 +1,5 @@
 import { FAST_WAKE_POOL, fastPilotRouteReady, isFastWakeEngine, usesFastWake } from "./fast-wake";
-import type { EngineCapabilities, EngineHealth, FastRhoTailWorkerReadiness, PolarRequest } from "./types";
+import type { EngineCapabilities, EngineHealth, FastRhoTailWorkerReadiness, FastGasSelectorWorkerReadiness, PolarRequest } from "./types";
 
 export const FAST_RHO_TAIL_RECIPE = "openfoam-fast-rho-tail-v1";
 
@@ -15,10 +15,24 @@ export function fastRhoTailWorkersReady(value: unknown): value is FastRhoTailWor
     isFastWakeEngine(proof.engine);
 }
 
+export const FAST_GAS_SELECTOR_RECIPE = "openfoam-fast-gas-selector-v1";
+
+export function fastGasSelectorGatewayReady(health: EngineHealth, inventory: EngineCapabilities) {
+  return health.fast_gas_selector_version === 1 && inventory.fast_gas_selector_version === 1 &&
+    fastPilotRouteReady(health, inventory);
+}
+
+export function fastGasSelectorWorkersReady(value: unknown): value is FastGasSelectorWorkerReadiness {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proof = value as Partial<FastGasSelectorWorkerReadiness>;
+  return proof.fast_gas_selector_version === 1 && proof.execution_pool === FAST_WAKE_POOL &&
+    isFastWakeEngine(proof.engine);
+}
+
 // Only keys emitted by the reviewed steady request composer. Do not silently
 // pass through pilot-specific pressure, energy or initialization overrides.
 const solverKeys = new Set([
-  "flow_solver_family", "fast_rho_tail_version", "turbulence", "turbulent_prandtl",
+  "flow_solver_family", "turbulence", "turbulent_prandtl",
   "n_iterations", "momentum_scheme", "convergence_tolerance", "warm_start",
   "transient_fallback", "rans_failure_policy", "force_transient", "transient_cycles",
   "transient_discard_fraction", "transient_max_courant", "write_images", "image_zoom_chords",
@@ -31,6 +45,32 @@ export function usesFastRhoTail(request: PolarRequest) {
 }
 
 export function isFastRhoTailRequestV1(request: PolarRequest): boolean {
+  return steadyGasRequest(request, "fast_rho_tail_version");
+}
+
+export function usesFastGasSelector(request: PolarRequest) {
+  return request.solver != null && Object.hasOwn(request.solver, "fast_gas_selector_version");
+}
+
+// Equality on both raw coordinates. A tolerance-based preserved-edge flag
+// cannot establish closure, even when the reported vertical gap is zero.
+export function closedFastGasGeometry(points: unknown): points is [number, number][] {
+  return Array.isArray(points) && points.length >= 3 &&
+    points.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])) &&
+    points[0][0] === points[points.length - 1][0] && points[0][1] === points[points.length - 1][1] &&
+    // A repeated endpoint can close a finite trailing edge with a vertical
+    // segment in either direction. Both surfaces must leave the tip towards
+    // the nose. Compare to its actual abscissa, including on nonunit chords.
+    points[1][0] < points[0][0] && points[points.length - 2][0] < points[0][0];
+}
+
+export function isFastGasSelectorRequestV1(request: PolarRequest): boolean {
+  return request.airfoil?.coordinates == null && closedFastGasGeometry(request.airfoil?.points) &&
+    Number.isFinite(request.chord_lengths?.[0]) &&
+    steadyGasRequest(request, "fast_gas_selector_version");
+}
+
+function steadyGasRequest(request: PolarRequest, marker: "fast_rho_tail_version" | "fast_gas_selector_version") {
   const { solver, mesh, resources, flow_state: state } = request;
   const gas = request.fluid?.gas;
   const aliases = [request.urans_mesh, request.urans_precalc_mesh];
@@ -52,7 +92,7 @@ export function isFastRhoTailRequestV1(request: PolarRequest): boolean {
     mesh.farfield_radius_chords === 15 && mesh.wake_length_chords === 12 &&
     aliases.every(alias => alias == null || (Object.keys(alias).length === Object.keys(mesh).length &&
       (Object.keys(mesh) as (keyof typeof mesh)[]).every(k => Object.hasOwn(alias,k) && alias[k] === mesh[k]))) &&
-    solver?.fast_rho_tail_version === 1 && Object.keys(solver).every(key => solverKeys.has(key)) &&
+    solver?.[marker] === 1 && Object.keys(solver).every(key => key === marker || solverKeys.has(key)) &&
     solver.flow_solver_family === "rhoSimpleFoam" &&
     solver.n_iterations === 2300 && solver.momentum_scheme === "linearUpwind" &&
     solver.turbulent_prandtl === 0.85 && solver.turbulence?.model === "kOmegaSST" &&

@@ -16,8 +16,11 @@ import {
 import {
   FAST_WAKE_MESHER_V1,
   FAST_RHO_TAIL_RECIPE,
+  FAST_GAS_SELECTOR_RECIPE,
   isFastRhoTailRequestV1,
+  isFastGasSelectorRequestV1,
   usesFastRhoTail,
+  usesFastGasSelector,
   isFastWakeMesher,
   isFastWakeRequestV1,
   usesFastWake,
@@ -100,6 +103,7 @@ export async function composeProgressiveCfdJob(
     localTimeStepVersion?: number | null;
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
+    fastGasSelectorVersion?: number | null;
     remoteSolverId?: string;
   },
 ): Promise<{ jobId: string; request: PolarRequest; replayed: boolean }> {
@@ -124,9 +128,16 @@ export async function composeProgressiveCfdJob(
   if (rho && (!input.remoteSolverId || input.fastRhoTailVersion!==1 || input.meshRecoveryVersion!==3 ||
       leases.length!==1 || first.stage!==2 || continuation || first.remainingActiveSeconds!==900 || wake))
     throw new FastWakeCapabilityUnavailable("FAST rho tail requires one eligible registered v1 executor");
-  if (first.fastPilot && (!(rho || wake) || first.fastPilot.solverId!==input.remoteSolverId))
+  const gas = first.recipe.recipe_id===FAST_GAS_SELECTOR_RECIPE;
+  if (gas && (!first.fastPilot || !input.remoteSolverId || input.fastGasSelectorVersion!==1 ||
+      input.meshRecoveryVersion!==3 || leases.length!==1 || first.stage!==2 || continuation ||
+      first.remainingActiveSeconds!==900 || wake))
+    throw new FastWakeCapabilityUnavailable("FAST gas selector requires a dedicated registered v1 executor");
+  if (first.fastPilot && (!(rho || gas || wake) || first.fastPilot.solverId!==input.remoteSolverId))
     throw new FastWakeCapabilityUnavailable("Dedicated FAST requires the exact registered pilot");
   function verifyPilotBinding(request: PolarRequest) {
+    if (gas ? !isFastGasSelectorRequestV1(request) : usesFastGasSelector(request))
+      throw new FastWakeCapabilityUnavailable("FAST gas selector request differs from the leased execution contract");
     if (rho ? !isFastRhoTailRequestV1(request) : usesFastRhoTail(request))
       throw new FastWakeCapabilityUnavailable("FAST rho tail request differs from the leased execution contract");
     if (wake ? !isFastWakeRequestV1(request) : usesFastWake(request))
@@ -270,6 +281,7 @@ export async function composeProgressiveCfdJob(
         })),
       },
       setup: execution.snapshot,
+      ...(gas ? { fastGasSelectorVersion: 1 as const } : {}),
       ...(rho ? { fastRhoTailVersion: 1 as const } : {}),
       aoaList: angles,
       wave: transient ? 2 : 1,

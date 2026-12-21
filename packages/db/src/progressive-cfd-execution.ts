@@ -13,7 +13,7 @@ import { legacyBoundaryValuesFromSnapshot } from "./campaigns";
 import type { DB } from "./client";
 import { effectiveProgressiveStageSql, progressiveFastBindingSql } from "./progressive-execution-policy";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
-import { FAST_RHO_TAIL_RECIPE, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
+import { FAST_GAS_SELECTOR_RECIPE, FAST_RHO_TAIL_RECIPE, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
 import { fastWakeBindingSql, fastWakeRecipeSql } from "./progressive-fast-wake";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import {
@@ -73,20 +73,22 @@ export async function lockProgressiveCfdExecution(
   const [campaign] = await db.execute(
     sql`SELECT status, current_plan_revision_id FROM sim_campaigns WHERE id = ${lease.campaignId} FOR UPDATE`,
   );
+  const selector = lease.recipe.recipe_id===FAST_GAS_SELECTOR_RECIPE;
   if (lease.fastPilot) {
     const {windowId,solverId} = lease.fastPilot;
     const window = await registeredWindowForNewClaim(db,solverId,true);
     if (!window || !("pilot" in window) || window.id!==windowId || campaign?.status!=="paused" ||
         lease.owner!==`remote-progressive-${solverId}` || lease.stage!==2 || lease.budgetExtension ||
         window.pilot.plan.generationId!==lease.generationId || window.pilot.plan.campaignId!==lease.campaignId ||
-        !await ownsFastPilotClaim(db,window.pilot,lease.recipe.recipe_id===FAST_RHO_TAIL_RECIPE ? "rho_tail" : "wake",
+        !await ownsFastPilotClaim(db,window.pilot,selector ? "gas_selector" : lease.recipe.recipe_id===FAST_RHO_TAIL_RECIPE ? "rho_tail" : "wake",
           lease.id,lease.token))
       throw new RegisteredShortWorkOnlyWait("Dedicated FAST lease no longer matches the paused study");
-  } else if (!campaign || !["active", "attention"].includes(String(campaign.status)))
+  } else if (selector || !campaign || !["active", "attention"].includes(String(campaign.status)))
     throw new Error("Campaign does not admit new CFD execution");
   const [unit] = await db.execute(sql`
     SELECT coalesce(${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}, CASE WHEN local_policy.id IS NOT NULL
       THEN ${localStepRecipeSql(sql`unit.recipe`, sql`local_policy.smoothing`)} END,
+      CASE WHEN selector.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`,"gas_selector")} END,
       CASE WHEN tail.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`)} END,
       CASE WHEN wake.attempt_token IS NOT NULL THEN ${fastWakeRecipeSql(sql`unit.recipe`)} END, unit.recipe) AS recipe,
       local_policy.id AS local_step_policy_id, recovery.id AS recovery_plan_id,
@@ -107,6 +109,7 @@ export async function lockProgressiveCfdExecution(
     JOIN progressive_generation_targets scope ON scope.generation_id = generation.id AND scope.target_id = work.target_id
     JOIN polar_analysis_targets target ON target.id = work.target_id
     JOIN progressive_cfd_attempts attempt ON attempt.token = unit.lease_token AND attempt.unit_id = unit.id
+    LEFT JOIN progressive_fast_gas_selector_claims selector ON selector.attempt_token=attempt.token
     LEFT JOIN progressive_fast_rho_tail_claims tail ON tail.attempt_token=attempt.token
     LEFT JOIN progressive_fast_wake_claims wake ON wake.attempt_token=attempt.token
     LEFT JOIN progressive_cfd_recovery_claims recovery_claim ON recovery_claim.attempt_token = attempt.token
@@ -123,6 +126,10 @@ export async function lockProgressiveCfdExecution(
       AND generation.campaign_id = ${lease.campaignId} AND generation.plan_revision_id = ${campaign.current_plan_revision_id}
       AND generation.status = 'active' AND ${effectiveProgressiveStageSql()} = work.stage AND work.stage = ${lease.stage}
       AND (attempt.sim_job_id IS NOT NULL OR ${progressiveFastBindingSql()})
+      AND (selector.attempt_token IS NOT NULL)=${selector}
+      AND (selector.attempt_token IS NULL OR (tail.attempt_token IS NULL AND wake.attempt_token IS NULL
+        AND recovery_claim.attempt_token IS NULL AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
+        AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,undefined,undefined,"gas_selector")}))
       AND (tail.attempt_token IS NULL OR (wake.attempt_token IS NULL AND recovery_claim.attempt_token IS NULL
         AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
         AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`)}))
@@ -408,6 +415,7 @@ export async function materializeProgressiveCfdExecution(
         slug: solverRow.slug,
         name: solverRow.name,
         flowSolverFamily: family,
+        ...(recipe.recipe_id === FAST_GAS_SELECTOR_RECIPE ? { fastGasSelectorVersion: 1 as const } : {}),
         ...(recipe.recipe_id === FAST_RHO_TAIL_RECIPE ? { fastRhoTailVersion: 1 as const } : {}),
         ...(timeCoordinate ? { timeCoordinate } : {}),
         ...(family.startsWith("rho")

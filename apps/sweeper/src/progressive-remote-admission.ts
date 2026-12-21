@@ -24,7 +24,7 @@ import {
   type ProgressiveCfdLease,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { isFastRhoTailRequestV1, usesFastRhoTail, isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
+import { isFastGasSelectorRequestV1, usesFastGasSelector, isFastRhoTailRequestV1, usesFastRhoTail, isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
 import { FastWakeCapabilityUnavailable, observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 export {
   parseProgressiveRemoteCapabilities,
@@ -297,6 +297,7 @@ async function prepareRemoteDispatch(
         localTimeStepVersion: capabilities.localTimeStepVersion,
         fastWakeVersion: capabilities.fastWakeVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
+        fastGasSelectorVersion: capabilities.fastGasSelectorVersion,
         // A registered worker must be able to stage its own archived inputs
         // before spending the single continuation claim. Keep normal work flowing.
         allowCheckpointContinuations: capabilities.checkpointArchiveVersion === 1,
@@ -345,7 +346,11 @@ async function prepareRemoteDispatch(
         localTimeStepVersion: capabilities.localTimeStepVersion,
         fastWakeVersion: capabilities.fastWakeVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
+        fastGasSelectorVersion: capabilities.fastGasSelectorVersion,
       }));
+      const gas = usesFastGasSelector(composed.request);
+      if (gas && (capabilities.fastGasSelectorVersion !== 1 || !isFastGasSelectorRequestV1(composed.request)))
+        throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST gas selector request");
       const rho = usesFastRhoTail(composed.request);
       if (rho && (capabilities.fastRhoTailVersion !== 1 || !isFastRhoTailRequestV1(composed.request)))
         throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST rho tail request");
@@ -425,7 +430,7 @@ async function prepareRemoteDispatch(
         solverId,
         steadyMaintenanceWindowId: leases[0]!.steadyMaintenanceWindowId,
       }));
-      if (wake || rho) {
+      if (wake || rho || gas) {
         // bindProgressiveRemoteDispatch now holds the solver owner lock. A
         // withdrawal during selection must roll back even the one-shot claim.
         const [current] = await connection.execute(sql`
@@ -436,8 +441,9 @@ async function prepareRemoteDispatch(
         `);
         if (!current || observedProgressiveRemoteCapabilities(
           current.metadata, new Date(current.checked_at as string | Date),
-        )?.[rho ? 'fastRhoTailVersion' : 'fastWakeVersion'] !== 1)
-          throw new RemoteProgressiveAdmissionWait(rho ? "Selected worker FAST rho tail readiness changed during admission"
+        )?.[gas ? 'fastGasSelectorVersion' : rho ? 'fastRhoTailVersion' : 'fastWakeVersion'] !== 1)
+          throw new RemoteProgressiveAdmissionWait(gas ? "Selected worker FAST gas selector readiness changed during admission"
+            : rho ? "Selected worker FAST rho tail readiness changed during admission"
             : "Selected worker FAST wake readiness changed during admission");
       }
       const diversion = leases.find(lease => lease.steadyVacancyDiversion)?.steadyVacancyDiversion;

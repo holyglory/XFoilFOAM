@@ -3,12 +3,29 @@ import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { GasThermodynamicModel } from "@aerodb/core";
 import {
   FAST_RHO_TAIL_RECIPE, isFastRhoTailRequestV1, usesFastRhoTail,
+  FAST_GAS_SELECTOR_RECIPE, isFastGasSelectorRequestV1, usesFastGasSelector,
 } from "../../engine-client/src/fast-rho-tail";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
 import type { DB } from "./client";
 
-export { FAST_RHO_TAIL_RECIPE };
+export { FAST_RHO_TAIL_RECIPE, FAST_GAS_SELECTOR_RECIPE };
+
+// These families share the stock gas controls but have disjoint authority,
+// recipes, worker probes and physical eligibility. Table names are fixed here,
+// never derived from operator arguments or a submitted request.
+export type RhoPilotKind = "rho_tail" | "gas_selector";
+export function rhoPilot(kind: RhoPilotKind) {
+  const selector = kind === "gas_selector";
+  const prefix = selector ? "progressive_fast_gas_selector" : "progressive_fast_rho_tail";
+  return {
+    policies: sql.identifier(prefix + "_policies"), grants: sql.identifier(prefix + "_grants"),
+    disables: sql.identifier(prefix + "_disables"), claims: sql.identifier(prefix + "_claims"),
+    recipe: selector ? FAST_GAS_SELECTOR_RECIPE : FAST_RHO_TAIL_RECIPE,
+    capability: selector ? "fastGasSelectorVersion" as const : "fastRhoTailVersion" as const,
+    selector,
+  };
+}
 export class RhoTailAuthorityError extends Error {}
 export const RHO_TAIL_LIMIT = 8;
 
@@ -30,29 +47,39 @@ export function reviewedRhoAir(gas?: GasThermodynamicModel | null) {
     "2fc72e3e9208e931ca2acf3143c4e1411a5bddffaea73cf27c6085f8877bfce1";
 }
 
-export function rhoTailRecipeSql(original: SQL) {
-  return sql`jsonb_set(jsonb_set(${original},'{recipe_id}',to_jsonb(${FAST_RHO_TAIL_RECIPE}::text),false),
+// Compare both coordinates, then exclude a closing vertical segment even
+// when the first vertex was repeated. See closedFastGasGeometry on the wire.
+export function closedFastGasTipSql(geometry: SQL) {
+  return sql`((${geometry})->0=(${geometry})->-1
+    AND (${geometry})#>'{1,0}' < (${geometry})#>'{0,0}'
+    AND (${geometry})#>'{-2,0}' < (${geometry})#>'{0,0}')`;
+}
+
+export function rhoTailRecipeSql(original: SQL, kind: RhoPilotKind = "rho_tail") {
+  return sql`jsonb_set(jsonb_set(${original},'{recipe_id}',to_jsonb(${rhoPilot(kind).recipe}::text),false),
     '{solver,nIterations}','2300'::jsonb,false)`;
 }
 
 // The bounded grant set drives this query. Exclude live reservations even
 // from local, short-window and same-target fills. Disable/expiry restores
 // ordinary admission of unspent units without touching already leased work.
-export function rhoTailOffersSql(solverId?: string) {
-  return sql`SELECT permit.unit_id FROM progressive_fast_rho_tail_policies policy
-    JOIN progressive_fast_rho_tail_grants permit USING(review_sha256)
-    LEFT JOIN progressive_fast_rho_tail_claims spent USING(unit_id)
+export function rhoTailOffersSql(solverId?: string, kind: RhoPilotKind = "rho_tail") {
+  const pilot = rhoPilot(kind);
+  return sql`SELECT permit.unit_id FROM ${pilot.policies} policy
+    JOIN ${pilot.grants} permit USING(review_sha256)
+    LEFT JOIN ${pilot.claims} spent USING(unit_id)
     WHERE spent.unit_id IS NULL AND policy.expires_at>statement_timestamp()
       ${solverId ? sql`AND policy.solver_id=${solverId}::uuid` : sql``}
-      AND NOT EXISTS (SELECT FROM progressive_fast_rho_tail_disables closed
+      AND NOT EXISTS (SELECT FROM ${pilot.disables} closed
         WHERE closed.review_sha256=policy.review_sha256)`;
 }
 
 export function rhoTailBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: SQLWrapper,
-                                  recipeId?: SQL, solverId?: SQL) {
-  return sql`EXISTS (SELECT FROM progressive_fast_rho_tail_claims spent
-    JOIN progressive_fast_rho_tail_grants permit USING(unit_id)
-    JOIN progressive_fast_rho_tail_policies policy USING(review_sha256)
+                                  recipeId?: SQL, solverId?: SQL, kind: RhoPilotKind = "rho_tail") {
+  const pilot = rhoPilot(kind);
+  return sql`EXISTS (SELECT FROM ${pilot.claims} spent
+    JOIN ${pilot.grants} permit USING(unit_id)
+    JOIN ${pilot.policies} policy USING(review_sha256)
     WHERE spent.unit_id=${u}.id AND spent.attempt_token=${token}
       AND ${w}.stage=2 AND ${u}.work_id=${w}.id AND ${w}.generation_id=${g}.id
       AND policy.generation_id=${g}.id AND policy.plan_revision_id=${g}.plan_revision_id
@@ -71,11 +98,14 @@ export async function assertRhoTailExecutionOwner(
   db: DB, input: {request: PolarRequest; scope: unknown; remoteSolverId?: string},
 ) {
   const request = input.request;
-  if (!usesFastRhoTail(request)) return;
+  const selector = usesFastGasSelector(request);
+  if (!selector && !usesFastRhoTail(request)) return;
+  const kind = selector ? "gas_selector" : "rho_tail";
+  const label = selector ? "FAST gas selector" : "FAST rho tail";
   const scope = validateProgressiveExecutionScope(request,input.scope);
-  if (!input.remoteSolverId || !isFastRhoTailRequestV1(request) || !reviewedRhoAir(request.fluid?.gas) ||
+  if (!input.remoteSolverId || !(selector ? isFastGasSelectorRequestV1(request) : isFastRhoTailRequestV1(request)) || !reviewedRhoAir(request.fluid?.gas) ||
       scope.stage!==2 || scope.units.length!==1 || scope.continuation || scope.units[0].activeBudgetSeconds!==900)
-    throw new RhoTailAuthorityError("FAST rho tail requires one registered cold 900-second attempt");
+    throw new RhoTailAuthorityError(`${label} requires one registered cold 900-second attempt`);
   const owner = scope.units[0];
   const [row] = await db.execute(sql`
     SELECT unit.id FROM progressive_cfd_units unit
@@ -101,12 +131,16 @@ export async function assertRhoTailExecutionOwner(
         'turbulenceIntensity',${request.solver?.turbulence?.intensity ?? null}::float8,
         'viscosityRatio',${request.solver?.turbulence?.viscosity_ratio ?? null}::float8)
       AND executed.id=${scope.recipeId} AND executed.source_revision_id=sealed.revision_id
-      AND executed.recipe=${rhoTailRecipeSql(sql`unit.recipe`)}
-      AND revision.snapshot#>'{solver,fastRhoTailVersion}'='1'::jsonb
+      AND executed.recipe=${rhoTailRecipeSql(sql`unit.recipe`,kind)}
+      AND ${selector ? sql`revision.snapshot#>'{solver,fastGasSelectorVersion}'='1'::jsonb
+        AND NOT (revision.snapshot->'solver' ? 'fastRhoTailVersion')
+        AND ${closedFastGasTipSql(sql`target.physical->'geometry'`)}`
+        : sql`revision.snapshot#>'{solver,fastRhoTailVersion}'='1'::jsonb
+        AND NOT (revision.snapshot->'solver' ? 'fastGasSelectorVersion')`}
       AND revision.snapshot#>'{solver,nIterations}'='2300'::jsonb
       AND revision.snapshot#>'{mesh,targetYPlus}'=to_jsonb(${request.mesh!.target_y_plus!}::float8)
       AND revision.snapshot#>'{material,gasThermodynamics}'=${JSON.stringify(request.fluid!.gas)}::jsonb
-      AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`executed.id`,sql`${input.remoteSolverId}::uuid`)}
+      AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`executed.id`,sql`${input.remoteSolverId}::uuid`,kind)}
   `);
-  if (!row) throw new RhoTailAuthorityError("FAST rho tail execution differs from the exact reviewed owner");
+  if (!row) throw new RhoTailAuthorityError(`${label} execution differs from the exact reviewed owner`);
 }

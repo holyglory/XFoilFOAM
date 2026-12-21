@@ -6,19 +6,20 @@ import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT } from "./progressive-fast-wak
 import { FAST_RHO_TAIL_RECIPE, RHO_TAIL_LIMIT } from "./progressive-fast-rho-tail";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
 import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
-import { isFastRhoTailRequestV1 } from "../../engine-client/src/fast-rho-tail";
+import { isFastGasSelectorRequestV1, FAST_GAS_SELECTOR_RECIPE, isFastRhoTailRequestV1 } from "../../engine-client/src/fast-rho-tail";
 
 export const REGISTERED_FAST_PILOT = "paused-fast-pilot-only-v3";
 export interface FastPilotReviews {
   wakeReviewSha256?: string | null;
   rhoReviewSha256?: string | null;
+  gasReviewSha256?: string | null;
 }
 
 // Expiry closes permission to start. Only an explicit end releases exclusivity.
 // Also hold on a partially malformed tag, before interpreting the plan itself.
 export const fastPilotFenceSql = sql`(plan->>'version'='3' OR plan->>'policy'=${REGISTERED_FAST_PILOT})`;
 
-type PilotKind = "wake" | "rho_tail";
+type PilotKind = "wake" | "rho_tail" | "gas_selector";
 const table = (kind: PilotKind, name: "policies" | "disables" | "claims" | "grants") =>
   sql.identifier(`progressive_fast_${kind}_${name}`);
 
@@ -49,7 +50,7 @@ async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: s
   if (analysisContentHash(review)!==digest || review.scope?.solverId!==solverId ||
       review.scope.campaignId!==row.campaign_id || review.scope.generationId!==row.generation_id ||
       review.scope.planRevisionId!==row.plan_revision_id || review.scope.epochId!==row.epoch_id ||
-      (kind==="wake" ? review.mesher!==FAST_WAKE_MESHER : review.recipe!==FAST_RHO_TAIL_RECIPE) ||
+      (kind==="wake" ? review.mesher!==FAST_WAKE_MESHER : review.recipe!==(kind==="gas_selector" ? FAST_GAS_SELECTOR_RECIPE : FAST_RHO_TAIL_RECIPE)) ||
       !Array.isArray(ids) || !ids.length || ids.length>(kind==="wake" ? FAST_WAKE_REVIEW_LIMIT : RHO_TAIL_LIMIT) ||
       !Array.isArray(review.units) || review.units.length!==ids.length ||
       !review.units.every((entry,index) => entry.unitId===ids[index]) ||
@@ -62,17 +63,20 @@ async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: s
  * Pin registration, build, capacity and engine, but check the on-demand pool
  * probes independently: the other family may stop probing once exhausted. */
 export async function fastPilotBinding(db: DB, solverId: string, until: Date, reviews: FastPilotReviews) {
-  const {wakeReviewSha256: wakeDigest, rhoReviewSha256: rhoDigest} = reviews;
-  if ((!wakeDigest && !rhoDigest) || [wakeDigest,rhoDigest].some(value =>
+  const {wakeReviewSha256: wakeDigest, rhoReviewSha256: rhoDigest, gasReviewSha256: gasDigest} = reviews;
+  if ((!wakeDigest && !rhoDigest && !gasDigest) || (gasDigest && (wakeDigest || rhoDigest)) ||
+      [wakeDigest,rhoDigest,gasDigest].some(value =>
       value!=null && (typeof value!=="string" || !/^[0-9a-f]{64}$/.test(value)))) return null;
   const worker = await steadyMaintenanceBinding(db,solverId,until);
   if (!worker) return null;
   const wake = wakeDigest ? await reviewedList(db,"wake",wakeDigest,solverId,until) : null;
   const rho = rhoDigest ? await reviewedList(db,"rho_tail",rhoDigest,solverId,until) : null;
-  const scope = wake ?? rho;
+  const gas = gasDigest ? await reviewedList(db,"gas_selector",gasDigest,solverId,until) : null;
+  const scope = gas ?? wake ?? rho;
   if (!scope || (wakeDigest && !wake) || (rhoDigest && !rho) ||
       (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
-  const {fastWakeVersion, fastRhoTailVersion, ...stable} = worker.capabilities;
+  const {fastWakeVersion, fastRhoTailVersion, fastGasSelectorVersion, fastGasSelectorGatewayVersion, ...stable} = worker.capabilities;
+  if (gas && fastGasSelectorGatewayVersion!==1) return null;
   const registration = worker.plan;
   const plan = {
     version: 3, policy: REGISTERED_FAST_PILOT, solverId, expiresAt: until.toISOString(),
@@ -81,12 +85,13 @@ export async function fastPilotBinding(db: DB, solverId: string, until: Date, re
     cpuCapacity: registration.cpuCapacity, cpuBudget: registration.cpuBudget,
     maxActivePolarPromises: registration.maxActivePolarPromises, maxCases: 1,
     computePolicy: registration.computePolicy, maxActiveSeconds: registration.fastCaseMaxActiveSeconds,
-    workerCapabilitiesSha256: analysisContentHash(stable),
+    workerCapabilitiesSha256: analysisContentHash(gas ? {...stable, fastGasSelectorGatewayVersion} : stable),
     campaignId:scope.campaignId,epochId:scope.epochId,generationId:scope.generationId,planRevisionId:scope.planRevisionId,
     wakeReviewSha256:wakeDigest ?? null, wakeUnitIds:wake?.ids ?? [],
     rhoReviewSha256:rhoDigest ?? null, rhoUnitIds:rho?.ids ?? [],
+    ...(gas ? {gasReviewSha256:gasDigest!, gasUnitIds:gas.ids} : {}),
   } as const;
-  return {plan,fastWakeVersion,fastRhoTailVersion};
+  return {plan,fastWakeVersion,fastRhoTailVersion,fastGasSelectorVersion};
 }
 
 export type FastPilotBinding = NonNullable<Awaited<ReturnType<typeof fastPilotBinding>>>;
@@ -120,9 +125,11 @@ export async function ownsFastPilotClaim(
 ) {
   const {plan} = binding;
   const wake = kind==="wake";
-  const digest = wake ? plan.wakeReviewSha256 : plan.rhoReviewSha256;
-  if (!digest || (wake ? binding.fastWakeVersion : binding.fastRhoTailVersion)!==1 ||
-      !(wake ? plan.wakeUnitIds : plan.rhoUnitIds).includes(unitId)) return false;
+  const gas = kind==="gas_selector";
+  const digest = gas ? plan.gasReviewSha256 : wake ? plan.wakeReviewSha256 : plan.rhoReviewSha256;
+  const ids = gas ? plan.gasUnitIds : wake ? plan.wakeUnitIds : plan.rhoUnitIds;
+  const version = gas ? binding.fastGasSelectorVersion : wake ? binding.fastWakeVersion : binding.fastRhoTailVersion;
+  if (!digest || version!==1 || !ids?.includes(unitId)) return false;
   const [owner] = await db.execute(sql`
     SELECT FROM ${table(kind,"claims")} spent JOIN ${table(kind,"grants")} permit USING(unit_id)
     WHERE spent.unit_id=${unitId}::uuid AND spent.attempt_token=${token}::uuid AND permit.review_sha256=${digest}
@@ -140,6 +147,8 @@ export async function matchesFastPilotDispatch(
   const {plan} = binding;
   if (envelope.solverId!==plan.solverId || scope.generationId!==plan.generationId || scope.epochId!==plan.epochId ||
       scope.stage!==2 || scope.units.length!==1 || scope.continuation || request.continue_from) return false;
+  if (plan.gasReviewSha256) return isFastGasSelectorRequestV1(request) &&
+    ownsFastPilotClaim(db,binding,"gas_selector",scope.units[0].unitId,scope.units[0].token);
   const wake = isFastWakeRequestV1(request);
   if (wake===isFastRhoTailRequestV1(request)) return false;
   const [unit] = scope.units;

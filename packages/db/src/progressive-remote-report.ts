@@ -531,6 +531,7 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
           (!Array.isArray(polar.attempts) || polar.attempts.length > 2048))
       )
         throw new Error("Remote result changes the assigned polar scope");
+      let selectorProof: string | undefined;
       for (const point of [
         ...polar.points,
         ...((polar.attempts as unknown[]) ?? []),
@@ -556,6 +557,14 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
         );
         validateProvenance(point, true);
         assertFastPilotPoint(envelope.request, envelope.scope, point, result.mesh_recovery_version);
+        // A single trajectory may be reported in points and attempts. A
+        // partial report can carry only one, but two proofs must agree.
+        if (point.fast_gas_selector_hold_guard != null) {
+          const proof = canonicalAnalysisJson(point.fast_gas_selector_hold_guard);
+          if (selectorProof !== undefined && selectorProof !== proof)
+            throw new Error("FAST gas selector hold guard disagrees between point and attempt");
+          selectorProof = proof;
+        }
         if (point.solver_budget != null) {
           const guard = point.solver_budget;
           if (

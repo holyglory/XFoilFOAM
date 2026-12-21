@@ -93,6 +93,7 @@ import { submitProgressiveRemoteJob } from "./progressive-remote-submission";
 import {
   progressiveWorkerCapabilityMetadata,
   recordFastRhoTailProbeRequest,
+  recordFastGasSelectorProbeRequest,
   recordFastWakeProbeRequest,
   refreshProgressiveWorkerCapabilities,
 } from "./progressive-worker-capabilities";
@@ -1120,7 +1121,8 @@ async function heartbeat(
   // authorize work locally even after its upstream promise stopped. Never
   // infer a drained worker from the hub inventory or free slots alone.
   const capabilities = progressiveMetadata?.progressiveExecution;
-  const pilotProbe = capabilities?.fastRhoTailVersion === 1 || capabilities?.fastWakeVersion === 1;
+  const pilotProbe = capabilities?.fastRhoTailVersion === 1 || capabilities?.fastWakeVersion === 1 ||
+    capabilities?.fastGasSelectorVersion === 1;
   const idlePilot = pilotProbe && configuredDeploymentRole() === "remote-solver" &&
     !settings.remoteSolverTransferPaused && activePromiseCount === 0 &&
     activeAoaCount === 0 && telemetry.execution.reservedCpuSlots === 0 &&
@@ -1170,6 +1172,7 @@ async function heartbeat(
   if (response.ok && capabilityDb) {
     recordFastWakeProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-wake-probe") === "1");
     recordFastRhoTailProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-rho-tail-probe") === "1");
+    recordFastGasSelectorProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-gas-selector-probe") === "1");
   }
   return response.ok ? "ok" : "transient_failure";
 }

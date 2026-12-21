@@ -17,9 +17,15 @@ export function fastRhoTailArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
   return archivedHoldSql(raw, "rho", archiveId);
 }
 
-function archivedHoldSql(raw: SQL, pilot: "wake" | "rho", archiveId?: string): SQL {
-  const rho = pilot === "rho";
-  const guard = rho ? sql`'fast_rho_tail_hold_guard'` : sql`'fast_wake_hold_guard'`;
+export function fastGasSelectorArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
+  return archivedHoldSql(raw, "gas", archiveId);
+}
+
+function archivedHoldSql(raw: SQL, pilot: "wake" | "rho" | "gas", archiveId?: string): SQL {
+  const rho = pilot !== "wake";
+  const gas = pilot === "gas";
+  const guard = gas ? sql`'fast_gas_selector_hold_guard'` :
+    rho ? sql`'fast_rho_tail_hold_guard'` : sql`'fast_wake_hold_guard'`;
   const start = sql`${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES - 1}::int`;
   const last = sql`'openfoam/postProcessing/forceCoeffs1/' ||
     (${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES}::int)::text || '/coefficient.dat'`;
@@ -42,14 +48,24 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho", archiveId?: string): S
     ) segment ON true
     JOIN solver_evidence_artifacts force_file ON force_file.id=segment.artifact_id
       AND force_file.kind='force_coefficients' AND force_file.role='force_coefficients'
+    ${gas ? sql`JOIN solver_evidence_artifact_members decision ON decision.archive_id=custody.id
+      AND decision.member_path='openfoam/fast_gas_selector/selection.json'
+    JOIN solver_evidence_artifacts selection ON selection.id=decision.artifact_id
+      AND selection.kind='field_data' AND selection.role='quality_evidence'
+      AND selection.result_attempt_id=${raw}.id AND selection.result_id=${raw}.result_id
+      AND selection.byte_size BETWEEN 1 AND 9007199254740991 AND selection.sha256 ~ '^[0-9a-f]{64}$'` : sql``}
     WHERE custody.result_attempt_id=${raw}.id AND custody.result_id=${raw}.result_id AND custody.state='current'
       ${archiveId === undefined ? sql`AND EXISTS (
         SELECT FROM sync_brokered_evidence_uploads bound
         JOIN progressive_remote_dispatches owner ON owner.sim_job_id=${raw}.sim_job_id
           AND owner.solver_id=bound.solver_id AND owner.promise_id=bound.promise_id
-          AND ${rho ? sql`owner.envelope->'request' @> '{
+          AND ${gas ? sql`owner.envelope#>'{request,solver,fast_gas_selector_version}'='1'::jsonb
+            AND NOT (owner.envelope#>'{request,solver}' ? 'fast_rho_tail_version')`
+            : sql`NOT (owner.envelope#>'{request,solver}' ? 'fast_gas_selector_version')`}
+          AND ${rho ? sql`${gas ? sql`` : sql`owner.envelope#>'{request,solver,fast_rho_tail_version}'='1'::jsonb AND`}
+            owner.envelope->'request' @> '{
             "mesh":{"mesher":"blockmesh-cgrid"},
-            "solver":{"fast_rho_tail_version":1,"flow_solver_family":"rhoSimpleFoam","n_iterations":2300,
+            "solver":{"flow_solver_family":"rhoSimpleFoam","n_iterations":2300,
               "force_transient":false,"transient_fallback":false},
             "expected_mesh_recovery_version":3,"expected_solver_budget_version":2,
             "resources":{"case_solver_budget_seconds":900}
@@ -86,10 +102,17 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho", archiveId?: string): S
               jsonb_build_object('kind','dictionary','role','dictionary','path','a0/evidence/' || member.member_path,
                 'sha256',stamp.sha256,'byte_size',stamp.byte_size))
         )` : sql`AND NOT (${raw}.evidence_payload ? 'fast_rho_tail_hold_guard')`}
+      ${gas ? sql`AND NOT (${raw}.evidence_payload ? 'fast_rho_tail_hold_guard')
+        AND ${raw}.evidence_payload->${guard}->>'selected' IN ('stock','segmented')
+        AND ${raw}.evidence_payload->'evidence_artifacts' @> jsonb_build_array(
+          jsonb_build_object('kind','field_data','role','quality_evidence','path','a0/evidence/' || decision.member_path,
+            'sha256',selection.sha256,'byte_size',selection.byte_size))`
+        : sql`AND NOT (${raw}.evidence_payload ? 'fast_gas_selector_hold_guard')`}
       AND ${raw}.evidence_payload->${guard}=jsonb_build_object(
         'version',1,'sample_count',200,'start_iteration',${start},'end_iteration',${raw}.iterations,
         'k_bound_iterations',0,'omega_bound_iterations',0,'pressure_limited_iterations',0,
-        'log_sha256',stdout.sha256,'coefficient_sha256',force_file.sha256)
+        'log_sha256',stdout.sha256,'coefficient_sha256',force_file.sha256
+        ${gas ? sql`,'selected',${raw}.evidence_payload->${guard}->>'selected','selection_sha256',selection.sha256` : sql``})
       AND ${raw}.evidence_payload @> jsonb_build_object(
         'case_slug',${raw}.engine_case_slug,'iterations',${raw}.iterations,'first_order_fallback',false,
         'mesh_recovery_version',3,'failure_disposition','none','method_key','openfoam.rans','fidelity','rans',

@@ -8,6 +8,8 @@ import {
   EngineError,
   fastRhoTailGatewayReady,
   fastRhoTailWorkersReady,
+  fastGasSelectorGatewayReady,
+  fastGasSelectorWorkersReady,
   fastWakeGatewayReady,
   fastWakeWorkersReady,
   isEngineIdentity,
@@ -21,6 +23,7 @@ import {
 interface Observation {
   wakeSolverId?: string;
   rhoSolverId?: string;
+  gasSolverId?: string;
   checkedAt: number;
   sampledAt: string;
   capabilities: ProgressiveRemoteCapabilities | null;
@@ -32,6 +35,7 @@ const pending = new WeakMap<DB, Promise<void>>();
 type ProbeRequests = WeakMap<DB, { solverId: string; requestedAt: number }>;
 const wakeRequests: ProbeRequests = new WeakMap();
 const rhoRequests: ProbeRequests = new WeakMap();
+const gasRequests: ProbeRequests = new WeakMap();
 
 /** A successful authenticated heartbeat can request observation, never admission.
  * The existing refresh loop owns all broker work. No timer or job is created. */
@@ -50,6 +54,15 @@ export function recordFastRhoTailProbeRequest(db: DB, solverId: string, requeste
     rhoRequests.delete(db);
     const observation = observations.get(db);
     if (observation) delete observation.rhoSolverId;
+  }
+}
+
+export function recordFastGasSelectorProbeRequest(db: DB, solverId: string, requested: boolean) {
+  if (requested) gasRequests.set(db, { solverId, requestedAt: performance.now() });
+  else {
+    gasRequests.delete(db);
+    const observation = observations.get(db);
+    if (observation) delete observation.gasSolverId;
   }
 }
 
@@ -79,6 +92,11 @@ export function progressiveWorkerCapabilityMetadata(
       (observation?.rhoSolverId !== solverId || !requested(rhoRequests, db, solverId, now))) {
     progressiveExecution = { ...progressiveExecution };
     delete progressiveExecution.fastRhoTailVersion;
+  }
+  if (progressiveExecution?.fastGasSelectorVersion &&
+      (observation?.gasSolverId !== solverId || !requested(gasRequests, db, solverId, now))) {
+    progressiveExecution = { ...progressiveExecution };
+    delete progressiveExecution.fastGasSelectorVersion;
   }
   return {
     progressiveExecution,
@@ -111,11 +129,13 @@ export async function refreshProgressiveWorkerCapabilities(
     try {
       const probe = requested(wakeRequests, db, solverId, checkedAt);
       const rhoProbe = requested(rhoRequests, db, solverId, checkedAt);
-      const [health, inventory, rhoWorkers, workers] = await Promise.race([
+      const gasProbe = requested(gasRequests, db, solverId, checkedAt);
+      const [health, inventory, rhoWorkers, gasWorkers, workers] = await Promise.race([
         Promise.all([
           engine.healthDetails({ timeoutMs: 5000 }),
           engine.capabilities({ timeoutMs: 5000 }),
           rhoProbe ? engine.fastRhoTailWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
+          gasProbe ? engine.fastGasSelectorWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
           probe ? engine.fastWakeWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
         ]),
         new Promise<never>((_, reject) => {
@@ -154,6 +174,10 @@ export async function refreshProgressiveWorkerCapabilities(
             fastRhoTailGatewayVersion: 1,
             ...(rhoProbe && fastRhoTailWorkersReady(rhoWorkers) ? { fastRhoTailVersion: 1 } : {}),
           } : {}),
+          ...(fastGasSelectorGatewayReady(health, inventory) ? {
+            fastGasSelectorGatewayVersion: 1,
+            ...(gasProbe && fastGasSelectorWorkersReady(gasWorkers) ? { fastGasSelectorVersion: 1 } : {}),
+          } : {}),
           ...(fastWakeGatewayReady(health, inventory) ? {
             fastWakeGatewayVersion: 1,
             ...(probe && fastWakeWorkersReady(workers) ? { fastWakeVersion: 1 } : {}),
@@ -185,14 +209,16 @@ export async function refreshProgressiveWorkerCapabilities(
         sampledAt,
         capabilities,
         rhoSolverId: solverId ?? undefined,
+        gasSolverId: solverId ?? undefined,
         wakeSolverId: solverId ?? undefined,
         attemptedAt: checkedAt,
       });
     } else {
       // Retain ordinary heartbeat grace, but withdraw experimental readiness
-      // immediately if either probe failed.
+      // immediately if any probe failed.
       const retained = { ...previous.capabilities };
       delete retained.fastRhoTailVersion;
+      delete retained.fastGasSelectorVersion;
       delete retained.fastWakeVersion;
       observations.set(db, { ...previous, capabilities: retained, attemptedAt: checkedAt });
     }
@@ -223,6 +249,7 @@ export async function runProgressiveWorkerCapabilityService(
         observations.delete(db);
         wakeRequests.delete(db);
         rhoRequests.delete(db);
+        gasRequests.delete(db);
       }
     } catch (error) {
       observations.delete(db);

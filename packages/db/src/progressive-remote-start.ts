@@ -7,7 +7,7 @@ import { isFastWakeRequestV1, usesFastWake } from "../../engine-client/src/fast-
 import { assertRegisteredShortWorkOnlyDispatch, RegisteredShortWorkOnlyWait } from "./registered-short-work-only";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import { assertRhoTailExecutionOwner, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
-import { usesFastRhoTail, isFastRhoTailRequestV1 } from "../../engine-client/src/fast-rho-tail";
+import { usesFastRhoTail, isFastRhoTailRequestV1, usesFastGasSelector, isFastGasSelectorRequestV1 } from "../../engine-client/src/fast-rho-tail";
 import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
 export const PROGRESSIVE_REMOTE_START_LEASE_SECONDS = 900;
@@ -81,10 +81,11 @@ export async function authorizeProgressiveRemoteStart(
         reason: "The campaign no longer owns this execution stage",
       };
     const rho = usesFastRhoTail(initialEnvelope.request);
+    const gas = usesFastGasSelector(initialEnvelope.request);
     const wake = usesFastWake(initialEnvelope.request);
     const [solver] = await connection.execute(sql`
       SELECT id, last_heartbeat_at > clock_timestamp() - interval '2 minutes' AS recent
-        ${wake || rho ? sql`, metadata, auth_token_hash IS NOT NULL AND credential_version > 0 AS authenticated` : sql``}
+        ${wake || rho || gas ? sql`, metadata, auth_token_hash IS NOT NULL AND credential_version > 0 AS authenticated` : sql``}
       FROM registered_remote_solvers WHERE id = ${input.solverId}::uuid AND revoked_at IS NULL FOR SHARE
     `);
     const [lockedDispatch] = await connection.execute(sql`
@@ -233,6 +234,9 @@ export async function authorizeProgressiveRemoteStart(
     if (rho && (!solver.authenticated || !isFastRhoTailRequestV1(envelope.request) ||
         observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastRhoTailVersion !== 1))
       return { kind: "wait", reason: "Selected worker has not confirmed FAST rho tail v1" };
+    if (gas && (!solver.authenticated || !isFastGasSelectorRequestV1(envelope.request) ||
+        observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastGasSelectorVersion !== 1))
+      return { kind: "wait", reason: "Selected worker has not confirmed FAST gas selector v1" };
     if (wake && (!solver.authenticated || !isFastWakeRequestV1(envelope.request) ||
         observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastWakeVersion !== 1))
       return { kind: "wait", reason: "Selected worker has not confirmed FAST wake v1" };

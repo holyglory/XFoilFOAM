@@ -16,7 +16,13 @@ export async function wantsFastRhoTailProbe(db: DB, solverId: string, advertised
   return wantsPilotProbe(db, solverId, "progressive_fast_rho_tail");
 }
 
-async function wantsPilotProbe(db: DB, solverId: string, prefix: "progressive_fast_wake" | "progressive_fast_rho_tail") {
+export async function wantsFastGasSelectorProbe(db: DB, solverId: string, advertised: unknown) {
+  if (parseProgressiveRemoteCapabilities(advertised)?.fastGasSelectorGatewayVersion !== 1)
+    return false;
+  return wantsPilotProbe(db, solverId, "progressive_fast_gas_selector");
+}
+
+async function wantsPilotProbe(db: DB, solverId: string, prefix: "progressive_fast_wake" | "progressive_fast_rho_tail" | "progressive_fast_gas_selector") {
   // The controller can roll out before the separate pilot migration. A hub
   // without the policy tables must continue serving ordinary heartbeats.
   const [schema] = await db.execute(sql`

@@ -297,6 +297,9 @@ export async function mirrorProgressiveRemoteJob(
     if (setup.solver.fastRhoTailVersion !== envelope.request.solver?.fast_rho_tail_version ||
         (setup.solver.fastRhoTailVersion != null && setup.solver.nIterations !== 2300))
       throw new Error("The mirrored FAST rho tail revision differs from the assignment");
+    if (setup.solver.fastGasSelectorVersion !== envelope.request.solver?.fast_gas_selector_version ||
+        (setup.solver.fastGasSelectorVersion != null && setup.solver.nIterations !== 2300))
+      throw new Error("The mirrored FAST gas selector revision differs from the assignment");
     const family = setup.solver.flowSolverFamily;
     if (!family)
       throw new Error("The local setup has no solver family");
