@@ -287,7 +287,7 @@ describe("registered FAST wake capability", () => {
       if (url.endsWith("/capabilities/fast-wake-workers")) {
         expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture");
         expect(init.redirect).toBe("error");
-        expect(init.cache).toBe("no-store");
+        expect(new Headers(init.headers).get("cache-control")).toBe("no-store, no-cache");
         return Response.json(workers);
       }
       expect(new Headers(init.headers).has("authorization")).toBe(false);

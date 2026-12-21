@@ -503,8 +503,11 @@ export class EngineClient {
     if (!this.controlPlaneToken) return null;
     const proof = await this.json<unknown>(
       "/capabilities/fast-wake-workers", Math.min(opts?.timeoutMs ?? 5000, 5000), {
-        headers: { authorization: `Bearer ${this.controlPlaneToken}` },
-        redirect: "error", cache: "no-store",
+        headers: {
+          authorization: `Bearer ${this.controlPlaneToken}`,
+          "cache-control": "no-store, no-cache",
+        },
+        redirect: "error",
       },
     );
     return fastWakeWorkersReady(proof) ? proof : null;
