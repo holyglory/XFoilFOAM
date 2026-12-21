@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import { evaluateGasState } from "@aerodb/core";
 import { describe, expect, it, vi } from "vitest";
 import { wakeFixture } from "../../../apps/sweeper/test/fast-wake-capability-fixture";
 import { sourceAirModel } from "../../core/test/fixtures/source-air-model";
 import { EngineClient } from "../src/client";
-import { isFastGasSelectorRequestV1, isFastGasSelectorRequestV2 } from "../src/fast-rho-tail";
-import { assertFastPilotPoint, hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2 } from "../src/fast-wake-hold";
+import { isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, isFastRhoTailRequestV1, isFastRhoTailRequestV2 } from "../src/fast-rho-tail";
+import { assertFastPilotPoint, hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2,
+  hasFastRhoTailHoldProof, hasFastRhoTailHoldProofV2 } from "../src/fast-wake-hold";
 import { OPENCFD_2606_ENGINE } from "../src/engine-identity";
 import {
   validateProgressiveExecutionScope,
@@ -74,6 +76,162 @@ function selectorV2Fixture() {
   scope.tokens = [scope.units[0].token];
   return { ...setup, scope: validateProgressiveExecutionScope(request, scope) };
 }
+
+function compactFixture() {
+  const setup = selectorV2Fixture();
+  const { request } = setup;
+  request.airfoil.points = [[2,0.01],[1,0.1],[0,0],[1,-0.1],[2,-0.01]];
+  request.roughness = { sand_grain_height:0, roughness_constant:0.5 };
+  const gas = sourceAirModel();
+  const state = evaluateGasState(gas, 288.15, 101325);
+  request.fluid = { gas, density:state.density, kinematic_viscosity:state.kinematicViscosity };
+  delete request.solver!.fast_gas_selector_version;
+  request.solver!.fast_rho_tail_version = 2;
+  request.solver!.turbulence = { model:"kOmegaSST", intensity:0.001, viscosity_ratio:10 };
+  return setup;
+}
+
+describe("explicit finite-edge compact FAST rho tail v2", () => {
+  it("only sends the exact registered cold request to a fully confirmed v2 pool", async () => {
+    const { request, health, inventory, workers, engine, pool } = compactFixture();
+    const client = new EngineClient("http://isolated.invalid", {controlPlaneToken:"fixture"});
+    const posted: unknown[] = [];
+    const probes: string[] = [];
+    let missing = "";
+    const caps = (probe:string) => ({
+      fast_rho_tail_version:missing === probe+"-base" ? undefined : 1,
+      fast_gas_projection_version:missing === probe+"-projection" ? undefined : 1,
+      fast_rho_tail_v2_version:missing === probe+"-v2" ? undefined : 2,
+    });
+    vi.stubGlobal("fetch", async (url:string, init:RequestInit) => {
+      if (url.endsWith("/health")) return Response.json({...health,...caps("health")});
+      if (url.endsWith("/capabilities")) return Response.json({...inventory,...caps("inventory")});
+      if (url.includes("-workers")) {
+        expect(init.method ?? "GET").toBe("GET");
+        expect(init.redirect).toBe("error");
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture");
+        expect(new Headers(init.headers).get("cache-control")).toContain("no-store");
+        probes.push(url);
+        return Response.json({...workers,...caps("workers")});
+      }
+      expect(url).toBe("http://isolated.invalid/polars");
+      posted.push(JSON.parse(String(init.body)));
+      return Response.json({state:"pending", requested_engine:engine, requested_execution_pool:pool});
+    });
+    try {
+      const altered = sourceAirModel();
+      altered.nasa7.low_coefficients[1] += 1e-10;
+      const internal = { ...request.mesh, mesher:"blockmesh-cgrid-finite-compact-v1" };
+      for (const change of [
+        {speeds:[166]}, {chord_lengths:[Infinity]}, {airfoil:selectorV2Fixture().request.airfoil},
+        {airfoil:{...request.airfoil,coordinates:"other"}}, {mesh:{...request.mesh,target_y_plus:1}},
+        {mesh:internal}, {urans_mesh:internal}, {urans_precalc_mesh:internal},
+        {roughness:{...request.roughness,sand_grain_height:1e-6}},
+        {solver:{...request.solver,turbulence:{...request.solver!.turbulence,viscosity_ratio:11}}},
+        {solver:{...request.solver,fast_gas_selector_version:undefined}},
+        {fluid:{...request.fluid,gas:altered}}, {fluid:{...request.fluid,density:1}},
+        {fluid:{...request.fluid,kinematic_viscosity:1e-5}}, {fluid:{...request.fluid,dynamic_viscosity:1e-5}},
+        {resources:{...request.resources,solver_processes:2}}, {resources:{...request.resources,case_solver_budget_seconds:901}},
+        {continue_from:{engine_job_id:randomUUID(),case_slug:"other"}},
+      ]) {
+        const bad = {...request,...change};
+        expect(isFastRhoTailRequestV2(bad)).toBe(false);
+        await expect(client.prepareFastRhoTailSubmission(bad)).rejects.toThrow("execution contract");
+      }
+      await expect(client.submitPolar(request)).rejects.toThrow("registered start authorization");
+      const ordinary = structuredClone(request);
+      delete ordinary.solver!.fast_rho_tail_version;
+      await expect(client.submitPolar({...ordinary,urans_mesh:internal})).rejects.toThrow("execution contract");
+      expect(await new EngineClient("http://isolated.invalid").fastRhoTailV2Workers()).toBeNull();
+      expect(probes).toEqual([]);
+      for (const surface of ["health","inventory","workers"]) for (const field of ["base","projection","v2"]) {
+        missing = surface+"-"+field;
+        await expect(client.prepareFastRhoTailSubmission(request)).rejects.toThrow("rho tail v2");
+      }
+      expect(posted).toEqual([]);
+      missing = "";
+      const original = structuredClone(request);
+      expect(isFastRhoTailRequestV2(request)).toBe(true);
+      expect(isFastRhoTailRequestV1(request)).toBe(false);
+      const send = await client.prepareFastRhoTailSubmission(request);
+      request.solver!.fast_rho_tail_version = 1;
+      expect(isFastRhoTailRequestV2(request)).toBe(false);
+      expect(isFastRhoTailRequestV1(request)).toBe(true);
+      await send();
+      expect(send).toThrow("expired");
+      expect(posted).toEqual([original]);
+      const route = "http://isolated.invalid/capabilities/fast-rho-tail-workers";
+      expect(probes).toEqual(Array(10).fill(route+"?version=2"));
+      missing = "workers-v2";
+      await client.prepareFastRhoTailSubmission(request);
+      expect(probes.at(-1)).toBe(route);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("binds the signed compact hold to one grid, cold projection and subsonic final field generation", () => {
+    const { request, scope } = compactFixture();
+    const files: {path:string; role:string; kind:string; sha256:string; byte_size:number}[] = [];
+    function file(name:string, role:string, data=name) {
+      const sha256 = createHash("sha256").update(data).digest("hex");
+      files.push({path:"a0/evidence/"+name, role, kind:["quality_evidence","y_plus"].includes(role) ? "field_data" : role,
+        sha256, byte_size:Buffer.byteLength(data)});
+      return sha256;
+    }
+    const slug = "c0p1_u90";
+    const prefix = "openfoam/pressure_initialization/"+slug+"/attempt-"+"1".repeat(32)+"/";
+    file("evidence_manifest.json","manifest");
+    file("openfoam/constant/numericalExecution.json","dictionary");
+    for (const path of ["logs/log.checkMesh","logs/log.blockMesh","system/blockMeshDict"])
+      file("openfoam/mesh_evidence/"+path,"mesh_evidence");
+    for (const part of ["boundary","faces.gz","owner","neighbour","points"]) file("openfoam/constant/polyMesh/"+part,"mesh");
+    file("openfoam/constant/thermophysicalProperties","dictionary","air");
+    file(prefix+"original/constant/thermophysicalProperties","dictionary","air");
+    for (const field of ["U.freestream","U.potential","U.applied","original/0/T","original/0/p"])
+      file(prefix+field,"dictionary");
+    file(prefix+"log.potentialFoam","log");
+    file(prefix+"rho-tail-subsonic-v1.json","quality_evidence");
+    file(prefix+"pressure-initialization.json","quality_evidence","init");
+    file("openfoam/logs/"+slug+"/pressure-initialization.json","quality_evidence","init");
+    file("openfoam/postProcessing/forceCoeffs1/0/coefficient.dat","force_coefficients");
+    file("openfoam/postProcessing/yPlus/0/yPlus.dat","y_plus");
+    file("VTK/"+slug+"_260/internal.vtu","vtk_window");
+    const window = {start_iteration:61, end_iteration:260, sample_count:200};
+    const channel = (mean:number) => ({mean,min_value:mean,max_value:mean,peak_to_peak:0,relative_spread:0});
+    const guard = {version:2,...window,k_bound_iterations:0,omega_bound_iterations:0,pressure_limited_iterations:0,
+      log_sha256:file("openfoam/logs/"+slug+"/log.a0","log"),
+      coefficient_sha256:file("openfoam/postProcessing/forceCoeffs1/60/coefficient.dat","force_coefficients"),
+      mesh_manifest_sha256:file("openfoam/mesh_evidence/manifest.json","mesh_evidence"),
+      final_u_sha256:file("time_directories/260/U","time_directory"),
+      final_t_sha256:file("time_directories/260/T","time_directory"),
+      final_p_sha256:file("time_directories/260/p","time_directory"),max_local_mach:0.61,sonic_cells:0};
+    const point = {aoa_deg:0,case_slug:slug,method_key:"openfoam.rans",fidelity:"rans",unsteady:false,n_cells:44000,
+      iterations:260,first_order_fallback:false,converged:true,failure_disposition:"none",cl:0.4,cd:0.01,cm:0,
+      rans_hold_certificate:{...window,reducer_version:"rans-hold-v1",required_sample_count:200,
+        relative_tolerance:0.0025,absolute_floor:0.001,certified:true,cl:channel(0.4),cd:channel(0.01),cm:channel(0)},
+      solver_active_seconds:125,solver_budget:{version:1,scope:"physical_case_v1",limit_seconds:900,exhausted:false},
+      fast_rho_tail_hold_guard:guard,evidence_artifacts:files};
+    for (const entry of files) {
+      expect(hasFastRhoTailHoldProofV2({...point,evidence_artifacts:files.filter(f=>f!==entry)}),entry.path).toBe(false);
+      expect(hasFastRhoTailHoldProofV2({...point,evidence_artifacts:[...files,entry]})).toBe(false);
+    }
+    for (const change of [{version:1},{max_local_mach:NaN},{max_local_mach:1},{max_local_mach:1-1e-13},
+      {max_local_mach:0},{sonic_cells:1},{pressure_limited_iterations:1},{mesh_manifest_sha256:"f".repeat(64)},
+      {final_p_sha256:guard.final_t_sha256},{final_u_sha256:null},{final_t_sha256:undefined}])
+      expect(hasFastRhoTailHoldProofV2({...point,fast_rho_tail_hold_guard:{...guard,...change}})).toBe(false);
+    for (const change of [{n_cells:0},{solver_active_seconds:900},{fast_gas_selector_hold_guard:null},
+      {evidence_artifacts:files.map(f=>({...f,path:f.path.replace("260/U","259/U")}))},
+      {evidence_artifacts:files.map(f=>f.role==="mesh_evidence" ? {...f,kind:"mesh"} : f)},
+      {evidence_artifacts:[...files,{...files.at(-1),path:"a0/evidence/"+prefix+"rho-tail-sonic-refusal-v1.json"}]}])
+      expect(hasFastRhoTailHoldProofV2({...point,...change})).toBe(false);
+    expect(() => assertFastPilotPoint(request,{...scope,executionId:randomUUID()},point,3)).toThrow("hold guard");
+    expect(() => assertFastPilotPoint(request,scope,point,2)).toThrow("hold guard");
+    expect(hasFastRhoTailHoldProof(point)).toBe(false);
+    expect(hasFastRhoTailHoldProofV2(point)).toBe(true);
+    expect(() => assertFastPilotPoint(request,scope,point,3)).not.toThrow();
+    request.solver!.fast_rho_tail_version = 1;
+    expect(() => assertFastPilotPoint(request,scope,point,3)).toThrow("hold guard");
+  });
+});
 
 describe("explicit sharp gas selector v2", () => {
   it("requires independent gateway, inventory and serving pool support, preserving v1 and one-shot dispatch", async () => {

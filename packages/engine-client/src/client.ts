@@ -13,7 +13,7 @@ import type {
   EngineCacheStats,
   EngineHealth,
   FastWakeWorkerReadiness,
-  FastRhoTailWorkerReadiness,
+  FastRhoTailWorkerReadiness, FastRhoTailV2WorkerReadiness,
   FastGasSelectorWorkerReadiness,
   FastGasSelectorV2WorkerReadiness,
   EngineIdentity,
@@ -44,7 +44,8 @@ import type {
 import { parseArchiveCleanCycleRecoveryProgress } from "./types";
 import { fastGasSelectorGatewayReady, fastGasSelectorWorkersReady, isFastGasSelectorRequestV1, usesFastGasSelector,
   fastGasSelectorV2GatewayReady, fastGasSelectorV2WorkersReady, isFastGasSelectorRequestV2,
-  fastRhoTailGatewayReady, fastRhoTailWorkersReady, isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
+  fastRhoTailGatewayReady, fastRhoTailWorkersReady, fastRhoTailV2GatewayReady, fastRhoTailV2WorkersReady,
+  isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail } from "./fast-rho-tail";
 import { fastWakeGatewayReady, fastWakeWorkersReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import {
   LEGACY_OPENCFD_2406_ENGINE,
@@ -510,6 +511,11 @@ export class EngineClient {
     return fastWakeWorkersReady(proof) ? proof : null;
   }
 
+  async fastRhoTailV2Workers(opts?: EngineCallOptions): Promise<FastRhoTailV2WorkerReadiness | null> {
+    const proof = await this.pilotWorkers("fast-rho-tail", opts, 2);
+    return fastRhoTailV2WorkersReady(proof) ? proof : null;
+  }
+
   async fastRhoTailWorkers(opts?: EngineCallOptions): Promise<FastRhoTailWorkerReadiness | null> {
     const proof = await this.pilotWorkers("fast-rho-tail", opts);
     return fastRhoTailWorkersReady(proof) ? proof : null;
@@ -552,7 +558,7 @@ export class EngineClient {
 
   async prepareFastRhoTailSubmission(request: PolarRequest, opts?: EngineCallOptions) {
     const pinned = structuredClone(request);
-    if (!isFastRhoTailRequestV1(pinned))
+    if (!isFastRhoTailRequestV1(pinned) && !isFastRhoTailRequestV2(pinned))
       throw new EngineError("Invalid FAST rho tail execution contract", undefined, "fast_rho_tail_version_mismatch");
     return this.preparePilotSubmission(pinned, "rho_tail", opts);
   }
@@ -572,18 +578,21 @@ export class EngineClient {
       timeoutMs: Math.min(opts?.timeoutMs ?? 5000, 5000),
     };
     const checkedAt = performance.now();
+    const rhoV2 = pilot === "rho_tail" && pinned.solver?.fast_rho_tail_version === 2;
     const gasV2 = pilot === "gas_selector" && pinned.solver?.fast_gas_selector_version === 2;
     const [health, inventory, workers] = await Promise.all([
       this.healthDetails(probe),
       this.capabilities(probe),
       gasV2 ? this.fastGasSelectorV2Workers(probe) : pilot === "gas_selector" ? this.fastGasSelectorWorkers(probe) :
-        pilot === "rho_tail" ? this.fastRhoTailWorkers(probe) : this.fastWakeWorkers(probe),
+        rhoV2 ? this.fastRhoTailV2Workers(probe) : pilot === "rho_tail" ? this.fastRhoTailWorkers(probe) : this.fastWakeWorkers(probe),
     ]);
     if (gasV2 && (!fastGasSelectorV2GatewayReady(health, inventory) || !fastGasSelectorV2WorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v2", undefined, "fast_gas_selector_version_mismatch");
     if (pilot === "gas_selector" && !gasV2 && (!fastGasSelectorGatewayReady(health, inventory) || !fastGasSelectorWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v1", undefined, "fast_gas_selector_version_mismatch");
-    if (pilot === "rho_tail" && (!fastRhoTailGatewayReady(health, inventory) || !fastRhoTailWorkersReady(workers)))
+    if (rhoV2 && (!fastRhoTailV2GatewayReady(health, inventory) || !fastRhoTailV2WorkersReady(workers)))
+      throw new EngineError("Gateway or worker pool has not confirmed FAST rho tail v2", undefined, "fast_rho_tail_version_mismatch");
+    if (pilot === "rho_tail" && !rhoV2 && (!fastRhoTailGatewayReady(health, inventory) || !fastRhoTailWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST rho tail v1", undefined, "fast_rho_tail_version_mismatch");
     if (pilot === "wake" && (!fastWakeGatewayReady(health, inventory) || !fastWakeWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST wake v1", undefined, "fast_wake_version_mismatch");
@@ -607,6 +616,9 @@ export class EngineClient {
     if (usesFastGasSelector(request))
       throw new EngineError("FAST gas selector requires the registered start authorization", undefined,
         "fast_gas_selector_version_mismatch");
+    if (request.solver?.fast_rho_tail_version === 2)
+      throw new EngineError("FAST rho tail v2 requires the registered start authorization", undefined,
+        "fast_rho_tail_version_mismatch");
     if (usesFastRhoTail(request))
       return (await this.prepareFastRhoTailSubmission(request, opts))();
     if (usesFastWake(request))
