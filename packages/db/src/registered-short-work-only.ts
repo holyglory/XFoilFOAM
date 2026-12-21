@@ -1,3 +1,5 @@
+import { usesFastWake } from "../../engine-client/src/fast-wake";
+import { assertPaidWakeOpening, paidWakeSpentSql } from "./progressive-fast-wake-history";
 import { randomUUID } from "node:crypto";
 import { usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { eq, sql, type SQL } from "drizzle-orm";
@@ -92,6 +94,8 @@ export async function previewRegisteredShortWorkOnly(
         (binding.plan.gasReviewSha256 && binding.fastGasSelectorVersion!==1) ||
         (binding.plan.gasV2ReviewSha256 && binding.fastGasSelectorV2Version!==2))
       throw new Error("Dedicated FAST requires matching active reviews, a paused campaign and a current capable worker");
+    if (binding.plan.version===3 && binding.plan.wakeReviewSha256)
+      await assertPaidWakeOpening(db,binding.plan.wakeReviewSha256,solverId,binding.plan.epochId,binding.plan.wakeUnitIds);
     if (binding.plan.version!==3) await checkUnopenedRhoCohort(db,binding.plan.cohortReviewSha256,solverId,until);
     const prior = await registeredShortWorkOnlyStatus(db,solverId);
     if (prior?.current || prior?.pilot_hold || !await fastPilotDrained(db,solverId))
@@ -221,6 +225,19 @@ export async function enableRegisteredShortWorkOnly(
     if (prior?.current || prior?.pilot_hold) throw new Error("The solver already has an active short-work-only mode");
     // Serialize the second approval with disable, planner invalidation and
     // campaign edits. Never wait for these locks while owning the solver.
+    if (reviews?.wakeReviewSha256) {
+      // Serialize paid-history opening with disable and page invalidation.
+      // No archive work or waiting for admission owners under the solver lock.
+      await tx.execute(sql`SELECT u.id FROM progressive_fast_wake_policies p
+        JOIN progressive_fast_wake_grants g USING(review_sha256)
+        JOIN progressive_generations gen ON gen.id=p.generation_id
+        JOIN sim_campaigns campaign ON campaign.id=gen.campaign_id
+        JOIN progressive_cfd_units u ON u.id=g.unit_id
+        JOIN progressive_work w ON w.id=u.work_id
+        JOIN progressive_fast_pass_targets page ON page.work_id=w.id
+        WHERE p.review_sha256=${reviews.wakeReviewSha256} AND p.review#>>'{scope,history}'='two-paid-hard-v1'
+        ORDER BY u.id LIMIT 8 FOR UPDATE OF campaign,gen,w,u,page NOWAIT`);
+    }
     if (cohortPolicy) {
       const locks = await tx.execute(sql`
         SELECT m.position FROM progressive_fast_rho_cohorts c
@@ -474,6 +491,10 @@ export async function assertRegisteredShortWorkOnlyDispatch(
         !await matchesFastPilotDispatch(db,envelope,active.pilot))
       throw new RegisteredShortWorkOnlyWait("Only an exact dedicated FAST grant can start on this solver");
     return Date.parse(active.pilot.plan.expiresAt);
+  }
+  if (usesFastWake(envelope.request)) {
+    const [claimed] = await db.execute(sql`SELECT 1 WHERE ${paidWakeSpentSql(sql`${envelope.scope.units[0].unitId}::uuid`)}`);
+    if (claimed) throw new RegisteredShortWorkOnlyWait("Paid-history FAST requires its dedicated V3 window");
   }
   if (pilotWindowId!==undefined || usesFastGasSelector(envelope.request) ||
       envelope.request.solver?.fast_rho_tail_version===2)

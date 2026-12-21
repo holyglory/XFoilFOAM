@@ -5,6 +5,7 @@ import type { DB } from "./client";
 import { steadyMaintenanceBinding, type SteadyMaintenanceBinding } from "./registered-steady-maintenance";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import type { registeredRemoteSolvers } from "./schema";
+import { PAID_WAKE_HISTORY } from "./progressive-fast-wake-history";
 import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT } from "./progressive-fast-wake";
 import { gasSelectorRequestVersion, rhoTailRequestVersion, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT } from "./progressive-fast-rho-tail";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
@@ -64,7 +65,9 @@ async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: s
       !Array.isArray(review.units) || review.units.length!==ids.length ||
       !review.units.every((entry,index) => entry.unitId===ids[index]) ||
       analysisContentHash([...ids].sort())!==analysisContentHash(row.ids)) return null;
-  return { campaignId: String(row.campaign_id), generationId: String(row.generation_id),
+  if (kind==="wake" && "history" in review.scope && review.scope.history!==PAID_WAKE_HISTORY) return null;
+  return { paidWake:kind==="wake" && review.scope.history===PAID_WAKE_HISTORY,
+    campaignId: String(row.campaign_id), generationId: String(row.generation_id),
     epochId: String(row.epoch_id), planRevisionId: String(row.plan_revision_id), ids: ids as string[] };
 }
 
@@ -102,7 +105,7 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
       (compact && worker.capabilities.fastRhoTailV2GatewayVersion!==2) ||
       analysisContentHash(cohort.worker)!==analysisContentHash(cohortRegistration(worker.plan)))) return null;
   const scope = cohort ?? gas ?? wake ?? rho;
-  if (!scope || (wakeDigest && !wake) || (rhoDigest && !rho) ||
+  if (!scope || (wake?.paidWake && rhoDigest) || (wakeDigest && !wake) || (rhoDigest && !rho) ||
       (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
   const {fastWakeVersion, fastRhoTailVersion, fastRhoTailV2Version, fastRhoTailV2GatewayVersion,
     fastRhoRolloutVersion:_ordinaryProtocol,fastRhoRolloutEngineBuild:_ordinaryGateway,

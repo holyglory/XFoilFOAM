@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { gasSelectorRecipeVersion, rhoTailRecipeVersion, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, rhoTailOffersSql } from "./progressive-fast-rho-tail";
-import { fastWakeCandidateSql, fastWakeHeadsSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
+import { paidWakeOfferSql, paidWakeSpentSql } from "./progressive-fast-wake-history";
+import { fastWakeCandidateSql, fastWakeHeadsSql, fastWakeRecipeSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import {
   effectiveProgressiveStageSql,
   progressiveFastTargetSettledSql,
@@ -370,7 +371,6 @@ export async function claimProgressiveCfdUnit(
     if (!epoch) throw new Error("Calculation epoch is missing");
     // The combined policy already supplies both frontiers.
     const admission = progressiveAdmissionFrontierSql(String(epoch.id));
-    const passGuard = fastPassAllowsUnitSql();
     const managedFast = sql`(work.stage = 2 AND NOT generation.benchmark_only AND EXISTS (
       SELECT FROM fast_pass_frontier pass WHERE pass.campaign_id = generation.campaign_id))`;
     const registered = input.remoteSolverId
@@ -388,6 +388,10 @@ export async function claimProgressiveCfdUnit(
     const wakeSolver = (!pilot || (pilot.plan.wakeReviewSha256 && pilot.fastWakeVersion===1)) &&
       !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion === 2 && input.fastWakeVersion === 1 ? input.remoteSolverId ?? "" : "";
+    const paidWake = wakeSolver && pilot?.plan.version===3 && pilot.plan.wakeReviewSha256 &&
+        !pilot.plan.rhoReviewSha256 && !pilot.plan.gasReviewSha256 && !pilot.plan.gasV2ReviewSha256
+      ? paidWakeOfferSql(pilot.plan.wakeReviewSha256,wakeSolver) : undefined;
+    const passGuard = fastPassAllowsUnitSql(false,paidWake);
     // A selector claim requires its own exclusive paused window.
     const rhoKind: RhoPilotKind = pilot?.plan.version===5 ? "rho_tail_v2" :
       pilot?.plan.gasV2ReviewSha256 ? "gas_selector_v2" : pilot?.plan.gasReviewSha256 ? "gas_selector" : "rho_tail";
@@ -412,7 +416,10 @@ export async function claimProgressiveCfdUnit(
       : sql`(${fastWakeCandidateSql(wakeSolver)} AND
       (unit.attempts<>0 OR ${ordinaryFresh} ${rhoSolver ? sql`OR unit.id IN (${rhoTailOffersSql(rhoSolver,rhoKind)})` : sql``}))`;
     const localStepPolicy = currentLocalStepPolicySql();
-    const effectiveRecipe = progressiveCfdUnitRecipeSql(localStepPolicy);
+    const ordinaryRecipe = progressiveCfdUnitRecipeSql(localStepPolicy);
+    const effectiveRecipe = paidWake
+      ? sql`CASE WHEN ${paidWake} THEN ${fastWakeRecipeSql(sql`unit.recipe`)} ELSE ${ordinaryRecipe} END`
+      : ordinaryRecipe;
     const effectiveBudget = progressiveCfdEffectiveBudgetSql(sql`unit`);
     const pendingBudgetExtension = progressiveCfdBudgetExtensionPendingSql(
       sql`unit`,
@@ -462,6 +469,7 @@ export async function claimProgressiveCfdUnit(
       AND NOT EXISTS (SELECT FROM progressive_fast_rho_rollout_members spent WHERE spent.unit_id=unit.id))`;
     const attemptAvailable = sql`(${diagnosticReviewsCleared}
       AND (unit.attempts=0 OR work.stage<>2 OR ${compactUnspent})
+      AND (unit.attempts<3 OR work.stage<>2 OR NOT ${paidWakeSpentSql(sql`unit.id`)})
       AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
       AND CASE WHEN unit.attempts = 0 THEN true ELSE (
       unit.attempts < 4 AND ((${progressiveCfdOrdinaryRetryHistoryAvailableSql()}
@@ -741,6 +749,7 @@ export async function claimProgressiveCfdUnit(
               ${rhoSolver ? sql`AND (unit.attempts<>0 OR ${ordinaryFresh})` : sql``}
               ${wakeSolver ? sql`AND (unit.attempts<>1 OR NOT EXISTS (
                 SELECT FROM progressive_fast_wake_grants permit WHERE permit.unit_id=unit.id))` : sql``}
+              ${paidWake ? sql`AND unit.attempts<>2` : sql``}
               AND ${candidateGuard}
             LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
           ) admitted
@@ -874,7 +883,7 @@ export async function claimProgressiveCfdUnit(
             WHERE solver.id=${input.remoteSolverId!}::uuid AND solver.revoked_at IS NULL
               AND least(solver.cpu_capacity,CASE WHEN solver.cpu_budget>0 THEN solver.cpu_budget ELSE solver.cpu_capacity END)=96)) AS spare_scope,` : sql``}
         work.stage, unit.purpose, unit.attempts, unit.aoa_deg, ${effectiveRecipe} AS recipe, target.physical,
-        ${fastOnly ? sql`CASE WHEN unit.attempts=1 THEN EXISTS (
+        ${fastOnly ? sql`CASE WHEN unit.attempts=1 ${paidWake ? sql`OR ${paidWake}` : sql``} THEN EXISTS (
           SELECT FROM progressive_fast_wake_grants permit WHERE permit.unit_id=unit.id) END` : sql`false`} AS wake,
         ${alternateLowPrecise ? sql`CASE WHEN ${lowPrecise} AND NOT ${pendingBudgetExtension}
           AND NOT ${progressiveCfdMaterialDomainRecoveryAvailableSql("unit")} THEN ${measuredSteady} END` : sql`NULL::boolean`} AS precise_turn_measured,
@@ -923,7 +932,7 @@ export async function claimProgressiveCfdUnit(
           const reviewed = await tryFastWakeGrant(connection,wakeSolver,async tx => {
             const [offer] = await readSelectedUnit(sql`selected AS MATERIALIZED (
               SELECT unit.id ${candidateFrom}
-              WHERE unit.id=${head.unit_id}::uuid AND unit.attempts=1 AND target.mach>=0 AND target.mach<1
+              WHERE unit.id=${head.unit_id}::uuid AND (unit.attempts=1 ${paidWake ? sql`OR ${paidWake}` : sql``}) AND target.mach>=0 AND target.mach<1
                 AND ${candidateGuard}
               LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
             )`,undefined,true,tx);
@@ -1213,14 +1222,14 @@ export async function claimProgressiveCfdUnit(
     const recheckPass = campaign.fast_pass === true ? sql`AND EXISTS (
       SELECT FROM progressive_work work JOIN progressive_generations generation ON generation.id = work.generation_id
       WHERE work.id = unit.work_id AND generation.campaign_id = ${campaign.id}::uuid
-        AND ${fastPassAllowsUnitSql(true)}
+        AND ${fastPassAllowsUnitSql(true,paidWake)}
     )` : sql``;
     const [leased] = await connection.execute(sql`
       ${campaign.fast_pass === true ? sql`WITH ${fastPassFrontierSql(String(epoch.id))}` : sql``}
       UPDATE progressive_cfd_units AS unit SET state = 'leased', lease_token = ${token}, lease_owner = ${input.owner},
         lease_until = clock_timestamp() + ${input.leaseSeconds} * interval '1 second', attempts = attempts + 1,
         error = CASE WHEN retry_after IS NOT NULL THEN NULL ELSE error END, retry_after = NULL
-      WHERE unit.id = ${unit.id} AND ${unit.wake ? sql`unit.state IN ('pending','gap') AND unit.attempts=1` : sql`unit.state='pending'`}
+      WHERE unit.id = ${unit.id} AND ${unit.wake ? sql`unit.state IN ('pending','gap') AND unit.attempts=${unit.attempts}` : sql`unit.state='pending'`}
         ${unit.rhoPilot ? sql`AND unit.attempts=0 AND unit.active_seconds=0 AND
           ${cohortDigest ? cohortOffer : sql`unit.id IN (${rhoTailOffersSql(rhoSolver,rhoKind)})`}`
           : fastOnly && unit.attempts===0 ? sql`AND ${ordinaryFresh}` : sql``}
@@ -1266,6 +1275,8 @@ export async function claimProgressiveCfdUnit(
         SELECT permit.unit_id,${token}::uuid FROM progressive_fast_wake_grants permit
         JOIN progressive_fast_wake_policies policy USING(review_sha256)
         WHERE permit.unit_id=${unit.id}::uuid AND policy.solver_id=${wakeSolver}::uuid
+          AND ${unit.attempts===2 && paidWake ? sql`policy.review#>>'{scope,history}'='two-paid-hard-v1'`
+            : sql`NOT (policy.review->'scope' ? 'history')`}
           ${pilot ? sql`AND policy.review_sha256=${pilot.plan.wakeReviewSha256} AND clock_timestamp()<${pilot.plan.expiresAt}::timestamptz` : sql``}
           AND policy.expires_at>clock_timestamp() AND NOT EXISTS (
             SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=permit.review_sha256)

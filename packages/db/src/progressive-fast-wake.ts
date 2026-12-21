@@ -1,4 +1,5 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { paidWakeBindingSql } from "./progressive-fast-wake-history";
 import type { DB } from "./client";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
@@ -16,7 +17,7 @@ export function fastWakeHeadsSql(campaignId: string, planRevisionId: string, epo
   return sql`SELECT permit.unit_id FROM progressive_fast_wake_policies policy
     JOIN progressive_fast_wake_grants permit USING(review_sha256)
     WHERE policy.solver_id=${solverId}::uuid AND policy.expires_at>statement_timestamp()
-      ${reviewSha256 ? sql`AND policy.review_sha256=${reviewSha256}` : sql``}
+      ${reviewSha256 ? sql`AND policy.review_sha256=${reviewSha256}` : sql`AND NOT (policy.review->'scope' ? 'history')`}
       AND policy.generation_id IN (SELECT id FROM progressive_generations
         WHERE campaign_id=${campaignId}::uuid AND plan_revision_id=${planRevisionId}::uuid
           AND epoch_id=${epochId}::uuid AND status='active' AND NOT benchmark_only)
@@ -37,6 +38,7 @@ export function fastWakeOfferSql(solverId?: string) {
     AND policy.review#>>'{scope,epochId}'=generation.epoch_id::text
     AND policy.review#>>'{scope,campaignId}'=generation.campaign_id::text
     AND policy.review#>>'{scope,planRevisionId}'=generation.plan_revision_id::text
+    AND NOT (policy.review->'scope' ? 'history')
     AND policy.expires_at>clock_timestamp()
     ${solverId === undefined ? sql`` : solverId ? sql`AND policy.solver_id=${solverId}::uuid` : sql`AND false`}
     AND NOT EXISTS (SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=policy.review_sha256)
@@ -64,6 +66,8 @@ export function fastWakeBindingSql(
     JOIN progressive_cfd_attempts parent ON parent.token=permit.parent_token AND parent.unit_id=permit.unit_id
     JOIN progressive_cfd_execution_recipes original ON original.id=parent.execution_recipe_id
     WHERE spent.unit_id=${unit}.id AND spent.attempt_token=${token}
+      AND (NOT (policy.review->'scope' ? 'history') OR
+        (policy.review#>>'{scope,history}'='two-paid-hard-v1' AND ${paidWakeBindingSql()}))
       AND parent.outcome='failed' AND parent.finished_at IS NOT NULL AND original.recipe=${unit}.recipe
       AND ${work}.stage=2 AND ${unit}.work_id=${work}.id AND ${work}.generation_id=${generation}.id
       AND policy.generation_id=${generation}.id

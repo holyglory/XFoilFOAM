@@ -155,6 +155,7 @@ async function prepareMaterialSweep(
   db: DB, state: TargetedDiagnosticState, execution: Execution,
   classifications: Awaited<ReturnType<typeof readProgressiveRemoteSourceClassifications>>,
   terminal: ProgressiveRemoteReport, requireCompleteSweep: boolean,
+  pairedHistory = false,
 ) {
   const { envelope,job } = execution;
   const completeSweepRequired = requireCompleteSweep && envelope.scope.units.length>1 &&
@@ -195,7 +196,8 @@ async function prepareMaterialSweep(
     // its exact proof and recipe; a targeted hard failure is not promotion, and
     // neither a changed plan nor a consumed plan can authorize this recovery.
     const assigned = original.find(unit => unit.alpha===source.aoaDeg)!;
-    const plans = state.plans.filter(plan => plan.unit_id===assigned.unitId);
+    const plans = state.plans.filter(plan => plan.unit_id===assigned.unitId &&
+      (!pairedHistory || plan.parent_job_id===job.id));
     requireProof(plans.length<=1, "an original-sweep position has competing recovery plans");
     if (plans.length) {
       const plan = plans[0];
@@ -276,6 +278,7 @@ export async function prepareTargetedDiagnosticSources(
   jobId: string,
   attempts: DiagnosticRow[],
   checkPoint?: (point: Readonly<PolarPoint>, meshRecoveryVersion: unknown) => void,
+  sweep?: "paired-hard-history",
 ): Promise<TargetedDiagnosticSource[]> {
   const execution = diagnosticExecution(state,jobId);
   requireProof(execution.stop.proof.ownership_basis!=="never_started_cancellation_fence",
@@ -289,6 +292,15 @@ export async function prepareTargetedDiagnosticSources(
     requireProof(checked.contentSignature===last.content_signature, "the terminal signed bytes changed");
     finalReport(terminal,execution);
     const currentSources = terminal.result ? progressiveReportedPointSources(terminal.result) : [];
+    if (sweep==="paired-hard-history") {
+      // Both stock sweeps must be complete, including the sibling and every
+      // intermediate report. Only the later sweep owns the deferred plan.
+      requireProof(execution.envelope.scope.units.length===2 &&
+        execution.envelope.request.solver?.rans_failure_policy==="abort_for_precalc" &&
+        !state.claims.length && state.plans.every(plan=>plan.scope==="targeted" && plan.parent_job_id===state.simJobId),
+      "expected two original assignments without a promotion or a claimed recovery");
+      await prepareMaterialSweep(db,state,execution,classifications,terminal,true,true);
+    }
     // Preserve existing stage-two eligibility outside the promotion interval.
     // The new precise path and a material-specific interval exemption require
     // complete original coverage, rather than permission from an absent point.

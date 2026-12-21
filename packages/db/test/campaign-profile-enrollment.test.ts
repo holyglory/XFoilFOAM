@@ -12513,7 +12513,7 @@ describe("bounded progressive numerical recovery", () => {
   }
 
   async function withFastWakeFixture(verify: (envelope: ProgressiveRemoteExecutionEnvelope) => Promise<void>,
-    scenario: "single" | "competition" | "paused-pair" = "single") {
+    scenario: "single" | "competition" | "paused-pair" | "paid-history" = "single") {
     const [profile] = await db.select({ implementation: solverProfiles.solverImplementationId })
       .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
     const finite = points.map((point,index) => ({ ...point,
@@ -12524,10 +12524,10 @@ describe("bounded progressive numerical recovery", () => {
         .where(eq(solverProfiles.id,numerics.solverProfileId));
       // Keep the historical -4/9 anchors outside the sweep-abort interval.
       // The paused polar still has 24 additional requested angles.
-      const grid = scenario==="paused-pair"
+      const grid = scenario==="paused-pair" || scenario==="paid-history"
         ? { grid: Array.from({ length:26 },(_,i) => i<13 ? i-16 : i-4), extraSpeeds:[] }
         : scenario==="competition" ? { grid:[-4,9,13], extraSpeeds:[47.19733] } : undefined;
-      const speed = scenario==="paused-pair" ? 32.19734 : scenario==="competition" ? 32.19732 : 32.19731;
+      const speed = scenario==="paid-history" ? 30 : scenario==="paused-pair" ? 32.19734 : scenario==="competition" ? 32.19732 : 32.19731;
       await withFreshDiagnosticExecution(speed,[-4,9],async (envelope,fixture) => {
         // The historical fixture materializes scope directly. Process its
         // outstanding request through the service before adopting FAST passes.
@@ -12592,6 +12592,11 @@ describe("bounded progressive numerical recovery", () => {
 
   it("terminal evidence inventory preserves exact ownership across 7 tail and 3 wake pilots, 8 sharp V2 and 96 finite V4 nominations",
     () => withRhoPilotFixture("mixed predecessor rho cohort"),240_000);
+
+  it("progressive remote dispatch pins one exact request under subsonic through precise priority for bounded completion retry eligibility after two paid FAST failures", async () => {
+    const { verifyPaidHistoryWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFastWakeFixture(envelope=>verifyPaidHistoryWakePilot(db,envelope,retainStorageRecoveryArchive),"paid-history");
+  },240_000);
 
   it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
     const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");

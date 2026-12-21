@@ -85,11 +85,10 @@ export function fastPassFrontierSql(epochId: string): SQL {
   )`;
 }
 
-// The final binding excludes recovery claims. A recovery plan would always
-// create one, so exclude it before spending an attempt. The only remaining
-// local-step override leaves solver family and time coordinate unchanged.
-function steadyFastRecipeSql(): SQL {
-  return sql`(NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans recovery WHERE recovery.unit_id = unit.id)
+// A recovery plan would normally create a recovery claim. The only exception
+// is an explicitly deferred, unclaimed targeted plan in the paid wake pilot.
+function steadyFastRecipeSql(deferred?: SQL): SQL {
+  return sql`((NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans recovery WHERE recovery.unit_id = unit.id) ${deferred ? sql`OR ${deferred}` : sql``})
     AND CASE unit.recipe #>> '{selection,solver}'
       WHEN 'simpleFoam' THEN NOT (unit.recipe ? 'timeCoordinate')
       WHEN 'rhoSimpleFoam' THEN NOT (unit.recipe ? 'timeCoordinate')
@@ -100,7 +99,7 @@ function steadyFastRecipeSql(): SQL {
 /** The page is an allow-list for new claims only. Attempts, ownership,
  * deadlines and execution stops remain independently guarded by the caller.
  * Requires fast_pass_frontier and the generation, work and unit aliases. */
-export function fastPassAllowsUnitSql(lockPage = false): SQL {
+export function fastPassAllowsUnitSql(lockPage = false, deferred?: SQL): SQL {
   return sql`(CASE WHEN NOT ${progressiveFastPassPolicySql()} THEN true
     WHEN work.stage = 3 THEN EXISTS (SELECT FROM fast_pass_frontier pass
       JOIN polar_analysis_targets actual ON actual.id = work.target_id
@@ -117,7 +116,7 @@ export function fastPassAllowsUnitSql(lockPage = false): SQL {
         AND actual.mach >= 0 AND page.high = (actual.mach >= 1)
         AND ${readyPageSql()} AND unit.id = ANY(page.ready_ids)
         ${lockPage ? sql`FOR UPDATE OF page SKIP LOCKED` : sql``}
-    ) AND NOT ${progressiveCfdBudgetExtensionPendingSql(sql`unit`)} AND ${steadyFastRecipeSql()}
+    ) AND NOT ${progressiveCfdBudgetExtensionPendingSql(sql`unit`)} AND ${steadyFastRecipeSql(deferred)}
     ELSE false END)`;
 }
 

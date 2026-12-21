@@ -1,3 +1,5 @@
+import { paidWakeSpentSql } from "./progressive-fast-wake-history";
+import { fastWakeBindingSql } from "./progressive-fast-wake";
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, rhoCohortBindingSql } from "./progressive-fast-rho-tail";
 import { rhoRolloutBindingSql, rhoRolloutRuntimeSql } from "./progressive-fast-rho-rollout-binding";
@@ -922,6 +924,9 @@ export async function settleProgressiveCfdExecution(
           OR ${rhoCohortBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
             sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`,
             compact ? "rho_tail_v2" : "rho_tail")}) END AS cohort_valid,
+        ${paidWakeSpentSql(sql`unit.id`,sql`attempt.token`)} AS paid_wake,
+        ${wake ? fastWakeBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
+          sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`) : sql`false`} AS bound_wake,
         EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS wake_claim,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
@@ -998,7 +1003,11 @@ export async function settleProgressiveCfdExecution(
         continue;
       // An execution marker and the spent V5 token must agree. Neither a
       // missing marker nor a failed proof can give this unit another try.
-      const singleUse = compact || unit.compact_claim === true;
+      const paidWake = unit.paid_wake===true;
+      const singleUse = compact || unit.compact_claim === true || paidWake;
+      if (paidWake && (units.length!==1 || !unit.bound_wake || unit.attempts!==3 || unit.recorded_attempts!==3 ||
+          !unit.latest_attempt || unit.numerical_recovery || unit.rho_claim || unit.gas_claim))
+        throw Error("Paid-history wake has inconsistent attempt or recovery ownership");
       const exactCompact = compact && unit.compact_claim === true && unit.cohort_valid === true &&
         units.length === 1 && unit.attempts === 1 && unit.recorded_attempts === 1 && unit.count === 1;
       const neverStarted =
@@ -1092,7 +1101,8 @@ export async function settleProgressiveCfdExecution(
           ? (singleUse ? exactCompact : job.rho_tail === 1) && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
             unit.rho_claim === true && unit.cohort_valid === true && unit.stage === 2 && unit.accepted === true
           : wake || unit.wake_claim
-          ? job.mesher === FAST_WAKE_MESHER_V1 && unit.wake_claim === true && unit.stage === 2 && unit.accepted === true
+          ? job.mesher === FAST_WAKE_MESHER_V1 && unit.wake_claim === true && unit.stage === 2 && unit.accepted === true &&
+            (!paidWake || (unit.count===1 && unit.outcome==="running" && !neverStarted && Number(unit.attempt_active_seconds)>0))
           : unit.accepted === true || (unit.stage === 2 && unit.informative === true));
       // A fit cannot credit a failed, single-use V5 result. Leave the fit
       // queued independently when closing this exact stopped attempt.
@@ -1100,7 +1110,7 @@ export async function settleProgressiveCfdExecution(
         !unit.gas_claim && !unit.wake_claim && unit.outcome === "running" && job.ingestedAt != null &&
         sources.length === 1 && sources[0].failed_compact === true;
       if (
-        (!complete || recoverableStoredEvidence) && !failedCompact &&
+        (!complete || recoverableStoredEvidence) && !failedCompact && !paidWake &&
         unit.numerical_recovery !== true &&
         unit.stage === 2 &&
         Number(unit.count) > 0 &&
@@ -1168,6 +1178,8 @@ export async function settleProgressiveCfdExecution(
         ? null
         : unit.ambiguous === true && !retry
           ? "ambiguous-rans-force-generation"
+        : paidWake
+          ? "single-use paid-history FAST wake closed without an accepted hold"
         : singleUse
           ? "single-use compact FAST attempt closed without an accepted hold"
         : budgetExtensionRetry
