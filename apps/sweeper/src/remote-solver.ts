@@ -84,6 +84,7 @@ import {
   archiveAdmissionRetry,
   checkArchiveAdmission,
   claimProgressiveWorkerArchive,
+  classifyArchiveSourceFailure,
   progressiveArchiveClaimReadTimeout,
   renewProgressiveWorkerArchiveClaim,
   settleProgressiveWorkerArchiveClaim,
@@ -3344,15 +3345,16 @@ function localMultipartSourcePath(storageKey: string): string {
 
 async function preflightMultipartUploads(
   uploads: StreamUpload[],
+  signal?: AbortSignal,
 ): Promise<void> {
   for (const upload of uploads) {
     const sourcePath = localMultipartSourcePath(upload.storageKey);
     let source;
     try {
       source = await stat(sourcePath);
-    } catch {
+    } catch (cause) {
       throw new RemoteMultipartSourceError(
-        `remote multipart source is unavailable: ${upload.storageKey}`,
+        `remote multipart source is unavailable: ${upload.storageKey}`, { cause },
       );
     }
     if (!source.isFile() || source.size !== upload.byteSize) {
@@ -3363,7 +3365,7 @@ async function preflightMultipartUploads(
       );
     }
     const hash = createHash("sha256");
-    const checksumInput = ownReadable(createReadStream(sourcePath));
+    const checksumInput = ownReadable(createReadStream(sourcePath, { signal }));
     try {
       for await (const chunk of checksumInput.stream) hash.update(chunk);
     } finally {
@@ -3385,9 +3387,9 @@ async function preflightRequiredEvidenceSource(
   let source;
   try {
     source = await stat(sourcePath);
-  } catch {
+  } catch (cause) {
     throw new RemoteRequiredEvidenceSourceError(
-      `required remote evidence source is unavailable: ${upload.storageKey}`,
+      `required remote evidence source is unavailable: ${upload.storageKey}`, { cause },
     );
   }
   if (!source.isFile() || source.size !== upload.byteSize) {
@@ -5135,30 +5137,27 @@ export async function processRestartableRemotePrecalcCheckpoint(
   return false;
 }
 
-export function deliverNextProgressiveWorkerArchive(
+export async function deliverNextProgressiveWorkerArchive(
   db: DB,
   engine: EngineClient,
   options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
-  return withWorkerReportDeliveryReads(db, () => deliverProgressiveWorkerArchive(db, engine, options.signal), {
-    ...options,
-    observe: measureRemoteReconciliationStep,
-  });
-}
-
-async function deliverProgressiveWorkerArchive(
-  db: DB,
-  engine: EngineClient,
-  signal?: AbortSignal,
-): Promise<boolean> {
+  const { signal } = options;
   signal?.throwIfAborted();
   const claim = await claimProgressiveWorkerArchive(db);
   if (!claim) return false;
-  const timeoutMs = progressiveArchiveClaimReadTimeout(claim);
-  const deliver = () => deliverClaimedProgressiveWorkerArchive(db, engine, signal, claim);
-  return timeoutMs === undefined
-    ? deliver()
-    : withProgressiveReportReadTimeout(timeoutMs, deliver);
+  try {
+    return await withWorkerReportDeliveryReads(db, () => {
+      const timeoutMs = progressiveArchiveClaimReadTimeout(claim);
+      const deliver = () => deliverClaimedProgressiveWorkerArchive(db, engine, signal, claim);
+      return timeoutMs === undefined ? deliver() : withProgressiveReportReadTimeout(timeoutMs, deliver);
+    }, { signal, observe: measureRemoteReconciliationStep });
+  } catch (error) {
+    // Join the transfer, renewals and supervised readers before releasing only
+    // this token. Even a stop during acquisition may have committed the claim.
+    await settleProgressiveWorkerArchiveClaim(db, claim, error ?? new Error("Progressive archive delivery interrupted"));
+    return false;
+  }
 }
 
 async function deliverClaimedProgressiveWorkerArchive(
@@ -5280,7 +5279,16 @@ async function deliverClaimedProgressiveWorkerArchive(
         byteSize: manifest.byteSize,
       },
     ];
-    await preflightMultipartUploads(uploads);
+    const sourceFailure = async (error: unknown): Promise<never> => {
+      signal?.throwIfAborted();
+      if (!(error instanceof RemoteMultipartSourceError) ||
+          job?.status !== "cancelled" || job.engineState !== "cancelled") throw error;
+      throw await classifyArchiveSourceFailure(
+        error, MEDIA_DIR, brokerRequest, metadata.evidenceBase, manifest.storageKey, bundle.storageKey,
+      );
+    };
+    signal?.throwIfAborted();
+    await preflightMultipartUploads(uploads, signal).catch(sourceFailure);
     signal?.throwIfAborted();
     transferLease = await startRemotePromiseTransferLease(
       db,
@@ -5329,7 +5337,7 @@ async function deliverClaimedProgressiveWorkerArchive(
         throw new Error(
           "Progressive archive broker omitted its exact upload capability",
         );
-      await preflightRequiredEvidenceSource(bundle);
+      await preflightRequiredEvidenceSource(bundle).catch(sourceFailure);
       const generation = await uploadBrokeredEvidenceFile(
         broker.uploadUrl,
         { bucket: broker.bucket, objectKey: String(broker.objectKey) },
@@ -5484,9 +5492,6 @@ async function deliverClaimedProgressiveWorkerArchive(
       remote,
     }, { signal: transferSignal, claim });
     return true;
-  } catch (error) {
-    await settleProgressiveWorkerArchiveClaim(db, claim, error);
-    return false;
   } finally {
     await transferLease?.stop();
   }

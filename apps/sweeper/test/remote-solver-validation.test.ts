@@ -1,7 +1,7 @@
 import "./enabled-engine-pool-fixture";
 
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -74,6 +74,8 @@ const {
 const { registerEvidenceArtifacts } = await import("../src/ingest");
 const { deliverNextProgressiveWorkerEvidence } =
   await import("../src/progressive-worker-evidence-delivery");
+const { claimProgressiveWorkerArchive, nextProgressiveArchiveWakeAt, settleProgressiveWorkerArchiveClaim } =
+  await import("../src/progressive-worker-archive-delivery");
 const { backfillLegacyBrokeredEvidence } =
   await import("../src/legacy-brokered-evidence-backfill");
 const { resetEngineBackoffForTests } = await import("../src/engine-backoff");
@@ -7073,7 +7075,10 @@ describe("remote solver push validation regressions", () => {
   });
 
   // These names retain the existing registered ownership check's selector.
-  it("rejects foreign progressive promise reuse while delivering a deferred point and its later rejected sibling", async () => {
+  it.each([
+    ["delivering a deferred point and its later rejected sibling", false],
+    ["deferring an absent cancelled storage-only directory until restoration", true],
+  ] as const)("rejects foreign progressive promise reuse while %s", async (_scenario, missingSource) => {
     const aoas = [-4, 0];
     const job = await seedDoneRemoteJob("progressive-deferred", aoas);
     const promiseId = (job.requestPayload as { syncPromiseId: string })
@@ -7182,6 +7187,18 @@ describe("remote solver push validation regressions", () => {
             .where(
               eq(solverEvidenceArtifacts.resultAttemptId, attempts[index].id),
             );
+          // Bind the production paths into the report before sealing it.
+          if (missingSource) for (const artifact of artifacts) {
+            if (artifact.kind !== "manifest" && artifact.kind !== "engine_bundle") continue;
+            const name = artifact.kind === "manifest" ? "evidence_manifest.json" : "engine_evidence.tar.zst";
+            const key = `jobs/${job.id}/cases/${row.engineCaseSlug}/a0/evidence/${name}`;
+            mkdirSync(dirname(join(MEDIA_DIR, key)), { recursive: true });
+            renameSync(join(MEDIA_DIR, artifact.storageKey), join(MEDIA_DIR, key));
+            artifact.storageKey = key;
+            artifact.metadata = { ...artifact.metadata as object, evidenceBase: "a0/evidence" };
+            await db.update(solverEvidenceArtifacts).set({ storageKey: key, metadata: artifact.metadata })
+              .where(eq(solverEvidenceArtifacts.id, artifact.id));
+          }
           return {
             aoa_deg: row.aoaDeg,
             case_slug: row.engineCaseSlug!,
@@ -7337,7 +7354,7 @@ describe("remote solver push validation regressions", () => {
                     remoteResultId: point.remoteResultId,
                     remoteResultAttemptId: point.remoteResultAttemptId,
                     ...canonical,
-                    storageOnly: false,
+                    storageOnly: missingSource && point.remoteResultAttemptId === attempts[1].id,
                     receivedAt: new Date().toISOString(),
                   },
                 ],
@@ -7435,6 +7452,97 @@ describe("remote solver push validation regressions", () => {
       expect(
         (await readPromise(promiseId)).points.map((point) => point.status),
       ).toEqual(["active", "active"]);
+      if (missingSource) {
+        const sibling = await claimProgressiveWorkerArchive(db);
+        expect(sibling?.resultAttemptId).toBe(attempts[0].id);
+        await stage(1);
+        expect(await deliverNextProgressiveWorkerEvidence(db)).toBe(true);
+        const transportCount = fetchMock.mock.calls.length;
+        const read = async (index: number) => {
+          const [row] = await db.execute(dsql`SELECT claim_token,claim_expires_at,attempt_count,last_error,
+              retry_after,extract(epoch FROM retry_after - updated_at)::float8 AS delay_seconds
+            FROM progressive_worker_archive_deliveries d JOIN progressive_worker_hub_receipts h
+              USING(sim_job_id,point_content_signature)
+            WHERE d.sim_job_id=${job.id}::uuid AND h.result_attempt_id=${attempts[index].id}::uuid`);
+          return row;
+        };
+        const due = (index: number) => db.execute(dsql`UPDATE progressive_worker_archive_deliveries d
+          SET retry_after=clock_timestamp()-interval '1 second'
+          FROM progressive_worker_hub_receipts h WHERE d.sim_job_id=${job.id}::uuid
+            AND d.sim_job_id=h.sim_job_id AND d.point_content_signature=h.point_content_signature
+            AND h.result_attempt_id=${attempts[index].id}::uuid AND d.claim_token IS NULL`);
+        // Deliver SIGTERM at the exact transaction boundary, after claim commit.
+        const stop = new AbortController();
+        const stopping = new Proxy(db, {
+          get(target, key, receiver) {
+            if (key !== "transaction") return Reflect.get(target, key, receiver);
+            return async (...args: Parameters<DB["transaction"]>) => {
+              const result = await target.transaction(...args);
+              stop.abort(new Error("worker stopping after claim commit"));
+              return result;
+            };
+          },
+        });
+        expect(await deliverNextProgressiveWorkerArchive(stopping, {} as EngineClient, { signal: stop.signal })).toBe(false);
+        expect(await read(1)).toMatchObject({
+          claim_token: null, claim_expires_at: null, attempt_count: 1, last_error: "worker stopping after claim commit",
+        });
+        const miss = async (index: number, seconds?: number) => {
+          await due(index);
+          expect(await deliverNextProgressiveWorkerArchive(db, {} as EngineClient)).toBe(false);
+          const row = await read(index);
+          expect(row).toMatchObject({ claim_token: null, claim_expires_at: null });
+          expect(row.last_error).toContain(`remote multipart source is unavailable: jobs/${job.id}/`);
+          if (seconds) {
+            expect(row.last_error).toContain("cancelled-storage ENOENT");
+            expect(row.delay_seconds).toBeCloseTo(seconds, 1);
+          } else {
+            expect(row.last_error).not.toContain("cancelled-storage");
+            expect(Number(row.delay_seconds)).toBeLessThanOrEqual(60);
+          }
+          expect(await claimProgressiveWorkerArchive(db)).toBeNull();
+          expect(fetchMock).toHaveBeenCalledTimes(transportCount);
+        };
+        const jobsDir = join(MEDIA_DIR, "jobs");
+        const jobDir = join(jobsDir, job.id);
+        const absent = async (path: string, run: () => Promise<void>) => {
+          renameSync(path, path + ".held");
+          try { await run(); } finally { renameSync(path + ".held", path); }
+        };
+        await absent(jobDir, () => miss(1)); // Still running.
+        await db.update(simJobs).set({ status: "cancelled", engineState: "cancelled", ingestedAt: new Date() })
+          .where(eq(simJobs.id, job.id));
+        await absent(jobsDir, () => miss(1)); // Volume unavailable.
+        await absent(jobDir, async () => {
+          symlinkSync(jobDir + ".dangling", jobDir);
+          try { await miss(1); } finally { unlinkSync(jobDir); }
+          await miss(1, 300);
+        });
+        await absent(join(jobDir, "cases"), () => miss(1)); // A missing file breaks the streak.
+        await absent(jobDir, async () => {
+          for (const seconds of [300, 3600, 21600, 86400, 86400]) await miss(1, seconds);
+          expect(await read(0)).toMatchObject({ claim_token: sibling!.token, attempt_count: 0 });
+          await settleProgressiveWorkerArchiveClaim(db, sibling!, new Error("sibling stopped"));
+          await miss(0); // Same cancelled directory, ordinary receipt.
+        });
+        expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_archive_receipts
+          WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+        archiveReply = "valid";
+        await due(0);
+        expect(await deliverNextProgressiveWorkerArchive(db, {} as EngineClient)).toBe(true);
+        const deferred = await read(1);
+        expect(deferred.delay_seconds).toBeCloseTo(86400, 1);
+        expect(await nextProgressiveArchiveWakeAt(db)).toEqual(new Date(deferred.retry_after as string));
+        expect(await deliverNextProgressiveWorkerArchive(db, {} as EngineClient)).toBe(false);
+        await due(1);
+        expect(await deliverNextProgressiveWorkerArchive(db, {} as EngineClient)).toBe(true);
+        expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_archive_receipts
+          WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(2);
+        expect(await db.execute(dsql`SELECT 1 FROM progressive_worker_archive_deliveries
+          WHERE sim_job_id=${job.id}::uuid`)).toHaveLength(0);
+        expect(await nextProgressiveArchiveWakeAt(db)).toBeNull();
+        return;
+      }
       // Only a consistent admission refusal may override ordinary delivery backoff.
       for (const malformed of [true, false]) {
         await db.execute(dsql`UPDATE progressive_worker_archive_deliveries SET retry_after=clock_timestamp()-interval '1 second'

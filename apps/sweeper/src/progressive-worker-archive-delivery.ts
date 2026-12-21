@@ -1,7 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, realpath, statfs } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { isNativeError } from "node:util/types";
 import { setTimeout as delay } from "node:timers/promises";
 import { registeredArchiveAdmissionDelay } from "@aerodb/core/registered-archive-read";
-import type { DB } from "@aerodb/db";
+import type { DB, ProgressiveEvidenceCustodyReceipt } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 import {
   ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT,
@@ -223,6 +227,64 @@ export async function renewProgressiveWorkerArchiveClaim(
     throw new Error("Progressive archive delivery lost its source claim");
 }
 
+type ArchiveSource = ProgressiveEvidenceCustodyReceipt["source"];
+const missingRetrySeconds = [300, 3600, 21600, 86400];
+
+class MissingArchiveDirectory extends Error {
+  constructor(readonly source: ArchiveSource, readonly identity: string, failure: Error) {
+    super(failure.message, { cause: failure });
+  }
+}
+
+function exactMissing(error: unknown, syscall: string, path: string) {
+  if (!isNativeError(error)) return false;
+  const failure = error as NodeJS.ErrnoException;
+  return failure.code === "ENOENT" && failure.syscall === syscall && failure.path === path;
+}
+
+/** Only an owned, absent directory on a readable, stable jobs volume qualifies.
+ * Missing members, dangling links and inaccessible mounts keep normal retries. */
+export async function classifyArchiveSourceFailure(
+  failure: Error, mediaRoot: string,
+  source: ArchiveSource & Pick<ProgressiveEvidenceCustodyReceipt["remote"],
+    "manifestSha256" | "manifestByteSize" | "storedSha256" | "storedByteSize">,
+  evidenceBase: unknown, manifestKey: string, bundleKey: string,
+): Promise<Error> {
+  const { engineJobId, engineCaseSlug } = source;
+  if (!isAbsolute(mediaRoot) || !/^[a-f0-9-]{36}$/.test(engineJobId) ||
+      !engineCaseSlug || !/^[\w-]+$/.test(engineCaseSlug) ||
+      typeof evidenceBase !== "string" || !/^(?:a\d+\/)?evidence$/.test(evidenceBase)) return failure;
+  const prefix = `jobs/${engineJobId}/cases/${engineCaseSlug}/${evidenceBase}/`;
+  if (manifestKey !== prefix + "evidence_manifest.json" || bundleKey !== prefix + "engine_evidence.tar.zst" ||
+      ![manifestKey, bundleKey].some(key => exactMissing(failure.cause, "stat", resolve(mediaRoot, key))))
+    return failure;
+  const jobs = resolve(mediaRoot, "jobs");
+  try {
+    if (await realpath(jobs) !== jobs) return failure;
+    const directory = await open(jobs, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const before = await directory.stat({ bigint: true });
+      const job = join(jobs, engineJobId);
+      try {
+        await lstat(job);
+        return failure;
+      } catch (error) {
+        if (!exactMissing(error, "lstat", job)) return failure;
+      }
+      const volume = await statfs(jobs);
+      const after = await lstat(jobs, { bigint: true });
+      if (!after.isDirectory() || after.dev !== before.dev || after.ino !== before.ino ||
+          volume.blocks <= 0 || volume.bsize <= 0) return failure;
+      const identity = createHash("sha256").update(JSON.stringify([source, manifestKey, bundleKey])).digest("hex");
+      return new MissingArchiveDirectory(source, identity, failure);
+    } finally {
+      await directory.close();
+    }
+  } catch {
+    return failure;
+  }
+}
+
 export async function settleProgressiveWorkerArchiveClaim(
   db: DB,
   claim: ProgressiveArchiveClaim,
@@ -245,16 +307,47 @@ export async function settleProgressiveWorkerArchiveClaim(
   const timeoutRetry = error instanceof Error &&
     error.message === ARCHIVED_PROGRESSIVE_REPORT_READ_TIMEOUT &&
     progressiveReportReadTimeoutRetryEligible(claim.attemptCount, claim.lastError);
-  const retrySeconds = error instanceof ArchiveStepBusy
+  let retrySeconds = error instanceof ArchiveStepBusy
     ? sql`${(error.retryAfterMs + Math.floor(Math.random() * 500)) / 1000}::double precision`
     : timeoutRetry
       ? sql`300::double precision`
     : sql`least(60, power(2, least(attempt_count + 1, 6)))::double precision`;
+  let diagnostic = sql`${String(error instanceof Error ? error.message : error).slice(0, 700)}`;
+  let scope = sql``;
+  if (error instanceof MissingArchiveDirectory) {
+    // The total attempt count can include years of unrelated failures. Escalate
+    // only consecutive verified misses of the very same source across restarts.
+    const marker = (seconds: number) =>
+      `[cancelled-storage ENOENT v1 ${error.identity} ${seconds}s] ${error.message}`.slice(0, 700);
+    const previous = missingRetrySeconds.findIndex(seconds => claim.lastError === marker(seconds));
+    const seconds = missingRetrySeconds[Math.min(previous + 1, missingRetrySeconds.length - 1)]!;
+    const source = error.source;
+    const receipt = {
+      version: 1, kind: "retained-progressive-attempt", storageOnly: true,
+      executionId: source.engineJobId, remoteResultId: source.remoteResultId,
+      remoteResultAttemptId: source.remoteResultAttemptId, sequence: source.progressiveEvidence.sequence,
+      pointContentSignature: source.progressiveEvidence.pointContentSignature,
+    };
+    scope = sql`FROM (SELECT EXISTS (
+      SELECT FROM progressive_worker_hub_receipts retained
+      JOIN sim_jobs job ON job.id = retained.sim_job_id
+      WHERE job.id = ${claim.executionId}::uuid AND job.engine_job_id = job.id::text
+        AND job.status = 'cancelled' AND job.engine_state = 'cancelled'
+        AND job.request_payload->>'syncPromiseId' = ${source.promiseId}
+        AND retained.point_content_signature = ${claim.pointContentSignature}
+        AND retained.result_attempt_id = ${claim.resultAttemptId}::uuid
+        AND retained.sequence = ${source.progressiveEvidence.sequence}
+        AND retained.receipt @> ${JSON.stringify(receipt)}::jsonb
+    ) AS eligible) missing`;
+    retrySeconds = sql`CASE WHEN missing.eligible THEN ${seconds}::double precision ELSE ${retrySeconds} END`;
+    diagnostic = sql`CASE WHEN missing.eligible THEN ${marker(seconds)} ELSE ${diagnostic} END`;
+  }
   await db.execute(sql`
     UPDATE progressive_worker_archive_deliveries delivery SET claim_token = NULL, claim_expires_at = NULL,
       attempt_count = attempt_count + 1,
       retry_after = clock_timestamp() + make_interval(secs => ${retrySeconds}),
-      last_error = ${String(error instanceof Error ? error.message : error).slice(0, 700)}, updated_at = clock_timestamp()
+      last_error = ${diagnostic}, updated_at = clock_timestamp()
+    ${scope}
     WHERE delivery.sim_job_id = ${claim.executionId}::uuid AND delivery.point_content_signature = ${claim.pointContentSignature}
       AND delivery.claim_token = ${claim.token}::uuid
       AND NOT EXISTS (SELECT 1 FROM progressive_worker_archive_receipts custody WHERE custody.sim_job_id = delivery.sim_job_id
