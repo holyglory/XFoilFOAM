@@ -98,6 +98,10 @@ export function progressiveWorkerCapabilityMetadata(
     progressiveExecution = { ...progressiveExecution };
     delete progressiveExecution.fastGasSelectorVersion;
   }
+  if (progressiveExecution?.fastGasProjectionVersion &&
+      !progressiveExecution.fastRhoTailVersion && !progressiveExecution.fastGasSelectorVersion) {
+    delete progressiveExecution.fastGasProjectionVersion;
+  }
   return {
     progressiveExecution,
     progressiveExecutionObservedAt: fresh ? observation.sampledAt : null,
@@ -172,11 +176,13 @@ export async function refreshProgressiveWorkerCapabilities(
           solverBudgetVersion: 2,
           ...(fastRhoTailGatewayReady(health, inventory) ? {
             fastRhoTailGatewayVersion: 1,
-            ...(rhoProbe && fastRhoTailWorkersReady(rhoWorkers) ? { fastRhoTailVersion: 1 } : {}),
+            ...(rhoProbe && fastRhoTailWorkersReady(rhoWorkers)
+              ? { fastRhoTailVersion: 1, fastGasProjectionVersion: 1 } : {}),
           } : {}),
           ...(fastGasSelectorGatewayReady(health, inventory) ? {
             fastGasSelectorGatewayVersion: 1,
-            ...(gasProbe && fastGasSelectorWorkersReady(gasWorkers) ? { fastGasSelectorVersion: 1 } : {}),
+            ...(gasProbe && fastGasSelectorWorkersReady(gasWorkers)
+              ? { fastGasSelectorVersion: 1, fastGasProjectionVersion: 1 } : {}),
           } : {}),
           ...(fastWakeGatewayReady(health, inventory) ? {
             fastWakeGatewayVersion: 1,
@@ -219,6 +225,7 @@ export async function refreshProgressiveWorkerCapabilities(
       const retained = { ...previous.capabilities };
       delete retained.fastRhoTailVersion;
       delete retained.fastGasSelectorVersion;
+      delete retained.fastGasProjectionVersion;
       delete retained.fastWakeVersion;
       observations.set(db, { ...previous, capabilities: retained, attemptedAt: checkedAt });
     }

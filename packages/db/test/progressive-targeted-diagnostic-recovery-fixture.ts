@@ -341,6 +341,23 @@ function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock
     JSON.stringify({ [selected ? "fast_gas_selector" : "fast_rho_tail"]: { version: 1, maximum_iterations: end } })));
   const selection = selected && file("openfoam/fast_gas_selector/selection.json","quality_evidence",
     JSON.stringify({ version:1, selected }));
+  if (rho) {
+    const root = `openfoam/pressure_initialization/${slug}/attempt-${"1".repeat(32)}/`;
+    for (const [field, bytes] of Object.entries({
+      "U.freestream":"internalField uniform (166 0 0);",
+      "U.potential":"internalField nonuniform List<vector> 2 ((166 0 0) (305 0 0));",
+      "U.applied":"internalField nonuniform List<vector> 2 ((166 0 0) (305 0 0));",
+      "original/0/T":"internalField uniform 288.15;", "original/0/p":"internalField uniform 101325;",
+      "original/constant/thermophysicalProperties":"thermo janaf;",
+    })) files.push(file(root + field,"dictionary",bytes));
+    files.push(file(root + "log.potentialFoam","log","Calculating potential flow\nEnd\n"));
+    files.push(file(root + "pressure-initialization.json","quality_evidence",JSON.stringify({ version:3,applied:true })));
+    if (selected !== "segmented")
+      files.push(file(root + (selected ? "stock-subsonic-v1.json" : "rho-tail-subsonic-v1.json"),"quality_evidence",
+        JSON.stringify({ version:1,guard:"conserved_total_enthalpy_subsonic_v1",gate:{subsonic:true} })));
+    else files.push(file("openfoam/fast_gas_selector/stock/pressure-initialization.json","quality_evidence",
+      JSON.stringify({ version:3,applied:false,fallback_reason:"exceeds_available_stagnation_enthalpy" })));
+  }
   if (selection) files.push(selection);
   const manifest = Buffer.from(JSON.stringify({ files }));
   const evidenceBase = "a0/evidence";
@@ -365,6 +382,8 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   const gas = envelope.request.solver?.fast_gas_selector_version === 1;
   const rho = gas || envelope.request.solver?.fast_rho_tail_version === 1;
   const selected = scenario === "accepted-stock" ? "stock" : "segmented";
+  const projectionDecision = !gas ? "/rho-tail-subsonic-v1.json" : selected === "stock"
+    ? "/stock-subsonic-v1.json" : "/fast_gas_selector/stock/pressure-initialization.json";
   const guard = gas ? "fast_gas_selector_hold_guard" : rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
   const guardError = gas ? /FAST gas selector hold guard/ : rho ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
   const end = rho ? 2300 : 1000;
@@ -424,6 +443,19 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     const [source] = progressiveReportedPointSources(refused.result!);
     expect(() => progressiveRemotePointProjection({ ...source, report: refused!, envelope })).toThrow(guardError);
     const proof = point[guard]!;
+    if (rho) {
+      for (const suffix of [projectionDecision,"/log.potentialFoam","/U.applied","/U.potential","/U.freestream","/original/0/T"]) {
+        const missing = structuredClone(report);
+        const pruned = fixture.artifacts.filter(a => !a.path.endsWith(suffix));
+        expect(pruned).toHaveLength(fixture.artifacts.length - 1);
+        for (const item of [...missing.result!.polars[0].points,...missing.result!.polars[0].attempts!])
+          item.evidence_artifacts = pruned;
+        await expect(reportProtocol.validateStoredProgressiveReport(missing,envelope)).rejects.toThrow(guardError);
+        expect(() => reportProtocol.validateHistoricalProgressiveReport(missing,envelope)).toThrow(guardError);
+        const [incomplete] = progressiveReportedPointSources(missing.result!);
+        expect(() => progressiveRemotePointProjection({ ...incomplete, report:missing, envelope })).toThrow(guardError);
+      }
+    }
     const invalid = [
       ...(gas ? [{ selected:"fallback" }, { selected:null }, { selection_sha256:"b".repeat(64) },
         { selection_sha256:fixture.selection!.sha256.toUpperCase() }] : []),
@@ -443,7 +475,12 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       { evidence_artifacts: fixture.artifacts.slice(1) }, { evidence_artifacts: fixture.artifacts.slice(0, -1) },
       ...(rho ? [{ solver_active_seconds: 900 }, { solver_budget: null },
         { evidence_artifacts: fixture.artifacts.filter(a => a.role !== "force_coefficients") }] : []),
-      ...(gas ? [
+      ...(rho ? [
+        { evidence_artifacts:fixture.artifacts.map(a => a.path.endsWith("/U.applied")
+          ? {...a,path:a.path.replace("attempt-1","attempt-2")} : a) },
+        { evidence_artifacts:fixture.artifacts.map(a => a.path.endsWith(projectionDecision)
+          ? {...a,path:a.path.replace(projectionDecision,gas ? "/rho-tail-subsonic-v1.json" : "/stock-subsonic-v1.json")} : a) },
+        { evidence_artifacts:[...fixture.artifacts,fixture.artifacts.find(a=>a.path.endsWith("/U.potential"))] },
         { evidence_artifacts:fixture.artifacts.filter(a=>a.role!=="dictionary") },
         { evidence_artifacts:[...fixture.artifacts,fixture.artifacts.at(-1)] },
         { evidence_artifacts:fixture.artifacts.map(a=>a.role==="quality_evidence" ? {...a,kind:"dictionary"} : a) },
@@ -572,6 +609,15 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'k_bound_iterations'],'1')`)).toBe(false);
   if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,
     ARRAY[${guard}::text,'pressure_limited_iterations'],'1')`)).toBe(false);
+  if (rho) {
+    for (const suffix of ["/U.potential","/U.applied","/original/0/T","/log.potentialFoam",projectionDecision]) {
+      const index = fixture.artifacts.findIndex(a => a.path.endsWith(suffix));
+      expect(index).toBeGreaterThan(0);
+      expect(await credit(sql`r.evidence_payload #- ARRAY['evidence_artifacts',${String(index)}::text]`)).toBe(false);
+      expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],
+        to_jsonb(repeat('2',64)))`)).toBe(false);
+    }
+  }
   if (gas) {
     expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selected}',to_jsonb('other'::text))`))
       .toBe(false);
@@ -625,13 +671,13 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string, f
   const {sendRemoteSolverFleetHeartbeat} = await import("../../../apps/sweeper/src/remote-solver");
   const {health,inventory,workers} = wakeFixture();
   const selector = family==="gas";
-  const gateway = selector ? {fast_gas_selector_version:1} : {fast_rho_tail_version:1};
+  const gateway = {fast_gas_projection_version:1, ...(selector ? {fast_gas_selector_version:1} : {fast_rho_tail_version:1})};
   const engine = {
     healthDetails: async () => ({...health,urans_recovery_version:14,...gateway}),
     capabilities: async () => ({...inventory,...gateway}),
     fastWakeWorkers: async () => workers,
-    fastRhoTailWorkers: async () => ({...workers,fast_rho_tail_version:1}),
-    fastGasSelectorWorkers: async () => ({...workers,fast_gas_selector_version:1}),
+    fastRhoTailWorkers: async () => ({...workers,fast_rho_tail_version:1,fast_gas_projection_version:1}),
+    fastGasSelectorWorkers: async () => ({...workers,fast_gas_selector_version:1,fast_gas_projection_version:1}),
   } as unknown as import("../../engine-client/src").EngineClient;
   const samples: Array<{health:{sampledAt:string};metadata:{fastPilotDrainedAt:string|null}}> = [];
   await pilotWorker(db,solverId,token,async tx => {
@@ -808,6 +854,11 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
     await expect(preview(db)).rejects.toThrow("idle registered solver");
     await heartbeat(db,disabled,"ordinary");
+    if (family!=="wake") await rollback(db,"an old v1 pool cannot open an unused gas grant",async tx=>{
+      await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata #- '{progressiveExecution,fastGasProjectionVersion}'
+        WHERE id=${solverId}::uuid`);
+      await expect(preview(tx)).rejects.toThrow("current capable worker");
+    });
     await rollback(db,"worker has not attested a fresh local drain",async tx=>{
       await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata-'fastPilotDrainedAt'
         WHERE id=${solverId}::uuid`);
@@ -891,6 +942,11 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     const authorized = JSON.parse(startBody).decision;
     expect(authorized).toMatchObject({kind:"authorized",expiresAt:until.toISOString()});
     expect(await start(db)).toEqual(authorized);
+    if (family!=="wake") await rollback(db,"old projection contract cannot replay an authorization",async tx=>{
+      await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=metadata #- '{progressiveExecution,fastGasProjectionVersion}'
+        WHERE id=${solverId}::uuid`);
+      expect(await start(tx)).toMatchObject({kind:"wait"});
+    });
     await verifyPilotResume(db,dispatch.envelope,token,windowId,startBody);
     await rollback(db,"expired exclusive window cannot issue, replay or release itself",async tx=>{
       const past = new Date(Date.now()-60_000).toISOString();

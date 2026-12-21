@@ -4,7 +4,7 @@ import json
 
 from celery.worker.control import control_command
 
-from .fast_rho_tail_admission import FAST_RHO_TAIL_VERSION, rho_tail_available
+from .fast_rho_tail_admission import FAST_GAS_PROJECTION_VERSION, FAST_RHO_TAIL_VERSION, rho_tail_available
 from .fast_gas_selector_admission import FAST_GAS_SELECTOR_VERSION, gas_selector_available
 from .capabilities import FAST_WAKE_VERSION, LOCAL_TIME_STEP_VERSION
 from .config import get_settings
@@ -49,6 +49,7 @@ def register_worker_controls() -> None:
         settings = get_settings()
         identity = settings.engine_identity()
         return {"engine": identity.model_dump(mode="json"),
+                "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if identity == OPENCFD_2606_IDENTITY else None,
                 "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if identity == OPENCFD_2606_IDENTITY and rho_tail_available() else None,
                 "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION if identity == OPENCFD_2606_IDENTITY and gas_selector_available() else None,
                 "fast_wake_version": FAST_WAKE_VERSION if identity == OPENCFD_2606_IDENTITY else None,
@@ -155,6 +156,9 @@ def _require_numerical_workers(execution_pool: str, expected_engine: EngineIdent
         if (value.get("execution_pool") != execution_pool
                 or type(value.get(key)) is not int
                 or value[key] != version
+                or (key in ("fast_rho_tail_version", "fast_gas_selector_version") and
+                    (type(value.get("fast_gas_projection_version")) is not int
+                     or value["fast_gas_projection_version"] != FAST_GAS_PROJECTION_VERSION))
                 or value.get("engine") != expected_engine.model_dump(mode="json")):
             raise RuntimeError(f"A serving worker has not confirmed the requested {contract} contract")
         confirmed.add(worker)

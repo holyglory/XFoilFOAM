@@ -84,6 +84,7 @@ export interface EngineCapabilityDescriptor {
  * result payloads only after a worker has accepted/executed the request.
  * Legacy single-adapter fields remain optional during the rolling cutover. */
 export interface EngineCapabilities {
+  fast_gas_projection_version?: number | null;
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
   fast_gas_selector_version?: number | null;
@@ -395,12 +396,14 @@ export interface JobStatus {
 
 /** Only returned by the authenticated, live worker probe. */
 export interface FastRhoTailWorkerReadiness {
+  fast_gas_projection_version: 1;
   engine: EngineIdentity;
   execution_pool: string;
   fast_rho_tail_version: 1;
 }
 
 export interface FastGasSelectorWorkerReadiness {
+  fast_gas_projection_version: 1;
   engine: EngineIdentity;
   execution_pool: string;
   fast_gas_selector_version: 1;
@@ -413,6 +416,7 @@ export interface FastWakeWorkerReadiness {
 }
 
 export interface EngineHealth {
+  fast_gas_projection_version?: number | null;
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
   fast_gas_selector_version?: number | null;

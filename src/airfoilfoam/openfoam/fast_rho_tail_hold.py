@@ -275,6 +275,11 @@ def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
                         **proof.model_dump(), selected=selected, selection_sha256=digest,
                     )
                 else:
+                    from .fast_gas_selector import verify_rho_tail_projection
+
+                    _require(outcome.fast_gas_selector_hold_guard is None and outcome.gas_selection is None,
+                             "competing_pilot")
+                    verify_rho_tail_projection(directory, outcome)
                     outcome.fast_rho_tail_hold_guard = proof
                 return
         except InfrastructureError:

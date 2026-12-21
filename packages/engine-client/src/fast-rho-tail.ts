@@ -5,13 +5,14 @@ export const FAST_RHO_TAIL_RECIPE = "openfoam-fast-rho-tail-v1";
 
 export function fastRhoTailGatewayReady(health: EngineHealth, inventory: EngineCapabilities) {
   return health.fast_rho_tail_version === 1 && inventory.fast_rho_tail_version === 1 &&
+    health.fast_gas_projection_version === 1 && inventory.fast_gas_projection_version === 1 &&
     fastPilotRouteReady(health, inventory);
 }
 
 export function fastRhoTailWorkersReady(value: unknown): value is FastRhoTailWorkerReadiness {
   if (value == null || typeof value !== "object" || Array.isArray(value)) return false;
   const proof = value as Partial<FastRhoTailWorkerReadiness>;
-  return proof.fast_rho_tail_version === 1 && proof.execution_pool === FAST_WAKE_POOL &&
+  return proof.fast_rho_tail_version === 1 && proof.fast_gas_projection_version === 1 && proof.execution_pool === FAST_WAKE_POOL &&
     isFastWakeEngine(proof.engine);
 }
 
@@ -19,13 +20,14 @@ export const FAST_GAS_SELECTOR_RECIPE = "openfoam-fast-gas-selector-v1";
 
 export function fastGasSelectorGatewayReady(health: EngineHealth, inventory: EngineCapabilities) {
   return health.fast_gas_selector_version === 1 && inventory.fast_gas_selector_version === 1 &&
+    health.fast_gas_projection_version === 1 && inventory.fast_gas_projection_version === 1 &&
     fastPilotRouteReady(health, inventory);
 }
 
 export function fastGasSelectorWorkersReady(value: unknown): value is FastGasSelectorWorkerReadiness {
   if (value == null || typeof value !== "object" || Array.isArray(value)) return false;
   const proof = value as Partial<FastGasSelectorWorkerReadiness>;
-  return proof.fast_gas_selector_version === 1 && proof.execution_pool === FAST_WAKE_POOL &&
+  return proof.fast_gas_selector_version === 1 && proof.fast_gas_projection_version === 1 && proof.execution_pool === FAST_WAKE_POOL &&
     isFastWakeEngine(proof.engine);
 }
 

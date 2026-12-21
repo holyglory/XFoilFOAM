@@ -1,6 +1,7 @@
 import { RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES } from "@aerodb/core/polar-fit";
 import { sql, type SQL } from "drizzle-orm";
 import { FAST_WAKE_MESHER_V1 } from "../../engine-client/src/fast-wake";
+import { GAS_PROJECTION_FIELDS, GAS_REPLACED_STOCK, GAS_STOCK_PASS, GAS_TAIL_PASS } from "../../engine-client/src/fast-wake-hold";
 
 /** Rebind the signed guard to this attempt's verified archive. The engine
  * checks the actual log and coefficient bytes. Registration authenticates
@@ -19,6 +20,58 @@ export function fastRhoTailArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
 
 export function fastGasSelectorArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
   return archivedHoldSql(raw, "gas", archiveId);
+}
+
+// Rebind the signed, selected cold start to this exact verified archive.
+// In particular, a legacy stock hold without the subsonic receipt is not
+// evidence of a safe projection. A rejected stock tree cannot substitute.
+function gasProjectionSql(raw: SQL, selector: boolean): SQL {
+  const replacement = selector
+    ? sql`${raw}.evidence_payload#>>'{fast_gas_selector_hold_guard,selected}'='segmented'` : sql`false`;
+  const pass = selector ? GAS_STOCK_PASS : GAS_TAIL_PASS;
+  const other = selector ? GAS_TAIL_PASS : GAS_STOCK_PASS;
+  const artifacts = sql`${raw}.evidence_payload->'evidence_artifacts'`;
+  return sql`EXISTS (
+    WITH inputs AS MATERIALIZED (
+      SELECT item,substr(item->>'path',length('a0/evidence/')+1) AS path
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${artifacts})='array'
+        THEN ${artifacts} ELSE '[]'::jsonb END) item
+      WHERE starts_with(item->>'path','a0/evidence/openfoam/pressure_initialization/')
+         OR item->>'path'='a0/evidence/' || ${GAS_REPLACED_STOCK}::text
+    ), selected AS (
+      SELECT 'openfoam/pressure_initialization/' || ${raw}.engine_case_slug || '/' ||
+        min(split_part(path,'/',4)) || '/' AS prefix
+      FROM inputs WHERE path<>${GAS_REPLACED_STOCK}
+      HAVING count(DISTINCT split_part(path,'/',4))=1
+        AND bool_and(split_part(path,'/',4) ~ '^attempt-[0-9a-f]{32}$'
+          AND split_part(path,'/',3)=${raw}.engine_case_slug)
+    )
+    SELECT FROM selected
+    WHERE NOT EXISTS (SELECT FROM inputs WHERE path IN (selected.prefix || 'stock-sonic-refusal-v1.json',
+      selected.prefix || 'rho-tail-sonic-refusal-v1.json', selected.prefix || ${other},
+      CASE WHEN ${replacement} THEN selected.prefix || ${pass} ELSE ${GAS_REPLACED_STOCK} END))
+      AND NOT EXISTS (
+        SELECT FROM (
+          SELECT selected.prefix || name AS path,'dictionary' AS role
+          FROM unnest(${sql.param([...GAS_PROJECTION_FIELDS])}::text[]) name
+          UNION ALL SELECT selected.prefix || 'log.potentialFoam','log'
+          UNION ALL SELECT selected.prefix || 'pressure-initialization.json','quality_evidence'
+          UNION ALL SELECT CASE WHEN ${replacement} THEN ${GAS_REPLACED_STOCK}
+            ELSE selected.prefix || ${pass} END,'quality_evidence'
+        ) required
+        WHERE (SELECT count(*) FROM inputs WHERE inputs.path=required.path)<>1
+          OR NOT EXISTS (
+            SELECT FROM inputs
+            JOIN solver_evidence_artifact_members m ON m.archive_id=custody.id AND m.member_path=inputs.path
+            JOIN solver_evidence_artifacts a ON a.id=m.artifact_id AND a.result_id=${raw}.result_id
+              AND a.result_attempt_id=${raw}.id AND a.role=required.role
+              AND a.kind::text=CASE WHEN required.role='quality_evidence' THEN 'field_data' ELSE required.role END
+              AND a.sha256 ~ '^[0-9a-f]{64}$' AND a.byte_size BETWEEN 1 AND 9007199254740991
+            WHERE inputs.path=required.path AND item @> jsonb_build_object(
+              'kind',a.kind,'role',a.role,'sha256',a.sha256,'byte_size',a.byte_size)
+          )
+      )
+  )`;
 }
 
 function archivedHoldSql(raw: SQL, pilot: "wake" | "rho" | "gas", archiveId?: string): SQL {
@@ -90,6 +143,7 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho" | "gas", archiveId?: st
       AND stdout.sha256 ~ '^[0-9a-f]{64}$' AND force_file.sha256 ~ '^[0-9a-f]{64}$'
       AND ${raw}.iterations BETWEEN 200 AND ${rho ? sql`2300` : sql`1500`} AND NOT ${raw}.first_order_fallback
       ${rho ? sql`AND NOT (${raw}.evidence_payload ? 'fast_wake_hold_guard')
+        AND ${gasProjectionSql(raw, gas)}
         AND ${raw}.evidence_payload @> '{"solver_budget":{"version":1,"scope":"physical_case_v1","limit_seconds":900,"exhausted":false}}'::jsonb
         AND EXISTS (
           SELECT FROM solver_evidence_artifact_members member

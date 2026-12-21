@@ -41,8 +41,8 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
       expiresAt:new Date(Date.now()+3600_000).toISOString()};
     const gateway = {version:1,solverBudgetVersion:2,meshRecoveryVersion:3,uransRecoveryVersion:14,
       engine:OPENCFD_2606_NUMERICS2_ENGINE,executionPools:["openfoam-opencfd-2606-numerics-2"],fastRhoTailGatewayVersion:1};
-    const attest = async (tx:DB,version:unknown) => {
-      const metadata = {progressiveExecution:{...gateway,fastRhoTailVersion:version},
+    const attest = async (tx:DB,version:unknown,projection:unknown=1) => {
+      const metadata = {progressiveExecution:{...gateway,fastRhoTailVersion:version,fastGasProjectionVersion:projection},
         progressiveExecutionObservedAt:new Date().toISOString()};
       await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=${JSON.stringify(metadata)}::jsonb
         WHERE id=${solverId}::uuid`);
@@ -114,6 +114,8 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     for (const version of [undefined,0,2,true,"1"]) {
       await attest(db,version);
       expect(await claimTail(db,1)).toEqual([]);
+      await attest(db,1,version ?? null);
+      expect(await claimTail(db,1)).toEqual([]);
     }
     await attest(db,1);
     expect(await claimTail(db)).toEqual([]);
@@ -150,6 +152,8 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     expect(await start()).toMatchObject({kind:"wait",reason:expect.stringContaining("transfer permission")});
     await db.execute(sql`UPDATE sync_api_permissions SET can_fetch=true WHERE data_type='sweeps'`);
     await db.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='polars'`);
+    expect(await start()).toMatchObject({kind:"wait",reason:expect.stringContaining("rho tail")});
+    await attest(db,1,null);
     expect(await start()).toMatchObject({kind:"wait",reason:expect.stringContaining("rho tail")});
     await attest(db,1);
     expect(await start()).toMatchObject({kind:"authorized"});

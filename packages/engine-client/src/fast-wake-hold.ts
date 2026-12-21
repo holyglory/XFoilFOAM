@@ -25,7 +25,41 @@ export function hasFastWakeHoldProof(value: unknown): boolean {
 }
 
 export function hasFastRhoTailHoldProof(value: unknown): boolean {
-  return hasGasHold(value, "rho");
+  return hasGasHold(value, "rho") && hasGasProjection(value as PolarPoint, "rho");
+}
+
+// These are the selected attempt's inputs, never the displaced stock tree.
+// The engine recomputes Mach from those bytes before issuing its signed hold.
+export const GAS_PROJECTION_FIELDS = [
+  "U.freestream", "U.potential", "U.applied", "original/0/T", "original/0/p",
+  "original/constant/thermophysicalProperties",
+] as const;
+export const GAS_STOCK_PASS = "stock-subsonic-v1.json";
+export const GAS_TAIL_PASS = "rho-tail-subsonic-v1.json";
+export const GAS_REPLACED_STOCK = "openfoam/fast_gas_selector/stock/pressure-initialization.json";
+
+function hasGasProjection(point: PolarPoint, branch: "rho" | "stock" | "segmented") {
+  const artifacts = point.evidence_artifacts!;
+  const root = "a0/evidence/openfoam/pressure_initialization/";
+  const selected = artifacts.filter(a => a.path.startsWith(root));
+  const attempt = selected[0]?.path.split("/")[5];
+  if (!attempt || !/^attempt-[0-9a-f]{32}$/.test(attempt)) return false;
+  const prefix = `${root}${point.case_slug}/${attempt}/`;
+  if (!selected.every(a => a.path.startsWith(prefix))) return false;
+  const one = (path: string, role: "dictionary" | "quality_evidence" | "log") => {
+    const matches = artifacts.filter(a => a.path === path);
+    const [entry] = matches;
+    return matches.length === 1 && entry.role === role && digest(entry.sha256) &&
+      entry.kind === (role === "quality_evidence" ? "field_data" : role) &&
+      Number.isSafeInteger(entry.byte_size) && entry.byte_size > 0;
+  };
+  const receipts = [prefix + GAS_STOCK_PASS, prefix + GAS_TAIL_PASS, "a0/evidence/" + GAS_REPLACED_STOCK,
+    prefix + "stock-sonic-refusal-v1.json", prefix + "rho-tail-sonic-refusal-v1.json"];
+  const expected = branch === "segmented" ? "a0/evidence/" + GAS_REPLACED_STOCK :
+    prefix + (branch === "stock" ? GAS_STOCK_PASS : GAS_TAIL_PASS);
+  return GAS_PROJECTION_FIELDS.every(name => one(prefix + name, "dictionary")) &&
+    one(prefix + "log.potentialFoam", "log") && one(prefix + "pressure-initialization.json", "quality_evidence") &&
+    one(expected, "quality_evidence") && !artifacts.some(a => a.path !== expected && receipts.includes(a.path));
 }
 
 export function hasFastGasSelectorHoldProof(value: unknown): boolean {
@@ -37,7 +71,8 @@ export function hasFastGasSelectorHoldProof(value: unknown): boolean {
   return (guard.selected === "stock" || guard.selected === "segmented") && digest(guard.selection_sha256) &&
     selection.length === 1 && selection[0].kind === "field_data" && selection[0].role === "quality_evidence" &&
     selection[0].sha256 === guard.selection_sha256 &&
-    Number.isSafeInteger(selection[0].byte_size) && selection[0].byte_size > 0;
+    Number.isSafeInteger(selection[0].byte_size) && selection[0].byte_size > 0 &&
+    hasGasProjection(point, guard.selected);
 }
 
 function hasGasHold(value: unknown, pilot: "rho" | "gas") {
