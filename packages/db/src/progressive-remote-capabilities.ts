@@ -8,6 +8,8 @@ export interface ProgressiveRemoteCapabilities {
   fastRhoTailVersion?: 1;
   fastGasSelectorGatewayVersion?: 1;
   fastGasSelectorVersion?: 1;
+  /** All serving workers confirmed the pre-solve gas projection check. */
+  fastGasProjectionVersion?: 1;
   fastWakeGatewayVersion?: 1;
   fastWakeVersion?: 1;
   checkpointArchiveVersion?: 1;
@@ -55,13 +57,15 @@ export function parseProgressiveRemoteCapabilities(
         isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
       ? {
           fastRhoTailGatewayVersion: 1 as const,
-          ...(raw.fastRhoTailVersion === 1 ? { fastRhoTailVersion: 1 as const } : {}),
+          ...(raw.fastRhoTailVersion === 1 && raw.fastGasProjectionVersion === 1
+            ? { fastRhoTailVersion: 1 as const, fastGasProjectionVersion: 1 as const } : {}),
         } : {}),
     ...(raw.fastGasSelectorGatewayVersion === 1 && raw.meshRecoveryVersion === 3 &&
         isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
       ? {
           fastGasSelectorGatewayVersion: 1 as const,
-          ...(raw.fastGasSelectorVersion === 1 ? { fastGasSelectorVersion: 1 as const } : {}),
+          ...(raw.fastGasSelectorVersion === 1 && raw.fastGasProjectionVersion === 1
+            ? { fastGasSelectorVersion: 1 as const, fastGasProjectionVersion: 1 as const } : {}),
         } : {}),
     ...(raw.fastWakeGatewayVersion === 1 && raw.meshRecoveryVersion === 3 &&
         isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)

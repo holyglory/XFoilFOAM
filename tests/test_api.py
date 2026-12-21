@@ -1403,17 +1403,9 @@ def test_covered_strip_api_preserves_case_state_without_requiring_full_coverage(
 
 @pytest.fixture
 def rho_tail_request(fast_wake_request):
-    from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
-    from airfoilfoam.transport import PolynomialTransport
+    from test_rans_hold_continuation import reviewed_rho_air
 
-    fixture = json.loads((Path(__file__).parent / "fixtures/air-thermophysics-audit.json").read_text())
-    transport = PolynomialTransport.model_validate(fixture["transport"])
-    state = ThermodynamicState(temperature_k=288.15, pressure_pa=101325)
-    gas = GasThermodynamics(
-        gas_constant=fixture["gas_constant"], heat_capacity_model="nasa7", nasa7=fixture["calorics"],
-        transport_model="polynomial", polynomial_transport=transport, reference_temperature_k=288.15,
-        reference_dynamic_viscosity=transport.dynamic_viscosity(288.15), provenance="Isolated solver admission regression",
-    )
+    gas, state = reviewed_rho_air()
     request = fast_wake_request
     for slot in ("mesh", "urans_mesh", "urans_precalc_mesh"):
         request[slot]["mesher"] = "blockmesh-cgrid"
@@ -1669,6 +1661,23 @@ def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, 
 def test_gas_selector_single_physical_trajectory(
     tmp_path, monkeypatch, gas_selector_request, speed, peaks, fault, selected,
 ):
+    _gas_trajectory(tmp_path, monkeypatch, gas_selector_request, speed, peaks, fault, selected)
+
+
+@pytest.mark.parametrize("speed,peak,fault,starts", [
+    (90, 305, None, True), (166, 318, None, True), (90, 318, None, False),
+    (90, "sonic", None, False), (90, "nan", None, False), (90, "inf", None, False),
+    (90, 900, None, False), (90, 250, "crossflow", False),
+    (90, 305, "missing_tail_proof", True), (90, 305, "changed_tail_velocity", True),
+    (90, 305, "changed_tail_receipt", True),
+])
+def test_finite_rho_tail_requires_the_selected_subsonic_projection(
+    tmp_path, monkeypatch, rho_tail_request, speed, peak, fault, starts,
+):
+    _gas_trajectory(tmp_path, monkeypatch, rho_tail_request, speed, [peak], fault, "rho" if starts else None)
+
+
+def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selected):
     """Only substitute binary exits. Keep both grids, startup, budgets, hold and storage real."""
     import hashlib
     import math
@@ -1680,8 +1689,8 @@ def test_gas_selector_single_physical_trajectory(
     from airfoilfoam.openfoam.runner import DeterministicMeshError, Runner, RunResult
     from test_rans_hold_continuation import RhoTailRunner
 
-    gas_selector_request["speeds"] = [speed]
-    source = PolarRequest.model_validate(gas_selector_request)
+    payload["speeds"] = [speed]
+    source = PolarRequest.model_validate(payload)
     if "sonic" in peaks:
         # Solve h(T*) + a(T*)²/2 = h(T_inf) + U_inf²/2 independently,
         # then exercise the actual initialization and archive at Mach one.
@@ -1783,11 +1792,21 @@ def test_gas_selector_single_physical_trajectory(
 
         monkeypatch.setattr(pipeline, "write_shared_mesh_evidence", recovered)
 
-    if fault in {"stock_hash", "selection_hash", "selection_bytes"}:
+    if fault in {"stock_hash", "selection_hash", "selection_bytes", "missing_tail_proof",
+                 "changed_tail_velocity", "changed_tail_receipt"}:
         archive = pipeline._archive_case_evidence
 
         def altered(directory, post, outcome, **kwargs):
             archive(directory, post, outcome, **kwargs)
+            if fault == "missing_tail_proof":
+                outcome.rho_tail_projection = None
+                return
+            if fault == "changed_tail_velocity":
+                (directory / "0/U").write_text("internalField uniform (550 0 0);")
+                return
+            if fault == "changed_tail_receipt":
+                next(a for a in outcome.evidence_artifacts if a.path.endswith("/rho-tail-subsonic-v1.json")).sha256 = "f"*64
+                return
             if fault == "selection_bytes":
                 (directory / "a0/evidence/openfoam/fast_gas_selector/selection.json").write_bytes(b"{}")
                 return
@@ -1811,15 +1830,51 @@ def test_gas_selector_single_physical_trajectory(
     point, = polar.attempts
     assert projections == peaks, point
     assert len(physical) == (2 if fault == "hold_restart" else int(selected is not None)), point
-    assert point.fast_rho_tail_hold_guard is None and point.fast_wake_hold_guard is None
+    assert point.fast_wake_hold_guard is None
     assert len(grids) == result.scheduling.mesh_build_count == max(1, len(peaks))
     assert not point.first_order_fallback and 0 <= point.solver_active_seconds <= 900
     assert (point.solver_active_seconds > 0) == bool(peaks)
     artifacts = {a.path: a for a in point.evidence_artifacts}
     prefix = "a0/evidence/openfoam/fast_gas_selector/"
+    directory = store.job_dir(job) / "cases" / point.case_slug
+    if source.solver.fast_rho_tail_version is not None:
+        assert not any(path.startswith(prefix) for path in artifacts)
+        assert point.fast_gas_selector_hold_guard is None
+        assert any(path.endswith("/U.potential") for path in artifacts)
+        if not selected or fault:
+            assert not point.converged and point.rans_hold_certificate is None
+            assert point.fast_rho_tail_hold_guard is None and point.failure_disposition == "infrastructure"
+            if selected:
+                assert any("guard v1 rejected" in warning for warning in point.quality_warnings)
+                return
+            assert not polar.points and not (directory / "log.a0").exists()
+            assert not any(path.endswith("/rho-tail-subsonic-v1.json") for path in artifacts)
+            if peaks[0] in ("nan", "inf"):
+                assert "finite" in point.error
+            elif peaks[0] == 900:
+                assert "initialization fallback" in point.error
+            else:
+                assert "startup local Mach" in point.error
+                receipt, = [path for path in artifacts if path.endswith("/rho-tail-sonic-refusal-v1.json")]
+                gate = json.loads((directory / receipt).read_bytes())["gate"]
+                assert gate["subsonic"] is False
+                if isinstance(peaks[0], float):
+                    assert gate["maximum_local_mach"] == pytest.approx(1.0, abs=1e-12)
+                else:
+                    assert gate["maximum_local_mach"] > 1
+            return
+        assert point.converged and point.fast_rho_tail_hold_guard and point.rans_hold_certificate, point
+        assert point == polar.points[0]
+        receipt, = [path for path in artifacts if path.endswith("/rho-tail-subsonic-v1.json")]
+        raw = (directory / receipt).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == artifacts[receipt].sha256
+        gate = json.loads(raw)["gate"]
+        assert gate["subsonic"] is True and 0 < gate["maximum_local_mach"] < 1
+        assert 0 < physical[0] < 900 and 0 < point.solver_active_seconds < 900
+        return
+    assert point.fast_rho_tail_hold_guard is None
     selection = artifacts[prefix + "selection.json"]
     assert selection.kind == "field_data" and selection.role == "quality_evidence"
-    directory = store.job_dir(job) / "cases" / point.case_slug
     if len(peaks) == 2:
         assert prefix + "stock/pressure-initialization.json" in artifacts
         assert prefix + "stock/constant/polyMesh/points" in artifacts

@@ -289,7 +289,7 @@ def test_fast_gas_pilots_require_independent_all_worker_probe(monkeypatch, tmp_p
     headers = {"Authorization": f"Bearer {settings.control_plane_token}"}
     pool = OPENCFD_2606.queue_name
     proof = {"engine": OPENCFD_2606.identity.model_dump(mode="json"),
-             "execution_pool": pool, key: 1}
+             "execution_pool": pool, key: 1, "fast_gas_projection_version": 1}
     replies = [{"one": proof}, {"two": proof}]
     calls = install_control(monkeypatch, replies, bindings={"one": [{"name": pool}], "two": [{"name": pool}]})
     monkeypatch.setattr(gateway, availability, lambda: False)
@@ -298,8 +298,14 @@ def test_fast_gas_pilots_require_independent_all_worker_probe(monkeypatch, tmp_p
     assert client.get("/health").json()[key] is None
     monkeypatch.setattr(gateway, availability, lambda: True)
     assert client.get("/capabilities").json()[key] == 1
+    assert client.get("/health").json()["fast_gas_projection_version"] == 1
+    assert client.get("/capabilities").json()["fast_gas_projection_version"] == 1
     assert not calls
     assert client.get(path, headers=headers).json() == proof
+    replies[1] = {"two": {k: v for k, v in proof.items() if k != "fast_gas_projection_version"}}
+    assert client.get(path, headers=headers).status_code == 503
     for bad in (None, True, 2, "1"):
         replies[1] = {"two": {**proof, "fast_wake_version": 1, key: bad}}
+        assert client.get(path, headers=headers).status_code == 503
+        replies[1] = {"two": {**proof, "fast_gas_projection_version": bad}}
         assert client.get(path, headers=headers).status_code == 503

@@ -76,7 +76,8 @@ export async function fastPilotBinding(db: DB, solverId: string, until: Date, re
   const scope = gas ?? wake ?? rho;
   if (!scope || (wakeDigest && !wake) || (rhoDigest && !rho) ||
       (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
-  const {fastWakeVersion, fastRhoTailVersion, fastGasSelectorVersion, fastGasSelectorGatewayVersion, ...stable} = worker.capabilities;
+  const {fastWakeVersion, fastRhoTailVersion, fastGasSelectorVersion, fastGasSelectorGatewayVersion,
+    fastGasProjectionVersion: _liveProjection, ...stable} = worker.capabilities;
   if (gas && fastGasSelectorGatewayVersion!==1) return null;
   const registration = worker.plan;
   const plan = {
@@ -86,7 +87,10 @@ export async function fastPilotBinding(db: DB, solverId: string, until: Date, re
     cpuCapacity: registration.cpuCapacity, cpuBudget: registration.cpuBudget,
     maxActivePolarPromises: registration.maxActivePolarPromises, maxCases: 1,
     computePolicy: registration.computePolicy, maxActiveSeconds: registration.fastCaseMaxActiveSeconds,
-    workerCapabilitiesSha256: analysisContentHash(gas ? {...stable, fastGasSelectorGatewayVersion} : stable),
+    // Pin the required contract, not the transient probe. The corresponding
+    // worker readiness above is only emitted after a fresh positive probe.
+    workerCapabilitiesSha256: analysisContentHash({...stable, ...(gas ? {fastGasSelectorGatewayVersion} : {}),
+      ...(gas || rho ? {requiredGasProjectionVersion:1} : {})}),
     campaignId:scope.campaignId,epochId:scope.epochId,generationId:scope.generationId,planRevisionId:scope.planRevisionId,
     wakeReviewSha256:wakeDigest ?? null, wakeUnitIds:wake?.ids ?? [],
     rhoReviewSha256:rhoDigest ?? null, rhoUnitIds:rho?.ids ?? [],

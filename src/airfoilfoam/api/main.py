@@ -65,7 +65,9 @@ from ..evidence_upload_broker import (
     settle_brokered_upload_session_intent,
     verify_brokered_upload,
 )
-from ..fast_rho_tail_admission import FAST_RHO_TAIL_VERSION, rho_tail_available, validate_fast_rho_tail_request
+from ..fast_rho_tail_admission import (
+    FAST_GAS_PROJECTION_VERSION, FAST_RHO_TAIL_VERSION, rho_tail_available, validate_fast_rho_tail_request,
+)
 from ..fast_gas_selector_admission import (
     FAST_GAS_SELECTOR_VERSION, gas_selector_available, validate_fast_gas_selector_request,
 )
@@ -939,6 +941,7 @@ def create_app() -> FastAPI:
             "build_id": settings.build_id,
             "mesh_recovery_version": MESH_RECOVERY_VERSION,
             "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in enabled else None,
+            "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if OPENCFD_2606 in enabled else None,
             "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in enabled and rho_tail_available() else None,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION if OPENCFD_2606 in enabled and gas_selector_available() else None,
             "urans_recovery_version": URANS_RECOVERY_VERSION,
@@ -988,6 +991,7 @@ def create_app() -> FastAPI:
         return {
             "meshers": list_meshers(),
             "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in dialects else None,
+            "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if OPENCFD_2606 in dialects else None,
             "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in dialects and rho_tail_available() else None,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION if OPENCFD_2606 in dialects and gas_selector_available() else None,
             "local_time_step_version": LOCAL_TIME_STEP_VERSION,
@@ -1046,6 +1050,7 @@ def create_app() -> FastAPI:
             "engine": OPENCFD_2606.identity.model_dump(mode="json"),
             "execution_pool": OPENCFD_2606.queue_name,
             "fast_rho_tail_version": FAST_RHO_TAIL_VERSION,
+            "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION,
         }
 
     @app.get("/capabilities/fast-gas-selector-workers", include_in_schema=False)
@@ -1067,6 +1072,7 @@ def create_app() -> FastAPI:
             "engine": OPENCFD_2606.identity.model_dump(mode="json"),
             "execution_pool": OPENCFD_2606.queue_name,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION,
+            "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION,
         }
 
     @app.get("/cache/stats")

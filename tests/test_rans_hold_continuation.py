@@ -337,6 +337,21 @@ def test_warm_start_requires_held_rans_and_does_not_relabel_provisional_points(t
     assert not _steady_seed_accepted(outcome)
 
 
+def reviewed_rho_air():
+    from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
+    from airfoilfoam.transport import PolynomialTransport
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/air-thermophysics-audit.json").read_text())
+    transport = PolynomialTransport.model_validate(fixture["transport"])
+    state = ThermodynamicState(temperature_k=288.15, pressure_pa=101325)
+    gas = GasThermodynamics(
+        gas_constant=fixture["gas_constant"], heat_capacity_model="nasa7", nasa7=fixture["calorics"],
+        transport_model="polynomial", polynomial_transport=transport, reference_temperature_k=288.15,
+        reference_dynamic_viscosity=transport.dynamic_viscosity(288.15), provenance="Isolated solver admission regression",
+    )
+    return gas, state
+
+
 class RhoTailRunner:
     """Only substitute native applications. Keep the budget, holds and archive real."""
 
@@ -358,6 +373,11 @@ class RhoTailRunner:
         return RunResult(command, int(self.fault == "y_plus_exit"), "")
 
     def solver(self, directory, app, n_proc, timeout, restart=False, monitor=None):
+        if app == "potentialFoam -initialiseUBCs -pName pXfoilfoamInitial":
+            assert n_proc == 1 and timeout == 600 and not restart
+            peak = 900 if self.fault == "startup_fallback" else 300
+            (directory / "0/U").write_text(f"internalField nonuniform List<vector> 2 ((90 0 0) ({peak} 0 0));")
+            return RunResult(app, 0, "Calculating potential flow\nEnd\n")
         assert app == "rhoSimpleFoam" and n_proc == 1 and 0 < timeout <= 900
         origin = self.initial if restart else 0
         end = origin + 200 if restart else self.initial
@@ -418,19 +438,23 @@ def _rho_tail(tmp_path, monkeypatch, *, initial=60, events=None, fault=None, ver
             solver=_params, solver_family="rhoSimpleFoam", local_steady=False, _p=directory.joinpath,
         ))
         (directory / "system/fvSolution").write_text(SOLUTION)
-        attempt = "attempt-" + "0" * 32
-        source = directory / "pressure_initialization" / attempt
-        source.mkdir(parents=True)
-        applied = fault != "startup_fallback"
-        receipt = {"version": 3, "kind": "velocity-only-potential-initialization", "attempt_directory": attempt,
-                   "startup_mode": "potential", "aerodynamic_evidence": False, "applied": applied, "returncode": 0,
-                   "maximum_proposed_velocity": 300 if applied else 620, "maximum_adiabatic_velocity": 600,
-                   "error": None, "fallback_reason": None if applied else "exceeds_available_stagnation_enthalpy"}
-        for name, key in (("U.applied", "velocity_sha256"), ("U.potential", "proposed_velocity_sha256")):
-            (source / name).write_bytes(b"velocity")
-            receipt[key] = hashlib.sha256(b"velocity").hexdigest()
-        for root in (directory, source):
-            (root / "pressure-initialization.json").write_text(json.dumps(receipt))
+        from airfoilfoam.openfoam.execution import CompressibleExecution
+        from airfoilfoam.physics import freestream_vector
+
+        gas, state = reviewed_rho_air()
+        inner.flow_execution = CompressibleExecution("rhoSimpleFoam", gas, state, 0.85)
+        vector = freestream_vector(spec.speed, spec.aoa_deg)
+        (directory / "0").mkdir()
+        (directory / "0/U").write_text(f"internalField uniform ({vector.ux} {vector.uy} {vector.uz});")
+        (directory / "0/T").write_text("internalField uniform 288.15;")
+        (directory / "0/p").write_text("internalField uniform 101325;")
+        (directory / "constant/thermophysicalProperties").write_text("thermo janaf;")
+        potential = pipeline._potential_initialization(
+            directory, runner, [SimpleNamespace(name="outlet", role="outlet")], inner.flow_dialect, _params,
+        )
+        # Exercise the late refusal independently for an older fallback solve.
+        if version == 1 and fault != "startup_fallback":
+            outcome.rho_tail_projection = pipeline.prepare_rho_tail_projection(directory, runner, outcome, potential)
         outcome.first_order_fallback = fault == "upwind"
         return runner.solver(directory, "rhoSimpleFoam", 1, timeout)
 
@@ -483,6 +507,8 @@ def test_rho_tail_guard_binds_exact_native_and_continued_holds(tmp_path, monkeyp
     case = tmp_path / "steady"
     from test_rans_hold_certificate import assert_signed_pilot_members
     assert_signed_pilot_members(case, point, find_force_coefficient_files(case)[-1], rho=True)
+    receipt, = [a for a in point["evidence_artifacts"] if a["path"].endswith("/rho-tail-subsonic-v1.json")]
+    assert hashlib.sha256((case / receipt["path"]).read_bytes()).hexdigest() == receipt["sha256"]
     proof = point["fast_rho_tail_hold_guard"]
     assert proof == {
         "version": 1, "start_iteration": end-199, "end_iteration": end, "sample_count": 200,

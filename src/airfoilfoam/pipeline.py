@@ -166,7 +166,9 @@ from .postprocess.residuals import parse_convergence, parse_local_steady_converg
 from .openfoam.local_startup import solve_cold_steady
 from .openfoam.fast_wake_hold import guard_fast_wake_hold
 from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fast_rho_tail_hold
-from .openfoam.fast_gas_selector import GasSelection, prepare_gas_startup
+from .openfoam.fast_gas_selector import (
+    GasSelection, RhoTailProjection, prepare_gas_startup, prepare_rho_tail_projection,
+)
 from .openfoam.rans_hold import HOLD_MARKER, complete_rans_hold
 from .postprocess.unsteady import (
     CLEAN_CYCLE_CERTIFICATION_VERSION,
@@ -330,6 +332,7 @@ class CaseOutcome:
     fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = None
     fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuard] = None
     gas_selection: Optional[GasSelection] = None
+    rho_tail_projection: Optional[RhoTailProjection] = None
     #: Solve tier that produced the reported values (contract echo):
     #: "rans" | "urans_precalc" | "urans_full".
     fidelity: str = "rans"
@@ -10838,6 +10841,7 @@ def _solve_cold_marched(
             polar_dir, airfoil, spec.chord, resolved, spec, fluid, roughness, sp,
             runner, cache, cancel_check=cancel_check,
         )
+        potential = None
         if (
             not seeded
             and not is_density_based(runner)
@@ -10847,6 +10851,10 @@ def _solve_cold_marched(
             _checked_initialization_result(
                 polar_dir, potential, stage="potentialFoam"
             )
+        if solver_params.fast_rho_tail_version is not None:
+            if seeded or potential is None or n_proc != 1 or outcome.rho_tail_projection is not None:
+                raise InfrastructureError("FAST rho tail requires one cold potential projection")
+            outcome.rho_tail_projection = prepare_rho_tail_projection(polar_dir, runner, outcome, potential)
         _check_cancel(cancel_check)
         res = solve_cold_steady(
             polar_dir, runner, sp, n_proc, solver_timeout, seeded=seeded,
@@ -11478,7 +11486,9 @@ def solve_polar_marched(
                     outcome.fast_wake_hold_guard = None
                     outcome.fast_rho_tail_hold_guard = None
                     outcome.fast_gas_selector_hold_guard = None
-                if selector and not finalizing and outcome.gas_selection is not None:
+                if not finalizing and ((selector and outcome.gas_selection is not None) or
+                        (rans_solver.fast_rho_tail_version is not None
+                         and (polar_dir / "pressure-initialization.json").is_file())):
                     # Preserve a refused startup or failed primary without
                     # manufacturing coefficients or retrying failed archival.
                     _check_cancel(cancel_check)

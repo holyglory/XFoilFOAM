@@ -32,6 +32,8 @@ _SELECTION = "openfoam/fast_gas_selector/selection.json"
 _INIT = "potentialFoam -initialiseUBCs -pName pXfoilfoamInitial"
 _STOCK_PASS = "stock-subsonic-v1.json"
 _STOCK_REFUSAL = "stock-sonic-refusal-v1.json"
+_TAIL_PASS = "rho-tail-subsonic-v1.json"
+_TAIL_REFUSAL = "rho-tail-sonic-refusal-v1.json"
 
 
 def _require(ok, reason):
@@ -74,7 +76,7 @@ def _projection_gate(context, freestream_squared, peak_squared):
                 subsonic=mach < 1 and not math.isclose(mach, 1, rel_tol=1e-12))
 
 
-def _stock_receipt(projection, gate):
+def _gate_receipt(projection, gate):
     return _encode(dict(version=1, guard="conserved_total_enthalpy_subsonic_v1",
                         projection=projection, gate=gate))
 
@@ -127,6 +129,59 @@ def _projection_evidence(case, context, spec, cells, log):
                 maximum_adiabatic_velocity=math.sqrt(limit2), freestream_sha256=_sha(original),
                 proposed_velocity_sha256=_sha(proposed), velocity_sha256=_sha(applied),
                 potential_log_sha256=_sha(log)), free2, peak2
+
+
+@dataclass(frozen=True)
+class RhoTailProjection:
+    context: CompressibleExecution
+    scope: str
+    digest: str
+
+
+def prepare_rho_tail_projection(directory, runner, outcome, result) -> RhoTailProjection:
+    """Finite-edge FAST has one cold projection and no alternative mesh."""
+    spec = outcome.spec
+    if (not isinstance(runner, BudgetedRunner) or runner.limit(spec) != 900
+            or not 0 < runner.consumed(spec) < 900 or runner.flow_execution.family != "rhoSimpleFoam"):
+        raise InfrastructureError("FAST rho tail refused startup ownership")
+    context = runner.flow_execution
+    projection, free2, peak2 = _projection(directory, context, spec, outcome.n_cells, result)
+    if not projection["applied"]:
+        raise InfrastructureError("FAST rho tail refused initialization fallback")
+    gate = _projection_gate(context, free2, peak2)
+    scope = projection["attempt_directory"]
+    receipt = _gate_receipt(projection, gate)
+    name = _TAIL_PASS if gate["subsonic"] else _TAIL_REFUSAL
+    with (directory / native.PRESSURE_INITIALIZATION_DIR / scope / name).open("xb") as stream:
+        stream.write(receipt)
+    if gate["subsonic"] is not True:
+        raise InfrastructureError("FAST rho tail refused startup local Mach")
+    return RhoTailProjection(context, scope, _sha(receipt))
+
+
+def verify_rho_tail_projection(directory, outcome):
+    """Require the original, successful pre-CFD decision and replay its bytes."""
+    from .fast_rho_tail_hold import _member
+
+    proof = outcome.rho_tail_projection
+    if not isinstance(proof, RhoTailProjection) or not re.fullmatch(r"attempt-[0-9a-f]{32}", proof.scope):
+        raise InfrastructureError("Missing FAST rho tail startup proof")
+    source = f"pressure_initialization/{proof.scope}"
+    archived = f"openfoam/pressure_initialization/{directory.name}/{proof.scope}"
+
+    def member(name, role):
+        return _member(directory, outcome, f"{source}/{name}", f"{archived}/{name}", role)
+
+    # _startup already checks the receipt and U.potential / U.applied.
+    for name in ("U.freestream", "original/0/T", "original/0/p", "original/constant/thermophysicalProperties"):
+        member(name, "dictionary")
+    projection, free2, peak2 = _projection_evidence(
+        directory, proof.context, outcome.spec, outcome.n_cells, member("log.potentialFoam", "log"))
+    gate = _projection_gate(proof.context, free2, peak2)
+    receipt = member(_TAIL_PASS, "quality_evidence")
+    if (projection["attempt_directory"] != proof.scope or not projection["applied"] or gate["subsonic"] is not True
+            or proof.digest != _sha(receipt) or receipt != _gate_receipt(projection, gate)):
+        raise InfrastructureError("Changed FAST rho tail startup proof")
 
 
 def _mesh(mesh, case, resolved, spec, requested, engine):
@@ -304,7 +359,7 @@ def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, canc
         attempt = case / native.PRESSURE_INITIALIZATION_DIR / projection["attempt_directory"]
         name = _STOCK_PASS if gate["subsonic"] else _STOCK_REFUSAL
         with (attempt / name).open("xb") as stream:
-            stream.write(_stock_receipt(projection, gate))
+            stream.write(_gate_receipt(projection, gate))
     _require(gate["subsonic"] is True, "replacement local Mach" if replacement else "stock local Mach")
     selection.capture(case, mesh, rejected=False)
     selection.selected = "segmented" if replacement else "stock"
@@ -394,7 +449,7 @@ def verify_gas_selection(directory: Path, outcome) -> tuple[str, str]:
         # The versioned receipt is included in members_sha256, the selection
         # digest and the archive. An old stock selection has no such proof.
         member = f"openfoam/pressure_initialization/{directory.name}/{scope}/{_STOCK_PASS}"
-        receipt = _stock_receipt(projection, gate)
+        receipt = _gate_receipt(projection, gate)
         _require(proof.members.get(member) == (attempt / _STOCK_PASS, "quality_evidence", len(receipt), _sha(receipt)),
                  "stock projection receipt")
     bundles = [a for a in outcome.evidence_artifacts if a.kind == "engine_bundle"]

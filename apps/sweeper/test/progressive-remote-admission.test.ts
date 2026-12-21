@@ -140,18 +140,21 @@ describe("registered FAST wake capability", () => {
     const f = serviceFixture();
     const lookup = gas ? f.fastGasSelectorWorkers : f.fastRhoTailWorkers;
     const {health,inventory,workers} = wakeFixture();
-    f.healthDetails.mockResolvedValue({...health,[versionKey]:1});
-    f.inventory.mockResolvedValue({...inventory,[versionKey]:1});
+    f.healthDetails.mockResolvedValue({...health,[versionKey]:1,fast_gas_projection_version:1});
+    f.inventory.mockResolvedValue({...inventory,[versionKey]:1,fast_gas_projection_version:1});
     await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
     expect(lookup).not.toHaveBeenCalled();
     expect(read(f.db).progressiveExecution?.[gateway]).toBe(1);
     expect(read(f.db).progressiveExecution?.[worker]).toBeUndefined();
-    for (const version of [undefined,2,true,"1",1]) {
+    for (const [version,projection] of [[undefined,1],[2,1],[true,1],["1",1],
+      [1,undefined],[1,true],[1,2],[1,"1"],[1,1]]) {
       await vi.advanceTimersByTimeAsync(30_001);
       probe(f.db,selected,true);
-      lookup.mockResolvedValue({...workers,[versionKey]:version});
+      lookup.mockResolvedValue({...workers,[versionKey]:version,fast_gas_projection_version:projection});
       await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
-      expect(read(f.db).progressiveExecution?.[worker]).toBe(version===1 ? 1 : undefined);
+      const expected = version===1 && projection===1 ? 1 : undefined;
+      expect(read(f.db).progressiveExecution?.[worker]).toBe(expected);
+      expect(read(f.db).progressiveExecution?.fastGasProjectionVersion).toBe(expected);
       expect(read(f.db).progressiveExecution?.fastWakeVersion).toBeUndefined();
       expect(progressiveWorkerCapabilityMetadata(f.db,performance.now(),"other")
         .progressiveExecution?.[worker]).toBeUndefined();
@@ -160,6 +163,7 @@ describe("registered FAST wake capability", () => {
     expect(f.fastWakeWorkers).not.toHaveBeenCalled();
     probe(f.db,selected,false);
     expect(read(f.db).progressiveExecution?.[worker]).toBeUndefined();
+    expect(read(f.db).progressiveExecution?.fastGasProjectionVersion).toBeUndefined();
   });
 
   it("uses only the ordinary two HTTP reads until this registration receives the pilot hint", async () => {
@@ -335,6 +339,7 @@ describe("registered FAST wake capability", () => {
     request.resources!.case_solver_budget_seconds = 900;
     const client = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
     let installed = false;
+    let legacy = "";
     const posted: unknown[] = [];
     const preflight = (candidate: typeof request) => gas
       ? client.prepareFastGasSelectorSubmission(candidate) : client.submitPolar(candidate);
@@ -342,12 +347,14 @@ describe("registered FAST wake capability", () => {
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       calls.push(url);
       if (url.endsWith("/health")) return Response.json(installed
-        ? { ...health, [marker]: 1 } : { ...health, build_id: "05399527" });
-      if (url.endsWith("/capabilities")) return Response.json({ ...inventory, [marker]: 1 });
+        ? { ...health, [marker]: 1, fast_gas_projection_version:legacy==="health" ? undefined : 1 }
+        : { ...health, build_id: "05399527" });
+      if (url.endsWith("/capabilities")) return Response.json({ ...inventory, [marker]: 1,
+        fast_gas_projection_version:legacy==="inventory" ? undefined : 1 });
       if (url.endsWith(path)) {
         expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture");
         expect(init.redirect).toBe("error");
-        return Response.json({ ...workers, [marker]: 1 });
+        return Response.json({ ...workers, [marker]: 1, fast_gas_projection_version:legacy==="workers" ? undefined : 1 });
       }
       expect(new Headers(init.headers).has("authorization")).toBe(false);
       posted.push(JSON.parse(String(init.body)));
@@ -359,6 +366,10 @@ describe("registered FAST wake capability", () => {
     }
     await expect(preflight(request)).rejects.toMatchObject({ code: marker + "_mismatch" });
     installed = true;
+    for (legacy of ["health","inventory","workers"])
+      await expect(preflight(request)).rejects.toMatchObject({code:marker+"_mismatch"});
+    expect(posted).toEqual([]);
+    legacy = "";
     for (const edit of [{ [marker]: true }, { compressible_pressure_consistent: true },
       { compressible_startup: "freestream" }, { momentum_scheme: "upwind" }, { n_iterations: 2301 }]) {
       const bad = structuredClone(request);

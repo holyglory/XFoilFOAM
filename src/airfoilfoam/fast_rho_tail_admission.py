@@ -11,6 +11,9 @@ from .models import MeshParams, PolarPoint, PolarRequest, RansFailurePolicy, Sol
 from .openfoam.dialects import OPENCFD_2606
 
 FAST_RHO_TAIL_VERSION = 1
+# Independent of the request and recipe. Earlier v1 workers could solve
+# through a sonic projection and only certify the final window.
+FAST_GAS_PROJECTION_VERSION = 1
 FAST_RHO_TAIL_ITERATIONS = 2300
 FAST_RHO_TAIL_RECIPE = "openfoam-fast-rho-tail-v1"
 # Source audit 92e5e597, IEEE-754 network order, same value tuple as the HUB.
@@ -22,10 +25,11 @@ def rho_tail_available() -> bool:
     if "fast_rho_tail_hold_guard" not in PolarPoint.model_fields:
         return False
     try:
+        from .openfoam.fast_gas_selector import prepare_rho_tail_projection, verify_rho_tail_projection
         from .openfoam.fast_rho_tail_hold import guard_fast_rho_tail_hold
     except ImportError:
         return False
-    return callable(guard_fast_rho_tail_hold)
+    return all(callable(f) for f in (prepare_rho_tail_projection, verify_rho_tail_projection, guard_fast_rho_tail_hold))
 
 
 def require_rho_tail_solver(solver: SolverParams) -> None:
