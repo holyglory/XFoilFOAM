@@ -167,6 +167,7 @@ class GasSelection:
     request: PolarRequest
     starts: list[dict] = field(default_factory=list)
     selected: str | None = None
+    replacement_built: bool = False
     # Archive-relative name -> (original path, role, size, hash). Only the
     # refused stock case needs a separate prefix. The selected case uses the
     # normal evidence writer and paths checked by the existing rho guard.
@@ -260,7 +261,7 @@ def _start(selection, case, mesh, resolved, spec, airfoil, runner, outcome, canc
     if replacement:
         requested = requested.model_copy(update={"mesher": SEGMENTED})
     grid = _mesh(mesh, case, resolved, spec, requested, outcome.engine)
-    _require(outcome.n_cells == grid["n_cells"], "selected cell count")
+    _require(grid["direct"] and outcome.n_cells == grid["n_cells"], "indirect or mismatched mesh")
     if replacement:
         first = selection.starts[0]["mesh"]
         _require(grid["direct"] and first["direct"] and grid["mesher"] == SEGMENTED
@@ -328,6 +329,7 @@ def prepare_gas_startup(case, mesh, resolved, airfoil, request, runner, outcome,
     p._check_cancel(cancel_check)
     generated = p.prepare_mesh(directory, airfoil, alternative, spec.chord, mesher, runner,
                                cancel_check=cancel_check, validate=validate)
+    selection.replacement_built = True
     outcome.n_cells = generated.n_cells
     _start(selection, case, directory, alternative, spec, airfoil, runner, outcome, cancel_check, replacement=True)
     return directory, alternative
@@ -339,7 +341,9 @@ def verify_gas_selection(directory: Path, outcome) -> tuple[str, str]:
 
     proof = outcome.gas_selection
     _require(isinstance(proof, GasSelection) and proof.selected in ("stock", "segmented")
-             and proof.members and len(proof.starts) == (2 if proof.selected == "segmented" else 1),
+             and proof.replacement_built == (proof.selected == "segmented")
+             and proof.members and len(proof.starts) == (2 if proof.replacement_built else 1)
+             and proof.starts[0]["mesh"]["direct"] and proof.starts[0]["mesh"]["mesher"] == STOCK,
              "selection scope")
     chosen = proof.starts[-1]
     _require(chosen["projection"]["applied"] is True and chosen["projection"]["fallback_reason"] is None

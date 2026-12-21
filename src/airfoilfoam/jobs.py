@@ -45,6 +45,7 @@ from .pipeline import (
     StoredCaseOutcome,
     TransientResume,
     effective_mesh_params_for_airfoil,
+    prepare_mesh,
     prepare_mesh_with_recovery,
     resolve_mesh_params,
     run_case,
@@ -527,18 +528,28 @@ def execute_job(
                                 raise InfrastructureError("FAST wake requires a verified shared checkMesh result")
                             return verified
 
-                        mr, actual_resolved, _recovered = prepare_mesh_with_recovery(
-                            mesh_dir,
-                            airfoil,
-                            resolved,
-                            chord,
-                            requested_mesher,
-                            runner,
-                            cancel_check=ensure_not_cancelled,
-                            cache=None if gas_selector else cache,
-                            validate=validate,
-                            quality_warnings=mesh_quality_warnings,
-                        )
+                        if gas_selector:
+                            # The ordinary recovery ladder itself can choose
+                            # segmented-normal-20 or change wall height. Only
+                            # a direct stock projection may authorize a switch.
+                            actual_resolved = resolved
+                            mr = prepare_mesh(
+                                mesh_dir, airfoil, resolved, chord, requested_mesher, runner,
+                                cancel_check=ensure_not_cancelled, validate=validate,
+                            )
+                        else:
+                            mr, actual_resolved, _recovered = prepare_mesh_with_recovery(
+                                mesh_dir,
+                                airfoil,
+                                resolved,
+                                chord,
+                                requested_mesher,
+                                runner,
+                                cancel_check=ensure_not_cancelled,
+                                cache=cache,
+                                validate=validate,
+                                quality_warnings=mesh_quality_warnings,
+                            )
                     mesh_stats["count"] += 1
                     set_status(
                         JobState.running,
@@ -640,6 +651,9 @@ def execute_job(
         key = (chord, speed)
         aoa = item.outcome.spec.aoa_deg
         with lock:
+            if gas_selector and item.outcome.gas_selection is not None:
+                # The same singleton is reported as an attempt and a point.
+                mesh_stats["count"] = 1 + int(item.outcome.gas_selection.replacement_built)
             if accepted:
                 results.setdefault(key, {})[aoa] = (item.slug, item.outcome)
             else:

@@ -1643,7 +1643,8 @@ def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, 
     (90, [900, 318], None, None),
     (90, [900, 900], None, None),
     (90, [900], "potential_exit", None),
-    (90, [900], "recovered_mesh", None),
+    (90, [], "recovered_mesh", None),
+    (90, [], "negative_volume", None),
     (90, [900, 305], "bound", "segmented"),
     (90, [900, 305], "pressure", "segmented"),
     (90, [900, 305], "rho_exit", "segmented"),
@@ -1662,7 +1663,7 @@ def test_gas_selector_single_physical_trajectory(
     from airfoilfoam import pipeline
     from airfoilfoam.config import Settings
     from airfoilfoam.openfoam import fast_gas_selector as selector
-    from airfoilfoam.openfoam.runner import Runner, RunResult
+    from airfoilfoam.openfoam.runner import DeterministicMeshError, Runner, RunResult
     from test_rans_hold_continuation import RhoTailRunner
 
     gas_selector_request["speeds"] = [speed]
@@ -1674,18 +1675,21 @@ def test_gas_selector_single_physical_trajectory(
         "bound": {250: "bounding k, min: -1\n"},
         "pressure": {1: "pressureControl: p min -2431\n"},
     }.get(fault, {}), None)
-    projections, physical = [], []
+    projections, physical, grids = [], [], []
 
     class Applications(Runner):
         def run(self, case_dir, command, timeout=7200, monitor=None):
             app = command.split()[0]
             if app == "blockMesh":
+                grids.append(case_dir)
                 poly = case_dir / "constant/polyMesh"
                 poly.mkdir(parents=True, exist_ok=True)
                 for name in ("points", "faces", "owner", "neighbour", "boundary"):
                     (poly / name).write_text(f"{name} fixture {len(projections)}\n")
                 result = RunResult(command, 0, "nCells: 2\n")
             elif app == "checkMesh":
+                if fault == "negative_volume":
+                    return RunResult(command, 1, "negative volume\nFailed 1 mesh checks.\n")
                 result = RunResult(command, 0, "Mesh non-orthogonality Max: 36 average: 8\nMesh OK.\n")
             elif app == "foamDictionary":
                 assert command == "foamDictionary -entry purgeWrite -set 3 system/controlDict"
@@ -1747,6 +1751,12 @@ def test_gas_selector_single_physical_trajectory(
     job = str(source.execution_id)
     store = JobStore(settings)
     store.create(job, source)
+    if fault == "negative_volume":
+        with pytest.raises(DeterministicMeshError):
+            jobs.execute_job(job, source, settings=settings, store=store)
+        assert len(grids) == 1 and not projections and not physical
+        assert "negative volume" in (grids[0] / "log.checkMesh").read_text()
+        return
     result = jobs.execute_job(job, source, settings=settings, store=store)
     assert store.read_result(job) == result and store.read_request(job) == source
     polar, = result.polars
@@ -1754,7 +1764,9 @@ def test_gas_selector_single_physical_trajectory(
     assert projections == peaks, point
     assert len(physical) == (2 if fault == "hold_restart" else int(selected is not None)), point
     assert point.fast_rho_tail_hold_guard is None and point.fast_wake_hold_guard is None
-    assert not point.first_order_fallback and 0 < point.solver_active_seconds <= 900
+    assert len(grids) == result.scheduling.mesh_build_count == max(1, len(peaks))
+    assert not point.first_order_fallback and 0 <= point.solver_active_seconds <= 900
+    assert (point.solver_active_seconds > 0) == bool(peaks)
     artifacts = {a.path: a for a in point.evidence_artifacts}
     prefix = "a0/evidence/openfoam/fast_gas_selector/"
     selection = artifacts[prefix + "selection.json"]
