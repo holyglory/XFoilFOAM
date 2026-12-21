@@ -77,6 +77,7 @@ from .models import (
     NoSheddingCertificate,
     RansFailurePolicy,
     FastWakeHoldGuard,
+    FastRhoTailHoldGuard,
     RansHoldCertificate,
     RansHoldChannel,
     RansPrecalcPromotion,
@@ -161,6 +162,7 @@ from .postprocess.aperiodic import reduce_aperiodic_mean
 from .postprocess.residuals import parse_convergence, parse_local_steady_convergence
 from .openfoam.local_startup import solve_cold_steady
 from .openfoam.fast_wake_hold import guard_fast_wake_hold
+from .openfoam.fast_rho_tail_hold import guard_fast_rho_tail_hold
 from .openfoam.rans_hold import HOLD_MARKER, complete_rans_hold
 from .postprocess.unsteady import (
     CLEAN_CYCLE_CERTIFICATION_VERSION,
@@ -321,6 +323,7 @@ class CaseOutcome:
     #: omission and intentionally handled fail-closed by the control plane.
     rans_hold_certificate: Optional[RansHoldCertificate] = None
     fast_wake_hold_guard: Optional[FastWakeHoldGuard] = None
+    fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = None
     #: Solve tier that produced the reported values (contract echo):
     #: "rans" | "urans_precalc" | "urans_full".
     fidelity: str = "rans"
@@ -8725,6 +8728,7 @@ def _finalize_outcome(
     freestream_fallback: bool = False,
     cpu_tokens_held: int | None = None,
     fast_wake_stdout: str | None = None,
+    fast_rho_tail_stdout: str | None = None,
 ):
     """Parse forces, run the transient fallback if needed, compute y+ and images.
 
@@ -9286,7 +9290,7 @@ def _finalize_outcome(
     # y+
     _check_cancel(cancel_check)
     dialect = dialect_for_runner(runner)
-    runner.application(post_dir, dialect.y_plus_command)
+    y_plus_result = runner.application(post_dir, dialect.y_plus_command)
     _check_cancel(cancel_check)
     yplus_files = sorted(post_dir.glob("postProcessing/yPlus/*/yPlus.dat"))
     if yplus_files:
@@ -9560,7 +9564,16 @@ def _finalize_outcome(
         # The typed post-archive rejection keeps this attempt out of shippable
         # polar points even when its diagnostic coefficients happen to be finite.
         raise rans_media_rejection
-    if resolved.mesher == FAST_WAKE_MESHER:
+    tail_version = getattr(solver_params, "fast_rho_tail_version", None)
+    if tail_version is not None:
+        if (type(tail_version) is not int or tail_version != 1
+                or solver_params.flow_solver_family != "rhoSimpleFoam"
+                or solver_params.n_iterations != 2300 or resolved.mesher == FAST_WAKE_MESHER):
+            raise InfrastructureError("Invalid FAST rho tail hold scope")
+        if y_plus_result.returncode != 0 or y_plus_result.timed_out:
+            raise InfrastructureError("FAST rho tail requires successful yPlus")
+        guard_fast_rho_tail_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff)
+    elif resolved.mesher == FAST_WAKE_MESHER:
         guard_fast_wake_hold(case_dir, outcome, fast_wake_stdout, steady_coeff)
 
 
@@ -11404,15 +11417,19 @@ def solve_polar_marched(
                     **({"fresh_precalc_march": True} if fresh_precalc_march else {}),
                     **({"freestream_fallback": True} if freestream_fallback else {}),
                     **({"fast_wake_stdout": log} if resolved.mesher == FAST_WAKE_MESHER else {}),
+                    **({"fast_rho_tail_stdout": log}
+                       if getattr(rans_solver, "fast_rho_tail_version", None) is not None else {}),
                 )
             except JobCancelled:
                 raise
             except (OpenFOAMError, Exception) as exc:  # noqa: BLE001
                 _record_outcome_failure(outcome, exc)
-                if resolved.mesher == FAST_WAKE_MESHER:
+                if (resolved.mesher == FAST_WAKE_MESHER
+                        or getattr(rans_solver, "fast_rho_tail_version", None) is not None):
                     outcome.converged = False
                     outcome.rans_hold_certificate = None
                     outcome.fast_wake_hold_guard = None
+                    outcome.fast_rho_tail_hold_guard = None
             _record_unexceptional_rans_rejection(outcome)
             outcome.solver_active_seconds = case_solver_seconds(runner, spec)
             outcome.solver_budget = case_solver_budget(runner, spec)

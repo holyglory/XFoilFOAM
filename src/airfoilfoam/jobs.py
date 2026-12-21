@@ -136,6 +136,7 @@ def _outcome_to_point(job_id: str, slug: str, outcome: CaseOutcome) -> PolarPoin
         no_shedding_certificate=outcome.no_shedding_certificate,
         rans_hold_certificate=outcome.rans_hold_certificate,
         fast_wake_hold_guard=outcome.fast_wake_hold_guard,
+        fast_rho_tail_hold_guard=outcome.fast_rho_tail_hold_guard,
         fidelity=outcome.fidelity,
         steady_history=outcome.steady_history,
         quality_warnings=outcome.quality_warnings,

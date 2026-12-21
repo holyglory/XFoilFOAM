@@ -1629,6 +1629,26 @@ class FastWakeHoldGuard(BaseModel, extra="forbid", strict=True):
         return self
 
 
+class FastRhoTailHoldGuard(BaseModel, extra="forbid", strict=True):
+    """Positive rhoSimpleFoam proof. Pressure limiting covers the entire solve."""
+
+    version: int = Field(ge=1, le=1)
+    start_iteration: int = Field(ge=1)
+    end_iteration: int = Field(le=2300)
+    sample_count: int = Field(ge=200, le=200)
+    k_bound_iterations: int = Field(ge=0, le=0)
+    omega_bound_iterations: int = Field(ge=0, le=0)
+    pressure_limited_iterations: int = Field(ge=0, le=0)
+    log_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    coefficient_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def exact_window(self) -> "FastRhoTailHoldGuard":
+        if self.end_iteration - self.start_iteration + 1 != self.sample_count:
+            raise ValueError("FAST rho tail requires a contiguous window")
+        return self
+
+
 class PolarPoint(BaseModel):
     solver_budget: Optional[CaseSolverBudget] = None
     solver_active_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False,
@@ -1706,6 +1726,9 @@ class PolarPoint(BaseModel):
         "publishable RANS hold evidence.",
     )
     fast_wake_hold_guard: Optional[FastWakeHoldGuard] = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuard] = Field(
         default=None, exclude_if=lambda value: value is None,
     )
     fidelity: Literal["rans", "urans_precalc", "urans_full"] = Field(
