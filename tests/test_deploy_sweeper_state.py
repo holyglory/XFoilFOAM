@@ -4120,11 +4120,24 @@ case "$*" in
   "inspect --format {{.HostConfig.ShmSize}} hz-solver2-postgres-1") echo 1073741824; exit 0 ;;
   "exec "*" node -e "*)
     [[ "$FAKE_HZ_FAULT" != bad-proof ]] || exit 89
-    echo '["old-build","3afbe6017e6410120dddeddf01f6e65cb4cb85bb25d652ca7321502d511e96d5"]'
+    # Independent eight-file fingerprints of R99 and R100e. Both containers
+    # must keep the original engine build, including on migration rollback.
+    original=3afbe6017e6410120dddeddf01f6e65cb4cb85bb25d652ca7321502d511e96d5
+    replacement=5df8bb1ab21962972288dec6d0ee1658aca696f69176b1bea29cfd8b40ba8967
+    if [[ "$2" == "$HZ_CONTROL_SWEEPER_ID" ]]; then
+      digest=$original
+      if [[ "$FAKE_HZ_FAULT" == replacement-on-original ]]; then digest=$replacement; fi
+    else
+      [[ "$2" == "$FAKE_NEW_ID" ]] || exit 89
+      digest=$replacement
+      if [[ "$FAKE_HZ_FAULT" == original-on-replacement ]]; then digest=$original; fi
+    fi
+    printf '["old-build","%s"]\n' "$digest"
     exit 0 ;;
   *" ps --status running -q sweeper")
     if [[ -f "$CALL_LOG.stopped" ]]; then exit 0; fi
-    if [[ -f "$CALL_LOG.new" || ( "$FAKE_HZ_FAULT" == changed && -f "$CALL_LOG.built" ) ]]; then
+    if [[ ( -f "$CALL_LOG.new" && "$FAKE_HZ_FAULT" != not-replaced ) ||
+          ( "$FAKE_HZ_FAULT" == changed && -f "$CALL_LOG.built" ) ]]; then
       echo "$FAKE_NEW_ID"
     else
       echo "$HZ_CONTROL_SWEEPER_ID"
@@ -4171,6 +4184,7 @@ exec "$(dirname "$0")/base-docker" "$@"
 @pytest.mark.parametrize("fault", [
     "drain", "already", "bad-proof", "changed", "timeout", "late", "migration",
     "lost-ack", "rollback", "restore-failed", "unknown",
+    "replacement-on-original", "original-on-replacement", "not-replaced",
 ])
 def test_control_plane_deploy_hz_transfer_handoff(hz_control_handoff, fault):
     import hashlib
@@ -4204,12 +4218,17 @@ def test_control_plane_deploy_hz_transfer_handoff(hz_control_handoff, fault):
     calls = Path(env["CALL_LOG"]).read_text()
     assert "test-only" not in log and "control-plane-token" not in log
     assert (result.returncode == 0) == (fault in ("drain", "already")), log
-    assert (" stop sweeper" in calls) == (fault in ("drain","already","late","migration","restore-failed")), log
-    assert (" run --rm --no-deps node-api" in calls) == (fault in ("drain","already","migration","restore-failed"))
+    migration_attempted = fault in (
+        "drain", "already", "migration", "restore-failed", "original-on-replacement", "not-replaced",
+    )
+    assert (" stop sweeper" in calls) == (migration_attempted or fault == "late"), log
+    assert (" run --rm --no-deps node-api" in calls) == migration_attempted
     assert not any(action in calls for action in ("recreate postgres", " api worker", " exec -T worker", " exec -T api "))
-    if fault == "bad-proof":
+    if fault in ("bad-proof", "replacement-on-original"):
         assert not app.is_symlink() and " build " not in calls
-    if fault == "changed":
+    if fault in ("replacement-on-original", "original-on-replacement"):
+        assert "unreviewed HZ transfer writer" in log
+    if fault in ("changed", "not-replaced"):
         assert "changed HZ sweeper" in log
     if fault == "already":
         assert query("SELECT xmin FROM sync_api_settings") == xmin
@@ -4225,18 +4244,21 @@ def test_control_plane_deploy_hz_transfer_handoff(hz_control_handoff, fault):
     if fault in ("lost-ack", "rollback"):
         assert "commit acknowledgement missing" in log
         assert (query("SELECT xmin FROM sync_api_settings") == xmin) == (fault == "rollback")
-    if fault in ("unknown", "restore-failed"):
+    if fault in ("unknown", "restore-failed", "original-on-replacement", "not-replaced"):
         assert marker.stat().st_mode & 0o777 == 0o600
         assert query("SELECT remote_solver_transfer_paused FROM sync_api_settings") == "t"
         intent = marker.read_bytes()
         assert b"test-only" not in intent
         assert subprocess.run([promote], env=env, capture_output=True).returncode == 12
-        env["FAKE_HZ_FAULT"] = "none"
         recover = [app / "scripts/deploy/vps-redeploy.sh", "--reconcile-hz-transfer"]
         env["HZ_CONTROL_TRANSFER_RECONCILE"] = "0"*64
         assert subprocess.run(recover, env=env, capture_output=True).returncode == 12
         assert marker.read_bytes() == intent
         env["HZ_CONTROL_TRANSFER_RECONCILE"] = hashlib.sha256(intent).hexdigest()
+        if fault == "original-on-replacement":
+            assert subprocess.run(recover, env=env, capture_output=True).returncode == 12
+            assert marker.read_bytes() == intent
+        env["FAKE_HZ_FAULT"] = "none"
         query("UPDATE sweeper_state SET enabled=true")
         assert subprocess.run(recover, env=env, capture_output=True).returncode == 12
         assert marker.read_bytes() == intent

@@ -20,13 +20,14 @@ import time
 from uuid import UUID
 
 
-# Reviewed R99 transfer admission paths, independent of the replacement image.
+# Transfer admission paths from R99 227d643a and R100e cefad117, respectively.
 WRITER_FILES = [
     "archive-reclaim-service", "index", "progressive-archive-reclaim",
     "progressive-archive-service", "progressive-delivery-selection",
     "progressive-publication-selection", "progressive-worker-archive-delivery", "remote-solver",
 ]
-WRITER_SHA = "3afbe6017e6410120dddeddf01f6e65cb4cb85bb25d652ca7321502d511e96d5"
+ORIGINAL_WRITER_SHA = "3afbe6017e6410120dddeddf01f6e65cb4cb85bb25d652ca7321502d511e96d5"
+REPLACEMENT_WRITER_SHA = "5df8bb1ab21962972288dec6d0ee1658aca696f69176b1bea29cfd8b40ba8967"
 WRITER_PROBE = r"""
 const fs = require('node:fs'), h = require('node:crypto').createHash('sha256');
 for (const name of process.argv.slice(1)) {
@@ -94,12 +95,17 @@ class Handoff:
     def query(self, sql):
         return json.loads(run(self.psql, (TIMEOUTS + "\n" + sql + "\n").encode()))
 
-    def writer(self, old=True):
+    def writer(self, expected="original"):
         current = run([*self.compose, "ps", "--status", "running", "-q", "sweeper"])
-        require(re.fullmatch("[0-9a-f]{64}", current) and (not old or current == self.binding["writer"]),
+        original = current == self.binding["writer"]
+        # A reviewed recovery may follow either side of the switch. The original
+        # digest belongs only to the exact container recorded before the pause.
+        role = "original" if original else "replacement"
+        require(re.fullmatch("[0-9a-f]{64}", current) and expected in (role, "reconcile"),
                 "missing or changed HZ sweeper")
         proof = run(["docker", "exec", current, "node", "-e", WRITER_PROBE, *WRITER_FILES])
-        require(json.loads(proof) == [self.binding["build"], WRITER_SHA], "unreviewed HZ transfer writer")
+        digest = ORIGINAL_WRITER_SHA if original else REPLACEMENT_WRITER_SHA
+        require(json.loads(proof) == [self.binding["build"], digest], "unreviewed HZ transfer writer")
 
     def preflight(self):
         require(not os.path.lexists(self.path), "pending HZ handoff needs reconciliation")
@@ -203,8 +209,8 @@ SELECT json_build_array({IDENTITY}, s.remote_solver_transfer_paused,
             previous = busy
             time.sleep(min(2, max(0, end - time.monotonic())))
 
-    def restore(self, row):
-        self.writer(old=False)
+    def restore(self, row, expected):
+        self.writer(expected)
         paused, outcome, _ = self.inspect(row)
         if paused != row["prior"]:
             require(paused and outcome == "committed", "cannot attribute changed pause")
@@ -244,10 +250,10 @@ def main():
         require(not run([*compose, "ps", "--status", "running", "-q", "sweeper"]),
                 "old sweeper still running")
         require(not handoff.counts(row, 0), "late HZ claim after writer stop")
-    elif action in ("restore", "reconcile"):
+    elif action in ("restore-original", "restore-replacement", "reconcile"):
         pin = os.environ.get("HZ_CONTROL_TRANSFER_RECONCILE") if action == "reconcile" else None
         require(action != "reconcile" or pin, "missing recovery pin")
-        handoff.restore(handoff.read_intent(pin))
+        handoff.restore(handoff.read_intent(pin), action.removeprefix("restore-"))
     else:
         raise ValueError("invalid handoff action")
 

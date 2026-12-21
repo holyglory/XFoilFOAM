@@ -195,8 +195,10 @@ check_hz_request() {
 }
 
 restore_hz_transfer() {
+  local action=restore-original
+  if ((DEPLOY_MIGRATION_COMPLETED)); then action=restore-replacement; fi
   HZ_HANDOFF_ARMED=0
-  hz_transfer restore || {
+  hz_transfer "$action" || {
     echo "HZ transfer restoration unconfirmed. Keep the intent for reviewed reconciliation." >&2
     return 12
   }
