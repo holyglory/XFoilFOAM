@@ -18,7 +18,7 @@ from threading import Event, Lock, Thread
 from typing import ContextManager, Iterator, Literal
 
 import numpy as np
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -995,6 +995,28 @@ def create_app() -> FastAPI:
             "registered_disabled_engines": [
                 dialect.identity.model_dump(mode="json") for dialect in disabled
             ],
+        }
+
+    @app.get("/capabilities/fast-wake-workers", include_in_schema=False)
+    def fast_wake_workers(response: Response, authorization: str | None = Header(default=None)) -> dict:
+        """Explicit controller probe only. Ordinary inventory reads never inspect Celery."""
+        _require_control_plane_bearer(settings.control_plane_token, authorization)
+        response.headers["Cache-Control"] = "no-store"
+        from ..worker_control import require_fast_wake_workers
+
+        try:
+            if OPENCFD_2606 not in enabled_dialects():
+                raise RuntimeError("FAST wake pool disabled")
+            require_fast_wake_workers(OPENCFD_2606.queue_name, OPENCFD_2606.identity)
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail={"code": "fast_wake_version_mismatch"},
+                headers={"Cache-Control": "no-store"},
+            ) from error
+        return {
+            "engine": OPENCFD_2606.identity.model_dump(mode="json"),
+            "execution_pool": OPENCFD_2606.queue_name,
+            "fast_wake_version": FAST_WAKE_VERSION,
         }
 
     @app.get("/cache/stats")

@@ -1,0 +1,39 @@
+import { sql } from "drizzle-orm";
+import type { DB } from "./client";
+import { parseProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
+
+/** Ask only this authenticated registration to sample its serving pool. This
+ * hint is not a claim, an operator grant, or an execution authorization. */
+export async function wantsFastWakeProbe(db: DB, solverId: string, advertised: unknown) {
+  if (parseProgressiveRemoteCapabilities(advertised)?.fastWakeGatewayVersion !== 1)
+    return false;
+  // The controller can roll out before the separate pilot migration. A hub
+  // without the policy tables must continue serving ordinary heartbeats.
+  const [schema] = await db.execute(sql`
+    SELECT to_regclass('progressive_fast_wake_policies') IS NOT NULL AS installed
+  `);
+  if (!schema?.installed) return false;
+  const [demand] = await db.execute(sql`
+    SELECT EXISTS (
+      SELECT FROM progressive_fast_wake_policies policy
+      JOIN progressive_fast_wake_grants permit USING (review_sha256)
+      LEFT JOIN progressive_fast_wake_claims spent USING (unit_id)
+      WHERE policy.solver_id = ${solverId}::uuid AND (
+        (spent.unit_id IS NULL AND policy.expires_at > clock_timestamp() AND NOT EXISTS (
+          SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256 = policy.review_sha256
+        ))
+        OR EXISTS (
+          -- Disable/expiry closes unused offers. An already issued assignment
+          -- still needs fresh readiness until its own first start.
+          SELECT FROM progressive_cfd_attempts attempt
+          JOIN sim_jobs job ON job.id = attempt.sim_job_id
+          JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id = job.id
+          WHERE attempt.token = spent.attempt_token AND attempt.unit_id = spent.unit_id
+            AND dispatch.solver_id = policy.solver_id AND attempt.outcome = 'running'
+            AND attempt.finished_at IS NULL AND job.status = 'pending' AND job.engine_job_id IS NULL
+        )
+      )
+    ) AS requested
+  `);
+  return demand?.requested === true;
+}

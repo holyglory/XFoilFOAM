@@ -12,6 +12,7 @@ import type {
   EngineExecutionStopProof,
   EngineCacheStats,
   EngineHealth,
+  FastWakeWorkerReadiness,
   EngineIdentity,
   EngineMaintenanceDiskResponse,
   EngineMaintenanceJobsResponse,
@@ -38,7 +39,7 @@ import type {
   RenderFieldResponse,
 } from "./types";
 import { parseArchiveCleanCycleRecoveryProgress } from "./types";
-import { fastWakeReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
+import { fastWakeGatewayReady, fastWakeWorkersReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import {
   LEGACY_OPENCFD_2406_ENGINE,
   OPENCFD_2606_NUMERICS2_ENGINE,
@@ -116,7 +117,7 @@ export interface EngineClientOptions {
   /** Historical-read bridge. Missing structured identity is accepted only
    * when the caller explicitly expects the legacy OpenCFD-v2406 identity. */
   allowLegacyMissingIdentity?: boolean;
-  /** Dedicated server-to-server bearer token for destructive evidence cleanup. */
+  /** Existing server-to-server credential for protected controller calls. */
   controlPlaneToken?: string;
 }
 
@@ -497,6 +498,21 @@ export class EngineClient {
     );
   }
 
+  /** Never called by ordinary health, queue or capability readers. */
+  async fastWakeWorkers(opts?: EngineCallOptions): Promise<FastWakeWorkerReadiness | null> {
+    if (!this.controlPlaneToken) return null;
+    const proof = await this.json<unknown>(
+      "/capabilities/fast-wake-workers", Math.min(opts?.timeoutMs ?? 5000, 5000), {
+        headers: {
+          authorization: `Bearer ${this.controlPlaneToken}`,
+          "cache-control": "no-store, no-cache",
+        },
+        redirect: "error",
+      },
+    );
+    return fastWakeWorkersReady(proof) ? proof : null;
+  }
+
   /** Do the live reads before acquiring admission locks or spending the hub
    * start window. Bind the result to one immutable request on this client. */
   async prepareFastWakeSubmission(
@@ -511,12 +527,13 @@ export class EngineClient {
       timeoutMs: Math.min(opts?.timeoutMs ?? 5000, 5000),
     };
     const checkedAt = performance.now();
-    const [health, inventory] = await Promise.all([
+    const [health, inventory, workers] = await Promise.all([
       this.healthDetails(probe),
       this.capabilities(probe),
+      this.fastWakeWorkers(probe),
     ]);
-    if (!fastWakeReady(health, inventory))
-      throw new EngineError("Engine has not confirmed FAST wake v1", undefined, "fast_wake_version_mismatch");
+    if (!fastWakeGatewayReady(health, inventory) || !fastWakeWorkersReady(workers))
+      throw new EngineError("Gateway or worker pool has not confirmed FAST wake v1", undefined, "fast_wake_version_mismatch");
     let used = false;
     return () => {
       if (used || performance.now() - checkedAt >= 60_000)

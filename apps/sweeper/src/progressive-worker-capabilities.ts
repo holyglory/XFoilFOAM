@@ -6,7 +6,8 @@ import type { EngineClient } from "@aerodb/engine-client";
 import {
   ENGINE_IDENTITY_MISMATCH_CODE,
   EngineError,
-  fastWakeReady,
+  fastWakeGatewayReady,
+  fastWakeWorkersReady,
   isEngineIdentity,
   isEngineCapabilityDescriptor,
 } from "@aerodb/engine-client";
@@ -16,6 +17,7 @@ import {
 } from "./progressive-remote-capabilities";
 
 interface Observation {
+  wakeSolverId?: string;
   checkedAt: number;
   sampledAt: string;
   capabilities: ProgressiveRemoteCapabilities | null;
@@ -24,18 +26,43 @@ interface Observation {
 
 const observations = new WeakMap<DB, Observation>();
 const pending = new WeakMap<DB, Promise<void>>();
+const wakeRequests = new WeakMap<DB, { solverId: string; requestedAt: number }>();
+
+/** A successful authenticated heartbeat can request observation, never admission.
+ * The existing refresh loop owns all broker work. No timer or job is created. */
+export function recordFastWakeProbeRequest(db: DB, solverId: string, requested: boolean) {
+  if (requested) wakeRequests.set(db, { solverId, requestedAt: performance.now() });
+  else {
+    wakeRequests.delete(db);
+    const observation = observations.get(db);
+    if (observation) delete observation.wakeSolverId;
+  }
+}
+
+function wakeRequested(db: DB, solverId: string | null | undefined, now: number) {
+  const request = wakeRequests.get(db);
+  return request != null && request.solverId === solverId &&
+    now >= request.requestedAt && now - request.requestedAt < 60_000;
+}
 
 export function progressiveWorkerCapabilityMetadata(
   db: DB,
   now = performance.now(),
+  solverId?: string | null,
 ) {
   const observation = observations.get(db);
   const fresh =
     !!observation?.capabilities &&
     now >= observation.checkedAt &&
     now - observation.checkedAt < 60000;
+  let progressiveExecution = fresh ? observation.capabilities : null;
+  if (progressiveExecution?.fastWakeVersion &&
+      (observation?.wakeSolverId !== solverId || !wakeRequested(db, solverId, now))) {
+    progressiveExecution = { ...progressiveExecution };
+    delete progressiveExecution.fastWakeVersion;
+  }
   return {
-    progressiveExecution: fresh ? observation.capabilities : null,
+    progressiveExecution,
     progressiveExecutionObservedAt: fresh ? observation.sampledAt : null,
   };
 }
@@ -43,6 +70,7 @@ export function progressiveWorkerCapabilityMetadata(
 export async function refreshProgressiveWorkerCapabilities(
   db: DB,
   engine: EngineClient,
+  solverId?: string | null,
 ): Promise<void> {
   const previous = observations.get(db);
   const now = performance.now();
@@ -62,10 +90,12 @@ export async function refreshProgressiveWorkerCapabilities(
     let contractMismatch = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      const [health, inventory] = await Promise.race([
+      const probe = wakeRequested(db, solverId, checkedAt);
+      const [health, inventory, workers] = await Promise.race([
         Promise.all([
           engine.healthDetails({ timeoutMs: 5000 }),
           engine.capabilities({ timeoutMs: 5000 }),
+          probe ? engine.fastWakeWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
         ]),
         new Promise<never>((_, reject) => {
           timeout = setTimeout(
@@ -99,7 +129,10 @@ export async function refreshProgressiveWorkerCapabilities(
         capabilities = parseProgressiveRemoteCapabilities({
           version: 1,
           solverBudgetVersion: 2,
-          ...(fastWakeReady(health, inventory) ? { fastWakeVersion: 1 } : {}),
+          ...(fastWakeGatewayReady(health, inventory) ? {
+            fastWakeGatewayVersion: 1,
+            ...(probe && fastWakeWorkersReady(workers) ? { fastWakeVersion: 1 } : {}),
+          } : {}),
           ...(health.checkpoint_archive_version === 1 ? { checkpointArchiveVersion: 1 } : {}),
           ...(health.local_time_step_version === 1 &&
           inventory.local_time_step_version === 1
@@ -126,6 +159,7 @@ export async function refreshProgressiveWorkerCapabilities(
         checkedAt,
         sampledAt,
         capabilities,
+        wakeSolverId: solverId ?? undefined,
         attemptedAt: checkedAt,
       });
     } else {
@@ -153,12 +187,15 @@ export async function runProgressiveWorkerCapabilityService(
   while (!signal.aborted) {
     try {
       const [settings] = await db.execute(
-        sql`SELECT remote_solver_enabled FROM sync_api_settings WHERE id = 1`,
+        sql`SELECT remote_solver_enabled, remote_solver_registered_id FROM sync_api_settings WHERE id = 1`,
       );
       if (signal.aborted) break;
       if (settings?.remote_solver_enabled)
-        await refreshProgressiveWorkerCapabilities(db, engine);
-      else observations.delete(db);
+        await refreshProgressiveWorkerCapabilities(db, engine, settings.remote_solver_registered_id as string | null);
+      else {
+        observations.delete(db);
+        wakeRequests.delete(db);
+      }
     } catch (error) {
       observations.delete(db);
       console.error(

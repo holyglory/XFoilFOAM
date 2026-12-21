@@ -389,6 +389,13 @@ export interface JobStatus {
   execution_pool?: string | null;
 }
 
+/** Only returned by the authenticated, live worker probe. */
+export interface FastWakeWorkerReadiness {
+  engine: EngineIdentity;
+  execution_pool: string;
+  fast_wake_version: 1;
+}
+
 export interface EngineHealth {
   fast_wake_version?: number | null;
   neuralfoil_geometry_fit_version?: number;

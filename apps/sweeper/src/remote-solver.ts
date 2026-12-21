@@ -92,6 +92,7 @@ import { mirrorProgressiveRemoteJob } from "./progressive-remote-jobs";
 import { submitProgressiveRemoteJob } from "./progressive-remote-submission";
 import {
   progressiveWorkerCapabilityMetadata,
+  recordFastWakeProbeRequest,
   refreshProgressiveWorkerCapabilities,
 } from "./progressive-worker-capabilities";
 import { and, eq, getTableColumns, gt, inArray, notInArray, or, sql } from "drizzle-orm";
@@ -1122,9 +1123,12 @@ async function heartbeat(
   },
   solvedCount?: number,
   pushedCount?: number,
-  progressiveMetadata?: ReturnType<typeof progressiveWorkerCapabilityMetadata>,
+  capabilityDb?: DB,
 ): Promise<RemoteSolverHeartbeatResult> {
   if (!settings.remoteSolverRegisteredId) return "transient_failure";
+  const solverId = settings.remoteSolverRegisteredId;
+  const progressiveMetadata = capabilityDb
+    ? progressiveWorkerCapabilityMetadata(capabilityDb, performance.now(), solverId) : null;
   let response: Response;
   try {
     response = await fetch(
@@ -1151,6 +1155,8 @@ async function heartbeat(
     return "transient_failure";
   }
   if (response.status === 404) return "not_found";
+  if (response.ok && capabilityDb)
+    recordFastWakeProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-wake-probe") === "1");
   return response.ok ? "ok" : "transient_failure";
 }
 
@@ -1258,7 +1264,7 @@ async function reportRemoteSolverFleetHeartbeat(
     telemetry,
     counters?.solvedCount,
     counters?.pushedCount,
-    progressiveWorkerCapabilityMetadata(capabilityDb),
+    capabilityDb,
   );
   return { remoteCap, reservedCpuSlots, heartbeatResult };
 }
@@ -7533,7 +7539,7 @@ export async function reconcileRemoteSolverTick(
       return false;
     }
     await measureRemoteReconciliationStep("capabilities", () =>
-      refreshProgressiveWorkerCapabilities(db, engine),
+      refreshProgressiveWorkerCapabilities(db, engine, settings.remoteSolverRegisteredId),
     );
     if (!settings.remoteSolverRegisteredId || !settings.remoteSolverAuthToken) {
       if (!settings.upstreamSecret)

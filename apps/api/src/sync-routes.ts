@@ -81,6 +81,7 @@ import {
 } from "@aerodb/db";
 import { recordProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeRegisteredShortWorkOnly } from "@aerodb/db/registered-short-work-only";
+import { wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
 import {
   canonicalRemoteHubBaseUrl,
   parseGasThermodynamicModel,
@@ -7787,6 +7788,9 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       .returning();
     if (!solver)
       return reply.code(404).send({ error: "registered solver not found" });
+    // A missing/unavailable pilot must never fail an ordinary fleet heartbeat.
+    if (await wantsFastWakeProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
+      reply.header("x-xfoilfoam-fast-wake-probe", "1");
     return { ok: true, solver: remoteSolverStatusPayload(solver) };
   });
 

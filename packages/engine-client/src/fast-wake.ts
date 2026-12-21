@@ -4,7 +4,7 @@ import {
   OPENCFD_2606_NUMERICS2_ENGINE,
   sameEngineIdentity,
 } from "./engine-identity";
-import type { EngineCapabilities, EngineHealth, MeshParams, PolarRequest } from "./types";
+import type { EngineCapabilities, EngineHealth, FastWakeWorkerReadiness, MeshParams, PolarRequest } from "./types";
 
 const prefix = "blockmesh-cgrid-fast-wake";
 export const FAST_WAKE_MESHER_V1 = prefix + "-v1";
@@ -16,7 +16,7 @@ export function isFastWakeEngine(engine: unknown): boolean {
 }
 
 /** A gateway-wide version cannot authorize a different adapter or route. */
-export function fastWakeReady(health: EngineHealth, inventory: EngineCapabilities): boolean {
+export function fastWakeGatewayReady(health: EngineHealth, inventory: EngineCapabilities): boolean {
   if (
     health.status !== "ok" || health.mesh_recovery_version !== 3 ||
     health.solver_budget_version !== 2 || inventory.solver_budget_version !== 2 ||
@@ -28,6 +28,13 @@ export function fastWakeReady(health: EngineHealth, inventory: EngineCapabilitie
   const routes = inventory.engines?.filter(route => route?.routing_key === FAST_WAKE_POOL);
   return routes?.length === 1 && isEngineCapabilityDescriptor(routes[0]) &&
     isFastWakeEngine(routes[0].engine) && routes[0].steady && routes[0].mesh_evidence;
+}
+
+export function fastWakeWorkersReady(value: unknown): value is FastWakeWorkerReadiness {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proof = value as Partial<FastWakeWorkerReadiness>;
+  return proof.fast_wake_version === 1 && proof.execution_pool === FAST_WAKE_POOL &&
+    isFastWakeEngine(proof.engine);
 }
 
 export function isFastWakeMesher(mesher: unknown): boolean {
