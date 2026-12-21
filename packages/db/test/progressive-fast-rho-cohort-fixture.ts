@@ -550,9 +550,18 @@ async function verifyCompactCohort(db:DB,scope:FastRhoCohortScope,archive:Report
         contentSignature:envelope.contentSignature,pilotWindowId:windowId})).toMatchObject({kind:"wait"});
     });
     await startThroughApi(db,envelope,windowId);
-    await exerciseFastPilotReport(db,envelope,archive,i===0 ? "pressure-stop" : "accepted");
-    // The failed stock/compact pressure guard cannot schedule a second
-    // trajectory. Check the actual settlement, not just the missing credit.
+    if (i===0) {
+      await exerciseFastPilotReport(db,envelope,archive,"pressure-stop");
+    } else {
+      // Only the signed report and guard agree on the substituted hash.
+      // Keep the original authorized attempt for each custody/replay refusal
+      // and the subsequent delivery of its exact archived bytes.
+      for (const change of ["changed-mesh","changed-final"] as const) {
+        await rollback(db,change,tx=>exerciseFastPilotReport(tx,envelope,archive,change));
+      }
+      await exerciseFastPilotReport(db,envelope,archive,"accepted");
+    }
+    // A pressure refusal must leave a terminal gap with no retry or URANS plan.
     expect(await db.execute(sql`SELECT u.state,u.attempts,a.outcome,
         a.finished_at IS NOT NULL AS finished,a.token=m.attempt_token AS exact_spend,
         recipe.recipe#>>'{selection,solver}' AS family,recipe.recipe->>'recipe_id' AS recipe,
