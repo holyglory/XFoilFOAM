@@ -913,7 +913,7 @@ async function verifyPilotWithdrawal(db: DB, envelope: Envelope, campaignId: str
 async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressive-fast-wake-policy").FastWakePolicyScope,
   digest: string, ...[family, hook]:
     | [family:"wake", refreshPair?: () => Promise<string>]
-    | [family:"rho"]
+    | [family:"rho", afterEnd?: (envelope: Envelope, windowId: string) => Promise<void>]
     | [family:"gas" | "gas-v2", verify: (envelope: Envelope) => Promise<void>]) {
   const {previewRegisteredShortWorkOnly, enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly,
     registeredShortWorkOnlyStatus,verifyRegisteredFastPilot} = await import("../src/registered-short-work-only");
@@ -1122,6 +1122,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     expect(await start(db)).toMatchObject({kind:"wait"});
     await endRegisteredShortWorkOnly(db,solverId,windowId);
     expect(await start(db)).toMatchObject({kind:"wait"});
+    if (family==="rho") await hook?.(dispatch.envelope,windowId);
   } finally {
     if (priorRole===undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=priorRole;
@@ -3011,4 +3012,5 @@ export async function verifyAutomaticNeverStartedProof(db: DB,envelope: Envelope
 
 
 // The pilots share only fixture plumbing and the ordinary ingestion journey.
-export const pilotFixture = { rollback,compose,bindNext,exerciseFastPilotReport,verifyDedicatedFastWindow };
+export const pilotFixture = { rollback,compose,bindNext,exerciseFastPilotReport,verifyDedicatedFastWindow,
+  pilotWorkerObservation,verifyPilotWithdrawal };

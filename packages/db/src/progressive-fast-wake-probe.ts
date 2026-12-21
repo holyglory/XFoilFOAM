@@ -14,7 +14,16 @@ export async function wantsFastWakeProbe(db: DB, solverId: string, advertised: u
 export async function wantsFastRhoTailProbe(db: DB, solverId: string, advertised: unknown) {
   if (parseProgressiveRemoteCapabilities(advertised)?.fastRhoTailGatewayVersion !== 1)
     return false;
-  return wantsPilotProbe(db, solverId, "progressive_fast_rho_tail");
+  if (await wantsPilotProbe(db, solverId, "progressive_fast_rho_tail")) return true;
+  const [schema] = await db.execute(sql`SELECT to_regclass('progressive_fast_rho_cohorts') IS NOT NULL AS installed`);
+  if (!schema?.installed) return false;
+  const [demand] = await db.execute(sql`
+    SELECT 1 FROM progressive_fast_rho_cohorts c WHERE c.solver_id=${solverId}::uuid
+      AND c.expires_at>statement_timestamp()
+      AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)
+      AND EXISTS (SELECT FROM progressive_fast_rho_cohort_members m WHERE m.review_sha256=c.review_sha256
+        AND m.attempt_token IS NULL) LIMIT 1`);
+  return !!demand;
 }
 
 export async function wantsFastGasSelectorProbe(db: DB, solverId: string, advertised: unknown) {

@@ -14,14 +14,14 @@ import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture
 const { rollback, compose, bindNext, exerciseFastPilotReport } = pilotFixture;
 type RetainPilotArchive = Parameters<typeof exerciseFastPilotReport>[2];
 
-export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector?: 1 | 2) {
+export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector?: 1 | 2, cohort = false) {
   const {previewFastRhoTailPolicy,activateFastRhoTailPolicy,disableFastRhoTailPolicy} =
     await import("../src/progressive-fast-rho-tail-policy");
   const { OPENCFD_2606_NUMERICS2_ENGINE } = await import("../../engine-client/src/engine-identity");
   const { authorizeProgressiveRemoteStart } = await import("../src/progressive-remote-start");
   const { wantsFastRhoTailProbe } = await import("../src/progressive-fast-wake-probe");
   await rollback(root,"per-plan FAST rho tail",async db => {
-    const [parent] = await db.execute(sql`SELECT id,plan_revision_id,epoch_id FROM progressive_generations
+    const [parent] = await db.execute(sql`SELECT id,plan_revision_id,epoch_id,scope_signature FROM progressive_generations
       WHERE campaign_id=${campaignId}::uuid AND status='active'`);
     const campaign = {campaignId,planRevisionId:String(parent.plan_revision_id),epochId:String(parent.epoch_id)};
     const solverId = randomUUID();
@@ -33,10 +33,13 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     const adoption = await previewFastPassPolicy(db,campaign);
     await activateFastPassPolicy(db,campaign,adoption.reviewSha256);
     await refreshFastPassTargets(db,campaign.epochId);
+    if (cohort) for (let page=0;page<4;page++)
+      if (!await refreshFastPassTargets(db,campaign.epochId)) break;
     const units = await db.execute(sql`SELECT unit.id,unit.work_id,unit.recipe,target.mach FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id JOIN polar_analysis_targets target ON target.id=work.target_id
-      WHERE work.generation_id=${parent.id}::uuid AND work.stage=2 ORDER BY target.mach DESC,unit.ordinal`);
-    expect(units).toHaveLength(2);
+      WHERE work.generation_id=${parent.id}::uuid AND work.stage=2
+      ORDER BY target.mach DESC,(target.physical#>>'{reference,referenceLengthM}')::float8,work.target_id,unit.ordinal`);
+    expect(units).toHaveLength(cohort ? 98 : 2);
     const scope = {...campaign,generationId:String(parent.id),solverId,unitIds:units.map(u=>String(u.id)),
       expiresAt:new Date(Date.now()+3600_000).toISOString()};
     const gateway = {version:1,solverBudgetVersion:2,meshRecoveryVersion:3,uransRecoveryVersion:14,
@@ -51,6 +54,19 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
       claimProgressiveCfdBatch(tx,{owner:"rho-tail-pilot",leaseSeconds:120,maximumUnits:8,
         solverBudgetVersion:2,fastRhoTailVersion:version,remoteSolverId:solver,preferredWorkId:String(units[0].work_id)});
     expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(false);
+    if (cohort) {
+      const {verifyRhoCohort} = await import("./progressive-fast-rho-cohort-fixture");
+      const one = {...scope,unitIds:[scope.unitIds[0]]};
+      const {reviewSha256} = await previewFastRhoTailPolicy(db,one);
+      await activateFastRhoTailPolicy(db,one,reviewSha256);
+      await pilotFixture.verifyDedicatedFastWindow(db,one,reviewSha256,"rho",async (preceding,pilotWindowId)=>{
+        await exerciseFastPilotReport(db,preceding,archive,"accepted");
+        await refreshFastPassTargets(db,campaign.epochId);
+        await verifyRhoCohort(db,{...scope,pilotWindowId,scopeSignature:String(parent.scope_signature),
+          unitIds:scope.unitIds.slice(1,97)},scope.unitIds[97],preceding,archive);
+      });
+      return;
+    }
     if (selector) {
       const api = await import("../src/progressive-fast-rho-tail-policy");
       const v2 = selector===2;

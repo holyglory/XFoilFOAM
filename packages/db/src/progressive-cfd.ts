@@ -388,14 +388,24 @@ export async function claimProgressiveCfdUnit(
     // A selector claim requires its own exclusive paused window.
     const rhoKind: RhoPilotKind = pilot?.plan.gasV2ReviewSha256 ? "gas_selector_v2" : pilot?.plan.gasReviewSha256 ? "gas_selector" : "rho_tail";
     const family = rhoPilot(rhoKind);
-    const rhoDigest = family.selector ? pilot?.plan.gasV2ReviewSha256 ?? pilot?.plan.gasReviewSha256 : pilot?.plan.rhoReviewSha256;
+    const cohortDigest = pilot?.plan.version===4 ? pilot.plan.cohortReviewSha256 : undefined;
+    const rhoDigest = family.selector ? pilot?.plan.gasV2ReviewSha256 ?? pilot?.plan.gasReviewSha256
+      : cohortDigest ?? pilot?.plan.rhoReviewSha256;
     const rhoSolver = (!pilot || (rhoDigest && pilot[family.capability]===family.version)) &&
       !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion===2 && input[family.capability]===family.version ? input.remoteSolverId ?? "" : "";
     if (pilot && !wakeSolver && !rhoSolver) return null;
+    // A v4 offer is never a v3 grant. Probe the indexed member for the exact
+    // candidate. Do not fetch a list or rehash other members on a claim.
+    const cohortOffer = sql`EXISTS (SELECT FROM progressive_fast_rho_cohort_members m
+      JOIN progressive_fast_rho_cohorts c USING(review_sha256)
+      WHERE m.unit_id=unit.id AND m.attempt_token IS NULL AND c.expires_at>clock_timestamp()
+        ${cohortDigest ? sql`AND m.review_sha256=${cohortDigest} AND c.solver_id=${rhoSolver}::uuid` : sql``}
+        AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=m.review_sha256))`;
     const ordinaryFresh = sql`(unit.id NOT IN (${rhoTailOffersSql()}) AND
-      unit.id NOT IN (${rhoTailOffersSql(undefined,"gas_selector")}))`;
-    const fastCandidate = sql`(${fastWakeCandidateSql(wakeSolver)} AND
+      unit.id NOT IN (${rhoTailOffersSql(undefined,"gas_selector")}) AND NOT ${cohortOffer})`;
+    const fastCandidate = cohortDigest ? sql`unit.state='pending' AND unit.attempts=0 AND unit.active_seconds=0 AND ${cohortOffer}`
+      : sql`(${fastWakeCandidateSql(wakeSolver)} AND
       (unit.attempts<>0 OR ${ordinaryFresh} ${rhoSolver ? sql`OR unit.id IN (${rhoTailOffersSql(rhoSolver,rhoKind)})` : sql``}))`;
     const localStepPolicy = currentLocalStepPolicySql();
     const effectiveRecipe = progressiveCfdUnitRecipeSql(localStepPolicy);
@@ -497,7 +507,8 @@ export async function claimProgressiveCfdUnit(
     )`;
     // V1 admits complete FAST groups. Maintenance instead restricts each
     // ordinary candidate and each fill, without overriding its sealed recipe.
-    const shortOnlyFilter = pilot ? sql`generation.id=${pilot.plan.generationId}::uuid
+    const shortOnlyFilter = pilot && cohortDigest ? sql`generation.id=${pilot.plan.generationId}::uuid`
+      : pilot ? sql`generation.id=${pilot.plan.generationId}::uuid
       AND unit.id=ANY(${sql.param([...pilot.plan.wakeUnitIds,...pilot.plan.rhoUnitIds,...(pilot.plan.gasUnitIds ?? [])])}::uuid[])`
       : maintenance ? steadyMaintenanceCandidateSql() : shortOnly ? sql`(${managedFast} OR ${progressiveCohortInitializedSql()}) AND (
       ${registeredShortWorkOnlyCandidateSql({
@@ -569,8 +580,8 @@ export async function claimProgressiveCfdUnit(
         coalesce((SELECT high_allowed FROM progressive_admission_frontier frontier
           WHERE frontier.campaign_id = campaign.id), true) AS high_allowed,
         managed.campaign_id IS NOT NULL AS fast_pass, managed.high AS fast_high,
-        CASE WHEN managed.campaign_id IS NOT NULL THEN managed.fast_complete
-          ELSE NOT EXISTS (${campaignCandidate("stage2")}) END AS all_stage3
+        ${pilot ? sql`managed.fast_complete` : sql`CASE WHEN managed.campaign_id IS NOT NULL THEN managed.fast_complete
+          ELSE NOT EXISTS (${campaignCandidate("stage2")}) END`} AS all_stage3
       FROM sim_campaigns campaign
       LEFT JOIN fast_pass_frontier managed ON managed.campaign_id = campaign.id
       WHERE ${pilot ? sql`campaign.id=${pilot.plan.campaignId}::uuid AND campaign.status='paused'
@@ -919,7 +930,14 @@ export async function claimProgressiveCfdUnit(
     // are repeated before the pilot gets a single fresh attempt.
     if (!candidates.length && fastOnly && campaign.fast_high===false && rhoSolver &&
         (!input.allowedSolverFamilies || input.allowedSolverFamilies.includes("rhoSimpleFoam"))) {
-      const heads = await connection.execute(sql`
+      const heads = await connection.execute(cohortDigest ? sql`
+        SELECT m.unit_id FROM progressive_fast_rho_cohort_members m
+        JOIN progressive_fast_pass_targets page ON page.work_id=m.work_id AND NOT page.dirty
+          AND NOT page.high AND m.unit_id=ANY(page.ready_ids)
+        JOIN progressive_cfd_units u ON u.id=m.unit_id AND u.work_id=m.work_id
+          AND u.state='pending' AND u.attempts=0 AND u.active_seconds=0
+        WHERE m.review_sha256=${cohortDigest} AND m.attempt_token IS NULL
+        ORDER BY m.position LIMIT ${RHO_TAIL_LIMIT}` : sql`
         SELECT permit.unit_id FROM ${family.policies} policy
         JOIN ${family.grants} permit USING(review_sha256)
         WHERE policy.plan_revision_id=${campaign.current_plan_revision_id}::uuid
@@ -938,7 +956,7 @@ export async function claimProgressiveCfdUnit(
               LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
             )`,undefined,true,tx);
             return offer;
-          },rhoKind);
+          },rhoKind,cohortDigest);
           if (reviewed) {
             candidates = [reviewed];
             break;
@@ -983,7 +1001,8 @@ export async function claimProgressiveCfdUnit(
     if (pilot) {
       if (!fastOnly || campaign.fast_high!==false || unit.stage!==2 || unit.generation_id!==pilot.plan.generationId ||
           (unit.wake ? unit.rhoPilot || !pilot.plan.wakeUnitIds.includes(unit.id)
-                     : unit.rhoPilot!==rhoKind || !(family.selector ? pilot.plan.gasUnitIds : pilot.plan.rhoUnitIds)?.includes(unit.id))) return null;
+                     : unit.rhoPilot!==rhoKind || (!cohortDigest &&
+                       !(family.selector ? pilot.plan.gasUnitIds : pilot.plan.rhoUnitIds)?.includes(unit.id)))) return null;
       // Serialize with end/replacement, including a standalone claim. Do not
       // wait for a solver lock while holding the campaign and admission gate.
       const [locked] = await connection.execute(sql`SELECT id FROM registered_remote_solvers
@@ -991,6 +1010,7 @@ export async function claimProgressiveCfdUnit(
       if (!locked) return null;
       const current = await registeredWindowForNewClaim(connection,pilot.plan.solverId,true);
       if (!current || !("pilot" in current) || current.id!==registered!.id ||
+          (cohortDigest && (current.pilot.plan.version!==4 || current.pilot.plan.cohortReviewSha256!==cohortDigest)) ||
           (unit.wake ? current.pilot.fastWakeVersion!==1 : current.pilot[family.capability]!==family.version)) return null;
     }
     // Resolve ALL policy keys through the unchanged ordinary selector first.
@@ -1178,7 +1198,8 @@ export async function claimProgressiveCfdUnit(
         lease_until = clock_timestamp() + ${input.leaseSeconds} * interval '1 second', attempts = attempts + 1,
         error = CASE WHEN retry_after IS NOT NULL THEN NULL ELSE error END, retry_after = NULL
       WHERE unit.id = ${unit.id} AND ${unit.wake ? sql`unit.state IN ('pending','gap') AND unit.attempts=1` : sql`unit.state='pending'`}
-        ${unit.rhoPilot ? sql`AND unit.attempts=0 AND unit.active_seconds=0 AND unit.id IN (${rhoTailOffersSql(rhoSolver,rhoKind)})`
+        ${unit.rhoPilot ? sql`AND unit.attempts=0 AND unit.active_seconds=0 AND
+          ${cohortDigest ? cohortOffer : sql`unit.id IN (${rhoTailOffersSql(rhoSolver,rhoKind)})`}`
           : fastOnly && unit.attempts===0 ? sql`AND ${ordinaryFresh}` : sql``}
         AND ${diagnosticReviewsCleared} ${enabledGuard} ${recheckPass}
       RETURNING unit.id
@@ -1188,7 +1209,18 @@ export async function claimProgressiveCfdUnit(
       INSERT INTO progressive_cfd_attempts (token, unit_id, owner, lease_until)
       SELECT ${token}, id, lease_owner, lease_until FROM progressive_cfd_units WHERE id = ${unit.id}
     `);
-    if (unit.rhoPilot) {
+    if (cohortDigest && pilot && unit.rhoPilot==="rho_tail") {
+      const [spent] = await connection.execute(sql`
+        UPDATE progressive_fast_rho_cohort_members m
+        SET window_id=${registered!.id}::uuid,attempt_token=${token}::uuid
+        FROM progressive_fast_rho_cohorts c
+        WHERE m.unit_id=${unit.id}::uuid AND m.review_sha256=${cohortDigest} AND m.attempt_token IS NULL
+          AND c.review_sha256=m.review_sha256 AND c.solver_id=${rhoSolver}::uuid
+          AND clock_timestamp()<${pilot.plan.expiresAt}::timestamptz AND c.expires_at>clock_timestamp()
+          AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)
+        RETURNING m.attempt_token`);
+      if (!spent) throw Error("FAST rho cohort closed before attempt creation");
+    } else if (unit.rhoPilot) {
       const [spent] = await connection.execute(sql`
         INSERT INTO ${family.claims}(unit_id,attempt_token)
         SELECT permit.unit_id,${token}::uuid FROM ${family.grants} permit

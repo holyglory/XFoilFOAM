@@ -1,5 +1,5 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
-import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 } from "./progressive-fast-rho-tail";
+import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, rhoCohortBindingSql } from "./progressive-fast-rho-tail";
 import { hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2, hasFastRhoTailHoldProof, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/fast-wake";
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
@@ -906,7 +906,11 @@ export async function settleProgressiveCfdExecution(
         EXISTS (SELECT FROM progressive_fast_gas_selector_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS gas_claim,
         EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit WHERE permit.unit_id=unit.id
-          AND permit.attempt_token=attempt.token) AS rho_claim,
+          AND permit.attempt_token=attempt.token UNION ALL SELECT FROM progressive_fast_rho_cohort_members cohort
+          WHERE cohort.attempt_token=attempt.token) AS rho_claim,
+        (NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_members cohort WHERE cohort.attempt_token=attempt.token)
+          OR ${rhoCohortBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
+            sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`)}) AS cohort_valid,
         EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS wake_claim,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
@@ -1068,7 +1072,7 @@ export async function settleProgressiveCfdExecution(
             unit.gas_claim === true && unit.stage === 2 && unit.accepted === true
           : rho || unit.rho_claim
           ? job.rho_tail === 1 && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
-            unit.rho_claim === true && unit.stage === 2 && unit.accepted === true
+            unit.rho_claim === true && unit.cohort_valid === true && unit.stage === 2 && unit.accepted === true
           : wake || unit.wake_claim
           ? job.mesher === FAST_WAKE_MESHER_V1 && unit.wake_claim === true && unit.stage === 2 && unit.accepted === true
           : unit.accepted === true || (unit.stage === 2 && unit.informative === true));

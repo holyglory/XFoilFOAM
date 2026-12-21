@@ -1926,6 +1926,13 @@
       "when": 1797832800000,
       "tag": "0274_fast_gas_selector_v2",
       "breakpoints": true
+    },
+    {
+      "idx": 275,
+      "version": "7",
+      "when": 1797843600000,
+      "tag": "0275_paused_fast_rho_cohort",
+      "breakpoints": true
     }
   ]
 }

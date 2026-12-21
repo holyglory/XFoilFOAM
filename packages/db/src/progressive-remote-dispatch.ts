@@ -347,7 +347,8 @@ export async function bindProgressiveRemoteDispatch(
         AND generation.status = 'active' AND ${effectiveProgressiveStageSql()} = work.stage AND work.stage = ${envelope.scope.stage}
         AND ${progressiveFastBindingSql(sql`${steady} AND unit.recipe#>>'{selection,solver}' = ${solverRequest?.flow_solver_family ?? null}`)}
         AND (${usesFastRhoTail(envelope.request)} OR NOT EXISTS (
-          SELECT FROM progressive_fast_rho_tail_claims tail WHERE tail.attempt_token=attempt.token))
+          SELECT FROM progressive_fast_rho_tail_claims tail WHERE tail.attempt_token=attempt.token
+          UNION ALL SELECT FROM progressive_fast_rho_cohort_members cohort WHERE cohort.attempt_token=attempt.token))
         AND (${usesFastGasSelector(envelope.request)} OR NOT EXISTS (
           SELECT FROM progressive_fast_gas_selector_claims selector WHERE selector.attempt_token=attempt.token))
         AND (${envelope.request.mesh?.mesher === FAST_WAKE_MESHER} OR NOT EXISTS (

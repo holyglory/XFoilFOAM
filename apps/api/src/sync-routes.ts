@@ -7802,7 +7802,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       .returning();
     if (!solver)
       return reply.code(404).send({ error: "registered solver not found" });
-    // Fleet heartbeats also reset probe demand between admission ticks. A V3
+    // Fleet heartbeats also reset probe demand between admission ticks. A dedicated
     // window owns that demand until explicit end, including after the last
     // grant. Never fall back to another review on invalid or stale identity.
     const advertised = body.metadata?.progressiveExecution;
@@ -7812,8 +7812,10 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       : undefined;
     const sameRegistration = solver.credentialVersion === authenticated.credentialVersion &&
       solver.instanceId === authenticated.instanceId && solver.authTokenHash === authenticated.authTokenHash && !solver.revokedAt;
-    const probes = sameRegistration && active?.plan.version === 3
-      ? await fastPilotDrainProbes(db, active.plan, solver, body.metadata).catch(() => null)
+    const dedicated = active && (active.plan.version === 3 || active.plan.version === 4)
+      ? {id:active.id,plan:active.plan} : null;
+    const probes = sameRegistration && dedicated
+      ? await fastPilotDrainProbes(db, dedicated.plan, solver, body.metadata).catch(() => null)
       : null;
     const ordinary = sameRegistration && active === null;
     if (probes?.wake || (ordinary && await wantsFastWakeProbe(db, solver.id, advertised).catch(() => false)))
@@ -7828,7 +7830,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
     // window still owns the worker until explicit end. This is a restriction,
     // never start authority. Keep telemetry live on a malformed window.
     if (wantsFence) {
-      const fence = active === null ? "ordinary" : active?.plan.version === 3 ? active.id : "hold";
+      const fence = active === null ? "ordinary" : dedicated ? dedicated.id : "hold";
       reply.header("x-xfoilfoam-fast-pilot-fence", fence);
     }
     return { ok: true, solver: remoteSolverStatusPayload(solver) };

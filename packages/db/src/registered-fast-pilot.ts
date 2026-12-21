@@ -11,9 +11,11 @@ import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-ex
 import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
 import { isFastRhoTailRequestV1 } from "../../engine-client/src/fast-rho-tail";
 import { pilotDispatchesClosed } from "./registered-fast-pilot-drain";
+import { cohortRegistration, REGISTERED_RHO_COHORT, rhoCohortHeader } from "./progressive-fast-rho-cohort";
 
 export const REGISTERED_FAST_PILOT = "paused-fast-pilot-only-v3";
 export interface FastPilotReviews {
+  cohortReviewSha256?: string;
   wakeReviewSha256?: string | null;
   rhoReviewSha256?: string | null;
   gasReviewSha256?: string | null;
@@ -22,7 +24,8 @@ export interface FastPilotReviews {
 
 // Expiry closes permission to start. Only an explicit end releases exclusivity.
 // Also hold on a partially malformed tag, before interpreting the plan itself.
-export const fastPilotFenceSql = sql`(plan->>'version'='3' OR plan->>'policy'=${REGISTERED_FAST_PILOT})`;
+export const fastPilotFenceSql = sql`(plan->>'version' IN ('3','4') OR
+  plan->>'policy' IN (${REGISTERED_FAST_PILOT},${REGISTERED_RHO_COHORT}))`;
 
 type PilotKind = "wake" | RhoPilotKind;
 const table = (kind: PilotKind, name: "policies" | "disables" | "claims" | "grants") =>
@@ -84,7 +87,9 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
   const {wakeReviewSha256: wakeDigest, rhoReviewSha256: rhoDigest, gasReviewSha256: gasDigest} = reviews;
   const v2Digest = reviews.gasV2ReviewSha256;
   const selectorDigest = v2Digest ?? gasDigest;
-  if ((!wakeDigest && !rhoDigest && !selectorDigest) || (gasDigest && v2Digest) ||
+  const cohortDigest = reviews.cohortReviewSha256;
+  if ((!wakeDigest && !rhoDigest && !selectorDigest && !cohortDigest) || (gasDigest && v2Digest) ||
+      (cohortDigest!==undefined && (!cohortDigest || [wakeDigest,rhoDigest,gasDigest,v2Digest].some(v=>v!=null))) ||
       (selectorDigest && (wakeDigest || rhoDigest)) ||
       [wakeDigest,rhoDigest,gasDigest,v2Digest].some(value =>
       value!=null && (typeof value!=="string" || !/^[0-9a-f]{64}$/.test(value)))) return null;
@@ -92,7 +97,10 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
   const rho = rhoDigest ? await reviewedList(db,"rho_tail",rhoDigest,solverId,until,purpose) : null;
   const gas = selectorDigest ? await reviewedList(db,v2Digest ? "gas_selector_v2" : "gas_selector",
     selectorDigest,solverId,until,purpose) : null;
-  const scope = gas ?? wake ?? rho;
+  const cohort = cohortDigest ? await rhoCohortHeader(db,cohortDigest,solverId,until,purpose==="observation") : null;
+  if (cohortDigest && (!cohort || worker.capabilities.fastRhoTailGatewayVersion!==1 ||
+      analysisContentHash(cohort.worker)!==analysisContentHash(cohortRegistration(worker.plan)))) return null;
+  const scope = cohort ?? gas ?? wake ?? rho;
   if (!scope || (wakeDigest && !wake) || (rhoDigest && !rho) ||
       (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
   const {fastWakeVersion, fastRhoTailVersion, fastGasSelectorVersion, fastGasSelectorGatewayVersion,
@@ -100,7 +108,9 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
   if (gas && (v2Digest ? fastGasSelectorV2GatewayVersion!==2 : fastGasSelectorGatewayVersion!==1)) return null;
   const registration = worker.plan;
   const plan = {
-    version: 3, policy: REGISTERED_FAST_PILOT, solverId, expiresAt: until.toISOString(),
+    ...(cohort ? {version:4 as const,policy:REGISTERED_RHO_COHORT,cohortReviewSha256:cohortDigest!,memberCount:cohort.memberCount}
+      : {version:3 as const,policy:REGISTERED_FAST_PILOT}),
+    solverId, expiresAt: until.toISOString(),
     workerInstanceId: registration.workerInstanceId, workerName: registration.workerName,
     credentialVersion: registration.credentialVersion, workerBuild: registration.workerBuild,
     cpuCapacity: registration.cpuCapacity, cpuBudget: registration.cpuBudget,
@@ -109,7 +119,7 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
     // Pin the required contract, not the transient probe. The corresponding
     // worker readiness above is only emitted after a fresh positive probe.
     workerCapabilitiesSha256: analysisContentHash({...stable, ...(v2Digest ? {fastGasSelectorV2GatewayVersion} : gas ? {fastGasSelectorGatewayVersion} : {}),
-      ...(gas || rho ? {requiredGasProjectionVersion:1} : {})}),
+      ...(gas || rho || cohort ? {requiredGasProjectionVersion:1} : {})}),
     campaignId:scope.campaignId,epochId:scope.epochId,generationId:scope.generationId,planRevisionId:scope.planRevisionId,
     wakeReviewSha256:wakeDigest ?? null, wakeUnitIds:wake?.ids ?? [],
     rhoReviewSha256:rhoDigest ?? null, rhoUnitIds:rho?.ids ?? [],
@@ -122,7 +132,7 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
 
 export type FastPilotBinding = NonNullable<Awaited<ReturnType<typeof fastPilotBinding>>>;
 
-/** Observation only, for the authenticated heartbeat's unended V3 window.
+/** Observation only, for the authenticated heartbeat's unended dedicated window.
  * Rebuild the immutable binding even after expiry or withdrawal. A gateway
  * can bootstrap a lost probe, but cannot attest pool readiness or idleness. */
 export async function fastPilotDrainProbes(db: DB, plan: FastPilotBinding["plan"],
@@ -142,7 +152,7 @@ export async function fastPilotDrainProbes(db: DB, plan: FastPilotBinding["plan"
   if (!binding || analysisContentHash(binding.plan)!==analysisContentHash(plan)) return null;
   return {
     wake: !!plan.wakeReviewSha256 && capabilities.fastWakeGatewayVersion===1,
-    rho: !!plan.rhoReviewSha256 && capabilities.fastRhoTailGatewayVersion===1,
+    rho: (plan.version===4 || !!plan.rhoReviewSha256) && capabilities.fastRhoTailGatewayVersion===1,
     gas: !!plan.gasReviewSha256 && capabilities.fastGasSelectorGatewayVersion===1,
     gasV2: !!plan.gasV2ReviewSha256 && capabilities.fastGasSelectorV2GatewayVersion===2,
   };
@@ -174,6 +184,19 @@ export async function ownsFastPilotClaim(
   db: DB, binding: FastPilotBinding, kind: PilotKind, unitId: string, token: string,
 ) {
   const {plan} = binding;
+  if (plan.version===4) {
+    if (kind!=="rho_tail" || binding.fastRhoTailVersion!==1) return false;
+    const [row] = await db.execute(sql`
+      SELECT m.receipt,m.receipt_sha256 FROM progressive_fast_rho_cohort_members m
+      JOIN progressive_fast_rho_cohorts c USING(review_sha256)
+      JOIN registered_short_work_only_windows w ON w.id=m.window_id AND w.solver_id=c.solver_id
+      WHERE m.unit_id=${unitId}::uuid AND m.attempt_token=${token}::uuid
+        AND c.review_sha256=${plan.cohortReviewSha256} AND c.solver_id=${plan.solverId}::uuid
+        AND w.plan_sha256=${analysisContentHash(plan)}
+        AND w.ended_at IS NULL AND w.expires_at>clock_timestamp() AND c.expires_at>=w.expires_at
+        AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)`);
+    return !!row && analysisContentHash(row.receipt)===row.receipt_sha256;
+  }
   const wake = kind==="wake";
   const v2 = kind==="gas_selector_v2";
   const gas = v2 || kind==="gas_selector";

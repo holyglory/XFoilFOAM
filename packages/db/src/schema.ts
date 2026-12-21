@@ -7601,6 +7601,7 @@ export const progressiveWork = pgTable(
     pendingTargetIdx: index("progressive_work_pending_target_idx")
       .on(table.generationId, table.stage, table.targetId, table.id)
       .where(sql`${table.state} = 'pending'`),
+    targetOwnerIdx: index("progressive_work_target_owner_idx").on(table.targetId,table.id),
     stageCheck: check(
       "progressive_work_stage_check",
       sql`${table.stage} IN (1, 2, 3)`,
@@ -9169,6 +9170,42 @@ export const registeredShortWorkOnlyWindows = pgTable(
     deadline: check("registered_short_work_only_windows_deadline_check", sql`${w.expiresAt}>${w.openedAt} AND ${w.expiresAt}<=${w.openedAt}+interval '7 days'`),
   }),
 );
+
+// Paused registered research authority. The numerical recipe stays rho-tail v1.
+export const progressiveFastRhoCohorts = pgTable("progressive_fast_rho_cohorts", {
+  reviewSha256: text("review_sha256").primaryKey(),
+  planRevisionId: uuid("plan_revision_id").notNull().unique().references(() => simCampaignPlanRevisions.id, { onDelete: "cascade" }),
+  generationId: uuid("generation_id").notNull().references(() => progressiveGenerations.id, { onDelete: "cascade" }),
+  solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id),
+  pilotWindowId: uuid("pilot_window_id").notNull().unique().references(() => registeredShortWorkOnlyWindows.id),
+  pilotReviewSha256: text("pilot_review_sha256").notNull().unique().references(() => progressiveFastRhoTailPolicies.reviewSha256, { onDelete: "cascade" }),
+  header: jsonb("header").notNull(),
+  memberHashes: text("member_hashes").array().notNull(),
+  activatedAt: timestamp("activated_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, t => ({ probe: index("progressive_fast_rho_cohorts_probe_idx").on(t.solverId,t.expiresAt) }));
+
+export const progressiveFastRhoCohortDisables = pgTable("progressive_fast_rho_cohort_disables", {
+  reviewSha256: text("review_sha256").primaryKey().references(() => progressiveFastRhoCohorts.reviewSha256, { onDelete: "cascade" }),
+  disabledAt: timestamp("disabled_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+});
+
+export const progressiveFastRhoCohortMembers = pgTable("progressive_fast_rho_cohort_members", {
+  unitId: uuid("unit_id").primaryKey().references(() => progressiveCfdUnits.id, { onDelete: "cascade" }),
+  reviewSha256: text("review_sha256").notNull().references(() => progressiveFastRhoCohorts.reviewSha256, { onDelete: "cascade" }),
+  position: integer("position").notNull(),
+  workId: uuid("work_id").notNull().references(() => progressiveWork.id, { onDelete: "cascade" }),
+  targetId: text("target_id").notNull().references(() => polarAnalysisTargets.id),
+  receipt: jsonb("receipt").notNull(),
+  receiptSha256: text("receipt_sha256").notNull(),
+  windowId: uuid("window_id").references(() => registeredShortWorkOnlyWindows.id),
+  attemptToken: uuid("attempt_token").unique().references(() => progressiveCfdAttempts.token),
+}, t => ({
+  position: unique().on(t.reviewSha256,t.position),
+  work: unique().on(t.reviewSha256,t.workId),
+  target: unique().on(t.reviewSha256,t.targetId),
+  ready: index("progressive_fast_rho_cohort_ready_idx").on(t.reviewSha256,t.position).where(sql`${t.attemptToken} IS NULL`),
+}));
 
 export const progressiveWorkerReports = pgTable(
   "progressive_worker_reports",

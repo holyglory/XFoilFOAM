@@ -1,15 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
-import { sql, type SQL } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
 import {
-  REGISTERED_FAST_PILOT, fastPilotBinding, fastPilotDrained, fastPilotFenceSql, matchesFastPilotDispatch,
+  REGISTERED_FAST_PILOT, fastPilotBinding, fastPilotDrained, fastPilotDrainProbes, fastPilotFenceSql, matchesFastPilotDispatch,
   type FastPilotReviews, type FastPilotBinding,
 } from "./registered-fast-pilot";
+import { checkUnopenedRhoCohort, REGISTERED_RHO_COHORT } from "./progressive-fast-rho-cohort";
+import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
+import { registeredRemoteSolvers } from "./schema";
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { normalizeProgressiveMaterialDomainRecoveryRecipeSql } from "./progressive-cfd-numerical-recovery";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
@@ -67,7 +70,8 @@ function shortWorkOnlyPolicy(policy: string = REGISTERED_SHORT_WORK_ONLY_POLICY)
 }
 
 function windowPolicy(policy?: string) {
-  return policy === REGISTERED_STEADY_MAINTENANCE || policy === REGISTERED_FAST_PILOT ? policy : shortWorkOnlyPolicy(policy);
+  return policy === REGISTERED_STEADY_MAINTENANCE || policy === REGISTERED_FAST_PILOT ||
+    policy === REGISTERED_RHO_COHORT ? policy : shortWorkOnlyPolicy(policy);
 }
 
 /** Read-only policy preview, not a reservation or a claim that work is eligible. */
@@ -78,13 +82,16 @@ export async function previewRegisteredShortWorkOnly(
   const selectedPolicy = windowPolicy(policy);
   solverId = solverIdentity(solverId);
   if (!Number.isFinite(until.getTime())) throw new Error("An absolute expiry is required");
-  if (selectedPolicy === REGISTERED_FAST_PILOT) {
+  if (selectedPolicy === REGISTERED_FAST_PILOT || selectedPolicy === REGISTERED_RHO_COHORT) {
     const binding = reviews && await fastPilotBinding(db,solverId,until,reviews);
-    if (!binding || (binding.plan.wakeReviewSha256 && binding.fastWakeVersion!==1) ||
+    if (!binding || binding.plan.policy!==selectedPolicy ||
+        (binding.plan.version===4 && binding.fastRhoTailVersion!==1) ||
+        (binding.plan.wakeReviewSha256 && binding.fastWakeVersion!==1) ||
         (binding.plan.rhoReviewSha256 && binding.fastRhoTailVersion!==1) ||
         (binding.plan.gasReviewSha256 && binding.fastGasSelectorVersion!==1) ||
         (binding.plan.gasV2ReviewSha256 && binding.fastGasSelectorV2Version!==2))
       throw new Error("Dedicated FAST requires matching active reviews, a paused campaign and a current capable worker");
+    if (binding.plan.version===4) await checkUnopenedRhoCohort(db,binding.plan.cohortReviewSha256,solverId,until);
     const prior = await registeredShortWorkOnlyStatus(db,solverId);
     if (prior?.current || prior?.pilot_hold || !await fastPilotDrained(db,solverId))
       throw new Error("Dedicated FAST requires an idle registered solver with no outstanding window, promise or unstopped assignment");
@@ -142,7 +149,7 @@ export async function registeredShortWorkOnlyStatus(db: DB, solverId: string) {
 }
 
 /** Pre-resume readback. The worker may already have mirrored the first
- * pilot, so revalidate the live V3 binding, not the pre-open idle sample. */
+ * pilot, so revalidate the live binding independently of the pre-open idle sample. */
 export async function verifyRegisteredFastPilot(
   db: DB, solverId: string, windowId: string, digest: string,
 ) {
@@ -155,6 +162,7 @@ export async function verifyRegisteredFastPilot(
   if (!active || !("pilot" in active) || active.id !== windowId || row?.id !== windowId ||
       !row.current || !row.pilot_hold || row.plan_sha256 !== digest ||
       analysisContentHash(active.pilot.plan) !== digest ||
+      (active.pilot.plan.version===4 && active.pilot.fastRhoTailVersion !== 1) ||
       (active.pilot.plan.wakeReviewSha256 && active.pilot.fastWakeVersion !== 1) ||
       (active.pilot.plan.rhoReviewSha256 && active.pilot.fastRhoTailVersion !== 1) ||
       (active.pilot.plan.gasReviewSha256 && active.pilot.fastGasSelectorVersion !== 1) ||
@@ -169,7 +177,8 @@ export async function enableRegisteredShortWorkOnly(
   hubOperator();
   const selectedPolicy = windowPolicy(policy);
   solverId = solverIdentity(solverId);
-  if ((selectedPolicy===REGISTERED_FAST_PILOT)!==Boolean(reviews))
+  if ((selectedPolicy===REGISTERED_FAST_PILOT || selectedPolicy===REGISTERED_RHO_COHORT)!==Boolean(reviews) ||
+      (selectedPolicy===REGISTERED_RHO_COHORT)!==Boolean(reviews?.cohortReviewSha256))
     throw new Error("Dedicated FAST requires its exact policy and review hashes");
   if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isFinite(until.getTime()))
     throw new Error("An exact preview digest and absolute expiry are required");
@@ -188,9 +197,10 @@ export async function enableRegisteredShortWorkOnly(
     `);
     if (replay && (replay.plan as { policy?: unknown })?.policy !== selectedPolicy)
       throw new Error("The short-work-only preview changed: policy mismatch");
-    if (selectedPolicy===REGISTERED_FAST_PILOT && replay) {
+    if ((selectedPolicy===REGISTERED_FAST_PILOT || selectedPolicy===REGISTERED_RHO_COHORT) && replay) {
       const prior = replay.plan as FastPilotBinding["plan"];
-      if (!reviews || prior.wakeReviewSha256!==(reviews.wakeReviewSha256 ?? null) ||
+      if (!reviews || (prior.version===4 ? prior.cohortReviewSha256 : undefined)!==reviews.cohortReviewSha256 ||
+          prior.wakeReviewSha256!==(reviews.wakeReviewSha256 ?? null) ||
           prior.rhoReviewSha256!==(reviews.rhoReviewSha256 ?? null) ||
           (prior.gasReviewSha256 ?? null)!==(reviews.gasReviewSha256 ?? null) ||
           (prior.gasV2ReviewSha256 ?? null)!==(reviews.gasV2ReviewSha256 ?? null) || analysisContentHash(prior)!==digest ||
@@ -206,6 +216,19 @@ export async function enableRegisteredShortWorkOnly(
     // A replay never extends, reopens or replaces an ended/expired window.
     const prior = await registeredShortWorkOnlyStatus(tx, solverId);
     if (prior?.current || prior?.pilot_hold) throw new Error("The solver already has an active short-work-only mode");
+    // Serialize the second approval with disable, planner invalidation and
+    // campaign edits. Never wait for these locks while owning the solver.
+    if (selectedPolicy===REGISTERED_RHO_COHORT) {
+      const locks = await tx.execute(sql`
+        SELECT m.position FROM progressive_fast_rho_cohorts c
+        JOIN progressive_generations g ON g.id=c.generation_id JOIN sim_campaigns campaign ON campaign.id=g.campaign_id
+        JOIN progressive_fast_rho_cohort_members m USING(review_sha256)
+        JOIN progressive_work w ON w.id=m.work_id JOIN progressive_cfd_units u ON u.id=m.unit_id
+        JOIN progressive_fast_pass_targets page ON page.work_id=m.work_id
+        WHERE c.solver_id=${solverId}::uuid AND c.review_sha256=${reviews!.cohortReviewSha256!}
+        ORDER BY m.position LIMIT 96 FOR UPDATE OF campaign,g,w,u,page NOWAIT`);
+      if (!locks.length) throw Error("Missing cohort nominations");
+    }
     const preview = await previewRegisteredShortWorkOnly(tx, solverId, until, selectedPolicy, reviews);
     if (preview.planSha256 !== digest) throw new Error("The short-work-only preview changed");
     await tx.execute(sql`UPDATE registered_short_work_only_windows SET ended_at=clock_timestamp()
@@ -228,6 +251,26 @@ export async function endRegisteredShortWorkOnly(db: DB, solverId: string, windo
     await tx.execute(sql`SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='15s'`);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('short-work:' || ${solverId}::text,0))`);
     await tx.execute(sql`SELECT id FROM registered_remote_solvers WHERE id=${solverId}::uuid ${progressiveSolverOwnerLock}`);
+    const [cohort] = await tx.execute(sql`
+      SELECT id FROM registered_short_work_only_windows WHERE id=${windowId}::uuid AND solver_id=${solverId}::uuid
+        AND ended_at IS NULL AND (plan->>'version'='4' OR plan->>'policy'=${REGISTERED_RHO_COHORT}) FOR UPDATE`);
+    if (cohort) {
+      const active = await activeRegisteredShortWorkOnly(tx,solverId,true);
+      if (active?.id!==windowId || active.plan.version!==4) throw Error("Invalid dedicated cohort");
+      const [worker] = await tx.select().from(registeredRemoteSolvers).where(eq(registeredRemoteSolvers.id,solverId));
+      const [closed] = await tx.execute(sql`
+        SELECT 1 FROM progressive_fast_rho_cohort_disables disabled
+        JOIN registered_remote_solvers s ON s.id=${solverId}::uuid
+        WHERE disabled.review_sha256=${active.plan.cohortReviewSha256}
+          AND s.last_heartbeat_at>=disabled.disabled_at
+          AND (s.metadata->>'fastPilotDrainedAt')::timestamptz>=disabled.disabled_at
+          AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_members m
+            JOIN progressive_cfd_attempts a ON a.token=m.attempt_token
+            WHERE m.review_sha256=disabled.review_sha256 AND (a.outcome='running' OR a.finished_at IS NULL))`);
+      if (!closed || !worker || observedProgressiveRemoteCapabilities(worker.metadata,new Date())?.fastRhoTailVersion!==1 ||
+          !(await fastPilotDrainProbes(tx,active.plan,worker,worker.metadata))?.rho || !await fastPilotDrained(tx,solverId))
+        throw Error("Disable the cohort and verify a fresh disabled worker drain before ending the window");
+    }
     const [row] = await tx.execute(sql`
       UPDATE registered_short_work_only_windows w SET ended_at=coalesce(ended_at,clock_timestamp())
       FROM sync_api_settings cfg WHERE cfg.id=1 AND NOT cfg.remote_solver_enabled
@@ -251,9 +294,10 @@ export async function activeRegisteredShortWorkOnly(db: DB, solverId: string, pi
       AND (${fastPilotFenceSql} ${pilotOnly ? sql`` : sql`OR expires_at>clock_timestamp()`})
   `);
   if (!row) return null;
-  if ((row.plan as { version?: unknown })?.version === 3) {
+  if ([3,4].includes((row.plan as { version: number })?.version)) {
     const plan = row.plan as FastPilotBinding["plan"];
-    if (!row.maintenance_deadline || plan.policy!==REGISTERED_FAST_PILOT || plan.solverId!==solverId ||
+    if (!row.maintenance_deadline || plan.policy!==(plan.version===4 ? REGISTERED_RHO_COHORT : REGISTERED_FAST_PILOT) ||
+        plan.solverId!==solverId ||
         plan.expiresAt!==new Date(row.expires_at as Date | string).toISOString() || analysisContentHash(plan)!==row.plan_sha256)
       throw new RegisteredShortWorkOnlyWait("Invalid dedicated FAST window");
     return {id:String(row.id),plan};
@@ -287,7 +331,7 @@ export async function registeredWindowForNewClaim(db: DB, solverId: string, pilo
 > {
   const active = await activeRegisteredShortWorkOnly(db, solverId, pilotOnly);
   if (!active) return null;
-  if (active.plan.version===3) {
+  if (active.plan.version===3 || active.plan.version===4) {
     const pilot = await fastPilotBinding(db,solverId,new Date(active.plan.expiresAt),active.plan);
     if (!pilot || analysisContentHash(pilot.plan)!==analysisContentHash(active.plan))
       throw new RegisteredShortWorkOnlyWait("Dedicated FAST paused or unavailable. Ordinary work remains fenced");

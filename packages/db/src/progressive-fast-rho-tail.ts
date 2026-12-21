@@ -85,10 +85,33 @@ export function rhoTailOffersSql(solverId?: string, kind: RhoPilotKind = "rho_ta
         WHERE closed.review_sha256=policy.review_sha256)`;
 }
 
+// Durable v4 provenance. A disable/expiry closes starts, never the ability to
+// settle a real execution. The job exists only after the first recipe bind.
+export function rhoCohortBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: SQLWrapper,
+                                     recipeId?: SQL, solverId?: SQL) {
+  return sql`EXISTS (SELECT FROM progressive_fast_rho_cohort_members rc
+    JOIN progressive_fast_rho_cohorts rc_policy USING(review_sha256)
+    JOIN registered_short_work_only_windows rc_window ON rc_window.id=rc.window_id
+      AND rc_window.solver_id=rc_policy.solver_id AND rc_window.plan->>'cohortReviewSha256'=rc.review_sha256
+      AND rc_window.plan->>'policy'='paused-fast-rho-cohort-v4' AND rc_window.plan->'version'='4'::jsonb
+    JOIN progressive_cfd_attempts rc_attempt ON rc_attempt.token=rc.attempt_token AND rc_attempt.unit_id=rc.unit_id
+    LEFT JOIN sim_jobs rc_job ON rc_job.id=rc_attempt.sim_job_id
+    WHERE rc.unit_id=${u}.id AND rc.attempt_token=${token}
+      AND rc.work_id=${u}.work_id AND rc.work_id=${w}.id AND rc.target_id=${w}.target_id AND ${w}.stage=2
+      AND ${w}.generation_id=${g}.id AND rc_policy.generation_id=${g}.id AND rc_policy.plan_revision_id=${g}.plan_revision_id
+      AND rc_policy.header->>'epochId'=${g}.epoch_id::text AND rc_policy.header->>'campaignId'=${g}.campaign_id::text
+      AND rc.receipt @> jsonb_build_object('unitId',${u}.id,'workId',${w}.id,'targetId',${w}.target_id,
+        'alpha',${u}.aoa_deg,'remainingSeconds',900)
+      AND (rc_attempt.sim_job_id IS NULL OR (rc_job.request_payload->>'fastPilotWindowId'=rc.window_id::text
+        AND rc_job.admission_cpu_slots=1 AND rc_attempt.execution_recipe_id=rc.receipt->>'recipeId'))
+      ${recipeId ? sql`AND rc.receipt->>'recipeId'=${recipeId}` : sql``}
+      ${solverId ? sql`AND rc_policy.solver_id=${solverId}` : sql``})`;
+}
+
 export function rhoTailBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: SQLWrapper,
                                   recipeId?: SQL, solverId?: SQL, kind: RhoPilotKind = "rho_tail") {
   const pilot = rhoPilot(kind);
-  return sql`EXISTS (SELECT FROM ${pilot.claims} spent
+  const singleList = sql`EXISTS (SELECT FROM ${pilot.claims} spent
     JOIN ${pilot.grants} permit USING(unit_id)
     JOIN ${pilot.policies} policy USING(review_sha256)
     WHERE spent.unit_id=${u}.id AND spent.attempt_token=${token}
@@ -102,6 +125,7 @@ export function rhoTailBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: S
         'recipeId',permit.recipe_id,'remainingSeconds',900)
       ${recipeId ? sql`AND permit.recipe_id=${recipeId}` : sql``}
       ${solverId ? sql`AND policy.solver_id=${solverId}` : sql``})`;
+  return kind==="rho_tail" ? sql`(${singleList} OR ${rhoCohortBindingSql(token,u,w,g,recipeId,solverId)})` : singleList;
 }
 
 // Keep this separate from the source-pinned checkpoint authority. Replays

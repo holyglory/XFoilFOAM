@@ -1586,7 +1586,7 @@ async function campaign(
   status = "active",
   speeds = [32.173],
   angles = [-2, 0, 2],
-  physical: { mediumId?: string; chordM?: number } = {},
+  physical: { mediumId?: string; chordM?: number; chordsM?: number[] } = {},
   airfoilIds = [originalId],
   schedulingProfileId?: string,
 ) {
@@ -1600,7 +1600,7 @@ async function campaign(
       mediumId: physical.mediumId ?? mediumId,
       ambients: [[288.15, 101325]],
       speedsMps: speeds,
-      chordsM: [physical.chordM ?? 0.76319],
+      chordsM: physical.chordsM ?? [physical.chordM ?? 0.76319],
       spanM: 1,
       areaMode: "derived",
       excludedConditions: [],
@@ -12543,7 +12543,7 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
-  it.each(["rho tail", "closed gas selector", "closed gas selector v2"])(
+  it.each(["rho tail", "closed gas selector", "closed gas selector v2", "sponsored rho cohort"])(
     "progressive remote dispatch pins one exact request for a reviewed new FAST %s under subsonic through precise priority", async family => {
     const selector = family==="closed gas selector v2" ? 2 : family==="closed gas selector" ? 1 : undefined;
     const {verifyRhoTailPilot} = await import("./progressive-fast-rho-tail-fixture");
@@ -12557,14 +12557,19 @@ describe("bounded progressive numerical recovery", () => {
       await db.update(solverProfiles).set({solverImplementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID})
         .where(eq(solverProfiles.id,numerics.solverProfileId));
       await db.update(mediums).set({gasThermodynamics:sourceAirModel()}).where(eq(mediums.id,mediumId));
-      const id = await campaign("active",[90,166],[-4],{chordM:0.05});
+      const cohort = family==="sponsored rho cohort";
+      // One v3 control, 96 distinct nominations and an unapproved sibling.
+      const profiles = [originalId];
+      if (cohort) while (profiles.length<7) profiles.push(await newProfile({points:finite}));
+      const chordsM = cohort ? Array.from({length:7},(_,i)=>(50+i)/1000) : [0.05];
+      const id = await campaign("active",[90,166],[-4],{chordsM},profiles);
       await reconcileProgressiveGenerationRequest(db);
-      for (let i=0;i<2;i++) {
+      for (let i=0;i<2*chordsM.length*profiles.length;i++) {
         const baseline = (await claim([1]))!;
         await storeNeuralFoilPrediction(db,baseline,predictionFixture(baseline));
       }
       await initializeProgressiveCfdWork(db);
-      await verifyRhoTailPilot(db,id,retainStorageRecoveryArchive,selector);
+      await verifyRhoTailPilot(db,id,retainStorageRecoveryArchive,selector,cohort);
     } finally {
       await db.update(mediums).set({gasThermodynamics:medium.gas}).where(eq(mediums.id,mediumId));
       await db.update(solverProfiles).set({solverImplementationId:profile.implementation})

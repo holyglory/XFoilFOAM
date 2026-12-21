@@ -91,7 +91,7 @@ export async function lockProgressiveCfdExecution(
     SELECT coalesce(${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}, CASE WHEN local_policy.id IS NOT NULL
       THEN ${localStepRecipeSql(sql`unit.recipe`, sql`local_policy.smoothing`)} END,
       CASE WHEN selector.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`,selectorKind)} END,
-      CASE WHEN tail.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`)} END,
+      CASE WHEN tail.attempt_token IS NOT NULL OR cohort.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`)} END,
       CASE WHEN wake.attempt_token IS NOT NULL THEN ${fastWakeRecipeSql(sql`unit.recipe`)} END, unit.recipe) AS recipe,
       local_policy.id AS local_step_policy_id, recovery.id AS recovery_plan_id,
       recovery.parent_job_id AS recovery_parent_job_id, target.physical, scope.revision_id, attempt.sim_job_id, attempt.execution_recipe_id,
@@ -113,6 +113,7 @@ export async function lockProgressiveCfdExecution(
     JOIN progressive_cfd_attempts attempt ON attempt.token = unit.lease_token AND attempt.unit_id = unit.id
     LEFT JOIN progressive_fast_gas_selector_claims selector ON selector.attempt_token=attempt.token
     LEFT JOIN progressive_fast_rho_tail_claims tail ON tail.attempt_token=attempt.token
+    LEFT JOIN progressive_fast_rho_cohort_members cohort ON cohort.attempt_token=attempt.token
     LEFT JOIN progressive_fast_wake_claims wake ON wake.attempt_token=attempt.token
     LEFT JOIN progressive_cfd_recovery_claims recovery_claim ON recovery_claim.attempt_token = attempt.token
     LEFT JOIN progressive_cfd_recovery_plans recovery ON recovery.id = recovery_claim.recovery_plan_id AND recovery.unit_id = unit.id
@@ -132,7 +133,9 @@ export async function lockProgressiveCfdExecution(
       AND (selector.attempt_token IS NULL OR (tail.attempt_token IS NULL AND wake.attempt_token IS NULL
         AND recovery_claim.attempt_token IS NULL AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
         AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,undefined,undefined,selectorKind)}))
-      AND (tail.attempt_token IS NULL OR (wake.attempt_token IS NULL AND recovery_claim.attempt_token IS NULL
+      AND (cohort.attempt_token IS NULL OR (selector.attempt_token IS NULL AND tail.attempt_token IS NULL
+        AND cohort.window_id=${lease.fastPilot?.windowId ?? null}::uuid))
+      AND ((tail.attempt_token IS NULL AND cohort.attempt_token IS NULL) OR (wake.attempt_token IS NULL AND recovery_claim.attempt_token IS NULL
         AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
         AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`)}))
       AND (wake.attempt_token IS NULL OR (recovery_claim.attempt_token IS NULL AND extension.unit_id IS NULL
