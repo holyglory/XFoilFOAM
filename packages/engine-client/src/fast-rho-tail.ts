@@ -1,6 +1,5 @@
 import { FAST_WAKE_POOL, fastPilotRouteReady, isFastWakeEngine, usesFastWake } from "./fast-wake";
-import { parseRansHoldCertificate } from "./rans-hold-certificate";
-import type { PolarPoint, EngineCapabilities, EngineHealth, FastRhoTailWorkerReadiness, PolarRequest } from "./types";
+import type { EngineCapabilities, EngineHealth, FastRhoTailWorkerReadiness, PolarRequest } from "./types";
 
 export const FAST_RHO_TAIL_RECIPE = "openfoam-fast-rho-tail-v1";
 
@@ -62,47 +61,4 @@ export function isFastRhoTailRequestV1(request: PolarRequest): boolean {
     solver.warm_start === true &&
     resources?.case_solver_budget_seconds === 900 && resources.case_concurrency === 1 &&
     resources.case_solver_allocations == null && (resources.solver_processes == null || resources.solver_processes === 1);
-}
-
-/** Check both attempts and selected points before either host can ingest
- * them. A rejected observation is retained with its original disposition. */
-export function assertFastRhoTailEvidence(point: PolarPoint) {
-  const proof = point.fast_rho_tail_hold_guard;
-  if (!point.converged && point.unsteady === false && proof == null && point.rans_hold_certificate == null)
-    return;
-  const parsed = parseRansHoldCertificate(point.rans_hold_certificate);
-  const budget = point.solver_budget;
-  const member = (role: string, path: RegExp, digest?: string) => {
-    const matches = point.evidence_artifacts?.filter(entry => path.test(entry.path) &&
-      (digest === undefined || entry.sha256 === digest));
-    if (matches?.length !== 1) return false;
-    const [entry] = matches;
-    return entry.role === role && entry.kind === role && /^[0-9a-f]{64}$/.test(entry.sha256) &&
-      Number.isSafeInteger(entry.byte_size) && entry.byte_size > 0 &&
-      (role !== "log" || entry.path === 'a0/evidence/openfoam/logs/' + point.case_slug + '/log.a0');
-  };
-  if (!proof || !parsed.ok || Object.keys(proof).length !== 9 ||
-      proof.version !== 1 || proof.start_iteration < 1 || proof.end_iteration > 2300 ||
-      proof.sample_count !== 200 || proof.k_bound_iterations !== 0 || proof.omega_bound_iterations !== 0 ||
-      proof.pressure_limited_iterations !== 0 || proof.end_iteration !== point.iterations ||
-      parsed.value.start_iteration !== proof.start_iteration || parsed.value.end_iteration !== proof.end_iteration ||
-      parsed.value.sample_count !== 200 || parsed.value.required_sample_count !== 200 ||
-      parsed.value.relative_tolerance !== 0.0025 || parsed.value.absolute_floor !== 0.001 ||
-      typeof proof.log_sha256 !== "string" || typeof proof.coefficient_sha256 !== "string" ||
-      !member("log", /^a0\/evidence\/openfoam\/logs\/[^/.]+\/log\.a0$/, proof.log_sha256) ||
-      !member("force_coefficients",
-        /^a0\/evidence\/openfoam\/postProcessing\/forceCoeffs1\/[0-9]+\/coefficient\.dat$/, proof.coefficient_sha256) ||
-      !member("dictionary", /^a0\/evidence\/openfoam\/constant\/numericalExecution\.json$/) ||
-      point.converged !== true || point.unsteady !== false || point.first_order_fallback !== false ||
-      !(typeof point.cd === "number" && point.cd > 0) ||
-      point.error != null || point.failure_disposition !== "none" || point.fidelity !== "rans" ||
-      point.method_key !== "openfoam.rans" || budget?.version !== 1 || budget.scope !== "physical_case_v1" ||
-      budget.limit_seconds !== 900 || budget.exhausted !== false || typeof point.solver_active_seconds !== "number" ||
-      !(point.solver_active_seconds > 0 && point.solver_active_seconds < 900) ||
-      (["cl","cd","cm"] as const).some(key => {
-        const actual = point[key], mean = parsed.value[key].mean;
-        return typeof actual !== "number" || !Number.isFinite(actual) ||
-          Math.abs(actual-mean)>1e-12*Math.max(1,Math.abs(actual),Math.abs(mean));
-      }))
-    throw new Error("FAST rho tail evidence lacks an exact archived and unlimited final window");
 }

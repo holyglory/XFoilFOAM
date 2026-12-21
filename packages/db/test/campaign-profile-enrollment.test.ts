@@ -1,5 +1,6 @@
 import { verifySpentMaterialPages } from "../test-support/spent-material-pages";
 import { createHash, randomUUID } from "node:crypto";
+import { parseEvidenceManifest } from "../src/evidence-archive-manifest";
 import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
 import {
   adoptProgressiveSubsonicPriority,
@@ -12535,9 +12536,8 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
-  it("subsonic through precise priority admits a reviewed new FAST rho tail only with live proof and archived credit", async () => {
+  it("progressive remote dispatch pins one exact request for a reviewed new FAST rho tail under subsonic through precise priority", async () => {
     const {verifyRhoTailPilot} = await import("./progressive-fast-rho-tail-fixture");
-    const {rhoTailArchive} = await import("./progressive-archive-data");
     const [profile] = await db.select({implementation:solverProfiles.solverImplementationId})
       .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
     const [medium] = await db.select({gas:mediums.gasThermodynamics}).from(mediums).where(eq(mediums.id,mediumId));
@@ -12555,7 +12555,7 @@ describe("bounded progressive numerical recovery", () => {
         await storeNeuralFoilPrediction(db,baseline,predictionFixture(baseline));
       }
       await initializeProgressiveCfdWork(db);
-      await verifyRhoTailPilot(db,id,(tx,delivery)=>retainStorageRecoveryArchive(tx,delivery,rhoTailArchive));
+      await verifyRhoTailPilot(db,id,retainStorageRecoveryArchive);
     } finally {
       await db.update(mediums).set({gasThermodynamics:medium.gas}).where(eq(mediums.id,mediumId));
       await db.update(solverProfiles).set({solverImplementationId:profile.implementation})
@@ -16611,8 +16611,11 @@ describe("persistent progressive polar cache", () => {
 async function retainStorageRecoveryArchive(
   connection: DB,
   delivery: Parameters<typeof recordProgressiveRemoteEvidenceReceipt>[1],
-  fixture = { bytes:progressiveArchiveManifestBytes, sha256:progressiveArchiveManifestSha256, members:progressiveArchiveMembers },
+  fixture?: { manifest: Buffer; evidenceBase: string },
 ) {
+  const memberSet = fixture ? parseEvidenceManifest(fixture.manifest).memberSet : progressiveArchiveMembers;
+  const storedSha256 = fixture ? createHash("sha256").update("isolated-wake-bundle").update(fixture.manifest).digest("hex")
+    : "c".repeat(64);
   const [attempt] = await connection
     .select()
     .from(resultAttempts)
@@ -16626,17 +16629,17 @@ async function retainStorageRecoveryArchive(
   const uploadId = randomUUID();
   const identity = {
     bucket: "isolated-storage-recovery",
-    objectKey: `solver-evidence/v1/sha256/cc/${"c".repeat(64)}.tar.zst`,
+    objectKey: `solver-evidence/v1/sha256/${storedSha256.slice(0, 2)}/${storedSha256}.tar.zst`,
     generation: "9007199254740993123",
     crc32c: "ImIEBA==",
-    storedSha256: "c".repeat(64),
+    storedSha256,
     storedByteSize: 500,
     tarSha256: "d".repeat(64),
     tarByteSize: 1500,
-    manifestSha256: fixture.sha256,
-    manifestByteSize: fixture.bytes.byteLength,
+    manifestSha256: fixture ? createHash("sha256").update(fixture.manifest).digest("hex") : progressiveArchiveManifestSha256,
+    manifestByteSize: (fixture?.manifest ?? progressiveArchiveManifestBytes).byteLength,
     zstdLevel: 3,
-    bundledFileCount: fixture.members.length-1,
+    bundledFileCount: memberSet.length - 1,
     verifiedAt: new Date(),
   };
   const owner = {
@@ -16711,9 +16714,9 @@ async function retainStorageRecoveryArchive(
     resultAttemptId: attempt.id,
     sourceArtifactId: bundle.id,
     manifestArtifactId: manifest.id,
-    evidenceBase: "isolated-case",
+    evidenceBase: fixture?.evidenceBase ?? "isolated-case",
     identity,
-    memberSet: fixture.members,
+    memberSet,
   });
   expect(
     await readProgressiveEvidenceCustodyReceipt(connection, delivery, uploadId),

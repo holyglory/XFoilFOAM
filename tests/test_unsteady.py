@@ -2914,13 +2914,13 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch):
 @pytest.mark.parametrize("first_order_fallback", [False, True])
 @pytest.mark.parametrize("coefficients", [(0.4, 0.02, -0.01), (-262.0, -8.88, -1.2)])
 def test_nonfinite_contours_retain_independently_rejected_rans_attempt(
-    tmp_path, monkeypatch, marched, first_order_fallback, coefficients,
+    archive_tmp_path, monkeypatch, marched, first_order_fallback, coefficients,
 ):
     import hashlib
     import json
     from airfoilfoam.evidence_store import extract_verified_evidence_archive
 
-    case = _rans_contour_finalization_case(tmp_path, monkeypatch)
+    case = _rans_contour_finalization_case(archive_tmp_path, monkeypatch)
     case.controls.coefficients = coefficients
     case.controls.first_order_fallback = first_order_fallback
     if first_order_fallback:
@@ -3007,7 +3007,7 @@ def test_nonfinite_contours_retain_independently_rejected_rans_attempt(
     manifest = json.loads(manifest_bytes)
     assert manifest["media"]["requestedFields"] == [field.value for field in case.params.write_images]
     assert manifest["media"]["unavailable"] == {"instantaneous": sorted(unavailable)}
-    restored = tmp_path / "restored"
+    restored = archive_tmp_path / "restored"
     count = extract_verified_evidence_archive(
         evidence / "engine_evidence.tar.zst", restored,
         compression="zstd", expected_manifest=manifest_bytes,
@@ -3031,7 +3031,7 @@ def test_nonfinite_contours_retain_independently_rejected_rans_attempt(
         failed_manifest = json.loads(failed_manifest_bytes)
         assert failed_manifest["failedPass"]["accepted"] is False
         assert failed_manifest["failedPass"]["returnCode"] == 1
-        failed_restored = tmp_path / "restored_failed_pass"
+        failed_restored = archive_tmp_path / "restored_failed_pass"
         failed_count = extract_verified_evidence_archive(
             failed_manifest_path.with_name("failed-pass.archive.tar.zst"), failed_restored,
             compression="zstd", expected_manifest=failed_manifest_bytes,

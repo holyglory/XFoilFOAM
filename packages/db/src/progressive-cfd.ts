@@ -535,10 +535,12 @@ export async function claimProgressiveCfdUnit(
         CROSS JOIN LATERAL (${probe} LIMIT 1) eligible
         WHERE pass.campaign_id = campaign.id`;
     };
-    // The targeted whole-group checks can trigger seconds of compilation for
-    // a one-row campaign lookup. The sweeper already enters with JIT off.
+    // Both targeted and steady maintenance windows repeat the full campaign
+    // predicates for each admission path. Avoid compiling those branches for
+    // a one-row lookup, including empty offers. Sweeper calls already enter
+    // with JIT off. Leave ordinary and whole-group V1 callers unchanged.
     const suspendJit = epoch.admission_jit === "on" && shortOnly !== null &&
-      isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy);
+      (maintenance || isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy));
     if (suspendJit) await connection.execute(sql`SET LOCAL jit = off`);
     const [campaign] = await connection.execute(sql`
       WITH ${admission}

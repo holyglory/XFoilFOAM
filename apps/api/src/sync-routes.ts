@@ -88,7 +88,7 @@ import {
   evaluateGasState,
   polarEvidencePublicationRank,
 } from "@aerodb/core";
-import type { EngineRuntimeIdentity } from "@aerodb/engine-client";
+import { isFastWakeMesher, type EngineRuntimeIdentity } from "@aerodb/engine-client";
 import {
   assertProgressivePolarImportScope,
   prepareProgressivePolarImport,
@@ -4644,6 +4644,12 @@ export async function importPolarPush(
     : [];
   const snapshot = jsonObject(revision?.snapshot);
   const snapshotPreset = jsonObject(snapshot.preset);
+  if (!progressive.size && (Object.hasOwn(jsonObject(snapshot.solver), "fastRhoTailVersion") ||
+      payload.results.some(point => Object.hasOwn(point.evidencePayload ?? {}, "fast_rho_tail_hold_guard"))))
+    throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence requires its original signed delivery");
+  if (!progressive.size && (isFastWakeMesher(jsonObject(snapshot.mesh).mesher) ||
+      payload.results.some(point => Object.hasOwn(point.evidencePayload ?? {}, "fast_wake_hold_guard"))))
+    throw new ProgressiveRemoteEvidenceConflict("FAST wake evidence requires its original signed delivery");
   if (progressive.size) {
     const executionId = progressive.values().next().value!.source.report
       .executionId;

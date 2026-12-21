@@ -32,6 +32,8 @@ import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
 import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
 import { fastWakeHeadsSql, FAST_WAKE_MESHER } from "../src/progressive-fast-wake";
 import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
+import { progressiveRemotePointProjection } from "../src/progressive-remote-point-projection";
+import { assertFastPilotPoint } from "../../engine-client/src/fast-wake-hold";
 
 type Failure = "hard_solver" | "material_domain" | "infrastructure" | "deterministic_mesh";
 type Envelope = ProgressiveRemoteExecutionEnvelope;
@@ -178,7 +180,7 @@ async function bindNext(db: DB, previous: Pick<Envelope,"solverId">, leases: Pro
   })).envelope;
 }
 
-async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteReport[]) {
+async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteReport[], refused?: ProgressiveRemoteReport) {
   // Independent parents remain registered together. Each credential must
   // authenticate exactly its own solver, including later deliveries.
   const token = `isolated-targeted-diagnostic-recovery-${envelope.solverId}`;
@@ -187,6 +189,16 @@ async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteRep
   await db.execute(sql`UPDATE registered_remote_solvers SET auth_token_hash=${createHash("sha256").update(token).digest("hex")}
     WHERE id=${envelope.solverId}::uuid`);
   await withProgressiveSyncApi(db, async app => {
+    if (refused) {
+      const response = await app.inject({ method: "POST",
+        url: `/api/sync/v1/progressive-executions/${envelope.scope.executionId}/reports`,
+        headers: { "x-xfoilfoam-solver-token": token }, payload: { promiseId: envelope.promiseId, report: refused } });
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json().error).toMatch(envelope.request.solver?.fast_rho_tail_version === 1
+        ? /FAST rho tail hold guard/ : /FAST wake hold guard/);
+      expect(await db.execute(sql`SELECT 1 FROM progressive_remote_reports
+        WHERE sim_job_id=${envelope.scope.executionId}::uuid`)).toEqual([]);
+    }
     for (const report of reports) {
       const response = await app.inject({ method: "POST",
         url: `/api/sync/v1/progressive-executions/${envelope.scope.executionId}/reports`,
@@ -306,10 +318,33 @@ async function claim(db: DB, envelope: Envelope, recoveryOnly = false, registere
   });
 }
 
-type RetainWakeArchive = (db: DB, delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string }) => Promise<void>;
+type RetainWakeArchive = (db: DB, delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string },
+  fixture: { manifest: Buffer; evidenceBase: string }) => Promise<void>;
 
-async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainWakeArchive, hold: boolean,
-    customize?: (report: ProgressiveRemoteReport, envelope: Envelope)=>Promise<void>) {
+function pilotArchive(slug: string, rho: boolean, end: number) {
+  const file = (path: string, role: string, bytes: string) => ({
+    path, role, byteSize: Buffer.byteLength(bytes), sha256: createHash("sha256").update(bytes).digest("hex"),
+  });
+  const coefficients = (start: number, end: number) => file(
+    `openfoam/postProcessing/forceCoeffs1/${start}/coefficient.dat`, "force_coefficients",
+    "# Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw Cs Cs(f) Cs(r)\n" +
+    Array.from({ length: end - start }, (_, i) => `${start + i + 1} 0.03 0 0 0.4 0 0 0 0 0 0 0 0\n`).join(""));
+  const log = file(`openfoam/logs/${slug}/log.a0`, "log", "isolated marched SIMPLE log\n");
+  const initial = coefficients(0, end - 200);
+  const final = coefficients(end - 200, end);
+  const files = [log, initial, final];
+  if (rho) files.push(file("openfoam/constant/numericalExecution.json", "dictionary",
+    JSON.stringify({ fast_rho_tail: { version: 1, maximum_iterations: end } })));
+  const manifest = Buffer.from(JSON.stringify({ files }));
+  const evidenceBase = "a0/evidence";
+  const artifacts = [file("evidence_manifest.json", "manifest", manifest.toString()), ...files]
+    .map(entry => ({ kind: entry.role, role: entry.role, path: `${evidenceBase}/${entry.path}`,
+      mime_type: entry.role === "manifest" ? "application/json" : "text/plain",
+      sha256: entry.sha256, byte_size: entry.byteSize }));
+  return { manifest, evidenceBase, artifacts, log, initial, final };
+}
+
+async function acceptFastPilotReport(db: DB, envelope: Envelope, archive: RetainWakeArchive, hold: boolean) {
   const { solverId,promiseId,scope:{ executionId,units:[unit] } } = envelope;
   const result = progressiveRemoteEvidenceResult(envelope);
   result.mesh_recovery_version = 3;
@@ -317,19 +352,37 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
   const polar = result.polars[0];
   polar.reynolds = polar.speed*polar.chord/envelope.request.fluid!.kinematic_viscosity!;
   const point = polar.attempts![0];
-  Object.assign(point,{ fidelity:"rans",method_key:"openfoam.rans",converged:true,stalled:false,error:null,cm:0,frame_track:null,
-    steady_history:null,quality_warnings:[] });
+  const rho = envelope.request.solver?.fast_rho_tail_version === 1;
+  const guard = rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
+  const guardError = rho ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
+  const end = rho ? 2300 : 1000;
+  if (rho) {
+    point.case_slug = "c0p05_u166";
+    point.solver_budget = { version: 1, scope: "physical_case_v1", limit_seconds: 900, exhausted: false };
+  }
+  const fixture = pilotArchive(point.case_slug!,rho,end);
+  Object.assign(point,{ fidelity:"rans",method_key:"openfoam.rans",converged:hold,stalled:!hold,error:null,cm:0,frame_track:null,
+    steady_history:null,quality_warnings:[],iterations:end, failure_disposition:hold ? "none" : "hard_solver",
+    evidence_artifacts:fixture.artifacts });
   if (hold) {
     const channel = (mean: number) => ({
       mean,min_value:mean,max_value:mean,peak_to_peak:0,relative_spread:0,
     });
     point.rans_hold_certificate = {
       reducer_version:"rans-hold-v1",sample_count:200,required_sample_count:200,
-      start_iteration:801,end_iteration:1000,relative_tolerance:0.0025,absolute_floor:0.001,certified:true,
+      start_iteration:end-199,end_iteration:end,relative_tolerance:0.0025,absolute_floor:0.001,certified:true,
       cl:channel(point.cl!),cd:channel(point.cd!),cm:channel(point.cm!),
     };
+    point[guard] = {
+      version:1,start_iteration:end-199,end_iteration:end,sample_count:200,
+      k_bound_iterations:0,omega_bound_iterations:0,pressure_limited_iterations:0,
+      log_sha256:fixture.log.sha256,coefficient_sha256:fixture.final.sha256,
+    };
+  } else {
+    point.rans_hold_certificate = null;
+    point.quality_warnings = [rho ? "FAST rho tail guard v1 rejected: initialization_fallback"
+      : "FAST wake hold guard v1 rejected: limited k=1 omega=0 pressure=0"];
   }
-  delete point.failure_disposition;
   polar.points = [point];
   const report: ProgressiveRemoteReport = {
     version:1,solverId,promiseId,executionId,assignmentSignature:envelope.contentSignature,sequence:1,
@@ -341,8 +394,45 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
       namespace_verified:true,remaining:[],observed_at:new Date().toISOString(),error:null,
       fence:"terminal_result",ownership_basis:"recorded_execution_namespace" },
   };
-  if (customize) await customize(report,envelope);
-  await deliver(db,envelope,[report]);
+  let refused: ProgressiveRemoteReport | undefined;
+  if (hold) {
+    refused = structuredClone(report);
+    for (const p of [...refused.result!.polars[0].points, ...refused.result!.polars[0].attempts!])
+      delete p[guard];
+    await expect(reportProtocol.validateStoredProgressiveReport(refused, envelope)).rejects.toThrow(guardError);
+    expect(() => reportProtocol.validateHistoricalProgressiveReport(refused, envelope)).toThrow(guardError);
+    const [source] = progressiveReportedPointSources(refused.result!);
+    expect(() => progressiveRemotePointProjection({ ...source, report: refused!, envelope })).toThrow(guardError);
+    const proof = point[guard]!;
+    const invalid = [
+      { version: 2 }, { k_bound_iterations: 1 }, { omega_bound_iterations: 1 }, { pressure_limited_iterations: 1 },
+      { sample_count: 199 }, { sample_count: "200" }, { start_iteration: 802, end_iteration: 1001 },
+      { end_iteration: 1000.5 }, { end_iteration: Number.MAX_SAFE_INTEGER + 1 }, { extra: false },
+      { log_sha256: "x".repeat(64) }, { log_sha256: proof.log_sha256.toUpperCase() },
+      { log_sha256: "b".repeat(64) }, { coefficient_sha256: fixture.initial.sha256 },
+    ];
+    for (const change of invalid) {
+      const altered = structuredClone(report);
+      Object.assign(altered.result!.polars[0].attempts![0][guard]!, change);
+      expect(() => validateProgressiveRemoteReport(altered, envelope)).toThrow(guardError);
+    }
+    for (const change of [{ iterations: 999 }, { first_order_fallback: true }, { rans_hold_certificate: null },
+      { cm: 0.01 }, { case_slug: "other-case" }, { evidence_artifacts: fixture.artifacts.slice(0, -1) },
+      ...(rho ? [{ solver_active_seconds: 900 }, { solver_budget: null },
+        { evidence_artifacts: fixture.artifacts.filter(a => a.role !== "force_coefficients") }] : []),
+      { evidence_artifacts: [...fixture.artifacts, fixture.artifacts[1]] }]) {
+      const altered = structuredClone(report);
+      Object.assign(altered.result!.polars[0].points[0], change);
+      expect(() => validateProgressiveRemoteReport(altered, envelope)).toThrow(guardError);
+    }
+    const ordinary = { ...envelope.request, mesh: { ...envelope.request.mesh!, mesher: "blockmesh-cgrid" },
+      solver: { ...envelope.request.solver }, urans_mesh: undefined, urans_precalc_mesh: undefined };
+    delete ordinary.solver.fast_rho_tail_version;
+    expect(() => assertFastPilotPoint(ordinary, envelope.scope, point, 3)).toThrow(/outside/);
+    expect(() => assertFastPilotPoint(ordinary, envelope.scope, source.point, 3)).not.toThrow();
+    expect(() => assertFastPilotPoint(envelope.request, { ...envelope.scope, stage: 3 }, point, 3)).toThrow(guardError);
+  }
+  await deliver(db,envelope,[report],refused);
   const [solver] = await db.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
   await db.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
     request_payload=${JSON.stringify({ solverId,executionContract:"progressive-cfd-v1" })}::jsonb WHERE id=${promiseId}::uuid`);
@@ -354,21 +444,58 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
       pointContentSignature:source.contentSignature },
   };
   await withProgressiveSyncApi(db,async app => {
-    const response = await app.inject({ method:"POST",url:"/api/sync/v1/polars",
+    const push = () => app.inject({ method:"POST",url:"/api/sync/v1/polars",
       headers:{ "x-xfoilfoam-solver-token":`isolated-targeted-diagnostic-recovery-${solverId}` },
       payload:{ promiseId,sourceInstanceId:solver.instance_id,fieldColorScales:[],results:[{
         aoaDeg:unit.alpha,engineJobId:executionId,engineCaseSlug:point.case_slug,remoteResultId:delivery.remoteResultId,
-        remoteResultAttemptId:delivery.remoteResultAttemptId,status:"done",source:"solved",stalled:false,unsteady:false,
-        converged:true,firstOrderFallback:false,fieldExtents:[],evidenceArtifacts:[],media:[],
+        remoteResultAttemptId:delivery.remoteResultAttemptId,status:"done",source:"solved",stalled:!hold,unsteady:false,
+        converged:hold,firstOrderFallback:false,fieldExtents:[],evidenceArtifacts:[],media:[],
         progressiveEvidence:delivery.progressiveEvidence,
       }] } });
+    const response = await push();
     expect(response.statusCode,response.body).toBe(200);
     const [receipt] = response.json().progressiveEvidenceReceipts;
+    if (hold) {
+      const replay = await push();
+      expect(replay.statusCode, replay.body).toBe(200);
+      expect(replay.json().progressiveEvidenceReceipts).toEqual([receipt]);
+    }
     expect(await settleProgressiveRemoteJob(db,executionId)).toMatchObject({ kind:"waiting", reason:"archives" });
-    await archive(db,{ ...delivery,resultAttemptId:receipt.resultAttemptId });
+    await archive(db,{ ...delivery,resultAttemptId:receipt.resultAttemptId }, fixture);
   });
   const settled = await settleProgressiveRemoteJob(db,executionId);
+  if (!hold) {
+    expect(await db.execute(sql`SELECT raw.converged,raw.valid_for_polar,coalesce(classification.state='accepted',false) AS accepted,
+      attempt.outcome='complete' AS complete FROM progressive_cfd_attempts attempt
+      JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=attempt.token
+      JOIN result_attempts raw ON raw.id=evidence.result_attempt_id
+      LEFT JOIN result_classifications classification ON classification.result_attempt_id=raw.id
+      WHERE attempt.token=${unit.token}::uuid`)).toEqual([{
+        converged:false,valid_for_polar:false,accepted:false,complete:false,
+      }]);
+    return;
+  }
   expect(settled, JSON.stringify(settled)).toMatchObject({ kind:"settled", counts:{ complete:1 } });
+  // Shadow only the attempted payload in this read. Retain the real accepted
+  // classification, signed receipt, current archive and immutable claim. Even
+  // changing a guard AND its reported log together cannot move archive custody.
+  const credit = async (change: ReturnType<typeof sql>) => (await db.execute(sql`
+    WITH result_attempts AS MATERIALIZED (
+      SELECT (jsonb_populate_record(r, jsonb_build_object('evidence_payload',${change}))).*
+      FROM public.result_attempts r WHERE r.sim_job_id=${executionId}::uuid
+    )
+    SELECT ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
+      JOIN progressive_work work ON work.id=unit.work_id
+      JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${unit.unitId}::uuid
+  `))[0].credited;
+  expect(await credit(sql`r.evidence_payload`)).toBe(true);
+  expect(await credit(sql`r.evidence_payload-${guard}::text`)).toBe(false);
+  expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'k_bound_iterations'],'1')`)).toBe(false);
+  if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,
+    '{fast_rho_tail_hold_guard,pressure_limited_iterations}','1')`)).toBe(false);
+  expect(await credit(sql`jsonb_set(r.evidence_payload,'{rans_hold_certificate,start_iteration}','800')`)).toBe(false);
+  expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'log_sha256'],to_jsonb(repeat('1',64))),
+    '{evidence_artifacts,1,sha256}',to_jsonb(repeat('1',64)))`)).toBe(false);
   expect(await db.execute(sql`
     SELECT raw.method_key, raw.valid_for_polar, classification.state, receipt.storage_only,
       raw.solver_implementation_id=job.solver_implementation_id AS implementation,
@@ -476,11 +603,11 @@ export async function verifyFastWakePilot(
       FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
       JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${lease.id}::uuid`))[0].credited;
     expect(await credited()).toBe(false);
-    await rollback(db,"legacy hold omission cannot authorize the new mesh",async tx => {
-      await acceptFastWakeReport(tx,next,archive,false);
+    await rollback(db,"a rejected compact hold remains immutable evidence without credit",async tx => {
+      await acceptFastPilotReport(tx,next,archive,false);
       expect(await credited(tx)).toBe(false);
     });
-    await acceptFastWakeReport(db,next,archive,true);
+    await acceptFastPilotReport(db,next,archive,true);
     expect(await credited()).toBe(true);
     await refreshFastPassTargets(db,scope.epochId);
     expect(await db.execute(sql`SELECT credited FROM progressive_fast_pass_targets WHERE work_id=${lease.workId}::uuid`))
@@ -2208,4 +2335,4 @@ export async function verifyAutomaticNeverStartedProof(db: DB,envelope: Envelope
 
 
 // The two pilots share only fixture plumbing and the ordinary ingestion journey.
-export const pilotFixture = { rollback,compose,bindNext,acceptFastWakeReport };
+export const pilotFixture = { rollback,compose,bindNext,acceptFastPilotReport };

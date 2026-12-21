@@ -6,57 +6,15 @@ import { expect } from "vitest";
 import type { DB } from "../src/client";
 import { claimProgressiveCfdBatch } from "../src/progressive-cfd";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
-import type { ProgressiveRemoteExecutionEnvelope as Envelope } from "../src/progressive-remote-execution";
-import { validateProgressiveRemoteReport,type ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import { activateFastPassPolicy,previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
 import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
 import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
 import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture";
 
-const { rollback, compose, bindNext, acceptFastWakeReport } = pilotFixture;
-type RetainWakeArchive = Parameters<typeof acceptFastWakeReport>[2];
+const { rollback, compose, bindNext, acceptFastPilotReport } = pilotFixture;
+type RetainPilotArchive = Parameters<typeof acceptFastPilotReport>[2];
 
-async function addRhoProof(report: ProgressiveRemoteReport, envelope: Envelope) {
-  const point = report.result!.polars[0].points[0];
-  if (envelope.request.solver?.fast_rho_tail_version === 1) {
-    const {rhoTailFiles,rhoTailArchive} = await import("./progressive-archive-data");
-    const manifest = point.evidence_artifacts![0];
-    manifest.sha256=rhoTailArchive.sha256;
-    manifest.byte_size=rhoTailArchive.bytes.length;
-    for (const file of rhoTailFiles) point.evidence_artifacts!.push({
-      kind:file.role,role:file.role,mime_type:"text/plain",path:"a0/evidence/"+file.path,
-      byte_size:file.byteSize,sha256:file.sha256,
-    });
-    point.case_slug = "c0p05_u166";
-    point.iterations = 2300;
-    point.failure_disposition = "none";
-    point.solver_budget = {version:1,scope:"physical_case_v1",limit_seconds:900,exhausted:false};
-    Object.assign(point.rans_hold_certificate!,{start_iteration:2101,end_iteration:2300});
-    point.fast_rho_tail_hold_guard = {
-      version:1,start_iteration:2101,end_iteration:2300,sample_count:200,
-      k_bound_iterations:0,omega_bound_iterations:0,pressure_limited_iterations:0,
-      log_sha256:rhoTailFiles[0].sha256,coefficient_sha256:rhoTailFiles[1].sha256,
-    };
-  }
-  if (point.fast_rho_tail_hold_guard) {
-    for (const edit of [{k_bound_iterations:1},{pressure_limited_iterations:1},{sample_count:199},
-      {log_sha256:"0".repeat(64)},{coefficient_sha256:"0".repeat(64)},{end_iteration:2301}]) {
-      const bad = structuredClone(report);
-      Object.assign(bad.result!.polars[0].points[0].fast_rho_tail_hold_guard!,edit);
-      expect(()=>validateProgressiveRemoteReport(bad,envelope)).toThrow("final window");
-    }
-    for (const edit of [{first_order_fallback:true}, {case_slug:"other"}, {solver_active_seconds:900}]) {
-      const bad = structuredClone(report);
-      Object.assign(bad.result!.polars[0].points[0],edit);
-      expect(()=>validateProgressiveRemoteReport(bad,envelope)).toThrow("final window");
-    }
-    const missing = structuredClone(report);
-    delete missing.result!.polars[0].attempts![0].fast_rho_tail_hold_guard;
-    expect(()=>validateProgressiveRemoteReport(missing,envelope)).toThrow("final window");
-  }
-}
-
-export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainWakeArchive) {
+export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive) {
   const {previewFastRhoTailPolicy,activateFastRhoTailPolicy,disableFastRhoTailPolicy} =
     await import("../src/progressive-fast-rho-tail-policy");
   const { OPENCFD_2606_NUMERICS2_ENGINE } = await import("../../engine-client/src/engine-identity");
@@ -153,7 +111,10 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     expect(await start()).toMatchObject({kind:"wait",reason:expect.stringContaining("rho tail")});
     await attest(db,1);
     expect(await start()).toMatchObject({kind:"authorized"});
-    await acceptFastWakeReport(db,next,archive,true,addRhoProof);
+    await rollback(db,"rejected rho is retained without credit", async tx => {
+      await acceptFastPilotReport(tx,next,archive,false);
+    });
+    await acceptFastPilotReport(db,next,archive,true);
     const credit = async () => (await db.execute(sql`SELECT ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id JOIN progressive_generations generation ON generation.id=work.generation_id
       WHERE unit.id=${lease.id}::uuid`))[0].credited;

@@ -76,6 +76,7 @@ from .models import (
     MeshParams,
     NoSheddingCertificate,
     RansFailurePolicy,
+    FastWakeHoldGuard,
     RansHoldCertificate,
     RansHoldChannel,
     RansPrecalcPromotion,
@@ -159,6 +160,7 @@ from .postprocess.images import (
 from .postprocess.aperiodic import reduce_aperiodic_mean
 from .postprocess.residuals import parse_convergence, parse_local_steady_convergence
 from .openfoam.local_startup import solve_cold_steady
+from .openfoam.fast_wake_hold import guard_fast_wake_hold
 from .openfoam.rans_hold import HOLD_MARKER, complete_rans_hold
 from .postprocess.unsteady import (
     CLEAN_CYCLE_CERTIFICATION_VERSION,
@@ -318,6 +320,7 @@ class CaseOutcome:
     #: explicit current-engine null on the wire, distinct from legacy payload
     #: omission and intentionally handled fail-closed by the control plane.
     rans_hold_certificate: Optional[RansHoldCertificate] = None
+    fast_wake_hold_guard: Optional[FastWakeHoldGuard] = None
     #: Solve tier that produced the reported values (contract echo):
     #: "rans" | "urans_precalc" | "urans_full".
     fidelity: str = "rans"
@@ -8721,6 +8724,7 @@ def _finalize_outcome(
     fresh_precalc_march: bool = False,
     freestream_fallback: bool = False,
     cpu_tokens_held: int | None = None,
+    fast_wake_stdout: str | None = None,
 ):
     """Parse forces, run the transient fallback if needed, compute y+ and images.
 
@@ -9556,6 +9560,8 @@ def _finalize_outcome(
         # The typed post-archive rejection keeps this attempt out of shippable
         # polar points even when its diagnostic coefficients happen to be finite.
         raise rans_media_rejection
+    if resolved.mesher == FAST_WAKE_MESHER:
+        guard_fast_wake_hold(case_dir, outcome, fast_wake_stdout, steady_coeff)
 
 
 def run_case(
@@ -11401,11 +11407,16 @@ def solve_polar_marched(
                     cpu_tokens_held=cpu_tokens_held,
                     **({"fresh_precalc_march": True} if fresh_precalc_march else {}),
                     **({"freestream_fallback": True} if freestream_fallback else {}),
+                    **({"fast_wake_stdout": log} if resolved.mesher == FAST_WAKE_MESHER else {}),
                 )
             except JobCancelled:
                 raise
             except (OpenFOAMError, Exception) as exc:  # noqa: BLE001
                 _record_outcome_failure(outcome, exc)
+                if resolved.mesher == FAST_WAKE_MESHER:
+                    outcome.converged = False
+                    outcome.rans_hold_certificate = None
+                    outcome.fast_wake_hold_guard = None
             _record_unexceptional_rans_rejection(outcome)
             outcome.solver_active_seconds = case_solver_seconds(runner, spec)
             outcome.solver_budget = case_solver_budget(runner, spec)

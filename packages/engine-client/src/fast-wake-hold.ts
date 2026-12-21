@@ -1,0 +1,124 @@
+import { isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
+import { isFastWakeRequestV1, usesFastWake } from "./fast-wake";
+import type { ProgressiveExecutionScope } from "./progressive-execution";
+import { parseRansHoldCertificate } from "./rans-hold-certificate";
+import type { EngineEvidenceArtifact, PolarPoint, PolarRequest } from "./types";
+
+const guardKeys = [
+  "version", "start_iteration", "end_iteration", "sample_count",
+  "k_bound_iterations", "omega_bound_iterations", "pressure_limited_iterations",
+  "log_sha256", "coefficient_sha256",
+] as const;
+const digest = (value: unknown) =>
+  typeof value === "string" && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
+
+function isMember(entry: EngineEvidenceArtifact, role: string) {
+  return entry.role === role && entry.kind === role && digest(entry.sha256) &&
+    Number.isSafeInteger(entry.byte_size) && entry.byte_size > 0;
+}
+
+/** Match the single marched a0 case. A native stop writes segment 0. Each
+ * continuation starts at the preceding stop and writes exactly 200 steps.
+ * The guard names the last segment, never an earlier matching history. */
+export function hasFastWakeHoldProof(value: unknown): boolean {
+  return hasHoldProof(value, "wake");
+}
+
+export function hasFastRhoTailHoldProof(value: unknown): boolean {
+  if (!hasHoldProof(value, "rho")) return false;
+  const point = value as PolarPoint;
+  const budget = point.solver_budget;
+  const numerical = point.evidence_artifacts!.filter(entry =>
+    entry.path === "a0/evidence/openfoam/constant/numericalExecution.json");
+  return numerical.length === 1 && isMember(numerical[0], "dictionary") &&
+    budget?.version === 1 && budget.scope === "physical_case_v1" && budget.limit_seconds === 900 &&
+    budget.exhausted === false && typeof point.solver_active_seconds === "number" &&
+    point.solver_active_seconds > 0 && point.solver_active_seconds < 900;
+}
+
+// Both native validators sign the same nine fields and final force window.
+// Only the two typed entry points can select a guard and its matching ceiling.
+function hasHoldProof(value: unknown, pilot: "wake" | "rho"): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const point = value as PolarPoint;
+  if (Object.hasOwn(point, pilot === "wake" ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard")) return false;
+  const guard = pilot === "wake" ? point.fast_wake_hold_guard : point.fast_rho_tail_hold_guard;
+  if (!guard || typeof guard !== "object" || Array.isArray(guard) ||
+      Object.keys(guard).length !== guardKeys.length || !guardKeys.every(key => Object.hasOwn(guard, key)) ||
+      guard.version !== 1 || guard.sample_count !== 200 || guard.k_bound_iterations !== 0 ||
+      guard.omega_bound_iterations !== 0 || guard.pressure_limited_iterations !== 0 ||
+      !Number.isSafeInteger(guard.start_iteration) || guard.start_iteration < 1 ||
+      !Number.isSafeInteger(guard.end_iteration) || guard.end_iteration > (pilot === "wake" ? 1500 : 2300) ||
+      guard.end_iteration - guard.start_iteration + 1 !== guard.sample_count ||
+      !digest(guard.log_sha256) || !digest(guard.coefficient_sha256) ||
+      point.iterations !== guard.end_iteration || point.first_order_fallback !== false ||
+      point.converged !== true || point.unsteady !== false || point.error != null ||
+      point.failure_disposition !== "none" || point.fidelity !== "rans" ||
+      point.method_key !== "openfoam.rans" || !(typeof point.cd === "number" && point.cd > 0)) return false;
+  const parsed = parseRansHoldCertificate(point.rans_hold_certificate);
+  if (!parsed.ok) return false;
+  const hold = parsed.value;
+  if (hold.sample_count !== guard.sample_count || hold.required_sample_count !== guard.sample_count ||
+      hold.start_iteration !== guard.start_iteration || hold.end_iteration !== guard.end_iteration ||
+      hold.relative_tolerance !== 0.0025 || hold.absolute_floor !== 0.001 ||
+      hold.cl.mean !== point.cl || hold.cd.mean !== point.cd || hold.cm.mean !== point.cm) return false;
+
+  const slug = point.case_slug;
+  if (typeof slug !== "string" || !slug || slug === "." || slug === ".." || /[/\\]/.test(slug) ||
+      !Array.isArray(point.evidence_artifacts)) return false;
+  const log = `a0/evidence/openfoam/logs/${slug}/log.a0`;
+  const base = "a0/evidence/openfoam/postProcessing/forceCoeffs1/";
+  let logFound = false;
+  const segments = new Map<number, string>();
+  for (const entry of point.evidence_artifacts) {
+    if (!entry || typeof entry.path !== "string") return false;
+    if (entry.path === log) {
+      if (logFound || !isMember(entry, "log") || entry.sha256 !== guard.log_sha256) return false;
+      logFound = true;
+    }
+    if (!entry.path.startsWith(base) || !/\/(?:coefficient|forceCoeffs)[^/]*\.dat$/.test(entry.path)) continue;
+    const match = /^(0|[1-9]\d{0,3})\/coefficient\.dat$/.exec(entry.path.slice(base.length));
+    if (!match || !isMember(entry, "force_coefficients")) return false;
+    const start = Number(match[1]);
+    if (segments.has(start)) return false;
+    segments.set(start, entry.sha256);
+  }
+  if (!logFound || !segments.has(0)) return false;
+  const origins = [...segments.keys()].sort((a, b) => a - b);
+  return origins.every((origin, i) => !i || origin + guard.sample_count === (origins[i + 1] ?? guard.end_iteration)) &&
+    segments.get(origins[origins.length - 1]) === guard.coefficient_sha256;
+}
+
+export function assertFastPilotPoint(
+  request: PolarRequest, scope: ProgressiveExecutionScope, point: unknown, meshVersion: unknown,
+) {
+  assertFastWakePoint(request, scope, point, meshVersion);
+  const supplied = point != null && typeof point === "object" && Object.hasOwn(point, "fast_rho_tail_hold_guard");
+  if (!usesFastRhoTail(request)) {
+    if (supplied) throw new Error("FAST rho tail hold guard outside its assigned recipe");
+    return;
+  }
+  const p = point as PolarPoint;
+  if (!isFastRhoTailRequestV1(request) || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
+      scope.units[0].activeBudgetSeconds !== 900 || scope.units[0].alpha !== p.aoa_deg ||
+      (p.converged !== false || supplied) && (meshVersion !== 3 || !hasFastRhoTailHoldProof(p)))
+    throw new Error("FAST rho tail hold guard differs from the signed steady execution or its evidence");
+}
+
+/** Run for both original reports and detached projections of signed points.
+ * A rejected attempt remains evidence. It can never make a positive claim. */
+export function assertFastWakePoint(
+  request: PolarRequest, scope: ProgressiveExecutionScope, point: unknown, meshVersion: unknown,
+) {
+  const supplied = point != null && typeof point === "object" && Object.hasOwn(point, "fast_wake_hold_guard");
+  if (!usesFastWake(request)) {
+    if (supplied) throw new Error("FAST wake hold guard outside its assigned mesh");
+    return;
+  }
+  const p = point as PolarPoint;
+  if (!isFastWakeRequestV1(request) || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
+      request.solver?.rans_failure_policy !== "continue" || request.solver.urans_fidelity !== undefined ||
+      request.solver.urans_quality_recovery !== undefined || scope.units[0].alpha !== p.aoa_deg ||
+      (p.converged !== false || supplied) && (meshVersion !== 3 || !hasFastWakeHoldProof(p)))
+    throw new Error("FAST wake hold guard differs from the signed steady execution or its evidence");
+}

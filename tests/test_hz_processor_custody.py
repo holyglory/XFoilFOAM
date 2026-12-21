@@ -5507,6 +5507,17 @@ def test_cancelled_forensic_retirement_sql_and_zero_snapshot_keep_ordinary_owner
                                     interrupted_package=j.package)
     assert j.check()["plan"]
 
+    # Even edits outside the extracted SQL require review of the entire authority.
+    read_source = j.native["source_bytes"]
+    def changed_source(name):
+        data = read_source(name)
+        return data + b"\n// unreviewed\n" if name == "progressive-checkpoint-authority.ts" else data
+    monkeypatch.setitem(j.native["locked_sql"].__globals__, "source_bytes", changed_source)
+    with pytest.raises(ValueError, match="checkpoint policy changed"):
+        j.native["locked_sql"](pairs, True, interrupted_package=j.package)
+    with pytest.raises(ValueError, match="transferred dependency changed"):
+        j.native["_driver_sources"]({})
+
 
 def test_cancelled_forensic_retirement_has_no_receipt_cli_or_generic_hold_escape(interrupted_retirement):
     import ast
@@ -5822,7 +5833,7 @@ def test_cancelled_forensic_driver_ack_sql_matches_all_0263_columns(interrupted_
         j.native["confirm_interrupted_ack"](lambda _: [], j.package)
 
 
-@pytest.mark.parametrize("fault", [None, "modules", "codec", "hub", "sequence", "result"])
+@pytest.mark.parametrize("fault", [None, "modules", "codec", "policy", "hub", "sequence", "result"])
 def test_cancelled_forensic_driver_stdin_bundle_uses_live_hub_and_no_installed_sources(
         cancelled_forensic, tmp_path, monkeypatch, fault):
     import contextlib
@@ -5895,6 +5906,7 @@ def _interrupted_worker(payload):
         packet["source"] += worker
         packet["sourceSha256"] = _sha(packet["source"].encode())
         if fault == "codec": packet["sources"]["hz_cancelled_forensic.py"] += "\n# altered codec\n"
+        if fault == "policy": packet["sources"]["progressive-checkpoint-authority.ts"] += "\n// unreviewed\n"
         assert str(Path(__file__).resolve().parents[1]) not in json.dumps(packet)
         events.append("transfer")
         return packet
@@ -5905,13 +5917,24 @@ def _interrupted_worker(payload):
         assert "-c" in command[-1] and "python3" in command[-1]
         return popen([sys.executable, "-IB", "-c", g["DRIVER_BOOTSTRAP"]], **kwargs)
     monkeypatch.setattr(subprocess, "Popen", local_pipe)
+    if fault in ("policy", "codec"):
+        read_frame = g["_wire_read"]
+        def verify_refusal(stream):
+            message = read_frame(stream)
+            reason = "checkpoint policy changed" if fault == "policy" else "forensic codec changed"
+            assert message == {"kind": "error", "error": reason}
+            return message
+        monkeypatch.setitem(g, "_wire_read", verify_refusal)
     if fault in (None, "modules"):
         result = j.native["retire_interrupted_package"](j.package,
                     python_module_root=str(tmp_path / "python") if fault == "modules" else None)
         assert result["mode"] == "preview" and result["job"] == j.case.root.name
         assert alive_count >= 4
     else:
-        with pytest.raises(ValueError):
+        reason = {"codec": "HZ interrupted driver failed", "policy": "HZ interrupted driver failed",
+                  "hub": "lost Hub transaction", "sequence": "driver lease sequence differs",
+                  "result": "HZ driver result differs"}[fault]
+        with pytest.raises(ValueError, match=reason):
             j.native["retire_interrupted_package"](j.package)
     assert events == ["cloud", "transfer"] and calls[0] == "BEGIN" and calls[-1] == "ROLLBACK"
     assert not any(sql.startswith(("UPDATE", "INSERT", "DELETE")) for sql in calls)

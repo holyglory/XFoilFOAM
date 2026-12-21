@@ -1,12 +1,11 @@
-import {
-  NON_PHYSICAL_COEFFICIENT_LIMIT, RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES,
-} from "@aerodb/core/polar-fit";
+import { NON_PHYSICAL_COEFFICIENT_LIMIT } from "@aerodb/core/polar-fit";
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { archivedAttemptApplicationSha256Sql } from "./attempt-receipt-source";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
 import { PROGRESSIVE_BENCHMARK_PUBLICATION } from "./progressive-recipe-policy";
 import { FAST_RHO_TAIL_RECIPE, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
 import { fastWakeBindingSql, fastWakeRecipeSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
+import { fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 
 // Same newest-segment rule as hasAmbiguousRansForceGeneration in polar-fit.
 // Retained paths survive history shortening. Bound both mantissa and exponent
@@ -123,7 +122,7 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
       THEN fr_raw.evidence_payload END) meta(fidelity text, mesh_recovery_version jsonb,
         aoa_deg jsonb, cl jsonb, cd jsonb, cm jsonb, converged jsonb, unsteady jsonb, stalled jsonb,
         error jsonb, failure_disposition text, method_key text,
-        evidence_artifacts jsonb, "evidenceArtifacts" jsonb, solver_active_seconds jsonb)
+        evidence_artifacts jsonb, "evidenceArtifacts" jsonb, solver_active_seconds jsonb, fast_wake_hold_guard jsonb)
     WHERE ${u}.work_id=${w}.id AND ${w}.generation_id=${g}.id AND ${w}.stage=2 AND NOT ${g}.benchmark_only
       AND ${u}.state='complete' AND ${u}.purpose IN ('initial','adaptive')
       AND ${u}.lease_token IS NULL AND ${u}.lease_owner IS NULL AND ${u}.lease_until IS NULL
@@ -166,23 +165,24 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
       AND ${u}.recipe - 'selection' - 'turbulentPrandtl'=fr_scope.recipes->'fast'
       AND ${u}.recipe->>'publication' IS DISTINCT FROM ${PROGRESSIVE_BENCHMARK_PUBLICATION}
       AND CASE WHEN fr_recipe.recipe->>'recipe_id'=${FAST_RHO_TAIL_RECIPE} THEN ${rhoTailCreditSql(u,w,g)}
+        WHEN fr_raw.evidence_payload ? 'fast_rho_tail_hold_guard'
+          OR issued."engineRequest"->'solver' ? 'fast_rho_tail_version'
+          OR fr_rev.snapshot->'solver' ? 'fastRhoTailVersion' THEN false
         WHEN fr_recipe.recipe#>>'{mesh,mesher}'=${FAST_WAKE_MESHER} THEN
           fr_step.policy_id IS NULL AND fr_owner.pinned_result IS NULL AND fr_owner.unit_id=${u}.id
-          -- The classifier checks the all-channel window and its exact means.
-          -- This new mesher cannot use its legacy, pre-certificate exception.
-          AND meta.fidelity='rans' AND meta.method_key='openfoam.rans'
-          AND fr_raw.evidence_payload @> ${JSON.stringify({ rans_hold_certificate:{
-            reducer_version:RANS_HOLD_CERTIFICATE_VERSION,certified:true,
-            required_sample_count:RANS_HOLD_REQUIRED_SAMPLES,sample_count:RANS_HOLD_REQUIRED_SAMPLES,
-          } })}::jsonb
+          AND ${fastWakeArchivedHoldSql(sql`fr_raw`)}
           AND fr_recipe.recipe=${fastWakeRecipeSql(sql`fr_owner.source_recipe`)}
           AND fr_rev.snapshot#>>'{mesh,mesher}'=${FAST_WAKE_MESHER}
           AND issued."engineRequest"#>>'{mesh,mesher}'=${FAST_WAKE_MESHER}
+          AND issued."engineRequest"#>>'{solver,flow_solver_family}'='simpleFoam'
+          AND issued."engineRequest"#>'{solver,force_transient}'='false'::jsonb
+          AND issued."engineRequest"->'expected_mesh_recovery_version'='3'::jsonb
           AND issued."engineRequest"#>'{solver,transient_fallback}'='false'::jsonb
           AND issued."engineRequest"->'expected_solver_budget_version'='2'::jsonb
           AND fr_dispatch.sim_job_id=fr_job.id AND CASE WHEN jsonb_typeof(issued.progressive->'units')='array'
             THEN jsonb_array_length(issued.progressive->'units')=1 ELSE false END
           AND ${fastWakeBindingSql(sql`fr_owner.token`,u,w,g,sql`fr_recipe.id`,sql`fr_dispatch.solver_id`)}
+        WHEN meta.fast_wake_hold_guard IS NOT NULL THEN false
         WHEN fr_step.policy_id IS NULL THEN fr_recipe.recipe=fr_owner.source_recipe
         ELSE fr_owner.source_recipe->>'timeCoordinate'='local_pseudo_time_iterations'
           AND EXISTS (SELECT FROM campaign_local_step_policies policy WHERE policy.id=fr_step.policy_id
@@ -243,30 +243,8 @@ function rhoTailCreditSql(u: SQLWrapper,w: SQLWrapper,g: SQLWrapper) {
           AND ${rhoTailBindingSql(sql`fr_owner.token`,u,w,g,sql`fr_recipe.id`,sql`fr_dispatch.solver_id`)}
           AND fr_target.mach>0 AND fr_target.mach<0.5 AND NOT fr_raw.first_order_fallback
           AND fr_ev.solver_active_seconds>0 AND fr_ev.solver_active_seconds<900 AND NOT fr_ev.budget_guard_exhausted
-          AND meta.fidelity='rans' AND meta.method_key='openfoam.rans' AND fr_raw.iterations BETWEEN 200 AND 2300
-          AND fr_raw.evidence_payload @> jsonb_build_object(
-            'first_order_fallback',false,'failure_disposition','none','iterations',fr_raw.iterations,
-            'solver_budget',jsonb_build_object('version',1,'scope','physical_case_v1','limit_seconds',900,'exhausted',false),
-            'rans_hold_certificate',jsonb_build_object('reducer_version',${RANS_HOLD_CERTIFICATE_VERSION}::text,'certified',true,
-              'required_sample_count',200,'sample_count',200,'start_iteration',fr_raw.iterations-199,'end_iteration',fr_raw.iterations,
-              'relative_tolerance',0.0025,'absolute_floor',0.001),
-            'fast_rho_tail_hold_guard',jsonb_build_object('version',1,'sample_count',200,'start_iteration',fr_raw.iterations-199,
-              'end_iteration',fr_raw.iterations,'k_bound_iterations',0,'omega_bound_iterations',0,'pressure_limited_iterations',0))
-          AND EXISTS (
-            SELECT FROM solver_evidence_archives current_tail
-            JOIN solver_evidence_artifact_members member ON member.archive_id=current_tail.id
-            JOIN solver_evidence_artifacts artifact ON artifact.id=member.artifact_id
-              AND artifact.result_attempt_id=fr_raw.id AND artifact.result_id=fr_raw.result_id AND artifact.byte_size>0
-            WHERE current_tail.result_attempt_id=fr_raw.id AND current_tail.result_id=fr_raw.result_id
-              AND current_tail.state='current'
-            GROUP BY current_tail.id HAVING
-              count(*) FILTER (WHERE member.member_path='openfoam/constant/numericalExecution.json'
-                AND artifact.role='dictionary' AND artifact.sha256 ~ '^[0-9a-f]{64}$')=1
-              AND count(*) FILTER (WHERE member.member_path ~ '^openfoam/logs/[^/.]+/log[.]a0$'
-                AND artifact.role='log' AND artifact.sha256=fr_raw.evidence_payload#>>'{fast_rho_tail_hold_guard,log_sha256}')=1
-              AND count(*) FILTER (WHERE member.member_path ~ '^openfoam/postProcessing/forceCoeffs1/[0-9]+/coefficient[.]dat$'
-                AND artifact.role='force_coefficients'
-                AND artifact.sha256=fr_raw.evidence_payload#>>'{fast_rho_tail_hold_guard,coefficient_sha256}')=1)
-          AND fr_raw.evidence_payload#>>'{fast_rho_tail_hold_guard,log_sha256}' ~ '^[0-9a-f]{64}$'
-          AND fr_raw.evidence_payload#>>'{fast_rho_tail_hold_guard,coefficient_sha256}' ~ '^[0-9a-f]{64}$')`;
+          AND meta.fast_wake_hold_guard IS NULL
+          AND issued."engineRequest"->'expected_mesh_recovery_version'='3'::jsonb
+          AND meta.fidelity='rans' AND meta.method_key='openfoam.rans'
+          AND ${fastRhoTailArchivedHoldSql(sql`fr_raw`)})`;
 }

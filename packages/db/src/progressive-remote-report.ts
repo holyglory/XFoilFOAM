@@ -1,9 +1,9 @@
 import type {
-  PolarPoint,
   EngineExecutionStopProof,
   JobResult,
   JobStatus,
 } from "../../engine-client/src/types";
+import { assertFastPilotPoint } from "../../engine-client/src/fast-wake-hold";
 import {
   isEngineRuntimeIdentity,
   isEngineIdentity,
@@ -13,7 +13,6 @@ import {
   resolveSolverCaseAllocations,
   solverBudgetCaseKey,
 } from "../../engine-client/src/solver-budget";
-import { assertFastRhoTailEvidence, usesFastRhoTail } from "../../engine-client/src/fast-rho-tail";
 import { createHash } from "node:crypto";
 import { analysisContentHash, canonicalAnalysisEntries, canonicalAnalysisJson } from "./analysis-target";
 import { freezeProgressiveReport } from "./progressive-report-reader";
@@ -545,8 +544,6 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
           throw new Error(
             "Remote result must retain actual convergence and unsteadiness state",
           );
-        if (usesFastRhoTail(envelope.request))
-          assertFastRhoTailEvidence(point as unknown as PolarPoint);
         for (const coefficient of [point.cl, point.cd, point.cm])
           if (
             coefficient != null &&
@@ -558,6 +555,7 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
           point.solver_active_seconds,
         );
         validateProvenance(point, true);
+        assertFastPilotPoint(envelope.request, envelope.scope, point, result.mesh_recovery_version);
         if (point.solver_budget != null) {
           const guard = point.solver_budget;
           if (

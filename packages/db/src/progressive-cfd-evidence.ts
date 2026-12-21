@@ -4,7 +4,11 @@ import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
-import type { EngineExecutionStopProof, JobStatus } from "../../engine-client/src/types";
+import type { EngineExecutionStopProof, JobStatus, PolarRequest } from "../../engine-client/src/types";
+import type { ProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
+import { FAST_WAKE_MESHER_V1, isFastWakeMesher, usesFastWake } from "../../engine-client/src/fast-wake";
+import { usesFastRhoTail } from "../../engine-client/src/fast-rho-tail";
+import { assertFastPilotPoint } from "../../engine-client/src/fast-wake-hold";
 import {
   resolveSolverCaseAllocations,
   solverBudgetCaseKey,
@@ -59,6 +63,8 @@ interface BoundUnit {
   has_case_history: boolean;
   requested_budget_seconds?: number;
   snapshot: {
+    mesh?: { mesher?: string };
+    solver?: { fastRhoTailVersion?: number };
     flowState: { speedMps: number };
     referenceGeometry: { referenceLengthM: number };
     derived?: { mach?: number | null };
@@ -342,6 +348,7 @@ async function lockJobScope(
   }
   return {
     airfoilId: String(job.airfoil_id),
+    issued: job.request_payload as { engineRequest: PolarRequest; progressive: ProgressiveExecutionScope },
     units,
     diagnosticRecovery,
   };
@@ -894,7 +901,8 @@ export async function recordProgressiveCfdEvidence(
     );
     const evidence = ids.length
       ? await connection.execute(sql`
-      SELECT attempt.id, attempt.airfoil_id, attempt.aoa_deg, attempt.simulation_preset_revision_id, ${attemptDigestColumns(sql`attempt`, true)},
+      SELECT attempt.id, attempt.airfoil_id, attempt.aoa_deg, attempt.simulation_preset_revision_id,
+        attempt.converged, attempt.valid_for_polar, ${attemptDigestColumns(sql`attempt`, true)},
         cell.airfoil_id AS cell_airfoil_id, cell.aoa_deg AS cell_aoa_deg,
         cell.simulation_preset_revision_id AS cell_revision_id
       FROM result_attempts attempt JOIN results cell ON cell.id = attempt.result_id
@@ -927,6 +935,25 @@ export async function recordProgressiveCfdEvidence(
           "CFD evidence differs from the immutable physical/numerical scope",
         );
       const payload = row.evidence_payload as Record<string, unknown> | null;
+      const { engineRequest, progressive } = scope.issued;
+      const mesher = unit.snapshot.mesh?.mesher;
+      const tail = unit.snapshot.solver?.fastRhoTailVersion;
+      if (usesFastRhoTail(engineRequest) || tail !== undefined) {
+        if (!payload || tail !== 1 || engineRequest.solver?.fast_rho_tail_version !== 1 ||
+            mesher !== "blockmesh-cgrid" || payload.converged !== row.converged ||
+            (row.valid_for_polar && payload.converged !== true))
+          throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence differs from its immutable execution");
+        assertFastPilotPoint(engineRequest, progressive, payload, payload.mesh_recovery_version);
+      } else if (payload && Object.hasOwn(payload, "fast_rho_tail_hold_guard")) {
+        throw new ProgressiveRemoteEvidenceConflict("FAST rho tail hold guard outside its assigned recipe");
+      } else if (usesFastWake(engineRequest) || isFastWakeMesher(mesher)) {
+        if (!payload || mesher !== FAST_WAKE_MESHER_V1 || engineRequest.mesh?.mesher !== mesher ||
+            payload.converged !== row.converged || (row.valid_for_polar && payload.converged !== true))
+          throw new ProgressiveRemoteEvidenceConflict("FAST wake evidence differs from its immutable execution");
+        assertFastPilotPoint(engineRequest, progressive, payload, payload.mesh_recovery_version);
+      } else if (payload && Object.hasOwn(payload, "fast_wake_hold_guard")) {
+        throw new ProgressiveRemoteEvidenceConflict("FAST wake hold guard outside its assigned mesh");
+      }
       const duration = payload?.solver_active_seconds;
       if (
         typeof duration !== "number" ||

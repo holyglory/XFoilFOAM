@@ -945,17 +945,10 @@ export interface PolarPoint {
    * legacy engine evidence; explicit `null` means a current engine could not
    * certify its raw Cl/Cd/Cm hold and must fail closed downstream. */
   rans_hold_certificate?: RansHoldCertificate | null;
-  fast_rho_tail_hold_guard?: {
-    version: 1;
-    start_iteration: number;
-    end_iteration: number;
-    sample_count: 200;
-    k_bound_iterations: 0;
-    omega_bound_iterations: 0;
-    pressure_limited_iterations: 0;
-    log_sha256: string;
-    coefficient_sha256: string;
-  } | null;
+  /** Positive proof emitted only for an accepted compact-wake SIMPLE hold. */
+  fast_wake_hold_guard?: FastWakeHoldGuard;
+  /** Same strict final-window fields, independently validated against the rho log grammar. */
+  fast_rho_tail_hold_guard?: FastWakeHoldGuard;
   /** Fidelity ladder echo (pinned contract 1): the tier this point was solved
    *  at. Absent on legacy engine versions that predate the ladder. */
   fidelity?: PointFidelity | null;
@@ -984,6 +977,18 @@ export type FailureDisposition =
   | "infrastructure";
 
 export type ContinuationFailureKind = "transient" | "permanent";
+
+export interface FastWakeHoldGuard {
+  version: 1;
+  start_iteration: number;
+  end_iteration: number;
+  sample_count: 200;
+  k_bound_iterations: 0;
+  omega_bound_iterations: 0;
+  pressure_limited_iterations: 0;
+  log_sha256: string;
+  coefficient_sha256: string;
+}
 
 export interface EngineEvidenceArtifact {
   kind: string;
