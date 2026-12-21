@@ -12512,7 +12512,8 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
-  async function withFastWakeFixture(verify: (envelope: ProgressiveRemoteExecutionEnvelope) => Promise<void>, competition = false) {
+  async function withFastWakeFixture(verify: (envelope: ProgressiveRemoteExecutionEnvelope) => Promise<void>,
+    scenario: "single" | "competition" | "paused-pair" = "single") {
     const [profile] = await db.select({ implementation: solverProfiles.solverImplementationId })
       .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
     const finite = points.map((point,index) => ({ ...point,
@@ -12521,14 +12522,20 @@ describe("bounded progressive numerical recovery", () => {
     try {
       await db.update(solverProfiles).set({ solverImplementationId: OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID })
         .where(eq(solverProfiles.id,numerics.solverProfileId));
-      await withFreshDiagnosticExecution(competition ? 32.19732 : 32.19731,[-4,9],async (envelope,fixture) => {
+      // Keep the historical -4/9 anchors outside the sweep-abort interval.
+      // The paused polar still has 24 additional requested angles.
+      const grid = scenario==="paused-pair"
+        ? { grid: Array.from({ length:26 },(_,i) => i<13 ? i-16 : i-4), extraSpeeds:[] }
+        : scenario==="competition" ? { grid:[-4,9,13], extraSpeeds:[47.19733] } : undefined;
+      const speed = scenario==="paused-pair" ? 32.19734 : scenario==="competition" ? 32.19732 : 32.19731;
+      await withFreshDiagnosticExecution(speed,[-4,9],async (envelope,fixture) => {
         // The historical fixture materializes scope directly. Process its
         // outstanding request through the service before adopting FAST passes.
         expect(await reconcileProgressiveGenerationRequest(db)).toMatchObject({
           campaignId:fixture.campaignId,generationId:null,profiles:0,error:null,
         });
         await verify(envelope);
-      },0.8,2,competition ? { grid: [-4,9,13], extraSpeeds: [47.19733] } : undefined);
+      },0.8,2,grid);
     } finally {
       await db.update(solverProfiles).set({ solverImplementationId: profile.implementation })
         .where(eq(solverProfiles.id,numerics.solverProfileId));
@@ -12571,7 +12578,12 @@ describe("bounded progressive numerical recovery", () => {
 
   it("progressive remote dispatch pins a reviewed FAST wake ahead of other fresh polars only at its current quota", async () => {
     const { verifyFastWakePreference } = await import("./progressive-targeted-diagnostic-recovery-fixture");
-    await withFastWakeFixture(envelope => verifyFastWakePreference(db,envelope),true);
+    await withFastWakeFixture(envelope => verifyFastWakePreference(db,envelope),"competition");
+  },240_000);
+
+  it("progressive remote dispatch pins one exact request for a paused FAST wake beside an unreviewed fresh nomination", async () => {
+    const { verifyPairedFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
+    await withFastWakeFixture(envelope => verifyPairedFastWakePilot(db,envelope),"paused-pair");
   },240_000);
 
   // Use real report validation, measured progress, diagnostic acknowledgements

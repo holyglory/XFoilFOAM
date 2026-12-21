@@ -899,7 +899,7 @@ export async function claimProgressiveCfdUnit(
               LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
             )`,undefined,true,tx);
             return offer;
-          });
+          }, registered && "pilot" in registered ? registered.id : null);
           if (reviewed) {
             candidates = [reviewed];
             break;
