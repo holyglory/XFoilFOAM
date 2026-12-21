@@ -113,7 +113,8 @@ def selection(pairs):
     return "(VALUES " + ",".join(f"('{j}'::uuid,'{s}')" for j, s in roster(pairs)) + ")"
 
 
-POLICY_SHA = "41577a3a97ea16b90f8311ff78d1c341d77b169771bf33c976018b9db2119b89"
+# The FAST wake owner check in 3961f65f leaves unspentCheckpointHoldSql unchanged.
+POLICY_SHA = "ec7084916388e6f43e933770db8723c0a5541bfbe2b159399c7a974daed9a082"
 
 
 def checkpoint_hold():
