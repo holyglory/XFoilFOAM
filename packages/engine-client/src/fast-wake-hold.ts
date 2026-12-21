@@ -48,10 +48,16 @@ export function hasFastWakeHoldProof(value: unknown): boolean {
       !Array.isArray(point.evidence_artifacts)) return false;
   const log = `a0/evidence/openfoam/logs/${slug}/log.a0`;
   const base = "a0/evidence/openfoam/postProcessing/forceCoeffs1/";
+  let manifestFound = false;
   let logFound = false;
   const segments = new Map<number, string>();
   for (const entry of point.evidence_artifacts) {
     if (!entry || typeof entry.path !== "string") return false;
+    if (entry.kind === "manifest" || entry.path === "a0/evidence/evidence_manifest.json") {
+      if (manifestFound || entry.kind !== "manifest" || entry.path !== "a0/evidence/evidence_manifest.json" ||
+          !digest(entry.sha256) || !Number.isSafeInteger(entry.byte_size) || entry.byte_size <= 0) return false;
+      manifestFound = true;
+    }
     if (entry.path === log) {
       if (logFound || !isMember(entry, "log") || entry.sha256 !== guard.log_sha256) return false;
       logFound = true;
@@ -63,7 +69,7 @@ export function hasFastWakeHoldProof(value: unknown): boolean {
     if (segments.has(start)) return false;
     segments.set(start, entry.sha256);
   }
-  if (!logFound || !segments.has(0)) return false;
+  if (!manifestFound || !logFound || !segments.has(0)) return false;
   const origins = [...segments.keys()].sort((a, b) => a - b);
   return origins.every((origin, i) => !i || origin + guard.sample_count === (origins[i + 1] ?? guard.end_iteration)) &&
     segments.get(origins[origins.length - 1]) === guard.coefficient_sha256;
@@ -83,6 +89,8 @@ export function assertFastWakePoint(
   if (!isFastWakeRequestV1(request) || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
       request.solver?.rans_failure_policy !== "continue" || request.solver.urans_fidelity !== undefined ||
       request.solver.urans_quality_recovery !== undefined || scope.units[0].alpha !== p.aoa_deg ||
+      p.unsteady !== false || (p.fidelity != null && p.fidelity !== "rans") ||
+      (p.converged === false && p.steady_history?.mean_stable && p.rans_hold_certificate !== null) ||
       (p.converged !== false || supplied) && (meshVersion !== 3 || !hasFastWakeHoldProof(p)))
     throw new Error("FAST wake hold guard differs from the signed steady execution or its evidence");
 }

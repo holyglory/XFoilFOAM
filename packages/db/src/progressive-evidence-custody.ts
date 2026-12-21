@@ -14,8 +14,10 @@ import {
 } from "./progressive-remote-evidence-receipts";
 import {
   assertProgressiveReportedManifest,
+  ProgressiveRemoteEvidenceConflict,
   resolveProgressiveRemoteEvidence,
 } from "./progressive-remote-evidence";
+import { fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 
 export interface ProgressiveEvidenceCustodyReceipt {
   schemaVersion: 1;
@@ -139,11 +141,11 @@ export async function readProgressiveEvidenceCustodyReceipt(
     source,
     retained,
     brokeredUploadId,
-    async (manifest) => {
+    async (manifest, archiveId) => {
       const reported = await resolveProgressiveRemoteEvidence(db, source);
       if (!reported)
         throw new Error("Archive custody source report is unavailable");
-      assertProgressiveReportedManifest(reported, manifest);
+      await assertBoundReportedManifest(db, reported, manifest, retained.resultAttemptId, archiveId);
     },
   );
   return {
@@ -153,6 +155,27 @@ export async function readProgressiveEvidenceCustodyReceipt(
     brokeredUploadId,
     ...raw,
   };
+}
+
+/** A signed file list can agree with the guard yet disagree with the actual
+ * manifest. Check the broker's independently verified members before either
+ * a fresh receipt or a retained-point replay can authorize publication. */
+export async function assertBoundReportedManifest(
+  db: DB,
+  source: Parameters<typeof assertProgressiveReportedManifest>[0],
+  manifest: Parameters<typeof assertProgressiveReportedManifest>[1],
+  attemptId: string,
+  archiveId: string,
+) {
+  assertProgressiveReportedManifest(source, manifest);
+  const guard = source.point.fast_wake_hold_guard;
+  if (!guard) return;
+  const [verified] = await db.execute(sql`
+    SELECT 1 FROM result_attempts raw WHERE raw.id=${attemptId}::uuid
+      AND raw.evidence_payload->'fast_wake_hold_guard'=${JSON.stringify(guard)}::jsonb
+      AND ${fastWakeArchivedHoldSql(sql`raw`, archiveId)}`);
+  if (!verified)
+    throw new ProgressiveRemoteEvidenceConflict("FAST wake hold guard differs from the verified archive members");
 }
 
 /** Existing immutable raw bindings only. This does not issue a source
@@ -166,7 +189,7 @@ export async function readBoundProgressiveRawArchive(
   checkManifest: (manifest: {
     manifestSha256: string;
     manifestByteSize: number;
-  }) => void | Promise<void>,
+  }, archiveId: string) => void | Promise<void>,
 ): Promise<
   Pick<ProgressiveEvidenceCustodyReceipt, "remote" | "canonical" | "boundAt">
 > {
@@ -247,7 +270,7 @@ export async function readBoundProgressiveRawArchive(
   await checkManifest({
     manifestSha256: upload.manifestSha256,
     manifestByteSize: upload.manifestByteSize,
-  });
+  }, archive.id);
   // Read this attempt's artifacts once, and summarize every archive link.
   // A LEFT JOIN keeps missing or foreign-attempt artifacts in the rejection set.
   const [members] = await db.execute<{
