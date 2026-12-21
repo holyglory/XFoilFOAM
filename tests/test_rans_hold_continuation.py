@@ -352,6 +352,44 @@ def reviewed_rho_air():
     return gas, state
 
 
+def rho_final_fields(target, fault):
+    """Model the serial ASCII output. The native archive and hold reader run unchanged."""
+    from airfoilfoam.openfoam.foam_dict import foam_file_header
+
+    def write(name, units, value):
+        kind = "volVectorField" if name == "U" else "volScalarField"
+        header = foam_file_header(kind, name, location=target.name)
+        (target / name).write_text(header + f"dimensions [{units}];\ninternalField {value};\n"
+                                   "boundaryField { airfoil { type zeroGradient; } }\n")
+
+    gas, _ = reviewed_rho_air()
+    sonic = math.sqrt(gas.gamma_at(290) * gas.gas_constant * 290)
+    velocity = {
+        "final_sonic": f"nonuniform List<vector> 2 ((90 0 0) (0 0 {sonic}))",
+        "final_supersonic": f"nonuniform List<vector> 2 ((90 0 0) (0 {1.23 * sonic} 0))",
+        "final_cold": "nonuniform List<vector> 2 ((10 0 0) (230 210 0))",
+        "final_hot": "nonuniform List<vector> 2 ((360 0 0) (90 0 0))",
+        "final_gamma": f"uniform ({0.99 * math.sqrt(1.4 * gas.gas_constant * 1500)} 0 0)",
+        "final_nan": "uniform (nan 0 0)", "final_bad_vector": "uniform (1 0)",
+        "final_bad_count": "nonuniform List<vector> 1 ((90 0 0))",
+        "final_uniform": "uniform (90 0 0)",
+    }.get(fault, "nonuniform List<vector> 2 ((90 0 0) (0 250 0))")
+    temperature = {
+        "final_cold": "nonuniform List<scalar> 2 (500 220)",
+        "final_hot": "nonuniform List<scalar> 2 (500 220)",
+        "final_material": f"nonuniform List<scalar> 2 (290 {gas.nasa7.minimum_temperature_k - 1})",
+        "final_gamma": "uniform 1500", "final_inf": "uniform 1e500",
+        "final_bad_scalar": "nonuniform List<scalar> 2 (290)",
+    }.get(fault, "uniform 290")
+    pressure = -10 if fault == "negative_pressure" else 101300
+    write("p", "1 -1 -2 0 0 0 0", f"nonuniform List<scalar> 2 (101325 {pressure})")
+    write("T", "0 0 0 1 0 0 0", temperature)
+    write("U", "0 1 -1 0 0 0 0", velocity)
+    if fault == "final_wrong_time":
+        path = target / "U"
+        path.write_text(path.read_text().replace('"' + target.name + '"', '"0"'))
+
+
 class RhoTailRunner:
     """Only substitute native applications. Keep the budget, holds and archive real."""
 
@@ -387,10 +425,7 @@ class RhoTailRunner:
         self.invocations.append((origin, end))
         target = directory / str(end)
         target.mkdir()
-        (target / "U").write_text("retained velocity")
-        pressure = -10 if self.fault == "negative_pressure" else 101300
-        (target / "p").write_text(f"dimensions [1 -1 -2 0 0 0 0];\ninternalField nonuniform List<scalar> 2 (101325 {pressure});")
-        (target / "T").write_text("dimensions [0 0 0 1 0 0 0];\ninternalField uniform 290;")
+        rho_final_fields(target, self.fault)
         path = directory / f"postProcessing/forceCoeffs1/{origin}/coefficient.dat"
         path.parent.mkdir(parents=True)
         rows = ["# Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw Cs Cs(f) Cs(r)"]
@@ -423,7 +458,14 @@ class RhoTailRunner:
 
 
 def _rho_tail(tmp_path, monkeypatch, *, initial=60, events=None, fault=None, version=1):
+    from airfoilfoam.config import Settings
+    from airfoilfoam.meshing.base import MeshResult, get_mesher
+    from airfoilfoam.openfoam.foam_dict import write_foam_dict
+
     inner = RhoTailRunner(initial, events or {}, fault)
+    inner.settings = Settings(data_dir=tmp_path / "jobs", cache_dir=tmp_path / "cache",
+                              cpu_token_state_path=tmp_path / "tokens.json", openfoam_runner="local")
+
     runner = BudgetedRunner(inner, 900)
     published = []
 
@@ -448,7 +490,19 @@ def _rho_tail(tmp_path, monkeypatch, *, initial=60, events=None, fault=None, ver
         (directory / "0/U").write_text(f"internalField uniform ({vector.ux} {vector.uy} {vector.uz});")
         (directory / "0/T").write_text("internalField uniform 288.15;")
         (directory / "0/p").write_text("internalField uniform 101325;")
-        (directory / "constant/thermophysicalProperties").write_text("thermo janaf;")
+        write_foam_dict(directory / "constant/thermophysicalProperties", "dictionary",
+                        "thermophysicalProperties", gas.openfoam_dictionary())
+        poly = directory / "constant/polyMesh"
+        poly.mkdir()
+        for name in ("points", "faces", "owner", "neighbour", "boundary"):
+            (poly / name).write_text(name + " fixture")
+        (directory / "system/blockMeshDict").write_text("fixture")
+        (directory / "log.blockMesh").write_text("nCells: 2")
+        (directory / "log.checkMesh").write_text("cells: 2\nMesh non-orthogonality Max: 36 average: 8\nMesh OK.\n")
+        pipeline.write_shared_mesh_qa_marker(directory, pipeline.MeshQaResult(max_non_ortho_deg=36))
+        mesh = MeshParams(mesher="blockmesh-cgrid-finite-edge")
+        pipeline.write_shared_mesh_evidence(directory, mesh, get_mesher(mesh.mesher), spec.chord,
+                                            MeshResult([], mesh.span_chords, 2), [], engine=outcome.engine)
         potential = pipeline._potential_initialization(
             directory, runner, [SimpleNamespace(name="outlet", role="outlet")], inner.flow_dialect, _params,
         )
@@ -459,7 +513,8 @@ def _rho_tail(tmp_path, monkeypatch, *, initial=60, events=None, fault=None, ver
         return runner.solver(directory, "rhoSimpleFoam", 1, timeout)
 
     monkeypatch.setattr(pipeline, "_solve_cold_marched", cold)
-    if fault in {"swap_log", "bad_request", "wrong_hash", "wrong_mean", "swap_force"}:
+    if fault in {"swap_log", "bad_request", "wrong_hash", "wrong_mean", "swap_force",
+                 "swap_U", "swap_T", "missing_U", "duplicate_T", "swap_mesh", "swap_gas", "bad_U_role"}:
         archive = pipeline._archive_case_evidence
 
         def altered(directory, post, outcome, **kwargs):
@@ -472,6 +527,25 @@ def _rho_tail(tmp_path, monkeypatch, *, initial=60, events=None, fault=None, ver
                 find_force_coefficient_files(directory)[-1].write_text("changed")
             elif fault == "wrong_mean":
                 outcome.cl += 0.1
+            elif fault in {"swap_U", "swap_T", "missing_U", "duplicate_T", "bad_U_role"}:
+                field = "T" if fault.endswith("_T") else "U"
+                path = f"{outcome.iterations}/{field}"
+                entry, = [a for a in outcome.evidence_artifacts if a.path == f"a0/evidence/time_directories/{path}"]
+                if fault == "missing_U":
+                    outcome.evidence_artifacts.remove(entry)
+                elif fault == "duplicate_T":
+                    outcome.evidence_artifacts.append(entry.model_copy())
+                elif fault == "bad_U_role":
+                    entry.kind = "dictionary"
+                elif fault == "swap_T":
+                    (directory / entry.path).write_text("changed")
+                else:
+                    (directory / path).write_text("changed")
+            elif fault == "swap_mesh":
+                (directory / "constant/polyMesh/owner").write_text("other mesh")
+            elif fault == "swap_gas":
+                next(a for a in outcome.evidence_artifacts
+                     if a.path == "a0/evidence/openfoam/constant/thermophysicalProperties").sha256 = "e"*64
             else:
                 next(a for a in outcome.evidence_artifacts if a.path.endswith("/log.a0")).sha256 = "f"*64
 
@@ -540,6 +614,8 @@ def test_rho_tail_refuses_entire_pressure_history_and_final_turbulence(tmp_path,
 @pytest.mark.parametrize("fault", [
     "no_native", "gap", "truncated", "missing_energy", "negative_pressure", "wrong_patch", "y_plus_exit",
     "startup_fallback", "upwind", "swap_log", "bad_request", "wrong_hash", "wrong_mean", "swap_force",
+    "final_nan", "final_inf", "final_bad_vector", "final_bad_scalar", "final_bad_count", "final_wrong_time",
+    "swap_U", "swap_T", "missing_U", "duplicate_T", "swap_mesh", "swap_gas", "bad_U_role",
 ])
 def test_rho_tail_refuses_unproven_or_fallback_evidence(tmp_path, monkeypatch, fault):
     point, _ = _rho_tail(tmp_path, monkeypatch, fault=fault, initial=260 if fault == "no_native" else 60)
@@ -549,6 +625,25 @@ def test_rho_tail_refuses_unproven_or_fallback_evidence(tmp_path, monkeypatch, f
     assert point["failure_disposition"] == expected
     if fault != "y_plus_exit":
         assert "FAST rho tail guard v1 rejected" in " ".join(point["quality_warnings"])
+
+
+@pytest.mark.parametrize("fault", ["final_sonic", "final_supersonic", "final_cold", "final_gamma",
+                                   "final_hot", "final_uniform", "final_material"])
+def test_rho_tail_uses_local_three_component_mach_after_the_last_hold(tmp_path, monkeypatch, fault):
+    point, calls = _rho_tail(tmp_path, monkeypatch, fault=fault)
+    assert calls == [(0, 60), (60, 260)]
+    assert all(any(a["path"] == f"a0/evidence/time_directories/260/{field}" for a in point["evidence_artifacts"])
+               for field in ("U", "T", "p"))
+    if fault in ("final_hot", "final_uniform"):
+        assert point["converged"] and point["fast_rho_tail_hold_guard"], point["quality_warnings"]
+    else:
+        assert not point["converged"] and point["rans_hold_certificate"] is None
+        assert "fast_rho_tail_hold_guard" not in point
+        if fault == "final_material":
+            assert point["failure_disposition"] == "material_domain"
+        else:
+            assert point["failure_disposition"] == "hard_solver"
+            assert "final_local_mach" in " ".join(point["quality_warnings"])
 
 
 def test_rho_tail_preserves_native_material_domain_failure(tmp_path, monkeypatch):

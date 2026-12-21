@@ -1671,6 +1671,8 @@ def test_selector_gateway_pins_the_cold_execution(client, gas_selector_request, 
     (90, [305], "selection_hash", "stock"),
     (90, [305], "selection_bytes", "stock"),
     (90, [900, 305], "hold_restart", "segmented"),
+    (90, [305], "final_sonic", "stock"),
+    (90, [900, 305], "final_supersonic", "segmented"),
 ])
 def test_gas_selector_single_physical_trajectory(
     tmp_path, monkeypatch, gas_selector_request, speed, peaks, fault, selected,
@@ -1710,6 +1712,9 @@ def test_gas_selector_single_physical_trajectory(
     (90, [400, 305], "early_missing_gate", "segmented"),
     (90, [400, 305], "early_budget", "segmented"),
     (90, [400, 305], "rho_exit", "segmented"),
+    (90, [305], "final_supersonic", "stock"),
+    (90, [400, 305], "final_sonic", "segmented"),
+    (90, [900, 305], "final_bad_count", "segmented"),
 ])
 def test_selector_v2_binds_both_cold_starts_to_the_one_trajectory(
     archive_tmp_path, monkeypatch, gas_selector_request, speed, peaks, fault, selected,
@@ -1725,6 +1730,7 @@ def test_selector_v2_binds_both_cold_starts_to_the_one_trajectory(
     (90, 305, "missing_tail_proof", True), (90, 305, "changed_tail_velocity", True),
     (90, 305, "changed_tail_receipt", True),
     (166, 318, "early_tail", True),
+    (90, 305, "final_supersonic", True),
 ])
 def test_finite_rho_tail_requires_the_selected_subsonic_projection(
     tmp_path, monkeypatch, rho_tail_request, speed, peak, fault, starts,
@@ -1769,7 +1775,7 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
     history = RhoTailRunner(60 if fault == "hold_restart" else 260, {
         "bound": {250: "bounding k, min: -1\n"},
         "pressure": {1: "pressureControl: p min -2431\n"},
-    }.get(fault, {}), None)
+    }.get(fault, {}), fault)
     projections, physical, grids = [], [], []
     if fault == "startup_exhausted":
         from types import SimpleNamespace
@@ -2026,6 +2032,29 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
             assert failed["solver_active_seconds"] == point.solver_active_seconds
             assert "fast_gas_selector_hold_guard" not in failed and "fast_rho_tail_hold_guard" not in failed
             assert api.get(log.url).content == raw
+        return
+    if (fault or "").startswith("final_"):
+        assert not point.converged and point.rans_hold_certificate is None
+        assert point.fast_rho_tail_hold_guard is point.fast_gas_selector_hold_guard is None
+        assert all(not other.converged for other in polar.points)
+        assert point.iterations == 260 and point.solver_active_seconds > 0
+        if fault == "final_bad_count":
+            assert point.failure_disposition == "infrastructure"
+        else:
+            assert point.failure_disposition == "hard_solver", point.quality_warnings
+            expected = "1.23" if fault == "final_supersonic" else "1"
+            assert any(f"final_local_mach maximum={expected} sonic_cells=1" in w for w in point.quality_warnings)
+        if version:
+            assert prefix + "selection.json" in artifacts
+        monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+        with TestClient(gateway.create_app()) as api:
+            published = api.get(f"/jobs/{job}/result").json()["polars"][0]
+            failed, = published["attempts"]
+            assert not failed["converged"] and failed["failure_disposition"] == point.failure_disposition
+            assert not any(item["converged"] for item in published["points"])
+            for field in ("T", "U"):
+                entry = artifacts[f"a0/evidence/time_directories/260/{field}"]
+                assert hashlib.sha256(api.get(entry.url).content).hexdigest() == entry.sha256
         return
     if source.solver.fast_rho_tail_version is not None:
         assert not any(path.startswith(prefix) for path in artifacts)

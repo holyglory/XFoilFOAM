@@ -14,6 +14,7 @@ from typing import NoReturn
 
 from ..material_warning import MATERIAL_DOMAIN_WARNING
 from ..models import FailureDisposition, FastGasSelectorHoldGuard, FastGasSelectorHoldGuardV2, FastRhoTailHoldGuard
+from .fast_gas_fields import final_mach
 from .fast_rho_pressure import FirstPressureSteps, PressureEvent
 from .runner import HardSolverError, InfrastructureError, MaterialDomainError, RunResult
 from ..postprocess.forces import (
@@ -188,23 +189,7 @@ def _forces(directory, outcome, coefficient, origins, cert):
     return hashlib.sha256(data).hexdigest()
 
 
-def _final_fields(directory, outcome, end):
-    """Require the actual latest absolute pressure, temperature and airfoil y+."""
-    for field, units in (("p", "1 -1 -2 0 0 0 0"), ("T", "0 0 0 1 0 0 0")):
-        relative = f"{end}/{field}"
-        data = _member(directory, outcome, relative, f"time_directories/{relative}", "time_directory")
-        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", data.decode(), flags=re.S)
-        (dimensions,) = re.findall(r"\bdimensions\s*\[([^\]]+)\]\s*;", text)
-        _require(" ".join(dimensions.split()) == units, "field_units")
-        (entry,) = re.findall(r"\binternalField\s+([^;]+);", text)
-        if match := re.fullmatch(r"uniform\s+(\S+)", entry.strip()):
-            values = [match[1]]
-        else:
-            match = re.fullmatch(r"nonuniform\s+List<scalar>\s+(\d+)\s*\(([^()]*)\)", entry.strip())
-            _require(match, "field_format")
-            values = match[2].split()
-            _require(len(values) == int(match[1]) == outcome.n_cells > 0, "field_size")
-        _require(all(0 < float(v) < math.inf for v in values), f"nonphysical_{field}")
+def _final_y_plus(directory, outcome, end):
     files = list((directory / "postProcessing/yPlus").glob("*/yPlus.dat"))
     _require(len(files) == 1 and 0 <= float(files[0].parent.name) <= end, "y_plus_scope")
     relative = files[0].relative_to(directory)
@@ -237,7 +222,7 @@ def _prove(directory, outcome, stdout, coefficient):
         return None, f"limited k={counts['k']} omega={counts['omega']}"
     if outcome.cd <= 0:
         return None, "nonpositive_drag"
-    _final_fields(directory, outcome, cert.end_iteration)
+    _final_y_plus(directory, outcome, cert.end_iteration)
     return FastRhoTailHoldGuard(
         version=1, start_iteration=cert.start_iteration, end_iteration=cert.end_iteration, sample_count=_SIZE,
         k_bound_iterations=0, omega_bound_iterations=0, pressure_limited_iterations=0,
@@ -313,17 +298,31 @@ def _guard(directory, outcome, stdout, coefficient, *, selector: bool):
                         fields.update(version=2, trigger=selection.trigger,
                                       stock_decision_sha256=selection.starts[0]["decision_sha256"],
                                       selected_gate_sha256=selection.starts[-1]["decision_sha256"])
-                        outcome.fast_gas_selector_hold_guard = FastGasSelectorHoldGuardV2(**fields)
+                        proof = FastGasSelectorHoldGuardV2(**fields)
                     else:
-                        outcome.fast_gas_selector_hold_guard = FastGasSelectorHoldGuard(**fields)
+                        proof = FastGasSelectorHoldGuard(**fields)
+                    gas = selection.request.fluid.gas
+                    mesh_pin = selection.starts[-1]["mesh"]["manifest_sha256"]
                 else:
                     from .fast_gas_selector import verify_rho_tail_projection
 
                     _require(outcome.fast_gas_selector_hold_guard is None and outcome.gas_selection is None,
                              "competing_pilot")
                     verify_rho_tail_projection(directory, outcome)
-                    outcome.fast_rho_tail_hold_guard = proof
-                return
+                    gas = outcome.rho_tail_projection.context.gas
+                    mesh_pin = outcome.rho_tail_projection.mesh_manifest_sha256
+                peak, sonic = final_mach(directory, outcome, proof.end_iteration, gas, mesh_pin)
+                if sonic:
+                    reason = f"final_local_mach maximum={peak:.12g} sonic_cells={sonic}"
+                else:
+                    if selector:
+                        outcome.fast_gas_selector_hold_guard = proof
+                    else:
+                        outcome.fast_rho_tail_hold_guard = proof
+                    return
+        except MaterialDomainError:
+            reason = "final_temperature_outside_material_domain"
+            disposition = FailureDisposition.material_domain
         except InfrastructureError:
             reason = "unverified_startup"
             disposition = FailureDisposition.infrastructure

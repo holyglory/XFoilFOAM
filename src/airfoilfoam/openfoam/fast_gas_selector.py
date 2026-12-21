@@ -140,6 +140,7 @@ class RhoTailProjection:
     context: CompressibleExecution
     scope: str
     digest: str
+    mesh_manifest_sha256: str
 
 
 def prepare_rho_tail_projection(directory, runner, outcome, result) -> RhoTailProjection:
@@ -160,7 +161,12 @@ def prepare_rho_tail_projection(directory, runner, outcome, result) -> RhoTailPr
         stream.write(receipt)
     if gate["subsonic"] is not True:
         raise InfrastructureError("FAST rho tail refused startup local Mach")
-    return RhoTailProjection(context, scope, _sha(receipt))
+    # Like the selector's selected start, pin this job's mesh before CFD.
+    try:
+        manifest = _read(directory / "mesh-evidence/manifest.json")
+    except OSError as exc:
+        raise InfrastructureError("Missing FAST rho tail mesh evidence") from exc
+    return RhoTailProjection(context, scope, _sha(receipt), _sha(manifest))
 
 
 def verify_rho_tail_projection(directory, outcome):
