@@ -784,11 +784,36 @@ function candidateFallbackEligible(
   return base.allowed && disk.free_bytes > base.requiredFreeBytes!;
 }
 
+// Each intent already consumes its entire remaining case in the fleet
+// forecast. Prove that inclusion from the SAME bounded snapshot. Never add
+// the candidates a second time or substitute a one-job fallback estimate.
+function pilotExposureProved(
+  scope: CandidateDiskScope, ids: readonly string[], config: DiskAdmissionConfig,
+): boolean {
+  const missing = new Set(ids);
+  if (!scope.complete || missing.size !== ids.length ||
+      scope.queuedJobs.some(job => missing.has(job.id))) return false;
+  for (const job of scope.activeJobs) {
+    if (!ids.includes(job.id)) continue;
+    const payload = objectPayload(job.requestPayload);
+    const execution = objectPayload(payload?.remoteProgressiveExecution);
+    const request = objectPayload(payload?.engineRequest);
+    if (!missing.delete(job.id) || !job.reserved || job.status !== "pending" ||
+        job.engineState !== "submitting" || job.engineJobId !== null ||
+        job.admissionCpuSlots !== 1 || job.totalCases !== 1 || job.completedCases !== 0 ||
+        execution?.executionId !== job.id || execution.stage !== 2 ||
+        request?.execution_id !== job.id || objectPayload(request.solver)?.force_transient !== false ||
+        objectPayload(request.solver)?.transient_fallback !== false ||
+        queuedJobReserve(job, config) === null) return false;
+  }
+  return missing.size === 0;
+}
+
 /** Must run on the global permit's locked connection, immediately before submit. */
 export async function refreshSubmissionDiskAdmission(
   db: DB,
   engine: EngineClient,
-  candidateJobId: string,
+  candidateJobId: string | readonly string[],
   allowCandidateFallback = true,
 ): Promise<DiskAdmissionDecision> {
   try {
@@ -800,11 +825,15 @@ export async function refreshSubmissionDiskAdmission(
     const config = diskAdmissionConfigFromEnv();
     const remote = allowCandidateFallback && configuredDeploymentRole() === "remote-solver";
     const scope = remote ? await loadCandidateDiskAdmissionScope(db) : null;
+    if (typeof candidateJobId !== "string" && (pass?.fallback || !scope ||
+        !pilotExposureProved(scope, candidateJobId, config)))
+      return unavailableDiskDecision("dedicated FAST group exposure is incomplete");
     const exposure = await loadDiskAdmissionExposure(db, config, scope);
     // Exposure always precedes the fresh sample. Completed growth must never be
     // subtracted from a measurement taken before that growth reached the disk.
     const disk = await freshMeasuredDisk(engine);
     const fleet = evaluateDiskAdmission(disk, exposure, config);
+    if (typeof candidateJobId !== "string") return fleet;
     if (pass?.fallback && scope)
       return evaluateCandidateDiskAdmission(disk, scope, candidateJobId, config);
     if (fleet.allowed || !scope) return fleet;

@@ -63,7 +63,7 @@ export async function measureRemoteReconciliationStep<Result>(
 
 export type PermitPhase = "connection" | "lock" | "capacity" | "fence" | "disk" | "recheck" | "operation" | "commit";
 type Permit = "ready" | "intent" | "submit";
-type StartPhase = "owner" | "checkpoint" | "authorization" | "file_recheck" | "release" | "persist"
+type StartPhase = "owner" | "checkpoint" | "capability_preparation" | "authorization" | "file_recheck" | "release" | "persist"
   | `${Permit}_${PermitPhase | "queue"}`;
 
 /** One bounded, payload-free record per start. A queued timeout can leave a

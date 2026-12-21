@@ -8,11 +8,11 @@ import {
   type DB,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { EngineError, usesFastWake, usesFastRhoTail, usesFastGasSelector, type EngineClient, type JobStatus } from "@aerodb/engine-client";
+import { EngineError, isFastWakeRequestV1, usesFastWake, usesFastRhoTail, usesFastGasSelector, type EngineClient, type JobStatus } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
-import { withGlobalAdmissionPermit } from "./submit-lifecycle";
-import { RemoteStartTiming } from "./remote-reconciliation-timing";
+import { GLOBAL_ADMISSION_WAIT_MS, withGlobalAdmissionPermit, type GlobalAdmissionResult } from "./submit-lifecycle";
+import { RemoteStartTiming, type PermitPhase } from "./remote-reconciliation-timing";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
 import {
   checkpointBindingUnchanged,
@@ -35,17 +35,40 @@ export type ProgressiveWorkerSubmitOutcome =
       reason: string;
     };
 
-async function localSubmissionReady(
-  db: DB,
-  envelope: ProgressiveRemoteExecutionEnvelope,
-  token?: string,
-) {
-  const [job] = await db.execute(sql`
-    SELECT job.request_payload FROM sim_jobs job
+interface FinalProof {
+  engine: EngineClient;
+  token: string;
+  authorization: StartAuthorization;
+  deadline: number;
+  checkpointUnchanged: (connection: DB) => Promise<boolean>;
+}
+
+interface PilotOwner {
+  solverId: string;
+  upstream: string;
+  authToken: string;
+}
+
+interface StartCheck {
+  envelope: ProgressiveRemoteExecutionEnvelope;
+  owner?: PilotOwner;
+  final?: FinalProof;
+}
+
+// Read all final bindings in one statement snapshot after the disk sample.
+// Use the same ownership predicates and canonical payload check at every gate.
+async function locallyReady(db: DB, checks: readonly StartCheck[], remoteSlots = 0) {
+  const rows = await db.execute(sql.join(checks.map(({ envelope, final }) => sql`
+    SELECT job.id, job.request_payload, settings.remote_solver_auth_token FROM sim_jobs job
     JOIN sync_sweep_promises promise ON promise.id::text = job.request_payload->>'syncPromiseId'
     JOIN sync_api_settings settings ON settings.id = 1
     WHERE job.id = ${envelope.scope.executionId}::uuid AND job.status = 'pending' AND job.engine_job_id IS NULL
-      AND ${token ? sql`job.engine_state = 'submitting' AND EXISTS (SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id AND intent.token = ${token}::uuid)` : sql`job.engine_state IS NULL`}
+      AND ${final ? sql`job.engine_state = 'submitting' AND EXISTS (
+        SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id
+          AND intent.token = ${final.token}::uuid AND intent.assignment_signature = ${envelope.contentSignature}
+          AND intent."authorization" = ${JSON.stringify(final.authorization)}::jsonb)` : sql`job.engine_state IS NULL`}
+      ${checks.length > 1 ? sql`AND job.total_cases = 1 AND job.completed_cases = 0
+        AND job.admission_cpu_slots = 1 AND settings.remote_solver_cpu_budget >= ${remoteSlots}` : sql``}
       AND settings.remote_solver_enabled AND settings.remote_solver_registered_id = ${envelope.solverId}::uuid
       ${usesFastWake(envelope.request) || usesFastRhoTail(envelope.request) || usesFastGasSelector(envelope.request)
         ? sql`AND NOT settings.remote_solver_transfer_paused AND EXISTS (
@@ -55,16 +78,186 @@ async function localSubmissionReady(
       AND promise.status = 'active' AND promise."expiresAt" > clock_timestamp()
       AND promise.source_base_url = settings.upstream_base_url
       AND job.request_payload->>'upstreamBaseUrl' = settings.upstream_base_url
-  `);
-  if (!job) return false;
-  const payload = job.request_payload as Record<string, unknown>;
-  return (
-    payload.remoteSolver === true &&
-    canonicalAnalysisJson(payload.remoteProgressiveExecution) ===
-      canonicalAnalysisJson(envelope) &&
-    canonicalAnalysisJson(payload.engineRequest) ===
-      canonicalAnalysisJson(envelope.request)
+  `), sql` UNION ALL `));
+  const ready = new Set<string>();
+  for (const { envelope, owner } of checks) {
+    const job = rows.find(row => row.id === envelope.scope.executionId);
+    if (!job) continue;
+    const payload = job.request_payload as Record<string, unknown>;
+    if (owner && (owner.solverId !== envelope.solverId || payload.upstreamBaseUrl !== owner.upstream ||
+                  job.remote_solver_auth_token !== owner.authToken)) continue;
+    if (payload.remoteSolver === true && payload.progressiveStopOnly == null &&
+        payload.remoteProgressiveExecution != null && payload.engineRequest != null &&
+        canonicalAnalysisJson(payload.remoteProgressiveExecution) === canonicalAnalysisJson(envelope) &&
+        canonicalAnalysisJson(payload.engineRequest) === canonicalAnalysisJson(envelope.request))
+      ready.add(envelope.scope.executionId);
+  }
+  return ready;
+}
+
+interface StartStep<Value> extends StartCheck {
+  operation: (connection: DB) => Promise<Value>;
+  phase: (phase: PermitPhase) => void;
+}
+
+const withdrawn = "The exact worker submission was withdrawn before the engine call";
+
+async function singlePermit<Value>(db: DB, step: StartStep<Value>, queuedAt?: number) {
+  const { envelope, final, phase, operation } = step;
+  const id = envelope.scope.executionId;
+  return withGlobalAdmissionPermit(db, id, "remote", envelope.request, operation, {
+    phase, queuedAt, engine: final?.engine,
+    beforeSubmit: final && (async connection =>
+      performance.now() < final.deadline && (await locallyReady(connection, [step])).has(id) &&
+      await final.checkpointUnchanged(connection) && performance.now() < final.deadline ? null : withdrawn),
+  });
+}
+
+interface WaitingStep<Value> extends StartStep<Value> {
+  queuedAt: number;
+  resolve: (result: GlobalAdmissionResult<Value>) => void;
+  reject: (error: unknown) => void;
+}
+
+async function runTogether<Value>(db: DB, steps: WaitingStep<Value>[]) {
+  if (steps.length === 1) {
+    const [only] = steps;
+    only.resolve(await singlePermit(db, only, only.queuedAt));
+    return;
+  }
+  // Acquire the intent job locks in a stable order. No engine call can
+  // happen in this transaction until a preceding intent turn has committed.
+  steps.sort((a, b) => a.envelope.scope.executionId.localeCompare(b.envelope.scope.executionId));
+  const { envelope, final, owner } = steps[0];
+  if (!owner || new Set(steps.map(step => step.envelope.promiseId)).size !== steps.length ||
+      new Set(steps.map(step => step.envelope.scope.units[0].unitId)).size !== steps.length ||
+      new Set(steps.map(step => step.envelope.scope.units[0].token)).size !== steps.length ||
+      steps.some(step => step.owner !== owner || step.final?.engine !== final?.engine)) {
+    for (const step of steps)
+      step.resolve({ kind: "denied", error: "Dedicated FAST group ownership is ambiguous" });
+    return;
+  }
+  const allowed = new Set<string>();
+  const outcome = await withGlobalAdmissionPermit(
+    db, envelope.scope.executionId, "remote", envelope.request,
+    async (connection): Promise<GlobalAdmissionResult<Value>[]> => {
+      if (!final) {
+        const results: GlobalAdmissionResult<Value>[] = [];
+        for (const step of steps) {
+          if (performance.now() >= step.queuedAt + GLOBAL_ADMISSION_WAIT_MS)
+            results.push({ kind: "check_failed", error: "global admission wait timed out" });
+          else results.push({ kind: "accepted", value: await step.operation(connection) });
+        }
+        return results;
+      }
+      // Invoke without an intervening await. A sync preflight rejection or an
+      // uncertain POST must never release the permit while a sibling is live.
+      const calls = await Promise.allSettled(steps.map(async step => {
+        if (performance.now() >= step.queuedAt + GLOBAL_ADMISSION_WAIT_MS)
+          return { kind: "check_failed" as const, error: "global admission wait timed out" };
+        if (!allowed.has(step.envelope.scope.executionId) || performance.now() >= step.final!.deadline)
+          return { kind: "denied" as const, error: withdrawn };
+        return { kind: "accepted" as const, value: await step.operation(connection) };
+      }));
+      return calls.map(call => call.status === "fulfilled" ? call.value :
+        { kind: "operation_error", error: call.reason });
+    },
+    {
+      pilotGroup: { requests: steps.map(step => step.envelope.request),
+        solverId: owner.solverId, upstream: owner.upstream },
+      queuedAt: Math.min(...steps.map(step => step.queuedAt)),
+      phase: phase => steps.forEach(step => step.phase(phase)),
+      engine: final?.engine,
+      beforeSubmit: final && (async (connection, remoteSlots) => {
+        // The worker cap is a setting separate from the locked scheduler row.
+        // Reconfirm it against the full charge in the post-sample snapshot.
+        const ready = await locallyReady(connection, steps, remoteSlots);
+        for (const step of steps) {
+          const id = step.envelope.scope.executionId;
+          if (ready.has(id) && await step.final!.checkpointUnchanged(connection)) allowed.add(id);
+        }
+        return null;
+      }),
+    },
   );
+  for (const [index, step] of steps.entries()) {
+    if (outcome.kind !== "accepted" && outcome.kind !== "accepted_gate_commit_failed") {
+      step.resolve(outcome);
+      continue;
+    }
+    const result = outcome.value[index];
+    step.resolve(result.kind === "accepted" && outcome.kind === "accepted_gate_commit_failed"
+      ? { kind: outcome.kind, value: result.value, error: outcome.error } : result);
+  }
+}
+
+// A slow owner read or hub response must not hold up the rolling refill.
+// Normally the last arrival (or early refusal) releases its siblings at once.
+// Partial waves split within the original monotonic admission wait.
+class PilotPhase<Value> {
+  private readonly pending = new Map<string, WaitingStep<Value>[]>();
+  private timer?: ReturnType<typeof setTimeout>;
+  private readonly remaining: Set<string>;
+
+  constructor(private readonly db: DB, ids: readonly string[]) {
+    this.remaining = new Set(ids);
+  }
+
+  join(key: string, step: StartStep<Value>) {
+    return new Promise<GlobalAdmissionResult<Value>>((resolve, reject) => {
+      if (!this.remaining.has(step.envelope.scope.executionId))
+        throw new Error("Unassigned or repeated dedicated FAST admission");
+      const group = this.pending.get(key) ?? [];
+      group.push({ ...step, queuedAt: performance.now(), resolve, reject });
+      this.pending.set(key, group);
+      this.timer ??= setTimeout(() => this.flush(), 250);
+      this.leave(step.envelope.scope.executionId);
+    });
+  }
+
+  leave(id: string) {
+    if (this.remaining.delete(id) && !this.remaining.size) this.flush();
+  }
+
+  private flush() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    for (const group of this.pending.values())
+      void runTogether(this.db, group).catch(error => group.forEach(step => step.reject(error)));
+    this.pending.clear();
+  }
+}
+
+/** Scoped to one affordable assignment page on one observed dedicated window.
+ * Never shared by ticks, engines, ordinary dispatch or candidate fallback. */
+export class PilotAdmissionBatch {
+  readonly ready: PilotPhase<boolean>;
+  readonly intent: PilotPhase<boolean>;
+  readonly submit: PilotPhase<JobStatus>;
+
+  constructor(db: DB, ids: readonly string[], readonly owner: PilotOwner) {
+    this.ready = new PilotPhase(db, ids);
+    this.intent = new PilotPhase(db, ids);
+    this.submit = new PilotPhase(db, ids);
+  }
+
+  leave(id: string) {
+    this.ready.leave(id);
+    this.intent.leave(id);
+    this.submit.leave(id);
+  }
+}
+
+function pilotKey(envelope: ProgressiveRemoteExecutionEnvelope, window: string, upstream: string) {
+  const { scope, request } = envelope;
+  if (scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
+      (request.resources?.solver_processes ?? 1) !== 1) return;
+  const family = usesFastGasSelector(request) ? "selector" :
+    usesFastRhoTail(request) ? "rho" : isFastWakeRequestV1(request) ? "wake" : undefined;
+  if (!family) return;
+  return canonicalAnalysisJson([upstream, envelope.solverId, window, family,
+    request.solver?.fast_gas_selector_version ?? request.solver?.fast_rho_tail_version ?? 1,
+    request.expected_engine, request.expected_execution_pool]);
 }
 
 /** Release only the exact reservation which never reached the engine call.
@@ -133,13 +326,15 @@ export async function submitProgressiveRemoteJob(
   executionId: string,
   fetcher: typeof fetch = fetch,
   pilotWindowId?: string,
+  batch?: PilotAdmissionBatch,
 ): Promise<ProgressiveWorkerSubmitOutcome> {
   const timing = new RemoteStartTiming();
   let outcome: ProgressiveWorkerSubmitOutcome | undefined;
   try {
-    outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing, pilotWindowId);
+    outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing, pilotWindowId, batch);
     return outcome;
   } finally {
+    batch?.leave(executionId);
     timing.finish(outcome?.kind ?? "error");
   }
 }
@@ -151,6 +346,7 @@ async function submitTimedRemoteJob(
   fetcher: typeof fetch,
   timing: RemoteStartTiming,
   pilotWindowId?: string,
+  batch?: PilotAdmissionBatch,
 ): Promise<ProgressiveWorkerSubmitOutcome> {
   const [owned] = await db.execute(sql`
     SELECT job.request_payload, promise.id AS promise_id, promise.source_base_url,
@@ -210,14 +406,18 @@ async function submitTimedRemoteJob(
   if (checkpoint.kind !== "ready") return checkpoint;
   // Wait for the existing serialized capacity/safety check before spending
   // any of the hub's fixed start window. The signed request cannot be fitted.
-  const ready = await withGlobalAdmissionPermit(
-    db,
-    executionId,
-    "remote",
-    envelope.request,
-    (connection) => localSubmissionReady(connection, envelope),
-    { phase: timing.permit("ready") },
-  );
+  const key = batch && pilotWindowId && !checkpoint.proof && pilotKey(envelope, pilotWindowId, baseUrl);
+  const owner = batch?.owner;
+  if (owner && (owner.solverId !== envelope.solverId || owner.upstream !== baseUrl ||
+                owner.authToken !== owned.auth_token))
+    return { kind: "waiting", reason: "Dedicated FAST worker registration changed" };
+  const admit = <Value>(phase: PilotPhase<Value> | undefined, step: StartStep<Value>) =>
+    key && phase ? phase.join(key, { ...step, owner }) : singlePermit(db, step);
+  const localSubmissionReady = async (connection: DB) =>
+    (await locallyReady(connection, [{ envelope, owner }])).has(executionId);
+  const ready = await admit(batch?.ready, {
+    envelope, operation: localSubmissionReady, phase: timing.permit("ready"),
+  });
   timing.permitResult = ready.kind;
   if (ready.kind === "operation_error") throw ready.error;
   if (ready.kind !== "accepted")
@@ -238,6 +438,8 @@ async function submitTimedRemoteJob(
     };
   }
   let pilotSubmission: (() => Promise<JobStatus>) | undefined;
+  if (usesFastGasSelector(envelope.request) || usesFastRhoTail(envelope.request) || usesFastWake(envelope.request))
+    timing.enter("capability_preparation");
   if (usesFastGasSelector(envelope.request)) {
     if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
       return { kind: "identity_conflict", reason: "Invalid FAST gas selector execution scope" };
@@ -351,18 +553,15 @@ async function submitTimedRemoteJob(
   }
   const token = randomUUID();
   let checkpointChanged = false;
-  const reservation = await withGlobalAdmissionPermit(
-    db,
-    executionId,
-    "remote",
-    envelope.request,
-    async (connection) => {
+  const reservation = await admit(batch?.intent, {
+    envelope, phase: timing.permit("intent"),
+    operation: async (connection) => {
       await connection.execute(
         sql`SELECT id FROM sim_jobs WHERE id = ${executionId}::uuid FOR UPDATE`,
       );
       if (
         performance.now() >= deadline ||
-        !(await localSubmissionReady(connection, envelope)) ||
+        !(await localSubmissionReady(connection)) ||
         performance.now() >= deadline
       )
         return false;
@@ -381,8 +580,7 @@ async function submitTimedRemoteJob(
       WHERE id = ${executionId}::uuid AND status = 'pending' AND engine_state IS NULL`);
       return true;
     },
-    { phase: timing.permit("intent") },
-  );
+  });
   timing.permitResult = reservation.kind;
   if (checkpointChanged)
     return { kind: "stop_required", reason: "Checkpoint source changed before submission intent" };
@@ -394,12 +592,13 @@ async function submitTimedRemoteJob(
       reason: "Submission reservation did not commit for this caller",
     };
   let engineCalled = false;
-  const submitted = await withGlobalAdmissionPermit(
-    db,
-    executionId,
-    "remote",
-    envelope.request,
-    () => {
+  const submitted = await admit(batch?.submit, {
+    envelope, phase: timing.permit("submit"),
+    final: {
+      engine, deadline, token, authorization,
+      checkpointUnchanged: connection => checkpointBindingUnchanged(connection, envelope, checkpoint.proof),
+    },
+    operation: () => {
       if (pilotSubmission) {
         const submission = pilotSubmission();
         engineCalled = true;
@@ -408,21 +607,7 @@ async function submitTimedRemoteJob(
       engineCalled = true;
       return engine.submitPolar(envelope.request);
     },
-    {
-      engine,
-      phase: timing.permit("submit"),
-      beforeSubmit: async (connection) => {
-        if (
-          performance.now() >= deadline ||
-          !(await localSubmissionReady(connection, envelope, token)) ||
-          !(await checkpointBindingUnchanged(connection, envelope, checkpoint.proof)) ||
-          performance.now() >= deadline
-        )
-          return "The exact worker submission was withdrawn before the engine call";
-        return null;
-      },
-    },
-  );
+  });
   timing.permitResult = submitted.kind;
   if (submitted.kind === "check_failed" ||
       (submitted.kind === "operation_error" && !engineCalled &&
