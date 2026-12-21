@@ -367,6 +367,9 @@ if [[ "$joined" == *" stop media-repair"* && "$FAKE_MEDIA_REPAIR_STOP_FAILS" == 
   printf 'simulated media-repair stop failure\n' >&2
   exit 41
 fi
+if [[ "$joined" == *" build node-api web sweeper media-repair"* && "${FAKE_WEB_BUILD_FAIL:-0}" == "1" ]]; then
+  exit 47
+fi
 if [[ "$joined" == *" run --rm --no-deps node-api node --import tsx packages/db/src/migrate.ts"* && "${FAKE_MIGRATION_FAIL:-0}" == "1" ]]; then
   printf 'simulated migration failure\n' >&2
   exit 43
@@ -1020,7 +1023,10 @@ def test_control_plane_deploy_initializes_nested_sync_mountpoint_before_node_api
     migration_index = next(
         index for index, call in enumerate(calls) if " run --rm --no-deps node-api node --import tsx packages/db/src/migrate.ts" in call
     )
-    assert storage_init_index < migration_index
+    build = next(i for i, call in enumerate(calls) if " build node-api web sweeper media-repair" in call)
+    for service in ("sweeper", "media-repair"):
+        stop = next(i for i, call in enumerate(calls) if f" stop {service}" in call)
+        assert build < stop < storage_init_index < migration_index
     if migration_fails:
         assert not any(" up -d --no-deps node-api" in call for call in calls)
         assert not any(" up -d --no-deps web" in call for call in calls)
@@ -1031,8 +1037,18 @@ def test_control_plane_deploy_initializes_nested_sync_mountpoint_before_node_api
     node_api_index = next(
         index for index, call in enumerate(calls) if " up -d --no-deps node-api" in call
     )
-    assert migration_index < node_api_index
+    web = next(i for i, call in enumerate(calls) if " up -d --no-deps web" in call)
+    assert migration_index < node_api_index < web
     assert "Initializing the nested sync-imports mountpoint" in completed.stdout
+
+
+def test_control_plane_deploy_build_failure_preserves_serving_web_and_writers(tmp_path: Path) -> None:
+    env = _deploy_harness(tmp_path, sweeper_state="running")
+    env["FAKE_WEB_BUILD_FAIL"] = "1"
+    result = subprocess.run([str(ROOT / "scripts/deploy/vps-redeploy.sh")], env=env, capture_output=True)
+    assert result.returncode == 47
+    calls = Path(env["CALL_LOG"]).read_text().splitlines()
+    assert not any(action in call for call in calls for action in (" stop ", " up ", " start ", " run --rm "))
 
 
 def test_control_plane_deploy_fails_before_migration_when_media_repair_cannot_stop(

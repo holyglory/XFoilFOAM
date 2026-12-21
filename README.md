@@ -135,6 +135,17 @@ is switched atomically to that release before `vps-redeploy.sh` runs. The
 private live environment remains outside replaceable source at
 `/opt/airfoils-pro/state/.env.deploy`.
 
+The deploy-only Web image compiles Next.js during the control-plane build,
+while the previous Web container and writers still run. A build failure stops
+the deploy before writer shutdown. Compose passes only the public browser base
+`NEXT_PUBLIC_API_URL` to the build. Its empty value keeps requests on the same
+origin. The running container checks the public base and source revision, binds
+the generated server-side `/api` rewrite from the existing runtime configuration
+(`API_URL` stays out of the build), then runs the usual Web start command.
+Rebuild the image when changing the public base. Container replacement can
+still briefly interrupt requests. Check `/health` and `/airfoils/ag24` for the
+expected `x-ui-source-revision` after deployment.
+
 Required GitHub secrets:
 
 - `AIRFOILS_VPS_HOST`
