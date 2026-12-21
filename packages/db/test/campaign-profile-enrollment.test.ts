@@ -12543,8 +12543,7 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
-  it.each(["rho tail", "closed gas selector", "closed gas selector v2", "sponsored rho cohort"])(
-    "progressive remote dispatch pins one exact request for a reviewed new FAST %s under subsonic through precise priority", async family => {
+  async function withRhoPilotFixture(family: string) {
     const selector = family==="closed gas selector v2" ? 2 : family==="closed gas selector" ? 1 : undefined;
     const {verifyRhoTailPilot} = await import("./progressive-fast-rho-tail-fixture");
     const [profile] = await db.select({implementation:solverProfiles.solverImplementationId})
@@ -12557,17 +12556,26 @@ describe("bounded progressive numerical recovery", () => {
       await db.update(solverProfiles).set({solverImplementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID})
         .where(eq(solverProfiles.id,numerics.solverProfileId));
       await db.update(mediums).set({gasThermodynamics:sourceAirModel()}).where(eq(mediums.id,mediumId));
-      const cohort = family==="sponsored rho cohort";
-      // One v3 control, 96 distinct nominations and an unapproved sibling.
+      const cohort = family==="mixed predecessor rho cohort" ? "mixed" : family==="sponsored rho cohort";
+      // Keep the single-tail control. The mixed plan has 112 finite targets
+      // (three with a demonstrated sonic margin) and eight sharp targets.
       const profiles = [originalId];
-      if (cohort) while (profiles.length<7) profiles.push(await newProfile({points:finite}));
-      const chordsM = cohort ? Array.from({length:7},(_,i)=>(50+i)/1000) : [0.05];
+      if (cohort) while (profiles.length<(cohort==="mixed" ? 14 : 7)) profiles.push(await newProfile({points:finite}));
+      const sharp = cohort==="mixed" ? await newProfile({points}) : undefined;
+      if (sharp) profiles.push(sharp);
+      const chordsM = cohort ? Array.from({length:cohort==="mixed" ? 4 : 7},(_,i)=>(50+i)/1000) : [0.05];
       const id = await campaign("active",[90,166],[-4],{chordsM},profiles);
       await reconcileProgressiveGenerationRequest(db);
+      let wake = 0;
       for (let i=0;i<2*chordsM.length*profiles.length;i++) {
         const baseline = (await claim([1]))!;
-        await storeNeuralFoilPrediction(db,baseline,predictionFixture(baseline));
+        if (sharp && wake<3 && baseline.physical.airfoilId!==sharp && baseline.physical.flow.speedMps===90) {
+          await storeNeuralFoilPrediction(db,baseline,{...predictionFixture(baseline),
+            compressibility_diagnostics:{critical_mach:baseline.angles.map(()=>0.8)}});
+          wake++;
+        } else await storeNeuralFoilPrediction(db,baseline,predictionFixture(baseline));
       }
+      if (sharp) expect(wake).toBe(3);
       await initializeProgressiveCfdWork(db);
       await verifyRhoTailPilot(db,id,retainStorageRecoveryArchive,selector,cohort);
     } finally {
@@ -12576,7 +12584,14 @@ describe("bounded progressive numerical recovery", () => {
         .where(eq(solverProfiles.id,numerics.solverProfileId));
       await db.update(airfoils).set({points}).where(eq(airfoils.id,originalId));
     }
-  },240_000);
+  }
+
+  it.each(["rho tail", "closed gas selector", "closed gas selector v2", "sponsored rho cohort"])(
+    "progressive remote dispatch pins one exact request for a reviewed new FAST %s under subsonic through precise priority",
+    withRhoPilotFixture,240_000);
+
+  it("terminal evidence inventory preserves exact ownership across 7 tail and 3 wake pilots, 8 sharp V2 and 96 finite V4 nominations",
+    () => withRhoPilotFixture("mixed predecessor rho cohort"),240_000);
 
   it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
     const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");

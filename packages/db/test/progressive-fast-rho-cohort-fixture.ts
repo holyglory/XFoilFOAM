@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
@@ -13,9 +13,17 @@ import {
   activateFastRhoCohort, disableFastRhoCohort, previewFastRhoCohort,
   REGISTERED_RHO_COHORT, type FastRhoCohortScope,
 } from "../src/progressive-fast-rho-cohort";
-import { previewFastRhoTailPolicy } from "../src/progressive-fast-rho-tail-policy";
+import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
+import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
+import {
+  activateFastGasSelectorPolicyV2, activateFastRhoTailPolicy, disableFastGasSelectorPolicyV2,
+  disableFastRhoTailPolicy, previewFastGasSelectorPolicyV2, previewFastRhoTailPolicy,
+} from "../src/progressive-fast-rho-tail-policy";
+import { activateFastWakePolicy, disableFastWakePolicy, previewFastWakePolicy } from "../src/progressive-fast-wake-policy";
+import { bindProgressiveRemoteDispatch } from "../src/progressive-remote-dispatch";
 import { authorizeProgressiveRemoteStart } from "../src/progressive-remote-start";
 import { REGISTERED_FAST_PILOT } from "../src/registered-fast-pilot";
+import { OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID } from "../src/solver-implementations";
 import {
   enableRegisteredShortWorkOnly, endRegisteredShortWorkOnly, previewRegisteredShortWorkOnly,
   registeredShortWorkOnlyStatus, verifyRegisteredFastPilot,
@@ -24,23 +32,218 @@ import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture
 
 const {rollback,pilotWorkerObservation,exerciseFastPilotReport,verifyPilotWithdrawal} = pilotFixture;
 type Report = Parameters<typeof exerciseFastPilotReport>;
+type Envelope = Report[1];
+type MixedHistory = {pilotReviewSha256:string; pilotProofSha256:string; sharpWindowId:string; sharp:Envelope; wake:Envelope;
+  historySha256:string};
+const credential = (solverId:string)=>`isolated-targeted-diagnostic-recovery-${solverId}`;
+
+async function startThroughApi(db:DB, envelope:Envelope, windowId:string) {
+  const {solverId,scope:{executionId},contentSignature,promiseId} = envelope;
+  expect(await bindProgressiveRemoteDispatch(db,{solverId,promiseId,simJobId:executionId}))
+    .toEqual({replayed:true,envelope});
+  const body = await withProgressiveSyncApi(db,async app=>{
+    const response = await app.inject({method:"POST",url:`/api/sync/v1/progressive-executions/${executionId}/start`,
+      headers:{"x-xfoilfoam-solver-token":credential(solverId)},payload:{contentSignature,pilotWindowId:windowId}});
+    expect(response.statusCode,response.body).toBe(200);
+    return response.body;
+  });
+  const {decision} = JSON.parse(body);
+  expect(decision).toMatchObject({kind:"authorized",executionId,contentSignature});
+  expect(await authorizeProgressiveRemoteStart(db,{solverId,executionId,contentSignature,pilotWindowId:windowId})).toEqual(decision);
+  return body;
+}
+
+// Keep one registration, plan and generation for all three windows. A wake
+// permit must come from an actual settled cold failure, never an edited unit.
+export async function verifyMixedRhoCohort(db:DB, identity:Omit<FastRhoCohortScope,"pilotWindowId"|"unitIds">,
+  archive:Report[2]) {
+  const {scopeSignature,...base} = identity;
+  const {solverId,campaignId,generationId,planRevisionId,epochId} = base;
+  const campaign = {campaignId,planRevisionId,epochId};
+  const prior = process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+  const started = Date.now();
+  let step = "cold failure history";
+  const mark = (phase:string) => {step=phase;};
+  try {
+    process.env.AIRFOILFOAM_DEPLOYMENT_ROLE="hub";
+    await db.execute(sql`SET LOCAL jit=off`);
+    await db.execute(sql`UPDATE solver_execution_pools SET enabled=true
+      WHERE solver_implementation_id=${OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID}::uuid`);
+    await db.execute(sql`UPDATE sync_api_permissions SET can_fetch=true WHERE data_type='sweeps'`);
+    await db.execute(sql`UPDATE sync_api_permissions SET can_push=true WHERE data_type='polars'`);
+    await db.execute(sql`UPDATE registered_remote_solvers SET auth_token_hash=${createHash("sha256").update(credential(solverId)).digest("hex")}
+      WHERE id=${solverId}::uuid`);
+    const units = await db.execute<{id:string; work_id:string; finite:boolean; solver:string}>(sql`
+      SELECT u.id,u.work_id,polar_geometry_requires_preservation(t.physical->'geometry') AS finite,
+        u.recipe#>>'{selection,solver}' AS solver FROM progressive_cfd_units u
+      JOIN progressive_work w ON w.id=u.work_id JOIN polar_analysis_targets t ON t.id=w.target_id
+      WHERE w.generation_id=${generationId}::uuid AND w.stage=2
+      ORDER BY t.mach DESC,(t.physical#>>'{reference,referenceLengthM}')::float8,u.id DESC`);
+    const failures = units.filter(u=>u.finite && u.solver==="simpleFoam");
+    const finite = units.filter(u=>u.finite && u.solver==="rhoSimpleFoam").map(u=>u.id);
+    const sharp = units.filter(u=>!u.finite && u.solver==="rhoSimpleFoam").map(u=>u.id);
+    expect([units.length,failures.length,finite.length,sharp.length]).toEqual([120,3,109,8]);
+    for (const failed of failures) {
+      const leases = await claimProgressiveCfdBatch(db,{owner:`remote-progressive-${solverId}`,leaseSeconds:120,
+        preferredWorkId:failed.work_id,remoteSolverId:solverId,maximumUnits:1,solverBudgetVersion:2});
+      expect(leases.map(l=>l.id)).toEqual([failed.id]);
+      const parent = await pilotFixture.bindNext(db,{solverId},leases);
+      await pilotFixture.diagnosticParent(db,parent,"hard_solver",{cold:true});
+    }
+    const adoption = await previewFastPassPolicy(db,campaign);
+    await activateFastPassPolicy(db,campaign,adoption.reviewSha256);
+    const wake = {...base,unitIds:failures.map(u=>u.id)};
+    const operation = pilotFixture.outerOperation(db);
+    const wakeDigest = (await previewFastWakePolicy(operation,wake)).reviewSha256;
+    await activateFastWakePolicy(operation,wake,wakeDigest);
+    for (let page=0;page<6;page++) if (!await refreshFastPassTargets(db,epochId)) break;
+    await pauseCampaign(db,campaignId);
+    const tail = {...base,unitIds:finite.slice(0,7)};
+    const rhoDigest = (await previewFastRhoTailPolicy(db,tail)).reviewSha256;
+    await activateFastRhoTailPolicy(db,tail,rhoDigest);
+
+    async function runWindow(family:"mixed"|"gas-v2", reviews:{wakeReviewSha256:string;rhoReviewSha256:string}|{gasV2ReviewSha256:string}) {
+      mark(`${family} approval`);
+      const mixed = family==="mixed";
+      const sample = async (disabled:boolean,fence:string) => {
+        const samples = await pilotWorkerObservation(db,solverId,credential(solverId),family,{});
+        await withProgressiveSyncApi(db,async app=>{
+          const response = await app.inject({method:"POST",url:`/api/sync/v1/solvers/${solverId}/heartbeat`,
+            headers:{"x-xfoilfoam-solver-token":credential(solverId),"x-xfoilfoam-fast-pilot-fence":"3"},payload:samples[disabled ? 1 : 0]});
+          expect(response.statusCode,response.body).toBe(200);
+          expect(response.headers["x-xfoilfoam-fast-pilot-fence"]).toBe(fence);
+          expect(response.headers["x-xfoilfoam-fast-wake-probe"]).toBe(mixed ? "1" : undefined);
+          expect(response.headers["x-xfoilfoam-fast-rho-tail-probe"]).toBe(mixed ? "1" : undefined);
+          expect(response.headers["x-xfoilfoam-fast-gas-selector-probe"]).toBeUndefined();
+          expect(response.headers["x-xfoilfoam-fast-gas-selector-v2-probe"]).toBe(mixed ? undefined : "2");
+        });
+      };
+      await sample(true,"ordinary");
+      const until = new Date(Date.now()+600_000);
+      const proposal = await previewRegisteredShortWorkOnly(db,solverId,until,REGISTERED_FAST_PILOT,reviews);
+      expect(proposal.plan).toMatchObject({version:3,...reviews,rhoUnitIds:mixed ? tail.unitIds : [],
+        wakeUnitIds:mixed ? wake.unitIds : [],...(mixed ? {} : {gasUnitIds:sharp}),cpuCapacity:96,cpuBudget:96});
+      const opened = await enableRegisteredShortWorkOnly(db,solverId,until,proposal.planSha256,REGISTERED_FAST_PILOT,reviews);
+      const windowId = String(opened!.id);
+      const expected = new Set(mixed ? [...wake.unitIds,...tail.unitIds] : sharp);
+      const receipts = new Map<string,Envelope>();
+      while (expected.size) {
+        mark(`${family} assignment ${receipts.size+1}`);
+        await sample(false,windowId);
+        const next = await prepareProgressiveRemoteDispatch(db,solverId);
+        if (next.kind!=="prepared") throw Error(`${family} admission stalled at ${receipts.size}: ${next.reason}`);
+        const {envelope} = next;
+        const [unit] = envelope.scope.units;
+        expect(envelope.scope.units).toHaveLength(1);
+        expect(expected.delete(unit.unitId)).toBe(true);
+        const retry = wake.unitIds.includes(unit.unitId);
+        expect(unit.activeBudgetSeconds).toBe(retry ? 893 : 900);
+        expect(envelope.request.solver?.flow_solver_family).toBe(retry ? "simpleFoam" : "rhoSimpleFoam");
+        expect(envelope.request.solver?.fast_rho_tail_version).toBe(mixed && !retry ? 1 : undefined);
+        expect(envelope.request.solver?.fast_gas_selector_version).toBe(mixed ? undefined : 2);
+        if (retry) expect(envelope.request.mesh?.mesher).toBe("blockmesh-cgrid-fast-wake-v1");
+        await startThroughApi(db,envelope,windowId);
+        mark(`${family} terminal ${receipts.size+1}`);
+        await exerciseFastPilotReport(db,envelope,archive,"accepted-history");
+        receipts.set(unit.unitId,envelope);
+      }
+      mark(`${family} end`);
+      await sample(true,windowId);
+      expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
+      expect(await endRegisteredShortWorkOnly(db,solverId,windowId)).toMatchObject({id:windowId});
+      expect(await registeredShortWorkOnlyStatus(db,solverId)).toMatchObject({id:windowId,current:false,pilot_hold:false});
+      // The next window reads the preceding bulk history. All of it is still
+      // uncommitted in this fixture, so autoanalyze cannot see its cardinality.
+      await db.execute(sql`ANALYZE solver_evidence_archives,solver_evidence_artifact_members,
+        solver_evidence_artifacts,solver_evidence_blobs,sync_brokered_evidence_uploads,result_attempts,
+        progressive_cfd_attempts,progressive_cfd_evidence,progressive_remote_dispatches`);
+      return {windowId,receipts,planSha256:proposal.planSha256};
+    }
+
+    const mixed = await runWindow("mixed",{wakeReviewSha256:wakeDigest,rhoReviewSha256:rhoDigest});
+    await disableFastWakePolicy(db,wake,wakeDigest);
+    await disableFastRhoTailPolicy(db,tail,rhoDigest);
+    const selector = {...base,unitIds:sharp};
+    const v2Digest = (await previewFastGasSelectorPolicyV2(db,selector)).reviewSha256;
+    await activateFastGasSelectorPolicyV2(db,selector,v2Digest);
+    const later = await runWindow("gas-v2",{gasV2ReviewSha256:v2Digest});
+    await disableFastGasSelectorPolicyV2(db,selector,v2Digest);
+    expect(later.windowId).not.toBe(mixed.windowId);
+    mark("predecessor proof");
+    const history = await predecessorProof(db,mixed,later,tail.unitIds,wake.unitIds,sharp,rhoDigest);
+    await verifyRhoCohort(db,{...base,scopeSignature,pilotWindowId:mixed.windowId,unitIds:finite.slice(7,103)},
+      finite[103],mixed.receipts.get(tail.unitIds[6])!,archive,history,mark);
+    mark("unchanged history");
+    expect(await predecessorProof(db,mixed,later,tail.unitIds,wake.unitIds,sharp,rhoDigest)).toEqual(history);
+  } catch (error) {
+    const {query} = ((error as {cause?:object}).cause ?? error) as {query?:string};
+    console.error("Mixed pilot check failed",step,Date.now()-started,"ms",
+      typeof query==="string" ? query.match(/\b(?:FROM|JOIN|UPDATE|INTO)\s+"?[a-z_]+/gi)?.slice(0,8) : undefined);
+    throw error;
+  } finally {
+    if (prior===undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
+    else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=prior;
+  }
+}
+
+type WindowProof = {windowId:string; planSha256:string; receipts:Map<string,Envelope>};
+
+// Independently reconstruct the ordered pilot proof from the assignments and
+// their accepted terminal receipts. No wake or sharp receipt can substitute.
+async function predecessorProof(db:DB,mixed:WindowProof,later:WindowProof,tail:string[],wake:string[],sharp:string[],
+  pilotReviewSha256:string):Promise<MixedHistory> {
+  const expected = [...tail,...wake,...sharp].map(id=>(mixed.receipts.get(id) ?? later.receipts.get(id))!);
+  const rows = await db.execute(sql`
+    SELECT a.token,a.unit_id,a.sim_job_id,a.execution_recipe_id AS recipe_id,
+      d.content_signature,e.result_attempt_id,e.evidence_signature,st.proof_signature,ar.id AS archive_id,ar.blob_id,
+      j.request_payload->>'fastPilotWindowId' AS window_id, j.admission_cpu_slots AS slots,
+      rt.unit_id AS tail, w.unit_id AS wake, gas.unit_id AS sharp, m.unit_id AS cohort
+    FROM progressive_cfd_attempts a JOIN sim_jobs j ON j.id=a.sim_job_id
+    JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id
+    JOIN progressive_cfd_execution_stops st ON st.sim_job_id=j.id AND st.engine_job_id=j.id::text
+    JOIN progressive_cfd_evidence e ON e.attempt_token=a.token
+    JOIN result_classifications cl ON cl.result_attempt_id=e.result_attempt_id AND cl.state='accepted'
+    JOIN solver_evidence_archives ar ON ar.result_attempt_id=e.result_attempt_id AND ar.state='current'
+    LEFT JOIN progressive_fast_rho_tail_claims rt ON rt.attempt_token=a.token
+    LEFT JOIN progressive_fast_wake_claims w ON w.attempt_token=a.token
+    LEFT JOIN progressive_fast_gas_selector_claims gas ON gas.attempt_token=a.token
+    LEFT JOIN progressive_fast_rho_cohort_members m ON m.attempt_token=a.token
+    WHERE a.token=ANY(${sql.param(expected.map(r=>r.scope.units[0].token))}::uuid[])
+      AND a.outcome='complete' AND a.finished_at IS NOT NULL AND j."ingestedAt" IS NOT NULL ORDER BY a.token`);
+  expect(rows).toHaveLength(18);
+  const proof = expected.map(({scope,contentSignature},position)=>{
+    const [{unitId,token}] = scope.units;
+    const row = rows.find(r=>r.token===token)!;
+    expect(row).toMatchObject({unit_id:unitId,sim_job_id:scope.executionId,recipe_id:scope.recipeId,slots:1,
+      content_signature:contentSignature,window_id:sharp.includes(unitId) ? later.windowId : mixed.windowId,
+      tail:tail.includes(unitId) ? unitId : null,wake:wake.includes(unitId) ? unitId : null,
+      sharp:sharp.includes(unitId) ? unitId : null,cohort:null});
+    const {result_attempt_id,evidence_signature,proof_signature,archive_id,blob_id} = row;
+    return {unit_id:unitId,position,recipe_id:scope.recipeId,token,sim_job_id:scope.executionId,
+      result_attempt_id,evidence_signature,content_signature:contentSignature,proof_signature,archive_id,blob_id,eligible:true};
+  });
+  return {pilotReviewSha256,pilotProofSha256:analysisContentHash([mixed.planSha256,proof.slice(0,7)]),
+    sharpWindowId:later.windowId,sharp:expected[10],wake:expected[7],historySha256:analysisContentHash(rows)};
+}
 
 // The only seed for v4 is the real closed v3 approval + signed terminal
 // report and current archive from this same fixture. No synthetic grants.
 export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside: string,
-  previous: Report[1], archive: Report[2]) {
+  previous: Report[1], archive: Report[2], history?:MixedHistory, mark?:(step:string)=>void) {
+  mark?.("v4 predecessor review");
   const {campaignId,solverId,unitIds} = scope;
-  const token = `isolated-targeted-diagnostic-recovery-${solverId}`;
-  const sample = async (tx: DB, disabled: boolean, fence = "ordinary", demand = true) => {
-    const samples = await pilotWorkerObservation(tx,solverId,token,"rho");
+  const token = credential(solverId);
+  const sample = async (tx: DB, disabled: boolean, fence = "ordinary", demand = true, staging?:Envelope) => {
+    const samples = await pilotWorkerObservation(tx,solverId,token,"rho",history ? {staging} : undefined);
     await withProgressiveSyncApi(tx,async app=>{
       const response = await app.inject({method:"POST",url:`/api/sync/v1/solvers/${solverId}/heartbeat`,
-        headers:{"x-xfoilfoam-solver-token":token,"x-xfoilfoam-fast-pilot-fence":"3"},payload:samples[disabled ? 1 : 0]});
+        headers:{"x-xfoilfoam-solver-token":token,"x-xfoilfoam-fast-pilot-fence":"3"},payload:samples[staging ? 2 : disabled ? 1 : 0]});
       expect(response.statusCode,response.body).toBe(200);
       expect(response.headers["x-xfoilfoam-fast-pilot-fence"]).toBe(fence);
       expect(response.headers["x-xfoilfoam-fast-rho-tail-probe"]).toBe(demand ? "1" : undefined);
       expect(response.headers["x-xfoilfoam-fast-wake-probe"]).toBeUndefined();
       expect(response.headers["x-xfoilfoam-fast-gas-selector-probe"]).toBeUndefined();
+      expect(response.headers["x-xfoilfoam-fast-gas-selector-v2-probe"]).toBeUndefined();
     });
   };
   const args = ["--campaign-id",campaignId,"--solver-id",solverId,"--generation-id",scope.generationId,
@@ -52,8 +255,15 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
   expect(()=>parseFastRhoCohortCli(["activate",...args])).toThrow();
   const {pilotWindowId,scopeSignature,...legacy} = scope;
   await expect(previewFastRhoTailPolicy(db,legacy)).rejects.toThrow("1–8");
-  await expect(previewFastRhoCohort(db,scope)).rejects.toThrow("paused");
-  await pauseCampaign(db,campaignId);
+  if (!history) {
+    await expect(previewFastRhoCohort(db,scope)).rejects.toThrow("paused");
+    await pauseCampaign(db,campaignId);
+  } else {
+    expect(await registeredShortWorkOnlyStatus(db,solverId)).toMatchObject({id:history.sharpWindowId,current:false,pilot_hold:false});
+    await expect(previewFastRhoCohort(db,{...scope,pilotWindowId:history.sharpWindowId})).rejects.toThrow("v3");
+    for (const other of [history.sharp,history.wake])
+      await expect(previewFastRhoCohort(db,{...scope,unitIds:[other.scope.units[0].unitId]})).rejects.toThrow("fresh exact");
+  }
   await sample(db,true,"ordinary",false);
   await expect(previewFastRhoCohort(db,{...scope,pilotWindowId:randomUUID()})).rejects.toThrow("v3");
   await expect(previewFastRhoCohort(db,{...scope,scopeSignature:"0".repeat(64)})).rejects.toThrow("paused");
@@ -64,7 +274,11 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
         WHERE attempt_token=${previous.scope.units[0].token}::uuid)`);
     await expect(previewFastRhoCohort(tx,scope)).rejects.toThrow("current evidence");
   });
+  mark?.("v4 cohort activation");
   const {review,reviewSha256} = await previewFastRhoCohort(db,scope);
+  if (history) expect(review.header).toMatchObject({pilotReviewSha256:history.pilotReviewSha256,
+    pilotProofSha256:history.pilotProofSha256,worker:{cpuCapacity:96,cpuBudget:96}});
+  expect(review.header.membersSha256).toBe(analysisContentHash(review.units.map(unit=>analysisContentHash(unit))));
   expect(review.header).toMatchObject({pilotWindowId,scopeSignature,memberCount:96,recipe:"openfoam-fast-rho-tail-v1"});
   expect(new Set(review.units.map(unit=>unit.targetId)).size).toBe(96);
   expect(review.units.map(unit=>unit.unitId)).toEqual(unitIds);
@@ -85,6 +299,12 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
   const until = new Date(Date.now()+600_000);
   const reviews = {cohortReviewSha256:reviewSha256};
   const preview = (tx:DB)=>previewRegisteredShortWorkOnly(tx,solverId,until,REGISTERED_RHO_COHORT,reviews);
+  mark?.("v4 staged mirror and window");
+  if (history) {
+    await sample(db,true,"ordinary",true,history.sharp);
+    await expect(preview(db)).rejects.toThrow("idle registered solver");
+    await sample(db,true);
+  }
   await expect(previewRegisteredShortWorkOnly(db,solverId,until,REGISTERED_FAST_PILOT,reviews)).rejects.toThrow();
   await expect(previewRegisteredShortWorkOnly(db,solverId,until,REGISTERED_RHO_COHORT,
     {...reviews,rhoReviewSha256:review.header.pilotReviewSha256})).rejects.toThrow();
@@ -116,7 +336,9 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
   });
   await rollback(db,"spend all 96 pinned members exactly once",async tx=>{
     await tx.execute(sql`SET LOCAL jit=off`);
-    for (const id of unitIds) {
+    for (const [index,id] of unitIds.entries()) {
+      mark?.(`v4 member ${index+1}`);
+      if (history && index>0 && index%16===0) await sample(tx,false,windowId);
       const leases = await claim(tx);
       expect(leases).toHaveLength(1);
       expect(leases[0]).toMatchObject({id,fastPilot:{solverId,windowId},remainingActiveSeconds:900});
@@ -128,6 +350,7 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
     await disable(tx);
     await expect(end(tx)).rejects.toThrow("Disable");
   });
+  mark?.("v4 dispatch");
   await sample(db,false,windowId);
   const dispatch = await prepareProgressiveRemoteDispatch(db,solverId);
   if (dispatch.kind!=="prepared") throw Error(`Dedicated v4 admission failed: ${dispatch.reason}`);
@@ -165,12 +388,25 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
     expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
     await expect(end(tx)).rejects.toThrow("Disable");
   });
+  if (history) {
+    const body = await startThroughApi(db,envelope,windowId);
+    await pilotFixture.verifyPilotResume(db,envelope,token,windowId,body);
+    expect(await authorizeProgressiveRemoteStart(db,{solverId,executionId:envelope.scope.executionId,
+      contentSignature:envelope.contentSignature,pilotWindowId:history.sharpWindowId})).toMatchObject({kind:"wait"});
+  }
   expect(await start(db)).toMatchObject({kind:"authorized",expiresAt:until.toISOString()});
   expect(await disable(db)).toMatchObject({disabled:true,enabled:false});
+  expect(await start(db)).toMatchObject({kind:"wait"});
   expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
+  mark?.("v4 terminal and drain");
   await rollback(db,"rejected v4 archive is retained without credit",tx=>exerciseFastPilotReport(tx,envelope,archive,"pressure-stop"));
   await exerciseFastPilotReport(db,envelope,archive,"accepted");
   await expect(end(db)).rejects.toThrow("Disable");
+  if (history) {
+    await sample(db,true,windowId,true,previous);
+    await expect(end(db)).rejects.toThrow("Disable");
+    expect(await registeredShortWorkOnlyStatus(db,solverId)).toMatchObject({id:windowId,pilot_hold:true});
+  }
   await sample(db,true,windowId);
   expect(await end(db)).toMatchObject({id:windowId});
   expect(await enable(plan.planSha256)).toMatchObject({id:windowId,current:false,pilot_hold:false});

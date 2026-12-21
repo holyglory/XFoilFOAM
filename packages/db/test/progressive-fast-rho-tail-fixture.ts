@@ -14,7 +14,8 @@ import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture
 const { rollback, compose, bindNext, exerciseFastPilotReport } = pilotFixture;
 type RetainPilotArchive = Parameters<typeof exerciseFastPilotReport>[2];
 
-export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector?: 1 | 2, cohort = false) {
+export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector?: 1 | 2,
+  cohort: boolean | "mixed" = false) {
   const {previewFastRhoTailPolicy,activateFastRhoTailPolicy,disableFastRhoTailPolicy} =
     await import("../src/progressive-fast-rho-tail-policy");
   const { OPENCFD_2606_NUMERICS2_ENGINE } = await import("../../engine-client/src/engine-identity");
@@ -30,6 +31,12 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     await db.execute(sql`INSERT INTO registered_remote_solvers
       (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash,credential_version,last_heartbeat_at)
       VALUES (${solverId}::uuid,${randomUUID()},'isolated rho tail worker',96,96,96,${"e".repeat(64)},1,clock_timestamp())`);
+    if (cohort==="mixed") {
+      const {verifyMixedRhoCohort} = await import("./progressive-fast-rho-cohort-fixture");
+      await verifyMixedRhoCohort(db,{...campaign,generationId:String(parent.id),solverId,
+        scopeSignature:String(parent.scope_signature),expiresAt:new Date(Date.now()+3600_000).toISOString()},archive);
+      return;
+    }
     const adoption = await previewFastPassPolicy(db,campaign);
     await activateFastPassPolicy(db,campaign,adoption.reviewSha256);
     await refreshFastPassTargets(db,campaign.epochId);
