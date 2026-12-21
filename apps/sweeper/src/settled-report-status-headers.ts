@@ -5,10 +5,33 @@ import {
   readArchivedProgressiveReportText,
   type ProgressiveReportSourceKind,
 } from "@aerodb/db/progressive-report-reader";
+import { WorkerReportFetchDisabled } from "./report-archive-broker-client";
 
 const scanRows = 128;
 const pageReads = 8;
 const readBudget = 1024 * 1024;
+const fetchDisabledMs = 5 * 60_000;
+const maxDeferredBundles = 512;
+
+// A bundle UUID pins one immutable generation. Only this optional scanner
+// defers its siblings. Direct reads, ingestion and other bundles keep using
+// the normal volume-first reader. No timers or payloads outlive a scan.
+const disabledUntil = new WeakMap<DB, Map<string, number>>();
+
+function workerBackoff(db: DB) {
+  let bundles = disabledUntil.get(db);
+  if (!bundles) {
+    bundles = new Map<string, number>();
+    disabledUntil.set(db, bundles);
+  }
+  // Fixed delays and insertion order let us prune only the expired prefix.
+  const now = performance.now();
+  for (const [bundle, until] of bundles) {
+    if (until > now) break;
+    bundles.delete(bundle);
+  }
+  return bundles;
+}
 
 /** Use idle time; after a long archive overrun, allow fast members up to
  * one twenty-fifth of that overrun before the next ordinary poll. The current
@@ -108,11 +131,13 @@ export async function advanceSettledStatusHeaders(
     AND r.content_signature=m.content_signature AND r.archive_bundle_id=m.bundle_id ORDER BY m.sim_job_id,m.sequence`);
   let examined = 0,
     candidates = 0,
+    deferred = 0,
     bytes = 0,
     reduced = 0,
     held = 0,
     fieldBytesRemoved = 0;
   let after = start;
+  const backoff = source === "worker" ? workerBackoff(db) : undefined;
   for (const item of rows) {
     if (signal?.aborted || (candidates > 0 && performance.now() >= yieldAt))
       break;
@@ -124,7 +149,11 @@ export async function advanceSettledStatusHeaders(
       originalBytes: Number(item.original_bytes),
       eligible: item.eligible === true,
     };
-    if (row.eligible) {
+    if (row.eligible && backoff?.has(row.bundle)) {
+      // Advance the discovery cursor without consuming a read slot. A
+      // subsequent sweep will retry without extending the original delay.
+      deferred++;
+    } else if (row.eligible) {
       if (candidates === pageReads || bytes + row.originalBytes > readBudget)
         break;
       candidates++;
@@ -139,6 +168,12 @@ export async function advanceSettledStatusHeaders(
         // Never substitute the stored header or treat a failed restore/guard
         // as a successful application. Other independent keys can still run.
         held++;
+        const disabled = backoff && error instanceof WorkerReportFetchDisabled;
+        if (disabled && !backoff.has(row.bundle)) {
+          if (backoff.size >= maxDeferredBundles)
+            backoff.delete(backoff.keys().next().value!);
+          backoff.set(row.bundle, performance.now() + fetchDisabledMs);
+        }
         console.warn(
           JSON.stringify({
             component: "settled-report-status",
@@ -146,8 +181,9 @@ export async function advanceSettledStatusHeaders(
             source,
             executionId: row.job,
             sequence: row.sequence,
-            category:
-              error instanceof ProgressiveReportArchiveTimeout
+            category: disabled
+              ? "worker_fetch_disabled"
+              : error instanceof ProgressiveReportArchiveTimeout
                 ? "read_timeout"
                 : "read_or_guard_failed",
           }),
@@ -164,5 +200,5 @@ export async function advanceSettledStatusHeaders(
        sequence=${next?.sequence ?? null}::bigint WHERE source_kind=${source}
        AND sim_job_id IS NOT DISTINCT FROM ${start?.job ?? null}::uuid
        AND sequence IS NOT DISTINCT FROM ${start?.sequence ?? null}::bigint`);
-  return { examined, candidates, reduced, held, fieldBytesRemoved, complete };
+  return { examined, candidates, deferred, reduced, held, fieldBytesRemoved, complete };
 }

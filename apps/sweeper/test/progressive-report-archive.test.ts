@@ -56,6 +56,7 @@ import {
   type ProgressiveReportArchiveIdentity,
 } from "../src/progressive-report-archive-store";
 import {
+  readStoredWorkerArchiveText,
   readWorkerReportArchiveText,
   WorkerReportFetchDisabled,
 } from "../src/report-archive-broker-client";
@@ -1233,6 +1234,90 @@ describe.each<ArchiveSource>(["remote", "worker"])(
     });
   },
 );
+
+it("defers only the fetch-disabled worker status bundle across discovery turns and retries exact reads after backoff", async () => {
+  const volume = await mkdtemp(join(tmpdir(), "worker-status-backoff-"));
+  vi.stubEnv("AIRFOILFOAM_REPORT_VOLUME_DIR", volume);
+  vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");
+  try {
+    await withArchiveFixture(client, "worker", async (fixture) => {
+      const { db, executionId, reports } = fixture;
+      await db.execute(sql`UPDATE sync_api_settings SET remote_solver_auth_token='isolated-status-token' WHERE id=1`);
+      const cloud = cloudFixture();
+      for (const n of [8, 4])
+        expect(await archiveProgressiveReportBatch(db, "worker", executionId, cloud.putFile)).toBe(n);
+      const members = await storedMembers(fixture);
+      const upstream = members[0]!, local = members[8]!;
+      expect(upstream.storedSha256).not.toBe(local.storedSha256);
+      const bytes = cloud.objects.get(upstream.objectKey)!;
+      await storeWorkerReportVolume(Readable.from([cloud.objects.get(local.objectKey)!]), local);
+      installProgressiveReportArchiveReader({
+        read: (identity, connection) => readStoredWorkerArchiveText(connection, identity),
+      });
+      let mode = "unrelated";
+      const fetcher = vi.fn(async () => {
+        if (mode === "unrelated" || mode === "disabled")
+          return Response.json({ error: mode === "disabled"
+            ? "fetch disabled for evidence_artifacts" : "solver does not own this archive" }, { status: 403 });
+        const body = Buffer.from(bytes);
+        if (mode === "corrupt") body[body.length - 1]! ^= 1;
+        return new Response(body, { headers: {
+          "content-type": upstream.mimeType,
+          "content-length": String(bytes.length),
+          "x-content-sha256": upstream.storedSha256,
+          "x-content-crc32c": upstream.crc32c,
+          "x-gcs-generation": upstream.generation,
+          "x-report-archive-bucket": upstream.bucket,
+          "x-report-archive-object-key": upstream.objectKey,
+        } });
+      });
+      vi.stubGlobal("fetch", fetcher);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const now = performance.now.bind(performance);
+      let offset = 0;
+      vi.spyOn(performance, "now").mockImplementation(() => now() + offset);
+      const scan = (until = Infinity) => advanceSettledStatusHeaders(db, "worker", undefined, until);
+      const headers = () => db.execute(sql`SELECT sequence,content_signature,archive_bundle_id,report::text AS body
+        FROM progressive_worker_reports WHERE sim_job_id=${executionId}::uuid ORDER BY sequence`);
+      const before = await headers();
+      // An unrelated 403 must leave the next sequence eligible. Force an
+      // ordinary scheduler yield after each of the first two network reads.
+      expect(await scan(0)).toMatchObject({ examined: 1, held: 1 });
+      mode = "disabled";
+      expect(await scan(0)).toMatchObject({ examined: 1, held: 1 });
+      expect(await scan()).toMatchObject({ deferred: 6, candidates: 2, reduced: 2, complete: true });
+      offset = 4 * 60_000;
+      expect(await scan()).toMatchObject({ deferred: 8, candidates: 0, reduced: 0, complete: true });
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls.map(([message]) => JSON.parse(String(message)).category))
+        .toEqual(["read_or_guard_failed", "worker_fetch_disabled"]);
+      const during = await headers();
+      expect(during.slice(0, 8)).toEqual(before.slice(0, 8));
+      expect(during.slice(10)).toEqual(before.slice(10));
+
+      // Required reads are independent of this maintenance delay.
+      mode = "healthy";
+      const exact = () => readArchivedProgressiveReportText(db, {
+        sourceKind: "worker", executionId, sequence: 1, contentSignature: reports[0]!.contentSignature,
+      });
+      expect((await exact())?.text).toBe(reports[0]!.text);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      offset = 5 * 60_000 + 1;
+      mode = "corrupt";
+      expect(await scan(0)).toMatchObject({ held: 1, deferred: 0, reduced: 0 });
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      expect(await headers()).toEqual(during);
+      mode = "healthy";
+      expect((await scan()).reduced).toBe(7);
+      expect((await scan()).reduced).toBe(1);
+      expect((await scan()).reduced).toBe(0);
+      expect((await exact())?.text).toBe(reports[0]!.text);
+      expect((await headers()).slice(10)).toEqual(before.slice(10));
+    }, { reportCount: 12, nullPrefix: 10, quietStatusPrefix: 10 });
+  } finally {
+    await rm(volume, { recursive: true, force: true });
+  }
+}, 30_000);
 
 it.each([
   "retained",
