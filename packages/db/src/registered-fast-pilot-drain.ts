@@ -30,6 +30,7 @@ export async function pilotDispatchesClosed(db: DB, solverId: string): Promise<b
     FROM progressive_remote_dispatches d
     JOIN sim_jobs j ON j.id=d.sim_job_id
     JOIN sync_sweep_promises p ON p.id=d.promise_id AND p.registered_solver_id=d.solver_id
+    JOIN registered_remote_solvers worker ON worker.id=d.solver_id AND worker.instance_id=p.source_instance_id
     WHERE d.sim_job_id=ANY(${sql.param(ids)}::uuid[]) AND d.solver_id=${solverId}::uuid
       AND j.status='cancelled' AND j.engine_state='cancelled' AND j.engine_job_id IS NULL
       AND j.error=${STALE_HZ_RESET_REASON} AND j."finishedAt" IS NOT NULL
@@ -64,8 +65,9 @@ export async function pilotDispatchesClosed(db: DB, solverId: string): Promise<b
         AND r.engine_job_id IS NULL AND r.engine_case_slug IS NULL AND r."solvedAt" IS NULL
         AND r.current_result_attempt_id IS NULL AND r.current_result_interpretation_id IS NULL
         AND r.current_canonical_selection_id IS NULL AND r.solver_runtime_build_id IS NULL
-        AND r.regime IS NULL AND r.fidelity IS NULL AND r.iterations IS NULL AND r.error IS NULL
-        AND r.cl IS NULL AND r.cd IS NULL AND r.cm IS NULL AND r.final_residual IS NULL
+        AND ROW(r.regime,r.fidelity,r.reynolds,r.speed,r.chord,r.mach,r.iterations,r.error,
+                r.cl,r.cd,r.cm,r.cl_cd,r.cl_std,r.cd_std,r.cm_std,r.final_residual,
+                r.y_plus_avg,r.y_plus_max,r.n_cells,r.strouhal,r.quality_warnings,r.auto_retried_at) IS NULL
         AND NOT r.converged AND NOT r.stalled AND NOT r.unsteady AND NOT r.first_order_fallback
         AND r.frame_track IS NULL AND r.frame_track_archive_id IS NULL AND r.frame_track_subtree_id IS NULL
         AND r.steady_history IS NULL AND r.steady_history_archive_id IS NULL AND r.steady_history_subtree_id IS NULL

@@ -621,6 +621,7 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string, f
 
 async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:string,startBody:string) {
   const {submitProgressiveRemoteJob} = await import("../../../apps/sweeper/src/progressive-remote-submission");
+  const {admitRemoteSolverTick} = await import("../../../apps/sweeper/src/remote-solver");
   const id = envelope.scope.executionId;
   await pilotWorker(db,envelope.solverId,token,async tx=>{
     await tx.execute(sql`UPDATE sync_sweep_promises SET source_base_url=${pilotHub}
@@ -655,8 +656,18 @@ async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:s
     expect(await tx.execute(sql`SELECT FROM progressive_worker_submission_intents WHERE sim_job_id=${id}::uuid`)).toHaveLength(0);
     pauseDuringAuthorization=false;
     await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
-    expect(await submit()).toMatchObject({kind:"submitted"});
+    const observed = {solverId:envelope.solverId,pilotWindowId:windowId};
+    const refill = () => admitRemoteSolverTick(tx,engine,{kind:"allow",meshRecoveryVersion:3,
+      uransRecoveryVersion:14,fence:{observed}});
+    const http = vi.spyOn(globalThis,"fetch").mockImplementation(grant);
+    try {
+      expect(await refill()).toBe(true);
+      expect(await refill()).toBe(false);
+      // No legacy claim after exhausting the sole eligible assignment.
+      expect(http).toHaveBeenCalledTimes(1);
+    } finally { http.mockRestore(); }
     expect(await submit()).toMatchObject({kind:"observe"});
+    expect(prepare).toHaveBeenLastCalledWith(envelope.request);
     expect(native).toHaveBeenCalledOnce();
   });
 }
@@ -685,6 +696,7 @@ async function verifyPilotWithdrawal(db: DB, envelope: Envelope, campaignId: str
       sql`UPDATE progressive_cfd_attempts SET owner='unknown' WHERE sim_job_id=${id}::uuid`,
       sql`UPDATE results SET engine_job_id=${randomUUID()} WHERE sim_job_id=${id}::uuid`,
       sql`UPDATE results SET iterations=1 WHERE sim_job_id=${id}::uuid`,
+      sql`UPDATE sync_sweep_promises SET source_instance_id=${randomUUID()} WHERE id=${envelope.promiseId}::uuid`,
       sql`UPDATE sync_sweep_promises SET response_payload=response_payload-'authoritativeLeaseLoss' WHERE id=${envelope.promiseId}::uuid`,
       sql`UPDATE sync_sweep_promise_points SET status='active' WHERE promise_id=${envelope.promiseId}::uuid`,
     ]) await rollback(tx,"incomplete withdrawal",async changed=>{
