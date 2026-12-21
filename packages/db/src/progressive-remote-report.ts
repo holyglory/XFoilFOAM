@@ -1,4 +1,5 @@
 import type {
+  PolarPoint,
   EngineExecutionStopProof,
   JobResult,
   JobStatus,
@@ -12,6 +13,7 @@ import {
   resolveSolverCaseAllocations,
   solverBudgetCaseKey,
 } from "../../engine-client/src/solver-budget";
+import { assertFastRhoTailEvidence, usesFastRhoTail } from "../../engine-client/src/fast-rho-tail";
 import { createHash } from "node:crypto";
 import { analysisContentHash, canonicalAnalysisEntries, canonicalAnalysisJson } from "./analysis-target";
 import { freezeProgressiveReport } from "./progressive-report-reader";
@@ -543,6 +545,8 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
           throw new Error(
             "Remote result must retain actual convergence and unsteadiness state",
           );
+        if (usesFastRhoTail(envelope.request))
+          assertFastRhoTailEvidence(point as unknown as PolarPoint);
         for (const coefficient of [point.cl, point.cd, point.cm])
           if (
             coefficient != null &&

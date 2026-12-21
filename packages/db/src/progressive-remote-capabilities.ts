@@ -4,6 +4,8 @@ import type { EngineIdentity } from "../../engine-client/src/types";
 
 export interface ProgressiveRemoteCapabilities {
   /** Installed gateway support is only a reason to request a live probe. */
+  fastRhoTailGatewayVersion?: 1;
+  fastRhoTailVersion?: 1;
   fastWakeGatewayVersion?: 1;
   fastWakeVersion?: 1;
   checkpointArchiveVersion?: 1;
@@ -47,6 +49,12 @@ export function parseProgressiveRemoteCapabilities(
   return {
     version: 1,
     solverBudgetVersion: 2,
+    ...(raw.fastRhoTailGatewayVersion === 1 && raw.meshRecoveryVersion === 3 &&
+        isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
+      ? {
+          fastRhoTailGatewayVersion: 1 as const,
+          ...(raw.fastRhoTailVersion === 1 ? { fastRhoTailVersion: 1 as const } : {}),
+        } : {}),
     ...(raw.fastWakeGatewayVersion === 1 && raw.meshRecoveryVersion === 3 &&
         isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
       ? {

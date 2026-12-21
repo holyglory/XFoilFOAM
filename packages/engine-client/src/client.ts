@@ -13,6 +13,7 @@ import type {
   EngineCacheStats,
   EngineHealth,
   FastWakeWorkerReadiness,
+  FastRhoTailWorkerReadiness,
   EngineIdentity,
   EngineMaintenanceDiskResponse,
   EngineMaintenanceJobsResponse,
@@ -39,6 +40,7 @@ import type {
   RenderFieldResponse,
 } from "./types";
 import { parseArchiveCleanCycleRecoveryProgress } from "./types";
+import { fastRhoTailGatewayReady, fastRhoTailWorkersReady, isFastRhoTailRequestV1, usesFastRhoTail } from "./fast-rho-tail";
 import { fastWakeGatewayReady, fastWakeWorkersReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import {
   LEGACY_OPENCFD_2406_ENGINE,
@@ -500,9 +502,19 @@ export class EngineClient {
 
   /** Never called by ordinary health, queue or capability readers. */
   async fastWakeWorkers(opts?: EngineCallOptions): Promise<FastWakeWorkerReadiness | null> {
+    const proof = await this.pilotWorkers("fast-wake", opts);
+    return fastWakeWorkersReady(proof) ? proof : null;
+  }
+
+  async fastRhoTailWorkers(opts?: EngineCallOptions): Promise<FastRhoTailWorkerReadiness | null> {
+    const proof = await this.pilotWorkers("fast-rho-tail", opts);
+    return fastRhoTailWorkersReady(proof) ? proof : null;
+  }
+
+  private async pilotWorkers(name: "fast-wake" | "fast-rho-tail", opts?: EngineCallOptions) {
     if (!this.controlPlaneToken) return null;
-    const proof = await this.json<unknown>(
-      "/capabilities/fast-wake-workers", Math.min(opts?.timeoutMs ?? 5000, 5000), {
+    return this.json<unknown>(
+      `/capabilities/${name}-workers`, Math.min(opts?.timeoutMs ?? 5000, 5000), {
         headers: {
           authorization: `Bearer ${this.controlPlaneToken}`,
           "cache-control": "no-store, no-cache",
@@ -510,7 +522,6 @@ export class EngineClient {
         redirect: "error",
       },
     );
-    return fastWakeWorkersReady(proof) ? proof : null;
   }
 
   /** Do the live reads before acquiring admission locks or spending the hub
@@ -520,8 +531,19 @@ export class EngineClient {
     opts?: EngineCallOptions,
   ): Promise<() => Promise<JobStatus>> {
     const pinned = structuredClone(request);
-    if (!isFastWakeRequestV1(pinned))
+    if (!isFastWakeRequestV1(pinned) || usesFastRhoTail(pinned))
       throw new EngineError("Invalid FAST wake execution contract", undefined, "fast_wake_version_mismatch");
+    return this.preparePilotSubmission(pinned, false, opts);
+  }
+
+  async prepareFastRhoTailSubmission(request: PolarRequest, opts?: EngineCallOptions) {
+    const pinned = structuredClone(request);
+    if (!isFastRhoTailRequestV1(pinned))
+      throw new EngineError("Invalid FAST rho tail execution contract", undefined, "fast_rho_tail_version_mismatch");
+    return this.preparePilotSubmission(pinned, true, opts);
+  }
+
+  private async preparePilotSubmission(pinned: PolarRequest, rho: boolean, opts?: EngineCallOptions) {
     const probe = {
       expectedEngine: pinned.expected_engine,
       timeoutMs: Math.min(opts?.timeoutMs ?? 5000, 5000),
@@ -530,14 +552,17 @@ export class EngineClient {
     const [health, inventory, workers] = await Promise.all([
       this.healthDetails(probe),
       this.capabilities(probe),
-      this.fastWakeWorkers(probe),
+      rho ? this.fastRhoTailWorkers(probe) : this.fastWakeWorkers(probe),
     ]);
-    if (!fastWakeGatewayReady(health, inventory) || !fastWakeWorkersReady(workers))
+    if (rho && (!fastRhoTailGatewayReady(health, inventory) || !fastRhoTailWorkersReady(workers)))
+      throw new EngineError("Gateway or worker pool has not confirmed FAST rho tail v1", undefined, "fast_rho_tail_version_mismatch");
+    if (!rho && (!fastWakeGatewayReady(health, inventory) || !fastWakeWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST wake v1", undefined, "fast_wake_version_mismatch");
     let used = false;
     return () => {
       if (used || performance.now() - checkedAt >= 60_000)
-        throw new EngineError("FAST wake readiness expired", undefined, "fast_wake_preflight_expired");
+        throw new EngineError(rho ? "FAST rho tail readiness expired" : "FAST wake readiness expired",
+          undefined, rho ? "fast_rho_tail_preflight_expired" : "fast_wake_preflight_expired");
       used = true;
       return this.postPolar(pinned, opts);
     };
@@ -547,6 +572,8 @@ export class EngineClient {
     request: PolarRequest,
     opts?: EngineCallOptions,
   ): Promise<JobStatus> {
+    if (usesFastRhoTail(request))
+      return (await this.prepareFastRhoTailSubmission(request, opts))();
     if (usesFastWake(request))
       return (await this.prepareFastWakeSubmission(request, opts))();
     const requestWithExpectedEngine = this.requestWithExpectedEngine(request);

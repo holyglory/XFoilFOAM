@@ -13,6 +13,7 @@ import { parseProgressiveRemoteCapabilities } from "../src/progressive-remote-ad
 import {
   progressiveWorkerCapabilityMetadata,
   recordFastWakeProbeRequest,
+  recordFastRhoTailProbeRequest,
   refreshProgressiveWorkerCapabilities,
   runProgressiveWorkerCapabilityService,
 } from "../src/progressive-worker-capabilities";
@@ -73,16 +74,19 @@ function serviceFixture() {
     ],
   });
   const fastWakeWorkers = vi.fn().mockResolvedValue(wakeFixture().workers);
+  const fastRhoTailWorkers = vi.fn();
   return {
     db,
     execute,
     healthDetails,
     inventory,
     fastWakeWorkers,
+    fastRhoTailWorkers,
     engine: {
       healthDetails,
       capabilities: inventory,
       fastWakeWorkers,
+      fastRhoTailWorkers,
     } as unknown as EngineClient,
   };
 }
@@ -120,6 +124,32 @@ it.each([
 describe("registered FAST wake capability", () => {
   const selected = "11111111-1111-4111-8111-111111111111";
   const read = (db: DB) => progressiveWorkerCapabilityMetadata(db, performance.now(), selected);
+
+  it("keeps rho readiness independent and registration-bound with no default worker probe", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(performance,"now").mockImplementation(()=>Date.now());
+    const f = serviceFixture();
+    const {health,inventory,workers} = wakeFixture();
+    f.healthDetails.mockResolvedValue({...health,fast_rho_tail_version:1});
+    f.inventory.mockResolvedValue({...inventory,fast_rho_tail_version:1});
+    await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
+    expect(f.fastRhoTailWorkers).not.toHaveBeenCalled();
+    expect(read(f.db).progressiveExecution?.fastRhoTailGatewayVersion).toBe(1);
+    expect(read(f.db).progressiveExecution?.fastRhoTailVersion).toBeUndefined();
+    for (const version of [undefined,2,true,"1",1]) {
+      await vi.advanceTimersByTimeAsync(30_001);
+      recordFastRhoTailProbeRequest(f.db,selected,true);
+      f.fastRhoTailWorkers.mockResolvedValue({...workers,fast_rho_tail_version:version});
+      await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
+      expect(read(f.db).progressiveExecution?.fastRhoTailVersion).toBe(version===1 ? 1 : undefined);
+      expect(read(f.db).progressiveExecution?.fastWakeVersion).toBeUndefined();
+      expect(progressiveWorkerCapabilityMetadata(f.db,performance.now(),"other")
+        .progressiveExecution?.fastRhoTailVersion).toBeUndefined();
+    }
+    expect(f.fastWakeWorkers).not.toHaveBeenCalled();
+    recordFastRhoTailProbeRequest(f.db,selected,false);
+    expect(read(f.db).progressiveExecution?.fastRhoTailVersion).toBeUndefined();
+  });
 
   it("uses only the ordinary two HTTP reads until this registration receives the pilot hint", async () => {
     vi.useFakeTimers();
@@ -274,6 +304,50 @@ describe("registered FAST wake capability", () => {
     expect(transport.mock.calls.map(([url]) => url)).toEqual([
       "http://isolated.invalid/health", "http://isolated.invalid/capabilities",
     ]);
+  });
+
+  it("refuses an older or changed rho execution, then posts only the single reviewed request", async () => {
+    const { sourceAirModel } = await import("../../../packages/core/test/fixtures/source-air-model");
+    const { request, health, inventory, workers, engine, pool } = wakeFixture();
+    request.speeds = [90];
+    request.fluid = { gas: sourceAirModel(), density: 1.225, kinematic_viscosity: 1.5e-5 };
+    request.flow_state = { temperature_k: 288.15, pressure_pa: 101325 };
+    for (const mesh of [request.mesh!, request.urans_mesh!, request.urans_precalc_mesh!])
+      mesh.mesher = "blockmesh-cgrid";
+    Object.assign(request.solver!, {
+      fast_rho_tail_version: 1, flow_solver_family: "rhoSimpleFoam", turbulent_prandtl: 0.85, n_iterations: 2300,
+    });
+    request.resources!.case_solver_budget_seconds = 900;
+    const client = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
+    let installed = false;
+    const posted: unknown[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/health")) return Response.json(installed
+        ? { ...health, fast_rho_tail_version: 1 } : { ...health, build_id: "05399527" });
+      if (url.endsWith("/capabilities")) return Response.json({ ...inventory, fast_rho_tail_version: 1 });
+      if (url.endsWith("/capabilities/fast-rho-tail-workers")) {
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture");
+        expect(init.redirect).toBe("error");
+        return Response.json({ ...workers, fast_rho_tail_version: 1 });
+      }
+      expect(new Headers(init.headers).has("authorization")).toBe(false);
+      posted.push(JSON.parse(String(init.body)));
+      return Response.json({ state: "pending", requested_engine: engine, requested_execution_pool: pool });
+    });
+    await expect(client.submitPolar(request)).rejects.toMatchObject({ code: "fast_rho_tail_version_mismatch" });
+    installed = true;
+    for (const edit of [{ fast_rho_tail_version: true }, { compressible_pressure_consistent: true },
+      { compressible_startup: "freestream" }, { momentum_scheme: "upwind" }, { n_iterations: 2301 }]) {
+      const bad = structuredClone(request);
+      Object.assign(bad.solver!, edit);
+      await expect(client.submitPolar(bad)).rejects.toMatchObject({ code: "fast_rho_tail_version_mismatch" });
+    }
+    const original = structuredClone(request);
+    const send = await client.prepareFastRhoTailSubmission(request);
+    request.speeds[0] = 166;
+    await send();
+    expect(send).toThrow("expired");
+    expect(posted).toEqual([original]);
   });
 
   it("binds live readiness to one exact request and expires before an unstarted post", async () => {

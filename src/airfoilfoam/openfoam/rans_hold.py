@@ -96,6 +96,8 @@ def complete_rans_hold(directory, result, runner, parameters, spec, n_proc, time
     control = control_path.read_text()
     solution = solution_path.read_text()
     maximum = float(root_entry(control, "endTime"))
+    if parameters.fast_rho_tail_version is not None and (maximum != 2300 or parameters.n_iterations != maximum):
+        raise InfrastructureError("FAST rho tail hold lost its original iteration ceiling")
     if not math.isfinite(maximum) or not maximum.is_integer() or maximum < current:
         raise InfrastructureError("RANS hold has no finite remaining iteration allocation")
     history = result.stdout

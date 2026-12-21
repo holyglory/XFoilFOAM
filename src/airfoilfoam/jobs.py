@@ -16,6 +16,7 @@ from .capabilities import LOCAL_TIME_STEP_VERSION, MESH_RECOVERY_VERSION, SOLVER
 from .config import Settings, get_settings
 from .evidence_runtime import staged_continuation_input
 from .evidence_store import EvidenceIntegrityError
+from .fast_rho_tail_admission import validate_fast_rho_tail_request
 from .fast_wake_admission import validate_fast_wake_request
 from .meshing.base import Mesher, get_mesher
 from .meshing.fast_wake import verify_wake_boundary
@@ -237,12 +238,15 @@ def execute_job(
         request.airfoil.format,
     )
     fast_wake = validate_fast_wake_request(request, airfoil)
-    if fast_wake:
+    rho_tail = validate_fast_rho_tail_request(request, airfoil)
+    if fast_wake or rho_tail:
         # A broker redelivery can find a nonterminal job with prior fields.
         # Never clear or resume its local work. Verified cross-job mesh cache
         # entries remain eligible through the normal prepare_mesh path.
         root = store.job_dir(job_id)
         if any(path.is_symlink() or path.exists() for path in (root / "cases", root / "meshes", root / "result.json")):
+            if rho_tail:
+                raise InfrastructureError("FAST rho tail requires a fresh job without previous mesh, case or result files")
             raise InfrastructureError("FAST wake requires a fresh job without previous mesh, case or result files")
     mesher = get_mesher(request.mesh.mesher)
     runner = get_runner(settings)
@@ -266,6 +270,8 @@ def execute_job(
         warm_start=request.solver.warm_start,
     )
     plan = resolve_resources(request.resources, settings, executable_units)
+    if rho_tail and plan.solver_processes != 1:
+        raise ValueError("FAST rho tail requires a single resolved solver process")
     if fast_wake and plan.solver_processes != 1:
         raise ValueError("FAST wake requires a single resolved solver process")
     cpu_tokens = CpuTokenPool(
@@ -501,6 +507,8 @@ def execute_job(
                                 plan.solver_processes,
                                 mesh_quality_warnings,
                             )
+                            if rho_tail and not verified:
+                                raise InfrastructureError("FAST rho tail requires a verified shared checkMesh result")
                             if fast_wake and not verified:
                                 raise InfrastructureError("FAST wake requires a verified shared checkMesh result")
                             return verified

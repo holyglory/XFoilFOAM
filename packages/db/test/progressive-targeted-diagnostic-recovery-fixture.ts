@@ -138,7 +138,8 @@ async function assertNoDiagnosticPublication(db: DB, envelope: Envelope) {
     AND (current_result_attempt_id IS NOT NULL OR status='done')`)).toEqual([]);
 }
 
-async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[], fastWakeVersion?: number | null) {
+async function compose(db: DB, envelope: Pick<Envelope,"solverId">, leases: ProgressiveCfdLease[],
+                       fastWakeVersion?: number | null, fastRhoTailVersion?: number) {
   const execution = await materializeProgressiveCfdExecution(db, leases[0]);
   const [pool] = await db.execute(sql`SELECT id,enabled FROM solver_execution_pools
     WHERE solver_implementation_id=${execution.revision.solverImplementationId} ORDER BY id LIMIT 1`);
@@ -146,7 +147,7 @@ async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[]
   await db.execute(sql`UPDATE solver_execution_pools SET enabled=true WHERE id=${pool.id}::uuid`);
   try {
     return await composeProgressiveCfdJob(db, leases, {
-      cpuSlots: 1, meshRecoveryVersion: 3, solverBudgetVersion: 2, localTimeStepVersion: 1, fastWakeVersion,
+      cpuSlots: 1, meshRecoveryVersion: 3, solverBudgetVersion: 2, localTimeStepVersion: 1, fastWakeVersion, fastRhoTailVersion,
       uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION, remoteSolverId: envelope.solverId,
     });
   } finally {
@@ -154,8 +155,9 @@ async function compose(db: DB, envelope: Envelope, leases: ProgressiveCfdLease[]
   }
 }
 
-async function bindNext(db: DB, previous: Envelope, leases: ProgressiveCfdLease[], fastWakeVersion?: number | null) {
-  const composed = await compose(db, previous, leases, fastWakeVersion);
+async function bindNext(db: DB, previous: Pick<Envelope,"solverId">, leases: ProgressiveCfdLease[],
+                        fastWakeVersion?: number | null, fastRhoTailVersion?: number) {
+  const composed = await compose(db, previous, leases, fastWakeVersion, fastRhoTailVersion);
   // Each steady submission follows its own angle scope.
   expect(composed.request.solver).toMatchObject({
     force_transient: false,
@@ -306,7 +308,8 @@ async function claim(db: DB, envelope: Envelope, recoveryOnly = false, registere
 
 type RetainWakeArchive = (db: DB, delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string }) => Promise<void>;
 
-async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainWakeArchive, hold: boolean) {
+async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainWakeArchive, hold: boolean,
+    customize?: (report: ProgressiveRemoteReport, envelope: Envelope)=>Promise<void>) {
   const { solverId,promiseId,scope:{ executionId,units:[unit] } } = envelope;
   const result = progressiveRemoteEvidenceResult(envelope);
   result.mesh_recovery_version = 3;
@@ -338,6 +341,7 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
       namespace_verified:true,remaining:[],observed_at:new Date().toISOString(),error:null,
       fence:"terminal_result",ownership_basis:"recorded_execution_namespace" },
   };
+  if (customize) await customize(report,envelope);
   await deliver(db,envelope,[report]);
   const [solver] = await db.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
   await db.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
@@ -2201,3 +2205,7 @@ export async function verifyAutomaticNeverStartedProof(db: DB,envelope: Envelope
       });
   });
 }
+
+
+// The two pilots share only fixture plumbing and the ordinary ingestion journey.
+export const pilotFixture = { rollback,compose,bindNext,acceptFastWakeReport };

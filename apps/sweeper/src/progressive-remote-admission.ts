@@ -24,7 +24,7 @@ import {
   type ProgressiveCfdLease,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
+import { isFastRhoTailRequestV1, usesFastRhoTail, isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
 import { FastWakeCapabilityUnavailable, observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 export {
   parseProgressiveRemoteCapabilities,
@@ -296,6 +296,7 @@ async function prepareRemoteDispatch(
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
         fastWakeVersion: capabilities.fastWakeVersion,
+        fastRhoTailVersion: capabilities.fastRhoTailVersion,
         // A registered worker must be able to stage its own archived inputs
         // before spending the single continuation claim. Keep normal work flowing.
         allowCheckpointContinuations: capabilities.checkpointArchiveVersion === 1,
@@ -343,7 +344,11 @@ async function prepareRemoteDispatch(
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
         fastWakeVersion: capabilities.fastWakeVersion,
+        fastRhoTailVersion: capabilities.fastRhoTailVersion,
       }));
+      const rho = usesFastRhoTail(composed.request);
+      if (rho && (capabilities.fastRhoTailVersion !== 1 || !isFastRhoTailRequestV1(composed.request)))
+        throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST rho tail request");
       const wake = usesFastWake(composed.request);
       if (wake && (capabilities.fastWakeVersion !== 1 || !isFastWakeRequestV1(composed.request)))
         throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST wake request");
@@ -420,7 +425,7 @@ async function prepareRemoteDispatch(
         solverId,
         steadyMaintenanceWindowId: leases[0]!.steadyMaintenanceWindowId,
       }));
-      if (wake) {
+      if (wake || rho) {
         // bindProgressiveRemoteDispatch now holds the solver owner lock. A
         // withdrawal during selection must roll back even the one-shot claim.
         const [current] = await connection.execute(sql`
@@ -431,8 +436,9 @@ async function prepareRemoteDispatch(
         `);
         if (!current || observedProgressiveRemoteCapabilities(
           current.metadata, new Date(current.checked_at as string | Date),
-        )?.fastWakeVersion !== 1)
-          throw new RemoteProgressiveAdmissionWait("Selected worker FAST wake readiness changed during admission");
+        )?.[rho ? 'fastRhoTailVersion' : 'fastWakeVersion'] !== 1)
+          throw new RemoteProgressiveAdmissionWait(rho ? "Selected worker FAST rho tail readiness changed during admission"
+            : "Selected worker FAST wake readiness changed during admission");
       }
       const diversion = leases.find(lease => lease.steadyVacancyDiversion)?.steadyVacancyDiversion;
       if (diversion) await recordSteadyVacancyDiversion(connection, { diversion, jobId: composed.jobId,

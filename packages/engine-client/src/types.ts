@@ -85,6 +85,7 @@ export interface EngineCapabilityDescriptor {
  * Legacy single-adapter fields remain optional during the rolling cutover. */
 export interface EngineCapabilities {
   fast_wake_version?: number | null;
+  fast_rho_tail_version?: number | null;
   solver_budget_version?: number;
   local_time_step_version?: number;
   engine?: EngineRuntimeIdentity | null;
@@ -177,6 +178,7 @@ export const ALL_IMAGE_FIELDS: ImageFieldName[] = [
 ];
 
 export interface SolverParams {
+  fast_rho_tail_version?: 1;
   flow_solver_family?: ProgressiveSolverFamily;
   turbulent_prandtl?: number;
   local_time_step_smoothing?: number;
@@ -390,6 +392,12 @@ export interface JobStatus {
 }
 
 /** Only returned by the authenticated, live worker probe. */
+export interface FastRhoTailWorkerReadiness {
+  engine: EngineIdentity;
+  execution_pool: string;
+  fast_rho_tail_version: 1;
+}
+
 export interface FastWakeWorkerReadiness {
   engine: EngineIdentity;
   execution_pool: string;
@@ -398,6 +406,7 @@ export interface FastWakeWorkerReadiness {
 
 export interface EngineHealth {
   fast_wake_version?: number | null;
+  fast_rho_tail_version?: number | null;
   neuralfoil_geometry_fit_version?: number;
   status: string;
   role?: string | null;
@@ -936,6 +945,17 @@ export interface PolarPoint {
    * legacy engine evidence; explicit `null` means a current engine could not
    * certify its raw Cl/Cd/Cm hold and must fail closed downstream. */
   rans_hold_certificate?: RansHoldCertificate | null;
+  fast_rho_tail_hold_guard?: {
+    version: 1;
+    start_iteration: number;
+    end_iteration: number;
+    sample_count: 200;
+    k_bound_iterations: 0;
+    omega_bound_iterations: 0;
+    pressure_limited_iterations: 0;
+    log_sha256: string;
+    coefficient_sha256: string;
+  } | null;
   /** Fidelity ladder echo (pinned contract 1): the tier this point was solved
    *  at. Absent on legacy engine versions that predate the ladder. */
   fidelity?: PointFidelity | null;

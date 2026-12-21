@@ -7,20 +7,30 @@ import { parseProgressiveRemoteCapabilities } from "./progressive-remote-capabil
 export async function wantsFastWakeProbe(db: DB, solverId: string, advertised: unknown) {
   if (parseProgressiveRemoteCapabilities(advertised)?.fastWakeGatewayVersion !== 1)
     return false;
+  return wantsPilotProbe(db, solverId, "progressive_fast_wake");
+}
+
+export async function wantsFastRhoTailProbe(db: DB, solverId: string, advertised: unknown) {
+  if (parseProgressiveRemoteCapabilities(advertised)?.fastRhoTailGatewayVersion !== 1)
+    return false;
+  return wantsPilotProbe(db, solverId, "progressive_fast_rho_tail");
+}
+
+async function wantsPilotProbe(db: DB, solverId: string, prefix: "progressive_fast_wake" | "progressive_fast_rho_tail") {
   // The controller can roll out before the separate pilot migration. A hub
   // without the policy tables must continue serving ordinary heartbeats.
   const [schema] = await db.execute(sql`
-    SELECT to_regclass('progressive_fast_wake_policies') IS NOT NULL AS installed
+    SELECT to_regclass(${prefix + '_policies'}) IS NOT NULL AS installed
   `);
   if (!schema?.installed) return false;
   const [demand] = await db.execute(sql`
     SELECT EXISTS (
-      SELECT FROM progressive_fast_wake_policies policy
-      JOIN progressive_fast_wake_grants permit USING (review_sha256)
-      LEFT JOIN progressive_fast_wake_claims spent USING (unit_id)
+      SELECT FROM ${sql.identifier(prefix + "_policies")} policy
+      JOIN ${sql.identifier(prefix + "_grants")} permit USING (review_sha256)
+      LEFT JOIN ${sql.identifier(prefix + "_claims")} spent USING (unit_id)
       WHERE policy.solver_id = ${solverId}::uuid AND (
         (spent.unit_id IS NULL AND policy.expires_at > clock_timestamp() AND NOT EXISTS (
-          SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256 = policy.review_sha256
+          SELECT FROM ${sql.identifier(prefix + "_disables")} closed WHERE closed.review_sha256 = policy.review_sha256
         ))
         OR EXISTS (
           -- Disable/expiry closes unused offers. An already issued assignment

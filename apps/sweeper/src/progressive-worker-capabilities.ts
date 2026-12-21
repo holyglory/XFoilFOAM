@@ -6,6 +6,8 @@ import type { EngineClient } from "@aerodb/engine-client";
 import {
   ENGINE_IDENTITY_MISMATCH_CODE,
   EngineError,
+  fastRhoTailGatewayReady,
+  fastRhoTailWorkersReady,
   fastWakeGatewayReady,
   fastWakeWorkersReady,
   isEngineIdentity,
@@ -18,6 +20,7 @@ import {
 
 interface Observation {
   wakeSolverId?: string;
+  rhoSolverId?: string;
   checkedAt: number;
   sampledAt: string;
   capabilities: ProgressiveRemoteCapabilities | null;
@@ -26,7 +29,9 @@ interface Observation {
 
 const observations = new WeakMap<DB, Observation>();
 const pending = new WeakMap<DB, Promise<void>>();
-const wakeRequests = new WeakMap<DB, { solverId: string; requestedAt: number }>();
+type ProbeRequests = WeakMap<DB, { solverId: string; requestedAt: number }>;
+const wakeRequests: ProbeRequests = new WeakMap();
+const rhoRequests: ProbeRequests = new WeakMap();
 
 /** A successful authenticated heartbeat can request observation, never admission.
  * The existing refresh loop owns all broker work. No timer or job is created. */
@@ -39,8 +44,17 @@ export function recordFastWakeProbeRequest(db: DB, solverId: string, requested: 
   }
 }
 
-function wakeRequested(db: DB, solverId: string | null | undefined, now: number) {
-  const request = wakeRequests.get(db);
+export function recordFastRhoTailProbeRequest(db: DB, solverId: string, requested: boolean) {
+  if (requested) rhoRequests.set(db, { solverId, requestedAt: performance.now() });
+  else {
+    rhoRequests.delete(db);
+    const observation = observations.get(db);
+    if (observation) delete observation.rhoSolverId;
+  }
+}
+
+function requested(requests: ProbeRequests, db: DB, solverId: string | null | undefined, now: number) {
+  const request = requests.get(db);
   return request != null && request.solverId === solverId &&
     now >= request.requestedAt && now - request.requestedAt < 60_000;
 }
@@ -57,9 +71,14 @@ export function progressiveWorkerCapabilityMetadata(
     now - observation.checkedAt < 60000;
   let progressiveExecution = fresh ? observation.capabilities : null;
   if (progressiveExecution?.fastWakeVersion &&
-      (observation?.wakeSolverId !== solverId || !wakeRequested(db, solverId, now))) {
+      (observation?.wakeSolverId !== solverId || !requested(wakeRequests, db, solverId, now))) {
     progressiveExecution = { ...progressiveExecution };
     delete progressiveExecution.fastWakeVersion;
+  }
+  if (progressiveExecution?.fastRhoTailVersion &&
+      (observation?.rhoSolverId !== solverId || !requested(rhoRequests, db, solverId, now))) {
+    progressiveExecution = { ...progressiveExecution };
+    delete progressiveExecution.fastRhoTailVersion;
   }
   return {
     progressiveExecution,
@@ -90,11 +109,13 @@ export async function refreshProgressiveWorkerCapabilities(
     let contractMismatch = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      const probe = wakeRequested(db, solverId, checkedAt);
-      const [health, inventory, workers] = await Promise.race([
+      const probe = requested(wakeRequests, db, solverId, checkedAt);
+      const rhoProbe = requested(rhoRequests, db, solverId, checkedAt);
+      const [health, inventory, rhoWorkers, workers] = await Promise.race([
         Promise.all([
           engine.healthDetails({ timeoutMs: 5000 }),
           engine.capabilities({ timeoutMs: 5000 }),
+          rhoProbe ? engine.fastRhoTailWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
           probe ? engine.fastWakeWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
         ]),
         new Promise<never>((_, reject) => {
@@ -129,6 +150,10 @@ export async function refreshProgressiveWorkerCapabilities(
         capabilities = parseProgressiveRemoteCapabilities({
           version: 1,
           solverBudgetVersion: 2,
+          ...(fastRhoTailGatewayReady(health, inventory) ? {
+            fastRhoTailGatewayVersion: 1,
+            ...(rhoProbe && fastRhoTailWorkersReady(rhoWorkers) ? { fastRhoTailVersion: 1 } : {}),
+          } : {}),
           ...(fastWakeGatewayReady(health, inventory) ? {
             fastWakeGatewayVersion: 1,
             ...(probe && fastWakeWorkersReady(workers) ? { fastWakeVersion: 1 } : {}),
@@ -159,6 +184,7 @@ export async function refreshProgressiveWorkerCapabilities(
         checkedAt,
         sampledAt,
         capabilities,
+        rhoSolverId: solverId ?? undefined,
         wakeSolverId: solverId ?? undefined,
         attemptedAt: checkedAt,
       });
@@ -166,6 +192,7 @@ export async function refreshProgressiveWorkerCapabilities(
       // Retain ordinary heartbeat grace, but withdraw experimental readiness
       // immediately if either probe failed.
       const retained = { ...previous.capabilities };
+      delete retained.fastRhoTailVersion;
       delete retained.fastWakeVersion;
       observations.set(db, { ...previous, capabilities: retained, attemptedAt: checkedAt });
     }
@@ -195,6 +222,7 @@ export async function runProgressiveWorkerCapabilityService(
       else {
         observations.delete(db);
         wakeRequests.delete(db);
+        rhoRequests.delete(db);
       }
     } catch (error) {
       observations.delete(db);

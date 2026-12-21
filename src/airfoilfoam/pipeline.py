@@ -10680,7 +10680,7 @@ def _try_seed_initial_field(
     leaves the case pristine for the normal potentialFoam path."""
     # A single-angle FAST wake march has no predecessor. It must remain a
     # cold potentialFoam start even when an exact mesh was cached previously.
-    if cache is None or resolved.mesher == FAST_WAKE_MESHER:
+    if cache is None or resolved.mesher == FAST_WAKE_MESHER or solver_params.fast_rho_tail_version is not None:
         return False
     stage = case_dir / "_seed_stage"
     try:
@@ -10736,7 +10736,7 @@ def _publish_steady_seed(
 ) -> None:
     """Publish the latest-time fields of an ACCEPTED steady solve so later jobs
     at the same (mesh, fluid, speed) can seed nearby angles from them."""
-    if cache is None:
+    if cache is None or solver_params.fast_rho_tail_version is not None:
         return
     if solver is None:
         from .openfoam.dialects import get_openfoam_dialect
@@ -10826,6 +10826,10 @@ def _solve_cold_marched(
         return res
 
     res = solve_once(solver_params)
+    # A second cold start at zero would spend the iteration ceiling twice.
+    # Return the original result to the normal guarded failure/archive path.
+    if solver_params.fast_rho_tail_version is not None:
+        return res
     if not res.ok and solver_params.momentum_scheme != "upwind":
         if solver_params.force_transient and dialect.steady_solver_command == "simpleFoam":
             # Keep the existing single upwind retry for proven numerical

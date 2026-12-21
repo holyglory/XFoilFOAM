@@ -8,7 +8,7 @@ import {
   type DB,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { EngineError, usesFastWake, type EngineClient, type JobStatus } from "@aerodb/engine-client";
+import { EngineError, usesFastWake, usesFastRhoTail, type EngineClient, type JobStatus } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { withGlobalAdmissionPermit } from "./submit-lifecycle";
@@ -224,13 +224,23 @@ async function submitTimedRemoteJob(
       reason: "The local worker or promise does not admit this exact execution",
     };
   }
-  let wakeSubmission: (() => Promise<JobStatus>) | undefined;
-  if (usesFastWake(envelope.request)) {
+  let pilotSubmission: (() => Promise<JobStatus>) | undefined;
+  if (usesFastRhoTail(envelope.request)) {
+    if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
+      return { kind: "identity_conflict", reason: "Invalid FAST rho tail execution scope" };
+    try {
+      pilotSubmission = await engine.prepareFastRhoTailSubmission(envelope.request);
+      if (typeof pilotSubmission !== "function")
+        return { kind: "waiting", reason: "Selected engine has no FAST rho tail preflight" };
+    } catch {
+      return { kind: "waiting", reason: "Selected engine has not confirmed FAST rho tail v1" };
+    }
+  } else if (usesFastWake(envelope.request)) {
     if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
       return { kind: "identity_conflict", reason: "Invalid FAST wake execution scope" };
     try {
-      wakeSubmission = await engine.prepareFastWakeSubmission(envelope.request);
-      if (typeof wakeSubmission !== "function")
+      pilotSubmission = await engine.prepareFastWakeSubmission(envelope.request);
+      if (typeof pilotSubmission !== "function")
         return { kind: "waiting", reason: "Selected engine has no FAST wake preflight" };
     } catch {
       return { kind: "waiting", reason: "Selected engine has not confirmed FAST wake v1" };
@@ -367,8 +377,8 @@ async function submitTimedRemoteJob(
     "remote",
     envelope.request,
     () => {
-      if (wakeSubmission) {
-        const submission = wakeSubmission();
+      if (pilotSubmission) {
+        const submission = pilotSubmission();
         engineCalled = true;
         return submission;
       }
@@ -393,8 +403,10 @@ async function submitTimedRemoteJob(
   timing.permitResult = submitted.kind;
   if (submitted.kind === "check_failed" ||
       (submitted.kind === "operation_error" && !engineCalled &&
-       submitted.error instanceof EngineError && submitted.error.code === "fast_wake_preflight_expired")) {
-    const reason = submitted.kind === "check_failed" ? submitted.error : "FAST wake readiness expired";
+       submitted.error instanceof EngineError && (submitted.error.code === "fast_wake_preflight_expired" ||
+         submitted.error.code === "fast_rho_tail_preflight_expired"))) {
+    const reason = submitted.kind === "check_failed" ? submitted.error :
+      usesFastRhoTail(envelope.request) ? "FAST rho tail readiness expired" : "FAST wake readiness expired";
     try {
       timing.enter("release");
       if (await releaseUnstartedSubmissionIntent(db, envelope, token))

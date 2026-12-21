@@ -70,6 +70,8 @@ export function solverImplementationIdForSetup(
 export function buildPolarRequest(opts: {
   airfoil: Airfoil;
   setup: SimulationSetupSnapshot;
+  /** Only the reviewed progressive composer can use a pilot execution snapshot. */
+  fastRhoTailVersion?: 1;
   aoaList: number[];
   wave: number;
   /** URANS fidelity tier for wave-2 requests. Default 'precalc'. Ignored on
@@ -102,6 +104,11 @@ export function buildPolarRequest(opts: {
     engineIdentity,
   } = opts;
   const solverFamily = setup.solver.flowSolverFamily;
+  const tail = setup.solver.fastRhoTailVersion;
+  if (tail !== opts.fastRhoTailVersion || (tail !== undefined &&
+      (tail !== 1 || wave !== 1 || solverFamily !== "rhoSimpleFoam" ||
+       setup.solver.nIterations !== 2300 || aoaList.length !== 1 || speeds !== undefined)))
+    throw new Error("FAST rho tail snapshot requires its exact single-angle progressive assignment");
   const timeCoordinate = setup.solver.timeCoordinate;
   const cpuBudget =
     cpuSlots == null
@@ -194,6 +201,7 @@ export function buildPolarRequest(opts: {
       ? { urans_precalc_mesh: meshBlock(setup.uransPrecalcMesh) }
       : {}),
     solver: {
+      ...(tail === 1 ? { fast_rho_tail_version: tail } : {}),
       ...(solverFamily
         ? { flow_solver_family: solverFamily }
         : {}),

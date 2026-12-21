@@ -92,6 +92,7 @@ import { mirrorProgressiveRemoteJob } from "./progressive-remote-jobs";
 import { submitProgressiveRemoteJob } from "./progressive-remote-submission";
 import {
   progressiveWorkerCapabilityMetadata,
+  recordFastRhoTailProbeRequest,
   recordFastWakeProbeRequest,
   refreshProgressiveWorkerCapabilities,
 } from "./progressive-worker-capabilities";
@@ -1155,8 +1156,10 @@ async function heartbeat(
     return "transient_failure";
   }
   if (response.status === 404) return "not_found";
-  if (response.ok && capabilityDb)
+  if (response.ok && capabilityDb) {
     recordFastWakeProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-wake-probe") === "1");
+    recordFastRhoTailProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-rho-tail-probe") === "1");
+  }
   return response.ok ? "ok" : "transient_failure";
 }
 

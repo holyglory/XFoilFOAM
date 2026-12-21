@@ -12535,6 +12535,35 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
+  it("subsonic through precise priority admits a reviewed new FAST rho tail only with live proof and archived credit", async () => {
+    const {verifyRhoTailPilot} = await import("./progressive-fast-rho-tail-fixture");
+    const {rhoTailArchive} = await import("./progressive-archive-data");
+    const [profile] = await db.select({implementation:solverProfiles.solverImplementationId})
+      .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
+    const [medium] = await db.select({gas:mediums.gasThermodynamics}).from(mediums).where(eq(mediums.id,mediumId));
+    const finite = points.map((point,index) => ({...point,
+      y:index===0 ? 0.005 : index===points.length-1 ? -0.005 : point.y}));
+    try {
+      await db.update(airfoils).set({points:finite}).where(eq(airfoils.id,originalId));
+      await db.update(solverProfiles).set({solverImplementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      await db.update(mediums).set({gasThermodynamics:sourceAirModel()}).where(eq(mediums.id,mediumId));
+      const id = await campaign("active",[90,166],[-4],{chordM:0.05});
+      await reconcileProgressiveGenerationRequest(db);
+      for (let i=0;i<2;i++) {
+        const baseline = (await claim([1]))!;
+        await storeNeuralFoilPrediction(db,baseline,predictionFixture(baseline));
+      }
+      await initializeProgressiveCfdWork(db);
+      await verifyRhoTailPilot(db,id,(tx,delivery)=>retainStorageRecoveryArchive(tx,delivery,rhoTailArchive));
+    } finally {
+      await db.update(mediums).set({gasThermodynamics:medium.gas}).where(eq(mediums.id,mediumId));
+      await db.update(solverProfiles).set({solverImplementationId:profile.implementation})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      await db.update(airfoils).set({points}).where(eq(airfoils.id,originalId));
+    }
+  },240_000);
+
   it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
     const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
     await withFastWakeFixture(envelope => verifyFastWakePilot(db,envelope,retainStorageRecoveryArchive));
@@ -16582,6 +16611,7 @@ describe("persistent progressive polar cache", () => {
 async function retainStorageRecoveryArchive(
   connection: DB,
   delivery: Parameters<typeof recordProgressiveRemoteEvidenceReceipt>[1],
+  fixture = { bytes:progressiveArchiveManifestBytes, sha256:progressiveArchiveManifestSha256, members:progressiveArchiveMembers },
 ) {
   const [attempt] = await connection
     .select()
@@ -16603,10 +16633,10 @@ async function retainStorageRecoveryArchive(
     storedByteSize: 500,
     tarSha256: "d".repeat(64),
     tarByteSize: 1500,
-    manifestSha256: progressiveArchiveManifestSha256,
-    manifestByteSize: progressiveArchiveManifestBytes.byteLength,
+    manifestSha256: fixture.sha256,
+    manifestByteSize: fixture.bytes.byteLength,
     zstdLevel: 3,
-    bundledFileCount: 1,
+    bundledFileCount: fixture.members.length-1,
     verifiedAt: new Date(),
   };
   const owner = {
@@ -16683,7 +16713,7 @@ async function retainStorageRecoveryArchive(
     manifestArtifactId: manifest.id,
     evidenceBase: "isolated-case",
     identity,
-    memberSet: progressiveArchiveMembers,
+    memberSet: fixture.members,
   });
   expect(
     await readProgressiveEvidenceCustodyReceipt(connection, delivery, uploadId),
