@@ -1,5 +1,6 @@
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { eq, sql } from "drizzle-orm";
 import {
   simJobs,
@@ -25,7 +26,7 @@ import type {
   PriorPromiseStagingHint,
 } from "./progressive-prior-staging";
 import { ingestResult } from "./ingest";
-import { coverHistoricalWorkerStagingCopies } from "./progressive-worker-staging-copies";
+import { coverHistoricalWorkerStagingCopies, largeLocalPayloadSize } from "./progressive-worker-staging-copies";
 import {
   prepareHistoricalWorkerStagingCopies,
   coverPreparedHistoricalWorkerStagingCopies,
@@ -48,6 +49,11 @@ type DeferredColdPreparation = DeferredProgressiveStagingIdentity & {
 const deferredColdPreparations = new WeakMap<DB, Map<string, DeferredColdPreparation>>();
 const MAX_DEFERRED_COLD_PREPARATIONS = 128;
 const MAX_COLD_FALLBACK_DELAY_MS = 60_000;
+
+// Active-first and backlog-first selectors run independently. Both can find
+// the same large local report when the live queue is empty. The second must
+// not interpret a busy proof worker as permission to claim its job.
+const localProofs = new WeakMap<DB, AbortController>();
 
 function deferredColdState(db: DB) {
   let state = deferredColdPreparations.get(db);
@@ -429,6 +435,7 @@ export async function stageNextProgressiveWorkerEvidence(
 ): Promise<boolean> {
   if (hooks.signal?.aborted) return false;
   let pending: { sim_job_id: string; sequence: number } | undefined;
+  let localProof: AbortController | undefined;
   try {
     const preferActive = hooks.preferActive === true;
     const claimed = await withStagingSelection(db, preferActive, async () => {
@@ -442,23 +449,45 @@ export async function stageNextProgressiveWorkerEvidence(
         await selector.execute(sql`SET LOCAL jit = off`);
         return selector.execute(sql`
           SELECT pick.*,j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL AS closed_history,
-            r.archived_at IS NOT NULL AS cold_history
+            r.archived_at IS NOT NULL AS cold_history,
+            CASE WHEN j.status IN ('done','failed','cancelled') AND j."ingestedAt" IS NOT NULL
+              AND r.archived_at IS NULL AND r.archive_bundle_id IS NULL AND r.result_payload_hash IS NOT NULL
+              THEN EXISTS (SELECT 1 FROM public.progressive_report_result_payloads p
+                WHERE p.content_hash=r.result_payload_hash AND ${largeLocalPayloadSize})
+                AND EXISTS (SELECT 1 FROM public.sync_sweep_promises s
+                  WHERE s.id=(j.request_payload->>'syncPromiseId')::uuid AND s.status IN ('fulfilled','expired','cancelled'))
+              ELSE false END AS large_local
           FROM (${progressiveStagingSelectionSql(preferActive, prior, deferred)}) pick
           JOIN public.sim_jobs j ON j.id=pick.sim_job_id
           JOIN public.progressive_worker_reports r ON r.sim_job_id=pick.sim_job_id AND r.sequence=pick.sequence`);
       });
       if (!selected) return undefined;
       if (hooks.signal?.aborted) return undefined;
+      if (selected.large_local === true) {
+        const busy = localProofs.get(db);
+        if (busy) {
+          // No SQL borrower is held here. Bound the wait so fresh active work
+          // gets another turn even during a slow proof. Avoid a ready-wake spin.
+          const signal = hooks.signal ? AbortSignal.any([busy.signal, hooks.signal]) : busy.signal;
+          await delay(500, undefined, { signal }).catch((error) => {
+            if (!signal.aborted) throw error;
+          });
+          return undefined;
+        }
+        localProof = new AbortController();
+        localProofs.set(db, localProof);
+      }
       pending = {
         sim_job_id: String(selected.sim_job_id),
         sequence: Number(selected.sequence),
       };
+      const isolatedHistory = selected.cold_history === true || selected.large_local === true;
       if (selected.closed_history === true) {
         const { sim_job_id, sequence } = pending;
-        // Cold originals, codecs and attempt read-through are prepared before
+        // Cold originals and large normalized payloads are prepared before
         // entering the owner transaction. Optional failures leave ordinary
         // staging available and never create failure/scientific receipts.
-        if (selected.cold_history === true && !coldFallbackDue(db, sim_job_id, sequence)) {
+        if (isolatedHistory && !coldFallbackDue(db, sim_job_id, sequence)) {
           let isolated: number | null = 0;
           let isolatedError: unknown;
           try {
@@ -535,7 +564,7 @@ export async function stageNextProgressiveWorkerEvidence(
               }
             }
           }
-        } else if (selected.cold_history !== true) {
+        } else if (!isolatedHistory) {
           const covered = await db
             .transaction((tx) =>
               coverHistoricalWorkerStagingCopies(
@@ -556,9 +585,14 @@ export async function stageNextProgressiveWorkerEvidence(
         true,
         prior?.executionId === pending.sim_job_id ? prior : undefined,
       );
-      if (claimed && selected.closed_history === true && selected.cold_history === true)
+      if (claimed && selected.closed_history === true && isolatedHistory)
         clearColdFallback(db, pending.sim_job_id, pending.sequence);
       return claimed;
+    }).finally(() => {
+      if (localProof) {
+        localProofs.delete(db);
+        localProof.abort();
+      }
     });
     if (!claimed) return false;
     const changed =

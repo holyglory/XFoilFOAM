@@ -27,6 +27,10 @@ const stableHeader = sql`((r.report - ARRAY['sequence','result','archivedReport'
 const limitBytes = 8 * 1024 ** 2;
 const limitRows = 32;
 
+// Only normalized local bodies can share a single immutable 0198 row. Keep
+// inline snapshots and the existing small-body path at their original bounds.
+export const largeLocalPayloadSize = sql`p.byte_size > ${limitBytes} AND p.byte_size <= ${16 * 1024 ** 2}`;
+
 // Preserve exact numeric spellings without conflating a number with an
 // unknown object that happens to contain a "text" key. This is comparison
 // only; canonical transport signatures keep their existing serializer.
@@ -100,13 +104,35 @@ export function budgetIdentity(report: ReportJson): string | undefined {
   return reportTokenIdentity({ ...metadata, cases: fixed });
 }
 
+export function headerIdentity(envelope: ReportJson): string | undefined {
+  const {
+    sequence: _sequence,
+    result: _result,
+    status,
+    ...rest
+  } = reportJsonObject(envelope);
+  const {
+    updated_at: clock,
+    solver_budget_progress: _budget,
+    ...fixed
+  } = reportJsonObject(status!);
+  if (
+    clock !== undefined &&
+    (typeof clock !== "string" || !Number.isFinite(Date.parse(clock)))
+  )
+    return;
+  const budget = budgetIdentity(envelope);
+  if (budget === undefined) return;
+  return reportTokenIdentity({ ...rest, status: fixed }) + ":" + budget;
+}
+
 // All matching snapshots have the same scientific result. Reuse the SHA
 // state through its canonical root field; hash each distinct signed suffix.
-function memberSigner(result: string, budget: string) {
+export function memberSigner(result: string, budget: string) {
   let prefix: string | undefined;
   let shared: ReturnType<typeof createHash> | undefined;
-  return (header: string) => {
-    const parsed = parseReportJson(header);
+  return (header: string | Record<string, ReportJson>) => {
+    const parsed = typeof header === "string" ? parseReportJson(header) : header;
     if (budgetIdentity(parsed) !== budget) return null;
     const fields = Object.entries(reportJsonObject(parsed)).sort(([a], [b]) =>
       a.localeCompare(b, "en"),

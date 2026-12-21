@@ -100,7 +100,8 @@ type Fixture = Awaited<ReturnType<typeof prepare>>;
 
 interface DuplicateFixtureOptions {
   minimalReports?: boolean;
-  scientific?: (report: ProgressiveRemoteReport) => void;
+  firstSequence?: number;
+  scientific?: (report: ProgressiveRemoteReport, db: DB) => void | Promise<void>;
 }
 async function prepare(
   base: ArchiveFixture,
@@ -159,7 +160,7 @@ async function prepare(
     result,
     stopProof: null,
   };
-  options.scientific?.(scientific);
+  await options.scientific?.(scientific, db);
   const [terminal] =
     await db.execute(sql`SELECT report->'stopProof' AS proof FROM progressive_worker_reports
     WHERE sim_job_id=${executionId}::uuid ORDER BY sequence DESC LIMIT 1`);
@@ -222,10 +223,10 @@ async function prepare(
       sql`UPDATE progressive_report_storage_policy SET normalization_enabled=false WHERE id=1`,
     );
   for (const sequence of options.minimalReports
-    ? [3473, sourceSequence, 3509]
+    ? [options.firstSequence ?? 3473, sourceSequence, 3509]
     : Array.from({ length: 45 }, (_, i) => 3465 + i))
     await append(sequence, {
-      nullResult: sequence < 3473,
+      nullResult: !options.minimalReports && sequence < 3473,
       headerState: sequence === 3509 ? "cancelled" : "running",
     });
   await db.execute(
@@ -445,17 +446,21 @@ async function prepareBackground(f: Fixture) {
 // avoiding repeated cloning, serialization and normalization of the same large
 // history in the parent test heap. Custody and cold authentication still reopen
 // every original through the real readers and verify its complete stored bytes.
-async function appendNormalizedCopies(f: Fixture, sequences: number[]) {
+async function appendNormalizedCopies(
+  f: Fixture,
+  sequences: number[],
+  change?: (sequence: number, status: ProgressiveRemoteReport["status"]) => void,
+) {
   if (!sequences.length) return;
   const [source] = await f.db
     .execute(sql`SELECT content_signature,result_payload_hash FROM progressive_worker_reports
     WHERE sim_job_id=${f.executionId}::uuid AND sequence=${f.sourceSequence}`);
   if (typeof source?.result_payload_hash !== "string")
     throw new Error("Expected a genuinely normalized scientific source");
-  const slotFor = (sequence: number) => {
+  const slotFor = (sequence: number, status = f.scientific.status) => {
     const slot = canonicalLegacyResultSlot(
       reportJsonObject(parseReportJson(
-        JSON.stringify({ ...f.scientific, sequence, result: null }),
+        JSON.stringify({ ...f.scientific, sequence, status, result: null }),
       )),
     );
     if (!slot) throw new Error("Expected an unambiguous canonical result slot");
@@ -469,22 +474,25 @@ async function appendNormalizedCopies(f: Fixture, sequences: number[]) {
     source.content_signature,
   );
   const copies = sequences.map((sequence) => {
-    const slot = slotFor(sequence);
+    const status = structuredClone(f.scientific.status);
+    change?.(sequence, status);
+    const slot = slotFor(sequence, status);
     if (slot.prefix !== sourceSlot.prefix)
       throw new Error("Duplicate fixture changed before the canonical result");
     return {
       sequence,
-      signature: signedResult.copy().update(slot.suffix).digest("hex"),
+      status, signature: signedResult.copy().update(slot.suffix).digest("hex"),
     };
   });
   // Explicit payload references use the ordinary normalization trigger's full
   // header/payload consistency check. No trigger or proof gate is bypassed.
   const inserted = await f.db.execute(sql`INSERT INTO progressive_worker_reports
     (sim_job_id,sequence,content_signature,report,result_payload_hash,acknowledged_at)
-    SELECT r.sim_job_id,c.sequence,c.signature,jsonb_set(r.report,'{sequence}',to_jsonb(c.sequence),false),
+    SELECT r.sim_job_id,c.sequence,c.signature,
+      jsonb_set(jsonb_set(r.report,'{sequence}',to_jsonb(c.sequence),false),'{status}',c.status,false),
       r.result_payload_hash,clock_timestamp()
     FROM progressive_worker_reports r
-    CROSS JOIN jsonb_to_recordset(${JSON.stringify(copies)}::jsonb) c(sequence bigint,signature text)
+    CROSS JOIN jsonb_to_recordset(${JSON.stringify(copies)}::jsonb) c(sequence bigint,signature text,status jsonb)
     WHERE r.sim_job_id=${f.executionId}::uuid AND r.sequence=${f.sourceSequence}
     RETURNING sequence::int`);
   expect(inserted.map((r) => Number(r.sequence)).sort((a, b) => a - b)).toEqual(
@@ -2835,7 +2843,10 @@ it("honors hub report references and does not prune an unrelated or replay-only 
 // Savepoint fixtures cannot prove independent-worker SQL, socket failures or a
 // real root COMMIT. Keep this final fixture committed until the case DB is
 // discarded by its owner; never enable it against the shared development DB.
-it("contains real ROOT cold lock/idle failures, joins workers and retries without false evidence", async () => {
+async function committedScienceFixture(
+  run: (f: Fixture, root: ReturnType<typeof makeDefaultHistoricalStagingDatabase>, observer: typeof client) => Promise<void>,
+  options: DuplicateFixtureOptions = {},
+) {
   const root = makeDefaultHistoricalStagingDatabase(1);
   const observer = createClient({ max: 1 });
   let volume: string | undefined;
@@ -2871,9 +2882,21 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
       { ...root, db: setup },
       "worker",
       async (base) => {
-        const f = await prepare(base, false, { minimalReports: true });
+        const f = await prepare(base, false, { ...options, minimalReports: true });
         volume = f.volume;
         await prepareBackground(f);
+        await run(f, root, observer);
+      },
+      { reportCount: 1, normalized: true, angles: [0] },
+    );
+  } finally {
+    await Promise.all([root.sql.end(), observer.sql.end()]);
+    if (volume) await rm(volume, { recursive: true, force: true });
+  }
+}
+
+it("contains real ROOT cold lock/idle failures, joins workers and retries without false evidence", async () => {
+      await committedScienceFixture(async (f, root, observer) => {
         await apply(f, await pageFor(f, [3473, f.sourceSequence]));
         const before = await retainedArchiveState(f);
         const limits = sql`SELECT current_setting('statement_timeout') AS statement,
@@ -3297,11 +3320,139 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
             { timeout: 3_000, interval: 10 },
           )
           .toBe(0);
-      },
-      { reportCount: 1, normalized: true, angles: [0] },
-    );
-  } finally {
-    await Promise.all([root.sql.end(), observer.sql.end()]);
-    if (volume) await rm(volume, { recursive: true, force: true });
-  }
+      });
 }, 120000);
+
+it("authenticates one 15,969,244-byte local history across a bounded page in the real isolated worker", async () => {
+  const size = 15_969_244, first = 3300;
+  await committedScienceFixture(async (f, root, observer) => {
+    const { db, executionId } = f;
+    const rejected = new Set(range(3320, 3327));
+    // Keep 2 genuine siblings beyond the first page. Every changed header
+    // except the deliberately corrupt signature is correctly signed.
+    await appendNormalizedCopies(f, range(first + 1, first + 129).filter(
+      (n) => n !== 3323 && n !== 3326,
+    ), (n, status) => {
+      const progress = status.solver_budget_progress!;
+      progress.observed_at = new Date(1700000000000 + n * 1000).toISOString();
+      status.updated_at = progress.observed_at;
+      progress.cases[0].solver_active_seconds = n / 10;
+      if (n === 3320) Object.assign(status, { unknown_phase: "new" });
+      if (n === 3321) progress.cases[0].solver_running = false;
+      if (n === 3322) Object.assign(progress.cases[0], { unreviewed: 1 });
+      if (n === 3324) progress.cases[0].solver_active_seconds = -1;
+      if (n === 3327) status.completed_cases = 0;
+    });
+    await db.execute(sql`INSERT INTO progressive_worker_reports
+      (sim_job_id,sequence,content_signature,report,result_payload_hash,acknowledged_at)
+      SELECT sim_job_id,3323,content_signature,jsonb_set(report,'{sequence}','3323'),result_payload_hash,clock_timestamp()
+      FROM progressive_worker_reports WHERE sim_job_id=${executionId}::uuid AND sequence=${first}`);
+    await f.append(3326, { mutate(r) {
+      r.result!.polars[0].attempts![0].force_history!.cl[137] = 0.39;
+    } });
+    const retry = (seq: number) => sql`INSERT INTO progressive_worker_staging_failures
+      (sim_job_id,sequence,attempt_count,retry_after,last_error)
+      VALUES (${executionId}::uuid,${seq},1,clock_timestamp()+interval '1 hour','fixture')`;
+    await db.execute(retry(3325));
+    const [payload] = await db.execute(sql`SELECT p.byte_size::int AS bytes,p.content_hash AS sha,
+      encode(sha256(convert_to(p.result::text,'UTF8')),'hex') AS actual
+      FROM progressive_worker_reports r JOIN progressive_report_result_payloads p ON p.content_hash=r.result_payload_hash
+      WHERE r.sim_job_id=${executionId}::uuid AND r.sequence=${first}`);
+    expect(payload.bytes).toBe(size);
+    expect(payload.sha).toBe(payload.actual);
+
+    // Keep the real dictionary key, count and every stored byte intact.
+    // A corrupted read with the same byte count cannot authenticate a page.
+    let substitutions = 0;
+    const corrupt = interceptColdSql(db, (connection, query) => {
+      if (!new PgDialect().sqlToQuery(query).sql.includes("SELECT p.result::text AS body"))
+        return;
+      return connection.execute(query).then(([row]) => {
+        const body = String(row.body).replace('"fixture": "x', '"fixture": "y');
+        if (body !== row.body && Buffer.byteLength(body) === size) substitutions++;
+        return [{ ...row, body }];
+      });
+    });
+    expect(await prepareHistoricalWorkerStagingCopies(corrupt, executionId, first)).toBeNull();
+    expect(substitutions).toBe(1);
+    expect(await coveredRows(f)).toHaveLength(0);
+
+    // Independent change after CPU preparation invalidates the WHOLE page.
+    let payloadReads = 0;
+    const measured = interceptColdSql(db, (_, query) => {
+      if (new PgDialect().sqlToQuery(query).sql.includes("SELECT p.result::text AS body"))
+        payloadReads++;
+      return undefined;
+    });
+    const token = await prepareHistoricalWorkerStagingCopies(measured, executionId, first);
+    expect(payloadReads).toBe(1);
+    if (!token) throw new Error("Missing local normalized staging preparation");
+    expect(token.metrics).toMatchObject({ logical: size, decoderPasses: 0, pages: 0 });
+    expect(token.metrics.headers).toBeLessThanOrEqual(2 * 1024 ** 2);
+    await observer.db.execute(retry(first + 1));
+    expect(await coverPreparedHistoricalWorkerStagingCopies(db, token)).toBe(0);
+    await observer.db.execute(sql`DELETE FROM progressive_worker_staging_failures
+      WHERE sim_job_id=${executionId}::uuid AND sequence=${first + 1}`);
+    expect(await coverPreparedHistoricalWorkerStagingCopies(db, token)).toBe(0);
+    expect(await coveredRows(f)).toHaveLength(0);
+
+    const before = await retainedArchiveState(f);
+    const claimed = vi.fn();
+    const isolated = vi.spyOn(coldStaging, "coverIsolatedHistoricalWorkerStagingCopies");
+    const start = performance.now();
+    // Both service preferences see this same cold-start backlog. A busy
+    // process must not let the other lane steal an ingest lease mid-proof.
+    const changed = await Promise.all([false, true].map((preferActive) =>
+      stageNextProgressiveWorkerEvidence(root.db, noEngine, {
+        preferActive, afterEvidenceClaimed: claimed,
+      }),
+    ));
+    expect(changed.sort()).toEqual([false, true]);
+    const elapsedMs = Math.round(performance.now() - start);
+    expect(claimed).not.toHaveBeenCalled();
+    expect(isolated).toHaveBeenCalledOnce();
+    const expected = range(first, first + 127).filter((n) => !rejected.has(n));
+    expect(await isolated.mock.results[0].value).toBe(expected.length);
+    const rows = await coveredRows(f);
+    expect(rows.map((r) => r.sequence)).toEqual(expected);
+    expect(rows.every((r) => r.result_sha256 === payload.actual && r.result_byte_size === size &&
+      r.source_sequence === f.sourceSequence && (r.point_signatures as string[]).length === 1)).toBe(true);
+    expect(await retainedArchiveState(f)).toEqual(before);
+    expect(elapsedMs).toBeLessThan(30_000);
+    console.info("large-local-staging", JSON.stringify({
+      resultBytes: size, covered: rows.length, retained: rejected.size, beyondPage: 2,
+      elapsedMs, payloadReads, leases: claimed.mock.calls.length, preparation: token.metrics,
+    }));
+
+    // Losing the genuine hub receipt revokes existing copies and forces
+    // ordinary staging through the actual ingestion lease on the next visit.
+    await observer.db.execute(sql`DELETE FROM progressive_worker_hub_receipts
+      WHERE sim_job_id=${executionId}::uuid AND sequence=${f.sourceSequence}`);
+    expect(await coveredRows(f)).toHaveLength(0);
+    expect(await stageNextProgressiveWorkerEvidence(root.db, noEngine, {
+      afterEvidenceClaimed: claimed,
+    })).toBe(true);
+    expect(claimed).toHaveBeenCalledOnce();
+    expect(await coveredRows(f)).toHaveLength(0);
+  }, {
+    firstSequence: first,
+    async scientific(report, db) {
+      const polar = report.result!.polars[0], point = polar.attempts![0];
+      report.status.solver_budget_progress = {
+        version: 1, job_id: report.executionId, observed_at: "2026-01-01T00:00:00Z",
+        cases: [{ chord: polar.chord, speed: polar.speed, aoa_deg: point.aoa_deg,
+          solver_running: true, limit_seconds: 900, solver_active_seconds: 100 }],
+      };
+      // The same four numeric vectors as the archived workload. Match the
+      // measured PG size exactly with a small, signed result metadata field.
+      const values = [0.125, 0.4200000000000001, 0.0300000000000001, -0.02];
+      const samples = Math.floor((size - 16_384) /
+        values.reduce((n, v) => n + JSON.stringify(v).length + 2, 0));
+      const [t, cl, cd, cm] = values.map((v) => Array<number>(samples).fill(v));
+      point.force_history = { t, cl, cd, cm };
+      const result = Object.assign(report.result!, { fixture: "" });
+      const [base] = await db.execute(sql`SELECT octet_length(${JSON.stringify(result)}::jsonb::text) AS bytes`);
+      result.fixture = "x".repeat(size - Number(base.bytes));
+    },
+  });
+}, 300_000);
