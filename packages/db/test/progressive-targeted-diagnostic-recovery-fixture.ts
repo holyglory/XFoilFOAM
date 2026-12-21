@@ -701,6 +701,13 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   const settled = await settleProgressiveRemoteJob(db,executionId);
   if (!hold) {
     if (clipped) {
+      if (compact) {
+        expect(settled).toMatchObject({kind:"settled",counts:{complete:0,retry:0,gaps:1,cancelled:0,waiting:0}});
+        expect(await db.execute(sql`SELECT fit.state FROM progressive_polar_fit_work fit
+          JOIN neuralfoil_predictions prediction ON prediction.id=fit.prediction_id
+          WHERE prediction.target_id=${envelope.scope.targetId} AND prediction.epoch_id=${envelope.scope.epochId}::uuid
+          ORDER BY prediction.created_at DESC,prediction.id DESC LIMIT 1`)).toEqual([{state:"pending"}]);
+      }
       if (envelope.request.solver?.fast_rho_tail_version)
         await verifyStoppedTail(db,envelope);
       expect(await db.execute(sql`SELECT raw.cl,raw.cd,raw.cm,raw.error,
