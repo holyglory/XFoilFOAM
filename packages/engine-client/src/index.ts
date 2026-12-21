@@ -12,6 +12,7 @@ export * from "./point-evidence";
 export * from "./lifecycle";
 export * from "./engine-identity";
 export * from "./fast-wake";
+export * from "./fast-rho-tail";
 export {
   ENGINE_POLL_TIMEOUT_MS,
   ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS,

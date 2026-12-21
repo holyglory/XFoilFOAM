@@ -12536,6 +12536,34 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
+  it("progressive remote dispatch pins one exact request for a reviewed new FAST rho tail under subsonic through precise priority", async () => {
+    const {verifyRhoTailPilot} = await import("./progressive-fast-rho-tail-fixture");
+    const [profile] = await db.select({implementation:solverProfiles.solverImplementationId})
+      .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
+    const [medium] = await db.select({gas:mediums.gasThermodynamics}).from(mediums).where(eq(mediums.id,mediumId));
+    const finite = points.map((point,index) => ({...point,
+      y:index===0 ? 0.005 : index===points.length-1 ? -0.005 : point.y}));
+    try {
+      await db.update(airfoils).set({points:finite}).where(eq(airfoils.id,originalId));
+      await db.update(solverProfiles).set({solverImplementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      await db.update(mediums).set({gasThermodynamics:sourceAirModel()}).where(eq(mediums.id,mediumId));
+      const id = await campaign("active",[90,166],[-4],{chordM:0.05});
+      await reconcileProgressiveGenerationRequest(db);
+      for (let i=0;i<2;i++) {
+        const baseline = (await claim([1]))!;
+        await storeNeuralFoilPrediction(db,baseline,predictionFixture(baseline));
+      }
+      await initializeProgressiveCfdWork(db);
+      await verifyRhoTailPilot(db,id,retainStorageRecoveryArchive);
+    } finally {
+      await db.update(mediums).set({gasThermodynamics:medium.gas}).where(eq(mediums.id,mediumId));
+      await db.update(solverProfiles).set({solverImplementationId:profile.implementation})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      await db.update(airfoils).set({points}).where(eq(airfoils.id,originalId));
+    }
+  },240_000);
+
   it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
     const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
     await withFastWakeFixture(envelope => verifyFastWakePilot(db,envelope,retainStorageRecoveryArchive));

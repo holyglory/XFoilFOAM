@@ -1,0 +1,251 @@
+import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
+import { sql } from "drizzle-orm";
+import type { DB } from "./client";
+import { analysisContentHash } from "./analysis-target";
+import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
+import { fastPassAllowsUnitSql, fastPassFrontierSql } from "./progressive-fast-pass-admission";
+import {
+  FAST_RHO_TAIL_RECIPE, RHO_TAIL_LIMIT, reviewedRhoAir, RhoTailAuthorityError,
+} from "./progressive-fast-rho-tail";
+import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
+import { diagnosticPhysicalTarget } from "./progressive-targeted-diagnostic-source";
+import {
+  type DiagnosticRow, sameDiagnosticValue as same, targetedDiagnosticTransaction,
+  TARGETED_DIAGNOSTIC_SHA, TARGETED_DIAGNOSTIC_UUID,
+} from "./progressive-targeted-diagnostic-state";
+import { OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID } from "./solver-implementations";
+
+export interface FastRhoTailScope {
+  campaignId: string;
+  generationId: string;
+  planRevisionId: string;
+  epochId: string;
+  solverId: string;
+  unitIds: readonly string[];
+  expiresAt: string;
+}
+
+function requireTail(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new RhoTailAuthorityError(`FAST rho tail: ${reason}`);
+}
+
+function validate(input: FastRhoTailScope) {
+  requireTail(Object.keys(input).sort().join() === "campaignId,epochId,expiresAt,generationId,planRevisionId,solverId,unitIds" &&
+    Array.isArray(input.unitIds) && input.unitIds.length >= 1 && input.unitIds.length <= RHO_TAIL_LIMIT &&
+    new Set(input.unitIds).size === input.unitIds.length &&
+    [input.campaignId,input.generationId,input.planRevisionId,input.epochId,input.solverId,...input.unitIds]
+      .every(id => typeof id === "string" && TARGETED_DIAGNOSTIC_UUID.test(id)) &&
+    typeof input.expiresAt === "string" && Number.isFinite(Date.parse(input.expiresAt)) &&
+    new Date(input.expiresAt).toISOString() === input.expiresAt, "exact scope, 1–8 distinct units and UTC expiry required");
+  return { ...input, unitIds: [...input.unitIds] };
+}
+
+async function lockScope(db: DB, scope: FastRhoTailScope) {
+  const [epoch] = await db.execute(sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`);
+  requireTail(epoch?.id === scope.epochId && await tryProgressiveAdmissionLock(db), "obsolete epoch or admission busy");
+  const [campaign] = await db.execute(sql`SELECT id FROM sim_campaigns WHERE id=${scope.campaignId}::uuid
+    AND current_plan_revision_id=${scope.planRevisionId}::uuid AND status IN ('active','attention','paused') FOR UPDATE`);
+  requireTail(campaign, "obsolete plan or closed campaign");
+}
+
+// Unattempted means no attempt at all, including a no-start. Only the exact
+// clean nominations at the current pass can be reviewed or claimed.
+async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: boolean) {
+  const [row] = await db.execute<DiagnosticRow>(sql`
+    WITH ${fastPassFrontierSql(scope.epochId)}
+    SELECT to_jsonb(unit) AS unit, work.target_id, generation.scope_signature,
+      target.physical, target.mach, sealed.revision_id, sealed.recipes->'fast' AS original,
+      revision.snapshot, page.credited, page.required, pass.quota
+    FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+    JOIN progressive_generations generation ON generation.id=work.generation_id
+    JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+    JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+    JOIN progressive_generation_targets sealed ON sealed.generation_id=generation.id AND sealed.target_id=work.target_id
+    JOIN simulation_preset_revisions revision ON revision.id=sealed.revision_id
+    JOIN progressive_generation_cohort_targets member ON member.generation_id=generation.id
+      AND member.target_id=work.target_id AND member.cohort='low'
+    JOIN progressive_fast_pass_targets page ON page.work_id=work.id
+    JOIN fast_pass_frontier pass ON pass.campaign_id=campaign.id AND NOT pass.high AND NOT pass.fast_complete
+    JOIN polar_analysis_targets target ON target.id=sealed.target_id
+    JOIN sim_campaign_airfoils membership ON membership.airfoil_id=target.airfoil_id AND membership.campaign_id=campaign.id
+    JOIN airfoils airfoil ON airfoil.id=target.airfoil_id AND airfoil."deletedAt" IS NULL AND airfoil."archivedAt" IS NULL
+    JOIN registered_remote_solvers worker ON worker.id=${scope.solverId}::uuid AND worker.revoked_at IS NULL
+      AND worker.credential_version>0 AND worker.auth_token_hash IS NOT NULL
+    WHERE generation.id=${scope.generationId}::uuid AND epoch.id=${scope.epochId}::uuid
+      AND campaign.id=${scope.campaignId}::uuid AND campaign.current_plan_revision_id=${scope.planRevisionId}::uuid
+      AND generation.plan_revision_id=campaign.current_plan_revision_id AND campaign.status IN ('active','attention','paused')
+      AND (generation.status='active' OR (generation.status='paused' AND campaign.status='paused'))
+      AND NOT generation.benchmark_only AND generation.retained_benchmark_campaign_id IS NULL
+      AND work.stage=2 AND work.state='pending' AND work.lease_token IS NULL
+      AND work.lease_owner IS NULL AND work.lease_until IS NULL
+      AND unit.id=${unitId}::uuid AND unit.state='pending' AND unit.attempts=0 AND unit.active_seconds=0
+      AND unit.active_budget_seconds=900 AND unit.policy_version=${PROGRESSIVE_COMPUTE_POLICY.version}
+      AND unit.error IS NULL AND unit.retry_after IS NULL AND unit.lease_token IS NULL
+      AND unit.lease_owner IS NULL AND unit.lease_until IS NULL AND ${fastPassAllowsUnitSql()}
+      AND ${scope.expiresAt}::timestamptz>clock_timestamp()
+      AND ${scope.expiresAt}::timestamptz<=clock_timestamp()+interval '24 hours'
+      AND polar_geometry_requires_preservation(target.physical->'geometry')
+      AND NOT EXISTS (SELECT FROM progressive_cfd_attempts a WHERE a.unit_id=unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans r WHERE r.unit_id=unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_publication_recoveries r WHERE r.unit_id=unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions e WHERE e.unit_id=unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews r WHERE r.unit_id=unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses r WHERE r.successor_unit_id=unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_fast_wake_grants g WHERE g.unit_id=unit.id)
+      AND NOT EXISTS (SELECT FROM progressive_cfd_units sibling JOIN progressive_work other ON other.id=sibling.work_id
+        WHERE other.target_id=work.target_id AND sibling.aoa_deg=unit.aoa_deg AND sibling.id<>unit.id
+          AND (sibling.lease_token IS NOT NULL OR sibling.lease_owner IS NOT NULL OR sibling.lease_until IS NOT NULL
+            OR sibling.state IN ('leased','complete') OR EXISTS (
+              SELECT FROM progressive_cfd_attempts a WHERE a.unit_id=sibling.id)))
+    ${lock ? sql`FOR UPDATE OF generation,work,unit,page FOR SHARE OF sealed,revision,target,membership,airfoil` : sql``}`);
+  requireTail(row, "requires a fresh exact low FAST nomination, active registration and current scope");
+  const { unit, physical, snapshot } = row;
+  const { recipe } = unit;
+  const { solver, mesh } = recipe;
+  const { flow } = physical;
+  requireTail(physical.derived.mach===row.mach && row.mach>0 && row.mach<0.5 &&
+    [90,166].includes(flow.speedMps) && flow.temperatureK===288.15 && flow.pressurePa===101325 &&
+    reviewedRhoAir(snapshot.material?.gasThermodynamics) &&
+    analysisContentHash(physical)===row.target_id && diagnosticPhysicalTarget(physical,snapshot)===row.target_id &&
+    physical.transition.model==="fully_turbulent" &&
+    snapshot.engine?.implementationId===OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID &&
+    (snapshot.scheduling.solverProcesses==null || snapshot.scheduling.solverProcesses===1),
+  "physical target, implementation or tested air envelope changed");
+  requireTail(["openfoam-fast-v1","openfoam-fast-wall-v2"].includes(recipe.recipe_id) &&
+    same(recipe,{ ...row.original, selection: {
+      solver: "rhoSimpleFoam", reason: "compressible_or_unknown_sonic_margin", pressureKind: "absolute",
+    }, turbulentPrandtl: 0.85 }) && !("publication" in recipe) && !("timeCoordinate" in recipe) &&
+    !("compressibleFarfieldBoundary" in recipe) && solver.nIterations===1500 &&
+    solver.turbulenceModel==="kOmegaSST" && solver.momentumScheme==="linearUpwind" &&
+    solver.convergenceTolerance===1e-4 && solver.localTimeStepSmoothing==null &&
+    mesh.mesher==="blockmesh-cgrid" && mesh.nSurface===84 && mesh.nRadial===52 && mesh.nWake===40 &&
+    [1,40].includes(mesh.targetYPlus) && mesh.spanChords===0.1 && mesh.farfieldRadiusChords===15 && mesh.wakeLengthChords===12,
+  "requires the original unmodified FAST rhoSimpleFoam selection, mesh and controls");
+  const variant = { ...recipe, recipe_id: FAST_RHO_TAIL_RECIPE, solver: { ...solver,nIterations:2300 } };
+  const id = (values: unknown) => analysisContentHash({ sourceRevisionId: row.revision_id, recipe: values });
+  const recipeId = id(variant);
+  const [free] = await db.execute(sql`
+    WITH revisions AS (SELECT ${row.revision_id}::uuid AS id UNION
+      SELECT execution_revision_id FROM progressive_cfd_execution_recipes WHERE id IN (${id(recipe)},${recipeId}))
+    SELECT 1 WHERE NOT EXISTS (SELECT FROM results cell JOIN revisions ON revisions.id=cell.simulation_preset_revision_id
+      WHERE cell.airfoil_id=${physical.airfoilId}::uuid AND cell.aoa_deg=${unit.aoa_deg}
+        AND (cell.current_result_attempt_id IS NOT NULL OR cell.current_canonical_selection_id IS NOT NULL
+          OR cell.status IN ('queued','running','done')))
+    AND NOT EXISTS (SELECT FROM sync_sweep_promise_points point JOIN revisions ON revisions.id=point.simulation_preset_revision_id
+      JOIN sync_sweep_promises promise ON promise.id=point.promise_id
+      WHERE point.airfoil_id=${physical.airfoilId}::uuid AND point.aoa_deg=${unit.aoa_deg}
+        AND point.status='active' AND promise.status='active' AND promise."expiresAt">clock_timestamp())`);
+  requireTail(free, "another execution, promise or result owns this angle");
+  return { variant, receipt: {
+    unitId, workId: String(unit.work_id), targetId: String(row.target_id), alpha: Number(unit.aoa_deg),
+    originalRecipeId: id(recipe), recipeId, remainingSeconds: 900, speedMps: Number(flow.speedMps),
+    mach: Number(row.mach), required: Number(row.required), credited: Number(row.credited), quota: Number(row.quota),
+    sourceSha256: analysisContentHash({ unit, snapshot, generation:row.scope_signature }),
+  } };
+}
+
+type Receipt = Awaited<ReturnType<typeof inspect>>["receipt"];
+type Review = { recipe: string; scope: FastRhoTailScope; units: Receipt[] };
+
+async function prepare(db: DB,scope: FastRhoTailScope,lock: boolean) {
+  const units: Receipt[] = [];
+  for (const id of scope.unitIds) units.push((await inspect(db,scope,id,lock)).receipt);
+  const review = { recipe:FAST_RHO_TAIL_RECIPE,scope,units };
+  return { review, reviewSha256:analysisContentHash(review) };
+}
+
+async function current(db: DB,scope: FastRhoTailScope,digest: string) {
+  requireTail(typeof digest==="string" && TARGETED_DIAGNOSTIC_SHA.test(digest),"review digest required");
+  const [row] = await db.execute(sql`
+    SELECT policy.review,policy.review_sha256,policy.expires_at>clock_timestamp() AND closed.review_sha256 IS NULL AS enabled
+    FROM progressive_fast_rho_tail_policies policy LEFT JOIN progressive_fast_rho_tail_disables closed USING(review_sha256)
+    WHERE policy.plan_revision_id=${scope.planRevisionId}::uuid`);
+  if (!row) return null;
+  const review = row.review as unknown as Review;
+  requireTail(row.review_sha256===digest && analysisContentHash(review)===digest &&
+    review.recipe===FAST_RHO_TAIL_RECIPE && same(review.scope,scope),"different review already owns this plan");
+  return { review, reviewSha256:digest, activated:false, enabled:row.enabled===true };
+}
+
+export async function previewFastRhoTailPolicy(db: DB,input: FastRhoTailScope) {
+  const scope = validate(input);
+  return targetedDiagnosticTransaction(db,tx => prepare(tx,scope,false));
+}
+
+export async function activateFastRhoTailPolicy(db: DB,input: FastRhoTailScope,digest: string) {
+  const scope = validate(input);
+  return targetedDiagnosticTransaction(db,async tx => {
+    await lockScope(tx,scope);
+    const replay = await current(tx,scope,digest);
+    if (replay) return replay;
+    const {review,reviewSha256} = await prepare(tx,scope,true);
+    requireTail(digest===reviewSha256,"source, stage or review changed");
+    await tx.execute(sql`INSERT INTO progressive_fast_rho_tail_policies
+      (review_sha256,generation_id,plan_revision_id,solver_id,review,expires_at)
+      VALUES (${digest},${scope.generationId}::uuid,${scope.planRevisionId}::uuid,${scope.solverId}::uuid,
+        ${JSON.stringify(review)}::jsonb,${scope.expiresAt}::timestamptz)`);
+    for (const [position,unit] of review.units.entries()) await tx.execute(sql`
+      INSERT INTO progressive_fast_rho_tail_grants(unit_id,review_sha256,position,recipe_id)
+      VALUES (${unit.unitId}::uuid,${digest},${position},${unit.recipeId})`);
+    await tx.execute(sql`SELECT pg_notify('progressive_work_changed','')`);
+    return { review, reviewSha256, activated:true, enabled:true };
+  });
+}
+
+export async function disableFastRhoTailPolicy(db: DB,input: FastRhoTailScope,digest: string) {
+  const scope = validate(input);
+  return targetedDiagnosticTransaction(db,async tx => {
+    // Disable remains possible after plan/epoch replacement or expiry.
+    await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${scope.campaignId}::uuid FOR UPDATE`);
+    requireTail(await current(tx,scope,digest),"no matching activation");
+    const rows = await tx.execute(sql`INSERT INTO progressive_fast_rho_tail_disables(review_sha256)
+      VALUES (${digest}) ON CONFLICT DO NOTHING RETURNING review_sha256`);
+    if (rows.length) await tx.execute(sql`SELECT pg_notify('progressive_work_changed','')`);
+    return {reviewSha256:digest,disabled:rows.length===1,enabled:false};
+  });
+}
+
+// Also used by direct DB claimers. An input field alone can never attest the
+// selected solver, nor can a gateway-only or expired heartbeat spend a grant.
+export async function rhoTailWorkerReady(db: DB,solverId: string) {
+  const [worker] = await db.execute(sql`
+    SELECT metadata, clock_timestamp() AS checked_at FROM registered_remote_solvers
+    WHERE id=${solverId}::uuid AND revoked_at IS NULL AND auth_token_hash IS NOT NULL AND credential_version>0
+      AND last_heartbeat_at>clock_timestamp()-interval '2 minutes'`);
+  return !!worker && observedProgressiveRemoteCapabilities(worker.metadata,
+    new Date(worker.checked_at as string | Date))?.fastRhoTailVersion===1;
+}
+
+export async function tryRhoTailGrant(db: DB,solverId: string,read: (tx: DB)=>Promise<DiagnosticRow|undefined>) {
+  try {
+    return await db.transaction(async transaction => {
+      const tx = transaction as unknown as DB;
+      const selected = await read(tx);
+      if (!selected) return null;
+      requireTail(!selected.wake && selected.stage===2 && !selected.local_step_policy_id &&
+        !selected.budget_extension_id && !selected.recovery_plan_id && !selected.publication_recovery &&
+        selected.attempts===0 && selected.remaining_active_seconds===900,"competing authority");
+      const [row] = await tx.execute(sql`
+        SELECT policy.review,policy.review_sha256,permit.position,permit.recipe_id
+        FROM progressive_fast_rho_tail_grants permit JOIN progressive_fast_rho_tail_policies policy USING(review_sha256)
+        WHERE permit.unit_id=${selected.id}::uuid AND policy.solver_id=${solverId}::uuid
+          AND policy.expires_at>clock_timestamp() AND NOT EXISTS (
+            SELECT FROM progressive_fast_rho_tail_disables closed WHERE closed.review_sha256=permit.review_sha256)
+          AND NOT EXISTS (SELECT FROM progressive_fast_rho_tail_claims spent WHERE spent.unit_id=permit.unit_id)
+        FOR SHARE OF permit,policy`);
+      requireTail(row,"missing or closed review");
+      const review = row.review as unknown as Review;
+      const receipt = review.units[Number(row.position)];
+      requireTail(receipt?.unitId===selected.id && receipt.recipeId===row.recipe_id &&
+        review.scope.solverId===solverId && review.recipe===FAST_RHO_TAIL_RECIPE &&
+        analysisContentHash(review)===row.review_sha256,"changed review identity");
+      const checked = await inspect(tx,review.scope,receipt.unitId,true);
+      requireTail(same(receipt,checked.receipt) && await rhoTailWorkerReady(tx,solverId),
+        "review, owner or serving worker changed");
+      return { ...selected,recipe:checked.variant,rho_tail:true };
+    });
+  } catch (error) {
+    if (error instanceof RhoTailAuthorityError) return null;
+    throw error;
+  }
+}

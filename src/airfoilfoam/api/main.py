@@ -65,6 +65,7 @@ from ..evidence_upload_broker import (
     settle_brokered_upload_session_intent,
     verify_brokered_upload,
 )
+from ..fast_rho_tail_admission import FAST_RHO_TAIL_VERSION, rho_tail_available, validate_fast_rho_tail_request
 from ..fast_wake_admission import validate_fast_wake_request
 from ..meshing.base import list_meshers
 from ..models import (
@@ -935,6 +936,7 @@ def create_app() -> FastAPI:
             "build_id": settings.build_id,
             "mesh_recovery_version": MESH_RECOVERY_VERSION,
             "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in enabled else None,
+            "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in enabled and rho_tail_available() else None,
             "urans_recovery_version": URANS_RECOVERY_VERSION,
             "checkpoint_archive_version": 1,
             "urans_initialization_version": URANS_INITIALIZATION_VERSION,
@@ -982,6 +984,7 @@ def create_app() -> FastAPI:
         return {
             "meshers": list_meshers(),
             "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in dialects else None,
+            "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in dialects and rho_tail_available() else None,
             "local_time_step_version": LOCAL_TIME_STEP_VERSION,
             "solver_budget_version": SOLVER_BUDGET_VERSION,
             "turbulence_models": [m.value for m in TurbulenceModel],
@@ -1017,6 +1020,27 @@ def create_app() -> FastAPI:
             "engine": OPENCFD_2606.identity.model_dump(mode="json"),
             "execution_pool": OPENCFD_2606.queue_name,
             "fast_wake_version": FAST_WAKE_VERSION,
+        }
+
+    @app.get("/capabilities/fast-rho-tail-workers", include_in_schema=False)
+    def fast_rho_tail_workers(response: Response, authorization: str | None = Header(default=None)) -> dict:
+        _require_control_plane_bearer(settings.control_plane_token, authorization)
+        response.headers["Cache-Control"] = "no-store"
+        from ..worker_control import require_fast_rho_tail_workers
+
+        try:
+            if OPENCFD_2606 not in enabled_dialects() or not rho_tail_available():
+                raise RuntimeError("FAST rho tail unavailable")
+            require_fast_rho_tail_workers(OPENCFD_2606.queue_name, OPENCFD_2606.identity)
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail={"code": "fast_rho_tail_version_mismatch"},
+                headers={"Cache-Control": "no-store"},
+            ) from error
+        return {
+            "engine": OPENCFD_2606.identity.model_dump(mode="json"),
+            "execution_pool": OPENCFD_2606.queue_name,
+            "fast_rho_tail_version": FAST_RHO_TAIL_VERSION,
         }
 
     @app.get("/cache/stats")
@@ -1154,7 +1178,19 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail={"code": "invalid_fast_wake_request", "message": str(exc)}) from exc
 
+        try:
+            rho_tail = validate_fast_rho_tail_request(request, airfoil)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail={"code": "invalid_fast_rho_tail_request", "message": str(exc)}) from exc
+
         def worker_preflight() -> None:
+            if rho_tail:
+                from ..worker_control import require_fast_rho_tail_workers
+                try:
+                    require_fast_rho_tail_workers(dialect.queue_name, requested_engine)
+                except Exception as error:
+                    raise SubmissionError("fast_rho_tail_version_mismatch",
+                                          "The serving worker pool has not confirmed FAST rho tail support") from error
             if fast_wake:
                 from ..worker_control import require_fast_wake_workers
                 try:

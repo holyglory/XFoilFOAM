@@ -4,6 +4,7 @@ import json
 
 from celery.worker.control import control_command
 
+from .fast_rho_tail_admission import FAST_RHO_TAIL_VERSION, rho_tail_available
 from .capabilities import FAST_WAKE_VERSION, LOCAL_TIME_STEP_VERSION
 from .config import get_settings
 from .execution_stop import _namespace_identity, execution_stop_proof
@@ -47,6 +48,7 @@ def register_worker_controls() -> None:
         settings = get_settings()
         identity = settings.engine_identity()
         return {"engine": identity.model_dump(mode="json"),
+                "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if identity == OPENCFD_2606_IDENTITY and rho_tail_available() else None,
                 "fast_wake_version": FAST_WAKE_VERSION if identity == OPENCFD_2606_IDENTITY else None,
                 "execution_pool": settings.celery_queue, "local_time_step_version": LOCAL_TIME_STEP_VERSION}
 
@@ -105,6 +107,11 @@ def request_worker_control(action: str, job_id: str, execution_pool: str, expect
 def require_local_time_step_workers(execution_pool: str, expected_engine: EngineIdentity) -> None:
     _require_numerical_workers(execution_pool, expected_engine, "local_time_step_version",
                                LOCAL_TIME_STEP_VERSION, "local time-step")
+
+
+def require_fast_rho_tail_workers(execution_pool: str, expected_engine: EngineIdentity) -> None:
+    _require_numerical_workers(execution_pool, expected_engine, "fast_rho_tail_version",
+                               FAST_RHO_TAIL_VERSION, "FAST rho tail")
 
 
 def require_fast_wake_workers(execution_pool: str, expected_engine: EngineIdentity) -> None:

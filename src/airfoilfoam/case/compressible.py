@@ -19,6 +19,11 @@ class CompressibleCaseBuilder(CaseBuilder):
                  solver_family: Literal["rhoSimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"],
                  turbulent_prandtl: float, time_window: CompressibleTimeWindow | None = None, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.solver.fast_rho_tail_version is not None:
+            from ..fast_rho_tail_admission import require_rho_tail_solver
+            require_rho_tail_solver(self.solver)
+            if solver_family != "rhoSimpleFoam" or turbulent_prandtl != 0.85 or time_window is not None:
+                raise ValueError("FAST rho tail cannot change its pinned steady generator")
         if self.dialect.identity.distribution != "opencfd" or self.dialect.identity.version != "2606":
             raise ValueError("Compressible dictionaries require the pinned OpenCFD 2606 adapter")
         if solver_family not in {"rhoSimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"}:
@@ -111,7 +116,17 @@ class CompressibleCaseBuilder(CaseBuilder):
                 "total_temperature_k": total_temperature,
                 "gamma": gamma,
             }}
+        pilot = {}
+        if self.solver.fast_rho_tail_version is not None:
+            from ..fast_rho_tail_admission import AIR_MODEL_SHA256, FAST_RHO_TAIL_RECIPE
+            pilot = {"fast_rho_tail": {
+                "version": self.solver.fast_rho_tail_version, "recipe_id": FAST_RHO_TAIL_RECIPE,
+                "maximum_iterations": self.solver.n_iterations, "initialization": "cold_potential",
+                "maximum_solver_seconds": 900, "air_model_sha256": AIR_MODEL_SHA256,
+                "pressure_relaxation": 0.3, "velocity_relaxation": 0.3,
+            }}
         self._p("constant", "numericalExecution.json").write_text(json.dumps({
+            **pilot,
             "version": 1, "solver_family": self.solver_family,
             "compressible_startup": self.solver.compressible_startup,
             "compressible_energy_form": self.solver.compressible_energy_form,

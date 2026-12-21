@@ -10,6 +10,16 @@ import { FAST_WAKE_MESHER_V1 } from "../../engine-client/src/fast-wake";
  * only. Independent scientific readers must find the bound upload and its
  * non-storage receipt for the same current object generation themselves. */
 export function fastWakeArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
+  return archivedHoldSql(raw, "wake", archiveId);
+}
+
+export function fastRhoTailArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
+  return archivedHoldSql(raw, "rho", archiveId);
+}
+
+function archivedHoldSql(raw: SQL, pilot: "wake" | "rho", archiveId?: string): SQL {
+  const rho = pilot === "rho";
+  const guard = rho ? sql`'fast_rho_tail_hold_guard'` : sql`'fast_wake_hold_guard'`;
   const start = sql`${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES - 1}::int`;
   const last = sql`'openfoam/postProcessing/forceCoeffs1/' ||
     (${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES}::int)::text || '/coefficient.dat'`;
@@ -37,7 +47,14 @@ export function fastWakeArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
         SELECT FROM sync_brokered_evidence_uploads bound
         JOIN progressive_remote_dispatches owner ON owner.sim_job_id=${raw}.sim_job_id
           AND owner.solver_id=bound.solver_id AND owner.promise_id=bound.promise_id
-          AND owner.envelope#>>'{request,mesh,mesher}'=${FAST_WAKE_MESHER_V1}
+          AND ${rho ? sql`owner.envelope->'request' @> '{
+            "mesh":{"mesher":"blockmesh-cgrid"},
+            "solver":{"fast_rho_tail_version":1,"flow_solver_family":"rhoSimpleFoam","n_iterations":2300,
+              "force_transient":false,"transient_fallback":false},
+            "expected_mesh_recovery_version":3,"expected_solver_budget_version":2,
+            "resources":{"case_solver_budget_seconds":900}
+          }'::jsonb` : sql`owner.envelope#>>'{request,mesh,mesher}'=${FAST_WAKE_MESHER_V1}
+            AND NOT (owner.envelope#>'{request,solver}' ? 'fast_rho_tail_version')`}
         JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id=owner.sim_job_id
           AND receipt.result_attempt_id=custody.result_attempt_id AND NOT receipt.storage_only
           AND receipt.remote_result_id=bound.remote_result_id AND receipt.remote_result_attempt_id=bound.remote_result_attempt_id
@@ -55,8 +72,21 @@ export function fastWakeArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
       AND force_file.result_attempt_id=${raw}.id AND force_file.result_id=${raw}.result_id
       AND stdout.byte_size>0 AND force_file.byte_size>0 AND document.byte_size>0
       AND stdout.sha256 ~ '^[0-9a-f]{64}$' AND force_file.sha256 ~ '^[0-9a-f]{64}$'
-      AND ${raw}.iterations BETWEEN 200 AND 1500 AND NOT ${raw}.first_order_fallback
-      AND ${raw}.evidence_payload->'fast_wake_hold_guard'=jsonb_build_object(
+      AND ${raw}.iterations BETWEEN 200 AND ${rho ? sql`2300` : sql`1500`} AND NOT ${raw}.first_order_fallback
+      ${rho ? sql`AND NOT (${raw}.evidence_payload ? 'fast_wake_hold_guard')
+        AND ${raw}.evidence_payload @> '{"solver_budget":{"version":1,"scope":"physical_case_v1","limit_seconds":900,"exhausted":false}}'::jsonb
+        AND EXISTS (
+          SELECT FROM solver_evidence_artifact_members member
+          JOIN solver_evidence_artifacts stamp ON stamp.id=member.artifact_id
+          WHERE member.archive_id=custody.id AND member.member_path='openfoam/constant/numericalExecution.json'
+            AND stamp.kind='dictionary' AND stamp.role='dictionary'
+            AND stamp.result_attempt_id=${raw}.id AND stamp.result_id=${raw}.result_id
+            AND stamp.byte_size>0 AND stamp.sha256 ~ '^[0-9a-f]{64}$'
+            AND ${raw}.evidence_payload->'evidence_artifacts' @> jsonb_build_array(
+              jsonb_build_object('kind','dictionary','role','dictionary','path','a0/evidence/' || member.member_path,
+                'sha256',stamp.sha256,'byte_size',stamp.byte_size))
+        )` : sql`AND NOT (${raw}.evidence_payload ? 'fast_rho_tail_hold_guard')`}
+      AND ${raw}.evidence_payload->${guard}=jsonb_build_object(
         'version',1,'sample_count',200,'start_iteration',${start},'end_iteration',${raw}.iterations,
         'k_bound_iterations',0,'omega_bound_iterations',0,'pressure_limited_iterations',0,
         'log_sha256',stdout.sha256,'coefficient_sha256',force_file.sha256)

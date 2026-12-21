@@ -1,0 +1,272 @@
+"""Positive proof for the separately admitted, single-angle FAST rho tail."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import asdict
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+
+from ..material_warning import MATERIAL_DOMAIN_WARNING
+from ..models import FailureDisposition, FastRhoTailHoldGuard
+from ..postprocess.forces import (
+    RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES, analyze_rans_hold,
+)
+from .fast_wake_hold import _CLOCK, _CONTINUITY, _HEADER, _NUMBER, _PRESSURE, _Unproven, _require
+from .rans_hold import HOLD_MARKER
+
+
+_CAP = 2300
+_SIZE = RANS_HOLD_REQUIRED_SAMPLES
+_RESIDUAL = re.compile(
+    rf"(DILUPBiCGStab|GAMG): +Solving for (Ux|Uy|e|p|k|omega), Initial residual = {_NUMBER}, "
+    rf"Final residual = {_NUMBER}, No Iterations \d+"
+)
+_ORDER = ["Ux", "Uy", "e", "p", "p", "continuity", "omega", "k", "clock"]
+
+
+def _step(body: str) -> set[str]:
+    """One native serial rhoSimpleFoam step with one non-orthogonal corrector."""
+    seen, bounded = [], set()
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if match := re.match(r"bounding\s+(k|omega)\b", line):
+            bounded.add(match[1])
+            continue
+        if match := _RESIDUAL.fullmatch(line):
+            solver, field, *numbers = match.groups()
+            _require((solver == "GAMG") == (field == "p"), "linear_solver")
+        elif match := _CONTINUITY.fullmatch(line):
+            field, numbers = "continuity", match.groups()
+        elif match := _CLOCK.fullmatch(line):
+            field, numbers = "clock", match.groups()
+        else:
+            raise _Unproven("unrecognized_log_line")
+        values = [float(x) for x in numbers]
+        _require(all(map(math.isfinite, values))
+                 and min(values[:1] if field == "continuity" else values) >= 0, "invalid_step")
+        seen.append(field)
+    _require(seen == _ORDER, "incomplete_step")
+    return bounded
+
+
+def _header(text: str) -> None:
+    # The unpunctuated setup heading and the two configured limits are
+    # informational. A runtime "pressureControl: p min/max ..." is a rejection.
+    _require(re.findall(r"(?m)^Exec[ \t]*:[ \t]*(\S+)", text) == ["rhoSimpleFoam"]
+             and text.splitlines().count("Starting time loop") == 1
+             and text.splitlines().count("Selecting RAS turbulence model kOmegaSST") == 1, "solver_header")
+    for name, value in (("thermo", "janaf"), ("equationOfState", "perfectGas"),
+                        ("energy", "sensibleInternalEnergy")):
+        _require(re.findall(rf"(?m)^\s*{name}\s+(\w+);", text) == [value], "thermo_header")
+    limits = re.findall(rf"(?m)^pressureControl\n\s+pMax\s+{_NUMBER}\n\s+pMin\s+{_NUMBER}$", text)
+    _require(len(limits) == 1 and 0 < float(limits[0][1]) < float(limits[0][0]) < math.inf,
+             "pressure_header")
+
+
+def _member(directory, outcome, source, archived, role):
+    """Compare native bytes to the archive's member record, even after local upload."""
+    path = directory / source
+    _require(path.resolve(strict=True) == path.absolute() and path.is_file(), "unsafe_member")
+    data = path.read_bytes()
+    found = [a for a in outcome.evidence_artifacts if a.path == f"a0/evidence/{archived}"]
+    _require(len(found) == 1 and found[0].role == role and found[0].byte_size == len(data)
+             and found[0].sha256 == hashlib.sha256(data).hexdigest(), "archive_binding")
+    return data
+
+
+def _startup(directory, outcome) -> bool:
+    name = "pressure-initialization.json"
+    raw = _member(directory, outcome, name, f"openfoam/logs/{directory.name}/{name}", "quality_evidence")
+    entry = json.loads(raw)
+    _require(isinstance(entry, dict) and entry["version"] == 3
+             and entry["kind"] == "velocity-only-potential-initialization"
+             and entry["startup_mode"] == "potential" and entry["aerodynamic_evidence"] is False
+             and type(entry["returncode"]) is int and entry["returncode"] == 0
+             and entry["error"] is None, "initialization")
+    attempt = entry["attempt_directory"]
+    _require(re.fullmatch(r"attempt-[0-9a-f]{32}", attempt)
+             and list((directory / "pressure_initialization").iterdir()) == [
+                 directory / "pressure_initialization" / attempt
+             ], "initialization_scope")
+    source = f"pressure_initialization/{attempt}"
+    archived = f"openfoam/pressure_initialization/{directory.name}/{attempt}"
+    _require(_member(directory, outcome, f"{source}/{name}", f"{archived}/{name}",
+                     "quality_evidence") == raw, "initialization_binding")
+    if entry["applied"] is not True or entry["fallback_reason"] is not None:
+        return False
+    for filename, key in (("U.applied", "velocity_sha256"), ("U.potential", "proposed_velocity_sha256")):
+        data = _member(directory, outcome, f"{source}/{filename}", f"{archived}/{filename}", "dictionary")
+        _require(hashlib.sha256(data).hexdigest() == entry[key], "initialization_velocity")
+    _require(0 <= entry["maximum_proposed_velocity"] < entry["maximum_adiabatic_velocity"] < math.inf,
+             "initialization_energy")
+    return True
+
+
+def _steps(directory, outcome, stdout, end):
+    # Consume exactly the separator added by complete_rans_hold, preserving
+    # every byte of the original stdout of each continued invocation.
+    parts = re.split(rf"\n{HOLD_MARKER} ([^\n]*)\n", stdout)
+    _require(len(parts) // 2 == stdout.count(HOLD_MARKER) <= (_CAP - 1) // _SIZE, "hold_chain")
+    _require(stdout.count("SIMPLE solution converged in ") == 1, "native_convergence")
+    holds = {}
+    for path in directory.glob("log.ransHold.*"):
+        identifier = path.name.removeprefix("log.ransHold.")
+        _require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identifier), "hold_id")
+        request = f"system/ransHold/{identifier}/request.json"
+        marker = _member(directory, outcome, request, f"openfoam/{request}", "dictionary")
+        _require(marker not in holds, "duplicate_hold")
+        holds[marker] = _member(directory, outcome, path.name,
+                                f"openfoam/logs/{directory.name}/{path.name}", "log")
+    _require(len(holds) == len(parts) // 2 == len(list((directory / "system/ransHold").glob("*"))),
+             "hold_inventory")
+    origins, counts = [], Counter()
+    current = 0
+    for j in range(0, len(parts), 2):
+        origin = current
+        origins.append(origin)
+        if j:
+            spec = outcome.spec
+            expected = {"version": 1, "kind": "bounded-rans-hold", "start_iteration": origin,
+                        "requested_end_iteration": origin + _SIZE, "maximum_iteration": _CAP,
+                        "aoa_deg": spec.aoa_deg, "speed": spec.speed, "chord": spec.chord}
+            _require(parts[j-1] == json.dumps(expected, allow_nan=False)
+                     and holds.pop((parts[j-1] + "\n").encode(), None) == parts[j].encode(), "hold_scope")
+        segment = parts[j].rstrip()
+        _require(segment.endswith("\nEnd") and segment.count("\nEnd") == 1, "truncated_log")
+        steps = re.split(r"(?m)^Time = (\d+)\n", segment[:-4])
+        _require(len(steps) >= 3 and len(steps) // 2 == segment.count("\nTime = "), "timeline")
+        _header(steps[0])
+        for i in range(1, len(steps), 2):
+            current += 1
+            _require(int(steps[i]) == current <= end, "timeline")
+            body = steps[i+1]
+            if not j and i == len(steps)-2:
+                marker = f"\nSIMPLE solution converged in {current} iterations"
+                _require(body.rstrip().endswith(marker), "native_convergence")
+                body = body.rstrip()[:-len(marker)]
+            bounded = _step(body)
+            if current > end - _SIZE:
+                counts.update(bounded)
+        if j:
+            _require(current == origin + _SIZE, "continuation_length")
+    _require(current == end, "timeline")
+    return origins, counts
+
+
+def _forces(directory, outcome, coefficient, origins, cert):
+    base = directory / "postProcessing/forceCoeffs1"
+    expected = [base / str(origin) / "coefficient.dat" for origin in origins]
+    candidates = {p for p in base.glob("*/*.dat") if p.name.startswith(("coefficient", "forceCoeffs"))}
+    _require(coefficient == expected[-1] and candidates == set(expected), "history_scope")
+    for path, origin, stop in zip(expected, origins, [*origins[1:], cert.end_iteration]):
+        relative = path.relative_to(directory)
+        data = _member(directory, outcome, relative, f"openfoam/{relative}", "force_coefficients")
+        lines = [line.split() for line in data.splitlines() if line.strip()]
+        _require([row for row in lines if b"Cl" in row and b"Cd" in row] == [_HEADER], "history_header")
+        rows = [row for row in lines if not row[0].startswith(b"#")]
+        _require(len(rows) == stop - origin and all(
+            len(row) == 13 and float(row[0]) == i and all(math.isfinite(float(v)) for v in row)
+            for i, row in enumerate(rows, origin + 1)
+        ), "history_timeline")
+    raw = analyze_rans_hold(coefficient)
+    _require(coefficient.read_bytes() == data and raw and raw.certified
+             and raw.start_iteration == cert.start_iteration and raw.end_iteration == cert.end_iteration
+             and raw.relative_tolerance == cert.relative_tolerance and raw.absolute_floor == cert.absolute_floor
+             and all(asdict(getattr(raw, ch)) == getattr(cert, ch).model_dump()
+                     and getattr(cert, ch).mean == getattr(outcome, ch) for ch in ("cl", "cd", "cm")),
+             "certificate_mismatch")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _final_fields(directory, outcome, end):
+    """Require the actual latest absolute pressure, temperature and airfoil y+."""
+    for field, units in (("p", "1 -1 -2 0 0 0 0"), ("T", "0 0 0 1 0 0 0")):
+        relative = f"{end}/{field}"
+        data = _member(directory, outcome, relative, f"time_directories/{relative}", "time_directory")
+        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", data.decode(), flags=re.S)
+        (dimensions,) = re.findall(r"\bdimensions\s*\[([^\]]+)\]\s*;", text)
+        _require(" ".join(dimensions.split()) == units, "field_units")
+        (entry,) = re.findall(r"\binternalField\s+([^;]+);", text)
+        if match := re.fullmatch(r"uniform\s+(\S+)", entry.strip()):
+            values = [match[1]]
+        else:
+            match = re.fullmatch(r"nonuniform\s+List<scalar>\s+(\d+)\s*\(([^()]*)\)", entry.strip())
+            _require(match, "field_format")
+            values = match[2].split()
+            _require(len(values) == int(match[1]) == outcome.n_cells > 0, "field_size")
+        _require(all(0 < float(v) < math.inf for v in values), f"nonphysical_{field}")
+    files = list((directory / "postProcessing/yPlus").glob("*/yPlus.dat"))
+    _require(len(files) == 1 and 0 <= float(files[0].parent.name) <= end, "y_plus_scope")
+    relative = files[0].relative_to(directory)
+    data = _member(directory, outcome, relative, f"openfoam/{relative}", "y_plus")
+    rows = [line.split() for line in data.splitlines() if line.strip() and not line.lstrip().startswith(b"#")]
+    _require(all(0 <= float(row[0]) <= end for row in rows), "y_plus_time")
+    (airfoil,) = [row for row in rows if row[1] == b"airfoil" and float(row[0]) == end]
+    minimum, maximum, average = map(float, airfoil[2:])
+    _require(0 <= minimum <= average <= maximum < math.inf and average > 0, "y_plus_range")
+
+
+def _prove(directory, outcome, stdout, coefficient):
+    cert = outcome.rans_hold_certificate
+    _require(cert.reducer_version == RANS_HOLD_CERTIFICATE_VERSION and cert.certified
+             and cert.required_sample_count == cert.sample_count == _SIZE
+             and cert.start_iteration == cert.end_iteration - _SIZE + 1
+             and cert.end_iteration == outcome.iterations <= _CAP, "window")
+    _require(stdout and outcome.method_key == "openfoam.rans" and outcome.fidelity == "rans"
+             and not outcome.unsteady and not outcome.error and outcome.failure_disposition == FailureDisposition.none
+             and outcome.fast_wake_hold_guard is None, "solver_evidence")
+    log = _member(directory, outcome, "log.a0", f"openfoam/logs/{directory.name}/log.a0", "log")
+    _require(log == stdout.encode(), "solver_log")
+    if _PRESSURE.search(stdout):
+        return None, "pressure_limited"
+    if not _startup(directory, outcome):
+        return None, "initialization_fallback"
+    origins, counts = _steps(directory, outcome, stdout, cert.end_iteration)
+    digest = _forces(directory, outcome, coefficient, origins, cert)
+    if counts:
+        return None, f"limited k={counts['k']} omega={counts['omega']}"
+    if outcome.cd <= 0:
+        return None, "nonpositive_drag"
+    _final_fields(directory, outcome, cert.end_iteration)
+    return FastRhoTailHoldGuard(
+        version=1, start_iteration=cert.start_iteration, end_iteration=cert.end_iteration, sample_count=_SIZE,
+        k_bound_iterations=0, omega_bound_iterations=0, pressure_limited_iterations=0,
+        log_sha256=hashlib.sha256(log).hexdigest(), coefficient_sha256=digest,
+    ), None
+
+
+def guard_fast_rho_tail_hold(directory: Path, outcome, stdout: str | None, coefficient: Path | None) -> None:
+    """Gate the admitted cold rho march after archive and before either callback."""
+    disposition = FailureDisposition.hard_solver
+    if (MATERIAL_DOMAIN_WARNING.search(stdout or "") or "out of temperature range" in (stdout or "")
+            or (directory / "material-domain-diagnostic.json").exists()):
+        disposition = FailureDisposition.material_domain
+        reason = "material_domain"
+    elif outcome.first_order_fallback:
+        reason = "first_order_fallback"
+    elif not outcome.converged or not outcome.rans_hold_certificate:
+        reason = "uncertified"
+    else:
+        try:
+            proof, reason = _prove(directory, outcome, stdout, coefficient)
+            if proof:
+                outcome.fast_rho_tail_hold_guard = proof
+                return
+        except _Unproven as exc:
+            reason = str(exc)
+            disposition = FailureDisposition.infrastructure
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
+            reason = "unreadable_evidence"
+            disposition = FailureDisposition.infrastructure
+    outcome.converged = False
+    outcome.rans_hold_certificate = None
+    outcome.fast_rho_tail_hold_guard = None
+    if outcome.failure_disposition == FailureDisposition.none:
+        outcome.failure_disposition = disposition
+    outcome.quality_warnings.append(f"FAST rho tail guard v1 rejected: {reason}")

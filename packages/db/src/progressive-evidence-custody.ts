@@ -17,7 +17,7 @@ import {
   ProgressiveRemoteEvidenceConflict,
   resolveProgressiveRemoteEvidence,
 } from "./progressive-remote-evidence";
-import { fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
+import { fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 
 export interface ProgressiveEvidenceCustodyReceipt {
   schemaVersion: 1;
@@ -168,14 +168,22 @@ export async function assertBoundReportedManifest(
   archiveId: string,
 ) {
   assertProgressiveReportedManifest(source, manifest);
-  const guard = source.point.fast_wake_hold_guard;
-  if (!guard) return;
+  const wake = Object.hasOwn(source.point, "fast_wake_hold_guard");
+  const rho = Object.hasOwn(source.point, "fast_rho_tail_hold_guard");
+  if (!wake && !rho) return;
+  const key = rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
+  const guard = source.point[key];
+  if (!guard || (wake && rho))
+    throw new ProgressiveRemoteEvidenceConflict("Missing or ambiguous FAST pilot hold guard");
+  const archived = rho ? fastRhoTailArchivedHoldSql : fastWakeArchivedHoldSql;
   const [verified] = await db.execute(sql`
     SELECT 1 FROM result_attempts raw WHERE raw.id=${attemptId}::uuid
-      AND raw.evidence_payload->'fast_wake_hold_guard'=${JSON.stringify(guard)}::jsonb
-      AND ${fastWakeArchivedHoldSql(sql`raw`, archiveId)}`);
+      AND raw.evidence_payload->${key}::text=${JSON.stringify(guard)}::jsonb
+      AND ${archived(sql`raw`, archiveId)}`);
   if (!verified)
-    throw new ProgressiveRemoteEvidenceConflict("FAST wake hold guard differs from the verified archive members");
+    throw new ProgressiveRemoteEvidenceConflict(
+      `FAST ${rho ? "rho tail" : "wake"} hold guard differs from the verified archive members`,
+    );
 }
 
 /** Existing immutable raw bindings only. This does not issue a source

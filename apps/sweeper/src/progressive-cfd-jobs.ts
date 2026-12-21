@@ -3,6 +3,7 @@ import { progressiveSolverIsTransient } from "@aerodb/core";
 import { eq, inArray, sql } from "drizzle-orm";
 import {
   airfoils,
+  assertRhoTailExecutionOwner,
   canonicalAnalysisJson,
   lockProgressiveCfdExecution,
   materializeProgressiveCfdExecution,
@@ -14,6 +15,9 @@ import {
 } from "@aerodb/db";
 import {
   FAST_WAKE_MESHER_V1,
+  FAST_RHO_TAIL_RECIPE,
+  isFastRhoTailRequestV1,
+  usesFastRhoTail,
   isFastWakeMesher,
   isFastWakeRequestV1,
   usesFastWake,
@@ -95,6 +99,7 @@ export async function composeProgressiveCfdJob(
     solverBudgetVersion?: number | null;
     localTimeStepVersion?: number | null;
     fastWakeVersion?: number | null;
+    fastRhoTailVersion?: number | null;
     remoteSolverId?: string;
   },
 ): Promise<{ jobId: string; request: PolarRequest; replayed: boolean }> {
@@ -115,7 +120,13 @@ export async function composeProgressiveCfdJob(
       input.fastWakeVersion !== 1 || input.meshRecoveryVersion !== 3 ||
       leases.length !== 1 || first.stage !== 2 || continuation))
     throw new FastWakeCapabilityUnavailable("FAST wake requires one eligible registered v1 executor");
-  function verifyWakeBinding(request: PolarRequest) {
+  const rho = first.recipe.recipe_id===FAST_RHO_TAIL_RECIPE;
+  if (rho && (!input.remoteSolverId || input.fastRhoTailVersion!==1 || input.meshRecoveryVersion!==3 ||
+      leases.length!==1 || first.stage!==2 || continuation || first.remainingActiveSeconds!==900 || wake))
+    throw new FastWakeCapabilityUnavailable("FAST rho tail requires one eligible registered v1 executor");
+  function verifyPilotBinding(request: PolarRequest) {
+    if (rho ? !isFastRhoTailRequestV1(request) : usesFastRhoTail(request))
+      throw new FastWakeCapabilityUnavailable("FAST rho tail request differs from the leased execution contract");
     if (wake ? !isFastWakeRequestV1(request) : usesFastWake(request))
       throw new FastWakeCapabilityUnavailable("FAST wake request differs from the leased execution contract");
   }
@@ -213,7 +224,10 @@ export async function composeProgressiveCfdJob(
         throw new Error(
           "Stored CFD job scope does not match the requested lease batch",
         );
-      verifyWakeBinding(payload.engineRequest);
+      verifyPilotBinding(payload.engineRequest);
+      await assertRhoTailExecutionOwner(connection, {
+        request: payload.engineRequest, scope: payload.progressive, remoteSolverId: input.remoteSolverId,
+      });
       await assertProgressiveCheckpointExecutionOwner(connection, {
         request: payload.engineRequest, scope: payload.progressive, remoteSolverId: input.remoteSolverId,
       });
@@ -254,6 +268,7 @@ export async function composeProgressiveCfdJob(
         })),
       },
       setup: execution.snapshot,
+      ...(rho ? { fastRhoTailVersion: 1 as const } : {}),
       aoaList: angles,
       wave: transient ? 2 : 1,
       uransFidelity: fidelity,
@@ -332,7 +347,7 @@ export async function composeProgressiveCfdJob(
     if (!admission?.enabled) throw new Error("CFD admission is paused");
     const jobId = randomUUID();
     request.execution_id = jobId;
-    verifyWakeBinding(request);
+    verifyPilotBinding(request);
     const progressive = validateProgressiveExecutionScope(request, {
       executionContract: "progressive-cfd-v1",
       executionId: jobId,
@@ -359,6 +374,9 @@ export async function composeProgressiveCfdJob(
             },
           }
         : {}),
+    });
+    await assertRhoTailExecutionOwner(connection, {
+      request, scope: progressive, remoteSolverId: input.remoteSolverId,
     });
     await assertProgressiveCheckpointExecutionOwner(connection, {
       request, scope: progressive, remoteSolverId: input.remoteSolverId,

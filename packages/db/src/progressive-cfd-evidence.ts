@@ -7,7 +7,8 @@ import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-exten
 import type { EngineExecutionStopProof, JobStatus, PolarRequest } from "../../engine-client/src/types";
 import type { ProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher, usesFastWake } from "../../engine-client/src/fast-wake";
-import { assertFastWakePoint } from "../../engine-client/src/fast-wake-hold";
+import { usesFastRhoTail } from "../../engine-client/src/fast-rho-tail";
+import { assertFastPilotPoint } from "../../engine-client/src/fast-wake-hold";
 import {
   resolveSolverCaseAllocations,
   solverBudgetCaseKey,
@@ -63,6 +64,7 @@ interface BoundUnit {
   requested_budget_seconds?: number;
   snapshot: {
     mesh?: { mesher?: string };
+    solver?: { fastRhoTailVersion?: number };
     flowState: { speedMps: number };
     referenceGeometry: { referenceLengthM: number };
     derived?: { mach?: number | null };
@@ -551,6 +553,9 @@ export async function assertProgressiveCfdEvidenceJob(
       engineJobId,
       { evidenceAoas: cases?.length ? cases.map((item) => item.alpha) : undefined },
     );
+    if (origin === "unsigned-local" && scope && (usesFastRhoTail(scope.issued.engineRequest) ||
+        scope.units.some(unit => unit.snapshot.solver?.fastRhoTailVersion !== undefined)))
+      throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence requires the signed worker report");
     if (origin === "unsigned-local" && scope && (usesFastWake(scope.issued.engineRequest) ||
         scope.units.some(unit => isFastWakeMesher(unit.snapshot.mesh?.mesher))))
       throw new ProgressiveRemoteEvidenceConflict("FAST wake evidence requires the signed worker report");
@@ -939,11 +944,20 @@ export async function recordProgressiveCfdEvidence(
       const payload = row.evidence_payload as Record<string, unknown> | null;
       const { engineRequest, progressive } = scope.issued;
       const mesher = unit.snapshot.mesh?.mesher;
-      if (usesFastWake(engineRequest) || isFastWakeMesher(mesher)) {
+      const tail = unit.snapshot.solver?.fastRhoTailVersion;
+      if (usesFastRhoTail(engineRequest) || tail !== undefined) {
+        if (!payload || tail !== 1 || engineRequest.solver?.fast_rho_tail_version !== 1 ||
+            mesher !== "blockmesh-cgrid" || payload.converged !== row.converged ||
+            (row.valid_for_polar && payload.converged !== true))
+          throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence differs from its immutable execution");
+        assertFastPilotPoint(engineRequest, progressive, payload, payload.mesh_recovery_version);
+      } else if (payload && Object.hasOwn(payload, "fast_rho_tail_hold_guard")) {
+        throw new ProgressiveRemoteEvidenceConflict("FAST rho tail hold guard outside its assigned recipe");
+      } else if (usesFastWake(engineRequest) || isFastWakeMesher(mesher)) {
         if (!payload || mesher !== FAST_WAKE_MESHER_V1 || engineRequest.mesh?.mesher !== mesher ||
             payload.converged !== row.converged || (row.valid_for_polar && payload.converged !== true))
           throw new ProgressiveRemoteEvidenceConflict("FAST wake evidence differs from its immutable execution");
-        assertFastWakePoint(engineRequest, progressive, payload, payload.mesh_recovery_version);
+        assertFastPilotPoint(engineRequest, progressive, payload, payload.mesh_recovery_version);
       } else if (payload && Object.hasOwn(payload, "fast_wake_hold_guard")) {
         throw new ProgressiveRemoteEvidenceConflict("FAST wake hold guard outside its assigned mesh");
       }

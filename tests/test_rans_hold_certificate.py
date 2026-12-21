@@ -280,6 +280,49 @@ def _wake_march(tmp_path, monkeypatch, *, events=None, continuations=0, fault=No
     return json.loads(published[0][1])
 
 
+def assert_signed_pilot_members(case, point, coefficient, *, rho):
+    """The signed report reads the stored JSON, including the worker status stamp."""
+    from airfoilfoam.capabilities import MESH_RECOVERY_VERSION
+    from airfoilfoam.config import Settings
+    from airfoilfoam.models import JobResult, JobState, JobStatus, Polar
+    from airfoilfoam.storage import JobStore
+
+    store = JobStore(Settings(data_dir=case.parent / "report"))
+    store.write_status(JobStatus(job_id="job", state=JobState.running, mesh_recovery_version=MESH_RECOVERY_VERSION))
+    speed = 90 if rho else 20
+    polar = Polar(chord=1, speed=speed, reynolds=speed / 1.5e-5, points=[point], attempts=[point])
+    store.write_result(JobResult(job_id="job", state=JobState.completed, polars=[polar]))
+    stored = json.loads((store.job_dir("job") / "result.json").read_bytes())
+    assert stored["mesh_recovery_version"] == 3
+    assert stored["polars"][0]["points"] == stored["polars"][0]["attempts"] == [point]
+    assert point["case_slug"] == case.name and point["method_key"] == "openfoam.rans"
+    assert point["fidelity"] == "rans" and point["failure_disposition"] == "none"
+    assert point["unsteady"] is False and point["first_order_fallback"] is False
+    assert point["iterations"] == point["rans_hold_certificate"]["end_iteration"]
+    proof = point["fast_rho_tail_hold_guard" if rho else "fast_wake_hold_guard"]
+    assert ("fast_wake_hold_guard" if rho else "fast_rho_tail_hold_guard") not in point
+
+    def member(name, kind):
+        path = f"a0/evidence/{name}"
+        entry, = [f for f in point["evidence_artifacts"] if f["path"] == path]
+        raw = (case / path).read_bytes()
+        assert entry["kind"] == kind and entry["role"] == ("evidence" if kind == "manifest" else kind)
+        assert 0 < len(raw) == entry["byte_size"]
+        assert hashlib.sha256(raw).hexdigest() == entry["sha256"]
+        return entry["sha256"]
+
+    member("evidence_manifest.json", "manifest")
+    assert member(f"openfoam/logs/{case.name}/log.a0", "log") == proof["log_sha256"]
+    assert member(f"openfoam/{coefficient.relative_to(case)}", "force_coefficients") == proof["coefficient_sha256"]
+    if rho:
+        assert 0 < point["solver_active_seconds"] < 900
+        assert point["solver_budget"] == dict(version=1, scope="physical_case_v1", limit_seconds=900, exhausted=False)
+        numerical = "openfoam/constant/numericalExecution.json"
+        member(numerical, "dictionary")
+        stamp = json.loads((case / "a0/evidence" / numerical).read_bytes())["fast_rho_tail"]
+        assert stamp["recipe_id"] == "openfoam-fast-rho-tail-v1" and stamp["maximum_iterations"] == 2300
+
+
 @pytest.mark.parametrize("continuations", [0, 1, 2])
 def test_fast_wake_march_binds_clean_exact_hold_and_excludes_earlier_bounds(tmp_path, monkeypatch, continuations):
     end = 460 if continuations == 2 else 260
@@ -289,6 +332,7 @@ def test_fast_wake_march_binds_clean_exact_hold_and_excludes_earlier_bounds(tmp_
     case = tmp_path / "steady"
     origin = end - 200 if continuations else 0
     coefficient = case / "postProcessing/forceCoeffs1" / str(origin) / "coefficient.dat"
+    assert_signed_pilot_members(case, point, coefficient, rho=False)
     assert point["fast_wake_hold_guard"] == {
         "version": 1, "start_iteration": end - 199, "end_iteration": end, "sample_count": 200,
         "k_bound_iterations": 0, "omega_bound_iterations": 0, "pressure_limited_iterations": 0,

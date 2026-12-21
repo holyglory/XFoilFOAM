@@ -294,6 +294,9 @@ export async function mirrorProgressiveRemoteJob(
     if (!revision) throw new Error("The mirrored execution setup is missing");
     const setup = revision.snapshot as unknown as SimulationSetupSnapshot;
     const pool = await requireExecutionPoolForSetup(connection, setup);
+    if (setup.solver.fastRhoTailVersion !== envelope.request.solver?.fast_rho_tail_version ||
+        (setup.solver.fastRhoTailVersion != null && setup.solver.nIterations !== 2300))
+      throw new Error("The mirrored FAST rho tail revision differs from the assignment");
     const family = setup.solver.flowSolverFamily;
     if (!family)
       throw new Error("The local setup has no solver family");

@@ -1399,3 +1399,132 @@ def test_covered_strip_api_preserves_case_state_without_requiring_full_coverage(
     assert response.json()["kept_case_state"] is True
     assert uncovered.read_bytes() == b"unarchived continuation state"
     assert (root / "meshes/c1/constant/polyMesh/points").read_bytes() == b"exact shared mesh"
+
+
+@pytest.fixture
+def rho_tail_request(fast_wake_request):
+    from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
+    from airfoilfoam.transport import PolynomialTransport
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/air-thermophysics-audit.json").read_text())
+    transport = PolynomialTransport.model_validate(fixture["transport"])
+    state = ThermodynamicState(temperature_k=288.15, pressure_pa=101325)
+    gas = GasThermodynamics(
+        gas_constant=fixture["gas_constant"], heat_capacity_model="nasa7", nasa7=fixture["calorics"],
+        transport_model="polynomial", polynomial_transport=transport, reference_temperature_k=288.15,
+        reference_dynamic_viscosity=transport.dynamic_viscosity(288.15), provenance="Isolated solver admission regression",
+    )
+    request = fast_wake_request
+    for slot in ("mesh", "urans_mesh", "urans_precalc_mesh"):
+        request[slot]["mesher"] = "blockmesh-cgrid"
+    request["solver"].update(fast_rho_tail_version=1, flow_solver_family="rhoSimpleFoam",
+                             turbulent_prandtl=0.85, n_iterations=2300)
+    request["resources"]["case_solver_budget_seconds"] = 900
+    request.update(speeds=[166], flow_state=state.model_dump(), fluid={
+        "gas": gas.model_dump(), "density": gas.density(state),
+        "kinematic_viscosity": gas.dynamic_viscosity(288.15) / gas.density(state),
+    })
+    return request
+
+
+@pytest.mark.parametrize("speed", [90, 166])
+def test_fast_rho_tail_pinned_gateway_worker_and_generator(
+    client, rho_tail_request, speed, tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from airfoilfoam import fast_rho_tail_admission as pilot, tasks, worker_control
+    from airfoilfoam.case.compressible import CompressibleCaseBuilder
+    from airfoilfoam.meshing.base import BoundaryPatch
+    from airfoilfoam.pipeline import _steady_rans_params
+
+    payload = rho_tail_request
+    payload["speeds"] = [speed]
+    request = PolarRequest.model_validate(payload)
+    foil = jobs.load_airfoil(request.airfoil.name, request.airfoil.coordinates, None, request.airfoil.format)
+    job = str(request.execution_id)
+    monkeypatch.setattr(pilot, "rho_tail_available", lambda: False)
+    assert client.post("/polars", json=payload).status_code == 422
+    with pytest.raises(ValueError, match="archived hold"):
+        jobs.execute_job(job, request)
+    assert not JobStore().exists(job)
+    # This fixture is independent of the separately versioned native parser.
+    monkeypatch.setattr(pilot, "rho_tail_available", lambda: True)
+    calls = []
+
+    def enqueue(**kwargs):
+        assert kwargs["task_id"] == job
+        assert PolarRequest.model_validate_json(kwargs["args"][1]) == request
+        calls.append("dispatch")
+        return SimpleNamespace(id=job)
+
+    monkeypatch.setattr(tasks.run_polar, "apply_async", enqueue)
+    def unavailable(*_):
+        raise RuntimeError("legacy worker")
+    monkeypatch.setattr(worker_control, "require_fast_rho_tail_workers", unavailable)
+    refused = client.post("/polars", json=payload)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "fast_rho_tail_version_mismatch"
+    assert not JobStore().exists(job)
+    monkeypatch.setattr(worker_control, "require_fast_rho_tail_workers", lambda *_: calls.append("verified"))
+    assert client.post("/polars", json=payload).status_code == 202
+    assert client.post("/polars", json=payload).status_code == 202
+    assert calls == ["verified", "dispatch"]
+    store = JobStore()
+    assert store.read_request(job) == request
+    from airfoilfoam.openfoam.runner import InfrastructureError
+    existing = store.job_dir(job) / "cases" / "prior"
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_bytes(b"retained")
+    monkeypatch.setattr(jobs, "get_runner", lambda *_: pytest.fail("unexpected CFD"))
+    with pytest.raises(InfrastructureError, match="fresh job"):
+        jobs.execute_job(job, request, store=store)
+    assert existing.read_bytes() == b"retained"
+    original = request.solver.model_copy(update={"fast_rho_tail_version": None, "n_iterations": 1500})
+    assert "fast_rho_tail_version" not in original.model_dump()
+    for params, cap in ((original, 1500), (request.solver, 2300)):
+        directory = tmp_path / str(cap)
+        CompressibleCaseBuilder(
+            airfoil=foil, patches=[BoundaryPatch("airfoil", "wall"), BoundaryPatch("inlet", "inlet"),
+                BoundaryPatch("outlet", "outlet"), BoundaryPatch("frontAndBack", "empty")],
+            mesh_params=request.mesh, spec=request.cases()[0], fluid=request.fluid,
+            roughness=request.roughness, solver=_steady_rans_params(params, 600), gas=request.fluid.gas,
+            state=request.flow_state, solver_family="rhoSimpleFoam", turbulent_prandtl=0.85,
+        ).write(directory)
+        control = " ".join((directory / "system/controlDict").read_text().split())
+        assert f"endTime {cap};" in control and f"writeInterval {cap};" in control
+        numerical = json.loads((directory / "constant/numericalExecution.json").read_text())
+        if cap == 2300:
+            assert numerical["fast_rho_tail"]["maximum_iterations"] == cap
+            assert numerical["fast_rho_tail"]["maximum_solver_seconds"] == 900
+        else:
+            assert "fast_rho_tail" not in numerical
+    for name in ("fvSolution", "fvSchemes"):
+        assert (tmp_path / "1500/system" / name).read_bytes() == (tmp_path / "2300/system" / name).read_bytes()
+    solution = " ".join((tmp_path / "2300/system/fvSolution").read_text().split())
+    assert "p 0.3;" in solution and "U 0.3;" in solution
+
+
+@pytest.mark.parametrize("changes", [
+    {"speeds": [91]}, {"speeds": [167]}, {"speeds": [170.3]}, {"speeds": [90, 166]},
+    {"aoa": {"angles": [-5, 0]}}, {"resources": {"case_solver_budget_seconds": 901}},
+    {"resources": {"solver_processes": 2}}, {"solver": {"fast_rho_tail_version": True}},
+    {"solver": {"fast_rho_tail_version": None}}, {"solver": {"fast_rho_tail_version": 2}},
+    {"solver": {"n_iterations": 2301}},
+    {"solver": {"n_iterations": 1500}}, {"solver": {"compressible_transonic": True}},
+    {"solver": {"compressible_density_subsonic": True}}, {"solver": {"momentum_scheme": "upwind"}},
+    {"solver": {"convergence_tolerance": 1e-3}}, {"solver": {"compressible_pressure_min_factor": 0.3}},
+    {"solver": {"compressible_pressure_solver": "PBiCGStab"}}, {"solver": {"compressible_energy_relaxation": 0.5}},
+    {"solver": {"force_transient": True}}, {"solver": {"transient_fallback": True}},
+    {"solver": {"flow_solver_family": "rhoPimpleFoam"}}, {"solver": {"flow_solver_family": "simpleFoam"}},
+    {"mesh": {"n_surface": 83}}, {"expected_execution_pool": "other"},
+])
+def test_fast_rho_tail_refuses_drift(client, rho_tail_request, changes, monkeypatch):
+    from airfoilfoam import fast_rho_tail_admission as pilot, tasks
+    monkeypatch.setattr(pilot, "rho_tail_available", lambda: True)
+    monkeypatch.setattr(tasks.run_polar, "apply_async", lambda **_: pytest.fail("unexpected enqueue"))
+    for key, value in changes.items():
+        if isinstance(value, dict):
+            rho_tail_request[key].update(value)
+        else:
+            rho_tail_request[key] = value
+    assert client.post("/polars", json=rho_tail_request).status_code in (409, 422)
+    assert not JobStore().exists(rho_tail_request["execution_id"])

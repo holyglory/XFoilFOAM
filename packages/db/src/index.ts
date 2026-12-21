@@ -28,6 +28,8 @@ export * from "./progressive-cfd-settlement";
 export * from "./progressive-cfd-numerical-recovery";
 export * from "./progressive-cfd-stages";
 export * from "./progressive-fast-pass-policy";
+export { previewFastRhoTailPolicy, activateFastRhoTailPolicy, disableFastRhoTailPolicy, type FastRhoTailScope } from "./progressive-fast-rho-tail-policy";
+export { assertRhoTailExecutionOwner } from "./progressive-fast-rho-tail";
 export { previewFastWakePolicy, activateFastWakePolicy, disableFastWakePolicy, type FastWakePolicyScope } from "./progressive-fast-wake-policy";
 export * from "./progressive-cfd-recovery";
 export * from "./progressive-fast-no-start-gap-recovery";

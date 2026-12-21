@@ -17,10 +17,14 @@ export function isFastWakeEngine(engine: unknown): boolean {
 
 /** A gateway-wide version cannot authorize a different adapter or route. */
 export function fastWakeGatewayReady(health: EngineHealth, inventory: EngineCapabilities): boolean {
+  return health.fast_wake_version === 1 && inventory.fast_wake_version === 1 &&
+    fastPilotRouteReady(health, inventory);
+}
+
+export function fastPilotRouteReady(health: EngineHealth, inventory: EngineCapabilities): boolean {
   if (
     health.status !== "ok" || health.mesh_recovery_version !== 3 ||
     health.solver_budget_version !== 2 || inventory.solver_budget_version !== 2 ||
-    health.fast_wake_version !== 1 || inventory.fast_wake_version !== 1 ||
     !isFastWakeEngine(health.default_engine) || !isFastWakeEngine(inventory.default_engine) ||
     !health.supported_engines?.some(isFastWakeEngine) ||
     !inventory.supported_engines?.some(isFastWakeEngine)

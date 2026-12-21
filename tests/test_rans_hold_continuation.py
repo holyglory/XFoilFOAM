@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 import os
 import re
@@ -7,7 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from airfoilfoam.models import SolverParams
+from airfoilfoam import pipeline
+from airfoilfoam.jobs import _outcome_to_point
+from airfoilfoam.models import FastRhoTailHoldGuard, FluidProperties, MeshParams, RoughnessParams, SolverParams
 from airfoilfoam.openfoam.budget import BudgetedRunner
 from airfoilfoam.openfoam.dialects import OPENCFD_2606, find_force_coefficient_files
 from airfoilfoam.openfoam.rans_hold import HOLD_MARKER, atomic_dictionary, complete_rans_hold, hold_dictionaries
@@ -331,3 +335,210 @@ def test_warm_start_requires_held_rans_and_does_not_relabel_provisional_points(t
     outcome.method_key = "openfoam.rans"
     outcome.error = "invalid source"
     assert not _steady_seed_accepted(outcome)
+
+
+class RhoTailRunner:
+    """Only substitute native applications. Keep the budget, holds and archive real."""
+
+    flow_dialect = replace(OPENCFD_2606, steady_solver_command="rhoSimpleFoam")
+    settings = None
+    external_paths_visible = True
+
+    def __init__(self, initial, events, fault):
+        self.initial, self.events, self.fault = initial, events, fault
+        self.invocations = []
+
+    def run(self, directory, command, **kwargs):
+        assert "yPlus" in command
+        time = self.invocations[-1][1]
+        path = directory / "postProcessing/yPlus/0/yPlus.dat"
+        path.parent.mkdir(parents=True)
+        patch = "other" if self.fault == "wrong_patch" else "airfoil"
+        path.write_text(f"{time} {patch} 1 4 2\n")
+        return RunResult(command, int(self.fault == "y_plus_exit"), "")
+
+    def solver(self, directory, app, n_proc, timeout, restart=False, monitor=None):
+        assert app == "rhoSimpleFoam" and n_proc == 1 and 0 < timeout <= 900
+        origin = self.initial if restart else 0
+        end = origin + 200 if restart else self.initial
+        if restart:
+            assert f"endTime {end};" in (directory / "system/controlDict").read_text()
+            assert "residualControl {}" in (directory / "system/fvSolution").read_text()
+        self.invocations.append((origin, end))
+        target = directory / str(end)
+        target.mkdir()
+        (target / "U").write_text("retained velocity")
+        pressure = -10 if self.fault == "negative_pressure" else 101300
+        (target / "p").write_text(f"dimensions [1 -1 -2 0 0 0 0];\ninternalField nonuniform List<scalar> 2 (101325 {pressure});")
+        (target / "T").write_text("dimensions [0 0 0 1 0 0 0];\ninternalField uniform 290;")
+        path = directory / f"postProcessing/forceCoeffs1/{origin}/coefficient.dat"
+        path.parent.mkdir(parents=True)
+        rows = ["# Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw Cs Cs(f) Cs(r)"]
+        log = ["Exec   : rhoSimpleFoam\n    thermo janaf;\n    equationOfState perfectGas;\n"
+               "    energy sensibleInternalEnergy;\npressureControl\n    pMax 202650\n    pMin 10132.5\n"
+               "Selecting RAS turbulence model kOmegaSST\nStarting time loop\n"]
+        for i in range(origin+1, end+1):
+            cm = -0.03 if restart or self.initial == 260 else -0.03 + 0.01 * math.sin(i)
+            rows.append(f"{i} 0.02 0 0 0.5 0 0 {cm} 0 0 0 0 0")
+            log.append(f"\nTime = {i}\n\n")
+            for name in ("Ux", "Uy", "e", "p", "p", "omega", "k"):
+                if name == "omega":
+                    log.append("time step continuity errors : sum local = 1e-06, global = -3e-08, cumulative = 1e-06\n")
+                    log.append(self.events.get(i, ""))
+                solver = "GAMG" if name == "p" else "DILUPBiCGStab"
+                log.append(f"{solver}:  Solving for {name}, Initial residual = 1e-06, Final residual = 1e-08, No Iterations 1\n")
+            log.append("ExecutionTime = 6.63 s  ClockTime = 6 s\n")
+        if not restart and self.fault != "no_native":
+            log.append(f"\nSIMPLE solution converged in {end} iterations\n")
+        log.append("\nEnd\n\n")
+        path.write_text("\n".join(rows) + "\n")
+        text = "".join(log)
+        if self.fault == "missing_energy":
+            text = text.replace("Solving for e,", "Solving for h,")
+        if self.fault == "gap":
+            text = text.replace("Time = 43\n", "Time = 44\n")
+        if self.fault == "truncated":
+            text = text.removesuffix("End\n\n")
+        return RunResult(app, 0, text)
+
+
+def _rho_tail(tmp_path, monkeypatch, *, initial=60, events=None, fault=None, version=1):
+    inner = RhoTailRunner(initial, events or {}, fault)
+    runner = BudgetedRunner(inner, 900)
+    published = []
+
+    def cold(directory, _mesh, _airfoil, _patches, _resolved, spec, _fluid, _roughness,
+             _params, runner, timeout, outcome, **kwargs):
+        (directory / "system").mkdir()
+        (directory / "system/controlDict").write_text(CONTROL.replace("endTime 500;", "endTime 2300;"))
+        # Exercise the real generator stamp in the same archive as the hold.
+        from airfoilfoam.case.compressible import CompressibleCaseBuilder
+        (directory / "constant").mkdir(exist_ok=True)
+        CompressibleCaseBuilder._write_numerical_execution(SimpleNamespace(
+            solver=_params, solver_family="rhoSimpleFoam", local_steady=False, _p=directory.joinpath,
+        ))
+        (directory / "system/fvSolution").write_text(SOLUTION)
+        attempt = "attempt-" + "0" * 32
+        source = directory / "pressure_initialization" / attempt
+        source.mkdir(parents=True)
+        applied = fault != "startup_fallback"
+        receipt = {"version": 3, "kind": "velocity-only-potential-initialization", "attempt_directory": attempt,
+                   "startup_mode": "potential", "aerodynamic_evidence": False, "applied": applied, "returncode": 0,
+                   "maximum_proposed_velocity": 300 if applied else 620, "maximum_adiabatic_velocity": 600,
+                   "error": None, "fallback_reason": None if applied else "exceeds_available_stagnation_enthalpy"}
+        for name, key in (("U.applied", "velocity_sha256"), ("U.potential", "proposed_velocity_sha256")):
+            (source / name).write_bytes(b"velocity")
+            receipt[key] = hashlib.sha256(b"velocity").hexdigest()
+        for root in (directory, source):
+            (root / "pressure-initialization.json").write_text(json.dumps(receipt))
+        outcome.first_order_fallback = fault == "upwind"
+        return runner.solver(directory, "rhoSimpleFoam", 1, timeout)
+
+    monkeypatch.setattr(pipeline, "_solve_cold_marched", cold)
+    if fault in {"swap_log", "bad_request", "wrong_hash", "wrong_mean", "swap_force"}:
+        archive = pipeline._archive_case_evidence
+
+        def altered(directory, post, outcome, **kwargs):
+            archive(directory, post, outcome, **kwargs)
+            if fault == "swap_log":
+                next(directory.glob("log.ransHold.*")).write_text("truncated")
+            elif fault == "bad_request":
+                next(directory.glob("system/ransHold/*/request.json")).write_text("{}")
+            elif fault == "swap_force":
+                find_force_coefficient_files(directory)[-1].write_text("changed")
+            elif fault == "wrong_mean":
+                outcome.cl += 0.1
+            else:
+                next(a for a in outcome.evidence_artifacts if a.path.endswith("/log.a0")).sha256 = "f"*64
+
+        monkeypatch.setattr(pipeline, "_archive_case_evidence", altered)
+    params = SolverParams(flow_solver_family="rhoSimpleFoam", n_iterations=2300, convergence_tolerance=1e-4,
+                          transient_fallback=False, rans_failure_policy="continue", write_images=[], warm_start=True)
+    if version is not None:
+        params = params.model_copy(update={"fast_rho_tail_version": version})
+    result = pipeline.solve_polar_marched(
+        tmp_path / "steady", tmp_path / "mesh", SimpleNamespace(name="rho hold", contour=[]),
+        1.0, 90.0, FluidProperties(density=1.225, kinematic_viscosity=1.5e-5), RoughnessParams(), MeshParams(),
+        params, SimpleNamespace(patches=lambda _: []), runner, [3.0], n_cells=2, render_images=False,
+        outcome_progress=lambda item, final: published.append(
+            json.loads(_outcome_to_point("job", item.slug, item.outcome).model_dump_json())
+        ),
+    )
+    assert len(result.attempts) == 1 and not result.promoted_to_urans and published
+    point = published[-1]
+    assert all(value == point for value in published)
+    assert point["solver_budget"]["limit_seconds"] == 900
+    assert "fast_wake_hold_guard" not in point
+    assert _steady_seed_accepted(result.attempts[0].outcome) == point["converged"]
+    return point, inner.invocations
+
+
+@pytest.mark.parametrize("initial", [260, 2100])
+def test_rho_tail_guard_binds_exact_native_and_continued_holds(tmp_path, monkeypatch, initial):
+    end = 260 if initial == 260 else 2300
+    point, calls = _rho_tail(tmp_path, monkeypatch, initial=initial, events={end-200: "bounding k, min: -1\n"})
+    assert point["converged"] and point["rans_hold_certificate"]["certified"], (
+        point["error"], point["quality_warnings"])
+    assert calls == ([(0, 260)] if initial == 260 else [(0, 2100), (2100, 2300)])
+    case = tmp_path / "steady"
+    from test_rans_hold_certificate import assert_signed_pilot_members
+    assert_signed_pilot_members(case, point, find_force_coefficient_files(case)[-1], rho=True)
+    proof = point["fast_rho_tail_hold_guard"]
+    assert proof == {
+        "version": 1, "start_iteration": end-199, "end_iteration": end, "sample_count": 200,
+        "k_bound_iterations": 0, "omega_bound_iterations": 0, "pressure_limited_iterations": 0,
+        "log_sha256": hashlib.sha256((case / "log.a0").read_bytes()).hexdigest(),
+        "coefficient_sha256": hashlib.sha256(find_force_coefficient_files(case)[-1].read_bytes()).hexdigest(),
+    }
+    for bad in ({"version": True}, {"pressure_limited_iterations": 1}, {"start_iteration": end-200},
+                {"start_iteration": 2102, "end_iteration": 2301}, {"log_sha256": "bad"}, {"extra": 0}):
+        with pytest.raises(ValueError):
+            FastRhoTailHoldGuard.model_validate({**proof, **bad})
+
+
+@pytest.mark.parametrize("iteration,line,reason", [
+    (1, "pressureControl: p min -2431.8135", "pressure_limited"),
+    (60, "pressureControl: p max 224583.15", "pressure_limited"),
+    (260, "pressureControl: p max 212333", "pressure_limited"),
+    (61, "bounding k, min: -0.02 max: 42 average: 1", "limited k=1 omega=0"),
+    (260, "bounding omega, min: -0.01", "limited k=0 omega=1"),
+])
+def test_rho_tail_refuses_entire_pressure_history_and_final_turbulence(tmp_path, monkeypatch, iteration, line, reason):
+    point, _ = _rho_tail(tmp_path, monkeypatch, events={iteration: line + "\n"})
+    assert not point["converged"] and point["rans_hold_certificate"] is None
+    assert "fast_rho_tail_hold_guard" not in point and point["failure_disposition"] == "hard_solver"
+    assert reason in " ".join(point["quality_warnings"])
+    assert any(a["path"].endswith("/log.a0") for a in point["evidence_artifacts"])
+
+
+@pytest.mark.parametrize("fault", [
+    "no_native", "gap", "truncated", "missing_energy", "negative_pressure", "wrong_patch", "y_plus_exit",
+    "startup_fallback", "upwind", "swap_log", "bad_request", "wrong_hash", "wrong_mean", "swap_force",
+])
+def test_rho_tail_refuses_unproven_or_fallback_evidence(tmp_path, monkeypatch, fault):
+    point, _ = _rho_tail(tmp_path, monkeypatch, fault=fault, initial=260 if fault == "no_native" else 60)
+    assert not point["converged"] and point["rans_hold_certificate"] is None
+    assert "fast_rho_tail_hold_guard" not in point
+    expected = "hard_solver" if fault in {"startup_fallback", "upwind"} else "infrastructure"
+    assert point["failure_disposition"] == expected
+    if fault != "y_plus_exit":
+        assert "FAST rho tail guard v1 rejected" in " ".join(point["quality_warnings"])
+
+
+def test_rho_tail_preserves_native_material_domain_failure(tmp_path, monkeypatch):
+    point, _ = _rho_tail(tmp_path, monkeypatch, events={
+        3: "attempt to use janafThermo<EquationOfState> out of temperature range 200 -> 6000; T = 190\n",
+    })
+    assert not point["converged"] and point["failure_disposition"] == "material_domain"
+    assert point["rans_hold_certificate"] is None and "fast_rho_tail_hold_guard" not in point
+    assert (tmp_path / "steady/material-domain-diagnostic.json").is_file()
+
+
+@pytest.mark.parametrize("version", [None, True, 2])
+def test_rho_tail_is_explicit_and_versioned(tmp_path, monkeypatch, version):
+    point, _ = _rho_tail(tmp_path, monkeypatch, version=version, events={1: "pressureControl: p min -1\n"})
+    assert "fast_rho_tail_hold_guard" not in point
+    if version is None:
+        assert point["converged"] and point["rans_hold_certificate"]["certified"]
+    else:
+        assert not point["converged"] and point["failure_disposition"] == "infrastructure"
