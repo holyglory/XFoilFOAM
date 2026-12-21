@@ -78,6 +78,25 @@ interface FailedRenderHead {
 
 export type FailedReceiptKind = "rejected-render-receipts" | "failed-continuation-receipts";
 
+// A signed running observation may omit the result between cumulative
+// snapshots. It cannot change execution identity, advance the completed
+// count, replace a snapshot or stand in for the final stopped report.
+export function isIntermediateRenderHeartbeat(
+  report: ProgressiveRemoteReport,
+  previous: ProgressiveRemoteReport | null,
+  points: number,
+  terminalSequence: number,
+) {
+  return previous !== null && previous.sequence + 1 === report.sequence && report.sequence < terminalSequence &&
+    previous.status.state === "running" && previous.stopProof === null &&
+    report.result === null && report.stopProof === null && report.status.state === "running" &&
+    points > 0 && report.status.completed_cases === points && previous.status.completed_cases === points &&
+    report.status.total_cases === previous.status.total_cases &&
+    (report.status.started_at ?? null) === (previous.status.started_at ?? null) &&
+    (report.status.task_id ?? null) === (previous.status.task_id ?? null) &&
+    analysisContentHash(report.status.engine ?? null) === analysisContentHash(previous.status.engine ?? null);
+}
+
 /** Identity of the reviewed one-angle startup failure, not checkpoint usability
  * or proof that the requested transient ran. The predecessor may be remote. */
 export function progressiveFailedContinuationCase(envelope: ProgressiveRemoteExecutionEnvelope): string | undefined {
@@ -525,7 +544,7 @@ async function readProgressiveFailedReceiptSetSignature(
       const sources = new Map<string, { source: Source; report: ProgressiveRemoteReport;
         contextSignature: string; render: boolean; failureKind: ReturnType<typeof progressiveReportedDiagnosticFailureKind> }>();
       const angles = new Map<number, string>();
-      let previousReport: ProgressiveRemoteReport | undefined;
+      let previousReport: ProgressiveRemoteReport | null = null;
       let finalSources: Source[] = [];
       for (const header of state.headers.slice(firstSource)) {
         signal.throwIfAborted();
@@ -537,7 +556,6 @@ async function readProgressiveFailedReceiptSetSignature(
         const validated = await validateStoredProgressiveReport(original, envelope);
         const report = validated.report;
         if (previousReport) validateProgressiveRemoteReportOrder(report, previousReport);
-        previousReport = report;
         const inventory = progressiveRemoteReportInventory(report);
         requireProof(validated.contentSignature === header.content_signature && report.sequence === sequence &&
           inventory.inventorySignature === header.inventory_signature &&
@@ -545,8 +563,16 @@ async function readProgressiveFailedReceiptSetSignature(
         "Rejected render original differs from its sealed inventory");
         // Keep the reader's original object so its cold-member pin is retained.
         const reportSources = report.result ? progressiveReportedPointSources(report.result) : [];
-        requireProof([...sources.keys()].every(signature => reportSources.some(source => source.contentSignature === signature)),
-          "Rejected render report dropped an earlier immutable source");
+        if (sources.size && report.result === null) {
+          requireProof(kind === "rejected-render-receipts" && header.progress_signature === header.content_signature &&
+            header.result_payload_hash == null && Number(header.source_count) === 0 && !reportSources.length &&
+            isIntermediateRenderHeartbeat(report, previousReport, sources.size, head.sequence),
+          "Rejected render heartbeat lacks its exact running observation");
+        } else {
+          requireProof([...sources.keys()].every(signature => reportSources.some(source => source.contentSignature === signature)),
+            "Rejected render report dropped an earlier immutable source");
+        }
+        previousReport = report;
         reports.set(sequence, { report: original, sources: reportSources, signature: validated.contentSignature });
         if (sequence === head.sequence) {
           requireProof(isFinalProgressiveRemoteReport(report) && report.status.state === "failed" && report.result?.state === "failed",

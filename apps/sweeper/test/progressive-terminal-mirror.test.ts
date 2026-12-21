@@ -2825,6 +2825,7 @@ async function failedRenderAssignmentResponse(response: Response) {
 
 type FailedRenderShape = {
   mixed: boolean;
+  releasedRender?: "heartbeat" | "advanced" | "changed-point";
   ordinaryReceipt?: boolean;
   cold?: boolean;
   reports?: number;
@@ -2900,12 +2901,14 @@ async function withFailedRenderMirror(
     FROM airfoils airfoil CROSS JOIN calculation_epochs epoch WHERE epoch.current LIMIT 1`);
   if (!physical) throw new Error("Rejected-render integration requires the seeded real catalog and epoch");
   const first = shape.first ?? (continuation ? 1 : shape.mixed ? 18 : 4);
-  const rawAngles = shape.diagnosticOnly ? [] : continuation ? [-5] : shape.mixed ? [0, 1, 2] : [-5, 7];
-  const rawStarts = shape.diagnosticOnly ? [] : continuation ? [first] : shape.mixed ? [first, first + 17, first + 34] : [first, first + 4];
-  const diagnosticAngles = shape.mixed ? [-1, -2, -3, -4, -5, ...(shape.extraPosition ? [-6] : [])] : [];
+  const rawAngles = shape.releasedRender ? [5] : shape.diagnosticOnly ? [] : continuation ? [-5] : shape.mixed ? [0, 1, 2] : [-5, 7];
+  const rawStarts = shape.releasedRender ? [shape.releasedRender === "changed-point" ? 5 : 4] :
+    shape.diagnosticOnly ? [] : continuation ? [first] : shape.mixed ? [first, first + 17, first + 34] : [first, first + 4];
+  const diagnosticAngles = shape.releasedRender ? [-2] : shape.mixed ? [-1, -2, -3, -4, -5, ...(shape.extraPosition ? [-6] : [])] : [];
   const angles = [...rawAngles, ...diagnosticAngles];
-  const starts = [...rawStarts, ...diagnosticAngles.map((_, index) => (rawStarts.at(-1) ?? first - 1) + index + 1)];
-  const count = shape.reports ?? (continuation ? 1 : shape.mixed ? 70 : 9);
+  const starts = [...rawStarts, ...diagnosticAngles.map((_, index) =>
+    shape.releasedRender ? 2 : (rawStarts.at(-1) ?? first - 1) + index + 1)];
+  const count = shape.releasedRender ? rawStarts[0]! : shape.reports ?? (continuation ? 1 : shape.mixed ? 70 : 9);
   const targetId = analysisContentHash({ executionId, physical: physical.id });
   const recipeId = analysisContentHash({ revision: hubSetup.revisionId, recipe: {} });
   const units = angles.map(alpha => ({ alpha, unitId: randomUUID(), token: randomUUID(), activeBudgetSeconds: budget }));
@@ -2949,7 +2952,7 @@ async function withFailedRenderMirror(
     for (const [index, alpha] of angles.entries())
       await connection.execute(sql`INSERT INTO sync_sweep_promise_points(promise_id,airfoil_id,simulation_preset_revision_id,aoa_deg,status)
         VALUES(${promiseId}::uuid,${physical.id}::uuid,${setup.revisionId}::uuid,${alpha},
-          ${remote ? continuation ? "active" : index < rawAngles.length ? "fulfilled" : "active" : shape.ordinaryReceipt ? "active" : "cancelled"}::sync_promise_status)`);
+          ${remote ? continuation || shape.releasedRender ? "active" : index < rawAngles.length ? "fulfilled" : "active" : shape.ordinaryReceipt ? "active" : "cancelled"}::sync_promise_status)`);
   }
   // Genuine settled campaign ownership on the independent hub. Diagnostic
   // positions have metadata receipts and no invented result-attempt rows.
@@ -2987,6 +2990,23 @@ async function withFailedRenderMirror(
   await hub.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
     VALUES(${executionId}::uuid,${promiseId}::uuid,${solverId}::uuid,1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
   const runtime = { ...OPENCFD_2606_ENGINE, build_id: "rejected-render-fixture", application_source_sha256: analysisContentHash({ executionId }) };
+  // The canonical cells still belong to an independently sealed failed run.
+  // This later execution only owns its two quarantined history entries.
+  const otherId = randomUUID();
+  if (shape.releasedRender) {
+    const previousUnits = units.map(unit => ({ ...unit, token: randomUUID() }));
+    const previous = sealProgressiveRemoteExecution({ solverId, promiseId: randomUUID(),
+      scope: { ...envelope.scope, executionId: otherId, units: previousUnits, tokens: previousUnits.map(unit => unit.token) },
+      request: { ...envelope.request, execution_id: otherId } });
+    await db.insert(simJobs).values({ id: otherId, engineJobId: otherId, airfoilId: String(physical.id),
+      bcIds: [workerSetup.bcId], simulationPresetRevisionId: workerSetup.revisionId, referenceChordM: chord,
+      status: "cancelled", engineState: "failed", totalCases: angles.length, completedCases: angles.length, ingestedAt: new Date(),
+      requestPayload: { remoteSolver: true, syncPromiseId: previous.promiseId, upstreamBaseUrl: base,
+        remoteProgressiveExecution: previous, engineRequest: previous.request } });
+    await db.execute(sql`INSERT INTO progressive_worker_submission_intents(sim_job_id,token,assignment_signature,"authorization")
+      VALUES(${otherId}::uuid,gen_random_uuid(),${previous.contentSignature},jsonb_build_object('kind','authorized',
+        'executionId',${otherId}::text,'contentSignature',${previous.contentSignature}::text))`);
+  }
   const points: PolarPoint[] = angles.map((alpha, index) => continuation ? ({
     aoa_deg: alpha, case_slug: `${continuation}_am5`, fidelity: "rans" as const, method_key: "openfoam.urans",
     unsteady: false, converged: false, first_order_fallback: false, images: {}, mean_images: {}, video: {},
@@ -3001,6 +3021,7 @@ async function withFailedRenderMirror(
   }) : ({
     aoa_deg: alpha, case_slug: `rejected-render-${index}`, fidelity: "rans" as const, unsteady: false,
     converged: false, first_order_fallback: false, images: {}, solver_active_seconds: 48, engine: runtime,
+    ...(shape.releasedRender ? { method_key: "openfoam.rans", quality_warnings: ["source warning", "second warning"] } : {}),
     ...(index < rawAngles.length ? {
       cl: 0.3 + index / 10, cd: 0.03 + index / 100, cm: -0.02, failure_disposition: "infrastructure" as const,
       error: "ValueError: z array must not contain non-finite values within the triangulation",
@@ -3019,11 +3040,13 @@ async function withFailedRenderMirror(
   const reports: ReturnType<typeof validateProgressiveRemoteReport>[] = [];
   for (let sequence = 1; sequence <= count; sequence++) {
     const final = sequence === count;
-    const visible = points.filter((_, index) => starts[index]! <= sequence);
+    const heartbeat = shape.releasedRender && sequence === 3;
+    const visible = heartbeat ? [] : points.filter((_, index) => starts[index]! <= sequence);
     const sealed = validateProgressiveRemoteReport({ version: 1, solverId, promiseId, executionId,
       assignmentSignature: envelope.contentSignature, sequence,
       status: { job_id: executionId, state: final ? "failed" : "running", engine: runtime,
-        total_cases: angles.length, completed_cases: visible.length, ...shape.continuationStatus },
+        total_cases: angles.length, completed_cases: heartbeat ? (shape.releasedRender === "advanced" ? 2 : 1) : visible.length,
+        ...shape.continuationStatus },
       result: visible.length ? { job_id: executionId, state: final ? "failed" : "running", engine: runtime,
         execution_pool: envelope.request.expected_execution_pool, mesh_recovery_version: continuation ? 3 : 1,
         polars: [{ chord, speed, reynolds: 1_234_567, mach: 0.06, points: [], attempts: visible }] } : null,
@@ -3035,8 +3058,15 @@ async function withFailedRenderMirror(
   // every individual fixture row in each of the seven report histories.
   await hub.transaction(async transaction => {
     const connection = transaction as unknown as DB;
-    for (const sealed of reports) {
-      const sequence = sealed.report.sequence;
+    for (const original of reports) {
+      const sequence = original.report.sequence;
+      // Independently signed hub history with the same final head but a
+      // different earlier point must not acquire a joint receipt.
+      const sealed = shape.releasedRender === "changed-point" && sequence === 4
+        ? validateProgressiveRemoteReport({ ...original.report, result: { ...original.report.result!,
+          polars: original.report.result!.polars.map(polar => ({ ...polar,
+            attempts: polar.attempts!.map(point => ({ ...point, quality_warnings: ["changed"] })) })) } }, envelope)
+        : original;
       await connection.execute(sql`INSERT INTO progressive_remote_reports(sim_job_id,sequence,content_signature,report)
         VALUES(${executionId}::uuid,${sequence},${sealed.contentSignature},${JSON.stringify(sealed.report)}::jsonb)`);
       await indexProgressiveRemoteReport(connection, { report: sealed.report, reportContentSignature: sealed.contentSignature });
@@ -3065,9 +3095,13 @@ async function withFailedRenderMirror(
     const projection = progressiveRemotePointProjection({ ...source, report: original.report, envelope });
     const id = randomUUID(), result = randomUUID();
     const identity = { airfoilId: String(physical.id), bcId: setup.bcId, simulationPresetRevisionId: setup.revisionId, simJobId: executionId };
+    const released = shape.releasedRender && connection === db;
     await connection.insert(results).values({ ...projection, ...identity, id: result, reynolds: Math.round(projection.reynolds),
+      ...(released ? { simJobId: otherId, engineJobId: otherId } : {}),
       ...(continuation && connection === hub && !shape.ordinaryReceipt ? { status: "pending" as const } : {}) });
-    await connection.insert(resultAttempts).values({ ...projection, ...identity, id, resultId: result, validForPolar: false });
+    await connection.insert(resultAttempts).values({ ...projection, ...identity, id, resultId: result, validForPolar: false,
+      ...(released ? { qualityWarnings: [...projection.qualityWarnings!,
+        "released-cell failure quarantined: cell was failed under another job at ingest; canonical row not changed"] } : {}) });
     await connection.execute(sql`INSERT INTO result_classifications(result_id,result_attempt_id,airfoil_id,
         simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
       VALUES(${result}::uuid,${id}::uuid,${identity.airfoilId}::uuid,${setup.revisionId}::uuid,${angles[index]!},
@@ -3876,7 +3910,58 @@ async function verifyFailedRenderJourney(fixture: FailedRenderFixture, mixed: bo
 /** Ordinary attempt receipts retain a different proof from storage-only
  * receipts. Model the measured cross-host topology: progressive ownership and
  * evidence live only on the hub; the worker owns its distinct result identity. */
-async function verifyOrdinaryFailedReceiptJourney(fixture: FailedRenderFixture, full: boolean, cold: boolean) {
+async function verifyReleasedRenderJourney(fixture: FailedRenderFixture) {
+  const { db, envelope, attempts, fork, snapshot, fetcher } = fixture;
+  const { promiseId, scope: { executionId } } = envelope;
+  const raw = attempts.find(attempt => attempt.raw)!;
+  const before = await snapshot();
+  const run = (connection: DB, transport: typeof fetch, preview = false) =>
+    reconcileTerminalProgressiveMirror(connection, { promiseId, failedRenderReceipts: true, preview, fetcher: transport });
+  const noFetch = vi.fn(async () => { throw new Error("Unproved local render should refuse before the hub read"); });
+  expect((await reconcileTerminalProgressiveMirror(db, { promiseId, preview: true, fetcher: noFetch })).outcome).toBe("unsettled");
+  expect(await run(db, fetcher, true)).toMatchObject({ outcome: "eligible", sequence: 4, reports: 4,
+    diagnosticReceipts: 1, failedRenderReceipts: 1 });
+  const ownerState = (connection: DB) => connection.execute(sql`SELECT to_jsonb(cell) AS cell,to_jsonb(other) AS owner
+    FROM results cell JOIN sim_jobs other ON other.id=cell.sim_job_id WHERE cell.id=${raw.result}::uuid`);
+  const owner = await ownerState(db);
+  expect(owner[0].cell).toMatchObject({ status: "failed", current_result_attempt_id: null });
+  const ownerId = (owner[0].owner as { id: string }).id;
+  expect(ownerId).not.toBe(executionId);
+  for (const change of [
+    sql`UPDATE results SET sim_job_id=${executionId}::uuid,engine_job_id=${executionId} WHERE id=${raw.result}::uuid`,
+    sql`UPDATE results SET status='pending' WHERE id=${raw.result}::uuid`,
+    sql`UPDATE results SET current_result_attempt_id=${raw.id}::uuid WHERE id=${raw.result}::uuid`,
+    sql`UPDATE sim_jobs SET engine_state='completed' WHERE id=${ownerId}::uuid`,
+    sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{remoteProgressiveExecution,scope,units,0,token}',
+      to_jsonb(${randomUUID()}::text)) WHERE id=${ownerId}::uuid`,
+    sql`UPDATE result_attempts SET quality_warnings[1]='changed prefix' WHERE id=${raw.id}::uuid`,
+    sql`UPDATE result_attempts SET quality_warnings[3]='released-cell failure quarantined: wrong suffix' WHERE id=${raw.id}::uuid`,
+    sql`UPDATE result_attempts SET quality_warnings=array_append(quality_warnings,'extra') WHERE id=${raw.id}::uuid`,
+    sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,'{quality_warnings,0}','"changed"') WHERE id=${raw.id}::uuid`,
+    sql`UPDATE result_attempts SET cd=cd+0.001 WHERE id=${raw.id}::uuid`,
+    sql`INSERT INTO progressive_worker_evidence_receipts(sim_job_id,sequence,content_signature)
+      SELECT sim_job_id,sequence,content_signature FROM progressive_worker_reports WHERE sim_job_id=${executionId}::uuid AND sequence=3`,
+  ]) await fork(async connection => {
+    await connection.execute(change);
+    const changed = await snapshot(connection);
+    expect((await run(connection, noFetch)).outcome).toBe("unsettled-reports");
+    expect(await snapshot(connection)).toEqual(changed);
+  });
+  expect(noFetch).not.toHaveBeenCalled();
+  await fork(async connection => {
+    const racing: typeof fetch = async (input, init) => {
+      const response = await fetcher(input, init);
+      await connection.execute(sql`UPDATE sim_jobs SET engine_state='completed' WHERE id=${ownerId}::uuid`);
+      return response;
+    };
+    expect((await run(connection, racing)).outcome).toBe("changed");
+  });
+  expect(await snapshot()).toEqual(before);
+  await verifyOrdinaryFailedReceiptJourney(fixture, false, true, true);
+  expect(await ownerState(db)).toEqual(owner);
+}
+
+async function verifyOrdinaryFailedReceiptJourney(fixture: FailedRenderFixture, full: boolean, cold: boolean, released = false) {
   const { db, hub, envelope, reports, attempts, rawReceipts, assignment, fork, snapshot, fetcher } = fixture;
   const executionId = envelope.scope.executionId, promiseId = envelope.promiseId;
   const continuation = envelope.scope.continuation !== undefined;
@@ -3902,7 +3987,7 @@ async function verifyOrdinaryFailedReceiptJourney(fixture: FailedRenderFixture, 
     stopProofSignature: analysisContentHash(last.report.stopProof),
     ...(continuation ? { continuation: envelope.scope.continuation } : {}), receipts };
   const expected = analysisContentHash({ ...hashInput, ordinaryProofs: originals.map(entry => entry.proof) });
-  expect(rawReceipts).toHaveLength(continuation ? 1 : fixture.diagnostics.length ? 3 : 2);
+  expect(rawReceipts).toHaveLength(continuation || released ? 1 : fixture.diagnostics.length ? 3 : 2);
   expect(assignment.terminalReceipt?.[signatureKey]).toBe(expected);
   expect(expected).not.toBe(analysisContentHash(hashInput));
   const before = await snapshot();
@@ -4098,7 +4183,7 @@ async function verifyOrdinaryFailedReceiptJourney(fixture: FailedRenderFixture, 
       expect((await fixture.readHub())?.terminalReceipt?.[signatureKey]).toBe(expected);
     }
   }
-  if (continuation && fixture.reportObjects.files.size) {
+  if ((continuation || released) && fixture.reportObjects.files.size) {
     const saved = new Map(fixture.reportObjects.files);
     for (const fault of ["missing", "corrupt"] as const) {
       const [key, object] = [...saved][0]!;
@@ -4342,6 +4427,21 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
         verify: fixture => verifyOrdinaryFailedReceiptJourney(fixture, true, false) },
       { label: "ordinary render receipts with archived hub histories", shape: { mixed: true, cold: true, ordinaryReceipt: true },
         verify: fixture => verifyOrdinaryFailedReceiptJourney(fixture, true, true) },
+      { label: "quarantined ordinary render after a signed running heartbeat", shape: {
+        mixed: true, ordinaryReceipt: true, releasedRender: "heartbeat", cold: true, coldReport: true },
+        verify: verifyReleasedRenderJourney },
+      ...(["advanced", "changed-point"] as const).map(releasedRender => ({
+        label: `reject render heartbeat history with ${releasedRender}`,
+        shape: { mixed: true, ordinaryReceipt: true, releasedRender },
+        verify: async (fixture: FailedRenderFixture) => {
+          expect(fixture.assignment.terminalReceipt).not.toHaveProperty("failedRenderSetSignature");
+          const before = await fixture.snapshot();
+          expect((await reconcileTerminalProgressiveMirror(fixture.db, { promiseId: fixture.envelope.promiseId,
+            failedRenderReceipts: true, fetcher: fixture.fetcher })).outcome)
+            .toBe(releasedRender === "advanced" ? "unsettled-reports" : "no-terminal-proof");
+          expect(await fixture.snapshot()).toEqual(before);
+        },
+      })),
       ...[
         { mixed: true, diagnosticOnly: true },
         { mixed: true, extraPosition: true },
