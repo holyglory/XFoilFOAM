@@ -1,8 +1,11 @@
-import { NON_PHYSICAL_COEFFICIENT_LIMIT } from "@aerodb/core/polar-fit";
+import {
+  NON_PHYSICAL_COEFFICIENT_LIMIT, RANS_HOLD_CERTIFICATE_VERSION, RANS_HOLD_REQUIRED_SAMPLES,
+} from "@aerodb/core/polar-fit";
 import { sql, type SQL } from "drizzle-orm";
 import { archivedAttemptApplicationSha256Sql } from "./attempt-receipt-source";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
 import { PROGRESSIVE_BENCHMARK_PUBLICATION } from "./progressive-recipe-policy";
+import { fastWakeBindingSql, fastWakeRecipeSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
 
 // Same newest-segment rule as hasAmbiguousRansForceGeneration in polar-fit.
 // Retained paths survive history shortening. Bound both mantissa and exponent
@@ -161,7 +164,24 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
       AND coalesce(fr_stop.proof->>'ownership_basis','recorded_execution_namespace')='recorded_execution_namespace'
       AND ${u}.recipe - 'selection' - 'turbulentPrandtl'=fr_scope.recipes->'fast'
       AND ${u}.recipe->>'publication' IS DISTINCT FROM ${PROGRESSIVE_BENCHMARK_PUBLICATION}
-      AND CASE WHEN fr_step.policy_id IS NULL THEN fr_recipe.recipe=fr_owner.source_recipe
+      AND CASE WHEN fr_recipe.recipe#>>'{mesh,mesher}'=${FAST_WAKE_MESHER} THEN
+          fr_step.policy_id IS NULL AND fr_owner.pinned_result IS NULL AND fr_owner.unit_id=${u}.id
+          -- The classifier checks the all-channel window and its exact means.
+          -- This new mesher cannot use its legacy, pre-certificate exception.
+          AND meta.fidelity='rans' AND meta.method_key='openfoam.rans'
+          AND fr_raw.evidence_payload @> ${JSON.stringify({ rans_hold_certificate:{
+            reducer_version:RANS_HOLD_CERTIFICATE_VERSION,certified:true,
+            required_sample_count:RANS_HOLD_REQUIRED_SAMPLES,sample_count:RANS_HOLD_REQUIRED_SAMPLES,
+          } })}::jsonb
+          AND fr_recipe.recipe=${fastWakeRecipeSql(sql`fr_owner.source_recipe`)}
+          AND fr_rev.snapshot#>>'{mesh,mesher}'=${FAST_WAKE_MESHER}
+          AND issued."engineRequest"#>>'{mesh,mesher}'=${FAST_WAKE_MESHER}
+          AND issued."engineRequest"#>'{solver,transient_fallback}'='false'::jsonb
+          AND issued."engineRequest"->'expected_solver_budget_version'='2'::jsonb
+          AND fr_dispatch.sim_job_id=fr_job.id AND CASE WHEN jsonb_typeof(issued.progressive->'units')='array'
+            THEN jsonb_array_length(issued.progressive->'units')=1 ELSE false END
+          AND ${fastWakeBindingSql(sql`fr_owner.token`,u,w,g,sql`fr_recipe.id`,sql`fr_dispatch.solver_id`)}
+        WHEN fr_step.policy_id IS NULL THEN fr_recipe.recipe=fr_owner.source_recipe
         ELSE fr_owner.source_recipe->>'timeCoordinate'='local_pseudo_time_iterations'
           AND EXISTS (SELECT FROM campaign_local_step_policies policy WHERE policy.id=fr_step.policy_id
             AND policy.campaign_id=${g}.campaign_id AND policy.plan_revision_id=fr_owner.source_plan

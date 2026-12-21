@@ -8418,6 +8418,36 @@ export const progressiveCfdLocalStepClaims = pgTable(
   (table) => ({ policyIdx: index("progressive_cfd_local_step_claims_policy_idx").on(table.policyId) }),
 );
 
+export const progressiveFastWakePolicies = pgTable("progressive_fast_wake_policies", {
+  reviewSha256: text("review_sha256").primaryKey(),
+  generationId: uuid("generation_id").notNull().references(() => progressiveGenerations.id, { onDelete: "cascade" }),
+  solverId: uuid("solver_id").notNull().references(() => registeredRemoteSolvers.id),
+  review: jsonb("review").notNull(),
+  activatedAt: timestamp("activated_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, table => ({
+  generation: index("progressive_fast_wake_generation_idx").on(table.generationId),
+}));
+
+export const progressiveFastWakeDisables = pgTable("progressive_fast_wake_disables", {
+  reviewSha256: text("review_sha256").primaryKey().references(() => progressiveFastWakePolicies.reviewSha256, { onDelete: "cascade" }),
+  disabledAt: timestamp("disabled_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+});
+
+export const progressiveFastWakeGrants = pgTable("progressive_fast_wake_grants", {
+  unitId: uuid("unit_id").primaryKey().references(() => progressiveCfdUnits.id, { onDelete: "cascade" }),
+  reviewSha256: text("review_sha256").notNull().references(() => progressiveFastWakePolicies.reviewSha256, { onDelete: "cascade" }),
+  parentToken: uuid("parent_token").notNull().unique().references(() => progressiveCfdAttempts.token),
+  recipeId: text("recipe_id").notNull(),
+}, table => ({
+  review: index("progressive_fast_wake_review_idx").on(table.reviewSha256),
+}));
+
+export const progressiveFastWakeClaims = pgTable("progressive_fast_wake_claims", {
+  unitId: uuid("unit_id").primaryKey().references(() => progressiveFastWakeGrants.unitId, { onDelete: "cascade" }),
+  attemptToken: uuid("attempt_token").notNull().unique().references(() => progressiveCfdAttempts.token),
+});
+
 export const progressiveCfdRuntimeProgress = pgTable(
   "progressive_cfd_runtime_progress",
   {

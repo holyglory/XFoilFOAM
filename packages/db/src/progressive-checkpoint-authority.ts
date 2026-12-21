@@ -2,6 +2,8 @@ import { sql, type SQL } from "drizzle-orm";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
 import type { DB } from "./client";
+import { usesFastWake } from "../../engine-client/src/fast-wake";
+import { assertFastWakeExecutionOwner, FastWakeAuthorityError } from "./progressive-fast-wake";
 
 export class ProgressiveCheckpointAuthorityError extends Error {}
 
@@ -115,6 +117,13 @@ export async function assertProgressiveCheckpointExecutionOwner(
   db: DB,
   input: { request: PolarRequest; scope: unknown; remoteSolverId?: string },
 ): Promise<void> {
+  if (usesFastWake(input.request)) {
+    try { return await assertFastWakeExecutionOwner(db,input); }
+    catch (error) {
+      if (error instanceof FastWakeAuthorityError) throw new ProgressiveCheckpointAuthorityError(error.message);
+      throw error;
+    }
+  }
   if (!input.request.continue_from &&
       !(input.scope && typeof input.scope === "object" && "continuation" in input.scope)) return;
   const scope = validateProgressiveExecutionScope(input.request, input.scope);

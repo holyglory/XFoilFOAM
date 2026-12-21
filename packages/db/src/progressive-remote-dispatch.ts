@@ -6,6 +6,7 @@ import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import { assertProgressiveCheckpointExecutionOwner } from "./progressive-checkpoint-authority";
+import { FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import { assertRegisteredShortWorkOnlyDispatch } from "./registered-short-work-only";
 import {
   sealProgressiveRemoteExecution,
@@ -328,6 +329,8 @@ export async function bindProgressiveRemoteDispatch(
         AND generation.id = ${envelope.scope.generationId}::uuid AND epoch.id = ${envelope.scope.epochId}::uuid
         AND generation.status = 'active' AND ${effectiveProgressiveStageSql()} = work.stage AND work.stage = ${envelope.scope.stage}
         AND ${progressiveFastBindingSql(sql`${steady} AND unit.recipe#>>'{selection,solver}' = ${solverRequest?.flow_solver_family ?? null}`)}
+        AND (${envelope.request.mesh?.mesher === FAST_WAKE_MESHER} OR NOT EXISTS (
+          SELECT FROM progressive_fast_wake_claims wake WHERE wake.attempt_token=attempt.token))
         AND work.target_id = ${envelope.scope.targetId} AND work.state = 'pending'
         AND generation.plan_revision_id = campaign.current_plan_revision_id AND campaign.status IN ('active', 'attention')
       ORDER BY attempt.token FOR UPDATE OF generation, work, unit, attempt
