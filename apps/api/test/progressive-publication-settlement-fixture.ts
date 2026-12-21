@@ -9,6 +9,18 @@ import {
 import { refreshPolarCacheForRevision } from "@aerodb/db/polar-cache";
 import { claimProgressivePolarFit } from "@aerodb/db/progressive-polar-cache";
 
+// Preserve the original SQL or assertion error and still require an exact rollback.
+async function expectRollback(expected: Error, transaction: Promise<never>) {
+  const reason = await transaction.then(
+    () => undefined,
+    (error: unknown) => {
+      if (error !== expected) throw error;
+      return error;
+    },
+  );
+  expect(reason).toBe(expected);
+}
+
 export async function verifyProgressivePublicationPrecedence(
   db: DB,
   executionId: string,
@@ -50,7 +62,7 @@ export async function verifyProgressivePublicationPrecedence(
   expect(owner.stage).toBe(2);
   for (const mode of ["ordinary", "null", "other", "generation", "recipe", "precise"] as const) {
     const rollback = new Error(`Restore benchmark publication ${mode}`);
-    await expect(db.transaction(async raw => {
+    await expectRollback(rollback, db.transaction(async raw => {
       const connection = raw as unknown as DB;
       for (const table of ["progressive_generations", "progressive_generation_targets", "progressive_work",
         "progressive_cfd_units", "progressive_cfd_evidence_reuses"])
@@ -69,6 +81,9 @@ export async function verifyProgressivePublicationPrecedence(
         WHERE generation_id=${owner.generation_id}::uuid AND target_id=${owner.target_id}`);
       await connection.execute(sql`UPDATE progressive_work SET stage=${mode === "precise" ? 3 : 2}
         WHERE id=${owner.work_id}::uuid`);
+      // These private copies have no autovacuum statistics for the fit and settlement joins.
+      await connection.execute(sql`ANALYZE pg_temp.progressive_generations, pg_temp.progressive_generation_targets,
+        pg_temp.progressive_work, pg_temp.progressive_cfd_units, pg_temp.progressive_cfd_evidence_reuses`);
       const eligible = mode !== "generation" && mode !== "recipe";
       const acquire = async (cfdOnly: boolean) => {
         await connection.execute(sql`UPDATE progressive_polar_fit_work SET state='pending',attempts=0,
@@ -113,7 +128,7 @@ export async function verifyProgressivePublicationPrecedence(
         expect(await connection.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,resultAttemptId))).toEqual(classifications);
       }
       throw rollback;
-    })).rejects.toBe(rollback);
+    }));
   }
   const expectedCache = async (connection: DB, count: number) => {
     expect(
@@ -131,7 +146,9 @@ export async function verifyProgressivePublicationPrecedence(
     const rollback = new Error(
       `Rollback isolated publication precedence ${scenario}`,
     );
-    const restored = await db.transaction(async (raw) => {
+    await expectRollback(
+      rollback,
+      db.transaction(async (raw) => {
         const connection = raw as unknown as DB;
         const selectedId = randomUUID();
         const regime = scenario === "same-rank" ? "rans" : "urans";
@@ -188,16 +205,14 @@ export async function verifyProgressivePublicationPrecedence(
           .where(inArray(resultClassifications.id,acceptedBefore.map(row => row.id)))
           .orderBy(resultClassifications.id).then(rows => rows.map(({ updatedAt: _updatedAt, ...facts }) => facts))).toEqual(acceptedBefore);
         throw rollback;
-      }).catch(error => {
-      if (error !== rollback) throw error;
-      return rollback;
-    });
-    expect(restored).toBe(rollback);
+      }),
+    );
   }
   const unclassifiedRollback = new Error(
     "Rollback unclassified progressive publication",
   );
-  await expect(
+  await expectRollback(
+    unclassifiedRollback,
     db.transaction(async (raw) => {
       const connection = raw as unknown as DB;
       const selectedId = randomUUID();
@@ -242,10 +257,12 @@ export async function verifyProgressivePublicationPrecedence(
         .where(inArray(resultAttempts.id,[resultAttemptId,selectedId])).orderBy(resultAttempts.id)).toEqual(evidenceBefore);
       throw unclassifiedRollback;
     }),
-  ).rejects.toBe(unclassifiedRollback);
+  );
   for (const ingested of [false, true]) {
     const rollback = new Error("Rollback exact accepted publication");
-    const restored = await db.transaction(async (raw) => {
+    await expectRollback(
+      rollback,
+      db.transaction(async (raw) => {
         const connection = raw as unknown as DB;
         await connection.execute(sql`UPDATE results
         SET current_result_attempt_id = ${ingested ? resultAttemptId : null}::uuid
@@ -301,17 +318,15 @@ export async function verifyProgressivePublicationPrecedence(
           expect(await connection.select().from(resultAttempts).where(eq(resultAttempts.id,resultAttemptId))).toEqual(original);
         }
         throw rollback;
-      }).catch(error => {
-        if (error !== rollback) throw error;
-        return rollback;
-      });
-    expect(restored).toBe(rollback);
+      }),
+    );
   }
   for (const unavailable of ["archive", "excluded", "deferred"] as const) {
     const rollback = new Error(
       `Rollback unavailable publication ${unavailable}`,
     );
-    await expect(
+    await expectRollback(
+      rollback,
       db.transaction(async (raw) => {
         const connection = raw as unknown as DB;
         if (unavailable === "archive")
@@ -329,10 +344,11 @@ export async function verifyProgressivePublicationPrecedence(
         ).toEqual([{ current_result_attempt_id: null }]);
         throw rollback;
       }),
-    ).rejects.toBe(rollback);
+    );
   }
   const rollback = new Error("Rollback cancelled remote publication gap");
-  await expect(
+  await expectRollback(
+    rollback,
     db.transaction(async (raw) => {
       const connection = raw as unknown as DB;
       const selectedId = randomUUID();
@@ -371,5 +387,5 @@ export async function verifyProgressivePublicationPrecedence(
         .where(inArray(resultAttempts.id,[resultAttemptId,selectedId])).orderBy(resultAttempts.id)).toEqual(evidenceBefore);
       throw rollback;
     }),
-  ).rejects.toBe(rollback);
+  );
 }
