@@ -49,9 +49,23 @@ interface PilotOwner {
   authToken: string;
 }
 
+export const FAST_RHO_ROLLOUT_SUBMISSION_VERSION = 1;
+export interface OrdinaryCompactFence extends PilotOwner {
+  engineBuild: string;
+  requestedAt: number;
+}
+
+function currentCompactFence(owner: PilotOwner | OrdinaryCompactFence | undefined, envelope: ProgressiveRemoteExecutionEnvelope) {
+  if (!envelope.fastRhoRollout) return true;
+  if (!owner || !("requestedAt" in owner) || typeof owner.requestedAt !== "number" ||
+      owner.engineBuild !== envelope.fastRhoRollout.engineBuild) return false;
+  const age = performance.now() - owner.requestedAt;
+  return age >= 0 && age < 60_000;
+}
+
 interface StartCheck {
   envelope: ProgressiveRemoteExecutionEnvelope;
-  owner?: PilotOwner;
+  owner?: PilotOwner | OrdinaryCompactFence;
   final?: FinalProof;
 }
 
@@ -67,7 +81,7 @@ async function locallyReady(db: DB, checks: readonly StartCheck[], remoteSlots =
         SELECT 1 FROM progressive_worker_submission_intents intent WHERE intent.sim_job_id = job.id
           AND intent.token = ${final.token}::uuid AND intent.assignment_signature = ${envelope.contentSignature}
           AND intent."authorization" = ${JSON.stringify(final.authorization)}::jsonb)` : sql`job.engine_state IS NULL`}
-      ${checks.length > 1 ? sql`AND job.total_cases = 1 AND job.completed_cases = 0
+      ${checks.length > 1 || envelope.fastRhoRollout ? sql`AND job.total_cases = 1 AND job.completed_cases = 0
         AND job.admission_cpu_slots = 1 AND settings.remote_solver_cpu_budget >= ${remoteSlots}` : sql``}
       AND settings.remote_solver_enabled AND settings.remote_solver_registered_id = ${envelope.solverId}::uuid
       ${usesFastWake(envelope.request) || usesFastRhoTail(envelope.request) || usesFastGasSelector(envelope.request)
@@ -84,6 +98,8 @@ async function locallyReady(db: DB, checks: readonly StartCheck[], remoteSlots =
     const job = rows.find(row => row.id === envelope.scope.executionId);
     if (!job) continue;
     const payload = job.request_payload as Record<string, unknown>;
+    if (!currentCompactFence(owner, envelope) ||
+        (envelope.fastRhoRollout && Object.hasOwn(payload, "fastPilotWindowId"))) continue;
     if (owner && (owner.solverId !== envelope.solverId || payload.upstreamBaseUrl !== owner.upstream ||
                   job.remote_solver_auth_token !== owner.authToken)) continue;
     if (payload.remoteSolver === true && payload.progressiveStopOnly == null &&
@@ -107,9 +123,10 @@ async function singlePermit<Value>(db: DB, step: StartStep<Value>, queuedAt?: nu
   const id = envelope.scope.executionId;
   return withGlobalAdmissionPermit(db, id, "remote", envelope.request, operation, {
     phase, queuedAt, engine: final?.engine,
-    beforeSubmit: final && (async connection =>
-      performance.now() < final.deadline && (await locallyReady(connection, [step])).has(id) &&
-      await final.checkpointUnchanged(connection) && performance.now() < final.deadline ? null : withdrawn),
+    beforeSubmit: final && (async (connection, remoteSlots) =>
+      performance.now() < final.deadline && (await locallyReady(connection, [step], remoteSlots)).has(id) &&
+      await final.checkpointUnchanged(connection) && performance.now() < final.deadline &&
+      currentCompactFence(step.owner, envelope) ? null : withdrawn),
   });
 }
 
@@ -327,11 +344,12 @@ export async function submitProgressiveRemoteJob(
   fetcher: typeof fetch = fetch,
   pilotWindowId?: string,
   batch?: PilotAdmissionBatch,
+  ordinary?: OrdinaryCompactFence,
 ): Promise<ProgressiveWorkerSubmitOutcome> {
   const timing = new RemoteStartTiming();
   let outcome: ProgressiveWorkerSubmitOutcome | undefined;
   try {
-    outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing, pilotWindowId, batch);
+    outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing, pilotWindowId, batch, ordinary);
     return outcome;
   } finally {
     batch?.leave(executionId);
@@ -347,6 +365,7 @@ async function submitTimedRemoteJob(
   timing: RemoteStartTiming,
   pilotWindowId?: string,
   batch?: PilotAdmissionBatch,
+  ordinary?: OrdinaryCompactFence,
 ): Promise<ProgressiveWorkerSubmitOutcome> {
   const [owned] = await db.execute(sql`
     SELECT job.request_payload, promise.id AS promise_id, promise.source_base_url,
@@ -393,7 +412,13 @@ async function submitTimedRemoteJob(
     };
   if (usesFastGasSelector(envelope.request) && pilotWindowId === undefined)
     return { kind: "waiting", reason: "FAST gas selector requires a dedicated window" };
-  if (envelope.request.solver?.fast_rho_tail_version === 2 && pilotWindowId === undefined)
+  const rollout = envelope.fastRhoRollout;
+  if (rollout) {
+    if (pilotWindowId !== undefined || batch || !currentCompactFence(ordinary, envelope) ||
+        envelope.request.solver?.fast_rho_tail_version !== 2 ||
+        envelope.scope.units[0].activeBudgetSeconds !== 900)
+      return { kind: "waiting", reason: "Ordinary compact FAST requires its fresh registered fence" };
+  } else if (envelope.request.solver?.fast_rho_tail_version === 2 && pilotWindowId === undefined)
     return { kind: "waiting", reason: "Compact FAST rho tail requires a dedicated window" };
   if (pilotWindowId !== undefined && !usesFastWake(envelope.request) && !usesFastRhoTail(envelope.request) &&
       !usesFastGasSelector(envelope.request))
@@ -407,12 +432,13 @@ async function submitTimedRemoteJob(
   // Wait for the existing serialized capacity/safety check before spending
   // any of the hub's fixed start window. The signed request cannot be fitted.
   const key = batch && pilotWindowId && !checkpoint.proof && pilotKey(envelope, pilotWindowId, baseUrl);
-  const owner = batch?.owner;
+  const owner = rollout ? ordinary : batch?.owner;
   if (owner && (owner.solverId !== envelope.solverId || owner.upstream !== baseUrl ||
                 owner.authToken !== owned.auth_token))
-    return { kind: "waiting", reason: "Dedicated FAST worker registration changed" };
+    return { kind: "waiting", reason: rollout
+      ? "Ordinary compact FAST worker registration changed" : "Dedicated FAST worker registration changed" };
   const admit = <Value>(phase: PilotPhase<Value> | undefined, step: StartStep<Value>) =>
-    key && phase ? phase.join(key, { ...step, owner }) : singlePermit(db, step);
+    key && phase ? phase.join(key, { ...step, owner }) : singlePermit(db, rollout ? { ...step, owner } : step);
   const localSubmissionReady = async (connection: DB) =>
     (await locallyReady(connection, [{ envelope, owner }])).has(executionId);
   const ready = await admit(batch?.ready, {
@@ -454,7 +480,9 @@ async function submitTimedRemoteJob(
     if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
       return { kind: "identity_conflict", reason: "Invalid FAST rho tail execution scope" };
     try {
-      pilotSubmission = await engine.prepareFastRhoTailSubmission(envelope.request);
+      pilotSubmission = rollout
+        ? await engine.prepareFastRhoTailSubmission(envelope.request, { expectedRolloutEngineBuild: rollout.engineBuild })
+        : await engine.prepareFastRhoTailSubmission(envelope.request);
       if (typeof pilotSubmission !== "function")
         return { kind: "waiting", reason: "Selected engine has no FAST rho tail preflight" };
     } catch {
@@ -471,6 +499,8 @@ async function submitTimedRemoteJob(
       return { kind: "waiting", reason: "Selected engine has not confirmed FAST wake v1" };
     }
   }
+  if (!currentCompactFence(owner, envelope))
+    return { kind: "waiting", reason: "Ordinary compact FAST heartbeat expired before authorization" };
   timing.enter("authorization");
   const requestedAt = performance.now();
   const response = await fetchProgressiveRemote(
@@ -569,7 +599,7 @@ async function submitTimedRemoteJob(
         checkpointChanged = true;
         return false;
       }
-      if (performance.now() >= deadline) return false;
+      if (performance.now() >= deadline || !currentCompactFence(owner, envelope)) return false;
       const [intent] = await connection.execute(sql`
       INSERT INTO progressive_worker_submission_intents (sim_job_id, token, assignment_signature, "authorization")
       VALUES (${executionId}::uuid, ${token}::uuid, ${envelope.contentSignature}, ${JSON.stringify(authorization)}::jsonb)

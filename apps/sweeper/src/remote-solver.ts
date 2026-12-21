@@ -91,7 +91,7 @@ import {
 } from "./progressive-worker-archive-delivery";
 import { progressiveWorkerEvidenceReference } from "./progressive-worker-evidence-delivery";
 import { mirrorProgressiveRemoteJob } from "./progressive-remote-jobs";
-import { PilotAdmissionBatch, submitProgressiveRemoteJob } from "./progressive-remote-submission";
+import { PilotAdmissionBatch, submitProgressiveRemoteJob, type OrdinaryCompactFence } from "./progressive-remote-submission";
 import {
   progressiveWorkerCapabilityMetadata,
   recordFastRhoTailProbeRequest,
@@ -378,6 +378,11 @@ export type RemoteEngineAdmissionHoldReason =
 export interface RemoteAdmissionFence {
   observed?: { solverId: string; pilotWindowId: string | null };
 }
+
+// Keep the credential off the public tick decision. Only the authenticated
+// heartbeat that observed "ordinary" may supply this tick's compact binding.
+// The refill consumes it once. Copies and independent heartbeats have none.
+const ordinaryCompactFences = new WeakMap<NonNullable<RemoteAdmissionFence["observed"]>, OrdinaryCompactFence>();
 
 export type RemoteEngineAdmissionDecision =
   | {
@@ -1153,6 +1158,7 @@ async function heartbeat(
           AND p.request_payload->>'executionContract' IS DISTINCT FROM 'progressive-cfd-v1')
     `).then(rows => rows.length === 1).catch(() => false);
   const counters = outcomes?.take(settings);
+  const requestedAt = performance.now();
   let response: Response;
   try {
     response = await fetch(
@@ -1191,6 +1197,16 @@ async function heartbeat(
     const value = response.headers?.get?.("x-xfoilfoam-fast-pilot-fence");
     if (value === "ordinary" || (value && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)))
       fence.observed = { solverId, pilotWindowId: value === "ordinary" ? null : value };
+    if (value === "ordinary" && fence.observed && !response.redirected && settings.remoteSolverAuthToken &&
+        !settings.remoteSolverTransferPaused && configuredDeploymentRole() === "remote-solver" &&
+        capabilities?.fastRhoRolloutVersion === 1 && capabilities.fastRhoRolloutEngineBuild &&
+        capabilities.fastRhoTailV2Version === 2 && capabilities.fastGasProjectionVersion === 1 &&
+        response.headers.get("x-xfoilfoam-fast-rho-tail-v2-probe") === "2") {
+      ordinaryCompactFences.set(fence.observed, {
+        solverId, upstream: syncBase(settings), authToken: settings.remoteSolverAuthToken,
+        engineBuild: capabilities.fastRhoRolloutEngineBuild, requestedAt,
+      });
+    }
   }
   if (response.ok && capabilityDb) {
     recordFastWakeProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-wake-probe") === "1");
@@ -7976,7 +7992,10 @@ async function admitRemoteSolverTickRun(
     }
     if (decision.fence && (!decision.fence.observed ||
         decision.fence.observed.solverId !== settings.remoteSolverRegisteredId)) return false;
-    const pilotWindowId = decision.fence?.observed?.pilotWindowId ?? undefined;
+    const observed = decision.fence?.observed;
+    const pilotWindowId = observed?.pilotWindowId ?? undefined;
+    const ordinary = observed?.pilotWindowId === null ? ordinaryCompactFences.get(observed) : undefined;
+    if (observed) ordinaryCompactFences.delete(observed);
     const meshRecoveryVersion = parsedMeshRecoveryVersion(
       decision.meshRecoveryVersion,
     );
@@ -8027,7 +8046,7 @@ async function admitRemoteSolverTickRun(
       const submit = async (jobId: string, batch?: PilotAdmissionBatch) => {
         let submitted = false;
         try {
-          const outcome = await submitProgressiveRemoteJob(db, engine, jobId, fetch, pilotWindowId, batch);
+          const outcome = await submitProgressiveRemoteJob(db, engine, jobId, fetch, pilotWindowId, batch, ordinary);
           submitted = outcome.kind === "submitted";
           if (!submitted) lastOutcome = outcome.kind;
           if (outcome.kind === "stop_required") {

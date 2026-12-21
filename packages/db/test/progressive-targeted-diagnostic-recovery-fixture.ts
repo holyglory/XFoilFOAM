@@ -910,7 +910,7 @@ async function verifyStoppedTail(db: DB, envelope: Envelope) {
 async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   family: "wake" | "rho" | "rho-v2" | "gas" | "gas-v2" | "mixed", fleet?: {staging?:Envelope}) {
   const {wakeFixture} = await import("../../../apps/sweeper/test/fast-wake-capability-fixture");
-  const {ordinaryCompactProtocol,refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest,
+  const {refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest,
     recordFastRhoTailV2ProbeRequest,recordFastGasSelectorProbeRequest,recordFastGasSelectorV2ProbeRequest} =
     await import("../../../apps/sweeper/src/progressive-worker-capabilities");
   const {sendRemoteSolverFleetHeartbeat} = await import("../../../apps/sweeper/src/remote-solver");
@@ -980,12 +980,6 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   expect(samples.at(-1)!.metadata).not.toHaveProperty("fastPilotDrainedAt");
   if (compact) {
     expect(samples.at(-1)!.metadata.progressiveExecution).not.toHaveProperty("fastRhoTailV2Version");
-    // The isolated worker stands in for a controller with the ordinary
-    // submission protocol. Its gateway, demand and pool observations above
-    // still go through the real worker and authenticated heartbeat handlers.
-    for (const {metadata} of samples)
-      Object.assign(metadata.progressiveExecution, ordinaryCompactProtocol(
-        {FAST_RHO_ROLLOUT_SUBMISSION_VERSION:1}, "isolated-reported-evidence"));
     for (const {metadata} of samples.slice(0,-1)) {
       expect(metadata.progressiveExecution).toMatchObject({fastRhoTailGatewayVersion:1,
         fastRhoTailV2GatewayVersion:2,fastRhoTailV2Version:2,fastGasProjectionVersion:1,
@@ -998,6 +992,134 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   expect(samples[0].metadata.fastPilotDrainedAt).toBeNull();
   expect(samples[1].metadata.fastPilotDrainedAt).toBe(samples[1].health.sampledAt);
   return samples;
+}
+
+// Run an actual ordinary controller tick on the assignment and start decision
+// just produced by the HUB. Only the worker mirror is rolled back. No solver
+// process or network endpoint is used by this fixture.
+async function verifyOrdinaryCompactResume(db:DB,envelope:Envelope,token:string,startBody:string) {
+  const {admitRemoteSolverTick,reconcileRemoteSolverTick} = await import("../../../apps/sweeper/src/remote-solver");
+  const {mirrorProgressiveRemoteJob} = await import("../../../apps/sweeper/src/progressive-remote-jobs");
+  const {submitProgressiveRemoteJob} = await import("../../../apps/sweeper/src/progressive-remote-submission");
+  const {recordFastRhoTailV2ProbeRequest} = await import("../../../apps/sweeper/src/progressive-worker-capabilities");
+  const {availableDisk} = await import("../../../apps/sweeper/test/admission-disk-fixture");
+  const {wakeFixture} = await import("../../../apps/sweeper/test/fast-wake-capability-fixture");
+  const {EngineClient} = await import("../../engine-client/src");
+  const {solverId,promiseId,scope:{executionId:id},contentSignature} = envelope;
+  const {engineBuild} = envelope.fastRhoRollout!;
+  type Fence = import("../../../apps/sweeper/src/remote-solver").RemoteAdmissionFence;
+  await pilotWorker(db,solverId,token,async tx=>{
+    process.env.AIRFOILFOAM_BUILD_ID="isolated-compact-controller";
+    await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
+    await tx.execute(sql`UPDATE sync_api_settings SET remote_solver_cpu_budget=1 WHERE id=1`);
+    // The HUB reserves CPU at dispatch. On a worker the matching pending job
+    // first consumes its slot at intent. Isolate those two namespaces even
+    // though this journey uses one PostgreSQL connection for both sides.
+    await tx.execute(sql`CREATE TEMP TABLE progressive_cfd_attempts (LIKE public.progressive_cfd_attempts) ON COMMIT DROP;
+      CREATE TEMP TABLE sim_jobs (LIKE public.sim_jobs INCLUDING DEFAULTS) ON COMMIT DROP`);
+    await tx.execute(sql`UPDATE sync_sweep_promises SET source_base_url=${pilotHub},"lastHeartbeatAt"=clock_timestamp(),
+      request_payload=coalesce(request_payload,'{}'::jsonb)||'{"remoteSolver":true}'::jsonb
+      WHERE id=${promiseId}::uuid`);
+    const mirror = () => mirrorProgressiveRemoteJob(tx,{envelope,assignment:{solverId,promiseId,executionId:id,contentSignature}});
+    expect(await mirror()).toEqual({jobId:id,request:envelope.request,replayed:false});
+    expect(await mirror()).toEqual({jobId:id,request:envelope.request,replayed:true});
+    const engine = new EngineClient("http://isolated.invalid",{controlPlaneToken:"isolated-fixture-control-plane-token-only"});
+    vi.spyOn(engine,"maintenanceDisk").mockImplementation(availableDisk);
+    const {health,inventory,workers} = wakeFixture();
+    const caps = {fast_rho_tail_version:1,fast_rho_tail_v2_version:2,fast_gas_projection_version:1};
+    let gateway = engineBuild;
+    let pause = false;
+    const starts = vi.fn(async (init?:RequestInit)=>{
+      expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+      expect(JSON.parse(String(init?.body))).toEqual({contentSignature});
+      if (pause) await tx.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`);
+      return new Response(startBody,{status:200,headers:{"content-type":"application/json"}});
+    });
+    const post = vi.fn((init?:RequestInit)=>{
+      expect(JSON.parse(String(init?.body))).toEqual(envelope.request);
+      return Response.json({job_id:id,state:"pending",total_cases:1,completed_cases:0,
+        requested_engine:envelope.request.expected_engine,requested_execution_pool:envelope.request.expected_execution_pool});
+    });
+    const workerProbe = vi.fn(()=>Response.json({...workers,...caps}));
+    const heartbeat = vi.fn((init?:RequestInit)=>Response.json({},{headers:{
+      "x-xfoilfoam-fast-pilot-fence":"ordinary","x-xfoilfoam-fast-rho-tail-v2-probe":"2"}}));
+    const unexpected:string[]=[];
+    const http = vi.spyOn(globalThis,"fetch").mockImplementation(async (url,init)=>{
+      const path=String(url);
+      if (path==="http://isolated.invalid/health") return Response.json({...health,...caps,build_id:gateway});
+      if (path==="http://isolated.invalid/capabilities") return Response.json({...inventory,...caps});
+      if (path==="http://isolated.invalid/capabilities/fast-rho-tail-workers?version=2") return workerProbe();
+      if (path==="http://isolated.invalid/polars") return post(init);
+      if (path===`${pilotHub}/progressive-executions/${id}/start`) return starts(init);
+      if (path===`${pilotHub}/solvers/${solverId}/heartbeat`) return heartbeat(init);
+      if (path.startsWith(`${pilotHub}/progressive-executions?`))
+        return Response.json({items:[],cycleStartedAt:new Date().toISOString(),nextCursor:null,nextCreatedAt:null});
+      if (path===`${pilotHub}/sweeps/claim`) return Response.json({promise:null});
+      unexpected.push(path);
+      throw Error("Unexpected isolated controller request");
+    });
+    const pulse=async()=>{
+      const fence:Fence={};
+      heartbeat.mockClear();
+      const ready = await reconcileRemoteSolverTick(tx,engine,fence);
+      expect(unexpected).toEqual([]);
+      expect(heartbeat).toHaveBeenCalledOnce();
+      const [init]=heartbeat.mock.calls[0];
+      expect(new Headers(init?.headers).get("x-xfoilfoam-fast-pilot-fence")).toBe("3");
+      expect(new Headers(init?.headers).get("x-xfoilfoam-solver-token")).toBe(token);
+      const body=JSON.parse(String(init?.body));
+      expect(body.health.execution).toMatchObject({activeJobs:1,reservedCpuSlots:0,activeAoaCount:1});
+      expect(body.metadata.progressiveExecution).toMatchObject({
+        fastRhoRolloutVersion:1,fastRhoRolloutEngineBuild:engineBuild,fastRhoTailV2Version:2,fastGasProjectionVersion:1});
+      expect(fence.observed).toEqual({solverId,pilotWindowId:null});
+      expect(ready).toBe(true);
+      return fence;
+    };
+    const tick=(fence:Fence)=>admitRemoteSolverTick(tx,engine,{kind:"allow",meshRecoveryVersion:3,uransRecoveryVersion:14,fence});
+    const intent=()=>tx.execute(sql`SELECT assignment_signature,"authorization" FROM progressive_worker_submission_intents
+      WHERE sim_job_id=${id}::uuid`);
+    try {
+      recordFastRhoTailV2ProbeRequest(tx,solverId,true);
+      const fence=await pulse();
+      expect(await submitProgressiveRemoteJob(tx,engine,id)).toMatchObject({kind:"waiting"});
+      expect(await submitProgressiveRemoteJob(tx,engine,id,fetch,randomUUID())).toMatchObject({kind:"waiting"});
+      expect(await tick({observed:{solverId,pilotWindowId:null}})).toBe(false);
+      expect(starts).not.toHaveBeenCalled();
+      expect(workerProbe).toHaveBeenCalledOnce();
+      gateway="wrong-compact-build";
+      expect(await tick(fence)).toBe(false);
+      expect(workerProbe).toHaveBeenCalledTimes(2);
+      expect(starts).not.toHaveBeenCalled();
+      gateway=engineBuild;
+      expect(await tick(fence)).toBe(false);
+      const stale=await pulse();
+      const monotonic=performance.now.bind(performance);
+      const clock=vi.spyOn(performance,"now").mockImplementation(()=>monotonic()+61_000);
+      try { expect(await tick(stale)).toBe(false); }
+      finally { clock.mockRestore(); }
+      const rotated=await pulse();
+      await tx.execute(sql`UPDATE sync_api_settings SET remote_solver_auth_token=${token+"-rotated"} WHERE id=1`);
+      expect(await tick(rotated)).toBe(false);
+      await tx.execute(sql`UPDATE sync_api_settings SET remote_solver_auth_token=${token} WHERE id=1`);
+      expect(workerProbe).toHaveBeenCalledTimes(2);
+      expect(starts).not.toHaveBeenCalled();
+      pause=true;
+      expect(await tick(await pulse())).toBe(false);
+      expect(starts).toHaveBeenCalledOnce();
+      expect(await intent()).toEqual([]);
+      expect(post).not.toHaveBeenCalled();
+      pause=false;
+      await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
+      expect(await tick(await pulse())).toBe(true);
+      expect(await intent()).toEqual([{assignment_signature:contentSignature,authorization:JSON.parse(startBody).decision}]);
+      expect(await tx.execute(sql`SELECT status,engine_job_id FROM sim_jobs WHERE id=${id}::uuid`))
+        .toEqual([{status:"submitted",engine_job_id:id}]);
+      expect(await submitProgressiveRemoteJob(tx,engine,id)).toMatchObject({kind:"observe"});
+      expect(post).toHaveBeenCalledOnce();
+      expect(starts).toHaveBeenCalledTimes(2);
+      expect(unexpected).toEqual([]);
+    } finally { http.mockRestore(); }
+  });
 }
 
 async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:string,startBody:string) {
@@ -3221,4 +3343,4 @@ export async function verifyAutomaticNeverStartedProof(db: DB,envelope: Envelope
 
 // The pilots share only fixture plumbing and the ordinary ingestion journey.
 export const pilotFixture = { rollback,compose,bindNext,exerciseFastPilotReport,verifyDedicatedFastWindow,
-  pilotWorkerObservation,verifyPilotWithdrawal,verifyPilotResume,diagnosticParent,outerOperation };
+  pilotWorkerObservation,verifyPilotWithdrawal,verifyPilotResume,verifyOrdinaryCompactResume,diagnosticParent,outerOperation };
