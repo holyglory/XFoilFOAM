@@ -163,6 +163,11 @@ async function assertIngestEvidenceScope(
       result: input.result,
       reportSequence: input.remoteProgressiveReportSequence,
     });
+  // The compact pilot is registered-only. Worker ingestion above verifies
+  // the exact report before staging. An ordinary local result has no such owner.
+  if (input.result.polars.some(polar => [...polar.points, ...(polar.attempts ?? [])]
+    .some(point => Object.hasOwn(point, "fast_wake_hold_guard"))))
+    throw new Error("FAST wake hold guard requires the signed worker report");
   return (
     (await assertProgressiveCfdEvidenceJob(
       db,

@@ -18,6 +18,7 @@ import {
   type ProgressiveRemoteReport,
 } from "./progressive-remote-report";
 import { progressiveRemotePointProjection } from "./progressive-remote-point-projection";
+import { assertFastWakePoint } from "../../engine-client/src/fast-wake-hold";
 
 export interface ProgressiveRemoteEvidenceReference {
   sequence: number;
@@ -273,6 +274,7 @@ async function resolveEvidence(
       throw new ProgressiveRemoteEvidenceConflict(
         "Prepared point owner or exact signed report source changed",
       );
+    assertFastWakePoint(envelope.request, envelope.scope, source.point, source.report.result?.mesh_recovery_version);
     return { ...source, envelope };
   }
   const operation = !prepare && await preparedReportReads.getStore()?.(db, input.engineJobId, reference);
@@ -288,6 +290,7 @@ async function resolveEvidence(
         report.promiseId !== input.promiseId || report.executionId !== input.engineJobId ||
         report.sequence !== reference.sequence || source.contentSignature !== reference.pointContentSignature)
       throw new ProgressiveRemoteEvidenceConflict("Prepared point owner or exact signed report source changed");
+    assertFastWakePoint(envelope.request, envelope.scope, source.point, report.result?.mesh_recovery_version);
     return { ...source, envelope, report };
   }
   if (scope && !scope.open) throw new ProgressiveRemoteEvidenceConflict("Report preparation scope has ended");

@@ -1,4 +1,5 @@
 import type { resolveProgressiveRemoteEvidence } from "./progressive-remote-evidence";
+import { assertFastWakePoint } from "../../engine-client/src/fast-wake-hold";
 import { progressiveSolverIsTransient } from "@aerodb/core";
 import type { SimulationSetupSnapshot } from "./simulation-setup";
 import type { PolarRequest } from "../../engine-client/src";
@@ -60,6 +61,8 @@ export function projectSignedProgressivePoint(
   resultEngine: NonNullable<ReportedSource["report"]["result"]>["engine"],
   meshRecoveryVersion: number | null | undefined,
 ) {
+  // Retained and prepared sources can reach projection without decoding a new report.
+  assertFastWakePoint(envelope.request, envelope.scope, point, meshRecoveryVersion);
   const context = `progressive remote ${envelope.scope.executionId}/${point.case_slug ?? "unidentified-case"}/${point.aoa_deg}`;
   const transient =
     typeof envelope.request.solver?.force_transient === "boolean"
