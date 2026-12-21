@@ -591,8 +591,12 @@ export class EngineClient {
     request: PolarRequest,
     opts?: EngineCallOptions,
   ): Promise<JobStatus> {
+    // A PolarRequest alone cannot prove stage, campaign, grant or paused
+    // window. Only the registered progressive worker may spend a selector
+    // preflight after the hub authorized that exact assignment.
     if (usesFastGasSelector(request))
-      return (await this.prepareFastGasSelectorSubmission(request, opts))();
+      throw new EngineError("FAST gas selector requires the registered start authorization", undefined,
+        "fast_gas_selector_version_mismatch");
     if (usesFastRhoTail(request))
       return (await this.prepareFastRhoTailSubmission(request, opts))();
     if (usesFastWake(request))

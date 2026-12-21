@@ -336,7 +336,11 @@ describe("registered FAST wake capability", () => {
     const client = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
     let installed = false;
     const posted: unknown[] = [];
+    const preflight = (candidate: typeof request) => gas
+      ? client.prepareFastGasSelectorSubmission(candidate) : client.submitPolar(candidate);
+    const calls: string[] = [];
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      calls.push(url);
       if (url.endsWith("/health")) return Response.json(installed
         ? { ...health, [marker]: 1 } : { ...health, build_id: "05399527" });
       if (url.endsWith("/capabilities")) return Response.json({ ...inventory, [marker]: 1 });
@@ -349,13 +353,17 @@ describe("registered FAST wake capability", () => {
       posted.push(JSON.parse(String(init.body)));
       return Response.json({ state: "pending", requested_engine: engine, requested_execution_pool: pool });
     });
-    await expect(client.submitPolar(request)).rejects.toMatchObject({ code: marker + "_mismatch" });
+    if (gas) {
+      await expect(client.submitPolar(request)).rejects.toThrow("registered start authorization");
+      expect(calls).toEqual([]);
+    }
+    await expect(preflight(request)).rejects.toMatchObject({ code: marker + "_mismatch" });
     installed = true;
     for (const edit of [{ [marker]: true }, { compressible_pressure_consistent: true },
       { compressible_startup: "freestream" }, { momentum_scheme: "upwind" }, { n_iterations: 2301 }]) {
       const bad = structuredClone(request);
       Object.assign(bad.solver!, edit);
-      await expect(client.submitPolar(bad)).rejects.toMatchObject({ code: marker + "_mismatch" });
+      await expect(preflight(bad)).rejects.toMatchObject({ code: marker + "_mismatch" });
     }
     if (gas) {
       // BACJ repeats the first point after a finite vertical segment. Test
@@ -365,14 +373,14 @@ describe("registered FAST wake capability", () => {
         capped.map(([x,y])=>[x,-y]).reverse(), [[1,0],[0,0],[0.99999,0]], [[1,0],[0,0],[1,1e-14]]]) {
         const bad = structuredClone(request);
         bad.airfoil.points = points as [number,number][];
-        await expect(client.submitPolar(bad)).rejects.toMatchObject({code:marker+"_mismatch"});
+        await expect(preflight(bad)).rejects.toMatchObject({code:marker+"_mismatch"});
       }
       for (const bad of [
         {...request,solver:{...request.solver,fast_rho_tail_version:1 as const}},
         {...request,mesh:{...request.mesh!,mesher:"blockmesh-cgrid-fast-wake-v1"}},
         {...request,resources:{...request.resources,case_solver_budget_seconds:901}},
         {...request,speeds:[120]}, {...request,aoa:{angles:[0,1]}},
-      ]) await expect(client.submitPolar(bad)).rejects.toMatchObject({code:marker+"_mismatch"});
+      ]) await expect(preflight(bad)).rejects.toMatchObject({code:marker+"_mismatch"});
     }
     const original = structuredClone(request);
     const send = gas ? await client.prepareFastGasSelectorSubmission(request) : await client.prepareFastRhoTailSubmission(request);
