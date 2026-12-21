@@ -73,24 +73,54 @@ const composition = (solverId: string) => ({
   meshRecoveryVersion: 1, uransRecoveryVersion: 14,
 });
 
-type ClaimSample = "legacy" | "targeted" | "targeted-rho";
-export function reportClaimPlan(sample: ClaimSample | "fast-campaign" | "fast-selection" | "fast-frontier", row: Record<string, unknown>) {
+type ClaimSample = "legacy" | "targeted" | "targeted-rho" | "maintenance";
+export function reportClaimPlan(sample: ClaimSample | "maintenance-backlog" | "fast-campaign" | "fast-selection" | "fast-frontier", row: Record<string, unknown>) {
   const [plan] = row["QUERY PLAN"] as Array<{
     "Planning Time": number; "Execution Time": number;
     Plan: Record<string, number>; JIT?: { Timing?: { Total: number } };
   }>;
   if (!plan) throw new Error("Missing campaign admission plan");
-  if (sample === "targeted" || sample === "targeted-rho") expect(plan.JIT).toBeUndefined();
+  if (sample === "targeted" || sample === "targeted-rho" || sample === "maintenance" || sample === "maintenance-backlog")
+    expect(plan.JIT).toBeUndefined();
   console.info("CFD admission fixture", {
     sample, planningMs: plan["Planning Time"], executionMs: plan["Execution Time"],
-    jitMs: plan.JIT?.Timing?.Total ?? 0, tempWrittenBlocks: plan.Plan["Temp Written Blocks"],
+    cost: plan.Plan["Total Cost"], jitMs: plan.JIT?.Timing?.Total ?? 0, tempWrittenBlocks: plan.Plan["Temp Written Blocks"],
   });
 }
 
 const claimSettings = async (db: DB) => (await db.execute(sql`SELECT current_setting('jit') AS jit,
   current_setting('statement_timeout') AS deadline, current_setting('lock_timeout') AS lock_wait`))[0];
 
-// Sample only the first campaign SELECT in one successful group. Roll back
+// Measure an empty maintenance offer at both fixture and backlog scale.
+// The temporary rows are unrelated scheduling keys only. Roll back the
+// relation, statistics and locks before the unmodified claim sees them.
+async function sampleMaintenanceBacklog(db: DB, statement: SQL) {
+  await rollback(db, async tx => {
+    await tx.execute(sql`CREATE TEMP TABLE progressive_cfd_units
+      (LIKE public.progressive_cfd_units INCLUDING ALL) ON COMMIT DROP`);
+    await tx.execute(sql`SET LOCAL search_path=pg_temp,public`);
+    await tx.execute(sql`INSERT INTO pg_temp.progressive_cfd_units SELECT * FROM public.progressive_cfd_units`);
+    await tx.execute(sql`WITH other AS MATERIALIZED (SELECT gen_random_uuid() AS work_id FROM generate_series(1,17000))
+      INSERT INTO pg_temp.progressive_cfd_units
+        (work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,active_budget_seconds)
+      SELECT work_id,idx,idx,'initial','{}','unrelated scheduling keys',${PROGRESSIVE_COMPUTE_POLICY.version},
+        ${PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds} FROM other CROSS JOIN generate_series(0,1) idx`);
+    await tx.execute(sql`ANALYZE pg_temp.progressive_cfd_units`);
+    const [row] = await tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`);
+    reportClaimPlan("maintenance-backlog", row);
+    type Node = { "Actual Rows": number; "Actual Loops": number; "Rows Removed by Filter"?: number;
+      "Relation Name"?: string; Plans?: Node[] };
+    const [{ Plan: root }] = row["QUERY PLAN"] as { Plan: Node }[];
+    const unitRows = (node: Node): number =>
+      (node["Relation Name"] === "progressive_cfd_units"
+        ? node["Actual Loops"] * (node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0)) : 0)
+      + (node.Plans ?? []).reduce((sum, child) => sum + unitRows(child), 0);
+    console.info("Maintenance backlog unit rows", unitRows(root));
+    expect(root["Actual Rows"]).toBe(0);
+  });
+}
+
+// Sample only the first campaign SELECT in the chosen group. Roll back
 // its FOR UPDATE locks before the real claim. Never log the plan or bindings.
 function sampleCampaign(db: DB, sample: ClaimSample, failLookup = false): DB {
   let measured = false;
@@ -106,6 +136,18 @@ function sampleCampaign(db: DB, sample: ClaimSample, failLookup = false): DB {
       if (!measured && campaign) {
         measured = true;
         if (failLookup) return connection.execute(sql`SELECT 1/0`);
+        if (sample === "maintenance") {
+          // Inspect the caller's original plan without executing that plan
+          // or extending the live statement deadline.
+          await rollback(connection, async tx => {
+            await tx.execute(sql`SET LOCAL jit=on`);
+            const [row] = await tx.execute(sql`EXPLAIN (FORMAT JSON) ${statement}`);
+            const [plan] = row["QUERY PLAN"] as { Plan: Record<string, number>; JIT?: unknown }[];
+            const [settings] = await tx.execute(sql`SELECT current_setting('jit_above_cost') AS threshold`);
+            console.info("Maintenance caller plan", { cost: plan.Plan["Total Cost"], threshold: settings.threshold, jit: !!plan.JIT });
+          });
+          await sampleMaintenanceBacklog(connection, statement);
+        }
         const [row] = await rollback(connection, async tx => {
           // Cross the compilation thresholds even on a small test fixture.
           // Only the rolled-back EXPLAIN sees these costs. Keep the real deadline.
@@ -1044,7 +1086,11 @@ async function steadyMaintenanceAdmissions(db: DB, scope: Scope, solverId: strin
     await deferOriginal(tx);
     await isolatedGroup(tx, sourceWorkId, { mach });
     await open(tx);
-    expect(await claimProgressiveCfdBatch(tx, claimOptions(solverId))).toEqual([]);
+    if (mach === null) await tx.execute(sql`SET LOCAL jit=on`);
+    const settings = await claimSettings(tx);
+    expect(await claimProgressiveCfdBatch(mach === null ? sampleCampaign(tx, "maintenance") : tx,
+      claimOptions(solverId))).toEqual([]);
+    expect(await claimSettings(tx)).toEqual(settings);
     await assertWaiting(tx, scope, solverId, `excludes Mach ${mach}`);
   });
 
