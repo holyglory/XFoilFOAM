@@ -12,6 +12,7 @@ import { pauseCampaign, resumeCampaign } from "../src/campaigns";
 import type { DB } from "../src/client";
 import { claimProgressiveCfdBatch } from "../src/progressive-cfd";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
+import { acknowledgeProgressiveCfdExecutionStop, settleProgressiveCfdExecution } from "../src/progressive-cfd-settlement";
 import {
   activateFastRhoCohort, disableFastRhoCohort, previewFastRhoCohort,
   REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, type FastRhoCohortScope,
@@ -726,11 +727,30 @@ async function verifyOrdinaryCompact(db:DB,scope:FastRhoCohortScope,windowId:str
       WHERE id=${solverId}::uuid`);
     expect(await authorizeProgressiveRemoteStart(tx,start)).toMatchObject({kind:"wait"});
   });
-  await rollback(db,"no-start ends admission",async tx=>{
-    await tx.execute(sql`UPDATE progressive_cfd_attempts SET outcome='cancelled',finished_at=clock_timestamp()
-      WHERE token=${first.scope.units[0].token}::uuid`);
-    expect((await usage(tx)).withdrawn).toBe("cancelled");
-  });
+  // An ordinary no-start can retry. A spent rollout cannot, even if its
+  // request marker disappears or points to the older tail family.
+  for (const marker of ["missing","v1","v2"] as const) {
+    await rollback(db,`no-start ends admission (${marker})`,async tx=>{
+      const {executionId,units:[unit]} = first.scope;
+      const payload = marker==="missing" ? sql`request_payload #- '{engineRequest,solver,fast_rho_tail_version}'`
+        : marker==="v1" ? sql`jsonb_set(request_payload,'{engineRequest,solver,fast_rho_tail_version}','1')`
+        : sql`request_payload`;
+      await tx.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_job_id=id::text,engine_state='cancelled',
+        "ingestedAt"=clock_timestamp(),"finishedAt"=clock_timestamp(),request_payload=${payload}
+        WHERE id=${executionId}::uuid`);
+      await acknowledgeProgressiveCfdExecutionStop(tx,{simJobId:executionId,proof:{
+        version:1,job_id:executionId,execution_stopped:true,producer_stopped:true,namespace_verified:true,
+        remaining:[],observed_at:new Date().toISOString(),error:null,fence:"cancel_marker",
+        ownership_basis:"never_started_cancellation_fence",
+      }});
+      expect(await settleProgressiveCfdExecution(tx,executionId))
+        .toEqual({complete:0,retry:0,gaps:1,cancelled:0,waiting:0});
+      expect(await tx.execute(sql`SELECT state,attempts,lease_token FROM progressive_cfd_units
+        WHERE id=${unit.unitId}::uuid`)).toEqual([{state:"gap",attempts:1,lease_token:null}]);
+      expect(await usage(tx)).toMatchObject({withdrawn:"cancelled",
+        members:[{attempt_token:unit.token,outcome:"cancelled"}]});
+    });
+  }
   await rollback(db,"in-flight cap",async tx=>{
     expect((await ordinary(tx)).fastRhoRollout).toBeUndefined();
     expect((await usage(tx)).members).toHaveLength(1);

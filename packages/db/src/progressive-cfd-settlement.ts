@@ -798,7 +798,8 @@ export async function settleProgressiveCfdExecution(
         AND attempt.outcome = 'running' AND unit.state = 'leased'
         AND unit.lease_token = attempt.token AND unit.lease_until <= clock_timestamp()`);
     const [job] = await connection.execute(
-      sql`SELECT status, "ingestedAt", request_payload#>>'{engineRequest,mesh,mesher}' AS mesher,
+      sql`SELECT status, "ingestedAt", current_setting('jit') AS settlement_jit,
+        request_payload#>>'{engineRequest,mesh,mesher}' AS mesher,
         request_payload#>'{engineRequest,solver,fast_rho_tail_version}' AS rho_tail,
         request_payload#>'{engineRequest,solver,fast_gas_selector_version}' AS gas_selector
         FROM sim_jobs WHERE id = ${simJobId}`,
@@ -900,6 +901,25 @@ export async function settleProgressiveCfdExecution(
       compact ? hasFastRhoTailHoldProofV2 : rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
     const proved = pilot ? sources.filter(source => source.archived_hold === true &&
       proof(source.evidence_payload)).map(source => String(source.result_attempt_id)) : [];
+    // Keep the spent-token joins even when the request marker is missing or
+    // wrong. Such an attempt cannot earn ordinary credit or get another try.
+    // Build only applicable proofs: SQL CASE alone still plans both subtrees.
+    const solverId = sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`;
+    const cohortValid = job.rho_tail === 1 || compact
+      ? sql`(cohort.attempt_token IS NULL OR ${rhoCohortBindingSql(sql`attempt.token`, sql`unit`, sql`work`,
+          sql`generation`, sql`attempt.execution_recipe_id`, solverId, compact ? "rho_tail_v2" : "rho_tail")})`
+      : sql`false`;
+    const rolloutValid = compact
+      ? sql`cohort.attempt_token IS NULL AND
+          ${rhoRolloutBindingSql(sql`attempt.token`, sql`unit`, sql`work`, sql`generation`, sql`attempt.execution_recipe_id`, solverId)}
+          AND EXISTS (SELECT FROM progressive_cfd_evidence re JOIN result_attempts rr_raw ON rr_raw.id=re.result_attempt_id
+            WHERE re.attempt_token=attempt.token AND ${rhoRolloutRuntimeSql(sql`attempt.token`, sql`rr_raw`)})`
+      : sql`false`;
+    // This one-job read cannot amortize compiling all recovery and proof
+    // predicates. Restore the caller on success (including nested calls).
+    // On error the enclosing transaction/savepoint rolls back SET LOCAL.
+    const suspendJit = job.settlement_jit === "on";
+    if (suspendJit) await connection.execute(sql`SET LOCAL jit = off`);
     const units = await connection.execute(sql`
       SELECT attempt.token, attempt.outcome, attempt.active_seconds AS attempt_active_seconds,
         (SELECT policy.review->>'recipe'
@@ -913,15 +933,7 @@ export async function settleProgressiveCfdExecution(
         (rollout.attempt_token IS NOT NULL OR cohort.attempt_token IS NOT NULL OR EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit
           WHERE permit.unit_id=unit.id AND permit.attempt_token=attempt.token)) AS rho_claim,
         (rollout.attempt_token IS NOT NULL OR cohort.receipt->'fastRhoTailVersion'='2'::jsonb) AS compact_claim,
-        CASE WHEN rollout.attempt_token IS NOT NULL THEN cohort.attempt_token IS NULL AND
-          ${rhoRolloutBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
-            sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`)}
-          AND EXISTS (SELECT FROM progressive_cfd_evidence re JOIN result_attempts rr_raw ON rr_raw.id=re.result_attempt_id
-            WHERE re.attempt_token=attempt.token AND ${rhoRolloutRuntimeSql(sql`attempt.token`,sql`rr_raw`)})
-        ELSE (cohort.attempt_token IS NULL
-          OR ${rhoCohortBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`attempt.execution_recipe_id`,
-            sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`,
-            compact ? "rho_tail_v2" : "rho_tail")}) END AS cohort_valid,
+        CASE WHEN rollout.attempt_token IS NOT NULL THEN ${rolloutValid} ELSE ${cohortValid} END AS cohort_valid,
         EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS wake_claim,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
@@ -993,6 +1005,7 @@ export async function settleProgressiveCfdExecution(
       ) fitted ON true
       WHERE attempt.sim_job_id = ${simJobId} ORDER BY unit.ordinal, unit.id
     `);
+    if (suspendJit) await connection.execute(sql`SET LOCAL jit = on`);
     for (const unit of units) {
       if (options.recoverStoredEvidence && unit.historical_recovery !== true)
         continue;

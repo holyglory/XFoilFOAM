@@ -73,7 +73,7 @@ const composition = (solverId: string) => ({
   meshRecoveryVersion: 1, uransRecoveryVersion: 14,
 });
 
-type ClaimSample = "legacy" | "targeted" | "targeted-rho" | "maintenance";
+type ClaimSample = "legacy" | "targeted" | "targeted-rho" | "maintenance" | "ordinary-settlement";
 export function reportClaimPlan(sample: ClaimSample | "maintenance-backlog" | "fast-campaign" | "fast-selection" | "fast-frontier", row: Record<string, unknown>) {
   const [plan] = row["QUERY PLAN"] as Array<{
     "Planning Time": number; "Execution Time": number;
@@ -120,14 +120,31 @@ async function sampleMaintenanceBacklog(db: DB, statement: SQL) {
   });
 }
 
-// Sample only the first campaign SELECT in the chosen group. Roll back
-// its FOR UPDATE locks before the real claim. Never log the plan or bindings.
+// Sample the first campaign SELECT or the exact unit read during settlement.
+// Roll back FOR UPDATE locks before the real claim. Never log plans or bindings.
 function sampleCampaign(db: DB, sample: ClaimSample, failLookup = false): DB {
   let measured = false;
   const capture = (connection: DB): DB => ({
     transaction: (run: (tx: DB) => Promise<unknown>) =>
       connection.transaction(tx => run(capture(tx as unknown as DB))),
     execute: async (statement: SQL) => {
+      if (sample === "ordinary-settlement") {
+        const rows = await connection.execute(statement);
+        if (rows[0] && "compact_claim" in rows[0]) {
+          expect((await claimSettings(connection)).jit).toBe("off");
+          if (failLookup) return connection.execute(sql`SELECT 1/0`);
+          const [row] = await connection.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`);
+          reportClaimPlan(sample, row);
+          type Node = { "Relation Name"?: string; Plans?: Node[] };
+          const [{ Plan, JIT }] = row["QUERY PLAN"] as { Plan: Node; JIT?: unknown }[];
+          const reads = (node: Node, name: string): boolean =>
+            node["Relation Name"] === name || !!node.Plans?.some(child => reads(child, name));
+          expect(JIT).toBeUndefined();
+          expect(reads(Plan, "progressive_fast_rho_rollout_members")).toBe(true);
+          expect(reads(Plan, "progressive_fast_rho_rollouts")).toBe(false);
+        }
+        return rows;
+      }
       const query = new PgDialect().sqlToQuery(statement).sql;
       const campaign = query.includes("AS all_stage3");
       if (campaign || query.includes("AS remaining_active_seconds")) {
@@ -161,6 +178,28 @@ function sampleCampaign(db: DB, sample: ClaimSample, failLookup = false): DB {
     },
   }) as unknown as DB;
   return capture(db);
+}
+
+async function verifySettlementSettings(db: DB, jobId: string) {
+  const settle = async (tx: DB, jit: "on" | "off") => {
+    const before = await claimSettings(tx);
+    expect(before.jit).toBe(jit);
+    // Fail during the read, before explicit restoration. The settlement
+    // savepoint must restore the original settings and preserve the error.
+    await expect(settleProgressiveCfdExecution(sampleCampaign(tx, "ordinary-settlement", true), jobId))
+      .rejects.toMatchObject({ code: "22012" });
+    expect(await claimSettings(tx)).toEqual(before);
+    const result = await settleProgressiveCfdExecution(sampleCampaign(tx, "ordinary-settlement"), jobId);
+    expect(await claimSettings(tx)).toEqual(before);
+    return result;
+  };
+  const off = await rollback(db, async tx => {
+    await tx.execute(sql`SET LOCAL jit = off`);
+    return settle(tx, "off");
+  });
+  const on = await settle(db, "on");
+  expect(on).toEqual(off);
+  return on;
 }
 
 // Snapshot the whole affected scheduling/evidence boundary, not just row counts:
@@ -262,7 +301,9 @@ async function targetedGroup(db: DB, scope: Scope, sourceWorkId: string, solverI
       WHERE promise_id=${promiseId}::uuid ORDER BY aoa_deg`)).toEqual(parentLeases.map(lease => ({
       aoa_deg: lease.alpha, status: "cancelled", result_id: null, result_attempt_id: null,
     })));
-    const settled = await settleProgressiveCfdExecution(db, composed.jobId);
+    const settled = variant.sampleLegacy
+      ? await verifySettlementSettings(db, composed.jobId)
+      : await settleProgressiveCfdExecution(db, composed.jobId);
     if (variant.ordinarySibling) {
       // Only the targeted angle can retry immediately. The ordinary angle
       // first waits for a fit of the rejected evidence at this exact target.
