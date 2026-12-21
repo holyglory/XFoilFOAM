@@ -84,18 +84,46 @@ window is needed for the matched HZ runtime.
 The automatic lane alternates a page of first attempts with a UUID backfill
 page of up to 64 owners. A boolean in the same `sweeper_state` row commits the next turn
 before planning or archive I/O, so restart, query timeout and proof rollback
-cannot repeatedly displace backfill. A first attempt leaves the UUID cursor
+cannot repeatedly displace backfill. An early first attempt leaves the UUID cursor
 unchanged. If no first-attempt candidate exists, or its indexes are unavailable,
 the same call falls back to backfill. There is no additional worker or lane.
 
-First attempts run serially, up to the configured per-tick maximum or eight
-owners, whichever is smaller. At a limit of one the newest owner goes first.
+Aged first attempts run serially, up to the configured per-tick maximum or
+eight owners, whichever is smaller. A single slot normally takes the newest owner.
 Larger pages interleave up to four oldest and four newest owners by ingestion
 time and UUID, starting with the oldest and counting an overlap only once.
 Each direction examines at most 4,096 indexed candidates. UUID backfill still
 reaches owners outside both windows. After one configured strip interval, the
 sweeper starts no additional first attempts that turn. All proofs on the page
 share the existing 20-minute deadline.
+
+On a dedicated remote solver with the default 30-minute minimum age, the
+automatic sweeper also checks the latest 64 untried arrivals within that
+interval. A completed single-angle FAST steady run with a closed registered
+mirror may run early. Setting an explicit minimum age disables this preference.
+
+Both turns can use spare slots for these jobs, oldest in the window first.
+On a backfill turn the first eligible UUID owner goes first. On the other turn
+the first batch leaves room for an aged owner when the limit exceeds one.
+When both have work, up to four FAST attempts run serially between
+historical attempts. If a FAST attempt encounters a hold, loses its lease
+or fails readback, the sweeper starts no more FAST jobs that turn.
+The combined page respects `SWEEPER_STRIP_MAX_PER_TICK` and stops starting
+additional work after one configured strip interval. The sweeper never
+interrupts an admitted restore to meet that interval. Only inspected UUID
+rows advance the backfill cursor. A full UUID page without eligible work
+still advances the cursor.
+
+Early selection requires the worker lease, the matching terminal report and
+assignment, a current solved point, settled transfers and completed archive
+reclamation. The sweeper rechecks the handoff under the job lock and during
+readback. A verified duplicate-file receipt only accounts for the matching
+working files. Final directory removal independently checks custody, media
+and the entire native inventory. After each successful FAST removal the
+next selection may prefer another verified FAST job, up to four successes
+before yielding to waiting large-job, transfer-progress and retry turns.
+Recovery of an authorized removal keeps priority. A refusal ends the
+preference and follows the existing retry schedule.
 
 An aged terminal job needs an exact engine ID, no previous closed-files or
 scan entry (including a SQL NULL report), no active ingestion lease and at

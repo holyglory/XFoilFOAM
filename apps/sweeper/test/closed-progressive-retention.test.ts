@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileFunction } from "node:vm";
-import { retentionTick, resetRetentionMemory } from "../src/retention";
+import { retentionTick, resetRetentionMemory, stripTerminalJobs, DEFAULT_STRIP_MIN_AGE_MS } from "../src/retention";
 import { createRequire } from "node:module";
 import { preflightProgressiveArchive } from "../src/progressive-archive-reclaim";
 import {
@@ -536,17 +536,19 @@ async function insertWorkerSettings(db: DB, upstreamBaseUrl = root) {
 
 async function fixture(db: DB, id: string, points: number, opts: {
   remote?: ProgressiveEvidenceCustodyReceipt["remote"]; remotes?: ProgressiveEvidenceCustodyReceipt["remote"][];
-  base?: string; reportedResult?: JobResult;
+  base?: string; reportedResult?: JobResult; fast?: boolean;
+  owner?: {promise:string; epoch:string; generation:string};
 } = {}) {
+  const promise = opts.owner?.promise ?? promiseId;
   const unit = {unitId:randomUUID(),token:randomUUID(),alpha:0,activeBudgetSeconds:900};
-  const assignment = opts.base ? sealProgressiveRemoteExecution({solverId:solver,promiseId,
-    scope:{executionContract:"progressive-cfd-v1",executionId:id,epochId:randomUUID(),generationId:randomUUID(),
-      targetId:"a".repeat(64),recipeId:"b".repeat(64),stage:2,units:[unit],tokens:[unit.token]},
+  const assignment = opts.base ? sealProgressiveRemoteExecution({solverId:solver,promiseId:promise,
+    scope:{executionContract:"progressive-cfd-v1",executionId:id,epochId:opts.owner?.epoch ?? randomUUID(),generationId:opts.owner?.generation ?? randomUUID(),
+      targetId:opts.fast ? sha(id) : "a".repeat(64),recipeId:"b".repeat(64),stage:2,units:[unit],tokens:[unit.token]},
     request:{execution_id:id,expected_engine:{...OPENCFD_2606_ENGINE},expected_execution_pool:"test-pool",
       expected_solver_budget_version:2,expected_mesh_recovery_version:1,airfoil:{name:"normal retention fixture"},
-      chord_lengths:[1],speeds:[30],aoa:{angles:[0]},solver:{warm_start:true},
+      chord_lengths:[1],speeds:[30],aoa:{angles:[0]},solver:{warm_start:true,...(opts.fast ? {flow_solver_family:"simpleFoam" as const} : {})},
       resources:{case_concurrency:1,case_solver_budget_seconds:900}}}) : undefined;
-  const req = {remoteSolver:true,remoteProgressiveExecution:assignment ?? {},syncPromiseId:promiseId,upstreamBaseUrl:opts.base ?? root};
+  const req = {remoteSolver:true,remoteProgressiveExecution:assignment ?? {},syncPromiseId:promise,upstreamBaseUrl:opts.base ?? root};
   assignmentSignatures.set(id, assignment?.contentSignature ?? sha(id));
   await db.execute(
     sql`INSERT INTO sim_jobs(id,engine_job_id,status,request_payload,"finishedAt") VALUES(${id},${id},'done',${JSON.stringify(req)}::jsonb,'2025-01-01')`,
@@ -583,7 +585,7 @@ async function fixture(db: DB, id: string, points: number, opts: {
       kind: "hub-progressive-evidence-custody",
       source: {
         solverId: solver,
-        promiseId,
+        promiseId:promise,
         engineJobId: id,
         aoaDeg: n,
         engineCaseSlug: caseSlug,
@@ -1919,7 +1921,8 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
         const fresh = Array.from({length:2039},() => randomUUID());
         const recovery = randomUUID(), preparation = [randomUUID(),randomUUID()], failures =
           Array.from({length:5},() => randomUUID()), deferred = randomUUID();
-        const candidates = [...fresh,recovery,...preparation,...failures,deferred];
+        const handedOff = [randomUUID(),randomUUID()];
+        const candidates = [...fresh,recovery,...preparation,...failures,deferred,...handedOff];
         const indexedReport = {closedProgressiveFiles:original.closedProgressiveFiles,
           closedWorkingFileRead:registered.closedWorkingFileRead};
         await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,engine_job_id,request_payload,"ingestedAt",strip_report)
@@ -1939,6 +1942,13 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
           await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{closedProgressiveFiles,bytes}',
             to_jsonb(${index===4 ? 41000000000 : (index+1)*1000000000}::bigint)) WHERE id=${job}`);
         }
+        // Small FAST candidates would lose every bytes-first turn to the
+        // historical backlog. They are queue hints only and lack real custody.
+        for (const [index,job] of handedOff.entries())
+          await db.execute(sql`UPDATE sim_jobs SET status='done',"ingestedAt"=now()-(${2-index}::int*interval '1 minute'),
+            request_payload=jsonb_set(request_payload,
+              '{remoteProgressiveExecution,request,solver,flow_solver_family}','"simpleFoam"')
+            WHERE id=${job}`);
         // Existing retry records need no new marker to earn a progress turn.
         for (const [index,job] of preparation.entries())
           await db.execute(sql`UPDATE sim_jobs SET strip_report=strip_report || jsonb_build_object(
@@ -1994,6 +2004,7 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
           // move it behind older failures, including the 41-GB timeout.
           await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{workerRetirementRetry,after}',
             to_jsonb((clock_timestamp()-interval '1 second')::text)) WHERE id=${failures[turn]!}`);
+          if (turn < handedOff.length) expect((await dispatch(handedOff[turn]!)).queueLane).toBe("new");
           expect((await dispatch(fresh[turn]!)).queueLane).toBe("new");
         }
         expect(selected).not.toContain(deferred);
@@ -2306,6 +2317,9 @@ it("keeps exact-list legacy RANS review identities ordered, sequential and fail-
   expect(heldApply).toEqual(jobs);
 });
 
+it("runs the default sweeper past eight held jobs to retire a newly handed-off FAST angle", async () =>
+  exerciseRansRetirement({count:1,staleMirror:false,dual:false,selectedMissing:false}), 240000);
+
 it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:true,dual:false,selectedMissing:false},
@@ -2313,7 +2327,12 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:true,selectedMissing:true},
   {count:8,staleMirror:false,dual:true,selectedMissing:true,unbundled:true},
   {count:8,staleMirror:false,dual:true,selectedMissing:false,archiveMismatch:true}])(
-"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual, selected missing $selectedMissing, unbundled $unbundled, mismatch $archiveMismatch)", async ({count,staleMirror,dual,selectedMissing,unbundled,archiveMismatch}) => {
+"keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual, selected missing $selectedMissing, unbundled $unbundled, mismatch $archiveMismatch)", exerciseRansRetirement, 240000);
+
+async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,unbundled,archiveMismatch}: {
+  count:number; staleMirror:boolean; dual:boolean; selectedMissing:boolean; unbundled?:boolean; archiveMismatch?:boolean;
+}) {
+  const fast = count === 1;
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
   const volume = await mkdtemp(join(tmpdir(),"legacy-rans-adoption-"));
   const schema = "legacy_adoption_"+randomUUID().replaceAll("-","");
@@ -2324,7 +2343,7 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   const rootPath = fileURLToPath(new URL("../../../",import.meta.url));
   const python = process.env.AIRFOILFOAM_RETENTION_PYTHON || join(rootPath,".venv/bin/python");
   const source = fileURLToPath(new URL("../test-support/automatic-retention-source.py",import.meta.url));
-  const generate = (action:string,input?:unknown) => JSON.parse(execFileSync(python,["-B",source,volume,job,action,String(count)],
+  const generate = (action:string,input?:unknown,id:string=job) => JSON.parse(execFileSync(python,["-B",source,volume,id,action,String(count)],
     {cwd:rootPath,env:{...process.env,PYTHONPATH:join(rootPath,"src")},input:input?JSON.stringify(input):""}).toString());
   const Fastify = createRequire(new URL("../../api/package.json",import.meta.url))("fastify");
   const app = Fastify();
@@ -2336,10 +2355,11 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   const store = new ResultMediaObjectStore("isolated-original-media","worker-original-media/v1",cloud.storage);
   const receipts = new Map<string,import("@aerodb/core/original-media-custody").OriginalMediaCustodyReceipt>();
   const challenges: {id:string;nonce:string}[] = [];
-  const archiveIndex = new Map<string,number>();
+  const archiveIndex = new Map<string,{job:string;index:number;remote:ProgressiveEvidenceCustodyReceipt["remote"]}>();
   let archiveReads = 0;
   let archiveFault: "generation" | "corrupt" | null = null;
   let afterArchive: (() => Promise<void>) | undefined;
+  let restoreFastRoutes: (() => void) | undefined;
   try {
     await client.db.execute(sql.raw("CREATE SCHEMA "+schema));
     for (const def of tableDefinitions) await db.execute(sql.raw("CREATE TABLE "+def));
@@ -2405,82 +2425,93 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     app.get("/api/sync/v1/evidence-uploads/:upload/download",async (req:any,reply:any) => {
       archiveReads++;
       await afterArchive?.();
-      const index = archiveIndex.get(req.params.upload)!;
+      const {job,index,remote} = archiveIndex.get(req.params.upload)!;
       const bytes = await readFile(join(volume,`${job}-a${index}.tar.zst`));
       if (archiveFault === "corrupt") bytes[bytes.length-1]^=1;
       return reply.header("content-type","application/zstd").header("content-length",bytes.length)
-        .header("x-content-sha256",generated.remotes[index]!.storedSha256)
-        .header("x-gcs-generation",archiveFault === "generation"?"17":generated.remotes[index]!.generation).send(bytes);
+        .header("x-content-sha256",remote.storedSha256)
+        .header("x-gcs-generation",archiveFault === "generation"?"17":remote.generation).send(bytes);
     });
     const base = await app.listen({host:"127.0.0.1",port:0})+"/api/sync/v1";
     await insertWorkerSettings(db,base);
     await db.execute(sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`);
-    await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
-      VALUES(${promiseId},${base},${solver},'cancelled')`);
-    const generated = generate(archiveMismatch ? "legacy-create-dual-mismatch" : unbundled ? "legacy-create-dual-unbundled"
-      : dual ? "legacy-create-dual" : "legacy-create") as {remotes:ProgressiveEvidenceCustodyReceipt["remote"][];
-      originals:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>;
-      selected?:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>};
-    const reportedResult = JSON.parse(await readFile(join(volume,"jobs",job,"result.json"),"utf8")) as JobResult;
-    const points = await fixture(db,job,count,{remotes:generated.remotes,base,reportedResult});
-    for (const [index,p] of points.entries()) archiveIndex.set(p.upload,index);
-    generate("legacy-bind",points.map(p=>p.signed));
-    const envelope = points[0]!.assignment!;
-    const old = {job_id:job,no_op:false,kept_case_state:false,marker_path:`/data/airfoilfoam/jobs/${job}/.stripped.json`,
-      unknown_entries_count:24,unknown_entries:["original historical observation"],bytes_freed:0,
-      closedProgressiveScan:{reason:"media-ownership",attemptedAt:"2025-01-03T00:00:00Z"}};
-    await db.execute(sql`UPDATE sim_jobs SET status='cancelled',engine_state='completed',"ingestedAt"=clock_timestamp(),
-      stripped_at='2025-01-02T00:00:00Z',strip_report=${JSON.stringify(old)}::jsonb,campaign_id=${campaign}::uuid,
-      request_payload=request_payload || ${JSON.stringify({progressive:envelope.scope,engineRequest:envelope.request})}::jsonb WHERE id=${job}`);
-    await db.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${envelope.scope.epochId},true,'test-only')`);
+    const epoch=randomUUID(),generation=randomUUID();
+    await db.execute(sql`INSERT INTO calculation_epochs(id,current,reason) VALUES(${epoch},true,'test-only')`);
     await db.execute(sql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,current_plan_revision_id)
       VALUES(${campaign},'legacy-adoption','legacy-adoption',${job},${revision})`);
     await db.execute(sql`INSERT INTO progressive_generations(id,epoch_id,campaign_id,plan_revision_id,scope_key,scope_signature)
-      VALUES(${envelope.scope.generationId},${envelope.scope.epochId},${campaign},${revision},'test',${sha("scope")})`);
+      VALUES(${generation},${epoch},${campaign},${revision},'test',${sha("scope")})`);
     await db.execute(sql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,auth_token_hash,cpu_capacity)
       VALUES(${solver},${instance!.instance_id},'legacy-adoption',${sha(token)},1)`);
-    await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
-      VALUES(${job},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
-    await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("r")},assignment_signature=${envelope.contentSignature}`);
-    const foil = randomUUID(), scale = randomUUID(), bc = randomUUID();
-    await db.execute(sql`INSERT INTO airfoils(id,slug) VALUES(${foil},'legacy-rans-adoption')`);
-    await db.execute(sql`INSERT INTO field_color_scales(id,vmin,vmax,scale_policy,version,status) VALUES(${scale},-1,1,'linear',1,'active')`);
-    await db.execute(sql`UPDATE sim_jobs SET airfoil_id=${foil},simulation_preset_revision_id=${revision},
-      bc_ids=${JSON.stringify([bc])}::jsonb WHERE id=${job}`);
-    await db.execute(sql`UPDATE sync_sweep_promises SET airfoil_id=${foil},simulation_preset_revision_id=${revision},
-      "expiresAt"=clock_timestamp()-interval '1 hour',
-      request_payload=${JSON.stringify({remoteSolver:true,progressiveExecutionId:job})}::jsonb WHERE id=${promiseId}`);
-    for (const [index,p] of points.entries()) {
-      const result = p.signed.receipt.source.remoteResultId;
-      await db.execute(sql`UPDATE result_attempts SET regime='rans',status='done',valid_for_polar=true,converged=true,
-        source='solved',method_key='openfoam.rans',stalled=false,unsteady=false,error=NULL,airfoil_id=${foil},bc_id=${bc},
-        simulation_preset_revision_id=${revision},aoa_deg=${index},cl=0.43,cd=0.018,cm=-0.03,
-        evidence_payload='{"fidelity":"rans"}'::jsonb WHERE id=${p.attempt}`);
-      await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug,status,
-        source,error,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,regime,fidelity,cl,cd,cm,
-        converged,stalled,unsteady,method_key)
-        VALUES(${result},${job},${p.attempt},${job},'foil','done','solved',NULL,${foil},${bc},${revision},${index},
-          'rans','rans',0.43,0.018,-0.03,true,false,false,'openfoam.rans')`);
-      await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
-        simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
-        VALUES(${randomUUID()},${result},${count===8 ? null : p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
-      if (count===8) {
-        await db.execute(sql`UPDATE result_attempts SET simulation_preset_revision_id=${revision} WHERE id=${p.attempt}`);
+    const seedRans = async (job:string,promiseId:string) => {
+      await db.execute(sql`INSERT INTO sync_sweep_promises(id,source_base_url,registered_solver_id,status)
+        VALUES(${promiseId},${base},${solver},'cancelled')`);
+      const generated = generate(fast ? "fast-create" : archiveMismatch ? "legacy-create-dual-mismatch" : unbundled ? "legacy-create-dual-unbundled"
+        : dual ? "legacy-create-dual" : "legacy-create",undefined,job) as {remotes:ProgressiveEvidenceCustodyReceipt["remote"][];
+        originals:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>;
+        selected?:Array<{index:number;field:string;path:string;sha256:string;byteSize:number}>};
+      const reportedResult = JSON.parse(await readFile(join(volume,"jobs",job,"result.json"),"utf8")) as JobResult;
+      const points = await fixture(db,job,count,{remotes:generated.remotes,base,reportedResult,fast,owner:{promise:promiseId,epoch,generation}});
+      for (const [index,p] of points.entries()) archiveIndex.set(p.upload,{job,index,remote:p.remote});
+      generate("legacy-bind",points.map(p=>p.signed),job);
+      const envelope = points[0]!.assignment!;
+      const old = {job_id:job,no_op:false,kept_case_state:false,marker_path:`/data/airfoilfoam/jobs/${job}/.stripped.json`,
+        unknown_entries_count:24,unknown_entries:["original historical observation"],bytes_freed:0,
+        closedProgressiveScan:{reason:"media-ownership",attemptedAt:"2025-01-03T00:00:00Z"}};
+      await db.execute(sql`UPDATE sim_jobs SET engine_state='completed',"ingestedAt"=clock_timestamp(),
+        ${fast ? sql`status='done',"finishedAt"=clock_timestamp()-interval '2 minutes',total_cases=1,completed_cases=1` :
+          sql`status='cancelled',stripped_at='2025-01-02T00:00:00Z',strip_report=${JSON.stringify(old)}::jsonb`},
+        campaign_id=${campaign}::uuid,
+        request_payload=request_payload || ${JSON.stringify({progressive:envelope.scope,engineRequest:envelope.request})}::jsonb WHERE id=${job}`);
+      await db.execute(sql`INSERT INTO progressive_remote_dispatches(sim_job_id,promise_id,solver_id,cpu_slots,content_signature,envelope)
+        VALUES(${job},${promiseId},${solver},1,${envelope.contentSignature},${JSON.stringify(envelope)}::jsonb)`);
+      await db.execute(sql`UPDATE progressive_worker_reports SET sequence=1,content_signature=${sha("r")},assignment_signature=${envelope.contentSignature} WHERE sim_job_id=${job}`);
+      const foil = randomUUID(), scale = randomUUID(), bc = randomUUID();
+      await db.execute(sql`INSERT INTO airfoils(id,slug) VALUES(${foil},${fast ? 'fast-'+job : 'legacy-rans-adoption'})`);
+      await db.execute(sql`INSERT INTO field_color_scales(id,vmin,vmax,scale_policy,version,status) VALUES(${scale},-1,1,'linear',1,'active')`);
+      await db.execute(sql`UPDATE sim_jobs SET airfoil_id=${foil},simulation_preset_revision_id=${revision},
+        bc_ids=${JSON.stringify([bc])}::jsonb WHERE id=${job}`);
+      await db.execute(sql`UPDATE sync_sweep_promises SET airfoil_id=${foil},simulation_preset_revision_id=${revision},
+        "expiresAt"=clock_timestamp()-interval '1 hour',
+        request_payload=${JSON.stringify({remoteSolver:true,progressiveExecutionId:job})}::jsonb WHERE id=${promiseId}`);
+      for (const [index,p] of points.entries()) {
+        const result = p.signed.receipt.source.remoteResultId;
+        await db.execute(sql`UPDATE result_attempts SET regime='rans',status='done',valid_for_polar=true,converged=true,
+          source='solved',method_key='openfoam.rans',stalled=false,unsteady=false,error=NULL,airfoil_id=${foil},bc_id=${bc},
+          simulation_preset_revision_id=${revision},aoa_deg=${index},cl=0.43,cd=0.018,cm=-0.03,
+          evidence_payload='{"fidelity":"rans"}'::jsonb WHERE id=${p.attempt}`);
+        await db.execute(sql`INSERT INTO results(id,sim_job_id,current_result_attempt_id,engine_job_id,engine_case_slug,status,
+          source,error,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,regime,fidelity,cl,cd,cm,
+          converged,stalled,unsteady,method_key)
+          VALUES(${result},${job},${p.attempt},${job},'foil','done','solved',NULL,${foil},${bc},${revision},${index},
+            'rans','rans',0.43,0.018,-0.03,true,false,false,'openfoam.rans')`);
         await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
           simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
-          VALUES(${randomUUID()},NULL,${p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
+          VALUES(${randomUUID()},${result},${count===8 ? null : p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
+        if (count===8) {
+          await db.execute(sql`UPDATE result_attempts SET simulation_preset_revision_id=${revision} WHERE id=${p.attempt}`);
+          await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
+            simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
+            VALUES(${randomUUID()},NULL,${p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
+        }
+        await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE result_attempt_id=${p.attempt}`);
+        await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt || ${JSON.stringify({version:1,
+          kind:"retained-progressive-attempt",executionId:job,sequence:1,pointContentSignature:p.signed.receipt.source.progressiveEvidence.pointContentSignature,
+          remoteResultId:result,remoteResultAttemptId:p.attempt,storageOnly:false})}::jsonb WHERE result_attempt_id=${p.attempt}`);
+        const media = dual && generated.selected?.some(f=>f.index===index)
+          ? generated.selected.filter(f=>f.index===index) : generated.originals.filter(f=>f.index===index);
+        for (const image of media)
+          await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,mime_type,
+            sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${p.attempt},${`jobs/${job}/${image.path}`},
+            'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${p.remote.manifestSha256},${scale})`);
       }
-      await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE result_attempt_id=${p.attempt}`);
-      await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt || ${JSON.stringify({version:1,
-        kind:"retained-progressive-attempt",executionId:job,sequence:1,pointContentSignature:p.signed.receipt.source.progressiveEvidence.pointContentSignature,
-        remoteResultId:result,remoteResultAttemptId:p.attempt,storageOnly:false})}::jsonb WHERE result_attempt_id=${p.attempt}`);
-      const media = dual && generated.selected?.some(f=>f.index===index)
-        ? generated.selected.filter(f=>f.index===index) : generated.originals.filter(f=>f.index===index);
-      for (const image of media)
-        await db.execute(sql`INSERT INTO result_media(id,result_id,result_attempt_id,storage_key,kind,role,field,mime_type,
-          sha256,byte_size,evidence_sha256,color_scale_id) VALUES(${randomUUID()},${result},${p.attempt},${`jobs/${job}/${image.path}`},
-          'image','instantaneous',${image.field},'image/png',${image.sha256},${image.byteSize},${p.remote.manifestSha256},${scale})`);
-    }
+      const mirror = {registeredTerminalMirror:{executionId:job,engineJobId:job,solverId:solver,sequence:1,
+        assignmentSignature:envelope.contentSignature,reportSignature:sha("r"),stopProofSignature:sha("stop"),completedReportBinding:sha("binding")}};
+      if (fast) await db.execute(sql`UPDATE sync_sweep_promises SET "cancelledAt"=clock_timestamp(),
+        response_payload=${JSON.stringify(mirror)}::jsonb WHERE id=${promiseId}`);
+      return {generated,points,envelope,old,foil,bc,scale,mirror};
+    };
+    const {generated,points,envelope,old,foil,bc,scale,mirror} = await seedRans(job,promiseId);
     if (dual && !selectedMissing) {
       const {workerOriginalMediaSource,putWorkerOriginalMediaCustody} = await import("../src/original-media-custody-client");
       const selectedRows = await db.execute<{id:string}>(sql`SELECT id FROM result_media
@@ -2499,6 +2530,160 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     });
     const snapshot = async () => (await db.execute(sql`SELECT stripped_at::text AS at,strip_report AS report FROM sim_jobs WHERE id=${job}`))[0]!;
     const original = await snapshot();
+    if (fast) {
+      // Exercise the real automatic first attempt, full registered replay and
+      // independent retirement on the same one-angle RANS archive and 8 PNGs.
+      const migration = await readFile(new URL("../../../packages/db/migrations/0268_closed_progressive_first_attempt.sql",import.meta.url),"utf8");
+      for (const statement of migration.split("--> statement-breakpoint"))
+        if (statement.trim()) await db.execute(sql.raw(statement));
+      expect(await closedProgressiveFirstAttemptIndexesReady(db)).toBe(true);
+      await db.execute(sql`INSERT INTO sweeper_state(id,disk_admission_blocked) VALUES(1,false)`);
+      await db.execute(sql`UPDATE sync_api_settings SET remote_solver_enabled=true`);
+      await db.execute(sql`WITH historical AS (
+        INSERT INTO sim_jobs(id,status,engine_state,engine_job_id,"finishedAt","ingestedAt",request_payload,strip_report)
+        SELECT old_id,'cancelled','failed',old_id::text,now()-interval '1 day',now()-interval '1 day',
+          '{"remoteSolver":true,"remoteProgressiveExecution":{}}',
+          '{"closedProgressiveScan":{"reason":"archive-restore","retryAfter":"2099-01-01T00:00:00Z"}}'
+        FROM (SELECT gen_random_uuid() AS old_id FROM generate_series(1,8)) ids RETURNING id)
+        INSERT INTO progressive_worker_archive_reclaims(sim_job_id,point_content_signature,completed_at)
+        SELECT id,${sha("old")},now() FROM historical`);
+      const directory = join(volume,"jobs",job);
+      const duplicate = join(directory,"cases/foil/postProcessing/forceCoeffs/0/coefficient.dat");
+      const source = await readFile(duplicate);
+      const science = await db.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${job}`);
+      const {RetentionFiles} = await import("../src/retention-files");
+      const peer = new RetentionFiles(volume,opts.signal);
+      const tick = () => stripTerminalJobs(db,{} as EngineClient,{mediaDir:volume,
+        signal:opts.signal,closedWorkerRetentionSql:lease.sql});
+      // Even explicitly setting the usual age keeps the configured quiet period.
+      vi.stubEnv("SWEEPER_STRIP_MIN_AGE_MS",String(DEFAULT_STRIP_MIN_AGE_MS));
+      vi.stubEnv("SWEEPER_STRIP_MAX_PER_TICK","6");
+      vi.stubEnv("SWEEPER_STRIP_INTERVAL_MS","30000");
+      expect(await tick()).toBe(0);
+      vi.stubEnv("SWEEPER_STRIP_MIN_AGE_MS",undefined);
+      vi.stubEnv("SWEEPER_STRIP_MAX_PER_TICK","0");
+      expect(await tick()).toBe(0);
+      const pass = async (limit=1) => {
+        await db.execute(sql`UPDATE sweeper_state SET closed_progressive_retention_prefer_first_attempt=true WHERE id=1`);
+        return stripClosedProgressiveJobs(db,peer,new Date(),DEFAULT_STRIP_MIN_AGE_MS,limit,10000,
+          opts.signal,undefined,lease.sql,30_000,true);
+      };
+      for (const [hold,release] of [
+        [sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=true`,
+          sql`UPDATE sync_api_settings SET remote_solver_transfer_paused=false`],
+        [sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`,sql`UPDATE progressive_worker_reports SET acknowledged_at=now()`],
+        [sql`UPDATE sync_sweep_promises SET response_payload='{}'`,
+          sql`UPDATE sync_sweep_promises SET response_payload=${JSON.stringify(mirror)}::jsonb`],
+        [sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt||'{"remoteResultAttemptId":"foreign"}'::jsonb`,
+          sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt||jsonb_build_object('remoteResultAttemptId',result_attempt_id)`],
+        [sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt||'{"storageOnly":true}'::jsonb`,
+          sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt||'{"storageOnly":false}'::jsonb`],
+        [sql`UPDATE progressive_worker_archive_reclaims SET completed_at=NULL WHERE sim_job_id=${job}`,
+          sql`UPDATE progressive_worker_archive_reclaims SET completed_at=now() WHERE sim_job_id=${job}`],
+        [sql`UPDATE sim_jobs SET ingest_lease_token=gen_random_uuid(),ingest_lease_expires_at=now()+interval '1 hour' WHERE id=${job}`,
+          sql`UPDATE sim_jobs SET ingest_lease_token=NULL,ingest_lease_expires_at=NULL WHERE id=${job}`],
+        [sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{remoteProgressiveExecution,scope,stage}','3') WHERE id=${job}`,
+          sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{remoteProgressiveExecution,scope,stage}','2') WHERE id=${job}`],
+      ] as const) {
+        await db.execute(hold);
+        expect(await pass()).toBe(0);
+        await db.execute(release);
+      }
+      expect(archiveReads).toBe(0);
+      expect(await snapshot()).toEqual(original);
+      // Six distinct positive assignments and one whose mirror changes during
+      // restore. The latter must stop the priority batch without touching peers.
+      const blocked=randomUUID(), blockedPromise=randomUUID();
+      const blockedOwner=await seedRans(blocked,blockedPromise);
+      await db.execute(sql`UPDATE sim_jobs SET "ingestedAt"=now()-interval '1 minute' WHERE id=${blocked}`);
+      const extras=Array.from({length:5},()=>randomUUID());
+      for (const id of extras) await seedRans(id,randomUUID());
+      // Only the isolated registered hub, native files and the three local
+      // media routes are reachable. Resolve every route against its real PNG.
+      vi.stubEnv("ENGINE_URL","http://engine.test");
+      const rows = await db.execute<{id:string;result_id:string;field:string;storage_key:string;slug:string}>(sql`
+        SELECT m.id,m.result_id,m.field,m.storage_key,f.slug FROM result_media m
+        JOIN result_attempts a ON a.id=m.result_attempt_id JOIN airfoils f ON f.id=a.airfoil_id`);
+      const routes = new Map<string,string>();
+      for (const row of rows) {
+        routes.set("http://node-api:4000/api/result-media/"+row.id,row.storage_key);
+        routes.set("http://node-api:4000/api/media/"+row.storage_key,row.storage_key);
+        routes.set("http://engine.test/"+row.storage_key.replace(/^(jobs\/[^/]+)\//,"$1/files/"),row.storage_key);
+      }
+      const realFetch=globalThis.fetch;
+      const fetcher=vi.spyOn(globalThis,"fetch").mockImplementation(async (input,init) => {
+        const url=new URL(String(input));
+        if (url.origin===new URL(base).origin) return realFetch(input,init);
+        const key=routes.get(url.href);
+        if (key) {
+          const value=await readFile(join(volume,key));
+          return new Response(value,{headers:{"content-type":"image/png","content-length":String(value.length)}});
+        }
+        const resultId=url.searchParams.get("resultId");
+        const media=rows.filter(row=>row.result_id===resultId && url.href===
+          `http://node-api:4000/api/airfoils/${row.slug}/sim?resultId=${resultId}`);
+        if (!media.length) throw Error("Unexpected FAST media route");
+        return Response.json({resultId,media:Object.fromEntries(media.map(row=>[row.field,
+          {kind:"image",url:"/api/result-media/"+row.id,scale:{mode:"track",vmin:-1,vmax:1,policy:"linear",version:1,status:"active"}}]))});
+      });
+      restoreFastRoutes=()=>fetcher.mockRestore();
+      afterArchive=async () => {await db.execute(sql`UPDATE sync_sweep_promises SET response_payload='{}'
+        WHERE id=${blockedPromise}`);};
+      expect(await pass(6)).toBe(0);
+      expect(await readFile(duplicate)).toEqual(source);
+      const held=async () => (await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${blocked}`))[0]!.strip_report;
+      const hold=await held();
+      expect(hold).toMatchObject({closedProgressiveScan:{reason:"owner-changed"}});
+      expect(archiveReads).toBe(1);
+      afterArchive=undefined;
+      await db.execute(sql`UPDATE sync_sweep_promises SET response_payload=${JSON.stringify(blockedOwner.mirror)}::jsonb
+        WHERE id=${blockedPromise}`);
+      // The next turn must visit an eligible old owner before borrowing any
+      // spare slots. Its missing archive remains held. No cursor rewind for FAST.
+      const [oldOwner]=await db.execute(sql`UPDATE sim_jobs SET strip_report=NULL WHERE id=(
+        SELECT id FROM sim_jobs WHERE status='cancelled' ORDER BY id LIMIT 1) RETURNING id`);
+      await db.execute(sql`UPDATE sweeper_state SET closed_progressive_retention_after_id=NULL WHERE id=1`);
+      vi.stubEnv("SWEEPER_STRIP_MAX_PER_TICK","6");
+      const stripStarted=performance.now();
+      const stripped = await tick();
+      const stripMs=Math.round(performance.now()-stripStarted);
+      const verified=await snapshot();
+      expect(verified.report).toMatchObject({closedProgressiveFiles:{complete:true,automaticVerification:{state:"verified"}},
+        closedWorkingFileRead:{assignment:envelope.contentSignature}});
+      expect(stripped).toBe(5);
+      expect(archiveReads).toBe(11);
+      expect(await held()).toEqual(hold);
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${oldOwner!.id}`))[0]!.strip_report)
+        .toHaveProperty("closedProgressiveScan");
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${extras[4]!}`))[0]!.strip_report).toBeNull();
+      expect(existsSync(duplicate)).toBe(false);
+      expect(existsSync(directory)).toBe(true);
+      // A large historical queue entry competes with the verified cohort.
+      // It deliberately has no custody and must only collect a paced hold.
+      const large = randomUUID();
+      await db.execute(sql`INSERT INTO sim_jobs(id,status,engine_state,engine_job_id,"ingestedAt",request_payload,strip_report)
+        SELECT ${large}::uuid,'cancelled','completed',${large}::text,now()-interval '1 day',request_payload,
+          jsonb_set(strip_report,'{closedProgressiveFiles,bytes}',to_jsonb(40000000000::bigint))
+        FROM sim_jobs WHERE id=${job}`);
+      const finalMs: number[]=[];
+      for (const id of [job,...extras.slice(0,3)]) {
+        const started=performance.now();
+        expect(await retireNextWorkerJob(db,opts.signal,volume,lease.sql)).toMatchObject({job:id,status:"removed"});
+        finalMs.push(Math.round(performance.now()-started));
+        expect(existsSync(join(volume,"jobs",id))).toBe(false);
+        expect(existsSync(join(volume,"submissions",id,".submission-accepted.json"))).toBe(true);
+      }
+      expect(await retireNextWorkerJob(db,opts.signal,volume,lease.sql)).toBeNull();
+      expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${large}`))[0]!.strip_report)
+        .toHaveProperty("workerRetirementRetry");
+      expect(existsSync(join(volume,"jobs",extras[3]!))).toBe(true);
+      expect(archiveReads).toBe(15);
+      expect(receipts.size).toBe(32);
+      expect((await snapshot()).report).toMatchObject({workerRetirement:{state:"removed",queueLane:"new"}});
+      expect(await db.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${job}`)).toEqual(science);
+      console.info("FAST workspace retention", {stripped,stripMs,finalMs,originals:receipts.size,archiveReads});
+      return;
+    }
     if (unbundled) {
       expect(generated.originals).toHaveLength(64);
       expect(generated.selected).toHaveLength(16);
@@ -2905,11 +3090,13 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
     expect((await db.execute(sql`SELECT count(*)::int AS n FROM result_media WHERE storage_key LIKE ${`jobs/${job}/%`}`))[0]!.n).toBe(count*8);
     expect(await scientificRows()).toEqual(preservedScience);
   } finally {
+    restoreFastRoutes?.();
+    vi.unstubAllEnvs();
     await app.close();await readOnly.sql.end();await lease.sql.end();await connection.sql.end();
     await client.db.execute(sql.raw("DROP SCHEMA IF EXISTS "+schema+" CASCADE"));
     await rm(volume,{recursive:true,force:true});
   }
-},240000);
+}
 
 it("reverifies historical working-file lane selects a legacy remote envelope without requiring worker-local progressive mirrors", async () => {
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE", "remote-solver");

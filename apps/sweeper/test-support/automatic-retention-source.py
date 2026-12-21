@@ -36,7 +36,7 @@ if action == "legacy-bind":
     sys.exit(0)
 
 if action in {"legacy-create", "legacy-create-dual", "legacy-create-dual-unbundled",
-              "legacy-create-dual-mismatch", "cancelled-partial-create"}:
+              "legacy-create-dual-mismatch", "cancelled-partial-create", "fast-create"}:
     import struct
     import zlib
     count = int(sys.argv[4])
@@ -44,7 +44,8 @@ if action in {"legacy-create", "legacy-create-dual", "legacy-create-dual-unbundl
     dual = action.startswith("legacy-create-dual")
     unbundled = action == "legacy-create-dual-unbundled"
     mismatch = action == "legacy-create-dual-mismatch"
-    assert count == 3 if partial else count in (2, 8)
+    fast = action == "fast-create"
+    assert count == 3 if partial else count == 1 if fast else count in (2, 8)
     def png(color):
         def chunk(name, body):
             value = name + body
@@ -68,6 +69,12 @@ if action in {"legacy-create", "legacy-create-dual", "legacy-create-dual-unbundl
                      "openfoam/constant/polyMesh/points": b"retained shared mesh",
                      "openfoam/logs/foil/pressure-initialization.json": b'{"initialized":true}',
                      f"openfoam/pressure_initialization/foil/attempt-{index:032x}/original/0/T": b"original temperature"})
+        if fast:
+            key = "postProcessing/forceCoeffs/0/coefficient.dat"
+            archived = {"openfoam/system/controlDict": b"application simpleFoam;",
+                        "openfoam/constant/polyMesh/points": b"retained shared mesh",
+                        "openfoam/" + key: b"# Time Cl Cd Cm\n200 0.43 0.018 -0.03\n"}
+            write(case / key, archived["openfoam/" + key])
         for name, body in archived.items():
             write(evidence / name, body)
         write(case / "system/controlDict", archived.get("openfoam/system/controlDict", b"application pimpleFoam;"))
@@ -75,7 +82,7 @@ if action in {"legacy-create", "legacy-create-dual", "legacy-create-dual-unbundl
         if partial:
             write(post_path / "postProcessing/forceCoeffs/0/coefficient.dat", archived["openfoam/postProcessing/forceCoeffs/0/coefficient.dat"])
             write(post_path / "log.pimpleFoam", archived[f"openfoam/logs/transient_a{index}/log.pimpleFoam"])
-        else:
+        elif not fast:
             write(case / "pressure-initialization.json", archived["openfoam/logs/foil/pressure-initialization.json"])
             write(case / f"pressure_initialization/attempt-{index:032x}/original/0/T", b"original temperature")
         images = {}

@@ -19,13 +19,13 @@ import { eq, inArray, sql } from "drizzle-orm";
 import { readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-import { stripClosedProgressiveJobs as stripVerifiedClosedJobs, type ClosedProgressiveBackend } from "./closed-progressive-retention";
+import { DEFAULT_STRIP_MIN_AGE_MS, stripClosedProgressiveJobs as stripVerifiedClosedJobs, type ClosedProgressiveBackend } from "./closed-progressive-retention";
 import { configuredDeploymentRole } from "./config";
 import { RetentionFiles } from "./retention-files";
 import { prepareClosedFrameImageCustody } from "./worker-retirement";
 import { DISK_PRESSURE_CANCELLATION_MARKER } from "./disk-admission";
 
-export const DEFAULT_STRIP_MIN_AGE_MS = 30 * 60 * 1000;
+export { DEFAULT_STRIP_MIN_AGE_MS };
 export const DEFAULT_RETENTION_CONTINUABLE_DAYS = 14;
 export const DEFAULT_STRIP_MAX_PER_TICK = 5;
 export const DEFAULT_ORPHAN_SWEEP_MS = 60 * 60 * 1000;
@@ -241,7 +241,8 @@ export async function stripTerminalJobs(
               signal,
             )
           : undefined,
-        options.closedWorkerRetentionSql, stripIntervalMs())
+        options.closedWorkerRetentionSql, stripIntervalMs(),
+        options.stripMinAgeMs === undefined && !process.env.SWEEPER_STRIP_MIN_AGE_MS?.trim())
     : 0;
   const remainingStripMax = config.stripMaxPerTick - progressiveStripped;
   if (remainingStripMax <= 0) return progressiveStripped;
