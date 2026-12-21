@@ -198,7 +198,14 @@ assignment intake, engine, transfer and heartbeat running throughout.
    engine pool and sends authenticated heartbeats while disabled. Require a
    fresh `fastPilotDrainedAt` matching the idle health sample, zero reservations,
    no live jobs or legacy promise mirrors, and no active hub promises. A
-   historical completed ingestion with an exact engine stop is harmless.
+   worker may briefly lease an already ingested job to stage older reports.
+   The heartbeat, active queue and drain check exclude that lease only while
+   it is current, the original completed or failed state matches the latest
+   acknowledged, archived and staged report, and the same assignment has an
+   exact engine stop and delivered attempts. Missing proof, a fresh claim,
+   an expired lease or an outstanding delivery keeps the job visible as active.
+   CPU reservations independently block drain even with zero active jobs.
+   Historical staging, delivery and reconciliation continue during the drain.
 3. If the hub has a paused-before-submission cancellation with a running
    attempt, leave the campaign paused. The normal authenticated
    `progressive-expired-assignment-recovery` service processes expired

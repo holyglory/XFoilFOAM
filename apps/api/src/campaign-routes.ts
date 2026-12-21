@@ -33,6 +33,7 @@ import {
   requeueCampaignFailed,
   restoreCondition,
   resumeCampaign,
+  solverInFlightSql,
 } from "@aerodb/db";
 import { sql } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -262,7 +263,7 @@ async function readCampaignList(
     readSweeperState(),
     engineHealthForList(options.nonBlockingEngine),
     db.execute(sql`
-      SELECT count(*)::int AS n FROM sim_jobs WHERE status IN ('submitted', 'running', 'ingesting')
+      SELECT count(*)::int AS n FROM sim_jobs WHERE ${solverInFlightSql()}
     `),
   ]);
   const [jobsRow] = jobsRows as unknown as Array<{ n: number }>;

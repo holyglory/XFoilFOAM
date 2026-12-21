@@ -8,6 +8,7 @@ import {
   resolveProgressiveReportedPoint,
   sealProgressiveRemoteExecution,
   settleProgressiveWorkerExpiredFinalReport,
+  solverInFlightSql,
   type DB,
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
@@ -53,6 +54,9 @@ import { fixtureStagingCandidateView } from "../../../packages/db/test-support/s
 import { progressiveStoppedStorageEligible } from "../src/progressive-stopped-storage";
 import { requeueExpiredProgressiveDeliveries } from "../src/progressive-expired-evidence-retry";
 import { reconcileProgressiveRemoteWorker } from "../src/progressive-remote-reconciliation";
+import { sendRemoteSolverFleetHeartbeat } from "../src/remote-solver";
+import { recordFastWakeProbeRequest, refreshProgressiveWorkerCapabilities } from "../src/progressive-worker-capabilities";
+import { wakeFixture } from "./fast-wake-capability-fixture";
 import { observeProgressiveRemoteJob } from "../src/progressive-remote-observation";
 import { publishProgressiveWorkerReport } from "../src/progressive-remote-publication";
 import { claimJobForIngest, releaseIngestLeaseToRunning } from "../src/ingest-lease";
@@ -2802,6 +2806,113 @@ it("skips an already-ingested terminal mirror during a live historical staging l
     for (const operation of Object.values(engine)) expect(operation).not.toHaveBeenCalled();
   });
 });
+
+it("reports a drained worker only for positively closed historical staging, independently of CPU holds", async () => {
+  await withFixture(async ({ connection, input, envelope, receipt }) => {
+    const rollback = new Error("restore archived worker catalog");
+    try {
+      await connection.transaction(async transaction => {
+        const db = transaction as unknown as DB;
+        const [last] = input.points;
+        await archiveReportFixture(db, "worker", input.executionId, last.sequence);
+        // Isolate both the complete worker roster and its scheduler. The real
+        // heartbeat reads every settings column and rechecks even unowned jobs.
+        await db.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
+          SELECT * FROM public.sim_jobs WHERE id=${input.executionId}::uuid`);
+        await db.execute(sql`
+          CREATE TEMP TABLE progressive_cfd_attempts (sim_job_id uuid) ON COMMIT DROP;
+          CREATE TEMP TABLE sweeper_state ON COMMIT DROP AS TABLE public.sweeper_state WITH NO DATA;
+          INSERT INTO sweeper_state(id,enabled,admission_fence_active) VALUES (1,false,false);
+          ALTER TABLE sync_api_settings RENAME TO replay_settings;
+          CREATE TEMP TABLE sync_api_settings (LIKE public.sync_api_settings INCLUDING DEFAULTS) ON COMMIT DROP;
+          INSERT INTO sync_api_settings (id,instance_id,instance_name,remote_solver_registered_id,
+            remote_solver_enabled,remote_solver_transfer_paused,remote_solver_auth_token,upstream_base_url)
+          SELECT * FROM replay_settings;
+          ALTER TABLE sync_sweep_promises ADD COLUMN request_payload jsonb;
+          UPDATE sync_sweep_promises SET status='expired',"expiresAt"=clock_timestamp()-interval '1 hour';
+          UPDATE sim_jobs SET status='ingesting',engine_state='completed',total_cases=8,
+            "finishedAt"=clock_timestamp()-interval '2 hours',"ingestedAt"=clock_timestamp()-interval '1 hour',
+            ingest_lease_token=gen_random_uuid()::text,ingest_lease_previous_status='done',
+            ingest_lease_claimed_at=clock_timestamp()-interval '1 minute',
+            ingest_lease_expires_at=clock_timestamp()+interval '1 minute'
+        `);
+        vi.stubEnv("ENGINE_CONTROL_PLANE_TOKEN", "isolated-history-lease-fixture-only");
+        vi.stubEnv("AIRFOILFOAM_EVIDENCE_BUCKET", "");
+        vi.stubEnv("AIRFOILFOAM_EVIDENCE_REMOTE_ONLY", "false");
+        const { health, inventory, workers } = wakeFixture();
+        recordFastWakeProbeRequest(db, envelope.solverId, true);
+        await refreshProgressiveWorkerCapabilities(db, {
+          healthDetails: async () => health, capabilities: async () => inventory, fastWakeWorkers: async () => workers,
+        } as unknown as EngineClient, envelope.solverId);
+        const http = vi.fn(async (_url: string, _init: RequestInit) =>
+          Response.json({}, { headers: { "x-xfoilfoam-fast-wake-probe": "1" } }));
+        vi.stubGlobal("fetch", http);
+        async function sample(active: 0 | 1, reserved = 0, drained = active === 0) {
+          const [count] = await db.execute(sql`SELECT count(*)::int AS n FROM sim_jobs WHERE ${solverInFlightSql()}`);
+          expect(count.n).toBe(active);
+          http.mockClear();
+          await sendRemoteSolverFleetHeartbeat(db);
+          expect(http).toHaveBeenCalledOnce();
+          expect(http.mock.calls[0][0]).toBe(`https://worker-replay.invalid/api/sync/v1/solvers/${envelope.solverId}/heartbeat`);
+          const body = JSON.parse(String(http.mock.calls[0][1].body));
+          expect(body).toMatchObject({
+            status: active ? "solving" : "idle", activePromiseCount: active, activeAoaCount: active * 8,
+            health: { execution: { activeJobs: active, activeAoaCount: active * 8, reservedCpuSlots: reserved } },
+            metadata: { fastPilotDrainedAt: drained ? body.health.sampledAt : null },
+          });
+        }
+        await sample(1); // A durable delivery conflict is not a receipt.
+        await db.execute(sql`DELETE FROM progressive_worker_delivery_failures`);
+        await sample(1); // Missing delivery, even with no failures or CPU owner.
+        await db.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES
+          (${input.executionId}::uuid,${last.sequence},${last.resultAttemptId}::uuid,
+            ${last.pointContentSignature},${JSON.stringify(receipt(last))}::jsonb)`);
+        const before = await snapshot(db);
+        await sample(0);
+        expect(await snapshot(db)).toEqual(before);
+
+        // Each counterexample starts with the same exact archived receipt.
+        for (const [change, cpu] of [
+          [sql`UPDATE sim_jobs SET ingest_lease_previous_status='failed'`, 0],
+          [sql`UPDATE sim_jobs SET "ingestedAt"=NULL`, 0],
+          [sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL`, 0],
+          [sql`UPDATE sim_jobs SET engine_state='cancelling'`, 0],
+          [sql`UPDATE sim_jobs SET engine_job_id=gen_random_uuid()::text`, 1],
+          [sql`UPDATE sync_sweep_promises SET status='active'`, 0],
+          [sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`, 0],
+          [sql`UPDATE progressive_worker_reports SET archive_bundle_id=gen_random_uuid()`, 0],
+          [sql`UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof,remaining}','[1]')`, 0],
+          [sql`UPDATE progressive_worker_reports SET report=report-'stopProof'`, 1],
+          [sql`UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('0',64)`, 0],
+          [sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt-'remoteResultAttemptId'`, 0],
+          [sql`INSERT INTO progressive_worker_evidence_delivery_claims
+            SELECT sim_job_id,sequence,result_attempt_id,point_content_signature,gen_random_uuid(),
+              clock_timestamp()+interval '1 minute' FROM progressive_worker_evidence_attempts LIMIT 1`, 0],
+          [sql`INSERT INTO progressive_cfd_attempts SELECT id FROM sim_jobs`, 1],
+        ] as const) {
+          const reset = new Error("restore closed mirror");
+          try {
+            await db.transaction(async () => {
+              await db.execute(change);
+              await sample(1, cpu);
+              throw reset;
+            });
+          } catch (error) { if (error !== reset) throw error; }
+        }
+        // A pending job outside the heartbeat registration still vetoes drain.
+        await db.execute(sql`INSERT INTO sim_jobs(id,status) VALUES(gen_random_uuid(),'pending')`);
+        await sample(0, 0, false);
+        await db.execute(sql`DELETE FROM sim_jobs WHERE status='pending'`);
+        await sample(0);
+        await db.execute(sql`UPDATE sim_jobs SET ingest_lease_expires_at=clock_timestamp()-interval '1 second'`);
+        await sample(1);
+        expect(await claimJobForIngest(db, input.executionId)).not.toBeNull();
+        await sample(1); // A real direct reclaim cleared finishedAt.
+        throw rollback;
+      });
+    } catch (error) { if (error !== rollback) throw error; }
+  }, { pendingCount: 1 });
+}, 30_000);
 
 it.each(["nullable lease", "mismatched status", "mismatched assignment"] as const)(
   "keeps %s terminal mirror on normal inspection",
