@@ -16,6 +16,7 @@ import {
   canonicalReportJson,
   type ReportJson,
 } from "@aerodb/db/progressive-report-archive";
+import { prepareLargeLocalStagingGroup } from "./progressive-worker-local-staging";
 import { LegacyOriginSigner } from "@aerodb/db/legacy-report-signature";
 // This module is loaded afresh inside the bounded preparation process.
 // Avoid bootstrapping unrelated DB services through the package barrel.
@@ -31,8 +32,7 @@ import {
   type LegacyWorkerProductReadRequest,
 } from "./legacy-worker-report-product-read";
 import {
-  budgetIdentity,
-  reportTokenIdentity,
+  headerIdentity,
   historicalWorkerStagingOwner,
 } from "./progressive-worker-staging-copies";
 import {
@@ -196,27 +196,6 @@ async function coldPageCatalog(
   return { request, rows, pins: JSON.stringify(rows.map((r) => r.identity)) };
 }
 
-function headerIdentity(envelope: ReportJson): string | undefined {
-  const {
-    sequence: _sequence,
-    result: _result,
-    status,
-    ...rest
-  } = reportJsonObject(envelope);
-  const {
-    updated_at: clock,
-    solver_budget_progress: _budget,
-    ...fixed
-  } = reportJsonObject(status!);
-  if (
-    clock !== undefined &&
-    (typeof clock !== "string" || !Number.isFinite(Date.parse(clock)))
-  )
-    return;
-  const budget = budgetIdentity(envelope);
-  if (budget === undefined) return;
-  return reportTokenIdentity({ ...rest, status: fixed }) + ":" + budget;
-}
 interface Original {
   sequence: number;
   signature: string;
@@ -401,6 +380,7 @@ async function targetRows(
   job: string,
   sequences: number[],
   lock = false,
+  localHash?: string,
 ) {
   return db.execute(sql`SELECT r.sequence::float8 AS seq,r.content_signature AS sig,r.archive_bundle_id::text AS bundle,
     ${digest(sql`to_jsonb(r.*)`)} AS identity
@@ -409,7 +389,10 @@ async function targetRows(
         sequences.map((s) => sql`${s}`),
         sql`,`,
       )})
-      AND r.archived_at IS NOT NULL AND r.archive_bundle_id IS NOT NULL AND r.report->>'archivedReport'='true'
+      AND ${localHash
+        ? sql`r.archived_at IS NULL AND r.archive_bundle_id IS NULL AND r.report->>'archivedReport' IS DISTINCT FROM 'true'
+            AND r.result_payload_hash=${localHash}`
+        : sql`r.archived_at IS NOT NULL AND r.archive_bundle_id IS NOT NULL AND r.report->>'archivedReport'='true'`}
       AND r.acknowledged_at IS NOT NULL
       AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_evidence_receipts e WHERE e.sim_job_id=r.sim_job_id AND e.sequence=r.sequence)
       AND NOT EXISTS(SELECT 1 FROM public.progressive_worker_report_conflicts c WHERE c.sim_job_id=r.sim_job_id AND c.sequence=r.sequence)
@@ -476,6 +459,7 @@ interface PreparedPage {
   sequence: number;
   owner: string;
   groups: PreparedGroup[];
+  localHash?: string;
   catalogs: { job: string; sequence: number; catalog: Catalog }[];
   expires: number;
   metrics: Readonly<
@@ -513,7 +497,6 @@ async function prepareHistoricalWorkerStagingPage(
   if (!owner) return null;
   const catalogStarted = performance.now();
   const catalog = await coldPageCatalog(db, job, sequence);
-  if (!catalog) return null;
   const budget: ReadBudget = {
     pages: 0,
     logical: 0,
@@ -526,6 +509,27 @@ async function prepareHistoricalWorkerStagingPage(
       catalogMs: performance.now() - catalogStarted,
     },
   };
+  if (!catalog) {
+    // Only still-local, normalized reports can enter this branch. No missing
+    // or invalid archive can be replaced by a payload dictionary lookup.
+    const startedCpu = process.cpuUsage();
+    const local = await prepareLargeLocalStagingGroup(
+      db, job, sequence, owner.envelope as ProgressiveRemoteExecutionEnvelope,
+      signal, MAX_MEMBERS, MAX_HEADERS,
+    );
+    if (!local || Date.now() >= expires) return null;
+    const cpu = process.cpuUsage(startedCpu);
+    budget.phaseMs.localProofCpuMs = (cpu.user + cpu.system) / 1000;
+    return {
+      job, sequence, owner: String(owner.identity), expires, catalogs: [],
+      localHash: local.group.original.resultSha,
+      groups: [local.group],
+      metrics: {
+        ...budget, headers: local.headers, logical: local.group.original.resultBytes,
+        preparationMs: Date.now() - started, processMaxRssKiB: process.resourceUsage().maxRSS,
+      },
+    };
+  }
   // Keep the signer's single exact prefix/result match across the two reads.
   // It still checks each member's own envelope, identity and signature.
   const signer = new LegacyOriginSigner();
@@ -739,6 +743,7 @@ async function coverPreparedHistoricalWorkerStagingPage(
       job,
       group.targets.map((t) => t.seq),
       true,
+      page.localHash,
     );
     if (
       JSON.stringify(
@@ -779,6 +784,8 @@ async function coverPreparedHistoricalWorkerStagingPage(
         ${JSON.stringify(group.points)}::jsonb,${owner.promise}::uuid,${owner.solver}::uuid
       FROM jsonb_to_recordset(${JSON.stringify(group.targets)}::jsonb) m(seq bigint,sig text)
       ON CONFLICT(sim_job_id,sequence) DO NOTHING RETURNING sequence`);
+    if (page.localHash && inserted.length !== group.targets.length)
+      throw new Error("Historical local staging page changed before commit");
     count += inserted.length;
     signal.throwIfAborted();
     if (Date.now() >= page.expires)
