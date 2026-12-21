@@ -1,7 +1,9 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import type { FastWakePolicyScope } from "@aerodb/db";
+import type {
+  activateFastWakePolicy, disableFastWakePolicy, FastWakePolicyScope, previewFastWakePolicy,
+} from "@aerodb/db";
 
 const HELP = `HUB only. Review a bounded steady simpleFoam FAST retry using blockmesh-cgrid-fast-wake-v1.
 node --import tsx src/fast-wake-policy-cli.ts preview|activate|disable
@@ -18,6 +20,12 @@ class InvalidCommand extends Error {}
 type Command = { scope: FastWakePolicyScope } & (
   | { action: "preview" }
   | { action: "activate" | "disable"; reviewSha256: string }
+);
+
+type FastWakePolicyReceipt = { version: 1 } & (
+  | { action: "preview"; result: Awaited<ReturnType<typeof previewFastWakePolicy>> }
+  | { action: "activate"; result: Awaited<ReturnType<typeof activateFastWakePolicy>> }
+  | { action: "disable"; result: Awaited<ReturnType<typeof disableFastWakePolicy>> }
 );
 
 export function parseFastWakePolicyCli([action, ...args]: string[]): Command {
@@ -56,7 +64,7 @@ export function parseFastWakePolicyCli([action, ...args]: string[]): Command {
 }
 
 /** One dedicated process, without the sweeper service, its listeners or engine client. */
-export async function runFastWakePolicyCli(args: string[]) {
+export async function runFastWakePolicyCli(args: string[]): Promise<FastWakePolicyReceipt> {
   const command = parseFastWakePolicyCli(args);
   const { action, scope } = command;
   const { assertProgressiveStorageEvidenceRecoveryRole, assertProgressiveStorageEvidenceRecoveryHost } =
@@ -95,10 +103,9 @@ export async function runFastWakePolicyCli(args: string[]) {
       visitRemoteSharedResult: reports.visitRemoteSharedResult.bind(reports),
     });
     try {
-      const result = action === "preview"
-        ? await previewFastWakePolicy(client.db, scope)
-        : await activateFastWakePolicy(client.db, scope, command.reviewSha256);
-      return { version: 1, action, result };
+      if (action === "preview")
+        return { version: 1, action, result: await previewFastWakePolicy(client.db, scope) };
+      return { version: 1, action, result: await activateFastWakePolicy(client.db, scope, command.reviewSha256) };
     } finally {
       installProgressiveReportArchiveReader(null);
     }
