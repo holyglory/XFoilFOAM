@@ -484,23 +484,29 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
         closedProgressiveFiles: { complete: true, outcome: "duplicate-files", planSha256: witness.plan,
           scientificSha256: "6".repeat(64), files: ordinary.files, bytes: ordinary.bytes, verifiedArchives: 1 } })}::jsonb
         WHERE id=${jobId}::uuid`);
+      const snapshotReads: Record<string, SQL> = {};
+      for (const table of ["sim_jobs", "result_attempts", "results", "solver_evidence_artifacts", "progressive_worker_reports",
+        "progressive_remote_reports", "progressive_remote_dispatches", "progressive_remote_progress_receipts",
+        "progressive_worker_evidence_attempts", "progressive_worker_hub_receipts", "progressive_worker_archive_receipts",
+        "progressive_worker_archive_reclaims", "progressive_historical_raw_archives"]) {
+        snapshotReads[table] = sql`SELECT to_jsonb(r) AS row FROM ${sql.identifier(table)} r
+          WHERE ${sql.identifier(table === "sim_jobs" ? "id" : "sim_job_id")}=${jobId}::uuid ORDER BY to_jsonb(r)::text`;
+      }
+      snapshotReads.promise = sql`SELECT to_jsonb(p) FROM sync_sweep_promises p WHERE id=${fixture.promiseId}::uuid`;
+      snapshotReads.upload = sql`SELECT to_jsonb(u) FROM sync_brokered_evidence_uploads u WHERE id=${upload}::uuid`;
+      snapshotReads.references = sql`SELECT to_jsonb(r) FROM remote_asset_references r WHERE result_attempt_id=${canonical.resultAttemptId}::uuid ORDER BY id`;
+      snapshotReads.solver = sql`SELECT to_jsonb(s) FROM registered_remote_solvers s WHERE id=${solver}::uuid`;
+      snapshotReads.settings = sql`SELECT enabled,instance_id,remote_solver_registered_id,upstream_base_url,
+        encode(sha256(convert_to(COALESCE(remote_solver_auth_token,''),'UTF8')),'hex') AS token_sha256
+        FROM sync_api_settings WHERE id=1`;
+      // Aggregate each ordered result separately so empty sets, duplicates and
+      // column names survive. Only the statement is reused across checkpoints.
+      const snapshotQuery = sql`SELECT ${sql.join(Object.entries(snapshotReads).map(([name, read]) =>
+        sql`(SELECT coalesce(json_agg(entry), '[]'::json) FROM (${read}) entry) AS ${sql.identifier(name)}`), sql`, `)}`;
       const snapshot = async () => {
-        const state: Record<string, unknown> = {};
-        for (const table of ["sim_jobs", "result_attempts", "results", "solver_evidence_artifacts", "progressive_worker_reports",
-          "progressive_remote_reports", "progressive_remote_dispatches", "progressive_remote_progress_receipts",
-          "progressive_worker_evidence_attempts", "progressive_worker_hub_receipts", "progressive_worker_archive_receipts",
-          "progressive_worker_archive_reclaims", "progressive_historical_raw_archives"]) {
-          state[table] = await db.execute(sql`SELECT to_jsonb(r) AS row FROM ${sql.identifier(table)} r
-            WHERE ${sql.identifier(table === "sim_jobs" ? "id" : "sim_job_id")}=${jobId}::uuid ORDER BY to_jsonb(r)::text`);
-        }
-        state.promise = await db.execute(sql`SELECT to_jsonb(p) FROM sync_sweep_promises p WHERE id=${fixture.promiseId}::uuid`);
-        state.upload = await db.execute(sql`SELECT to_jsonb(u) FROM sync_brokered_evidence_uploads u WHERE id=${upload}::uuid`);
-        state.references = await db.execute(sql`SELECT to_jsonb(r) FROM remote_asset_references r WHERE result_attempt_id=${canonical.resultAttemptId}::uuid ORDER BY id`);
-        state.solver = await db.execute(sql`SELECT to_jsonb(s) FROM registered_remote_solvers s WHERE id=${solver}::uuid`);
-        state.settings = await db.execute(sql`SELECT enabled,instance_id,remote_solver_registered_id,upstream_base_url,
-          encode(sha256(convert_to(COALESCE(remote_solver_auth_token,''),'UTF8')),'hex') AS token_sha256
-          FROM sync_api_settings WHERE id=1`);
-        return state;
+        const rows = await db.execute(snapshotQuery);
+        expect(rows).toHaveLength(1);
+        return rows[0]!;
       };
       const f = { db, job: jobId, solver, promise: fixture.promiseId, upload, assignment,
         attempt: canonical.resultAttemptId, snapshot, body: { source: { instanceId: instance, solverId: solver,
@@ -631,6 +637,10 @@ it("keeps registration, native reads, recovery and journaled release bound to ex
       // Roll back ambiguous/path-only rows before ordinary native validation;
       // they must affect the closure stamp, never become accepted evidence.
       const authoritySnapshot = await f.snapshot();
+      // Compare once against the original individual reads on the populated fixture.
+      const individual: Record<string, unknown> = {};
+      for (const [name, read] of Object.entries(snapshotReads)) individual[name] = Array.from(await f.db.execute(read));
+      expect(authoritySnapshot).toEqual(individual);
       const rollbackAuthority = new Error("Rollback authority selection regression");
       await expect(f.db.transaction(async transaction => {
         const tx = transaction as unknown as DB;
