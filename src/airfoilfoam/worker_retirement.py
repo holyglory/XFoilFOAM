@@ -465,7 +465,8 @@ def _scientific(root, packet):
                 archive_attempts.add(source["remoteResultAttemptId"])
                 if rans:
                     case = PurePosixPath(key).parents[1]
-                    steady_cases.setdefault(case, []).append((manifest, restored_times.pop(item["brokeredUploadId"], None)))
+                    steady_cases.setdefault(case, []).append(
+                        (manifest, restored_times.pop(item["brokeredUploadId"], None), attempt))
                 if success and not rans:
                     exports = verified_transient_vtk(root, key, manifest)
                     for name, identities in exports.items():
@@ -515,6 +516,140 @@ _ZONE_PATH = r"constant/polyMesh/(?:(?:cell|face|point)Zones|sets/nonOrthoFaces)
 _MATERIAL_DOMAIN_DIAGNOSTIC = "material-domain-diagnostic.json"
 
 
+def _pressure_startup(root, case, point, members, own, single):
+    """Bind the one selected cold startup to its own restored a0 evidence.
+
+    Both tail recipes write the V1 decision. A V1 segmented start has no
+    separate gate file. Refused stock starts live under a different mesh and
+    archive prefix and cannot confer ownership of a selected case (or vice versa).
+    """
+    tail = point.get("fast_rho_tail_hold_guard")
+    selector = point.get("fast_gas_selector_hold_guard")
+    receipt = "pressure-initialization.json"
+    if tail is None and (selector is None or
+                         selector.get("selected") == "segmented" and selector.get("version") == 1):
+        # A missing guard and missing local decision must not turn a gated
+        # attempt into ordinary scratch. Ignore only the normal initializer.
+        require(not any(name.startswith("openfoam/pressure_initialization/") and name.count("/") == 4 and
+                        name.endswith(".json") and not name.endswith("/" + receipt) for name in members),
+                "archived pressure decision lacks its selected owner")
+        return
+    require(single and point.get("fast_wake_hold_guard") is None and (tail is None) != (selector is None),
+            "ambiguous pressure startup owner")
+    guard = tail if tail is not None else selector
+    version = guard["version"]
+    require(type(version) is int and version in (1, 2), "unsupported pressure startup version")
+    if tail is not None:
+        decision = "rho-tail-subsonic-v1.json"
+    else:
+        selected = guard["selected"]
+        require(selected in ("stock", "segmented"), "unknown selected pressure startup")
+        decision = f"{selected}-subsonic-v{version}.json"
+
+    prefix = f"openfoam/pressure_initialization/{case.name}/"
+    starts = [name for name in members if name.startswith("openfoam/pressure_initialization/")]
+    gates = [name for name in starts if name.endswith("/" + decision)]
+    require(len(gates) == 1 and gates[0].startswith(prefix), "missing or ambiguous pressure decision")
+    scope = PurePosixPath(gates[0]).parent.name
+    require(re.fullmatch(r"attempt-[0-9a-f]{32}", scope), "invalid pressure attempt")
+    folder = case / "pressure_initialization" / scope
+    archived = prefix + scope + "/"
+    witness = f"openfoam/logs/{case.name}/{receipt}"
+    expected = {name: "dictionary" for name in (
+        "pXfoilfoamInitial", "U.freestream", "U.auxiliary", "U.potential", "U.applied",
+        "original/0/p", "original/0/T", "original/constant/thermophysicalProperties",
+        "system/controlDict", "system/fvSchemes", "system/fvSolution")}
+    for optional in ("system/blockMeshDict", "system/decomposeParDict"):
+        if archived + optional in members:
+            expected[optional] = "dictionary"
+    expected.update({receipt: "quality_evidence", decision: "quality_evidence", "log.potentialFoam": "log"})
+    require(set(starts) == {archived + name for name in expected}, "incomplete or unknown pressure startup")
+    selection = "openfoam/fast_gas_selector/selection.json"
+    stock = "openfoam/fast_gas_selector/stock/pressure_initialization/"
+    artifacts = {}
+    for record in point["evidence_artifacts"]:
+        name = record["path"].removeprefix("a0/evidence/")
+        if name in (witness, selection) or name.startswith(("openfoam/pressure_initialization/", stock)):
+            require(record["path"] == "a0/evidence/" + name and name not in artifacts,
+                    "ambiguous pressure artifact")
+            artifacts[name] = record
+
+    def verified(name, role):
+        entry, record = members.get(name), artifacts.get(name)
+        require(entry and record and entry.get("role") == role and
+                type(entry["byteSize"]) is int and entry["byteSize"] > 0 and
+                record["kind"] == ("field_data" if role == "quality_evidence" else role) and
+                (record["role"], record["byte_size"], record["sha256"]) ==
+                (role, entry["byteSize"], entry["sha256"]), "pressure artifact differs from restored member")
+        return entry
+
+    if selector is not None:
+        require(verified(selection, "quality_evidence")["sha256"] == selector["selection_sha256"],
+                "pressure selection differs from archived source")
+        if selector["selected"] == "segmented":
+            # Only validate the predecessor. Its copy under selector-startup is
+            # not a file in this case and gets no deletion authority here.
+            refusal = {"stock_sonic": "stock-sonic-refusal-v2.json",
+                       "enthalpy": "stock-enthalpy-refusal-v2.json"}[selector["trigger"]]
+            prior = [name for name in members if name.startswith(stock) and name.endswith(".json")
+                     and not name.endswith("/" + receipt)]
+            require(len(prior) == 1 and selector["stock_decision_sha256"] != selector["selected_gate_sha256"] and
+                    re.fullmatch(r"attempt-[0-9a-f]{32}/" + re.escape(refusal), prior[0][len(stock):]) and
+                    PurePosixPath(prior[0]).parent.name != scope and
+                    verified(prior[0], "quality_evidence")["sha256"] == selector["stock_decision_sha256"],
+                    "unbound replaced pressure startup")
+        else:
+            require(not any(name.startswith(stock) for name in members) and
+                    (version == 1 or selector["trigger"] == "none" and
+                     selector["stock_decision_sha256"] == selector["selected_gate_sha256"]),
+                    "unexpected stock pressure predecessor")
+    else:
+        require(not any(name.startswith("openfoam/fast_gas_selector/") for name in members),
+                "unexpected selector in pressure tail")
+
+    own(case / receipt, verified(witness, "quality_evidence"), "quality_evidence")
+    for name, role in expected.items():
+        own(folder / name, verified(archived + name, role), role)
+    _pressure_documents(root / folder, members, archived, witness, decision, selector)
+
+
+def _pressure_documents(directory, members, archived, witness, decision, selector):
+    """The selected decision, initializer and original inputs must describe the same projection."""
+    receipt = "pressure-initialization.json"
+    version = selector["version"] if selector is not None else 1
+
+    def document(name):
+        path = directory / name
+        require(stat.S_ISREG(path.lstat().st_mode), "invalid pressure receipt file")
+        raw, value = regular_json(path, 64 * 1024)
+        require(hashlib.sha256(raw).hexdigest() == members[archived + name]["sha256"],
+                "pressure receipt changed")
+        return raw, value
+
+    _, init = document(receipt)
+    require(init["version"] == 3 and init["kind"] == "velocity-only-potential-initialization" and
+            init["attempt_directory"] == directory.name and init["startup_mode"] == "potential" and
+            init["applied"] is True and init["error"] is None and init["fallback_reason"] is None and
+            init["protected_sha256"] == {p: members[archived + "original/" + p]["sha256"]
+                                         for p in ("0/p", "0/T", "constant/thermophysicalProperties")},
+            "pressure initializer differs from archived inputs")
+    raw, data = document(decision)
+    projection = data["projection"]
+    require(raw == _encode(data) + b"\n" and
+            type(data["version"]) is int and data["version"] == version and
+            data["guard"] == "conserved_total_enthalpy_subsonic_v1" and data["gate"]["subsonic"] is True and
+            projection["attempt_directory"] == directory.name and projection["applied"] is True and
+            projection["fallback_reason"] is None and
+            all(projection[key] == init[key] for key in ("velocity_sha256", "proposed_velocity_sha256")) and
+            projection["receipt_sha256"] == members[archived + receipt]["sha256"] == members[witness]["sha256"] and
+            all(projection[key] == members[archived + name]["sha256"] for key, name in (
+                ("freestream_sha256", "U.freestream"), ("velocity_sha256", "U.applied"),
+                ("proposed_velocity_sha256", "U.potential"), ("potential_log_sha256", "log.potentialFoam"))) and
+            (version == 1 or data["decision"] == "none" and
+             selector["selected_gate_sha256"] == members[archived + decision]["sha256"]),
+            "pressure decision differs from selected startup")
+
+
 def _marched_working_files(root, case, sources):
     """Only accepted, independently restored angles of this exact base case.
 
@@ -535,7 +670,7 @@ def _marched_working_files(root, case, sources):
         require(entry.get("role") == role and identities.setdefault(path.as_posix(), identity) == identity,
                 "ambiguous archived RANS member")
 
-    for manifest, saved in sources:
+    for manifest, saved, point in sources:
         require(_case_path(root.name, manifest["casePath"], case) == case ==
                 _case_path(root.name, manifest["postPath"], case), "unowned steady solver")
         excluded = tuple(PurePosixPath(ex) for ex in (*manifest.get("bundleExcludes", []), "frames"))
@@ -564,6 +699,7 @@ def _marched_working_files(root, case, sources):
                     dictionaries.add(name.parts[3])
                 own(case / name.relative_to("openfoam"), entry, "dictionary")
         require(logs == requests and dictionaries <= requests, "unpaired RANS hold log and request")
+        _pressure_startup(root, case, point, members, own, len(sources) == 1)
         if saved is not None:
             require(manifest.get("windowStart") is None and manifest.get("windowEnd") is None,
                     "steady VTK has a transient field window")
@@ -660,7 +796,10 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
     marched = (copies or {}).get("marchedFiles", {})
     exact_trees = tuple(f"{case}/{folder}/" for case in (copies or {}).get("marchedCases", ())
                         for folder in ("VTK", "system/ransHold"))
-    exact_dirs = {path.rsplit("/", 1)[0] for path in marched if path.startswith(exact_trees)}
+    exact_trees += tuple(f"{case}/pressure_initialization/" for case in (copies or {}).get("marchedCases", ())
+                         if f"{case}/pressure-initialization.json" in marched)
+    exact_dirs = {parent.as_posix() for path in marched if path.startswith(exact_trees)
+                  for parent in PurePosixPath(path).parents}
     outstanding = set(marched)
     require(not outstanding or (content and not detached), "unsealed marched RANS inventory")
     required_files = (copies or {}).get("requiredFiles", {})
