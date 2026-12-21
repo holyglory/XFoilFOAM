@@ -869,6 +869,8 @@ export async function settleProgressiveCfdExecution(
     const archived = gas ? fastGasSelectorArchivedHoldSql : rho ? fastRhoTailArchivedHoldSql : fastWakeArchivedHoldSql;
     const sources = await connection.execute(sql`
       SELECT receipt.result_attempt_id, raw.regime, raw.unsteady,
+        ${compact ? sql`raw.sim_job_id = attempt.sim_job_id AND raw.status = 'failed'
+          AND NOT raw.valid_for_polar AND NOT raw.converged AS failed_compact,` : sql``}
         ${pilot ? sql`raw.sim_job_id=attempt.sim_job_id AND
           ${archived(sql`raw`)}` : sql`false`} AS archived_hold,
         receipt.evidence_signature, ${attemptDigestColumns(sql`raw`, true)} FROM progressive_cfd_attempts attempt
@@ -990,6 +992,8 @@ export async function settleProgressiveCfdExecution(
       // An execution marker and the spent V5 token must agree. Neither a
       // missing marker nor a failed proof can give this unit another try.
       const singleUse = compact || unit.compact_claim === true;
+      const exactCompact = compact && unit.compact_claim === true && unit.cohort_valid === true &&
+        units.length === 1 && unit.attempts === 1 && unit.recorded_attempts === 1 && unit.count === 1;
       const neverStarted =
         (stop.proof as EngineExecutionStopProof).ownership_basis ===
           "never_started_cancellation_fence" &&
@@ -1078,15 +1082,18 @@ export async function settleProgressiveCfdExecution(
             job.mesher === "blockmesh-cgrid" && !rho && !unit.rho_claim && !unit.wake_claim &&
             unit.gas_claim === true && unit.stage === 2 && unit.accepted === true
           : rho || unit.rho_claim
-          ? (singleUse ? compact && unit.compact_claim === true && units.length === 1 &&
-              unit.attempts === 1 && unit.recorded_attempts === 1 && unit.count === 1
-            : job.rho_tail === 1) && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
+          ? (singleUse ? exactCompact : job.rho_tail === 1) && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
             unit.rho_claim === true && unit.cohort_valid === true && unit.stage === 2 && unit.accepted === true
           : wake || unit.wake_claim
           ? job.mesher === FAST_WAKE_MESHER_V1 && unit.wake_claim === true && unit.stage === 2 && unit.accepted === true
           : unit.accepted === true || (unit.stage === 2 && unit.informative === true));
+      // A fit cannot credit a failed, single-use V5 result. Leave the fit
+      // queued independently when closing this exact stopped attempt.
+      const failedCompact = exactCompact && job.mesher === "blockmesh-cgrid" && !gas &&
+        !unit.gas_claim && !unit.wake_claim && unit.outcome === "running" && job.ingestedAt != null &&
+        sources.length === 1 && sources[0].failed_compact === true;
       if (
-        (!complete || recoverableStoredEvidence) &&
+        (!complete || recoverableStoredEvidence) && !failedCompact &&
         unit.numerical_recovery !== true &&
         unit.stage === 2 &&
         Number(unit.count) > 0 &&
