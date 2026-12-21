@@ -14,7 +14,7 @@ import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture
 const { rollback, compose, bindNext, exerciseFastPilotReport } = pilotFixture;
 type RetainPilotArchive = Parameters<typeof exerciseFastPilotReport>[2];
 
-export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector=false) {
+export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector?: 1 | 2) {
   const {previewFastRhoTailPolicy,activateFastRhoTailPolicy,disableFastRhoTailPolicy} =
     await import("../src/progressive-fast-rho-tail-policy");
   const { OPENCFD_2606_NUMERICS2_ENGINE } = await import("../../engine-client/src/engine-identity");
@@ -52,9 +52,11 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
         solverBudgetVersion:2,fastRhoTailVersion:version,remoteSolverId:solver,preferredWorkId:String(units[0].work_id)});
     expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(false);
     if (selector) {
-      const {previewFastGasSelectorPolicy,activateFastGasSelectorPolicy} =
-        await import("../src/progressive-fast-rho-tail-policy");
-      const {wantsFastGasSelectorProbe} = await import("../src/progressive-fast-wake-probe");
+      const api = await import("../src/progressive-fast-rho-tail-policy");
+      const v2 = selector===2;
+      const previewFastGasSelectorPolicy = v2 ? api.previewFastGasSelectorPolicyV2 : api.previewFastGasSelectorPolicy;
+      const activateFastGasSelectorPolicy = v2 ? api.activateFastGasSelectorPolicyV2 : api.activateFastGasSelectorPolicy;
+      const {wantsFastGasSelectorProbe,wantsFastGasSelectorV2Probe} = await import("../src/progressive-fast-wake-probe");
       const {pauseCampaign} = await import("../src/campaigns");
       await expect(previewFastGasSelectorPolicy(db,scope)).rejects.toThrow("fresh exact");
       await pauseCampaign(db,campaignId);
@@ -65,17 +67,24 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
         .rejects.toThrow("review changed");
       const one = {...scope,unitIds:[scope.unitIds[0]]};
       const {reviewSha256:digest,review} = await previewFastGasSelectorPolicy(db,one);
-      expect(review.recipe).toBe("openfoam-fast-gas-selector-v1");
+      expect(review.recipe).toBe(`openfoam-fast-gas-selector-v${selector}`);
+      const other = v2 ? api.activateFastGasSelectorPolicy : api.activateFastGasSelectorPolicyV2;
+      await expect(other(db,one,digest)).rejects.toThrow("review changed");
       expect(review.units[0].originalRecipeId).not.toBe(review.units[0].recipeId);
       expect(await activateFastGasSelectorPolicy(db,one,digest)).toMatchObject({activated:true,enabled:true});
       expect(await activateFastGasSelectorPolicy(db,one,digest)).toMatchObject({activated:false,enabled:true});
       await expect(activateFastGasSelectorPolicy(db,scope,both.reviewSha256)).rejects.toThrow("different review");
       expect(await wantsFastGasSelectorProbe(db,solverId,gateway)).toBe(false);
-      expect(await wantsFastGasSelectorProbe(db,solverId,{...gateway,fastGasSelectorGatewayVersion:1})).toBe(true);
+      await expect(other(db,one,digest)).rejects.toThrow("different review");
+      const bothGateways = {...gateway,fastGasSelectorGatewayVersion:1,fastGasSelectorV2GatewayVersion:2};
+      expect(await wantsFastGasSelectorProbe(db,solverId,bothGateways)).toBe(!v2);
+      expect(await wantsFastGasSelectorV2Probe(db,solverId,bothGateways)).toBe(v2);
+      expect(await wantsFastGasSelectorV2Probe(db,solverId,{...gateway,fastGasSelectorGatewayVersion:1})).toBe(false);
       expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(false);
-      await pilotFixture.verifyDedicatedFastWindow(db,one,digest,"gas",async next=>{
+      await pilotFixture.verifyDedicatedFastWindow(db,one,digest,v2 ? "gas-v2" : "gas",async next=>{
         expect(next.scope.recipeId).toBe(review.units[0].recipeId);
-        for (const scenario of ["rejected","changed-selection","accepted-stock","accepted"] as const) {
+        for (const scenario of ["rejected","changed-selection","accepted-stock","accepted",
+          ...(v2 ? ["changed-stock","changed-gate","accepted-sonic"] as const : [])] as const) {
           await rollback(db,`selector ${scenario}`,async tx=>{
             await exerciseFastPilotReport(tx,next,archive,scenario);
           });

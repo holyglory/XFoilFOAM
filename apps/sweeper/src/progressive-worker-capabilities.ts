@@ -10,6 +10,8 @@ import {
   fastRhoTailWorkersReady,
   fastGasSelectorGatewayReady,
   fastGasSelectorWorkersReady,
+  fastGasSelectorV2GatewayReady,
+  fastGasSelectorV2WorkersReady,
   fastWakeGatewayReady,
   fastWakeWorkersReady,
   isEngineIdentity,
@@ -24,6 +26,7 @@ interface Observation {
   wakeSolverId?: string;
   rhoSolverId?: string;
   gasSolverId?: string;
+  gasV2SolverId?: string;
   checkedAt: number;
   sampledAt: string;
   capabilities: ProgressiveRemoteCapabilities | null;
@@ -36,6 +39,7 @@ type ProbeRequests = WeakMap<DB, { solverId: string; requestedAt: number }>;
 const wakeRequests: ProbeRequests = new WeakMap();
 const rhoRequests: ProbeRequests = new WeakMap();
 const gasRequests: ProbeRequests = new WeakMap();
+const gasV2Requests: ProbeRequests = new WeakMap();
 
 /** A successful authenticated heartbeat can request observation, never admission.
  * The existing refresh loop owns all broker work. No timer or job is created. */
@@ -63,6 +67,15 @@ export function recordFastGasSelectorProbeRequest(db: DB, solverId: string, requ
     gasRequests.delete(db);
     const observation = observations.get(db);
     if (observation) delete observation.gasSolverId;
+  }
+}
+
+export function recordFastGasSelectorV2ProbeRequest(db: DB, solverId: string, requested: boolean) {
+  if (requested) gasV2Requests.set(db, { solverId, requestedAt: performance.now() });
+  else {
+    gasV2Requests.delete(db);
+    const observation = observations.get(db);
+    if (observation) delete observation.gasV2SolverId;
   }
 }
 
@@ -98,8 +111,14 @@ export function progressiveWorkerCapabilityMetadata(
     progressiveExecution = { ...progressiveExecution };
     delete progressiveExecution.fastGasSelectorVersion;
   }
+  if (progressiveExecution?.fastGasSelectorV2Version &&
+      (observation?.gasV2SolverId !== solverId || !requested(gasV2Requests, db, solverId, now))) {
+    progressiveExecution = { ...progressiveExecution };
+    delete progressiveExecution.fastGasSelectorV2Version;
+  }
   if (progressiveExecution?.fastGasProjectionVersion &&
-      !progressiveExecution.fastRhoTailVersion && !progressiveExecution.fastGasSelectorVersion) {
+      !progressiveExecution.fastRhoTailVersion && !progressiveExecution.fastGasSelectorVersion &&
+      !progressiveExecution.fastGasSelectorV2Version) {
     delete progressiveExecution.fastGasProjectionVersion;
   }
   return {
@@ -134,12 +153,14 @@ export async function refreshProgressiveWorkerCapabilities(
       const probe = requested(wakeRequests, db, solverId, checkedAt);
       const rhoProbe = requested(rhoRequests, db, solverId, checkedAt);
       const gasProbe = requested(gasRequests, db, solverId, checkedAt);
-      const [health, inventory, rhoWorkers, gasWorkers, workers] = await Promise.race([
+      const gasV2Probe = requested(gasV2Requests, db, solverId, checkedAt);
+      const [health, inventory, rhoWorkers, gasWorkers, gasV2Workers, workers] = await Promise.race([
         Promise.all([
           engine.healthDetails({ timeoutMs: 5000 }),
           engine.capabilities({ timeoutMs: 5000 }),
           rhoProbe ? engine.fastRhoTailWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
           gasProbe ? engine.fastGasSelectorWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
+          gasV2Probe ? engine.fastGasSelectorV2Workers({ timeoutMs: 4500 }).catch(() => null) : null,
           probe ? engine.fastWakeWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
         ]),
         new Promise<never>((_, reject) => {
@@ -184,6 +205,11 @@ export async function refreshProgressiveWorkerCapabilities(
             ...(gasProbe && fastGasSelectorWorkersReady(gasWorkers)
               ? { fastGasSelectorVersion: 1, fastGasProjectionVersion: 1 } : {}),
           } : {}),
+          ...(fastGasSelectorV2GatewayReady(health, inventory) ? {
+            fastGasSelectorV2GatewayVersion: 2,
+            ...(gasV2Probe && fastGasSelectorV2WorkersReady(gasV2Workers)
+              ? { fastGasSelectorV2Version: 2, fastGasProjectionVersion: 1 } : {}),
+          } : {}),
           ...(fastWakeGatewayReady(health, inventory) ? {
             fastWakeGatewayVersion: 1,
             ...(probe && fastWakeWorkersReady(workers) ? { fastWakeVersion: 1 } : {}),
@@ -216,6 +242,7 @@ export async function refreshProgressiveWorkerCapabilities(
         capabilities,
         rhoSolverId: solverId ?? undefined,
         gasSolverId: solverId ?? undefined,
+        gasV2SolverId: solverId ?? undefined,
         wakeSolverId: solverId ?? undefined,
         attemptedAt: checkedAt,
       });
@@ -225,6 +252,7 @@ export async function refreshProgressiveWorkerCapabilities(
       const retained = { ...previous.capabilities };
       delete retained.fastRhoTailVersion;
       delete retained.fastGasSelectorVersion;
+      delete retained.fastGasSelectorV2Version;
       delete retained.fastGasProjectionVersion;
       delete retained.fastWakeVersion;
       observations.set(db, { ...previous, capabilities: retained, attemptedAt: checkedAt });
@@ -257,6 +285,7 @@ export async function runProgressiveWorkerCapabilityService(
         wakeRequests.delete(db);
         rhoRequests.delete(db);
         gasRequests.delete(db);
+        gasV2Requests.delete(db);
       }
     } catch (error) {
       observations.delete(db);

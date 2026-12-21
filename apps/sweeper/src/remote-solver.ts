@@ -95,6 +95,7 @@ import {
   progressiveWorkerCapabilityMetadata,
   recordFastRhoTailProbeRequest,
   recordFastGasSelectorProbeRequest,
+  recordFastGasSelectorV2ProbeRequest,
   recordFastWakeProbeRequest,
   refreshProgressiveWorkerCapabilities,
 } from "./progressive-worker-capabilities";
@@ -1131,7 +1132,7 @@ async function heartbeat(
   // infer a drained worker from the hub inventory or free slots alone.
   const capabilities = progressiveMetadata?.progressiveExecution;
   const pilotProbe = capabilities?.fastRhoTailVersion === 1 || capabilities?.fastWakeVersion === 1 ||
-    capabilities?.fastGasSelectorVersion === 1;
+    capabilities?.fastGasSelectorVersion === 1 || capabilities?.fastGasSelectorV2Version === 2;
   const idlePilot = pilotProbe && configuredDeploymentRole() === "remote-solver" &&
     !settings.remoteSolverTransferPaused && activePromiseCount === 0 &&
     activeAoaCount === 0 && telemetry.execution.reservedCpuSlots === 0 &&
@@ -1189,6 +1190,7 @@ async function heartbeat(
     recordFastWakeProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-wake-probe") === "1");
     recordFastRhoTailProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-rho-tail-probe") === "1");
     recordFastGasSelectorProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-gas-selector-probe") === "1");
+    recordFastGasSelectorV2ProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-gas-selector-v2-probe") === "2");
   }
   return response.ok ? "ok" : "transient_failure";
 }

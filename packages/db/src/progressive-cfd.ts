@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { FAST_GAS_SELECTOR_RECIPE, FAST_RHO_TAIL_RECIPE, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, rhoTailOffersSql } from "./progressive-fast-rho-tail";
+import { gasSelectorRecipeVersion, FAST_RHO_TAIL_RECIPE, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, rhoTailOffersSql } from "./progressive-fast-rho-tail";
 import { fastWakeCandidateSql, fastWakeHeadsSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import {
   effectiveProgressiveStageSql,
@@ -300,6 +300,7 @@ export async function claimProgressiveCfdUnit(
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
     fastGasSelectorVersion?: number | null;
+    fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
     checkpointContinuationsOnly?: boolean;
     allowCheckpointContinuations?: boolean;
@@ -385,12 +386,12 @@ export async function claimProgressiveCfdUnit(
       !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion === 2 && input.fastWakeVersion === 1 ? input.remoteSolverId ?? "" : "";
     // A selector claim requires its own exclusive paused window.
-    const rhoKind: RhoPilotKind = pilot?.plan.gasReviewSha256 ? "gas_selector" : "rho_tail";
+    const rhoKind: RhoPilotKind = pilot?.plan.gasV2ReviewSha256 ? "gas_selector_v2" : pilot?.plan.gasReviewSha256 ? "gas_selector" : "rho_tail";
     const family = rhoPilot(rhoKind);
-    const rhoDigest = family.selector ? pilot?.plan.gasReviewSha256 : pilot?.plan.rhoReviewSha256;
-    const rhoSolver = (!pilot || (rhoDigest && pilot[family.capability]===1)) &&
+    const rhoDigest = family.selector ? pilot?.plan.gasV2ReviewSha256 ?? pilot?.plan.gasReviewSha256 : pilot?.plan.rhoReviewSha256;
+    const rhoSolver = (!pilot || (rhoDigest && pilot[family.capability]===family.version)) &&
       !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
-      input.solverBudgetVersion===2 && input[family.capability]===1 ? input.remoteSolverId ?? "" : "";
+      input.solverBudgetVersion===2 && input[family.capability]===family.version ? input.remoteSolverId ?? "" : "";
     if (pilot && !wakeSolver && !rhoSolver) return null;
     const ordinaryFresh = sql`(unit.id NOT IN (${rhoTailOffersSql()}) AND
       unit.id NOT IN (${rhoTailOffersSql(undefined,"gas_selector")}))`;
@@ -922,6 +923,7 @@ export async function claimProgressiveCfdUnit(
         SELECT permit.unit_id FROM ${family.policies} policy
         JOIN ${family.grants} permit USING(review_sha256)
         WHERE policy.plan_revision_id=${campaign.current_plan_revision_id}::uuid
+          AND policy.review->>'recipe'=${family.recipe}
           ${pilot ? sql`AND policy.review_sha256=${rhoDigest}` : sql``}
           AND permit.unit_id IN (${rhoTailOffersSql(rhoSolver,rhoKind)})
         ORDER BY permit.position LIMIT ${RHO_TAIL_LIMIT}`);
@@ -989,7 +991,7 @@ export async function claimProgressiveCfdUnit(
       if (!locked) return null;
       const current = await registeredWindowForNewClaim(connection,pilot.plan.solverId,true);
       if (!current || !("pilot" in current) || current.id!==registered!.id ||
-          (unit.wake ? current.pilot.fastWakeVersion : current.pilot[family.capability])!==1) return null;
+          (unit.wake ? current.pilot.fastWakeVersion!==1 : current.pilot[family.capability]!==family.version)) return null;
     }
     // Resolve ALL policy keys through the unchanged ordinary selector first.
     // Only its ordinary low-precise partition may exchange ordinal order for
@@ -1303,6 +1305,7 @@ export async function claimProgressiveCfdBatch(
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
     fastGasSelectorVersion?: number | null;
+    fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
     checkpointContinuationsOnly?: boolean;
     allowCheckpointContinuations?: boolean;
@@ -1333,7 +1336,7 @@ export async function claimProgressiveCfdBatch(
       ? Math.min(requested, STEADY_MAINTENANCE_MAX_CASES) : requested;
     const batch = [first];
     while (!first.budgetExtension && first.recipe.recipe_id!==FAST_RHO_TAIL_RECIPE &&
-           first.recipe.recipe_id!==FAST_GAS_SELECTOR_RECIPE &&
+           !gasSelectorRecipeVersion(first.recipe.recipe_id) &&
       (first.recipe.mesh as { mesher?: string } | undefined)?.mesher !== FAST_WAKE_MESHER &&
       batch.length < maximum) {
       const next = await claimProgressiveCfdUnit(connection, {

@@ -6,8 +6,8 @@ import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution
 import { isFastWakeRequestV1, usesFastWake } from "../../engine-client/src/fast-wake";
 import { assertRegisteredShortWorkOnlyDispatch, RegisteredShortWorkOnlyWait } from "./registered-short-work-only";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
-import { assertRhoTailExecutionOwner, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
-import { usesFastRhoTail, isFastRhoTailRequestV1, usesFastGasSelector, isFastGasSelectorRequestV1 } from "../../engine-client/src/fast-rho-tail";
+import { assertRhoTailExecutionOwner, gasSelectorRequestVersion, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
+import { usesFastRhoTail, isFastRhoTailRequestV1, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
 export const PROGRESSIVE_REMOTE_START_LEASE_SECONDS = 900;
@@ -235,9 +235,13 @@ export async function authorizeProgressiveRemoteStart(
     if (rho && (!solver.authenticated || !isFastRhoTailRequestV1(envelope.request) ||
         observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastRhoTailVersion !== 1))
       return { kind: "wait", reason: "Selected worker has not confirmed FAST rho tail v1" };
-    if (gas && (!solver.authenticated || !isFastGasSelectorRequestV1(envelope.request) ||
-        observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastGasSelectorVersion !== 1))
-      return { kind: "wait", reason: "Selected worker has not confirmed FAST gas selector v1" };
+    if (gas) {
+      const version = gasSelectorRequestVersion(envelope.request);
+      const worker = observedProgressiveRemoteCapabilities(solver.metadata, now);
+      if (!solver.authenticated || !version ||
+          (version===2 ? worker?.fastGasSelectorV2Version : worker?.fastGasSelectorVersion) !== version)
+        return { kind: "wait", reason: "Selected worker has not confirmed the requested FAST gas selector version" };
+    }
     if (wake && (!solver.authenticated || !isFastWakeRequestV1(envelope.request) ||
         observedProgressiveRemoteCapabilities(solver.metadata, now)?.fastWakeVersion !== 1))
       return { kind: "wait", reason: "Selected worker has not confirmed FAST wake v1" };

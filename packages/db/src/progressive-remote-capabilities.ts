@@ -8,6 +8,8 @@ export interface ProgressiveRemoteCapabilities {
   fastRhoTailVersion?: 1;
   fastGasSelectorGatewayVersion?: 1;
   fastGasSelectorVersion?: 1;
+  fastGasSelectorV2GatewayVersion?: 2;
+  fastGasSelectorV2Version?: 2;
   /** All serving workers confirmed the pre-solve gas projection check. */
   fastGasProjectionVersion?: 1;
   fastWakeGatewayVersion?: 1;
@@ -64,6 +66,11 @@ export function parseProgressiveRemoteCapabilities(
         isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
       ? {
           fastGasSelectorGatewayVersion: 1 as const,
+          ...(raw.fastGasSelectorV2GatewayVersion === 2 ? {
+            fastGasSelectorV2GatewayVersion: 2 as const,
+            ...(raw.fastGasSelectorV2Version === 2 && raw.fastGasProjectionVersion === 1
+              ? { fastGasSelectorV2Version: 2 as const, fastGasProjectionVersion: 1 as const } : {}),
+          } : {}),
           ...(raw.fastGasSelectorVersion === 1 && raw.fastGasProjectionVersion === 1
             ? { fastGasSelectorVersion: 1 as const, fastGasProjectionVersion: 1 as const } : {}),
         } : {}),

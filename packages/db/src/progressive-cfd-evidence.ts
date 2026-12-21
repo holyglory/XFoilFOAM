@@ -950,7 +950,7 @@ export async function recordProgressiveCfdEvidence(
       const tail = unit.snapshot.solver?.fastRhoTailVersion;
       const selector = unit.snapshot.solver?.fastGasSelectorVersion;
       if (usesFastGasSelector(engineRequest) || selector !== undefined) {
-        if (!payload || selector !== 1 || engineRequest.solver?.fast_gas_selector_version !== 1 ||
+        if (!payload || (selector !== 1 && selector !== 2) || engineRequest.solver?.fast_gas_selector_version !== selector ||
             tail !== undefined || mesher !== "blockmesh-cgrid" || payload.converged !== row.converged ||
             (row.valid_for_polar && payload.converged !== true))
           throw new ProgressiveRemoteEvidenceConflict("FAST gas selector evidence differs from its immutable execution");

@@ -1919,6 +1919,13 @@
       "when": 1797823200000,
       "tag": "0273_fast_gas_selector_pilot",
       "breakpoints": true
+    },
+    {
+      "idx": 274,
+      "version": "7",
+      "when": 1797832800000,
+      "tag": "0274_fast_gas_selector_v2",
+      "breakpoints": true
     }
   ]
 }

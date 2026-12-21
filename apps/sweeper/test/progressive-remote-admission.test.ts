@@ -15,6 +15,7 @@ import {
   recordFastWakeProbeRequest,
   recordFastRhoTailProbeRequest,
   recordFastGasSelectorProbeRequest,
+  recordFastGasSelectorV2ProbeRequest,
   refreshProgressiveWorkerCapabilities,
   runProgressiveWorkerCapabilityService,
 } from "../src/progressive-worker-capabilities";
@@ -77,6 +78,7 @@ function serviceFixture() {
   const fastWakeWorkers = vi.fn().mockResolvedValue(wakeFixture().workers);
   const fastRhoTailWorkers = vi.fn();
   const fastGasSelectorWorkers = vi.fn();
+  const fastGasSelectorV2Workers = vi.fn();
   return {
     db,
     execute,
@@ -85,12 +87,14 @@ function serviceFixture() {
     fastWakeWorkers,
     fastRhoTailWorkers,
     fastGasSelectorWorkers,
+    fastGasSelectorV2Workers,
     engine: {
       healthDetails,
       capabilities: inventory,
       fastWakeWorkers,
       fastRhoTailWorkers,
       fastGasSelectorWorkers,
+      fastGasSelectorV2Workers,
     } as unknown as EngineClient,
   };
 }
@@ -129,37 +133,43 @@ describe("registered FAST wake capability", () => {
   const selected = "11111111-1111-4111-8111-111111111111";
   const read = (db: DB) => progressiveWorkerCapabilityMetadata(db, performance.now(), selected);
 
-  it.each(["rho tail", "gas selector"])("keeps %s readiness independent and registration-bound with no default worker probe", async family => {
+  it.each(["rho tail", "gas selector", "gas selector v2"])("keeps %s readiness independent and registration-bound with no default worker probe", async family => {
     const gas = family === "gas selector";
-    const versionKey = gas ? "fast_gas_selector_version" : "fast_rho_tail_version";
-    const gateway = gas ? "fastGasSelectorGatewayVersion" : "fastRhoTailGatewayVersion";
-    const worker = gas ? "fastGasSelectorVersion" : "fastRhoTailVersion";
-    const probe = gas ? recordFastGasSelectorProbeRequest : recordFastRhoTailProbeRequest;
+    const v2 = family === "gas selector v2";
+    const required = v2 ? 2 : 1;
+    const base = v2 ? {fast_gas_selector_version:1} : {};
+    const versionKey = v2 ? "fast_gas_selector_v2_version" : gas ? "fast_gas_selector_version" : "fast_rho_tail_version";
+    const gateway = v2 ? "fastGasSelectorV2GatewayVersion" : gas ? "fastGasSelectorGatewayVersion" : "fastRhoTailGatewayVersion";
+    const worker = v2 ? "fastGasSelectorV2Version" : gas ? "fastGasSelectorVersion" : "fastRhoTailVersion";
+    const probe = v2 ? recordFastGasSelectorV2ProbeRequest : gas ? recordFastGasSelectorProbeRequest : recordFastRhoTailProbeRequest;
     vi.useFakeTimers();
     vi.spyOn(performance,"now").mockImplementation(()=>Date.now());
     const f = serviceFixture();
-    const lookup = gas ? f.fastGasSelectorWorkers : f.fastRhoTailWorkers;
+    const lookup = v2 ? f.fastGasSelectorV2Workers : gas ? f.fastGasSelectorWorkers : f.fastRhoTailWorkers;
     const {health,inventory,workers} = wakeFixture();
-    f.healthDetails.mockResolvedValue({...health,[versionKey]:1,fast_gas_projection_version:1});
-    f.inventory.mockResolvedValue({...inventory,[versionKey]:1,fast_gas_projection_version:1});
+    f.healthDetails.mockResolvedValue({...health,...base,[versionKey]:required,fast_gas_projection_version:1});
+    f.inventory.mockResolvedValue({...inventory,...base,[versionKey]:required,fast_gas_projection_version:1});
     await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
     expect(lookup).not.toHaveBeenCalled();
-    expect(read(f.db).progressiveExecution?.[gateway]).toBe(1);
+    expect(read(f.db).progressiveExecution?.[gateway]).toBe(required);
     expect(read(f.db).progressiveExecution?.[worker]).toBeUndefined();
-    for (const [version,projection] of [[undefined,1],[2,1],[true,1],["1",1],
-      [1,undefined],[1,true],[1,2],[1,"1"],[1,1]]) {
+    for (const [version,projection] of [[undefined,1],[v2 ? 1 : 2,1],[true,1],[String(required),1],
+      [required,undefined],[required,true],[required,2],[required,"1"],[required,1]]) {
       await vi.advanceTimersByTimeAsync(30_001);
       probe(f.db,selected,true);
-      lookup.mockResolvedValue({...workers,[versionKey]:version,fast_gas_projection_version:projection});
+      lookup.mockResolvedValue({...workers,...base,[versionKey]:version,fast_gas_projection_version:projection});
       await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
-      const expected = version===1 && projection===1 ? 1 : undefined;
+      const expected = version===required && projection===1 ? required : undefined;
       expect(read(f.db).progressiveExecution?.[worker]).toBe(expected);
-      expect(read(f.db).progressiveExecution?.fastGasProjectionVersion).toBe(expected);
+      expect(read(f.db).progressiveExecution?.fastGasProjectionVersion).toBe(expected ? 1 : undefined);
+      if (v2) expect(read(f.db).progressiveExecution?.fastGasSelectorVersion).toBeUndefined();
       expect(read(f.db).progressiveExecution?.fastWakeVersion).toBeUndefined();
       expect(progressiveWorkerCapabilityMetadata(f.db,performance.now(),"other")
         .progressiveExecution?.[worker]).toBeUndefined();
     }
-    expect(gas ? f.fastRhoTailWorkers : f.fastGasSelectorWorkers).not.toHaveBeenCalled();
+    if (!v2) expect(f.fastGasSelectorV2Workers).not.toHaveBeenCalled();
+    if (!gas) expect(f.fastGasSelectorWorkers).not.toHaveBeenCalled();
+    if (gas || v2) expect(f.fastRhoTailWorkers).not.toHaveBeenCalled();
     expect(f.fastWakeWorkers).not.toHaveBeenCalled();
     probe(f.db,selected,false);
     expect(read(f.db).progressiveExecution?.[worker]).toBeUndefined();
@@ -321,10 +331,11 @@ describe("registered FAST wake capability", () => {
     ]);
   });
 
-  it.each(["rho", "gas selector"])("refuses an older or changed %s execution, then posts only the single reviewed request", async family => {
-    const gas = family==="gas selector";
+  it.each(["rho", "gas selector", "gas selector v2"])("refuses an older or changed %s execution, then posts only the single reviewed request", async family => {
+    const v2 = family==="gas selector v2";
+    const gas = family==="gas selector" || v2;
     const marker = gas ? "fast_gas_selector_version" : "fast_rho_tail_version";
-    const path = gas ? "/capabilities/fast-gas-selector-workers" : "/capabilities/fast-rho-tail-workers";
+    const path = v2 ? "/capabilities/fast-gas-selector-workers?version=2" : gas ? "/capabilities/fast-gas-selector-workers" : "/capabilities/fast-rho-tail-workers";
     const { sourceAirModel } = await import("../../../packages/core/test/fixtures/source-air-model");
     const { request, health, inventory, workers, engine, pool } = wakeFixture();
     request.speeds = [90];
@@ -334,12 +345,13 @@ describe("registered FAST wake capability", () => {
     for (const mesh of [request.mesh!, request.urans_mesh!, request.urans_precalc_mesh!])
       mesh.mesher = "blockmesh-cgrid";
     Object.assign(request.solver!, {
-      [marker]: 1, flow_solver_family: "rhoSimpleFoam", turbulent_prandtl: 0.85, n_iterations: 2300,
+      [marker]: v2 ? 2 : 1, flow_solver_family: "rhoSimpleFoam", turbulent_prandtl: 0.85, n_iterations: 2300,
     });
     request.resources!.case_solver_budget_seconds = 900;
     const client = new EngineClient("http://isolated.invalid", { controlPlaneToken: "fixture" });
     let installed = false;
     let legacy = "";
+    const v2Markers = (side:string) => v2 && legacy !== "v2-"+side ? {fast_gas_selector_v2_version:2} : {};
     const posted: unknown[] = [];
     const preflight = (candidate: typeof request) => gas
       ? client.prepareFastGasSelectorSubmission(candidate) : client.submitPolar(candidate);
@@ -347,14 +359,14 @@ describe("registered FAST wake capability", () => {
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       calls.push(url);
       if (url.endsWith("/health")) return Response.json(installed
-        ? { ...health, [marker]: 1, fast_gas_projection_version:legacy==="health" ? undefined : 1 }
+        ? { ...health, [marker]: 1, ...v2Markers("health"), fast_gas_projection_version:legacy==="health" ? undefined : 1 }
         : { ...health, build_id: "05399527" });
-      if (url.endsWith("/capabilities")) return Response.json({ ...inventory, [marker]: 1,
+      if (url.endsWith("/capabilities")) return Response.json({ ...inventory, [marker]: 1, ...v2Markers("inventory"),
         fast_gas_projection_version:legacy==="inventory" ? undefined : 1 });
       if (url.endsWith(path)) {
         expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture");
         expect(init.redirect).toBe("error");
-        return Response.json({ ...workers, [marker]: 1, fast_gas_projection_version:legacy==="workers" ? undefined : 1 });
+        return Response.json({ ...workers, [marker]: 1, ...v2Markers("workers"), fast_gas_projection_version:legacy==="workers" ? undefined : 1 });
       }
       expect(new Headers(init.headers).has("authorization")).toBe(false);
       posted.push(JSON.parse(String(init.body)));
@@ -366,7 +378,7 @@ describe("registered FAST wake capability", () => {
     }
     await expect(preflight(request)).rejects.toMatchObject({ code: marker + "_mismatch" });
     installed = true;
-    for (legacy of ["health","inventory","workers"])
+    for (legacy of ["health","inventory","workers",...(v2 ? ["v2-health","v2-inventory","v2-workers"] : [])])
       await expect(preflight(request)).rejects.toMatchObject({code:marker+"_mismatch"});
     expect(posted).toEqual([]);
     legacy = "";
@@ -395,6 +407,10 @@ describe("registered FAST wake capability", () => {
     }
     const original = structuredClone(request);
     const send = gas ? await client.prepareFastGasSelectorSubmission(request) : await client.prepareFastRhoTailSubmission(request);
+    if (v2) {
+      expect(calls).toContain("http://isolated.invalid"+path);
+      expect(calls).not.toContain("http://isolated.invalid/capabilities/fast-gas-selector-workers");
+    }
     request.speeds[0] = 166;
     await send();
     expect(send).toThrow("expired");

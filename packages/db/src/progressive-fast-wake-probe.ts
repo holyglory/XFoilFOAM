@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
 import type { DB } from "./client";
 import { parseProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 
@@ -19,10 +20,16 @@ export async function wantsFastRhoTailProbe(db: DB, solverId: string, advertised
 export async function wantsFastGasSelectorProbe(db: DB, solverId: string, advertised: unknown) {
   if (parseProgressiveRemoteCapabilities(advertised)?.fastGasSelectorGatewayVersion !== 1)
     return false;
-  return wantsPilotProbe(db, solverId, "progressive_fast_gas_selector");
+  return wantsPilotProbe(db, solverId, "progressive_fast_gas_selector", FAST_GAS_SELECTOR_RECIPE);
 }
 
-async function wantsPilotProbe(db: DB, solverId: string, prefix: "progressive_fast_wake" | "progressive_fast_rho_tail" | "progressive_fast_gas_selector") {
+export async function wantsFastGasSelectorV2Probe(db: DB, solverId: string, advertised: unknown) {
+  if (parseProgressiveRemoteCapabilities(advertised)?.fastGasSelectorV2GatewayVersion !== 2)
+    return false;
+  return wantsPilotProbe(db, solverId, "progressive_fast_gas_selector", FAST_GAS_SELECTOR_RECIPE_V2);
+}
+
+async function wantsPilotProbe(db: DB, solverId: string, prefix: "progressive_fast_wake" | "progressive_fast_rho_tail" | "progressive_fast_gas_selector", recipe?: string) {
   // The controller can roll out before the separate pilot migration. A hub
   // without the policy tables must continue serving ordinary heartbeats.
   const [schema] = await db.execute(sql`
@@ -34,7 +41,9 @@ async function wantsPilotProbe(db: DB, solverId: string, prefix: "progressive_fa
       SELECT FROM ${sql.identifier(prefix + "_policies")} policy
       JOIN ${sql.identifier(prefix + "_grants")} permit USING (review_sha256)
       LEFT JOIN ${sql.identifier(prefix + "_claims")} spent USING (unit_id)
-      WHERE policy.solver_id = ${solverId}::uuid AND (
+      WHERE policy.solver_id = ${solverId}::uuid
+        ${recipe ? sql`AND policy.review->>'recipe'=${recipe}` : sql``}
+        AND (
         (spent.unit_id IS NULL AND policy.expires_at > clock_timestamp() AND NOT EXISTS (
           SELECT FROM ${sql.identifier(prefix + "_disables")} closed WHERE closed.review_sha256 = policy.review_sha256
         ))

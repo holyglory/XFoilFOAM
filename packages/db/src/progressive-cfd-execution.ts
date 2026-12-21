@@ -13,7 +13,7 @@ import { legacyBoundaryValuesFromSnapshot } from "./campaigns";
 import type { DB } from "./client";
 import { effectiveProgressiveStageSql, progressiveFastBindingSql } from "./progressive-execution-policy";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
-import { FAST_GAS_SELECTOR_RECIPE, FAST_RHO_TAIL_RECIPE, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
+import { gasSelectorRecipeVersion, FAST_RHO_TAIL_RECIPE, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
 import { fastWakeBindingSql, fastWakeRecipeSql } from "./progressive-fast-wake";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import {
@@ -73,14 +73,16 @@ export async function lockProgressiveCfdExecution(
   const [campaign] = await db.execute(
     sql`SELECT status, current_plan_revision_id FROM sim_campaigns WHERE id = ${lease.campaignId} FOR UPDATE`,
   );
-  const selector = lease.recipe.recipe_id===FAST_GAS_SELECTOR_RECIPE;
+  const selectorVersion = gasSelectorRecipeVersion(lease.recipe.recipe_id);
+  const selector = selectorVersion !== undefined;
+  const selectorKind = selectorVersion===2 ? "gas_selector_v2" : "gas_selector";
   if (lease.fastPilot) {
     const {windowId,solverId} = lease.fastPilot;
     const window = await registeredWindowForNewClaim(db,solverId,true);
     if (!window || !("pilot" in window) || window.id!==windowId || campaign?.status!=="paused" ||
         lease.owner!==`remote-progressive-${solverId}` || lease.stage!==2 || lease.budgetExtension ||
         window.pilot.plan.generationId!==lease.generationId || window.pilot.plan.campaignId!==lease.campaignId ||
-        !await ownsFastPilotClaim(db,window.pilot,selector ? "gas_selector" : lease.recipe.recipe_id===FAST_RHO_TAIL_RECIPE ? "rho_tail" : "wake",
+        !await ownsFastPilotClaim(db,window.pilot,selector ? selectorKind : lease.recipe.recipe_id===FAST_RHO_TAIL_RECIPE ? "rho_tail" : "wake",
           lease.id,lease.token))
       throw new RegisteredShortWorkOnlyWait("Dedicated FAST lease no longer matches the paused study");
   } else if (selector || !campaign || !["active", "attention"].includes(String(campaign.status)))
@@ -88,7 +90,7 @@ export async function lockProgressiveCfdExecution(
   const [unit] = await db.execute(sql`
     SELECT coalesce(${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}, CASE WHEN local_policy.id IS NOT NULL
       THEN ${localStepRecipeSql(sql`unit.recipe`, sql`local_policy.smoothing`)} END,
-      CASE WHEN selector.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`,"gas_selector")} END,
+      CASE WHEN selector.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`,selectorKind)} END,
       CASE WHEN tail.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`)} END,
       CASE WHEN wake.attempt_token IS NOT NULL THEN ${fastWakeRecipeSql(sql`unit.recipe`)} END, unit.recipe) AS recipe,
       local_policy.id AS local_step_policy_id, recovery.id AS recovery_plan_id,
@@ -129,7 +131,7 @@ export async function lockProgressiveCfdExecution(
       AND (selector.attempt_token IS NOT NULL)=${selector}
       AND (selector.attempt_token IS NULL OR (tail.attempt_token IS NULL AND wake.attempt_token IS NULL
         AND recovery_claim.attempt_token IS NULL AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
-        AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,undefined,undefined,"gas_selector")}))
+        AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,undefined,undefined,selectorKind)}))
       AND (tail.attempt_token IS NULL OR (wake.attempt_token IS NULL AND recovery_claim.attempt_token IS NULL
         AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
         AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`)}))
@@ -399,6 +401,7 @@ export async function materializeProgressiveCfdExecution(
       throw new Error(
         "A preserved CFD preset conflicts with its sealed numerical recipe",
       );
+    const selectorVersion = gasSelectorRecipeVersion(recipe.recipe_id);
     const snapshot: SimulationSetupSnapshot = {
       ...structuredClone(frozen),
       preset: {
@@ -415,7 +418,7 @@ export async function materializeProgressiveCfdExecution(
         slug: solverRow.slug,
         name: solverRow.name,
         flowSolverFamily: family,
-        ...(recipe.recipe_id === FAST_GAS_SELECTOR_RECIPE ? { fastGasSelectorVersion: 1 as const } : {}),
+        ...(selectorVersion ? { fastGasSelectorVersion: selectorVersion } : {}),
         ...(recipe.recipe_id === FAST_RHO_TAIL_RECIPE ? { fastRhoTailVersion: 1 as const } : {}),
         ...(timeCoordinate ? { timeCoordinate } : {}),
         ...(family.startsWith("rho")

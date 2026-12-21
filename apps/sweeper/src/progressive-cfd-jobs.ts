@@ -4,6 +4,8 @@ import { eq, inArray, sql } from "drizzle-orm";
 import {
   airfoils,
   assertRhoTailExecutionOwner,
+  gasSelectorRecipeVersion,
+  gasSelectorRequestVersion,
   canonicalAnalysisJson,
   lockProgressiveCfdExecution,
   materializeProgressiveCfdExecution,
@@ -16,9 +18,7 @@ import {
 import {
   FAST_WAKE_MESHER_V1,
   FAST_RHO_TAIL_RECIPE,
-  FAST_GAS_SELECTOR_RECIPE,
   isFastRhoTailRequestV1,
-  isFastGasSelectorRequestV1,
   usesFastRhoTail,
   usesFastGasSelector,
   isFastWakeMesher,
@@ -104,6 +104,7 @@ export async function composeProgressiveCfdJob(
     fastWakeVersion?: number | null;
     fastRhoTailVersion?: number | null;
     fastGasSelectorVersion?: number | null;
+    fastGasSelectorV2Version?: number | null;
     remoteSolverId?: string;
   },
 ): Promise<{ jobId: string; request: PolarRequest; replayed: boolean }> {
@@ -128,15 +129,16 @@ export async function composeProgressiveCfdJob(
   if (rho && (!input.remoteSolverId || input.fastRhoTailVersion!==1 || input.meshRecoveryVersion!==3 ||
       leases.length!==1 || first.stage!==2 || continuation || first.remainingActiveSeconds!==900 || wake))
     throw new FastWakeCapabilityUnavailable("FAST rho tail requires one eligible registered v1 executor");
-  const gas = first.recipe.recipe_id===FAST_GAS_SELECTOR_RECIPE;
-  if (gas && (!first.fastPilot || !input.remoteSolverId || input.fastGasSelectorVersion!==1 ||
+  const gas = gasSelectorRecipeVersion(first.recipe.recipe_id);
+  if (gas && (!first.fastPilot || !input.remoteSolverId ||
+      (gas===2 ? input.fastGasSelectorV2Version : input.fastGasSelectorVersion)!==gas ||
       input.meshRecoveryVersion!==3 || leases.length!==1 || first.stage!==2 || continuation ||
       first.remainingActiveSeconds!==900 || wake))
-    throw new FastWakeCapabilityUnavailable("FAST gas selector requires a dedicated registered v1 executor");
+    throw new FastWakeCapabilityUnavailable(`FAST gas selector requires a dedicated registered v${gas} executor`);
   if (first.fastPilot && (!(rho || gas || wake) || first.fastPilot.solverId!==input.remoteSolverId))
     throw new FastWakeCapabilityUnavailable("Dedicated FAST requires the exact registered pilot");
   function verifyPilotBinding(request: PolarRequest) {
-    if (gas ? !isFastGasSelectorRequestV1(request) : usesFastGasSelector(request))
+    if (gas ? gasSelectorRequestVersion(request)!==gas : usesFastGasSelector(request))
       throw new FastWakeCapabilityUnavailable("FAST gas selector request differs from the leased execution contract");
     if (rho ? !isFastRhoTailRequestV1(request) : usesFastRhoTail(request))
       throw new FastWakeCapabilityUnavailable("FAST rho tail request differs from the leased execution contract");
@@ -281,7 +283,7 @@ export async function composeProgressiveCfdJob(
         })),
       },
       setup: execution.snapshot,
-      ...(gas ? { fastGasSelectorVersion: 1 as const } : {}),
+      ...(gas ? { fastGasSelectorVersion: gas } : {}),
       ...(rho ? { fastRhoTailVersion: 1 as const } : {}),
       aoaList: angles,
       wave: transient ? 2 : 1,

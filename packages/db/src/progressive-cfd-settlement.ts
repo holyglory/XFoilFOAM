@@ -1,5 +1,6 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
-import { hasFastGasSelectorHoldProof, hasFastRhoTailHoldProof, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
+import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 } from "./progressive-fast-rho-tail";
+import { hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2, hasFastRhoTailHoldProof, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/fast-wake";
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 import { randomUUID } from "node:crypto";
@@ -891,11 +892,17 @@ export async function settleProgressiveCfdExecution(
         source.regime === "rans" && source.unsteady !== true &&
         hasAmbiguousRansForceGeneration(source.evidence_payload))
       .map((source) => String(source.result_attempt_id));
-    const proof = gas ? hasFastGasSelectorHoldProof : rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
+    const proof = job.gas_selector === 2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof : rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
     const proved = pilot ? sources.filter(source => source.archived_hold === true &&
       proof(source.evidence_payload)).map(source => String(source.result_attempt_id)) : [];
     const units = await connection.execute(sql`
       SELECT attempt.token, attempt.outcome, attempt.active_seconds AS attempt_active_seconds,
+        (SELECT policy.review->>'recipe'
+          FROM progressive_fast_gas_selector_claims spent
+          JOIN progressive_fast_gas_selector_grants permit USING(unit_id)
+          JOIN progressive_fast_gas_selector_policies policy USING(review_sha256)
+          WHERE spent.unit_id=unit.id AND spent.attempt_token=attempt.token AND permit.recipe_id=attempt.execution_recipe_id
+        ) AS gas_recipe,
         EXISTS (SELECT FROM progressive_fast_gas_selector_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) AS gas_claim,
         EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit WHERE permit.unit_id=unit.id
@@ -1055,7 +1062,9 @@ export async function settleProgressiveCfdExecution(
       // this registered-only experiment. Keep rejected attempts and receipts.
       const complete = unit.numerical_recovery !== true &&
         (gas || unit.gas_claim
-          ? job.gas_selector === 1 && job.mesher === "blockmesh-cgrid" && !rho && !unit.rho_claim && !unit.wake_claim &&
+          ? ((job.gas_selector === 1 && unit.gas_recipe === FAST_GAS_SELECTOR_RECIPE) ||
+             (job.gas_selector === 2 && unit.gas_recipe === FAST_GAS_SELECTOR_RECIPE_V2)) &&
+            job.mesher === "blockmesh-cgrid" && !rho && !unit.rho_claim && !unit.wake_claim &&
             unit.gas_claim === true && unit.stage === 2 && unit.accepted === true
           : rho || unit.rho_claim
           ? job.rho_tail === 1 && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&

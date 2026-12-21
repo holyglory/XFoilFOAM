@@ -82,7 +82,8 @@ export async function previewRegisteredShortWorkOnly(
     const binding = reviews && await fastPilotBinding(db,solverId,until,reviews);
     if (!binding || (binding.plan.wakeReviewSha256 && binding.fastWakeVersion!==1) ||
         (binding.plan.rhoReviewSha256 && binding.fastRhoTailVersion!==1) ||
-        (binding.plan.gasReviewSha256 && binding.fastGasSelectorVersion!==1))
+        (binding.plan.gasReviewSha256 && binding.fastGasSelectorVersion!==1) ||
+        (binding.plan.gasV2ReviewSha256 && binding.fastGasSelectorV2Version!==2))
       throw new Error("Dedicated FAST requires matching active reviews, a paused campaign and a current capable worker");
     const prior = await registeredShortWorkOnlyStatus(db,solverId);
     if (prior?.current || prior?.pilot_hold || !await fastPilotDrained(db,solverId))
@@ -156,7 +157,8 @@ export async function verifyRegisteredFastPilot(
       analysisContentHash(active.pilot.plan) !== digest ||
       (active.pilot.plan.wakeReviewSha256 && active.pilot.fastWakeVersion !== 1) ||
       (active.pilot.plan.rhoReviewSha256 && active.pilot.fastRhoTailVersion !== 1) ||
-      (active.pilot.plan.gasReviewSha256 && active.pilot.fastGasSelectorVersion !== 1))
+      (active.pilot.plan.gasReviewSha256 && active.pilot.fastGasSelectorVersion !== 1) ||
+      (active.pilot.plan.gasV2ReviewSha256 && active.pilot.fastGasSelectorV2Version !== 2))
     throw new Error("The reviewed dedicated FAST window is not current and bound");
   return row;
 }
@@ -190,7 +192,8 @@ export async function enableRegisteredShortWorkOnly(
       const prior = replay.plan as FastPilotBinding["plan"];
       if (!reviews || prior.wakeReviewSha256!==(reviews.wakeReviewSha256 ?? null) ||
           prior.rhoReviewSha256!==(reviews.rhoReviewSha256 ?? null) ||
-          (prior.gasReviewSha256 ?? null)!==(reviews.gasReviewSha256 ?? null) || analysisContentHash(prior)!==digest ||
+          (prior.gasReviewSha256 ?? null)!==(reviews.gasReviewSha256 ?? null) ||
+          (prior.gasV2ReviewSha256 ?? null)!==(reviews.gasV2ReviewSha256 ?? null) || analysisContentHash(prior)!==digest ||
           prior.expiresAt!==until.toISOString() || prior.solverId!==solverId)
         throw new Error("Dedicated FAST preview changed");
     }

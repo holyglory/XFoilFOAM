@@ -12543,9 +12543,9 @@ describe("bounded progressive numerical recovery", () => {
     }
   }
 
-  it.each(["rho tail", "closed gas selector"])(
+  it.each(["rho tail", "closed gas selector", "closed gas selector v2"])(
     "progressive remote dispatch pins one exact request for a reviewed new FAST %s under subsonic through precise priority", async family => {
-    const selector = family==="closed gas selector";
+    const selector = family==="closed gas selector v2" ? 2 : family==="closed gas selector" ? 1 : undefined;
     const {verifyRhoTailPilot} = await import("./progressive-fast-rho-tail-fixture");
     const [profile] = await db.select({implementation:solverProfiles.solverImplementationId})
       .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));

@@ -67,6 +67,27 @@ solving. A positive point requires the native hold, numerical stamp, log,
 final force segment and the signed selection digest matching the same current
 archive. Rejected observations remain evidence.
 
+## Explicit v2 review
+
+Migration `0274_fast_gas_selector_v2` admits a distinct recipe,
+`openfoam-fast-gas-selector-v2`. V1 and v2 share the one-list-per-plan and
+one-claim-per-unit limits. An existing v1 approval cannot be upgraded, reused
+or replaced. Leave the v1 commands unchanged for v1.
+
+For v2 use `preview-v2`, `activate-v2` and `disable-v2` with the same scope
+arguments above. Check the v2 recipe and every reviewed unit before using
+the exact new digest. Use only `--gas-v2-review-sha256` for the dedicated
+window, with a matching v2 digest. The gateway and all serving workers must
+independently attest v2 and the existing subsonic projection contract.
+
+Stock success requires a verified subsonic projection. A direct stock
+enthalpy refusal or a verified sonic projection before any physical step
+can select one cold segmented start. Both share the original 900 seconds
+and one physical trajectory of at most 2300 iterations. Positive credit
+requires the signed selection, original decision and selected subsonic gate
+bound to the corresponding inputs and mesh in the same current archive.
+All other pilot fences, rejection handling and pause behavior still apply.
+
 ## Withdraw unused grants
 
 ```bash

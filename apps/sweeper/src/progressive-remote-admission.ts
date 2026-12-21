@@ -15,6 +15,7 @@ import {
   canonicalAnalysisJson,
   claimProgressiveCfdBatch,
   clearHubWorkerPayloadFields,
+  gasSelectorRequestVersion,
   progressiveRemoteAdmissionReservedSlots,
   progressiveRemoteAdmissionReservedSlotsSql,
   progressiveRemoteActivePromiseCount,
@@ -24,7 +25,7 @@ import {
   type ProgressiveCfdLease,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { isFastGasSelectorRequestV1, usesFastGasSelector, isFastRhoTailRequestV1, usesFastRhoTail, isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
+import { usesFastGasSelector, isFastRhoTailRequestV1, usesFastRhoTail, isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
 import { FastWakeCapabilityUnavailable, observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 export {
   parseProgressiveRemoteCapabilities,
@@ -298,6 +299,7 @@ async function prepareRemoteDispatch(
         fastWakeVersion: capabilities.fastWakeVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
         fastGasSelectorVersion: capabilities.fastGasSelectorVersion,
+        fastGasSelectorV2Version: capabilities.fastGasSelectorV2Version,
         // A registered worker must be able to stage its own archived inputs
         // before spending the single continuation claim. Keep normal work flowing.
         allowCheckpointContinuations: capabilities.checkpointArchiveVersion === 1,
@@ -347,9 +349,12 @@ async function prepareRemoteDispatch(
         fastWakeVersion: capabilities.fastWakeVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
         fastGasSelectorVersion: capabilities.fastGasSelectorVersion,
+        fastGasSelectorV2Version: capabilities.fastGasSelectorV2Version,
       }));
       const gas = usesFastGasSelector(composed.request);
-      if (gas && (capabilities.fastGasSelectorVersion !== 1 || !isFastGasSelectorRequestV1(composed.request)))
+      const gasVersion = gas && gasSelectorRequestVersion(composed.request);
+      const gasCapability = gasVersion === 2 ? "fastGasSelectorV2Version" : "fastGasSelectorVersion";
+      if (gas && (!gasVersion || capabilities[gasCapability] !== gasVersion))
         throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST gas selector request");
       const rho = usesFastRhoTail(composed.request);
       if (rho && (capabilities.fastRhoTailVersion !== 1 || !isFastRhoTailRequestV1(composed.request)))
@@ -441,7 +446,7 @@ async function prepareRemoteDispatch(
         `);
         if (!current || observedProgressiveRemoteCapabilities(
           current.metadata, new Date(current.checked_at as string | Date),
-        )?.[gas ? 'fastGasSelectorVersion' : rho ? 'fastRhoTailVersion' : 'fastWakeVersion'] !== 1)
+        )?.[gas ? gasCapability : rho ? 'fastRhoTailVersion' : 'fastWakeVersion'] !== (gasVersion || 1))
           throw new RemoteProgressiveAdmissionWait(gas ? "Selected worker FAST gas selector readiness changed during admission"
             : rho ? "Selected worker FAST rho tail readiness changed during admission"
             : "Selected worker FAST wake readiness changed during admission");

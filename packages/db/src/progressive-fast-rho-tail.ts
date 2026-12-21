@@ -3,26 +3,37 @@ import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { GasThermodynamicModel } from "@aerodb/core";
 import {
   FAST_RHO_TAIL_RECIPE, isFastRhoTailRequestV1, usesFastRhoTail,
-  FAST_GAS_SELECTOR_RECIPE, isFastGasSelectorRequestV1, usesFastGasSelector,
+  FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector,
 } from "../../engine-client/src/fast-rho-tail";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
 import type { DB } from "./client";
 
-export { FAST_RHO_TAIL_RECIPE, FAST_GAS_SELECTOR_RECIPE };
+export { FAST_RHO_TAIL_RECIPE, FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 };
 
 // These families share the stock gas controls but have disjoint authority,
 // recipes, worker probes and physical eligibility. Table names are fixed here,
 // never derived from operator arguments or a submitted request.
-export type RhoPilotKind = "rho_tail" | "gas_selector";
+export type RhoPilotKind = "rho_tail" | "gas_selector" | "gas_selector_v2";
+
+export function gasSelectorRecipeVersion(recipeId: unknown): 1 | 2 | undefined {
+  return recipeId === FAST_GAS_SELECTOR_RECIPE_V2 ? 2 : recipeId === FAST_GAS_SELECTOR_RECIPE ? 1 : undefined;
+}
+
+export function gasSelectorRequestVersion(request: PolarRequest): 1 | 2 | undefined {
+  return isFastGasSelectorRequestV2(request) ? 2 : isFastGasSelectorRequestV1(request) ? 1 : undefined;
+}
+
 export function rhoPilot(kind: RhoPilotKind) {
-  const selector = kind === "gas_selector";
+  const selector = kind !== "rho_tail";
+  const v2 = kind === "gas_selector_v2";
   const prefix = selector ? "progressive_fast_gas_selector" : "progressive_fast_rho_tail";
   return {
     policies: sql.identifier(prefix + "_policies"), grants: sql.identifier(prefix + "_grants"),
     disables: sql.identifier(prefix + "_disables"), claims: sql.identifier(prefix + "_claims"),
-    recipe: selector ? FAST_GAS_SELECTOR_RECIPE : FAST_RHO_TAIL_RECIPE,
-    capability: selector ? "fastGasSelectorVersion" as const : "fastRhoTailVersion" as const,
+    version: v2 ? 2 as const : 1 as const,
+    recipe: v2 ? FAST_GAS_SELECTOR_RECIPE_V2 : selector ? FAST_GAS_SELECTOR_RECIPE : FAST_RHO_TAIL_RECIPE,
+    capability: v2 ? "fastGasSelectorV2Version" as const : selector ? "fastGasSelectorVersion" as const : "fastRhoTailVersion" as const,
     selector,
   };
 }
@@ -82,6 +93,7 @@ export function rhoTailBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: S
     JOIN ${pilot.policies} policy USING(review_sha256)
     WHERE spent.unit_id=${u}.id AND spent.attempt_token=${token}
       AND ${w}.stage=2 AND ${u}.work_id=${w}.id AND ${w}.generation_id=${g}.id
+      AND policy.review->>'recipe'=${pilot.recipe}
       AND policy.generation_id=${g}.id AND policy.plan_revision_id=${g}.plan_revision_id
       AND policy.review#>>'{scope,epochId}'=${g}.epoch_id::text
       AND policy.review#>>'{scope,campaignId}'=${g}.campaign_id::text
@@ -100,10 +112,11 @@ export async function assertRhoTailExecutionOwner(
   const request = input.request;
   const selector = usesFastGasSelector(request);
   if (!selector && !usesFastRhoTail(request)) return;
-  const kind = selector ? "gas_selector" : "rho_tail";
+  const version = selector ? gasSelectorRequestVersion(request) : undefined;
+  const kind = version===2 ? "gas_selector_v2" : selector ? "gas_selector" : "rho_tail";
   const label = selector ? "FAST gas selector" : "FAST rho tail";
   const scope = validateProgressiveExecutionScope(request,input.scope);
-  if (!input.remoteSolverId || !(selector ? isFastGasSelectorRequestV1(request) : isFastRhoTailRequestV1(request)) || !reviewedRhoAir(request.fluid?.gas) ||
+  if (!input.remoteSolverId || !(selector ? version : isFastRhoTailRequestV1(request)) || !reviewedRhoAir(request.fluid?.gas) ||
       scope.stage!==2 || scope.units.length!==1 || scope.continuation || scope.units[0].activeBudgetSeconds!==900)
     throw new RhoTailAuthorityError(`${label} requires one registered cold 900-second attempt`);
   const owner = scope.units[0];
@@ -132,7 +145,7 @@ export async function assertRhoTailExecutionOwner(
         'viscosityRatio',${request.solver?.turbulence?.viscosity_ratio ?? null}::float8)
       AND executed.id=${scope.recipeId} AND executed.source_revision_id=sealed.revision_id
       AND executed.recipe=${rhoTailRecipeSql(sql`unit.recipe`,kind)}
-      AND ${selector ? sql`revision.snapshot#>'{solver,fastGasSelectorVersion}'='1'::jsonb
+      AND ${selector ? sql`revision.snapshot#>'{solver,fastGasSelectorVersion}'=to_jsonb(${version ?? null}::int)
         AND NOT (revision.snapshot->'solver' ? 'fastRhoTailVersion')
         AND ${closedFastGasTipSql(sql`target.physical->'geometry'`)}`
         : sql`revision.snapshot#>'{solver,fastRhoTailVersion}'='1'::jsonb

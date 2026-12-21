@@ -244,7 +244,7 @@ async function submitTimedRemoteJob(
       if (typeof pilotSubmission !== "function")
         return { kind: "waiting", reason: "Selected engine has no FAST gas selector preflight" };
     } catch {
-      return { kind: "waiting", reason: "Selected engine has not confirmed FAST gas selector v1" };
+      return { kind: "waiting", reason: `Selected engine has not confirmed FAST gas selector v${envelope.request.solver?.fast_gas_selector_version}` };
     }
   } else if (usesFastRhoTail(envelope.request)) {
     if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)

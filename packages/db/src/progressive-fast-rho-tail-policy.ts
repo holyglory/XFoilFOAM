@@ -110,7 +110,8 @@ async function inspect(db: DB, scope: FastRhoTailScope, unitId: string, lock: bo
   requireTail(row, "requires a fresh exact low FAST nomination, active registration and current scope");
   const { unit, physical, snapshot } = row;
   if (pilot.selector) {
-    requireTail(closedFastGasGeometry(physical.geometry) && Array.isArray(row.source_points) &&
+    requireTail(closedFastGasGeometry(physical.geometry) && (pilot.version!==2 || physical.geometry.length>=5) &&
+      Array.isArray(row.source_points) &&
       same(row.source_points.map(point => [point.x, point.y]), physical.geometry) &&
       !Object.hasOwn(snapshot.solver, "fastRhoTailVersion") && !Object.hasOwn(snapshot.solver, "fastGasSelectorVersion"),
     "selector requires the exact original closed geometry and ordinary source setup");
@@ -231,6 +232,9 @@ export const disableFastRhoTailPolicy = disable.bind(null, "rho_tail");
 export const previewFastGasSelectorPolicy = preview.bind(null, "gas_selector");
 export const activateFastGasSelectorPolicy = activate.bind(null, "gas_selector");
 export const disableFastGasSelectorPolicy = disable.bind(null, "gas_selector");
+export const previewFastGasSelectorPolicyV2 = preview.bind(null, "gas_selector_v2");
+export const activateFastGasSelectorPolicyV2 = activate.bind(null, "gas_selector_v2");
+export const disableFastGasSelectorPolicyV2 = disable.bind(null, "gas_selector_v2");
 
 // Also used by direct DB claimers. An input field alone can never attest the
 // selected solver, nor can a gateway-only or expired heartbeat spend a grant.
@@ -240,7 +244,7 @@ export async function rhoTailWorkerReady(db: DB,solverId: string,kind: RhoPilotK
     WHERE id=${solverId}::uuid AND revoked_at IS NULL AND auth_token_hash IS NOT NULL AND credential_version>0
       AND last_heartbeat_at>clock_timestamp()-interval '2 minutes'`);
   return !!worker && observedProgressiveRemoteCapabilities(worker.metadata,
-    new Date(worker.checked_at as string | Date))?.[rhoPilot(kind).capability]===1;
+    new Date(worker.checked_at as string | Date))?.[rhoPilot(kind).capability]===rhoPilot(kind).version;
 }
 
 export async function tryRhoTailGrant(db: DB,solverId: string,read: (tx: DB)=>Promise<DiagnosticRow|undefined>,

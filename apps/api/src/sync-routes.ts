@@ -81,7 +81,7 @@ import {
 } from "@aerodb/db";
 import { recordProgressiveRemoteDiagnosticReceipt } from "@aerodb/db/progressive-remote-diagnostic-receipts";
 import { activeRegisteredShortWorkOnly } from "@aerodb/db/registered-short-work-only";
-import { wantsFastGasSelectorProbe, wantsFastRhoTailProbe, wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
+import { wantsFastGasSelectorProbe, wantsFastGasSelectorV2Probe, wantsFastRhoTailProbe, wantsFastWakeProbe } from "@aerodb/db/progressive-fast-wake-probe";
 import {
   canonicalRemoteHubBaseUrl,
   parseGasThermodynamicModel,
@@ -7808,6 +7808,8 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       reply.header("x-xfoilfoam-fast-rho-tail-probe", "1");
     if (await wantsFastGasSelectorProbe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
       reply.header("x-xfoilfoam-fast-gas-selector-probe", "1");
+    if (await wantsFastGasSelectorV2Probe(db, authenticated.id, body.metadata?.progressiveExecution).catch(() => false))
+      reply.header("x-xfoilfoam-fast-gas-selector-v2-probe", "2");
     // The dedicated worker asks only on the admission tick. An expired
     // window still owns the worker until explicit end. This is a restriction,
     // never start authority. Keep telemetry live on a malformed window.
