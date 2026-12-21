@@ -143,6 +143,7 @@ import { createSingleFlightBackgroundRunner } from "./single-flight";
 import { parsedMeshRecoveryVersion } from "./engine-capabilities";
 import { retryScopeForRequestedPolar } from "./retry-plan";
 import { submitPendingJobWithLifecycleGuard } from "./submit-lifecycle";
+import { legacyPromiseDestinationSql } from "./legacy-promise-destination";
 import { remotePromisePrecalcRecoveryDue, submitRemotePromisePrecalcRecoveries } from "./urans-ladder";
 import { parseEvidenceManifest } from "./evidence-manifest";
 
@@ -399,22 +400,6 @@ function remotePromiseOwnerSql(
     OR (
       ${alias}.registered_solver_id IS NULL
       AND ${alias}.request_payload ->> 'solverId' = ${settings.remoteSolverRegisteredId}
-    )
-  )`;
-}
-
-// Cache reuse can pair an unrelated legacy result with this promise. Check
-// the destination independently of the source job, including the interval
-// between mirroring the contract and creating its job, and older job-only mirrors.
-function legacyPromiseDestinationSql(tableAlias = "sync_sweep_promises") {
-  const promise = sql.raw(tableAlias);
-  return sql`(
-    ${promise}.request_payload->>'executionContract' IS DISTINCT FROM 'progressive-cfd-v1'
-    AND ${promise}.request_payload->>'progressiveExecutionId' IS NULL
-    AND NOT EXISTS (
-      SELECT 1 FROM sim_jobs assigned_job
-      WHERE assigned_job.request_payload->>'syncPromiseId' = ${promise}.id::text
-        AND assigned_job.request_payload ? 'remoteProgressiveExecution'
     )
   )`;
 }
@@ -1087,6 +1072,7 @@ async function clearStaleRemoteSolverRegistration(
 }
 
 async function heartbeat(
+  db: DB,
   settings: Settings,
   status: Settings["remoteSolverLastStatus"],
   activePromiseCount: number,
@@ -1130,6 +1116,26 @@ async function heartbeat(
   const solverId = settings.remoteSolverRegisteredId;
   const progressiveMetadata = capabilityDb
     ? progressiveWorkerCapabilityMetadata(capabilityDb, performance.now(), solverId) : null;
+  // Only for the selected pilot's idle probe. A stale legacy mirror can
+  // authorize work locally even after its upstream promise stopped. Never
+  // infer a drained worker from the hub inventory or free slots alone.
+  const capabilities = progressiveMetadata?.progressiveExecution;
+  const pilotProbe = capabilities?.fastRhoTailVersion === 1 || capabilities?.fastWakeVersion === 1;
+  const idlePilot = pilotProbe && configuredDeploymentRole() === "remote-solver" &&
+    !settings.remoteSolverTransferPaused && activePromiseCount === 0 &&
+    activeAoaCount === 0 && telemetry.execution.reservedCpuSlots === 0 &&
+    await db.execute(sql`
+      SELECT FROM sweeper_state state JOIN sync_api_settings cfg ON cfg.id=1
+      WHERE state.id=1 AND NOT state.enabled AND cfg.remote_solver_enabled
+        AND cfg.remote_solver_registered_id=${solverId}::uuid
+        AND NOT EXISTS (${solverCpuReservedJobIdsSql()})
+        AND NOT EXISTS (SELECT FROM sim_jobs job
+          WHERE job.status IN ('pending','submitted','running','ingesting')
+            OR (job.status='cancelled' AND job.engine_state IN ('cancelling','cancel_pending')))
+        AND NOT EXISTS (SELECT FROM sync_sweep_promises p WHERE p.status='active'
+          AND p."expiresAt">clock_timestamp() AND p.request_payload->>'remoteSolver'='true'
+          AND p.request_payload->>'executionContract' IS DISTINCT FROM 'progressive-cfd-v1')
+    `).then(rows => rows.length === 1).catch(() => false);
   let response: Response;
   try {
     response = await fetch(
@@ -1148,7 +1154,10 @@ async function heartbeat(
           ...(solvedCount == null ? {} : { solvedCount }),
           ...(pushedCount == null ? {} : { pushedCount }),
           health: telemetry,
-          ...(progressiveMetadata ? { metadata: progressiveMetadata } : {}),
+          ...(progressiveMetadata ? { metadata: {
+            ...progressiveMetadata,
+            ...(pilotProbe ? { fastPilotDrainedAt: idlePilot ? telemetry.sampledAt : null } : {}),
+          } } : {}),
         }),
       },
     );
@@ -1260,6 +1269,7 @@ async function reportRemoteSolverFleetHeartbeat(
       : Promise.resolve(null),
   ]);
   const heartbeatResult = await heartbeat(
+    db,
     settings,
     active.length ? "solving" : "idle",
     active.length,

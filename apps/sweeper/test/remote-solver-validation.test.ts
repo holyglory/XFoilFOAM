@@ -86,7 +86,7 @@ const { loadCandidateDiskAdmissionScope, refreshSubmissionDiskAdmission } = awai
 const { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } =
   await import("../src/build-request");
 const { submitUransRetryForJob } = await import("../src/reconcile");
-const { submitRemotePromisePrecalcRecoveries } =
+const { remotePromisePrecalcRecoveryDue, submitRemotePromisePrecalcRecoveries } =
   await import("../src/urans-ladder");
 const { reconcileTerminalProgressiveMirror } =
   await import("../src/progressive-terminal-mirror");
@@ -9135,6 +9135,8 @@ describe("guarded remote whole-job disk submission", () => {
     const observations: Record<string, unknown>[] = [];
     let requestProbe = false;
     let inspections = 0;
+    let idleAt: string | null | undefined;
+    let sampleAt: string;
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       if (url.endsWith("/health")) return Response.json(health);
       if (url.endsWith("/capabilities")) return Response.json(inventory);
@@ -9143,7 +9145,10 @@ describe("guarded remote whole-job disk submission", () => {
         return Response.json(workers);
       }
       expect(url).toMatch(new RegExp(`/solvers/${solverId}/heartbeat$`));
-      observations.push(JSON.parse(String(init.body)).metadata.progressiveExecution);
+      const body = JSON.parse(String(init.body));
+      observations.push(body.metadata.progressiveExecution);
+      idleAt = body.metadata.fastPilotDrainedAt;
+      sampleAt = body.health.sampledAt;
       return Response.json({}, { headers: requestProbe ? { "x-xfoilfoam-fast-wake-probe": "1" } : {} });
     });
     const realNow = performance.now.bind(performance);
@@ -9188,6 +9193,27 @@ describe("guarded remote whole-job disk submission", () => {
     expect(inspections).toBe(0);
     elapsed += 30_001;
     await refreshProgressiveWorkerCapabilities(capabilityDb, engine, solverId);
+    // A compatible worker cannot attest an idle node while its local
+    // scheduler, pending work or a mirrored legacy promise can still run.
+    const rollback = new Error("restore worker before clearing the probe");
+    await expect(db.transaction(async source => {
+      const tx = source as unknown as DB;
+      await tx.update(sweeperState).set({ enabled: false }).where(eq(sweeperState.id, 1));
+      await sendRemoteSolverFleetHeartbeat(tx, capabilityDb);
+      expect(idleAt).toBeNull();
+      await tx.update(simJobs).set({ status: "cancelled", engineState: "cancelled" }).where(eq(simJobs.id, job.id));
+      await sendRemoteSolverFleetHeartbeat(tx, capabilityDb);
+      expect(idleAt).toBeNull();
+      await tx.execute(dsql`UPDATE sync_sweep_promises SET request_payload = request_payload ||
+        '{"executionContract":"progressive-cfd-v1"}'::jsonb WHERE id=${job.envelope.promiseId}::uuid`);
+      await sendRemoteSolverFleetHeartbeat(tx, capabilityDb);
+      expect(idleAt).toEqual(expect.any(String));
+      expect(idleAt).toBe(sampleAt);
+      await tx.update(sweeperState).set({ enabled: true }).where(eq(sweeperState.id, 1));
+      await sendRemoteSolverFleetHeartbeat(tx, capabilityDb);
+      expect(idleAt).toBeNull();
+      throw rollback;
+    })).rejects.toBe(rollback);
     requestProbe = false;
     await sendRemoteSolverFleetHeartbeat(db, capabilityDb);
     expect(observations.at(-1)?.fastWakeVersion).toBe(1);
@@ -9388,6 +9414,16 @@ describe("guarded remote whole-job disk submission", () => {
       uransRecoveryVersion: REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION,
     });
     expect(submitPolar).not.toHaveBeenCalled();
+    const rollback = new Error("restore exact legacy destination");
+    await expect(db.transaction(async source => {
+      const tx = source as unknown as DB;
+      const due = () => remotePromisePrecalcRecoveryDue(tx, REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION);
+      expect(await due()).toBe(true);
+      await tx.execute(dsql`UPDATE sync_sweep_promises SET request_payload = request_payload ||
+        '{"executionContract":"progressive-cfd-v1"}'::jsonb WHERE id=${seeded.promise.id}::uuid`);
+      expect(await due()).toBe(false);
+      throw rollback;
+    })).rejects.toBe(rollback);
     expect(await submitRemotePromisePrecalcRecoveries(db, engine, 3, REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION)).toBe(allowed);
     expect(submitPolar).toHaveBeenCalledTimes(allowed ? 1 : 0);
     const [child] = await db.select().from(simJobs).where(and(eq(simJobs.parentJobId, seeded.parent.id), eq(simJobs.wave, 2)));

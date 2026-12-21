@@ -101,6 +101,8 @@ export interface ProgressiveCfdLease {
   steadyVacancyDiversion?: SteadyVacancyDiversion;
   /** Private admission identity, never included in the numerical request. */
   steadyMaintenanceWindowId?: string;
+  /** Scheduling only. Every use rechecks the registered window and spent token. */
+  fastPilot?: { windowId: string; solverId: string };
   budgetExtension?: {
     id: string;
     sourceResultAttemptId: string;
@@ -366,18 +368,25 @@ export async function claimProgressiveCfdUnit(
     const passGuard = fastPassAllowsUnitSql();
     const managedFast = sql`(work.stage = 2 AND NOT generation.benchmark_only AND EXISTS (
       SELECT FROM fast_pass_frontier pass WHERE pass.campaign_id = generation.campaign_id))`;
-    const shortOnly = input.remoteSolverId
+    const registered = input.remoteSolverId
       ? await registeredWindowForNewClaim(connection, input.remoteSolverId)
       : null;
+    const pilot = registered && "pilot" in registered ? registered.pilot : null;
+    const shortOnly = registered && !("pilot" in registered) ? registered : null;
+    if (pilot && (!input.requireSweeperEnabled || input.owner!==`remote-progressive-${input.remoteSolverId}` ||
+        input.sameTarget || input.preferredWorkId || input.checkpointContinuationsOnly)) return null;
     if (shortOnly && input.preferredWorkId !== undefined)
       throw new RegisteredShortWorkOnlyWait("Short-work-only mode cannot use another work preference");
     const maintenance = shortOnly?.plan.version === 2;
     // A reviewed cold retry runs alone on the pinned registered worker.
     // Never inject it into a fill, checkpoint or restricted window.
-    const wakeSolver = !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
+    const wakeSolver = (!pilot || (pilot.plan.wakeReviewSha256 && pilot.fastWakeVersion===1)) &&
+      !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion === 2 && input.fastWakeVersion === 1 ? input.remoteSolverId ?? "" : "";
-    const rhoSolver = !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
+    const rhoSolver = (!pilot || (pilot.plan.rhoReviewSha256 && pilot.fastRhoTailVersion===1)) &&
+      !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion===2 && input.fastRhoTailVersion===1 ? input.remoteSolverId ?? "" : "";
+    if (pilot && !wakeSolver && !rhoSolver) return null;
     const ordinaryFresh = sql`unit.id NOT IN (${rhoTailOffersSql()})`;
     const fastCandidate = sql`(${fastWakeCandidateSql(wakeSolver)} AND
       (unit.attempts<>0 OR ${ordinaryFresh} ${rhoSolver ? sql`OR unit.id IN (${rhoTailOffersSql(rhoSolver)})` : sql``}))`;
@@ -481,7 +490,9 @@ export async function claimProgressiveCfdUnit(
     )`;
     // V1 admits complete FAST groups. Maintenance instead restricts each
     // ordinary candidate and each fill, without overriding its sealed recipe.
-    const shortOnlyFilter = maintenance ? steadyMaintenanceCandidateSql() : shortOnly ? sql`(${managedFast} OR ${progressiveCohortInitializedSql()}) AND (
+    const shortOnlyFilter = pilot ? sql`generation.id=${pilot.plan.generationId}::uuid
+      AND unit.id=ANY(${sql.param([...pilot.plan.wakeUnitIds,...pilot.plan.rhoUnitIds])}::uuid[])`
+      : maintenance ? steadyMaintenanceCandidateSql() : shortOnly ? sql`(${managedFast} OR ${progressiveCohortInitializedSql()}) AND (
       ${registeredShortWorkOnlyCandidateSql({
         recipe: effectiveRecipe, budget: effectiveBudget, recoveryParent,
         policy: shortOnly.plan.policy, solverId: input.remoteSolverId,
@@ -555,10 +566,13 @@ export async function claimProgressiveCfdUnit(
           ELSE NOT EXISTS (${campaignCandidate("stage2")}) END AS all_stage3
       FROM sim_campaigns campaign
       LEFT JOIN fast_pass_frontier managed ON managed.campaign_id = campaign.id
-      WHERE campaign.status IN ('active', 'attention') AND CASE
+      WHERE ${pilot ? sql`campaign.id=${pilot.plan.campaignId}::uuid AND campaign.status='paused'
+        AND campaign.current_plan_revision_id=${pilot.plan.planRevisionId}::uuid
+        AND managed.quota IS NOT NULL AND NOT managed.high AND NOT managed.fast_complete`
+        : sql`campaign.status IN ('active', 'attention') AND CASE
         WHEN managed.campaign_id IS NOT NULL AND NOT managed.fast_complete
           THEN managed.quota IS NOT NULL AND EXISTS (${campaignCandidate("ready")})
-        ELSE EXISTS (${campaignCandidate("ordinary")}) END
+        ELSE EXISTS (${campaignCandidate("ordinary")}) END`}
       -- Composition needs this same mutex. Acquire it before generation/work
       -- locks instead of upgrading a shared campaign lock afterwards.
       ORDER BY campaign.priority DESC, campaign."createdAt", campaign.id LIMIT 1 FOR UPDATE OF campaign ${input.campaignLockMode === "wait" ? sql`` : sql`SKIP LOCKED`}
@@ -873,7 +887,7 @@ export async function claimProgressiveCfdUnit(
     if (fastOnly && campaign.fast_high===false && wakeSolver &&
         (!input.allowedSolverFamilies || input.allowedSolverFamilies.includes("simpleFoam"))) {
       const heads = await connection.execute(fastWakeHeadsSql(
-        String(campaign.id),String(campaign.current_plan_revision_id),String(epoch.id),wakeSolver));
+        String(campaign.id),String(campaign.current_plan_revision_id),String(epoch.id),wakeSolver,pilot?.plan.wakeReviewSha256));
       if (heads.length) {
         const { tryFastWakeGrant } = await import("./progressive-fast-wake-policy");
         for (const head of heads) {
@@ -902,6 +916,7 @@ export async function claimProgressiveCfdUnit(
         SELECT permit.unit_id FROM progressive_fast_rho_tail_policies policy
         JOIN progressive_fast_rho_tail_grants permit USING(review_sha256)
         WHERE policy.plan_revision_id=${campaign.current_plan_revision_id}::uuid
+          ${pilot ? sql`AND policy.review_sha256=${pilot.plan.rhoReviewSha256}` : sql``}
           AND permit.unit_id IN (${rhoTailOffersSql(rhoSolver)})
         ORDER BY permit.position LIMIT ${RHO_TAIL_LIMIT}`);
       if (heads.length) {
@@ -923,7 +938,9 @@ export async function claimProgressiveCfdUnit(
         }
       }
     }
-    if (!candidates.length) candidates = await readSelectedUnit(selected);
+    // Never enter the general fresh/retry selector from a dedicated window,
+    // including when a reviewed head was locked, stale, disabled or exhausted.
+    if (!candidates.length && !pilot) candidates = await readSelectedUnit(selected);
     let [unit] = candidates as unknown as Array<{
       id: string;
       work_id: string;
@@ -955,6 +972,19 @@ export async function claimProgressiveCfdUnit(
       spare_scope?: boolean;
     }>;
     if (!unit) return null;
+    if (pilot) {
+      if (!fastOnly || campaign.fast_high!==false || unit.stage!==2 || unit.generation_id!==pilot.plan.generationId ||
+          (unit.wake ? unit.rho_tail || !pilot.plan.wakeUnitIds.includes(unit.id)
+                     : !unit.rho_tail || !pilot.plan.rhoUnitIds.includes(unit.id))) return null;
+      // Serialize with end/replacement, including a standalone claim. Do not
+      // wait for a solver lock while holding the campaign and admission gate.
+      const [locked] = await connection.execute(sql`SELECT id FROM registered_remote_solvers
+        WHERE id=${pilot.plan.solverId}::uuid FOR UPDATE SKIP LOCKED`);
+      if (!locked) return null;
+      const current = await registeredWindowForNewClaim(connection,pilot.plan.solverId,true);
+      if (!current || !("pilot" in current) || current.id!==registered!.id ||
+          (unit.wake ? current.pilot.fastWakeVersion : current.pilot.fastRhoTailVersion)!==1) return null;
+    }
     // Resolve ALL policy keys through the unchanged ordinary selector first.
     // Only its ordinary low-precise partition may exchange ordinal order for
     // a completion opportunity. Checkpoint/material and measured turns never
@@ -1156,6 +1186,7 @@ export async function claimProgressiveCfdUnit(
         SELECT permit.unit_id,${token}::uuid FROM progressive_fast_rho_tail_grants permit
         JOIN progressive_fast_rho_tail_policies policy USING(review_sha256)
         WHERE permit.unit_id=${unit.id}::uuid AND policy.solver_id=${rhoSolver}::uuid
+          ${pilot ? sql`AND policy.review_sha256=${pilot.plan.rhoReviewSha256} AND clock_timestamp()<${pilot.plan.expiresAt}::timestamptz` : sql``}
           AND policy.expires_at>clock_timestamp() AND NOT EXISTS (
             SELECT FROM progressive_fast_rho_tail_disables closed WHERE closed.review_sha256=permit.review_sha256)
         RETURNING attempt_token`);
@@ -1167,6 +1198,7 @@ export async function claimProgressiveCfdUnit(
         SELECT permit.unit_id,${token}::uuid FROM progressive_fast_wake_grants permit
         JOIN progressive_fast_wake_policies policy USING(review_sha256)
         WHERE permit.unit_id=${unit.id}::uuid AND policy.solver_id=${wakeSolver}::uuid
+          ${pilot ? sql`AND policy.review_sha256=${pilot.plan.wakeReviewSha256} AND clock_timestamp()<${pilot.plan.expiresAt}::timestamptz` : sql``}
           AND policy.expires_at>clock_timestamp() AND NOT EXISTS (
             SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=permit.review_sha256)
         RETURNING attempt_token`);
@@ -1237,6 +1269,7 @@ export async function claimProgressiveCfdUnit(
       localStepPolicyId: unit.local_step_policy_id,
       ...(steadyVacancyDiversion ? { steadyVacancyDiversion } : {}),
       ...(maintenance ? { steadyMaintenanceWindowId: shortOnly.id } : {}),
+      ...(pilot ? {fastPilot:{windowId:registered!.id,solverId:pilot.plan.solverId}} : {}),
       budgetExtension: unit.budget_extension_id
         ? {
             id: unit.budget_extension_id,
@@ -1313,9 +1346,15 @@ export async function claimProgressiveCfdBatch(
       batch.push(next);
       if (next.budgetExtension) break;
     }
-    const shortOnly = input.remoteSolverId
+    const registered = input.remoteSolverId
       ? await registeredWindowForNewClaim(connection, input.remoteSolverId)
       : null;
+    if (registered && "pilot" in registered) {
+      if (first.fastPilot?.windowId!==registered.id || batch.length!==1) throw emptyRegisteredBatch;
+      return batch;
+    }
+    if (first.fastPilot) throw emptyRegisteredBatch;
+    const shortOnly = registered;
     if ((shortOnly?.plan.version === 2 ? shortOnly.id : undefined) !== first.steadyMaintenanceWindowId)
       throw emptyRegisteredBatch;
     if (shortOnly && isRegisteredShortWorkOnlyTargetedPolicy(shortOnly.plan.policy)) {

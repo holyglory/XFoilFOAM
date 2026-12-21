@@ -4,6 +4,7 @@ import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import { isFastWakeRequestV1, usesFastWake } from "../../engine-client/src/fast-wake";
+import { assertRegisteredShortWorkOnlyDispatch, RegisteredShortWorkOnlyWait } from "./registered-short-work-only";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import { assertRhoTailExecutionOwner, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
 import { usesFastRhoTail, isFastRhoTailRequestV1 } from "../../engine-client/src/fast-rho-tail";
@@ -168,6 +169,7 @@ export async function authorizeProgressiveRemoteStart(
         kind: "stop",
         reason: "The exact case ownership has expired or changed",
       };
+    const pilotWindowId = (job.request_payload as Record<string,unknown>)?.fastPilotWindowId;
     if (
       !state?.enabled ||
       state.admission_fence_active ||
@@ -175,7 +177,7 @@ export async function authorizeProgressiveRemoteStart(
       !settings?.enabled ||
       settings.remote_solver_enabled ||
       !solver.recent ||
-      generation.campaign_status === "paused"
+      (generation.campaign_status === "paused") !== (pilotWindowId !== undefined)
     )
       return {
         kind: "wait",
@@ -214,6 +216,16 @@ export async function authorizeProgressiveRemoteStart(
       if (!(error instanceof ProgressiveCheckpointAuthorityError || error instanceof RhoTailAuthorityError)) throw error;
       return { kind: "stop", reason: error.message };
     }
+    // The solver and campaign locks above serialize this check with window
+    // activation/end and policy disable. Never replay a previous authorization
+    // across a changed window, even if the campaign has since been resumed.
+    let pilotDeadline: number | undefined;
+    try {
+      pilotDeadline = await assertRegisteredShortWorkOnlyDispatch(connection,envelope,undefined,pilotWindowId,true);
+    } catch (error) {
+      if (!(error instanceof RegisteredShortWorkOnlyWait)) throw error;
+      return { kind:"wait",reason:error.message };
+    }
     const [clock] = await connection.execute(
       sql`SELECT clock_timestamp() AS now`,
     );
@@ -239,6 +251,7 @@ export async function authorizeProgressiveRemoteStart(
         Date.parse(authorization.expiresAt) -
           Date.parse(authorization.authorizedAt) >
           PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS ||
+        (pilotDeadline !== undefined && Date.parse(authorization.expiresAt) > pilotDeadline) ||
         !(Date.parse(authorization.expiresAt) > now.getTime())
       )
         return {
@@ -261,6 +274,7 @@ export async function authorizeProgressiveRemoteStart(
       expiresAt: new Date(
         Math.min(
           now.getTime() + PROGRESSIVE_REMOTE_START_AUTHORIZATION_MS,
+          pilotDeadline ?? Infinity,
           new Date(promise.expires_at as string | Date).getTime(),
           ...units.map((unit) =>
             new Date(unit.lease_until as string | Date).getTime(),

@@ -124,6 +124,8 @@ export async function composeProgressiveCfdJob(
   if (rho && (!input.remoteSolverId || input.fastRhoTailVersion!==1 || input.meshRecoveryVersion!==3 ||
       leases.length!==1 || first.stage!==2 || continuation || first.remainingActiveSeconds!==900 || wake))
     throw new FastWakeCapabilityUnavailable("FAST rho tail requires one eligible registered v1 executor");
+  if (first.fastPilot && (!(rho || wake) || first.fastPilot.solverId!==input.remoteSolverId))
+    throw new FastWakeCapabilityUnavailable("Dedicated FAST requires the exact registered pilot");
   function verifyPilotBinding(request: PolarRequest) {
     if (rho ? !isFastRhoTailRequestV1(request) : usesFastRhoTail(request))
       throw new FastWakeCapabilityUnavailable("FAST rho tail request differs from the leased execution contract");
@@ -416,6 +418,7 @@ export async function composeProgressiveCfdJob(
         meshRecoveryVersion: input.meshRecoveryVersion,
         engineRequest: request,
         progressive,
+        ...(first.fastPilot ? {fastPilotWindowId:first.fastPilot.windowId} : {}),
       },
     });
     const claimed = await claimAoas(

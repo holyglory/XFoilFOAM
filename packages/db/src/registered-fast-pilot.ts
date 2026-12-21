@@ -1,0 +1,147 @@
+import { sql } from "drizzle-orm";
+import { analysisContentHash } from "./analysis-target";
+import type { DB } from "./client";
+import { steadyMaintenanceBinding } from "./registered-steady-maintenance";
+import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT } from "./progressive-fast-wake";
+import { FAST_RHO_TAIL_RECIPE, RHO_TAIL_LIMIT } from "./progressive-fast-rho-tail";
+import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
+import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
+import { isFastRhoTailRequestV1 } from "../../engine-client/src/fast-rho-tail";
+
+export const REGISTERED_FAST_PILOT = "paused-fast-pilot-only-v3";
+export interface FastPilotReviews {
+  wakeReviewSha256?: string | null;
+  rhoReviewSha256?: string | null;
+}
+
+// Expiry closes permission to start. Only an explicit end releases exclusivity.
+// Also hold on a partially malformed tag, before interpreting the plan itself.
+export const fastPilotFenceSql = sql`(plan->>'version'='3' OR plan->>'policy'=${REGISTERED_FAST_PILOT})`;
+
+type PilotKind = "wake" | "rho_tail";
+const table = (kind: PilotKind, name: "policies" | "disables" | "claims" | "grants") =>
+  sql.identifier(`progressive_fast_${kind}_${name}`);
+
+async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: string, until: Date) {
+  if (!/^[0-9a-f]{64}$/.test(digest)) return null;
+  const [row] = await db.execute(sql`
+    SELECT policy.review, campaign.id AS campaign_id, generation.id AS generation_id,
+      epoch.id AS epoch_id, generation.plan_revision_id,
+      to_jsonb(ARRAY(SELECT permit.unit_id FROM ${table(kind,"grants")} permit
+        WHERE permit.review_sha256=policy.review_sha256 ORDER BY permit.unit_id LIMIT 9)) AS ids
+    FROM ${table(kind,"policies")} policy
+    JOIN progressive_generations generation ON generation.id=policy.generation_id
+    JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+    JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+    JOIN campaign_fast_pass_policies passes ON passes.campaign_id=campaign.id AND passes.policy='steady-fast-passes-v1'
+    WHERE policy.review_sha256=${digest} AND policy.solver_id=${solverId}::uuid
+      AND policy.expires_at>=${until.toISOString()}::timestamptz AND policy.expires_at>clock_timestamp()
+      AND policy.expires_at=(policy.review#>>'{scope,expiresAt}')::timestamptz
+      AND NOT EXISTS (SELECT FROM ${table(kind,"disables")} closed WHERE closed.review_sha256=policy.review_sha256)
+      AND generation.status='active' AND NOT generation.benchmark_only AND generation.retained_benchmark_campaign_id IS NULL
+      AND campaign.status='paused' AND campaign.current_plan_revision_id=generation.plan_revision_id
+      AND NOT EXISTS (SELECT FROM progressive_scope_requests pending WHERE pending.campaign_id=campaign.id
+        AND (pending.requested_version>pending.processed_version OR pending.error IS NOT NULL))
+  `);
+  if (!row) return null;
+  const review = row.review as {scope?: Record<string, unknown>; units?: {unitId:string}[]; mesher?:string; recipe?:string};
+  const ids = review.scope?.unitIds;
+  if (analysisContentHash(review)!==digest || review.scope?.solverId!==solverId ||
+      review.scope.campaignId!==row.campaign_id || review.scope.generationId!==row.generation_id ||
+      review.scope.planRevisionId!==row.plan_revision_id || review.scope.epochId!==row.epoch_id ||
+      (kind==="wake" ? review.mesher!==FAST_WAKE_MESHER : review.recipe!==FAST_RHO_TAIL_RECIPE) ||
+      !Array.isArray(ids) || !ids.length || ids.length>(kind==="wake" ? FAST_WAKE_REVIEW_LIMIT : RHO_TAIL_LIMIT) ||
+      !Array.isArray(review.units) || review.units.length!==ids.length ||
+      !review.units.every((entry,index) => entry.unitId===ids[index]) ||
+      analysisContentHash([...ids].sort())!==analysisContentHash(row.ids)) return null;
+  return { campaignId: String(row.campaign_id), generationId: String(row.generation_id),
+    epochId: String(row.epoch_id), planRevisionId: String(row.plan_revision_id), ids: ids as string[] };
+}
+
+/** The window restricts existing immutable grants. It cannot grant an attempt.
+ * Pin registration, build, capacity and engine, but check the on-demand pool
+ * probes independently: the other family may stop probing once exhausted. */
+export async function fastPilotBinding(db: DB, solverId: string, until: Date, reviews: FastPilotReviews) {
+  const {wakeReviewSha256: wakeDigest, rhoReviewSha256: rhoDigest} = reviews;
+  if ((!wakeDigest && !rhoDigest) || [wakeDigest,rhoDigest].some(value =>
+      value!=null && (typeof value!=="string" || !/^[0-9a-f]{64}$/.test(value)))) return null;
+  const worker = await steadyMaintenanceBinding(db,solverId,until);
+  if (!worker) return null;
+  const wake = wakeDigest ? await reviewedList(db,"wake",wakeDigest,solverId,until) : null;
+  const rho = rhoDigest ? await reviewedList(db,"rho_tail",rhoDigest,solverId,until) : null;
+  const scope = wake ?? rho;
+  if (!scope || (wakeDigest && !wake) || (rhoDigest && !rho) ||
+      (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
+  const {fastWakeVersion, fastRhoTailVersion, ...stable} = worker.capabilities;
+  const registration = worker.plan;
+  const plan = {
+    version: 3, policy: REGISTERED_FAST_PILOT, solverId, expiresAt: until.toISOString(),
+    workerInstanceId: registration.workerInstanceId, workerName: registration.workerName,
+    credentialVersion: registration.credentialVersion, workerBuild: registration.workerBuild,
+    cpuCapacity: registration.cpuCapacity, cpuBudget: registration.cpuBudget,
+    maxActivePolarPromises: registration.maxActivePolarPromises, maxCases: 1,
+    computePolicy: registration.computePolicy, maxActiveSeconds: registration.fastCaseMaxActiveSeconds,
+    workerCapabilitiesSha256: analysisContentHash(stable),
+    campaignId:scope.campaignId,epochId:scope.epochId,generationId:scope.generationId,planRevisionId:scope.planRevisionId,
+    wakeReviewSha256:wakeDigest ?? null, wakeUnitIds:wake?.ids ?? [],
+    rhoReviewSha256:rhoDigest ?? null, rhoUnitIds:rho?.ids ?? [],
+  } as const;
+  return {plan,fastWakeVersion,fastRhoTailVersion};
+}
+
+export type FastPilotBinding = NonNullable<Awaited<ReturnType<typeof fastPilotBinding>>>;
+
+/** Only at operator preview/enable. Activation and both legacy and progressive
+ * promise creation serialize on the same solver row. Never recall an issued
+ * authorization or infer a physical stop from an expired promise. */
+export async function fastPilotDrained(db: DB, solverId: string) {
+  const [idle] = await db.execute(sql`
+    SELECT solver.metadata->>'fastPilotDrainedAt' AS observed_at,clock_timestamp() AS checked_at
+    FROM registered_remote_solvers solver
+    WHERE solver.id=${solverId}::uuid AND solver.status='idle'
+      AND solver.active_promise_count=0 AND solver.active_aoa_count=0
+      AND solver.metadata->>'fastPilotDrainedAt'=solver.metadata#>>'{health,sampledAt}'
+      AND solver.metadata#>'{health,execution}' @> '{"activeJobs":0,"reservedCpuSlots":0,"activeAoaCount":0}'::jsonb
+      AND NOT EXISTS (SELECT FROM sync_sweep_promises p
+        WHERE (p.registered_solver_id=solver.id OR (p.registered_solver_id IS NULL
+          AND p.request_payload->>'solverId'=solver.id::text))
+        AND p.status='active' AND p."expiresAt">clock_timestamp())
+      AND NOT EXISTS (SELECT FROM progressive_remote_dispatches d WHERE d.solver_id=solver.id
+      AND NOT EXISTS (SELECT FROM progressive_cfd_execution_stops stopped
+        WHERE stopped.sim_job_id=d.sim_job_id AND stopped.engine_job_id=d.sim_job_id::text))
+  `);
+  if (!idle || typeof idle.observed_at!=="string") return false;
+  const age = new Date(idle.checked_at as string | Date).getTime()-Date.parse(idle.observed_at);
+  return Number.isFinite(age) && age>=-30_000 && age<60_000;
+}
+
+export async function ownsFastPilotClaim(
+  db: DB, binding: FastPilotBinding, kind: PilotKind, unitId: string, token: string,
+) {
+  const {plan} = binding;
+  const wake = kind==="wake";
+  const digest = wake ? plan.wakeReviewSha256 : plan.rhoReviewSha256;
+  if (!digest || (wake ? binding.fastWakeVersion : binding.fastRhoTailVersion)!==1 ||
+      !(wake ? plan.wakeUnitIds : plan.rhoUnitIds).includes(unitId)) return false;
+  const [owner] = await db.execute(sql`
+    SELECT FROM ${table(kind,"claims")} spent JOIN ${table(kind,"grants")} permit USING(unit_id)
+    WHERE spent.unit_id=${unitId}::uuid AND spent.attempt_token=${token}::uuid AND permit.review_sha256=${digest}
+      AND ${plan.expiresAt}::timestamptz>clock_timestamp()
+  `);
+  return !!owner;
+}
+
+/** Supplement the existing exact recipe / scope / token checks at both
+ * dispatch and start. A different window cannot inherit this job. */
+export async function matchesFastPilotDispatch(
+  db: DB, envelope: ProgressiveRemoteExecutionEnvelope, binding: FastPilotBinding,
+) {
+  const {scope,request} = envelope;
+  const {plan} = binding;
+  if (envelope.solverId!==plan.solverId || scope.generationId!==plan.generationId || scope.epochId!==plan.epochId ||
+      scope.stage!==2 || scope.units.length!==1 || scope.continuation || request.continue_from) return false;
+  const wake = isFastWakeRequestV1(request);
+  if (wake===isFastRhoTailRequestV1(request)) return false;
+  const [unit] = scope.units;
+  return ownsFastPilotClaim(db,binding,wake ? "wake" : "rho_tail",unit.unitId,unit.token);
+}
