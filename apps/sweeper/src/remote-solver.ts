@@ -48,6 +48,7 @@ import {
   solverRuntimeBuilds,
   solverCpuReservationSql,
   solverCpuReservedJobIdsSql,
+  solverInFlightSql,
   settleProgressiveWorkerFinalReport,
   sweeperState,
   syncApiSettings,
@@ -1140,9 +1141,7 @@ async function heartbeat(
         AND cfg.remote_solver_enabled AND NOT cfg.remote_solver_transfer_paused
         AND cfg.remote_solver_registered_id=${solverId}::uuid
         AND NOT EXISTS (${solverCpuReservedJobIdsSql()})
-        AND NOT EXISTS (SELECT FROM sim_jobs job
-          WHERE job.status IN ('pending','submitted','running','ingesting')
-            OR (job.status='cancelled' AND job.engine_state IN ('cancelling','cancel_pending')))
+        AND NOT EXISTS (SELECT FROM sim_jobs job WHERE ${workerActivitySql()})
         -- An elapsed mirror can still receive an in-flight lease renewal.
         -- Require closure of every locally active legacy promise.
         AND NOT EXISTS (SELECT FROM sync_sweep_promises p WHERE p.status='active'
@@ -1395,13 +1394,19 @@ function remoteJobOwnerSql(settings: Settings, tableAlias = "job") {
   )`;
 }
 
+// The drained recheck covers every local job, including jobs outside the
+// current heartbeat registration. Both queries separately honour all CPU holds.
+function workerActivitySql() {
+  return sql`(job.status='pending' OR ${solverInFlightSql("job")}
+    OR (job.status='cancelled' AND job.engine_state IN ('cancelling','cancel_pending')))`;
+}
+
 async function activeRemoteJobs(db: DB, settings: Settings) {
   const jobs = await db.execute(sql`
     WITH active_jobs AS MATERIALIZED (
       SELECT job.request_payload, job.total_cases FROM sim_jobs job
       WHERE job.id IN (${solverCpuReservedJobIdsSql()})
-        OR job.status IN ('pending', 'submitted', 'running', 'ingesting')
-        OR (job.status = 'cancelled' AND job.engine_state IN ('cancelling', 'cancel_pending'))
+        OR ${workerActivitySql()}
     )
     SELECT job.total_cases AS "totalCases" FROM active_jobs job
     WHERE ${remoteJobOwnerSql(settings, "job")}

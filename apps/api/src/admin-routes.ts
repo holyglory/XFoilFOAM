@@ -29,6 +29,7 @@ import {
   solverEvidenceOrphanQuarantines,
   solverImplementations,
   solverExecutionPools,
+  solverInFlightSql,
   sweeperState,
   sweepDefinitions,
   campaignBacklogStrip,
@@ -795,7 +796,7 @@ async function engineRuntimeMap(
 async function queueJobs(group: QueueJobStatusGroup, limit: number) {
   const where =
     group === "active"
-      ? sql`WHERE j.status IN ('pending', 'submitted', 'running', 'ingesting')`
+      ? sql`WHERE j.status='pending' OR ${solverInFlightSql("j")}`
       : group === "finished"
         ? sql`WHERE j.status IN ('done', 'failed', 'cancelled')`
         : sql``;
