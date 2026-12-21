@@ -548,7 +548,8 @@ async function verifyCompactCohort(db:DB,scope:FastRhoCohortScope,archive:Report
       if (next.kind!=="prepared") throw Error(next.reason);
       expect(next.envelope.scope.units[0].unitId).toBe(id);
       expect(next.envelope.fastRhoRollout).toBeUndefined();
-      await startThroughApi(tx,next.envelope,windowId);
+      const startBody = await startThroughApi(tx,next.envelope,windowId);
+      if (id===compact.unitIds[0]) await pilotFixture.verifyPilotResume(tx,next.envelope,credential(solverId),windowId,startBody);
       await exerciseFastPilotReport(tx,next.envelope,archive,"accepted");
     }
     await disableFastRhoCohort(tx,compact,reviewSha256);
@@ -734,7 +735,8 @@ async function verifyOrdinaryCompact(db:DB,scope:FastRhoCohortScope,windowId:str
     expect((await ordinary(tx)).fastRhoRollout).toBeUndefined();
     expect((await usage(tx)).members).toHaveLength(1);
   });
-  await startThroughApi(db,first);
+  const startBody = await startThroughApi(db,first);
+  await pilotFixture.verifyOrdinaryCompactResume(db,first,credential(solverId),startBody);
   await rollback(db,"failed attempt closes all future admissions",async tx=>{
     await exerciseFastPilotReport(tx,first,archive,"pressure-stop");
     expect((await usage(tx)).withdrawn).toBe("failed");
