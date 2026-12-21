@@ -2140,7 +2140,8 @@ describe("remote solver submit lifecycle", () => {
         break;
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    const capabilityDb = {} as typeof db;
+    const ordinary = createClient({ max: 1 });
+    const capabilityDb = ordinary.db;
     await refreshProgressiveWorkerCapabilities(capabilityDb, {
       healthDetails: async () => ({
         status: "ok",
@@ -2212,7 +2213,8 @@ describe("remote solver submit lifecycle", () => {
         ).toBe(true);
       }
     } finally {
-      stop();
+      await stop();
+      await ordinary.sql.end();
       releaseRenewal(
         Response.json({
           ok: true,
@@ -2221,6 +2223,98 @@ describe("remote solver submit lifecycle", () => {
       );
     }
     expect(await reconcile).toBe(true);
+  });
+
+  it("a running serial polar does not block fleet reporting or fresh permits while historical counts wait", async () => {
+    const promise = await seedMirroredPromise("fleet-counts", [900.461, 900.462]);
+    await seedDoneRemoteJob("fleet-owned", [900.461, 900.462], 2, promise.id);
+    await seedDoneRemoteJob("fleet-unowned", [900.463]);
+    const [active] = await db.insert(simJobs).values({
+      airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+      referenceChordM: CHORD, wave: 1, jobKind: "sweep", status: "running",
+      totalCases: 3, admissionCpuSlots: 2,
+      requestPayload: { remoteSolver: true, upstreamBaseUrl: UPSTREAM, solverId: promise.registeredSolverId },
+    }).returning();
+    const [receipts] = await db.select({ count: dsql<number>`count(*)::integer` })
+      .from(syncRemoteHubBindingReceipts);
+    const pilot = randomUUID();
+    const base = stubFetch().fetchMock;
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      if (new Headers(init?.headers).get("x-xfoilfoam-fast-pilot-fence") === "3")
+        return Response.json({}, { headers: { "x-xfoilfoam-fast-pilot-fence": pilot } });
+      return base(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const reports = () => requests(fetchMock, `/solvers/${promise.registeredSolverId}/heartbeat`);
+    const ordinary = createClient({ max: 1 });
+    // Reserve the only ordinary connection. The scheduled history query must
+    // remain single-flight, even as the critical pool reports new CPU holds.
+    const held = await ordinary.sql.reserve();
+    const samples = vi.spyOn(ordinary.db, "transaction");
+    const critical = vi.spyOn(db, "execute");
+    const dialect = new PgDialect();
+    const statements = () => critical.mock.calls.map(([q]) => dialect.sqlToQuery(q as SQL).sql);
+    const missing = (body: object) => {
+      expect(body).not.toHaveProperty("solvedCount");
+      expect(body).not.toHaveProperty("pushedCount");
+    };
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const stop = startRemoteSolverFleetHeartbeatTimer(db, 30_000, ordinary.db);
+    let released = false;
+    try {
+      const next = async () => {
+        const index = reports().length;
+        await vi.advanceTimersByTimeAsync(30_000);
+        await vi.waitFor(() => expect(reports()).toHaveLength(index + 1));
+        return reports()[index].body;
+      };
+      const sampled = async (count: number) => {
+        await vi.waitFor(() => expect(samples).toHaveBeenCalledTimes(count));
+        await samples.mock.results[count - 1].value;
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      await vi.waitFor(() => expect(samples).toHaveBeenCalledOnce());
+      expect(reports()[0].body.health.execution).toMatchObject({
+        activeJobs: 1, activeAoaCount: 3, reservedCpuSlots: 2,
+      });
+      missing(reports()[0].body);
+      expect(statements().filter(q => q.includes("reservation_worker_intents"))).toHaveLength(1);
+      const fence: import("../src/remote-solver").RemoteAdmissionFence = {};
+      expect(await reconcileRemoteSolverTick(db, {} as EngineClient, fence)).toBe(false);
+      expect(fence.observed).toEqual({ solverId: promise.registeredSolverId, pilotWindowId: pilot });
+      await db.update(simJobs).set({ status: "pending" }).where(eq(simJobs.id, active.id));
+      expect(await reconcileRemoteSolverTick(db, {} as EngineClient, fence)).toBe(true);
+      expect(statements().some(q => q.includes("FROM results result") && q.includes("result.source = 'solved'"))).toBe(false);
+      for (const { body } of reports()) missing(body);
+      const current = await next();
+      expect(current.health.execution).toMatchObject({ activeJobs: 1, activeAoaCount: 3, reservedCpuSlots: 0 });
+      missing(current);
+      expect(samples).toHaveBeenCalledOnce();
+      held.release();
+      released = true;
+      await sampled(1);
+      const expected = { solvedCount: 2, pushedCount: receipts.count };
+      expect(await next()).toMatchObject(expected);
+      await sampled(2);
+      // Same registration, rotated credential. No old sample can cross it.
+      await db.update(syncApiSettings).set({ remoteSolverAuthToken: `${PREFIX}-rotated` })
+        .where(eq(syncApiSettings.id, 1));
+      missing(await next());
+      await sampled(3);
+      const now = performance.now.bind(performance);
+      vi.spyOn(performance, "now").mockImplementation(() => now() + 61_000);
+      samples.mockRejectedValueOnce(new Error("history unavailable"));
+      missing(await next());
+      await vi.waitFor(() => expect(samples).toHaveBeenCalledTimes(4));
+      missing(await next());
+      await sampled(5);
+      expect(await next()).toMatchObject(expected);
+    } finally {
+      if (!released) held.release();
+      await stop();
+      vi.useRealTimers();
+      await ordinary.sql.end();
+    }
   });
 
   it("does not claim or contact the hub while maintenance pauses transfers", async () => {

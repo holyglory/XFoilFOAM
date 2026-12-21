@@ -135,9 +135,12 @@ export function solverCpuReservationSql(alias = "sim_jobs"): SQL {
 }
 
 export function solverCpuReservedJobIdsSql(): SQL {
+  // The intent arm needs all owners. The legacy anti-join usually has only
+  // a handful of candidates and can probe the primary key directly instead
+  // of spooling all historical signatures and reading them a second time.
   return sql`WITH reservation_cfd_jobs AS MATERIALIZED (
     SELECT DISTINCT sim_job_id FROM progressive_cfd_attempts
-  ), reservation_worker_intents AS MATERIALIZED (
+  ), reservation_worker_intents AS NOT MATERIALIZED (
     SELECT sim_job_id,assignment_signature FROM progressive_worker_submission_intents
   )
   SELECT job.id FROM reservation_cfd_jobs owner JOIN sim_jobs job ON job.id=owner.sim_job_id

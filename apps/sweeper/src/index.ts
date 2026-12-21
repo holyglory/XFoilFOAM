@@ -181,8 +181,8 @@ try {
       : []),
   ]);
 } finally {
-  stopRemoteFleetHeartbeat();
   stopHeartbeat();
+  await stopRemoteFleetHeartbeat();
   await Promise.all([
     sql.end(),
     critical.sql.end(),

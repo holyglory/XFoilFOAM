@@ -10,7 +10,9 @@ type Step = WorkerReportReadPhase
   | "lease_renewal"
   | "promise_expiry"
   | "rejected_results"
-  | "fleet_heartbeat";
+  | "fleet_heartbeat"
+  | "fleet_activity"
+  | "fleet_outcome_counters";
 
 type Measurement = {
   component: "remote-reconciliation-step";

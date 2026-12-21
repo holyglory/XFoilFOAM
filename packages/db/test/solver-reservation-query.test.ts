@@ -1,5 +1,6 @@
 import { afterAll, expect, it } from "vitest";
 import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { createClient, type DB } from "../src/client";
 import { solverQueuePressure } from "../../../apps/sweeper/src/submit-lifecycle";
 import {
@@ -146,6 +147,76 @@ it("conserves every legacy, CFD and worker reservation across lifecycle and stop
     const [after] = await transaction.execute(sql`
       SELECT count(*)::int AS total FROM (${solverCpuReservedJobIdsSql()}) remaining`);
     expect(after.total).toBe(counts.total);
+  });
+}, 30_000);
+
+it("avoids spooling historical worker intents for a sparse legacy queue without losing terminal holds", async () => {
+  await client.db.transaction(async (tx) => {
+    // Replay the observed HZ cardinalities, without copying any worker data.
+    await tx.execute(sql`
+      CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
+        SELECT i, md5(i::text)::uuid AS id, md5(i::text)::uuid::text AS engine_job_id,
+          CASE WHEN i<=2 THEN 'submitted' ELSE 'cancelled' END AS status,
+          'cancelled'::text AS engine_state
+        FROM generate_series(1,46433) i;
+      CREATE UNIQUE INDEX ON sim_jobs(id);
+      CREATE TEMP TABLE progressive_cfd_attempts (sim_job_id uuid) ON COMMIT DROP;
+      CREATE TEMP TABLE progressive_cfd_execution_stops (sim_job_id uuid, engine_job_id text) ON COMMIT DROP;
+      CREATE TEMP TABLE progressive_worker_submission_intents ON COMMIT DROP AS
+        SELECT id AS sim_job_id, repeat(md5(i::text),2) AS assignment_signature
+        FROM sim_jobs WHERE i<=40403;
+      CREATE UNIQUE INDEX ON progressive_worker_submission_intents(sim_job_id);
+      CREATE TEMP TABLE progressive_worker_reports ON COMMIT DROP AS
+        SELECT sim_job_id, assignment_signature, sim_job_id::text AS stopped_engine_job_id
+        FROM progressive_worker_submission_intents
+        UNION ALL SELECT id, repeat('0',64), id::text FROM sim_jobs WHERE i<=7474;
+      CREATE INDEX ON progressive_worker_reports(sim_job_id,assignment_signature,stopped_engine_job_id)
+        WHERE stopped_engine_job_id IS NOT NULL;
+      ANALYZE pg_temp.sim_jobs, pg_temp.progressive_cfd_attempts, pg_temp.progressive_cfd_execution_stops,
+        pg_temp.progressive_worker_submission_intents, pg_temp.progressive_worker_reports
+    `);
+    const candidate = solverCpuReservedJobIdsSql();
+    // Isolate materialization alone in the comparison. The scalar oracle above
+    // independently checks every predicate, including NULLs and duplicate stops.
+    const query = new PgDialect().sqlToQuery(candidate);
+    expect(query.params).toEqual([]);
+    const previous = sql.raw(query.sql.replace("AS NOT MATERIALIZED", "AS MATERIALIZED"));
+    const plan = async (selection: typeof candidate) => {
+      const [row] = await tx.execute(sql`
+        EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) SELECT * FROM (${selection}) selected
+      `);
+      const [explain] = row["QUERY PLAN"] as Array<{
+        "Execution Time": number;
+        Plan: { "Actual Rows": number; "Temp Written Blocks": number };
+      }>;
+      expect(explain.Plan["Actual Rows"]).toBe(0);
+      return {
+        ms: explain["Execution Time"],
+        tempWritten: explain.Plan["Temp Written Blocks"],
+        spooledOwners: JSON.stringify(explain.Plan).includes('"CTE Name":"reservation_worker_intents"'),
+      };
+    };
+    const before = await plan(previous);
+    const after = await plan(candidate);
+    console.log(JSON.stringify({ component: "reservation-plan", jobs: 46433, before, after }));
+    expect(before.spooledOwners).toBe(true);
+    expect(after.spooledOwners).toBe(false);
+    expect(after.tempWritten).toBeLessThanOrEqual(before.tempWritten);
+
+    // A conflicting engine, a missing exact stop despite another signature,
+    // and a live legacy job must all reappear on the next fresh read.
+    await tx.execute(sql`
+      UPDATE pg_temp.sim_jobs SET engine_job_id='other' WHERE i=3;
+      DELETE FROM pg_temp.progressive_worker_reports WHERE sim_job_id=md5('4')::uuid
+        AND assignment_signature=repeat(md5('4'),2);
+      UPDATE pg_temp.sim_jobs SET status='running' WHERE i=46433
+    `);
+    for (const selection of [previous, candidate]) {
+      const held = await tx.execute(sql`
+        SELECT i FROM sim_jobs JOIN (${selection}) selected USING (id) ORDER BY i
+      `);
+      expect(held.map(row => row.i)).toEqual([3, 4, 46433]);
+    }
   });
 }, 30_000);
 

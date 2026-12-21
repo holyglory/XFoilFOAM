@@ -1118,8 +1118,7 @@ async function heartbeat(
       activeAoaCount: number;
     };
   },
-  solvedCount?: number,
-  pushedCount?: number,
+  outcomes?: RemoteOutcomeSampler,
   capabilityDb?: DB,
   fence?: RemoteAdmissionFence,
 ): Promise<RemoteSolverHeartbeatResult> {
@@ -1149,6 +1148,7 @@ async function heartbeat(
           AND p.request_payload->>'remoteSolver'='true'
           AND p.request_payload->>'executionContract' IS DISTINCT FROM 'progressive-cfd-v1')
     `).then(rows => rows.length === 1).catch(() => false);
+  const counters = outcomes?.take(settings);
   let response: Response;
   try {
     response = await fetch(
@@ -1167,8 +1167,10 @@ async function heartbeat(
           cpuCapacity: remoteWorkerCpuCapacity(settings),
           cpuBudget: settings.remoteSolverCpuBudget,
           buildVersion: configuredBuildVersion(),
-          ...(solvedCount == null ? {} : { solvedCount }),
-          ...(pushedCount == null ? {} : { pushedCount }),
+          ...(counters && {
+            solvedCount: counters.solvedCount,
+            pushedCount: counters.pushedCount,
+          }),
           health: telemetry,
           ...(progressiveMetadata ? { metadata: {
             ...progressiveMetadata,
@@ -1202,10 +1204,8 @@ function percent(used: number, total: number): number {
 
 async function remoteNodeHealth(
   db: DB,
-  activeJobs: Awaited<ReturnType<typeof activeRemoteJobs>>,
-  reservedCpuSlots: number,
+  activity: Awaited<ReturnType<typeof remoteFleetActivity>>,
   capacityCpuSlots: number,
-  activeAoaCount: number,
 ) {
   const [state] = await db.select().from(sweeperState).limit(1);
   const availableCpus =
@@ -1242,64 +1242,111 @@ async function remoteNodeHealth(
           checkedAt: state.diskCheckedAt?.toISOString() ?? null,
         }
       : null,
-    execution: {
-      activeJobs: activeJobs.length,
-      reservedCpuSlots,
-      capacityCpuSlots,
-      activeAoaCount,
-    },
+    execution: { ...activity, capacityCpuSlots },
   };
 }
 
-async function remoteOutcomeCounters(db: DB, settings: Settings) {
-  const [solved] = (await db.execute(sql`
-    SELECT count(*)::integer AS count
-    FROM results result
-    JOIN sim_jobs job ON job.id = result.sim_job_id
-    WHERE ${remoteJobOwnerSql(settings, "job")}
-      AND result.status = 'done'
-      AND result.source = 'solved'
-  `)) as unknown as Array<{ count: number }>;
-  const [pushed] = await db
-    .select({ count: sql<number>`count(*)::integer` })
-    .from(syncRemoteHubBindingReceipts);
+async function remoteOutcomeCounters(db: DB, settings: Settings, started: number) {
+  return db.transaction(async (tx) => {
+    // A queued connection may arrive after the sample has lost its value.
+    if (performance.now() - started >= REMOTE_FLEET_HEARTBEAT_INTERVAL_MS)
+      throw new Error("Fleet outcome sample missed its interval");
+    // Both totals share one read-only snapshot and statement budget. Keep
+    // any tighter connection limits and never leave a timeout on the pool.
+    await tx.execute(sql`
+      SELECT set_config(name, least(nullif(setting::int, 0),
+        CASE name WHEN 'lock_timeout' THEN 500 ELSE 15000 END)::text, true)
+      FROM pg_settings WHERE name IN ('lock_timeout','statement_timeout')
+    `);
+    const [row] = await tx.execute(sql`
+      SELECT count(*)::integer AS solved,
+        (SELECT count(*)::integer FROM ${syncRemoteHubBindingReceipts}) AS pushed
+      FROM results result
+      JOIN sim_jobs job ON job.id = result.sim_job_id
+      WHERE ${remoteJobOwnerSql(settings, "job")}
+        AND result.status = 'done'
+        AND result.source = 'solved'
+    `);
+    if (!row) throw new Error("No fleet outcome aggregate");
+    return { solvedCount: Number(row.solved), pushedCount: Number(row.pushed) };
+  }, { accessMode: "read only" });
+}
+
+// Only the independent timer owns samples. Each successful pulse can start
+// one read on the ordinary pool. Neither heartbeat ever waits for history.
+function createRemoteOutcomeSampler(db: DB) {
+  const run = createSingleFlightBackgroundRunner(() => {
+    // The timed step records the failure without logging the query or owner.
+  });
+  let stopped = false;
+  let owner: { key: string } | undefined;
+  let ready: {
+    started: number;
+    counts: Awaited<ReturnType<typeof remoteOutcomeCounters>>;
+  } | undefined;
   return {
-    solvedCount: Number(solved?.count ?? 0),
-    pushedCount: Number(pushed?.count ?? 0),
+    clear() {
+      owner = undefined;
+      ready = undefined;
+    },
+    take(settings: Settings) {
+      if (stopped) return;
+      const key = createHash("sha256").update(JSON.stringify([
+        configuredDeploymentRole(), settings.instanceId, syncBase(settings),
+        settings.remoteSolverRegisteredId, settings.remoteSolverAuthToken,
+      ])).digest("hex");
+      const prior = ready;
+      ready = undefined;
+      if (owner?.key !== key) {
+        owner = { key };
+        return;
+      }
+      if (prior && performance.now() - prior.started < 2 * REMOTE_FLEET_HEARTBEAT_INTERVAL_MS)
+        return prior.counts;
+    },
+    refresh(settings: Settings) {
+      const current = owner;
+      if (!current) return;
+      run(async () => {
+        const started = performance.now();
+        const counts = await measureRemoteReconciliationStep("fleet_outcome_counters",
+          () => remoteOutcomeCounters(db, settings, started));
+        if (owner === current) ready = { started, counts };
+      });
+    },
+    stop() {
+      stopped = true;
+      owner = undefined;
+      ready = undefined;
+      return run.join();
+    },
   };
 }
+type RemoteOutcomeSampler = ReturnType<typeof createRemoteOutcomeSampler>;
 
 async function reportRemoteSolverFleetHeartbeat(
   db: DB,
   settings: Settings,
-  options: { includeOutcomeCounters: boolean; fence?: RemoteAdmissionFence },
+  options: { outcomes?: RemoteOutcomeSampler; fence?: RemoteAdmissionFence },
   capabilityDb: DB = db,
 ): Promise<{
   remoteCap: number;
   reservedCpuSlots: number;
   heartbeatResult: RemoteSolverHeartbeatResult;
 }> {
-  const [active, reservedCpuSlots] = await Promise.all([
-    activeRemoteJobs(db, settings),
-    remoteReservedCpuSlots(db, settings),
-  ]);
-  const activeAoaCount = active.reduce((sum, job) => sum + job.totalCases, 0);
+  const activity = await measureRemoteReconciliationStep("fleet_activity",
+    () => remoteFleetActivity(db, settings));
+  const { activeJobs, activeAoaCount, reservedCpuSlots } = activity;
   const remoteCap = configuredRemoteCpuCap(settings);
-  const [telemetry, counters] = await Promise.all([
-    remoteNodeHealth(db, active, reservedCpuSlots, remoteCap, activeAoaCount),
-    options.includeOutcomeCounters
-      ? remoteOutcomeCounters(db, settings)
-      : Promise.resolve(null),
-  ]);
+  const telemetry = await remoteNodeHealth(db, activity, remoteCap);
   const heartbeatResult = await heartbeat(
     db,
     settings,
-    active.length ? "solving" : "idle",
-    active.length,
+    activeJobs ? "solving" : "idle",
+    activeJobs,
     activeAoaCount,
     telemetry,
-    counters?.solvedCount,
-    counters?.pushedCount,
+    options.outcomes,
     capabilityDb,
     options.fence,
   );
@@ -1316,6 +1363,14 @@ export async function sendRemoteSolverFleetHeartbeat(
   db: DB,
   capabilityDb: DB = db,
 ): Promise<void> {
+  return sendIndependentHeartbeat(db, capabilityDb);
+}
+
+async function sendIndependentHeartbeat(
+  db: DB,
+  capabilityDb: DB,
+  outcomes?: RemoteOutcomeSampler,
+): Promise<void> {
   const [settings] = await db
     .select()
     .from(syncApiSettings)
@@ -1326,16 +1381,20 @@ export async function sendRemoteSolverFleetHeartbeat(
     !settings.upstreamBaseUrl ||
     !settings.remoteSolverRegisteredId ||
     !settings.remoteSolverAuthToken
-  )
+  ) {
+    outcomes?.clear();
     return;
+  }
   assertRemoteSolverHubUrlContract(settings.upstreamBaseUrl);
   assertRemoteSolverNodeEvidenceContract(settings.remoteSolverEnabled);
   const report = await reportRemoteSolverFleetHeartbeat(
     db,
     settings,
-    { includeOutcomeCounters: false },
+    { outcomes },
     capabilityDb,
   );
+  if (report.heartbeatResult === "ok") outcomes?.refresh(settings);
+  else outcomes?.clear();
   if (report.heartbeatResult === "not_found")
     await clearStaleRemoteSolverRegistration(db, settings);
 }
@@ -1345,27 +1404,32 @@ export async function sendRemoteSolverFleetHeartbeat(
 export function startRemoteSolverFleetHeartbeatTimer(
   db: DB,
   intervalMs: number = REMOTE_FLEET_HEARTBEAT_INTERVAL_MS,
-  capabilityDb: DB = db,
-): () => void {
-  let inFlight = false;
+  ordinaryDb?: DB,
+): () => void | Promise<void> {
+  const outcomes = ordinaryDb && ordinaryDb !== db
+    ? createRemoteOutcomeSampler(ordinaryDb) : undefined;
+  let inFlight: Promise<void> | undefined;
   const beat = () => {
     if (inFlight) return;
-    inFlight = true;
-    sendRemoteSolverFleetHeartbeat(db, capabilityDb)
+    inFlight = sendIndependentHeartbeat(db, ordinaryDb ?? db, outcomes)
       .catch((error) => {
+        outcomes?.clear();
         console.error(
           "[sweeper] remote fleet heartbeat failed:",
           error instanceof Error ? error.message : error,
         );
       })
       .finally(() => {
-        inFlight = false;
+        inFlight = undefined;
       });
   };
   const timer = setInterval(beat, intervalMs);
   timer.unref?.();
   beat();
-  return () => clearInterval(timer);
+  return async () => {
+    clearInterval(timer);
+    await Promise.all([inFlight, outcomes?.stop()]);
+  };
 }
 
 function remoteJobOwnerSql(settings: Settings, tableAlias = "job") {
@@ -1403,17 +1467,28 @@ function workerActivitySql() {
     OR (job.status='cancelled' AND job.engine_state IN ('cancelling','cancel_pending')))`;
 }
 
-async function activeRemoteJobs(db: DB, settings: Settings) {
-  const jobs = await db.execute(sql`
-    WITH active_jobs AS MATERIALIZED (
-      SELECT job.request_payload, job.total_cases FROM sim_jobs job
-      WHERE job.id IN (${solverCpuReservedJobIdsSql()})
-        OR ${workerActivitySql()}
+async function remoteFleetActivity(db: DB, settings: Settings) {
+  // Reservation owners are disjoint and unique by job. Pending work may be
+  // active without consuming CPU, and even terminal work can still hold CPU.
+  const [row] = await db.execute(sql`
+    WITH reservations AS MATERIALIZED (${solverCpuReservedJobIdsSql()}),
+    active_jobs AS MATERIALIZED (
+      SELECT job.request_payload, job.total_cases, job.admission_cpu_slots,
+        reservations.id IS NOT NULL AS reserved
+      FROM sim_jobs job LEFT JOIN reservations ON reservations.id = job.id
+      WHERE reservations.id IS NOT NULL OR ${workerActivitySql()}
     )
-    SELECT job.total_cases AS "totalCases" FROM active_jobs job
+    SELECT count(*)::integer AS jobs, coalesce(sum(job.total_cases), 0) AS angles,
+      coalesce(sum(greatest(job.admission_cpu_slots, 1)) FILTER (WHERE job.reserved), 0)::integer AS slots
+    FROM active_jobs job
     WHERE ${remoteJobOwnerSql(settings, "job")}
   `);
-  return jobs.map((job) => ({ totalCases: Number(job.totalCases) }));
+  if (!row) throw new Error("No fleet activity aggregate");
+  return {
+    activeJobs: Number(row.jobs),
+    activeAoaCount: Number(row.angles),
+    reservedCpuSlots: Number(row.slots),
+  };
 }
 
 export async function remoteReservedCpuSlots(
@@ -7627,10 +7702,7 @@ export async function reconcileRemoteSolverTick(
     );
     const { remoteCap, reservedCpuSlots, heartbeatResult } =
       await measureRemoteReconciliationStep("fleet_heartbeat", () =>
-        reportRemoteSolverFleetHeartbeat(db, settings, {
-          includeOutcomeCounters: true,
-          fence,
-        }),
+        reportRemoteSolverFleetHeartbeat(db, settings, { fence }),
       );
     if (heartbeatResult === "not_found") {
       await clearStaleRemoteSolverRegistration(db, settings);
