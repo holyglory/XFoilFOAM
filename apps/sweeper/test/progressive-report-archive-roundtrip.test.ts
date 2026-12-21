@@ -4,6 +4,7 @@ import {
   parseReportJson,
   readProgressiveReportArchiveText,
   readWithWorkerDecode,
+  reportJsonObject,
   reportTextIdentity,
   reportValidationValue,
   validatedProgressiveReportArchiveLines,
@@ -12,6 +13,7 @@ import {
   visitVerifiedWorkerReportArchive,
   type ProgressiveReportArchiveReadIdentity,
 } from "@aerodb/db/progressive-report-archive";
+import { retainedReportInventory } from "@aerodb/db/retained-solver-reports";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -23,6 +25,8 @@ import {
   ProgressiveReportArchiveStore,
   writeProgressiveReportBundle,
 } from "../src/progressive-report-archive-store";
+import { cancelledReportSourceVerifier } from "../src/report-archive-source-proof";
+import { stoppedReportPageText } from "../src/shared-stopped-report-custody";
 
 it("restores exact PG results across shared pages including unknown, wide and null values", async () => {
   const { memoryReportObjects } = await import("./shared-report-object-fixture");
@@ -200,11 +204,7 @@ it("bounds a shared visitor adapter that ignores the abort signal", async () => 
 
 const temporaryDirectories: string[] = [];
 
-it("checks each cancelled report's signature and point inventory even when the PG result repeats", async () => {
-  const { cancelledReportSourceVerifier } = await import("../src/report-archive-source-proof");
-  const { stoppedReportPageText } = await import("../src/shared-stopped-report-custody");
-  const { retainedReportInventory } = await import("@aerodb/db/retained-solver-reports");
-  const { reportJsonObject } = await import("@aerodb/db/progressive-report-archive");
+it("checks each cancelled report's signature and point inventory even when the PG result repeats", () => {
   const job = randomUUID();
   const science = `{"job_id":"${job}","polars":[{"speed":20,"reynolds":100000,"mach":0,"points":[],"attempts":[{"case_slug":"failed","aoa_deg":5,"converged":false,"wide":90071992547409931235}]}]}`;
   const make = (sequence: number, result: string, extra = "") =>
