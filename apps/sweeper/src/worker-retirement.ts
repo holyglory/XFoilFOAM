@@ -18,6 +18,7 @@ import { progressiveCheckpointRetentionHoldSql } from "@aerodb/db/progressive-ch
 import { sql } from "drizzle-orm";
 import {
   closedProgressiveJob,
+  singleFastCompletion,
   ClosedWorkerRetentionBusy,
   type ClosedProgressiveManifest,
   type ClosedProgressiveNativeOwner,
@@ -1246,7 +1247,10 @@ async function findNextWorkerRetirement(db: DB) {
       SELECT j.id,j.strip_report->'workerRetirement' AS retirement,
         j.strip_report->'workerRetirementRetry' AS retry,
         j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS ordinary,
-        (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint AS bytes
+        (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint AS bytes,
+        CASE WHEN ${singleFastCompletion}
+          AND j.strip_report#>>'{closedProgressiveFiles,automaticVerification,state}'='verified'
+          THEN j."ingestedAt" END AS fast_arrival
       -- Expose the existing partial-index predicate, then detoast each JSON
       -- object once. OFFSET 0 retains that boundary without changing eligible.
       FROM (SELECT id,status,engine_state,engine_job_id,"ingestedAt",stripped_at,
@@ -1255,7 +1259,7 @@ async function findNextWorkerRetirement(db: DB) {
         FROM sim_jobs WHERE strip_report ?| ARRAY['closedProcessorFileRead','closedWorkingFileRead','processorRegistered'] OFFSET 0) j
       WHERE ${eligible}
     ), classified AS MATERIALIZED (
-      SELECT *,CASE WHEN retry IS NULL THEN 0
+      SELECT *,CASE WHEN retry IS NULL THEN CASE WHEN fast_arrival IS NULL THEN 0 ELSE 3 END
         WHEN retry->>'reason' IN (${boundedTransferRetryReason},${boundedFrameTransferRetryReason})
           AND coalesce((retry->>'progressFiles')::bigint,0)>0
           AND coalesce((retry->>'progressBytes')::bigint,0)>0 THEN 1
@@ -1263,27 +1267,40 @@ async function findNextWorkerRetirement(db: DB) {
         (retry->>'attemptedAt')::timestamptz AS attempted,
         (retirement->>'authorizedAt')::timestamptz AS authorized
       FROM queued
-    ), previous AS (
+    ), recent AS MATERIALIZED (
       -- Reuse the same eligible-row snapshot, including not-yet-due retries
       -- and completed authorizations. Successful work must advance fairness
       -- too; a process restart must not reset it. No second job-table scan.
-      SELECT CASE WHEN attempted>coalesce(authorized,'-infinity') THEN
-        CASE retry->>'queueLane' WHEN 'new' THEN 0 WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
+      SELECT id,greatest(attempted,authorized) AS stamp,
+        retirement->>'state'='removed' AND retry IS NULL AS removed,
+        CASE WHEN attempted>coalesce(authorized,'-infinity') THEN
+        CASE retry->>'queueLane' WHEN 'new' THEN CASE WHEN fast_arrival IS NULL THEN 0 ELSE 3 END
+          WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
           ELSE CASE WHEN lane=1 THEN 1 ELSE 2 END END
-        ELSE CASE retirement->>'queueLane' WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2 ELSE 0 END
+        ELSE CASE retirement->>'queueLane' WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
+          ELSE CASE WHEN fast_arrival IS NULL THEN 0 ELSE 3 END END
         END AS lane
       FROM classified WHERE greatest(attempted,authorized) IS NOT NULL
-      ORDER BY greatest(attempted,authorized) DESC,id LIMIT 1
+      ORDER BY greatest(attempted,authorized) DESC,id LIMIT 4
+    ), previous AS (
+      -- One job per invocation. Only a completed FAST removal earns
+      -- another preferred selection, for up to four successes in a row.
+      SELECT lane, lane=3 AND removed AND
+        (SELECT count(*) FROM recent WHERE lane=3 AND removed)<4 AS continue_fast
+      FROM recent ORDER BY stamp DESC,id LIMIT 1
     ) SELECT id,retirement->>'plan' AS authorization,ordinary,
-      CASE lane WHEN 0 THEN 'new' WHEN 1 THEN 'preparation' ELSE 'retry' END AS "queueLane"
+      CASE lane WHEN 1 THEN 'preparation' WHEN 2 THEN 'retry' ELSE 'new' END AS "queueLane"
       FROM classified
       WHERE COALESCE(retirement->>'state','authorized')='authorized'
         AND COALESCE((retry->>'after')::timestamptz,'-infinity')<=now()
-      -- Recovery remains first. Otherwise take the next nonempty queue in a
-      -- durable three-turn rotation, then rotate retries by age, not bytes.
+      -- Preserve recovery priority and the three historical turns. Give
+      -- verified FAST first attempts a turn before the next largest-file
+      -- selection. Any hold rejoins the normal paced retries.
       ORDER BY (retirement IS NOT NULL) DESC,
-        mod(lane-coalesce((SELECT lane FROM previous),2)+5,3),
-        attempted ASC NULLS FIRST,bytes DESC NULLS LAST,id LIMIT 1`);
+        CASE WHEN lane=3 AND (SELECT continue_fast FROM previous) THEN -1
+          ELSE mod(lane-coalesce((SELECT lane FROM previous),2)+7,4) END,
+        attempted ASC NULLS FIRST,CASE WHEN lane=3 THEN fast_arrival END,
+        bytes DESC NULLS LAST,id LIMIT 1`);
   });
 }
 

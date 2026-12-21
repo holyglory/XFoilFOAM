@@ -14,6 +14,7 @@ import {
   registeredWorkerArchiveOwner,
   verifyProgressiveEvidenceCustodyReceipt,
   verifyProgressiveRemoteExecution,
+  workerEvidenceDeliverySettled,
   type DB,
   type ProgressiveCancelledPartialAuthority,
   type ProgressiveEvidenceCustodyReceipt,
@@ -28,7 +29,7 @@ import {
   terminalRankPathReaders,
   terminalRankReferenceIndexes,
 } from "./terminal-rank-reference-contracts";
-import { configuredControlPlaneToken } from "./config";
+import { configuredControlPlaneToken, configuredDeploymentRole } from "./config";
 import { affirmClosedWorkingFileEpoch } from "./closed-working-file-epoch";
 import { WorkerFrameImageTransferBudget } from "./frame-image-custody-client";
 import {
@@ -1831,6 +1832,8 @@ type ClosedProgressiveOptions = {
     registerCompletedRead?: boolean;
     expectedScientificSha256?: string;
     automatic?: boolean;
+    /** Internal first-attempt pin. Revalidate under the job lock and again on readback. */
+    fastHandoff?: string;
     expectedNativeOwner?: ClosedProgressiveNativeOwner;
     expectedRestoreSha256?: string;
     expectedRegisteredStopSha256?: string | null;
@@ -3000,7 +3003,13 @@ export async function closedProgressiveJob(
     if (options.terminalRanks !== true) throw Error("Invalid explicit terminal-rank scope");
     return closedTerminalRankScratch(db, engine, id, options);
   }
-  const { now, ageMs, timeoutMs } = options;
+  const { now, timeoutMs, fastHandoff } = options;
+  if (fastHandoff !== undefined && (!isSha256(fastHandoff) || !options.automatic ||
+      configuredDeploymentRole() !== "remote-solver" || options.historicalRaw || options.preserveSolver))
+    throw Error("Invalid automatic FAST handoff");
+  const ageMs = fastHandoff ? 0 : options.ageMs;
+  const handoff = fastHandoff ? sql`AND ${completedFastHandoff}
+    AND j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'=${fastHandoff}` : sql``;
   let frameCustody = options.frameCustody;
   if (frameCustody === undefined && !options.prepareFrameCustody && options.automatic)
     frameCustody = await loadFrameImageCustodyReceipts(db, id);
@@ -3044,7 +3053,7 @@ export async function closedProgressiveJob(
     const [ready] = await tx.execute<{id: string; scientificSha256?: unknown; mediaSha256?: unknown}>(
       sql`SELECT j.id${options.verifyCompleted ? sql`,
         (${saved})->'scientificSha256' AS "scientificSha256", (${saved})->'mediaSha256' AS "mediaSha256"` : sql``}
-        FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, options.verifyCompleted ? options.expectedPlan : undefined, media, options.historicalRaw, options.preserveSolver, hubStop, options.automatic, cancelledPartial)}`,
+        FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, options.verifyCompleted ? options.expectedPlan : undefined, media, options.historicalRaw, options.preserveSolver, hubStop, options.automatic, cancelledPartial)} ${handoff}`,
     );
     if (!ready)
       throw new Error(
@@ -3413,7 +3422,7 @@ export async function closedProgressiveJob(
         const media = await registeredImages(tx, id, false, true);
         const [ready] = await tx.execute(sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid
           AND ${eligible(now, ageMs, options.expectedPlan, media, false, options.preserveSolver,
-            options.preserveSolver ? hubStop : undefined, proofForReadback.kind === "automatic")}`);
+            options.preserveSolver ? hubStop : undefined, proofForReadback.kind === "automatic")} ${handoff}`);
         if (!ready) throw Error("Job has active ownership during completed scientific readback");
         const fresh = await proofs(tx, id, media, undefined, options.keepMedia, proofForReadback.kind === "automatic", frameCustody);
         if (fresh.base !== source.base || fresh.token !== source.token || fresh.instance !== source.instance ||
@@ -3475,7 +3484,7 @@ export async function closedProgressiveJob(
       await assertClosedContinuation(tx, id, options.preserveSolver!, options.linkedContinuation, true);
     const media = inspectMedia ? await registeredImages(tx, id, true, !historical) : [];
     const [ready] = await tx.execute(
-      sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, undefined, media, options.historicalRaw, options.preserveSolver, confirmedStop)}`,
+      sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid AND ${eligible(now, ageMs, undefined, media, options.historicalRaw, options.preserveSolver, confirmedStop)} ${handoff}`,
     );
     if (!ready) return undefined;
     if (options.automatic) {
@@ -3579,6 +3588,7 @@ export async function closedProgressiveJob(
   };
 }
 
+export const DEFAULT_STRIP_MIN_AGE_MS = 30 * 60 * 1000;
 const PAGE_SIZE = 64;
 const CLOSED_STRIP_BUDGET_MS = 20 * 60_000;
 // Spend at most one eighth of a full UUID page on new, potentially costly
@@ -3599,6 +3609,79 @@ function validOrdinaryFilePins(saved: AppliedFileReceipt) {
     (saved.mediaSha256 === undefined || isSha256(saved.mediaSha256)) &&
     !hasSiblingIdentity(saved) && !hasPostCloseIdentity(saved);
 }
+
+// A queue hint only. The original signed assignment, exact point, media,
+// archive, checkpoint and native proofs remain mandatory on both paths.
+export const singleFastCompletion = sql`j.status='done' AND j.engine_state='completed'
+  AND j.request_payload#>'{remoteProgressiveExecution,scope,stage}'='2'::jsonb
+  AND j.request_payload#>'{remoteProgressiveExecution,scope,units,0}' IS NOT NULL
+  AND j.request_payload#>'{remoteProgressiveExecution,scope,units,1}' IS NULL
+  AND j.request_payload#>>'{remoteProgressiveExecution,scope,continuation}' IS NULL
+  AND j.request_payload#>>'{remoteProgressiveExecution,request,continue_from}' IS NULL
+  AND j.request_payload#>>'{remoteProgressiveExecution,request,solver,flow_solver_family}' IN ('simpleFoam','rhoSimpleFoam')`;
+
+// Only advance the normal first attempt for a positively closed mirror. A
+// stopped report, expired lease or reclaimed archive alone is insufficient.
+// Report compaction changes tuple versions after ingestion, so bind the durable
+// mirror to the immutable assignment and terminal report, never a current CTID.
+const completedFastHandoff = sql`${singleFastCompletion}
+  AND j.total_cases=1 AND j.completed_cases=1 AND j."finishedAt" IS NOT NULL AND j."ingestedAt" IS NOT NULL
+  AND j.request_payload->'remoteSolver'='true'::jsonb
+  AND j.request_payload->'engineRequest'=j.request_payload#>'{remoteProgressiveExecution,request}'
+  AND j.request_payload#>>'{remoteProgressiveExecution,scope,executionId}'=j.id::text
+  AND NOT (coalesce(j.strip_report,'{}'::jsonb) ?| ARRAY['closedProgressiveSiblingFiles','historicalRawFiles',
+    'closedProgressiveScan','closedWorkingFileRead','closedWorkingFileReverification',
+    'terminalRanks','postCloseRanks','closedProcessorFileRead','workerRetirement','workerRetirementRetry','cancelledPartialRetirement'])
+  AND EXISTS (
+    SELECT FROM sync_sweep_promises p
+    JOIN sync_api_settings s ON s.id=1 AND s.remote_solver_enabled AND NOT s.remote_solver_transfer_paused
+      AND s.remote_solver_registered_id=p.registered_solver_id AND s.upstream_base_url=p.source_base_url
+    CROSS JOIN LATERAL (SELECT sequence,content_signature,assignment_signature,stopped_engine_job_id
+      FROM progressive_worker_reports WHERE sim_job_id=j.id ORDER BY sequence DESC LIMIT 1) last_report
+    WHERE p.id=CASE WHEN j.request_payload->>'syncPromiseId' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                    THEN (j.request_payload->>'syncPromiseId')::uuid END
+      AND p.status='cancelled' AND p."cancelledAt" IS NOT NULL
+      AND coalesce(p.response_payload->'authoritativeLeaseLoss','false'::jsonb)='false'::jsonb
+      AND NOT (p.response_payload ? 'remoteCancellation')
+      AND NOT EXISTS (SELECT FROM sync_remote_promise_cancellations WHERE promise_id=p.id AND state<>'delivered')
+      AND NOT EXISTS (SELECT FROM sync_remote_result_deliveries WHERE (promise_id=p.id OR sim_job_id=j.id)
+        AND state NOT IN ('delivered','superseded'))
+      AND p.source_base_url=j.request_payload->>'upstreamBaseUrl'
+      AND p.id::text=j.request_payload#>>'{remoteProgressiveExecution,promiseId}'
+      AND p.registered_solver_id::text=j.request_payload#>>'{remoteProgressiveExecution,solverId}'
+      AND p.request_payload->>'progressiveExecutionId'=j.id::text
+      AND p.response_payload#>>'{registeredTerminalMirror,completedReportBinding}' ~ '^[a-f0-9]{64}$'
+      AND p.response_payload#>>'{registeredTerminalMirror,stopProofSignature}' ~ '^[a-f0-9]{64}$'
+      AND last_report.stopped_engine_job_id=j.engine_job_id
+      AND last_report.assignment_signature=j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'
+      AND p.response_payload->'registeredTerminalMirror' @> jsonb_build_object(
+        'executionId',j.id::text,'engineJobId',j.engine_job_id,'solverId',p.registered_solver_id::text,
+        'assignmentSignature',last_report.assignment_signature,'sequence',last_report.sequence,
+        'reportSignature',last_report.content_signature)
+    LIMIT 1 OFFSET 0)
+  AND ${workerEvidenceDeliverySettled(sql`j.id`)}
+  AND NOT EXISTS (SELECT FROM progressive_worker_report_conflicts WHERE sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM progressive_worker_staging_failures WHERE sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM progressive_worker_delivery_failures WHERE sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM progressive_worker_archive_deliveries WHERE sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims WHERE sim_job_id=j.id
+    AND (claim_expires_at IS NULL OR claim_expires_at>clock_timestamp()))
+  AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans WHERE parent_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM progressive_ingestion_ownership_recoveries WHERE sim_job_id=j.id)
+  AND NOT EXISTS (SELECT FROM progressive_publication_recoveries WHERE sim_job_id=j.id)
+  AND EXISTS (SELECT FROM progressive_worker_hub_receipts h
+    JOIN progressive_worker_archive_reclaims r USING(sim_job_id,point_content_signature)
+    JOIN result_attempts a ON a.id=h.result_attempt_id AND a.sim_job_id=h.sim_job_id
+    JOIN results cell ON cell.id=a.result_id AND cell.current_result_attempt_id=a.id AND cell.status='done'
+    WHERE h.sim_job_id=j.id AND r.completed_at IS NOT NULL
+      AND h.receipt @> jsonb_build_object('kind','retained-progressive-attempt','version',1,'storageOnly',false,
+        'executionId',j.id::text,'sequence',h.sequence,'pointContentSignature',h.point_content_signature,
+        'remoteResultAttemptId',a.id::text,'remoteResultId',a.result_id::text)
+      AND a.status='done' AND a.regime='rans' AND a.valid_for_polar AND a.converged AND NOT a.stalled
+      AND NOT a.unsteady AND a.error IS NULL AND a.engine_job_id=j.engine_job_id
+      AND a.source='solved' AND a.method_key='openfoam.rans'
+      AND cell.sim_job_id=j.id AND cell.engine_job_id=j.engine_job_id AND cell.engine_case_slug=a.engine_case_slug
+    LIMIT 1 OFFSET 0)`;
 
 function firstAttemptReady(now: Date, ageMs: number) {
   return sql`j.status IN ('done','failed','cancelled')
@@ -3652,12 +3735,34 @@ async function claimClosedOwnerTurn(db: DB, timeoutMs: number) {
   });
 }
 
-async function loadClosedFirstAttempts(db: DB, now: Date, ageMs: number, timeoutMs: number, limit: number) {
+// Limit the arrival index first. Never inspect a historical backlog of request
+// bodies or receipts to find a young job. Take the oldest ready owner within
+// this small window, then let 0268 serve it normally once the minimum age passes.
+function fastFirstAttempts(now: Date, count: number) {
+  const cutoff = new Date(now.getTime() - DEFAULT_STRIP_MIN_AGE_MS).toISOString();
+  return sql`SELECT j.id,NULL::jsonb AS receipt,true AS ready,
+      j.request_payload#>>'{remoteProgressiveExecution,contentSignature}' AS fast_assignment
+    FROM (
+      SELECT id,status,engine_state,engine_job_id,"finishedAt","ingestedAt","updatedAt","createdAt",
+        total_cases,completed_cases,ingest_lease_token,ingest_lease_expires_at,request_payload,strip_report
+      FROM sim_jobs WHERE ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)}
+        AND "ingestedAt" BETWEEN ${cutoff}::timestamptz AND ${now.toISOString()}::timestamptz
+      ORDER BY "ingestedAt" DESC,id DESC LIMIT ${PAGE_SIZE}
+    ) j WHERE j."finishedAt">${cutoff}::timestamptz
+      AND ${firstAttemptReady(now,0)} AND ${completedFastHandoff}
+    ORDER BY "ingestedAt",id LIMIT ${count}`;
+}
+
+async function loadClosedFirstAttempts(
+  db: DB, now: Date, ageMs: number, timeoutMs: number, limit: number, firstTurn: boolean, allowFast: boolean,
+) {
   return db.transaction(async tx => {
     await setClosedRetentionPlanningLimits(tx as unknown as DB,timeoutMs,false);
     if (!await closedProgressiveFirstAttemptIndexesReady(tx as unknown as DB)) return null;
-    // Keep a single-slot turn newest-first. Otherwise lead with the oldest
-    // so a continuous stream of arrivals cannot consume every long turn.
+    // One bounded discovery per turn, no refills. Keep the two original
+    // ends intact. A UUID turn only needs the independent arrival window.
+    const recent = allowFast ? await tx.execute(fastFirstAttempts(now, Math.min(PAGE_SIZE,limit))) : [];
+    if (!firstTurn) return { recent, owners: [] };
     const size = Math.min(limit, 2 * FIRST_ATTEMPTS_PER_END);
     const oldest = size > 1
       ? await tx.execute(closedProgressiveFirstAttemptQuery(now, ageMs, "oldest", Math.ceil(size / 2)))
@@ -3667,9 +3772,28 @@ async function loadClosedFirstAttempts(db: DB, now: Date, ageMs: number, timeout
     for (let i = 0; i < Math.max(oldest.length, newest.length); i++) {
       for (const owner of [oldest[i], newest[i]]) if (owner) selected.set(String(owner.id), owner);
     }
-    const owners = [...selected.values()];
-    return owners.length ? {after:null,owners,firstAttempt:true} : null;
+    return { recent, owners: [...selected.values()] };
   });
+}
+
+// Interleave small serial batches. On a UUID turn an eligible historical
+// owner always goes first. Only the original UUID rows can advance its cursor.
+function* closedOwnerOrder(
+  owners: readonly Record<string,unknown>[], recent: readonly Record<string,unknown>[], firstAttempt: boolean, limit: number,
+) {
+  // Even a small configured page leaves room for an aged first attempt.
+  const burst = Math.min(FIRST_ATTEMPTS_PER_END, Math.max(1, limit - 1));
+  let index = 0;
+  function* batch() {
+    const end = Math.min(index + burst, recent.length);
+    while (index < end) yield {row: recent[index++]!, fast: true};
+  }
+  if (firstAttempt) yield* batch();
+  for (const row of owners) {
+    yield {row, fast: false};
+    if (row.ready === true) yield* batch();
+  }
+  while (index < recent.length) yield* batch();
 }
 
 async function loadClosedOwnerPage(db: DB, now: Date, ageMs: number, timeoutMs: number, automatic: boolean) {
@@ -3709,12 +3833,12 @@ async function advanceClosedCursor(db: DB, after: string | null, next: string | 
 }
 
 async function confirmAutomaticFiles(db: DB, engine: ClosedProgressiveBackend, id: string, saved: AppliedFileReceipt,
-                                    now: Date, ageMs: number, timeoutMs: number, signal: AbortSignal) {
+                                    now: Date, ageMs: number, timeoutMs: number, signal: AbortSignal, fastHandoff?: string) {
   const proof = saved.automaticVerification;
   if (saved.complete || !proof || proof.state !== "awaiting-readback") return false;
   if (!isSha256(proof.restoreSha256) || !validOrdinaryFilePins(saved) || !proof.owner)
     throw Error("Missing durable automatic restore identity");
-  const after = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic:true,inspect:true,
+  const after = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic:true,inspect:true,fastHandoff,
     verifyCompleted:true,expectedPlan:saved.planSha256,expectedScientificSha256:saved.scientificSha256,
     expectedMediaSha256:saved.mediaSha256,expectedNativeOwner:proof.owner,expectedRestoreSha256:proof.restoreSha256});
   if (!after.plan.replayed || !after.readbacks.length || (after.mediaSha256 ?? null)!==(saved.mediaSha256 ?? null))
@@ -4113,6 +4237,7 @@ export async function stripClosedProgressiveJobs(
   ) => Promise<FrameImageCustodyReceipt[]>,
   retentionSql?: Sql,
   firstAttemptWindowMs = CLOSED_STRIP_BUDGET_MS,
+  defaultAgePolicy = false,
 ) {
   if (limit <= 0 || stop?.aborted) return 0;
   const startUntil = performance.now() + firstAttemptWindowMs;
@@ -4121,42 +4246,57 @@ export async function stripClosedProgressiveJobs(
   const automatic = typeof engine.restoreArchive === "function";
   const first = automatic ? await claimClosedOwnerTurn(db,timeoutMs) : false;
   if (first === null) return 0;
-  const page = (first ? await loadClosedFirstAttempts(db,now,ageMs,timeoutMs,limit) : null)
-    ?? await loadClosedOwnerPage(db,now,ageMs,timeoutMs,automatic);
+  const allowFast = automatic && defaultAgePolicy && ageMs === DEFAULT_STRIP_MIN_AGE_MS &&
+    !!retentionSql && configuredDeploymentRole() === "remote-solver";
+  const offered = first || (allowFast && limit > 1)
+    ? await loadClosedFirstAttempts(db,now,ageMs,timeoutMs,limit,first,allowFast).catch(error => {
+        if (first || signal.aborted) throw error;
+        // A failed priority lookup cannot consume the UUID turn.
+        console.warn("[sweeper] FAST retention discovery deferred");
+        return null;
+      })
+    : null;
+  const recent = offered?.recent ?? [];
+  const page = first && offered && (offered.owners.length || recent.length)
+    ? {after:null, owners:offered.owners, firstAttempt:true}
+    : await loadClosedOwnerPage(db,now,ageMs,timeoutMs,automatic);
   if (!page) return 0;
   let { after } = page;
-  if (!page.owners.length) {
-    if (after !== null) await advanceClosedCursor(db,after,null);
-    return 0;
-  }
-  let completed = 0, attempted = 0, lastInspected = after;
-  for (const row of page.owners) {
+  if (!page.owners.length && after !== null && !await advanceClosedCursor(db,after,null)) return 0;
+  let completed = 0, attempted = 0, lastInspected = after, fastHeld = false;
+  for (const {row,fast} of closedOwnerOrder(page.owners,recent,page.firstAttempt,limit)) {
     if (attempted >= limit || signal.aborted) break;
     // Never cut short an admitted restore, its receipt or its readback.
-    if (page.firstAttempt && attempted > 0 && performance.now() >= startUntil) break;
+    if ((page.firstAttempt || recent.length) && attempted > 0 && performance.now() >= startUntil) break;
+    if (fast && (fastHeld || performance.now() >= startUntil || !isSha256(row.fast_assignment))) continue;
+    const firstAttempt = page.firstAttempt || fast;
     const id = String(row.id);
-    lastInspected = id;
+    if (!fast) lastInspected = id;
     if (row.ready !== true) continue;
     // Persist only the prefix actually reached. A process restart or a competing
     // sweeper cannot discard the unvisited suffix of this page.
-    if (!page.firstAttempt) {
+    if (!firstAttempt) {
       if (!await advanceClosedCursor(db,after,id)) return completed;
       after = id;
     }
     attempted++;
     const receipt = row.receipt as AppliedFileReceipt | null;
+    const before = completed;
+    const fastHandoff = fast ? String(row.fast_assignment) : undefined;
     // A competing lease may already have saved a hold or progress since
     // discovery. Never replace that record on a failed lease or recheck.
-    let awaitingFirstCheck = page.firstAttempt;
+    let awaitingFirstCheck = firstAttempt;
     try {
       const run = async () => {
-        if (page.firstAttempt) {
+        if (firstAttempt) {
           // A previous proof may have taken minutes. Recheck under this
           // owner's lease before touching any native or remote source.
           const current = await db.transaction(async tx => {
             await setClosedRetentionPlanningLimits(tx as unknown as DB,timeoutMs,false);
             return tx.execute(sql`SELECT j.id FROM sim_jobs j WHERE j.id=${id}::uuid
-              AND ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)} AND ${firstAttemptReady(now,ageMs)}`);
+              AND ${sql.raw(CLOSED_PROGRESSIVE_FIRST_ATTEMPT_PREDICATE)} AND ${firstAttemptReady(now,fastHandoff ? 0 : ageMs)}
+              ${fastHandoff ? sql`AND ${completedFastHandoff}
+                AND j.request_payload#>>'{remoteProgressiveExecution,contentSignature}'=${fastHandoff}` : sql``}`);
           });
           if (!current.length || signal.aborted || (attempted > 1 && performance.now() >= startUntil)) return;
           awaitingFirstCheck = false;
@@ -4165,7 +4305,7 @@ export async function stripClosedProgressiveJobs(
           if (automatic && await confirmAutomaticFiles(db,engine,id,receipt,now,ageMs,timeoutMs,signal)) completed++;
           return;
         }
-        const result = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic,
+        const result = await closedProgressiveJob(db,engine,id,{now,ageMs,timeoutMs,signal,automatic,fastHandoff,
           ...(prepareFrameCustody ? {prepareFrameCustody} : {})});
         if (!result.settled) {
           if (automatic) await deferAutomaticFiles(db,id,"owner-changed");
@@ -4173,7 +4313,7 @@ export async function stripClosedProgressiveJobs(
         }
         if (automatic) {
           const [row] = await db.execute(sql`SELECT strip_report->'closedProgressiveFiles' AS receipt FROM sim_jobs WHERE id=${id}::uuid`);
-          if (row?.receipt && await confirmAutomaticFiles(db,engine,id,row.receipt as AppliedFileReceipt,now,ageMs,timeoutMs,signal))
+          if (row?.receipt && await confirmAutomaticFiles(db,engine,id,row.receipt as AppliedFileReceipt,now,ageMs,timeoutMs,signal,fastHandoff))
             completed++;
         } else completed++;
       };
@@ -4181,6 +4321,7 @@ export async function stripClosedProgressiveJobs(
         ? withClosedWorkerRetentionLease(retentionSql,id,signal,run)
         : run());
     } catch (error) {
+      if (fast) fastHeld = true;
       const reason = holdReason(error);
       if (automatic)
         await deferAutomaticFiles(
@@ -4193,6 +4334,10 @@ export async function stripClosedProgressiveJobs(
           awaitingFirstCheck,
         );
       else await record(db,id,false,reason);
+    } finally {
+      // Only a fully verified readback earns another priority attempt.
+      // Let the regular interval and existing per-owner holds pace stalls.
+      if (fast && completed === before) fastHeld = true;
     }
   }
   if (!page.firstAttempt && lastInspected !== after) await advanceClosedCursor(db,after,lastInspected);
