@@ -54,6 +54,7 @@ import { reconcile, resetOrphans } from "./reconcile";
 import { measureRemoteReconciliationStep, startRemoteReconciliationStep } from "./remote-reconciliation-timing";
 import {
   admitRemoteSolverTick,
+  type RemoteAdmissionFence,
   reconcileRemoteSolverTick,
   scheduleRemoteSolverTransfer,
   type RemoteEngineAdmissionDecision,
@@ -761,7 +762,11 @@ export async function tick(
   // deleting an OpenFOAM tree with millions of small files can take minutes,
   // and must not starve the independent per-case reclaim outbox during that
   // entire interval.
-  const remoteAdmissionReady = await reconcileRemoteSolverTick(db, engine);
+  const fence: RemoteAdmissionFence | undefined =
+    configuredDeploymentRole() === "remote-solver" && state.enabled ? {} : undefined;
+  const remoteAdmissionReady = await reconcileRemoteSolverTick(db, engine, fence) &&
+    (!fence || !!fence.observed);
+  const ordinaryAllowed = !fence || fence.observed?.pilotWindowId === null;
   const finishPreparation = remoteAdmissionReady ? startRemoteReconciliationStep("admission_prepare") : null;
   scheduleRemoteSolverTransfer(db, engine);
   scheduleResultMediaStorageMaintenance(db);
@@ -785,7 +790,7 @@ export async function tick(
     }
   }
   if (
-    state.enabled &&
+    state.enabled && ordinaryAllowed &&
     !admissionFenced &&
     !admissionFenceGuardFailed &&
     diskAdmission.allowed
@@ -844,12 +849,13 @@ export async function tick(
     finishPreparation?.(true);
     await measureRemoteReconciliationStep("admission_refill", () => admitRemoteSolverTick(db, engine, {
       kind: "allow",
+      ...(fence ? { fence } : {}),
       meshRecoveryVersion,
       uransRecoveryVersion,
       ...(remoteCandidateEligible ? { diskCandidateFallback: true } : {}),
     }));
   }
-  if (!admissionEligible) {
+  if (!admissionEligible || !ordinaryAllowed) {
     await markTickCompleted(db);
     return;
   }

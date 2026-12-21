@@ -186,10 +186,58 @@ Keep the campaign paused. The hub's global scheduler, sync permissions and
 admission gates must still permit remote work. First review and activate the
 exact gas tail or compact wake grants for the same worker, campaign, epoch,
 plan and active generation. Allow the paused FAST pages to refresh. The
-worker must run the matching remote sweeper with its local scheduler off,
-transfer enabled and no prior jobs or ordinary promises outstanding. The hub
-requires a fresh authenticated idle observation and physical stops for prior
-dispatches before enabling the study.
+worker and hub must both support the V3 fence. Keep the worker process,
+assignment intake, engine, transfer and heartbeat running throughout.
+
+1. Read the worker's authenticated `GET /api/admin/sweeper`. Record the
+   original enable state and capacity. Stop if a safety fence or another
+   operator hold is present. For this drain only, use the worker's existing
+   authenticated `PATCH /api/admin/sweeper` with only `{"enabled":false}`.
+   Read back disabled and unchanged capacity. Leave the hub scheduler on.
+2. Wait for old work to settle. The worker still refreshes the selected
+   engine pool and sends authenticated heartbeats while disabled. Require a
+   fresh `fastPilotDrainedAt` matching the idle health sample, zero reservations,
+   no live jobs or legacy promise mirrors, and no active hub promises. A
+   historical completed ingestion with an exact engine stop is harmless.
+3. If the hub has a paused-before-submission cancellation with a running
+   attempt, leave the campaign paused. The normal authenticated
+   `progressive-expired-assignment-recovery` service processes expired
+   assignments four at a time, obtains a real worker cancellation fence,
+   and delivers it for settlement. Check for the matching stop and terminal
+   attempts before retrying preview. Pending-only manual recovery cannot be
+   applied to an already cancelled job. Never reset a solver for this check.
+
+Inspect exceptions on the hub with the exact registered solver ID. This is
+diagnostic only. Missing mirrors, elapsed leases and null engine IDs cannot
+prove that a dispatch never ran.
+
+```sql
+SELECT d.sim_job_id, d.promise_id, j.status, j.engine_state, j.engine_job_id,
+       j.request_payload ? 'remoteStartAuthorization' AS authorization_present,
+       j.error, p.status AS promise_status,
+       p.response_payload#>>'{remoteCancellation,disposition}' AS disposition,
+       p.response_payload->'authoritativeLeaseLoss' AS lease_loss,
+       s.engine_job_id AS stopped_id,
+       (SELECT count(*) FROM progressive_cfd_attempts a
+         WHERE a.sim_job_id=d.sim_job_id AND a.outcome='running') AS running_attempts
+FROM progressive_remote_dispatches d
+JOIN sim_jobs j ON j.id=d.sim_job_id
+JOIN sync_sweep_promises p ON p.id=d.promise_id
+LEFT JOIN progressive_cfd_execution_stops s ON s.sim_job_id=d.sim_job_id
+WHERE d.solver_id=:'solver_id'::uuid
+  AND (s.engine_job_id IS DISTINCT FROM d.sim_job_id::text
+       OR j.engine_job_id IS DISTINCT FROM s.engine_job_id
+       OR EXISTS (SELECT FROM progressive_cfd_attempts a
+         WHERE a.sim_job_id=d.sim_job_id AND a.outcome='running'));
+```
+
+The only stop-free case is a positively closed pre-authorization withdrawal.
+Preview and fresh enable verify the original sealed scope, matching operator
+release and authoritative lease loss from the existing stale-HZ recovery,
+closed points, matching finished failed attempts, and no authorization,
+engine ID, submission, work or evidence. Any uncertain ownership, conflicting
+identity or outstanding settlement holds the study. This read-only check
+neither issues a stop nor changes retry accounting.
 
 Use the hub operator with one reviewed hash per family. Omit the option for
 an unused family. The absolute UTC deadline must fit within both the grant
@@ -203,7 +251,22 @@ scope=(--solver "$solver_id" --until "$until_utc" --policy paused-fast-pilot-onl
 # Review the complete returned plan and pin its planSha256.
 "${operator[@]}" enable "${scope[@]}" --expect-sha256 "$plan_sha256"
 "${operator[@]}" status --solver "$solver_id"
+# Set window_id from enable. Require current and pilot_hold, and the same plan.
+"${operator[@]}" verify-pilot --solver "$solver_id" --window "$window_id" --expect-sha256 "$plan_sha256"
 ```
+
+Only after this readback, with the original scheduler enabled and no new
+manual or safety stop, explicitly resume **the worker only** via authenticated
+`PATCH /api/admin/sweeper` with only `{"enabled":true}` and read back its
+unchanged capacity. A prior manual pause needs its own release. Do not send
+a capacity patch or clear a safety fence. A resumed worker no longer attests
+idle. The hub may already have assigned its first reviewed job. Each dedicated
+worker admission tick reads the current fence on its authenticated heartbeat.
+Missing or malformed responses hold new work. With V3 active, ordinary local,
+legacy and recovery submissions stay excluded. The hub checks the exact
+window again at authorization and replay. The worker rechecks the scheduler
+under its submission lock, including immediately before calling the engine.
+The worker never enables itself.
 
 Only one reviewed angle per job may start at its existing subsonic FAST pass.
 The window never creates a grant or changes a solver setting. A missing,
@@ -212,7 +275,9 @@ Expiry prevents new starts and leaves `pilot_hold` true. Existing executions
 keep their evidence and stop obligations. Close any unspent approvals with
 their original policy operator before restoring ordinary service. Only an
 explicit `"${operator[@]}" end --solver "$solver_id" --window "$window_id"`
-releases the worker. Campaign resume is independent and requires its own
+releases the worker. Pause worker admission again before ending exclusivity,
+verify settlement and restore only the explicitly authorized operating state.
+Campaign resume is independent and requires its own
 authorization.
 
 ### Earlier subsonic priority without steady FAST passes

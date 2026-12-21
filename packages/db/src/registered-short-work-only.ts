@@ -140,6 +140,27 @@ export async function registeredShortWorkOnlyStatus(db: DB, solverId: string) {
   return row ?? null;
 }
 
+/** Pre-resume readback. The worker may already have mirrored the first
+ * pilot, so revalidate the live V3 binding, not the pre-open idle sample. */
+export async function verifyRegisteredFastPilot(
+  db: DB, solverId: string, windowId: string, digest: string,
+) {
+  hubOperator();
+  solverId = solverIdentity(solverId);
+  if (!UUID.test(windowId) || !/^[a-f0-9]{64}$/.test(digest))
+    throw new Error("An exact window UUID and preview SHA-256 are required");
+  const active = await registeredWindowForNewClaim(db, solverId, true);
+  const row = await registeredShortWorkOnlyStatus(db, solverId);
+  if (!active || !("pilot" in active) || active.id !== windowId || row?.id !== windowId ||
+      !row.current || !row.pilot_hold || row.plan_sha256 !== digest ||
+      analysisContentHash(active.pilot.plan) !== digest ||
+      (active.pilot.plan.wakeReviewSha256 && active.pilot.fastWakeVersion !== 1) ||
+      (active.pilot.plan.rhoReviewSha256 && active.pilot.fastRhoTailVersion !== 1) ||
+      (active.pilot.plan.gasReviewSha256 && active.pilot.fastGasSelectorVersion !== 1))
+    throw new Error("The reviewed dedicated FAST window is not current and bound");
+  return row;
+}
+
 export async function enableRegisteredShortWorkOnly(
   db: DB, solverId: string, until: Date, digest: string, policy?: string, reviews?: FastPilotReviews,
 ) {
