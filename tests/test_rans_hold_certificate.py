@@ -7,6 +7,7 @@ unsettled Cm is explicitly null (never a fake legacy certificate).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,14 +15,19 @@ from types import SimpleNamespace
 
 import pytest
 
+from airfoilfoam import pipeline
+from airfoilfoam.capabilities import FAST_WAKE_MESHER
 from airfoilfoam.jobs import _outcome_to_point
 from airfoilfoam.models import (
     CaseSpec,
+    FailureDisposition,
     FluidProperties,
     MeshParams,
     RoughnessParams,
     SolverParams,
 )
+from airfoilfoam.openfoam.rans_hold import HOLD_MARKER
+from airfoilfoam.openfoam.runner import RunResult
 from airfoilfoam.pipeline import CaseOutcome, _finalize_outcome
 from airfoilfoam.postprocess.forces import (
     RANS_HOLD_CERTIFICATE_VERSION,
@@ -104,6 +110,7 @@ def test_rans_hold_certificate_uses_exact_raw_final_window_and_serializes(tmp_pa
     assert certificate.cm.relative_spread <= certificate.relative_tolerance
 
     point = _outcome_to_point("job", "case", outcome)
+    assert "fast_wake_hold_guard" not in json.loads(point.model_dump_json())
     encoded = json.loads(point.model_dump_json())["rans_hold_certificate"]
     assert set(encoded) == {
         "reducer_version",
@@ -169,3 +176,154 @@ def test_rans_hold_refuses_incomplete_or_nonfinite_raw_evidence(tmp_path: Path):
     # A permissive display parser may still inspect the earlier rows, but a
     # proof reducer must not skip this final corruption and certify stale data.
     assert analyze_rans_hold(malformed_path) is None
+
+
+def _simple_log(first, last, events, *, native=True):
+    def residual(field):
+        solver = "GAMG" if field == "p" else "smoothSolver"
+        return (f"{solver}:  Solving for {field}, Initial residual = 2.0e-06, "
+                "Final residual = 7.07e-08, No Iterations 1\n")
+
+    step = "".join(map(residual, ("Ux", "Uy", "p", "p", "p")))
+    step += "time step continuity errors : sum local = 1e-06, global = -3e-08, cumulative = 0.0007\n"
+    step += residual("omega") + residual("k")
+    log = "Exec   : simpleFoam\nStarting time loop\n\nforceCoeffs forceCoeffs1:\n    - Lift force: Cl\n"
+    for i in range(first, last + 1):
+        log += f"\nTime = {i}\n\n" + step + events.get(i, "") + "ExecutionTime = 17.13 s  ClockTime = 17 s\n"
+    if native:
+        log += f"\nSIMPLE solution converged in {last} iterations\n"
+    return log + "\nEnd\n\n"
+
+
+def _wake_march(tmp_path, monkeypatch, *, events=None, continuations=0, fault=None, pilot=True):
+    """Use the real march, archive, progress callback and point serializer."""
+    events = events or {}
+    published, seeded = [], []
+
+    def cold(directory, _mesh, _airfoil, _patches, _resolved, spec, _fluid, _roughness,
+             _params, _runner, _timeout, outcome, **kwargs):
+        def moment(i):
+            return -0.03 + (0.002 * math.sin(i) if continuations == 2 and i <= 260 else 0)
+
+        path = _write_coefficients(directory, cm_at=moment, n=460 if continuations == 2 else 260)
+        if continuations:
+            lines = path.read_text().splitlines()
+            path.write_text("\n".join(lines[:61]) + "\n")
+            log = _simple_log(1, 60, events)
+            for start in range(60, 60 + 200 * continuations, 200):
+                path = path.parents[1] / str(start) / path.name
+                path.parent.mkdir()
+                path.write_text("\n".join([HEADER, *lines[start+1:start+201]]) + "\n")
+                request = {"version": 1, "kind": "bounded-rans-hold", "start_iteration": start,
+                           "requested_end_iteration": start + 200, "maximum_iteration": 1500,
+                           "aoa_deg": spec.aoa_deg, "speed": spec.speed, "chord": spec.chord}
+                log += f"\n{HOLD_MARKER} {json.dumps(request)}\n"
+                log += _simple_log(start + 1, start + 200, events, native=False)
+        else:
+            log = _simple_log(1, 260, events, native=fault != "no_native")
+        if fault == "gap":
+            log = log.replace("Time = 142\n", "Time = 141\n")
+        if fault == "short":
+            log = log.split("\nEnd")[0]
+        if fault == "missing_step":
+            log = log.replace("Time = 260\n\nsmoothSolver", "Time = 260\n\nbroken solver")
+        if fault == "scope":
+            log = log.replace('"start_iteration": 60', '"start_iteration": 59')
+        if fault == "fallback":
+            outcome.first_order_fallback = True
+        if fault == "swapped":
+            path.write_text(path.read_text().replace("Cd Cd(f)", "Cd(f) Cd"))
+        if fault == "wrong_solver":
+            log = log.replace("Exec   : simpleFoam", "Exec   : rhoSimpleFoam")
+        if fault == "reordered":
+            log = log.replace("for omega,", "for tmp,").replace("for k,", "for omega,").replace("for tmp,", "for k,")
+        if fault == "invalid_residual":
+            log = log.replace("Initial residual = 2.0e-06", "Initial residual = -1")
+        return RunResult("simpleFoam", 0, log)
+
+    if fault in ("missing_log", "wrong_hash", "wrong_mean"):
+        archive = pipeline._archive_case_evidence
+
+        def altered(directory, post, outcome, **kwargs):
+            result = archive(directory, post, outcome, **kwargs)
+            if fault == "missing_log":
+                (tmp_path / "steady/log.a0").unlink()
+            elif fault == "wrong_hash":
+                member = next(a for a in outcome.evidence_artifacts if a.role == "log")
+                member.sha256 = "a" * 64
+            else:
+                outcome.cl += 0.01
+            return result
+
+        monkeypatch.setattr(pipeline, "_archive_case_evidence", altered)
+    monkeypatch.setattr(pipeline, "_solve_cold_marched", cold)
+    monkeypatch.setattr(pipeline, "_publish_steady_seed", lambda *a, **k: seeded.append(True))
+    result = pipeline.solve_polar_marched(
+        tmp_path / "steady", tmp_path / "mesh", SimpleNamespace(name="hold-cert airfoil", contour=[]),
+        1.0, 20.0, FluidProperties(density=1.225, kinematic_viscosity=1.5e-5), RoughnessParams(),
+        MeshParams(mesher=FAST_WAKE_MESHER) if pilot else MeshParams(),
+        SolverParams(flow_solver_family="simpleFoam", n_iterations=1500, convergence_tolerance=1e-4,
+                     transient_fallback=False, rans_failure_policy="continue", write_images=[]),
+        SimpleNamespace(patches=lambda _: []), _FakeRunner(), [3.0], render_images=False,
+        outcome_progress=lambda stored, final: published.append((
+            final, _outcome_to_point("job", stored.slug, stored.outcome).model_dump_json()
+        )),
+    )
+    assert not result.promoted_to_urans and len(result.attempts) == 1
+    outcome = result.attempts[0].outcome
+    assert not outcome.error, outcome.error
+    assert result.points == result.attempts
+    assert [final for final, _ in published] == [False, True]
+    assert published[0][1] == published[1][1]  # No unguarded provisional attempt.
+    assert {a.role for a in outcome.evidence_artifacts} >= {"log", "force_coefficients"}
+    assert bool(seeded) == outcome.converged
+    return json.loads(published[0][1])
+
+
+@pytest.mark.parametrize("continuations", [0, 1, 2])
+def test_fast_wake_march_binds_clean_exact_hold_and_excludes_earlier_bounds(tmp_path, monkeypatch, continuations):
+    end = 460 if continuations == 2 else 260
+    point = _wake_march(tmp_path, monkeypatch, events={end - 200: "bounding k, min: -1\n"},
+                        continuations=continuations)
+    assert point["converged"] and point["rans_hold_certificate"]["certified"], point["quality_warnings"]
+    case = tmp_path / "steady"
+    origin = end - 200 if continuations else 0
+    coefficient = case / "postProcessing/forceCoeffs1" / str(origin) / "coefficient.dat"
+    assert point["fast_wake_hold_guard"] == {
+        "version": 1, "start_iteration": end - 199, "end_iteration": end, "sample_count": 200,
+        "k_bound_iterations": 0, "omega_bound_iterations": 0, "pressure_limited_iterations": 0,
+        "log_sha256": hashlib.sha256((case / "log.a0").read_bytes()).hexdigest(),
+        "coefficient_sha256": hashlib.sha256(coefficient.read_bytes()).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("iteration,line,reason", [
+    (61, "bounding k, min: -1 max: 1 average: 0\n", "k=1 omega=0 pressure=0"),
+    (260, "bounding omega, min: -1\n", "k=0 omega=1 pressure=0"),
+    (190, "pressureControl: p min -1e5\n", "k=0 omega=0 pressure=1"),
+    (128, "bounding k, min: -1\nbounding omega, min: -2\n", "k=1 omega=1 pressure=0"),
+])
+def test_fast_wake_march_withholds_limited_hold(tmp_path, monkeypatch, iteration, line, reason):
+    point = _wake_march(tmp_path, monkeypatch, events={iteration: line}, continuations=1)
+    assert not point["converged"] and point["rans_hold_certificate"] is None
+    assert "fast_wake_hold_guard" not in point and point["failure_disposition"] == FailureDisposition.hard_solver
+    assert reason in " ".join(point["quality_warnings"])
+
+
+@pytest.mark.parametrize("fault", [
+    "gap", "short", "missing_step", "no_native", "swapped", "missing_log", "wrong_hash",
+    "wrong_mean", "scope", "fallback", "wrong_solver", "reordered", "invalid_residual",
+])
+def test_fast_wake_march_withholds_unproven_hold(tmp_path, monkeypatch, fault):
+    point = _wake_march(tmp_path, monkeypatch, fault=fault, continuations=1 if fault == "scope" else 0)
+    assert not point["converged"] and point["rans_hold_certificate"] is None
+    assert "fast_wake_hold_guard" not in point
+    expected = FailureDisposition.hard_solver if fault == "fallback" else FailureDisposition.infrastructure
+    assert point["failure_disposition"] == expected
+    assert "FAST wake hold guard v1 rejected" in " ".join(point["quality_warnings"])
+
+
+def test_ordinary_steady_march_retains_original_contract(tmp_path, monkeypatch):
+    point = _wake_march(tmp_path, monkeypatch, pilot=False, events={260: "bounding omega, min: -1\n"})
+    assert point["converged"] and point["rans_hold_certificate"]["certified"]
+    assert "fast_wake_hold_guard" not in point
