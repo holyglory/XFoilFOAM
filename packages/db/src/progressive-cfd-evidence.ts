@@ -544,6 +544,7 @@ export async function assertProgressiveCfdEvidenceJob(
     chord: number;
     solverActiveSeconds?: number | null;
   }>,
+  origin?: "unsigned-local",
 ) {
   return db.transaction(async (transaction) => {
     const scope = await lockJobScope(
@@ -552,6 +553,12 @@ export async function assertProgressiveCfdEvidenceJob(
       engineJobId,
       { evidenceAoas: cases?.length ? cases.map((item) => item.alpha) : undefined },
     );
+    if (origin === "unsigned-local" && scope && (usesFastRhoTail(scope.issued.engineRequest) ||
+        scope.units.some(unit => unit.snapshot.solver?.fastRhoTailVersion !== undefined)))
+      throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence requires the signed worker report");
+    if (origin === "unsigned-local" && scope && (usesFastWake(scope.issued.engineRequest) ||
+        scope.units.some(unit => isFastWakeMesher(unit.snapshot.mesh?.mesher))))
+      throw new ProgressiveRemoteEvidenceConflict("FAST wake evidence requires the signed worker report");
     if (scope && cases) {
       for (const item of cases) {
         const unit = scope.units.find(

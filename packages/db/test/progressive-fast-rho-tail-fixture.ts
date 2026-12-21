@@ -11,8 +11,8 @@ import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
 import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
 import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture";
 
-const { rollback, compose, bindNext, acceptFastPilotReport } = pilotFixture;
-type RetainPilotArchive = Parameters<typeof acceptFastPilotReport>[2];
+const { rollback, compose, bindNext, exerciseFastPilotReport } = pilotFixture;
+type RetainPilotArchive = Parameters<typeof exerciseFastPilotReport>[2];
 
 export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive) {
   const {previewFastRhoTailPolicy,activateFastRhoTailPolicy,disableFastRhoTailPolicy} =
@@ -112,9 +112,12 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     await attest(db,1);
     expect(await start()).toMatchObject({kind:"authorized"});
     await rollback(db,"rejected rho is retained without credit", async tx => {
-      await acceptFastPilotReport(tx,next,archive,false);
+      await exerciseFastPilotReport(tx,next,archive,"rejected");
     });
-    await acceptFastPilotReport(db,next,archive,true);
+    await rollback(db,"signed rho log and archived member disagree", async tx => {
+      await exerciseFastPilotReport(tx,next,archive,"changed-log");
+    });
+    await exerciseFastPilotReport(db,next,archive,"accepted");
     const credit = async () => (await db.execute(sql`SELECT ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id JOIN progressive_generations generation ON generation.id=work.generation_id
       WHERE unit.id=${lease.id}::uuid`))[0].credited;

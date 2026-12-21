@@ -5,15 +5,15 @@ import { sql, type SQL } from "drizzle-orm";
  * checks the actual log and coefficient bytes. Registration authenticates
  * the member set. A prior generation, another point's log or the initial
  * segment of a continued hold must never stand in for the final window. */
-export function fastWakeArchivedHoldSql(raw: SQL): SQL {
-  return archivedHoldSql(raw, "wake");
+export function fastWakeArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
+  return archivedHoldSql(raw, "wake", archiveId);
 }
 
-export function fastRhoTailArchivedHoldSql(raw: SQL): SQL {
-  return archivedHoldSql(raw, "rho");
+export function fastRhoTailArchivedHoldSql(raw: SQL, archiveId?: string): SQL {
+  return archivedHoldSql(raw, "rho", archiveId);
 }
 
-function archivedHoldSql(raw: SQL, pilot: "wake" | "rho"): SQL {
+function archivedHoldSql(raw: SQL, pilot: "wake" | "rho", archiveId?: string): SQL {
   const rho = pilot === "rho";
   const guard = rho ? sql`'fast_rho_tail_hold_guard'` : sql`'fast_wake_hold_guard'`;
   const start = sql`${raw}.iterations::bigint - ${RANS_HOLD_REQUIRED_SAMPLES - 1}::int`;
@@ -38,6 +38,7 @@ function archivedHoldSql(raw: SQL, pilot: "wake" | "rho"): SQL {
     JOIN solver_evidence_artifacts force_file ON force_file.id=segment.artifact_id
       AND force_file.kind='force_coefficients' AND force_file.role='force_coefficients'
     WHERE custody.result_attempt_id=${raw}.id AND custody.result_id=${raw}.result_id AND custody.state='current'
+      ${archiveId === undefined ? sql`` : sql`AND custody.id=${archiveId}::uuid`}
       AND document.result_attempt_id=${raw}.id AND document.result_id=${raw}.result_id
       AND stdout.result_attempt_id=${raw}.id AND stdout.result_id=${raw}.result_id
       AND force_file.result_attempt_id=${raw}.id AND force_file.result_id=${raw}.result_id

@@ -16,7 +16,6 @@ import {
 import { MAX_ATTEMPT_EVIDENCE_BYTES } from "@aerodb/db/attempt-evidence-storage";
 import { verifyProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-execution";
 import {
-  assertProgressiveReportedManifest,
   ProgressiveRemoteEvidenceConflict,
 } from "@aerodb/db/progressive-remote-evidence";
 import {
@@ -26,6 +25,7 @@ import {
 } from "@aerodb/db/progressive-remote-evidence-receipts";
 import { projectSignedProgressivePoint } from "@aerodb/db/progressive-remote-point-projection";
 import {
+  assertBoundReportedManifest,
   readBoundProgressiveRawArchive,
   type ProgressiveEvidenceCustodyReceipt,
 } from "@aerodb/db/progressive-evidence-custody";
@@ -262,7 +262,7 @@ async function snapshot(
     input,
     receipt,
     String(row.upload_id),
-    (manifest) => assertProgressiveReportedManifest({ point }, manifest),
+    (manifest, archiveId) => assertBoundReportedManifest(db, { point }, manifest, receipt.resultAttemptId, archiveId),
   );
   if (
     proposal &&

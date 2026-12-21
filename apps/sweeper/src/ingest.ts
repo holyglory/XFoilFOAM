@@ -184,6 +184,7 @@ async function assertIngestEvidenceScope(
           solverActiveSeconds: point.solver_active_seconds,
         })),
       ),
+      "unsigned-local",
     )) ||
     (await assertProgressiveWorkerEvidenceJob(db, {
       simJobId: input.simJobId,
