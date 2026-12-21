@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { sql, type SQL } from "drizzle-orm";
-import { PgDialect } from "drizzle-orm/pg-core";
 import { expect, vi } from "vitest";
 import { EngineError } from "../../engine-client/src";
 import type {
@@ -33,7 +32,6 @@ async function verifyReadinessDeadlines(
   remoteCpuBudget: number,
 ) {
   const executionId = envelope.scope.executionId;
-  const dialect = new PgDialect();
   const grantMs = 34_435;
   const caseBudgets = sql`
     SELECT id, state, attempts, active_seconds, active_budget_seconds
@@ -76,11 +74,16 @@ async function verifyReadinessDeadlines(
               );
             if (key === "execute") return async (query: SQL) => {
               const rows = await target.execute(query);
-              const statement = dialect.sqlToQuery(query).sql;
-              const capacity = statement.includes("AS shared") && statement.includes("WITH reserved_jobs AS MATERIALIZED");
+              // Observe the actual singleton gate results. The initial owner
+              // lookup also reads the request, but does not return the job ID.
+              const row = rows.length === 1 ? rows[0] : undefined;
+              const capacity = typeof row?.slots === "number" && typeof row.shared === "number";
               if (capacity) grouped++;
-              const ready = statement.includes("SELECT job.request_payload FROM sim_jobs job");
-              if (permitTimeout ? capacity && grouped === readiness : ready && ++reads === readiness) {
+              const payload = row?.request_payload as { remoteProgressiveExecution?: ProgressiveRemoteExecutionEnvelope } | undefined;
+              const ready = row?.id === executionId && Object.hasOwn(row, "remote_solver_auth_token") &&
+                payload?.remoteProgressiveExecution?.contentSignature === envelope.contentSignature;
+              if (ready) reads++;
+              if (permitTimeout ? capacity && grouped === readiness : ready && reads === readiness) {
                 reached();
                 await barrier;
               }
@@ -125,6 +128,7 @@ async function verifyReadinessDeadlines(
           ]);
           expect(submitPolar).not.toHaveBeenCalled();
           expect(grouped).toBe(readiness);
+          expect(reads).toBe(permitTimeout ? readiness - 1 : readiness);
           // A durable intent that appeared during the current batch does
           // not double-charge the still-outstanding weighted start.
           expect(await remoteReservedCpuSlots(connection, binding, rolling)).toBe(initialSlots + remoteCpuBudget);
