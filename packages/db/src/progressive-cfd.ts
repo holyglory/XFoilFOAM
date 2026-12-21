@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { fastWakeCandidateSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
+import { fastWakeCandidateSql, fastWakeHeadsSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import {
   effectiveProgressiveStageSql,
   progressiveFastTargetSettledSql,
@@ -370,8 +370,8 @@ export async function claimProgressiveCfdUnit(
     if (shortOnly && input.preferredWorkId !== undefined)
       throw new RegisteredShortWorkOnlyWait("Short-work-only mode cannot use another work preference");
     const maintenance = shortOnly?.plan.version === 2;
-    // A reviewed cold retry runs alone, on the pinned registered worker, after
-    // fresh offers. Never inject it into a fill, checkpoint or restricted window.
+    // A reviewed cold retry runs alone on the pinned registered worker.
+    // Never inject it into a fill, checkpoint or restricted window.
     const wakeSolver = !shortOnly && !input.sameTarget && !input.checkpointContinuationsOnly &&
       input.solverBudgetVersion === 2 && input.fastWakeVersion === 1 ? input.remoteSolverId ?? "" : "";
     const fastCandidate = fastWakeCandidateSql(wakeSolver);
@@ -676,9 +676,8 @@ export async function claimProgressiveCfdUnit(
       AND (unit.retry_after IS NULL OR unit.retry_after <= clock_timestamp())
       AND (unit.purpose <> 'adaptive' OR ${initialCoverageComplete})`;
     if (fastOnly) {
-      // Try untouched angles before retries. Within a class the planner's
-      // ready list supplies the angle order. Never sort or lock the whole
-      // population to choose one angle, even after a locked or exhausted head.
+      // The ordinary fallback remains fresh first. A reviewed candidate
+      // rejected by the bounded probe cannot re-enter through this path.
       selected = sql`selected AS MATERIALIZED (
         SELECT candidate.id
         FROM (SELECT fresh FROM (VALUES (true),(false)) classes(fresh) ORDER BY fresh DESC OFFSET 0) priority
@@ -688,6 +687,8 @@ export async function claimProgressiveCfdUnit(
             SELECT unit.id ${candidateFrom}
             WHERE unit.id = nominee.id AND work.id = ready.work_id
               AND (unit.attempts = 0 AND unit.active_seconds = 0) = priority.fresh
+              ${wakeSolver ? sql`AND (unit.attempts<>1 OR NOT EXISTS (
+                SELECT FROM progressive_fast_wake_grants permit WHERE permit.unit_id=unit.id))` : sql``}
               AND ${candidateGuard}
             LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
           ) admitted
@@ -812,7 +813,7 @@ export async function claimProgressiveCfdUnit(
         // join can be reordered behind the expensive unrestricted scan.
       }
     }
-    const readSelectedUnit = (selection: SQL, heads?: SQL, includeAdmission = true) => connection.execute(sql`
+    const readSelectedUnit = (selection: SQL, heads?: SQL, includeAdmission = true, reader = connection) => reader.execute(sql`
       WITH ${includeAdmission ? sql`${admission}${cohortReadiness}, ` : sql``}${heads ? sql`${heads}, ` : sql``}${selection}
       SELECT unit.id, unit.work_id, work.generation_id, work.target_id, scope.revision_id, unit.active_seconds,
         ${spareHint ? sql`unit.retry_after,
@@ -854,9 +855,35 @@ export async function claimProgressiveCfdUnit(
       JOIN progressive_generation_targets scope ON scope.generation_id = generation.id AND scope.target_id = work.target_id
       JOIN polar_analysis_targets target ON target.id = work.target_id
     `);
-    let candidates = candidatePrefix
+    let candidates: Record<string,unknown>[] = candidatePrefix
       ? await readSelectedUnit(candidatePrefix.selected, candidatePrefix.heads)
       : [];
+    // Probe only exact reviewed IDs in the winning low FAST campaign. The
+    // shared guard rechecks its actual page, quota, ownership and all ordinary
+    // fences. Finding a grant never requires sorting the fresh queue.
+    if (fastOnly && campaign.fast_high===false && wakeSolver &&
+        (!input.allowedSolverFamilies || input.allowedSolverFamilies.includes("simpleFoam"))) {
+      const heads = await connection.execute(fastWakeHeadsSql(
+        String(campaign.id),String(campaign.current_plan_revision_id),String(epoch.id),wakeSolver));
+      if (heads.length) {
+        const { tryFastWakeGrant } = await import("./progressive-fast-wake-policy");
+        for (const head of heads) {
+          const reviewed = await tryFastWakeGrant(connection,wakeSolver,async tx => {
+            const [offer] = await readSelectedUnit(sql`selected AS MATERIALIZED (
+              SELECT unit.id ${candidateFrom}
+              WHERE unit.id=${head.unit_id}::uuid AND unit.attempts=1 AND target.mach>=0 AND target.mach<1
+                AND ${candidateGuard}
+              LIMIT 1 FOR UPDATE OF generation, work, unit SKIP LOCKED
+            )`,undefined,true,tx);
+            return offer;
+          });
+          if (reviewed) {
+            candidates = [reviewed];
+            break;
+          }
+        }
+      }
+    }
     if (!candidates.length) candidates = await readSelectedUnit(selected);
     let [unit] = candidates as unknown as Array<{
       id: string;
@@ -1054,14 +1081,6 @@ export async function claimProgressiveCfdUnit(
         // A recovery miss must not spend its diversion or completion turn.
         if (diversion && !steadyVacancyDiversion) nextCompletionCursor=null;
       }
-    }
-    if (unit.wake) {
-      if (!wakeSolver || unit.local_step_policy_id || unit.budget_extension_id || unit.recovery_plan_id ||
-          unit.publication_recovery || unit.stage !== 2) return null;
-      const { lockFastWakeGrant } = await import("./progressive-fast-wake-policy");
-      const variant = await lockFastWakeGrant(connection,unit.id,wakeSolver);
-      if (!variant) return null;
-      unit.recipe = variant;
     }
     const token = randomUUID();
     const enabledGuard = input.requireSweeperEnabled

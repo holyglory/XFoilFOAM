@@ -4,14 +4,15 @@ import { PgTransaction } from "drizzle-orm/pg-core";
 import { FAST_WAKE_POOL, isFastWakeEngine } from "../../engine-client/src/fast-wake";
 import { analysisContentHash } from "./analysis-target";
 import type { DB } from "./client";
-import { FAST_WAKE_MESHER } from "./progressive-fast-wake";
+import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT, FastWakeAuthorityError } from "./progressive-fast-wake";
 import { withRequiredPreparedRemoteReportReads } from "./progressive-report-reader";
 import {
   diagnosticExecution, diagnosticPhysicalTarget, prepareTargetedDiagnosticSources,
 } from "./progressive-targeted-diagnostic-source";
 import {
   readTargetedDiagnosticState, sameDiagnosticValue as same, targetedDiagnosticTransaction,
-  TARGETED_DIAGNOSTIC_SHA, TARGETED_DIAGNOSTIC_UUID, type TargetedDiagnosticState,
+  TARGETED_DIAGNOSTIC_SHA, TARGETED_DIAGNOSTIC_UUID, TargetedDiagnosticRecoveryBusy,
+  TargetedDiagnosticRecoveryRefused, type TargetedDiagnosticState,
 } from "./progressive-targeted-diagnostic-state";
 
 export interface FastWakePolicyScope {
@@ -25,12 +26,12 @@ export interface FastWakePolicyScope {
 }
 
 function requireWake(condition: unknown, message: string): asserts condition {
-  if (!condition) throw Error(`FAST wake pilot: ${message}`);
+  if (!condition) throw new FastWakeAuthorityError(`FAST wake pilot: ${message}`);
 }
 
 function validateScope(scope: FastWakePolicyScope) {
   requireWake(Object.keys(scope).sort().join() === "campaignId,epochId,expiresAt,generationId,planRevisionId,solverId,unitIds" &&
-    Array.isArray(scope.unitIds) && scope.unitIds.length >= 1 && scope.unitIds.length <= 8 &&
+    Array.isArray(scope.unitIds) && scope.unitIds.length >= 1 && scope.unitIds.length <= FAST_WAKE_REVIEW_LIMIT &&
     new Set(scope.unitIds).size === scope.unitIds.length &&
     [scope.campaignId, scope.generationId, scope.planRevisionId, scope.epochId, scope.solverId, ...scope.unitIds]
       .every(id => typeof id === "string" && TARGETED_DIAGNOSTIC_UUID.test(id)) &&
@@ -160,7 +161,7 @@ async function prepare(db: DB, scope: FastWakePolicyScope) {
     WHERE unit.id=ANY(${sql.param(scope.unitIds)}::uuid[]) AND unit.attempts=1
       AND ${scope.expiresAt}::timestamptz>clock_timestamp()
       AND ${scope.expiresAt}::timestamptz<=clock_timestamp()+interval '24 hours'
-    LIMIT 9`);
+    LIMIT ${FAST_WAKE_REVIEW_LIMIT + 1}`);
   requireWake(rows.length === scope.unitIds.length && rows.every(row => row.sim_job_id),
     "missing failed parent, expired scope or expiry beyond 24 hours");
   const jobs = [...new Set(rows.map(row => String(row.sim_job_id)))].sort();
@@ -254,15 +255,20 @@ export async function disableFastWakePolicy(db: DB, input: FastWakePolicyScope, 
 
 // Only the selected, locked retry enters here. No body restoration or new
 // scheduling decision is permitted at this point.
-export async function lockFastWakeGrant(db: DB, unitId: string, solverId: string) {
+async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverId: string) {
   const [row] = await db.execute(sql`
     SELECT policy.review, policy.review_sha256, permit.recipe_id, permit.parent_token
     FROM progressive_fast_wake_grants permit JOIN progressive_fast_wake_policies policy USING(review_sha256)
+    JOIN progressive_fast_pass_targets page ON page.work_id=${workId}::uuid
     WHERE permit.unit_id=${unitId}::uuid AND policy.solver_id=${solverId}::uuid
+      AND NOT page.dirty AND NOT page.high AND permit.unit_id=ANY(page.ready_ids)
+      AND NOT EXISTS (SELECT FROM unnest(page.ready_ids) nominee(id)
+        JOIN progressive_cfd_units fresh ON fresh.id=nominee.id
+        WHERE fresh.work_id=page.work_id AND fresh.state='pending' AND fresh.attempts=0 AND fresh.active_seconds=0)
       AND policy.expires_at>clock_timestamp()
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=policy.review_sha256)
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_claims spent WHERE spent.unit_id=permit.unit_id)
-    FOR SHARE OF permit,policy`);
+    FOR SHARE OF permit,policy FOR UPDATE OF page SKIP LOCKED`);
   if (!row) return null;
   const review = row.review as unknown as Review;
   const unit = review.units.find(entry => entry.unitId===unitId);
@@ -273,4 +279,30 @@ export async function lockFastWakeGrant(db: DB, unitId: string, solverId: string
   const { unitReview,variant } = await inspectUnit(db,review.scope,state,unitId);
   requireWake(same(unitReview,unit), "reviewed ownership or failure changed before lease");
   return variant;
+}
+
+// Release only this candidate's locks on proof drift. A stale page or a
+// newly conflicting parent must neither spend the grant nor hide fresh work.
+// Unexpected database failures still abort the caller's transaction.
+export async function tryFastWakeGrant(
+  db: DB, solverId: string, read: (tx: DB) => Promise<Record<string, unknown> | undefined>,
+) {
+  try {
+    return await db.transaction(async transaction => {
+      const tx = transaction as unknown as DB;
+      const selected = await read(tx);
+      if (!selected) return null;
+      requireWake(selected.wake && !selected.local_step_policy_id && !selected.budget_extension_id &&
+        !selected.recovery_plan_id && !selected.publication_recovery && selected.stage===2,
+      "competing claim authority");
+      const recipe = await lockFastWakeGrant(tx,String(selected.id),String(selected.work_id),solverId);
+      requireWake(recipe, "no exclusive reviewed position");
+      return { ...selected,recipe };
+    });
+  } catch (error) {
+    if (error instanceof FastWakeAuthorityError ||
+        (error instanceof TargetedDiagnosticRecoveryRefused && !(error instanceof TargetedDiagnosticRecoveryBusy)))
+      return null;
+    throw error;
+  }
 }
