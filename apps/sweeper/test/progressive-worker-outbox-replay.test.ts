@@ -9,6 +9,7 @@ import {
   sealProgressiveRemoteExecution,
   settleProgressiveWorkerExpiredFinalReport,
   solverInFlightSql,
+  validateProgressiveRemoteReport,
   type DB,
   type ProgressiveRemoteReport,
 } from "@aerodb/db";
@@ -135,6 +136,7 @@ async function withFixture(
   }) => Promise<void>,
   {
     pendingCount = 2,
+    cancelledAfter,
     runningDiagnostics = false,
     diagnosticFailureKind = "hard_solver",
     failedPoints = false,
@@ -151,6 +153,7 @@ async function withFixture(
     unsubmitted = false,
   }: {
     pendingCount?: number;
+    cancelledAfter?: number;
     runningDiagnostics?: boolean;
     diagnosticFailureKind?: "infrastructure" | "hard_solver";
     failedPoints?: boolean;
@@ -461,7 +464,14 @@ async function withFixture(
       },
     };
     const stopProof = report.stopProof!;
-    const reportedAngles = unsubmitted ? [] : runningDiagnostics ? angles.slice(0, 4) : angles;
+    const reportedAngles = unsubmitted ? [] : angles.slice(0, runningDiagnostics ? 4 : cancelledAfter);
+    if (cancelledAfter !== undefined) {
+      report.status.state = "cancelled";
+      report.status.completed_cases = reportedAngles.length;
+      report.result!.state = "cancelled";
+      report.result!.polars[0]!.points = report.result!.polars[0]!.points.slice(0, cancelledAfter);
+      stopProof.fence = "cancel_marker";
+    }
     if (runningDiagnostics) {
       report.status.state = "running";
       report.status.completed_cases = reportedAngles.length;
@@ -521,7 +531,7 @@ async function withFixture(
       storageOnly: false,
       receivedAt: "2026-09-09T00:01:00Z",
     });
-    for (const alpha of reportedAngles) {
+    for (const [index, alpha] of reportedAngles.entries()) {
       const reported = resolveProgressiveReportedPoint(report.result!, {
         alpha,
         speed: 30,
@@ -558,7 +568,7 @@ async function withFixture(
         (${executionId}::uuid,${point.sequence},${resultAttemptId}::uuid,${point.pointContentSignature})`);
       if (runningDiagnostics) {
         points.push(point);
-      } else if (alpha < 7) {
+      } else if (index < reportedAngles.length - pendingCount) {
         await connection.execute(sql`INSERT INTO progressive_worker_hub_receipts VALUES
           (${executionId}::uuid,${point.sequence},${resultAttemptId}::uuid,${point.pointContentSignature},${JSON.stringify(receipt(point))}::jsonb)`);
       } else {
@@ -2809,14 +2819,18 @@ it("skips an already-ingested terminal mirror during a live historical staging l
   });
 });
 
-it("reports a drained worker only for positively closed historical staging, independently of CPU holds", async () => {
+it.each(["completed", "cancelled"] as const)(
+  "reports a drained worker only for positively closed historical staging, independently of CPU holds (%s)", async state => {
   await withFixture(async ({ connection, input, envelope, receipt }) => {
     const rollback = new Error("restore archived worker catalog");
     try {
       await connection.transaction(async transaction => {
         const db = transaction as unknown as DB;
         const [last] = input.points;
-        await archiveReportFixture(db, "worker", input.executionId, last.sequence);
+        const archive = await archiveReportFixture(db, "worker", input.executionId, last.sequence);
+        const { report, contentSignature } = validateProgressiveRemoteReport(JSON.parse(archive.text), envelope);
+        expect(contentSignature).toBe(archive.contentSignature);
+        expect(report.status).toMatchObject({ state, total_cases: 8, completed_cases: state === "cancelled" ? 4 : 8 });
         // Isolate both the complete worker roster and its scheduler. The real
         // heartbeat reads every settings column and rechecks even unowned jobs.
         await db.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
@@ -2832,9 +2846,11 @@ it("reports a drained worker only for positively closed historical staging, inde
           SELECT * FROM replay_settings;
           ALTER TABLE sync_sweep_promises ADD COLUMN request_payload jsonb;
           UPDATE sync_sweep_promises SET status='expired',"expiresAt"=clock_timestamp()-interval '1 hour';
-          UPDATE sim_jobs SET status='ingesting',engine_state='completed',total_cases=8,
+        `);
+        await db.execute(sql`
+          UPDATE sim_jobs SET status='ingesting',engine_state=${state},total_cases=8,completed_cases=${report.status.completed_cases},
             "finishedAt"=clock_timestamp()-interval '2 hours',"ingestedAt"=clock_timestamp()-interval '1 hour',
-            ingest_lease_token=gen_random_uuid()::text,ingest_lease_previous_status='done',
+            ingest_lease_token=gen_random_uuid()::text,ingest_lease_previous_status=${state === "completed" ? "done" : state},
             ingest_lease_claimed_at=clock_timestamp()-interval '1 minute',
             ingest_lease_expires_at=clock_timestamp()+interval '1 minute'
         `);
@@ -2873,18 +2889,35 @@ it("reports a drained worker only for positively closed historical staging, inde
         await sample(0);
         expect(await snapshot(db)).toEqual(before);
 
+        // A newer acknowledged publication invalidates the older proof until
+        // its own archive and staging identities are available.
+        const next = validateProgressiveRemoteReport({ ...report, sequence: report.sequence + 1 }, envelope);
         // Each counterexample starts with the same exact archived receipt.
         for (const [change, cpu] of [
-          [sql`UPDATE sim_jobs SET ingest_lease_previous_status='cancelled'`, 0],
+          [sql`INSERT INTO progressive_worker_reports (sim_job_id,sequence,content_signature,report,acknowledged_at)
+            VALUES (${input.executionId}::uuid,${next.report.sequence},${next.contentSignature},
+              ${JSON.stringify(next.report)}::jsonb,clock_timestamp())`, 0],
+          [sql`UPDATE sim_jobs SET ingest_lease_previous_status=${state === "completed" ? "cancelled" : "done"}`, 0],
           [sql`UPDATE sim_jobs SET ingest_lease_previous_status='failed'`, 0],
           [sql`UPDATE sim_jobs SET "ingestedAt"=NULL`, 0],
           [sql`UPDATE sim_jobs SET ingest_lease_expires_at=NULL`, 0],
+          [sql`UPDATE sim_jobs SET ingest_lease_token=NULL`, 0],
+          [sql`UPDATE sim_jobs SET ingest_lease_claimed_at=clock_timestamp()+interval '30 seconds'`, 0],
           [sql`UPDATE sim_jobs SET engine_state='cancelling'`, 0],
           [sql`UPDATE sim_jobs SET engine_job_id=gen_random_uuid()::text`, 1],
           [sql`UPDATE sync_sweep_promises SET status='active'`, 0],
           [sql`UPDATE progressive_worker_reports SET acknowledged_at=NULL`, 0],
           [sql`UPDATE progressive_worker_reports SET archive_bundle_id=gen_random_uuid()`, 0],
+          [sql`UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof,fence}',
+            to_jsonb(${state === "completed" ? "cancel_marker" : "terminal_result"}::text))`, 0],
+          [sql`UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof,ownership_basis}',
+            '"never_started_cancellation_fence"')`, 0],
+          [sql`UPDATE progressive_worker_reports SET report=report#-'{stopProof,observed_at}'`, 0],
           [sql`UPDATE progressive_worker_reports SET report=jsonb_set(report,'{stopProof,remaining}','[1]')`, 0],
+          [sql`UPDATE progressive_worker_reports SET report=jsonb_set(report,'{status,state}','"running"')`, 0],
+          [sql`UPDATE progressive_worker_reports SET report=report-'result'`, 0],
+          [sql`UPDATE progressive_worker_submission_intents SET assignment_signature=repeat('0',64)`, 1],
+          [sql`DELETE FROM progressive_worker_evidence_attempts`, 0],
           [sql`UPDATE progressive_worker_reports SET report=report-'stopProof'`, 1],
           [sql`UPDATE progressive_worker_evidence_receipts SET content_signature=repeat('0',64)`, 0],
           [sql`UPDATE progressive_worker_hub_receipts SET receipt=receipt-'remoteResultAttemptId'`, 0],
@@ -2914,7 +2947,7 @@ it("reports a drained worker only for positively closed historical staging, inde
         throw rollback;
       });
     } catch (error) { if (error !== rollback) throw error; }
-  }, { pendingCount: 1 });
+  }, { pendingCount: 1, cancelledAfter: state === "cancelled" ? 4 : undefined });
 }, 30_000);
 
 it.each(["nullable lease", "mismatched status", "mismatched assignment"] as const)(

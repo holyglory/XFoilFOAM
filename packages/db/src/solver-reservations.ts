@@ -24,7 +24,8 @@ export function solverInFlightSql(alias = "sim_jobs"): SQL {
   return sql`(${j}.status IN ('submitted','running','ingesting') AND CASE WHEN
       ${j}.status='ingesting' AND ${j}.engine_job_id=${j}.id::text
       AND ((${j}.ingest_lease_previous_status='done' AND ${j}.engine_state='completed')
-        OR (${j}.ingest_lease_previous_status='failed' AND ${j}.engine_state='failed'))
+        OR (${j}.ingest_lease_previous_status='failed' AND ${j}.engine_state='failed')
+        OR (${j}.ingest_lease_previous_status='cancelled' AND ${j}.engine_state='cancelled'))
       AND ${j}."finishedAt"<=${j}.ingest_lease_claimed_at
       AND ${j}."ingestedAt"<=${j}.ingest_lease_claimed_at
       AND ${j}.ingest_lease_token<>'' AND ${j}.ingest_lease_claimed_at<=clock_timestamp()
@@ -68,7 +69,8 @@ export function solverInFlightSql(alias = "sim_jobs"): SQL {
         AND last_report.report#>>'{result,state}'=${j}.engine_state
         AND last_report.report#>>'{stopProof,job_id}'=${j}.engine_job_id
         AND last_report.report#>>'{stopProof,observed_at}' IS NOT NULL
-        AND last_report.report#>>'{stopProof,fence}'='terminal_result'
+        AND last_report.report#>>'{stopProof,fence}'=CASE WHEN ${j}.engine_state='cancelled'
+          THEN 'cancel_marker' ELSE 'terminal_result' END
         AND last_report.report->'stopProof' @> '{"version":1,"execution_stopped":true,"producer_stopped":true,
           "namespace_verified":true,"ownership_basis":"recorded_execution_namespace","error":null}'::jsonb
         AND last_report.report#>'{stopProof,remaining}'='[]'::jsonb

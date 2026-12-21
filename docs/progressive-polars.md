@@ -200,9 +200,11 @@ assignment intake, engine, transfer and heartbeat running throughout.
    no live jobs or legacy promise mirrors, and no active hub promises. A
    worker may briefly lease an already ingested job to stage older reports.
    The heartbeat, active queue and drain check exclude that lease only while
-   it is current, the original completed or failed state matches the latest
-   acknowledged, archived and staged report, and the same assignment has an
-   exact engine stop and delivered attempts. Missing proof, a fresh claim,
+   it is current, the original state matches both status and result in the
+   latest acknowledged, archived and staged report, and the same assignment
+   has a verified stop in its recorded execution namespace and delivered
+   attempts. Completed and failed jobs require `terminal_result`. Cancelled
+   jobs require `cancel_marker`. Missing proof, a fresh claim,
    an expired lease or an outstanding delivery keeps the job visible as active.
    CPU reservations independently block drain even with zero active jobs.
    Historical staging, delivery and reconciliation continue during the drain.
