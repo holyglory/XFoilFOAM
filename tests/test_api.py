@@ -1661,6 +1661,7 @@ def test_gas_selector_single_physical_trajectory(
     import hashlib
 
     from airfoilfoam import pipeline
+    from airfoilfoam.api import main as gateway
     from airfoilfoam.config import Settings
     from airfoilfoam.openfoam import fast_gas_selector as selector
     from airfoilfoam.openfoam.runner import DeterministicMeshError, Runner, RunResult
@@ -1795,13 +1796,25 @@ def test_gas_selector_single_physical_trajectory(
     directory = store.job_dir(job) / "cases" / point.case_slug
     raw = (directory / selection.path).read_bytes()
     assert hashlib.sha256(raw).hexdigest() == guard.selection_sha256
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+    with TestClient(gateway.create_app()) as api:
+        published = api.get(f"/jobs/{job}/result").json()["polars"][0]
+        for item in (published["points"][0], published["attempts"][0]):
+            assert item["fast_gas_selector_hold_guard"] == guard.model_dump(mode="json")
+            assert "fast_rho_tail_hold_guard" not in item and "fast_wake_hold_guard" not in item
+        assert api.get(selection.url).content == raw
     data = json.loads(raw)
     assert data["execution_id"] == job and data["recipe_id"] == "openfoam-fast-gas-selector-v1"
     assert data["request_sha256"] == hashlib.sha256(source.model_dump_json().encode()).hexdigest()
     assert data["selected"] == selected and data["speed"] == speed and data["aoa_deg"] == -5
     starts = data["starts"]
     assert len(starts) == len(peaks) and starts[-1]["projection"]["applied"]
-    assert 0 < sum(start["active_seconds"] for start in starts) <= point.solver_active_seconds
+    startup = sum(start["active_seconds"] for start in starts)
+    assert 0 < startup < point.solver_active_seconds < 900
+    assert physical[0] == pytest.approx(900 - startup, abs=1e-8)
+    if fault == "hold_restart":
+        assert 0 < physical[1] < physical[0]
+    assert point.solver_budget.limit_seconds == 900 and not point.solver_budget.exhausted
     assert "replacement_gate" not in starts[0]
     if selected == "segmented":
         stock, replacement = starts
