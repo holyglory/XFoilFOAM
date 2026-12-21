@@ -21,6 +21,8 @@ DEPLOY_SWEEPER_QUIESCED=0
 DEPLOY_SWEEPER_RESTORED=0
 DEPLOY_MIGRATION_COMPLETED=0
 DEPLOY_MEDIA_WAS_RUNNING=0
+HZ_HANDOFF_ARMED=0
+HZ_HANDOFF_FILE="$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json"
 
 cd "$APP_DIR"
 
@@ -169,6 +171,37 @@ capture_sweeper_state() {
   fi
 }
 
+hz_transfer() {
+  python3 -IB "$DEPLOY_SCRIPT_DIR/hz-control-transfer.py" "$1" "$AIRFOILS_PRO_STATE_DIR" \
+    "$DEPLOY_SOURCE_REVISION" "$DEPLOY_SOURCE_TREE_SHA256" "$HZ_CONTROL_SWEEPER_ID" \
+    "$HZ_HANDOFF_BUILD" "$LOCK_FILE" "${COMPOSE[@]}" --env-file "$ENV_FILE" \
+    -p "$COMPOSE_PROJECT_NAME" "${COMPOSE_FILE_ARGS[@]}"
+}
+
+check_hz_request() {
+  local drain
+  drain="$(read_deploy_env_var REMOTE_SOLVER2606_DRAIN_PENDING)"
+  HZ_HANDOFF_BUILD="$(read_deploy_env_var AIRFOILFOAM_BUILD_ID)"
+  if [[ "$DEPLOYMENT_ROLE" != remote-solver || "$COMPOSE_PROJECT_NAME" != hz-solver2 ||
+        "${HZ_CONTROL_TRANSFER_CUTOVER:-}" != "$DEPLOY_SOURCE_REVISION" ||
+        ! "${HZ_CONTROL_SWEEPER_ID:-}" =~ ^[0-9a-f]{64}$ ||
+        "$(read_deploy_env_var REMOTE_SOLVER2606_CUTOVER_COMPLETE)" != 1 ||
+        ( -n "$drain" && "$drain" != 0 ) || "${DEPLOY_OPENFOAM_SERVICES:-0}" != 0 ||
+        -z "$HZ_HANDOFF_BUILD" || "$HZ_HANDOFF_BUILD" != "$(read_deploy_env_var ENGINE_EXPECTED_BUILD_ID)" ||
+        "$ENV_FILE" != "$AIRFOILS_PRO_STATE_DIR/.env.deploy" ]]; then
+    echo "Expected a source-pinned, complete HZ control-only handoff." >&2
+    return 12
+  fi
+}
+
+restore_hz_transfer() {
+  HZ_HANDOFF_ARMED=0
+  hz_transfer restore || {
+    echo "HZ transfer restoration unconfirmed. Keep the intent for reviewed reconciliation." >&2
+    return 12
+  }
+}
+
 restore_sweeper_state() {
   local initial_state="$1"
   if [[ "$initial_state" == "running" ]]; then
@@ -199,6 +232,9 @@ restore_sweeper_on_error() {
       exit_code=1
     fi
   fi
+  if ((HZ_HANDOFF_ARMED)) && [[ -e "$HZ_HANDOFF_FILE" || -L "$HZ_HANDOFF_FILE" ]]; then
+    restore_hz_transfer || exit_code=12
+  fi
   exit "$exit_code"
 }
 
@@ -209,6 +245,10 @@ ensure_postgres_shared_memory() {
   if [[ "$current_size" =~ ^[0-9]+$ ]] && (( current_size >= required_size )); then
     echo "Postgres shared memory is already ${current_size} bytes."
     return 0
+  fi
+  if [[ -n "${HZ_CONTROL_TRANSFER_CUTOVER:-}" ]]; then
+    echo "HZ control handoff requires the existing database to stay running." >&2
+    return 12
   fi
   echo "Recreating postgres with ${required_size}-byte shared memory; the pgdata volume is preserved."
   compose up -d --no-deps --force-recreate postgres
@@ -320,6 +360,23 @@ main() {
   # attested cutover may never drift from the certified storage destination.
   validate_certified_evidence_contract || exit $?
 
+  if [[ -n "${HZ_CONTROL_TRANSFER_CUTOVER:-}" || -n "${HZ_CONTROL_SWEEPER_ID:-}" ||
+        -n "${HZ_CONTROL_TRANSFER_RECONCILE:-}" || "${1:-}" == --*hz-transfer* ]]; then
+    check_hz_request || exit $?
+    if [[ "${1:-}" == --reconcile-hz-transfer && "$#" == 1 && "${HZ_CONTROL_TRANSFER_RECONCILE:-}" =~ ^[a-f0-9]{64}$ ]]; then
+      hz_transfer reconcile
+      return
+    fi
+    [[ -z "${HZ_CONTROL_TRANSFER_RECONCILE:-}" ]] || exit 12
+    hz_transfer preflight
+    ensure_postgres_shared_memory
+    if [[ "${1:-}" == --preflight-hz-transfer && "$#" == 1 ]]; then return; fi
+    [[ "$#" == 0 ]] || exit 12
+  elif [[ "$DEPLOYMENT_ROLE" == remote-solver && ( -e "$HZ_HANDOFF_FILE" || -L "$HZ_HANDOFF_FILE" ) ]]; then
+    echo "Unresolved HZ transfer intent. Reconcile before another deployment." >&2
+    exit 12
+  fi
+
   echo "Airfoils.Pro deploy starting in $APP_DIR"
   echo "Deployment role: $DEPLOYMENT_ROLE"
   echo "Compose project: $COMPOSE_PROJECT_NAME"
@@ -342,13 +399,18 @@ main() {
   fi
 
   local before_openfoam
-  before_openfoam="$(openfoam_processes)"
-  if [[ -n "$before_openfoam" ]]; then
-    echo "OpenFOAM solver processes are active in an engine worker container:"
-    echo "$before_openfoam"
-    echo "Default deploy will not restart the engine gateway or workers, so these processes are left alone."
+  if [[ -n "${HZ_CONTROL_TRANSFER_CUTOVER:-}" ]]; then
+    # The separately reviewed paired preflight owns the engine observations.
+    echo "HZ transfer-only handoff leaves engine services untouched."
   else
-    echo "No active OpenFOAM solver processes detected in configured engine workers."
+    before_openfoam="$(openfoam_processes)"
+    if [[ -n "$before_openfoam" ]]; then
+      echo "OpenFOAM solver processes are active in an engine worker container:"
+      echo "$before_openfoam"
+      echo "Default deploy will not restart the engine gateway or workers, so these processes are left alone."
+    else
+      echo "No active OpenFOAM solver processes detected in configured engine workers."
+    fi
   fi
 
   # Compose interpolation validates the deployment config. Never persist this
@@ -357,6 +419,14 @@ main() {
 
   echo "Building control-plane images..."
   compose build node-api web sweeper media-repair
+  if [[ -n "${HZ_CONTROL_TRANSFER_CUTOVER:-}" ]]; then
+    [[ "$DEPLOY_SWEEPER_INITIAL_STATE" == running ]] || exit 12
+    HZ_HANDOFF_ARMED=1
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    hz_transfer arm
+  fi
 
   # The node-api runs database migrations during startup.  Stop the old
   # scheduler and media-repair writers before that cutover so an older writer
@@ -367,6 +437,7 @@ main() {
   echo "Quiescing old control-plane writers before database migration..."
   DEPLOY_SWEEPER_QUIESCED=1
   compose stop sweeper
+  if ((HZ_HANDOFF_ARMED)); then hz_transfer stopped; fi
   # A missing service name is possible only while first introducing this
   # worker. Distinguish that harmless absence from a real stop failure: an old
   # media writer must never remain live across the node-api schema migration.
@@ -403,6 +474,7 @@ main() {
     wait_for_stable_background_service sweeper "sweeper"
   fi
   wait_for_stable_background_service media-repair "media-repair"
+  if ((HZ_HANDOFF_ARMED)); then restore_hz_transfer; fi
 
   install_storage_cleanup_timer
 
