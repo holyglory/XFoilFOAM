@@ -29,6 +29,64 @@ import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
 
+@pytest.fixture
+def archive_directory():
+    """Opt in to the governed archive filesystem without changing process-wide temp paths."""
+    from contextlib import contextmanager
+    import importlib.util
+    import shutil
+    import stat
+
+    if "DEVCOORDINATOR_RUN_ID" not in os.environ:
+        return None
+    assert os.environ["DEVCOORDINATOR_RUN_ID"] and os.environ.get("DEVCOORDINATOR_DIAGNOSTICS_DIR")
+    driver = Path(__file__).resolve().parents[1] / "scripts/dev/run-test-scratch.py"
+    spec = importlib.util.spec_from_file_location("archive_test_scratch", driver)
+    assert spec and spec.loader
+    scratch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scratch)
+    parent = scratch.scratch_parent(os.environ, tmpfs_fallback=True)
+
+    @contextmanager
+    def private_directory(*, prefix):
+        path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+        owned = path.lstat()
+        try:
+            assert stat.S_ISDIR(owned.st_mode) and owned.st_uid == os.geteuid()
+            assert stat.S_IMODE(owned.st_mode) == 0o700
+            assert scratch.has_archive_reserve(path) and not scratch.has_default_acl(path)
+            yield str(path)
+        finally:
+            current = path.lstat()
+            if (current.st_dev, current.st_ino, current.st_uid) != (owned.st_dev, owned.st_ino, os.geteuid()):
+                raise RuntimeError("Refusing cleanup of replaced or unowned archive scratch")
+            shutil.rmtree(path)
+            assert not path.exists()
+
+    return private_directory
+
+
+@pytest.fixture
+def archive_tmp_path(archive_directory, request):
+    """Keep the original case, hard links and nested archive restores on one filesystem."""
+    if archive_directory is None:
+        yield request.getfixturevalue("tmp_path")
+        return
+    with archive_directory(prefix="xfoilfoam-archive-test-") as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
+def strip_archive_scratch(archive_directory, monkeypatch):
+    """Retention authenticates a manifest in its own temporary directory."""
+    if archive_directory is None:
+        return
+    from types import SimpleNamespace
+    from airfoilfoam import retention
+
+    monkeypatch.setattr(retention, "tempfile", SimpleNamespace(TemporaryDirectory=archive_directory))
+
+
 def naca4(code: str = "0012", n: int = 120, closed_trailing_edge: bool = False) -> np.ndarray:
     """Generate NACA 4-digit coordinates in Selig order (TE -> top -> LE -> bottom -> TE)."""
     m = int(code[0]) / 100

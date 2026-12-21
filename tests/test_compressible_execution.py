@@ -752,8 +752,9 @@ def test_compressible_steady_material_failure_restarts_from_potential_seed(
     for failure in ("nonzero", "timeout", "seal", "verify", "layout-links", "already-upwind",
                     "outer-seal", "outer-verify", "cleanup-interrupt", "loose-extra", "inner-corrupt", "remote-failure")
 ] + [(False, "material")])
+@pytest.mark.usefixtures("strip_archive_scratch")
 def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
-    request_payload, monkeypatch, tmp_path, marched, failure
+    request_payload, monkeypatch, archive_tmp_path, marched, failure
 ):
     """Use real case builders and archive custody with a stubbed solver.
 
@@ -772,10 +773,10 @@ def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
                BoundaryPatch("outlet", "outlet"), BoundaryPatch("frontAndBack", "empty")]
     mesher = SimpleNamespace(patches=lambda _: patches, cell_count=lambda _: 0)
     settings = SimpleNamespace(evidence_zstd_level=1, evidence_bucket=None, evidence_remote_only=False)
-    mesh_dir = tmp_path / "mesh"
+    mesh_dir = archive_tmp_path / "mesh"
     mesh_dir.mkdir()
     (mesh_dir / "points").write_bytes(b"shared immutable mesh fixture\n")
-    case_dir = tmp_path / "case"
+    case_dir = archive_tmp_path / "case"
     case_dir.mkdir()
     previous_log = case_dir / "log.a9"
     previous_log.write_bytes(b"previous angle's archived log\n")
@@ -787,7 +788,7 @@ def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
     native_stdout = "native failed steady fixture\r\nTime = 1328\n"
     custody_failures = {"seal", "verify"}
     publication_failures = {"outer-seal", "outer-verify", "cleanup-interrupt", "loose-extra", "inner-corrupt"}
-    aliased_field = tmp_path / "aliased-initial-field"
+    aliased_field = archive_tmp_path / "aliased-initial-field"
     sealed = {}
     expected_links = {}
     original_outer_create = pipeline.create_local_evidence_archive
@@ -831,7 +832,7 @@ def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
             os.link(directory / "0/U", aliased_field)
             links = {"processor0/1328/uniform": "../../1328/uniform"}
             if failure == "layout-links":
-                links["processor0/1328/outside"] = str(tmp_path / "never-read-external-target")
+                links["processor0/1328/outside"] = str(archive_tmp_path / "never-read-external-target")
             for name, target in links.items():
                 (directory / name).symlink_to(target, target_is_directory=True)
                 expected_links["openfoam/" + name] = os.fsencode(target)
@@ -1016,13 +1017,13 @@ def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
     manifest = (case_dir / "evidence/evidence_manifest.json").read_bytes()
     outer_archive = case_dir / "evidence/engine_evidence.tar.zst"
     verify_local_archive_manifest_members(outer_archive, expected_manifest=manifest, level=1)
-    restored = tmp_path / "restored-complete-fallback"
+    restored = archive_tmp_path / "restored-complete-fallback"
     extract_verified_evidence_archive(outer_archive, restored, compression="zstd", expected_manifest=manifest)
     final = restored / "openfoam" / steady_retry.STEADY_RETRY_EVIDENCE_DIR / retained.name
     inner_manifest = (final / "failed-pass.manifest.json").read_bytes()
     inner_archive = final / "failed-pass.archive.tar.zst"
     assert hashlib.sha256(inner_archive.read_bytes()).hexdigest() == custody["files"]["engine_evidence.tar.zst"]["sha256"]
-    failed = tmp_path / "restored-failed-pass"
+    failed = archive_tmp_path / "restored-failed-pass"
     extract_verified_evidence_archive(inner_archive, failed, compression="zstd", expected_manifest=inner_manifest)
     assert (failed / "log.solver").read_bytes() == native_stdout.encode()
     for name, content in failed_bytes.items():
@@ -1056,7 +1057,7 @@ def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
     # mesh link; windowless finalization also leaves the initial fields loose.
     # Full strip must refuse before deleting any original or copied bytes.
     from airfoilfoam.retention import JobRetentionRefused, strip_job_dir
-    job = tmp_path / "retention-fixture"
+    job = archive_tmp_path / "retention-fixture"
     copied_case = job / "cases/case"
     shutil.copytree(case_dir, copied_case, symlinks=True,
                     ignore=lambda parent, _names: ["a9"] if Path(parent) == case_dir else [])
@@ -1076,12 +1077,12 @@ def test_failed_steady_cold_retry_preserves_bytes_before_starting_clean(
         # Include the source case, shared mesh, restored evidence and copied
         # job. Record link objects without following them outside this tree.
         return {
-            path.relative_to(tmp_path).as_posix(): (
+            path.relative_to(archive_tmp_path).as_posix(): (
                 ("link", os.readlink(path)) if path.is_symlink()
                 else ("directory", None) if path.is_dir()
                 else ("file", path.read_bytes())
             )
-            for path in tmp_path.rglob("*")
+            for path in archive_tmp_path.rglob("*")
         }
 
     # The retention lock is operational state, created even for a refusal.
