@@ -6,6 +6,7 @@ import type { DB } from "../src/client";
 import { analysisContentHash } from "../src/analysis-target";
 import { claimProgressiveCfdBatch, type ProgressiveCfdLease } from "../src/progressive-cfd";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
+import { assertProgressiveCfdEvidenceJob } from "../src/progressive-cfd-evidence";
 import { progressiveMaterialDomainRecipe, progressiveUnsteadyRecipe } from "../src/progressive-cfd-numerical-recovery";
 import { requeueProgressiveCompletionRetries } from "../src/progressive-completion-retry";
 import { retryTerminalProgressiveNoEvidenceGaps } from "../src/progressive-cfd-recovery";
@@ -15,6 +16,7 @@ import type { ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remo
 import { progressiveReportedPointSources, validateProgressiveRemoteReport, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
 import { issueProgressiveRemoteDiagnosticReceipts } from "../src/progressive-remote-diagnostic-receipts";
 import type { ProgressiveRemoteEvidenceDelivery } from "../src/progressive-remote-evidence-receipts";
+import { readProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
 import * as reportProtocol from "../src/progressive-remote-report";
 import { installProgressiveReportArchiveReader } from "../src/progressive-report-reader";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
@@ -23,6 +25,7 @@ import { readTargetedDiagnosticState } from "../src/progressive-targeted-diagnos
 import { composeProgressiveCfdJob } from "../../../apps/sweeper/src/progressive-cfd-jobs";
 import { applyProgressiveRemoteProgress } from "../../../apps/sweeper/src/progressive-remote-progress";
 import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressive-remote-settlement";
+import { classifyRetainedProgressiveEvidence } from "../../../apps/sweeper/src/progressive-retained-classification";
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../../../apps/sweeper/src/build-request";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
@@ -333,13 +336,15 @@ function wakeArchive(slug: string) {
   const manifest = Buffer.from(JSON.stringify({ files }));
   const evidenceBase = "a0/evidence";
   const artifacts = [file("evidence_manifest.json", "manifest", manifest.toString()), ...files]
-    .map(entry => ({ kind: entry.role, role: entry.role, path: `${evidenceBase}/${entry.path}`,
+    .map(entry => ({ kind: entry.role, role: entry.role === "manifest" ? "evidence" : entry.role, path: `${evidenceBase}/${entry.path}`,
       mime_type: entry.role === "manifest" ? "application/json" : "text/plain",
       sha256: entry.sha256, byte_size: entry.byteSize }));
   return { manifest, evidenceBase, artifacts, log, initial, final };
 }
 
-async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainWakeArchive, hold: boolean) {
+async function exerciseFastWakeReport(db: DB, envelope: Envelope, archive: RetainWakeArchive,
+  scenario: "rejected" | "changed-log" | "accepted") {
+  const hold = scenario !== "rejected";
   const { solverId,promiseId,scope:{ executionId,units:[unit] } } = envelope;
   const result = progressiveRemoteEvidenceResult(envelope);
   result.mesh_recovery_version = 3;
@@ -381,7 +386,10 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
       fence:"terminal_result",ownership_basis:"recorded_execution_namespace" },
   };
   let refused: ProgressiveRemoteReport | undefined;
-  if (hold) {
+  if (scenario === "changed-log") {
+    // Both signed fields agree. Only the actual verified archive disagrees.
+    point.fast_wake_hold_guard!.log_sha256 = fixture.artifacts[1].sha256 = "b".repeat(64);
+  } else if (hold) {
     refused = structuredClone(report);
     for (const p of [...refused.result!.polars[0].points, ...refused.result!.polars[0].attempts!])
       delete p.fast_wake_hold_guard;
@@ -403,7 +411,8 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
       expect(() => validateProgressiveRemoteReport(altered, envelope)).toThrow(/FAST wake hold guard/);
     }
     for (const change of [{ iterations: 999 }, { first_order_fallback: true }, { rans_hold_certificate: null },
-      { cm: 0.01 }, { evidence_artifacts: fixture.artifacts.slice(0, -1) },
+      { cm: 0.01 }, { evidence_artifacts: fixture.artifacts.slice(1) },
+      { evidence_artifacts: fixture.artifacts.slice(0, -1) },
       { evidence_artifacts: [...fixture.artifacts, fixture.artifacts[1]] }]) {
       const altered = structuredClone(report);
       Object.assign(altered.result!.polars[0].points[0], change);
@@ -416,6 +425,8 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
     expect(() => assertFastWakePoint(envelope.request, { ...envelope.scope, stage: 3 }, point, 3)).toThrow(/FAST wake/);
   }
   await deliver(db,envelope,[report],refused);
+  await expect(assertProgressiveCfdEvidenceJob(db, executionId, executionId, undefined, "unsigned-local"))
+    .rejects.toThrow("requires the signed worker report");
   const [solver] = await db.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
   await db.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
     request_payload=${JSON.stringify({ solverId,executionContract:"progressive-cfd-v1" })}::jsonb WHERE id=${promiseId}::uuid`);
@@ -444,34 +455,71 @@ async function acceptFastWakeReport(db: DB, envelope: Envelope, archive: RetainW
       expect(replay.json().progressiveEvidenceReceipts).toEqual([receipt]);
     }
     expect(await settleProgressiveRemoteJob(db,executionId)).toMatchObject({ kind:"waiting", reason:"archives" });
-    await archive(db,{ ...delivery,resultAttemptId:receipt.resultAttemptId }, fixture);
+    const classify = () => classifyRetainedProgressiveEvidence(db,{ jobIds:[executionId] });
+    expect(await classify()).toBe(0);
+    const registration = archive(db,{ ...delivery,resultAttemptId:receipt.resultAttemptId }, fixture);
+    if (scenario === "changed-log") await expect(registration).rejects.toThrow("differs from the verified archive members");
+    else await registration;
+    const [bound] = await db.execute(sql`
+      SELECT upload.id, archive.id AS archive_id FROM sync_brokered_evidence_uploads upload
+      JOIN solver_evidence_archives archive ON archive.source_artifact_id=upload.canonical_artifact_id
+        AND archive.result_attempt_id=upload.canonical_result_attempt_id AND archive.state='current'
+      WHERE upload.canonical_result_attempt_id=${receipt.resultAttemptId}::uuid AND upload.state='bound'`);
+    const replay = readProgressiveEvidenceCustodyReceipt(db, structuredClone(delivery), String(bound.id));
+    if (scenario === "changed-log") await expect(replay).rejects.toThrow("differs from the verified archive members");
+    else {
+      expect(await replay).toMatchObject({
+        source:delivery, canonical:{ archiveId:bound.archive_id,resultAttemptId:receipt.resultAttemptId },
+        remote:{ manifestSha256:fixture.artifacts[0].sha256,manifestByteSize:fixture.manifest.byteLength },
+      });
+      await expect(readProgressiveEvidenceCustodyReceipt(db, delivery, randomUUID()))
+        .rejects.toThrow("requires a complete registered archive");
+    }
+    expect(await classify()).toBe(scenario === "accepted" ? 1 : 0);
+    expect(await db.execute(sql`
+      SELECT classification.state FROM result_classifications classification
+      WHERE classification.result_attempt_id=${receipt.resultAttemptId}::uuid AND classification.state='accepted'
+    `)).toEqual(scenario === "accepted" ? [{ state:"accepted" }] : []);
   });
+  if (scenario === "changed-log") {
+    await expect(settleProgressiveRemoteJob(db,executionId)).rejects.toThrow("differs from the verified archive members");
+    expect(await db.execute(sql`SELECT raw.id FROM result_attempts raw JOIN results cell
+      ON cell.current_result_attempt_id=raw.id WHERE raw.sim_job_id=${executionId}::uuid`)).toEqual([]);
+    return;
+  }
   const settled = await settleProgressiveRemoteJob(db,executionId);
   if (!hold) {
     expect(await db.execute(sql`SELECT raw.converged,raw.valid_for_polar,coalesce(classification.state='accepted',false) AS accepted,
-      attempt.outcome='complete' AS complete FROM progressive_cfd_attempts attempt
+      attempt.outcome='complete' AS complete,cell.current_result_attempt_id IS NOT DISTINCT FROM raw.id AS published
+      FROM progressive_cfd_attempts attempt
       JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=attempt.token
       JOIN result_attempts raw ON raw.id=evidence.result_attempt_id
+      JOIN results cell ON cell.id=raw.result_id
       LEFT JOIN result_classifications classification ON classification.result_attempt_id=raw.id
       WHERE attempt.token=${unit.token}::uuid`)).toEqual([{
-        converged:false,valid_for_polar:false,accepted:false,complete:false,
+        converged:false,valid_for_polar:false,accepted:false,complete:false,published:false,
       }]);
     return;
   }
   expect(settled, JSON.stringify(settled)).toMatchObject({ kind:"settled", counts:{ complete:1 } });
-  // Shadow only the attempted payload in this read. Retain the real accepted
+  // Shadow one payload or generation in this read. Retain the real accepted
   // classification, signed receipt, current archive and immutable claim. Even
   // changing a guard AND its reported log together cannot move archive custody.
-  const credit = async (change: ReturnType<typeof sql>) => (await db.execute(sql`
+  const credit = async (change: ReturnType<typeof sql>, drift = false) => (await db.execute(sql`
     WITH result_attempts AS MATERIALIZED (
       SELECT (jsonb_populate_record(r, jsonb_build_object('evidence_payload',${change}))).*
       FROM public.result_attempts r WHERE r.sim_job_id=${executionId}::uuid
+    ), sync_brokered_evidence_uploads AS MATERIALIZED (
+      SELECT (jsonb_populate_record(u, jsonb_build_object('generation',CASE WHEN ${drift}
+        THEN '9007199254740993124' ELSE u.generation END))).*
+      FROM public.sync_brokered_evidence_uploads u WHERE u.engine_job_id=${executionId}
     )
     SELECT ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id
       JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${unit.unitId}::uuid
   `))[0].credited;
   expect(await credit(sql`r.evidence_payload`)).toBe(true);
+  expect(await credit(sql`r.evidence_payload`, true)).toBe(false);
   expect(await credit(sql`r.evidence_payload-'fast_wake_hold_guard'`)).toBe(false);
   expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_wake_hold_guard,k_bound_iterations}','1')`)).toBe(false);
   expect(await credit(sql`jsonb_set(r.evidence_payload,'{rans_hold_certificate,start_iteration}','800')`)).toBe(false);
@@ -585,10 +633,14 @@ export async function verifyFastWakePilot(
       JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${lease.id}::uuid`))[0].credited;
     expect(await credited()).toBe(false);
     await rollback(db,"a rejected compact hold remains immutable evidence without credit",async tx => {
-      await acceptFastWakeReport(tx,next,archive,false);
+      await exerciseFastWakeReport(tx,next,archive,"rejected");
       expect(await credited(tx)).toBe(false);
     });
-    await acceptFastWakeReport(db,next,archive,true);
+    await rollback(db,"signed log metadata cannot replace the verified archive member",async tx => {
+      await exerciseFastWakeReport(tx,next,archive,"changed-log");
+      expect(await credited(tx)).toBe(false);
+    });
+    await exerciseFastWakeReport(db,next,archive,"accepted");
     expect(await credited()).toBe(true);
     await refreshFastPassTargets(db,scope.epochId);
     expect(await db.execute(sql`SELECT credited FROM progressive_fast_pass_targets WHERE work_id=${lease.workId}::uuid`))
