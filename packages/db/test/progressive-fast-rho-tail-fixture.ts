@@ -70,10 +70,28 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
       expect(review.recipe).toBe(`openfoam-fast-gas-selector-v${selector}`);
       const other = v2 ? api.activateFastGasSelectorPolicy : api.activateFastGasSelectorPolicyV2;
       await expect(other(db,one,digest)).rejects.toThrow("review changed");
+      // Both reviews are genuine and the units disjoint. Only the plan is
+      // shared, so the unit and digest keys cannot mask a lost plan fence.
+      const sibling = {...scope,unitIds:[scope.unitIds[1]]};
+      const alternative = await (v2 ? api.previewFastGasSelectorPolicy : api.previewFastGasSelectorPolicyV2)(db,sibling);
+      expect(alternative.reviewSha256).not.toBe(digest);
       expect(review.units[0].originalRecipeId).not.toBe(review.units[0].recipeId);
       expect(await activateFastGasSelectorPolicy(db,one,digest)).toMatchObject({activated:true,enabled:true});
       expect(await activateFastGasSelectorPolicy(db,one,digest)).toMatchObject({activated:false,enabled:true});
       await expect(activateFastGasSelectorPolicy(db,scope,both.reviewSha256)).rejects.toThrow("different review");
+      await expect(other(db,sibling,alternative.reviewSha256)).rejects.toThrow("different review");
+      await rollback(db,"disable cannot free a plan for the other selector",async tx=>{
+        await (v2 ? api.disableFastGasSelectorPolicyV2 : api.disableFastGasSelectorPolicy)(tx,one,digest);
+        await expect(other(tx,sibling,alternative.reviewSha256)).rejects.toThrow("different review");
+        expect(await activateFastGasSelectorPolicy(tx,one,digest)).toMatchObject({activated:false,enabled:false});
+        expect(await tx.execute(sql`INSERT INTO progressive_fast_gas_selector_policies
+          (review_sha256,generation_id,plan_revision_id,solver_id,review,expires_at)
+          VALUES (${alternative.reviewSha256},${scope.generationId}::uuid,${scope.planRevisionId}::uuid,
+            ${solverId}::uuid,${JSON.stringify(alternative.review)}::jsonb,${scope.expiresAt}::timestamptz)
+          ON CONFLICT (plan_revision_id) DO NOTHING RETURNING review_sha256`)).toEqual([]);
+        await expect(tx.transaction(async nested=>nested.execute(sql`UPDATE progressive_fast_gas_selector_policies
+          SET review=${JSON.stringify(alternative.review)}::jsonb WHERE review_sha256=${digest}`))).rejects.toThrow("immutable");
+      });
       expect(await wantsFastGasSelectorProbe(db,solverId,gateway)).toBe(false);
       await expect(other(db,one,digest)).rejects.toThrow("different review");
       const bothGateways = {...gateway,fastGasSelectorGatewayVersion:1,fastGasSelectorV2GatewayVersion:2};
@@ -83,7 +101,7 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
       expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(false);
       await pilotFixture.verifyDedicatedFastWindow(db,one,digest,v2 ? "gas-v2" : "gas",async next=>{
         expect(next.scope.recipeId).toBe(review.units[0].recipeId);
-        for (const scenario of ["rejected","changed-selection","accepted-stock","accepted",
+        for (const scenario of ["rejected","pressure-stop","changed-selection","accepted-stock","accepted",
           ...(v2 ? ["changed-stock","changed-gate","accepted-sonic"] as const : [])] as const) {
           await rollback(db,`selector ${scenario}`,async tx=>{
             await exerciseFastPilotReport(tx,next,archive,scenario);
@@ -168,6 +186,9 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     expect(await start()).toMatchObject({kind:"authorized"});
     await rollback(db,"rejected rho is retained without credit", async tx => {
       await exerciseFastPilotReport(tx,next,archive,"rejected");
+    });
+    await rollback(db,"clipped rho startup retains its archive without credit", async tx => {
+      await exerciseFastPilotReport(tx,next,archive,"pressure-stop");
     });
     await rollback(db,"signed rho log and archived member disagree", async tx => {
       await exerciseFastPilotReport(tx,next,archive,"changed-log");

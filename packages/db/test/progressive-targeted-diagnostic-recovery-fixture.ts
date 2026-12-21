@@ -325,8 +325,10 @@ async function claim(db: DB, envelope: Envelope, recoveryOnly = false, registere
 type RetainWakeArchive = (db: DB, delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string },
   fixture: { manifest: Buffer; evidenceBase: string }) => Promise<void>;
 
+const clippedLine = "pressureControl: p max 2.10123e+05\n";
+
 function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock" | "segmented",
-  trigger?: "none" | "enthalpy" | "stock_sonic") {
+  trigger?: "none" | "enthalpy" | "stock_sonic", clipped = false) {
   const file = (path: string, role: string, bytes: string) => ({
     path, role, byteSize: Buffer.byteLength(bytes), sha256: createHash("sha256").update(bytes).digest("hex"),
   });
@@ -334,10 +336,15 @@ function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock
     `openfoam/postProcessing/forceCoeffs1/${start}/coefficient.dat`, "force_coefficients",
     "# Time Cd Cd(f) Cd(r) Cl Cl(f) Cl(r) CmPitch CmRoll CmYaw Cs Cs(f) Cs(r)\n" +
     Array.from({ length: end - start }, (_, i) => `${start + i + 1} 0.03 0 0 0.4 0 0 0 0 0 0 0 0\n`).join(""));
-  const log = file(`openfoam/logs/${slug}/log.a0`, "log", "isolated marched SIMPLE log\n");
+  const log = file(`openfoam/logs/${slug}/log.a0`, "log", clipped
+    ? "Exec   : rhoSimpleFoam\npressureControl\npMax 202650\npMin 10132.5\nStarting time loop\n" +
+      [1,2,3].map(step=>"Time = "+step+"\n" +
+        "GAMG: Solving for p, Initial residual = 0.1, Final residual = 1e-5, No Iterations 4\n".repeat(2)).join("") +
+      clippedLine
+    : "isolated marched SIMPLE log\n");
   const initial = coefficients(0, end - 200);
   const final = coefficients(end - 200, end);
-  const files = [log, initial, final];
+  const files = clipped ? [log] : [log, initial, final];
   if (rho) files.push(file("openfoam/constant/numericalExecution.json", "dictionary",
     JSON.stringify({ [selected ? "fast_gas_selector" : "fast_rho_tail"]: { version: trigger ? 2 : 1, maximum_iterations: end } })));
   const selection = selected && file("openfoam/fast_gas_selector/selection.json","quality_evidence",
@@ -404,13 +411,14 @@ function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock
 }
 
 async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: RetainWakeArchive,
-  scenario: "rejected" | "changed-log" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted") {
+  scenario: "rejected" | "pressure-stop" | "changed-log" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted") {
   const mismatch = scenario.startsWith("changed-");
-  const hold = scenario !== "rejected";
+  const clipped = scenario === "pressure-stop";
+  const hold = !clipped && scenario !== "rejected";
   const { solverId,promiseId,scope:{ executionId,units:[unit] } } = envelope;
   const result = progressiveRemoteEvidenceResult(envelope);
   result.mesh_recovery_version = 3;
-  result.state = "completed";
+  result.state = clipped ? "failed" : "completed";
   const polar = result.polars[0];
   polar.reynolds = polar.speed*polar.chord/envelope.request.fluid!.kinematic_viscosity!;
   const point = polar.attempts![0];
@@ -418,7 +426,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   const v2 = gas===2;
   const rho = !!gas || envelope.request.solver?.fast_rho_tail_version === 1;
   const selected = scenario === "accepted-stock" ? "stock" : "segmented";
-  const trigger = selected==="stock" ? "none" : scenario==="accepted-sonic" || scenario==="changed-stock" ? "stock_sonic" : "enthalpy";
+  const trigger = selected==="stock" ? "none" : clipped || scenario==="accepted-sonic" || scenario==="changed-stock" ? "stock_sonic" : "enthalpy";
   const projectionDecision = v2 ? `/${selected}-subsonic-v2.json` : !gas ? "/rho-tail-subsonic-v1.json" : selected === "stock"
     ? "/stock-subsonic-v1.json" : "/fast_gas_selector/stock/pressure-initialization.json";
   const guard = gas ? "fast_gas_selector_hold_guard" : rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
@@ -428,7 +436,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     point.case_slug = "c0p05_u166";
     point.solver_budget = { version: 1, scope: "physical_case_v1", limit_seconds: 900, exhausted: false };
   }
-  const fixture = pilotArchive(point.case_slug!,rho,end,gas ? selected : undefined,v2 ? trigger : undefined);
+  const fixture = pilotArchive(point.case_slug!,rho,end,gas ? selected : undefined,v2 ? trigger : undefined,clipped);
   Object.assign(point,{ fidelity:"rans",method_key:"openfoam.rans",converged:hold,stalled:!hold,error:null,cm:0,frame_track:null,
     steady_history:null,quality_warnings:[],iterations:end, failure_disposition:hold ? "none" : "hard_solver",
     evidence_artifacts:fixture.artifacts });
@@ -453,15 +461,22 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     else if (gas) point.fast_gas_selector_hold_guard = {...counters,selected,selection_sha256:fixture.selection!.sha256};
     else if (rho) point.fast_rho_tail_hold_guard = counters;
     else point.fast_wake_hold_guard = counters;
+  } else if (clipped) {
+    // Same failure shape as the engine /result endpoint. There is a native
+    // archive but no force window, signed hold, or publishable polar point.
+    const lineHash = createHash("sha256").update(clippedLine).digest("hex");
+    Object.assign(point,{cl:null,cd:null,cm:null,iterations:null,rans_hold_certificate:null,
+      quality_warnings:[`FAST ${gas ? "gas selector" : "rho tail"} guard v${gas ?? 1} rejected: pressure_limited`],
+      error:`HardSolverError: pressure_limited at rhoSimpleFoam startup step 3, ${clippedLine.trim()} Pa, line_sha256=${lineHash}, exit=-15`});
   } else {
     point.rans_hold_certificate = null;
     point.quality_warnings = [gas ? "FAST gas selector refused" : rho ? "FAST rho tail guard v1 rejected: initialization_fallback"
       : "FAST wake hold guard v1 rejected: limited k=1 omega=0 pressure=0"];
   }
-  polar.points = [point];
+  polar.points = clipped ? [] : [point];
   const report: ProgressiveRemoteReport = {
     version:1,solverId,promiseId,executionId,assignmentSignature:envelope.contentSignature,sequence:1,
-    status:{ job_id:executionId,state:"completed",completed_cases:1,total_cases:1,engine:result.engine,
+    status:{ job_id:executionId,state:result.state,completed_cases:1,total_cases:1,engine:result.engine,
       solver_budget_progress:{ version:1,job_id:executionId,observed_at:new Date().toISOString(),
         cases:[{ chord:polar.chord,speed:polar.speed,aoa_deg:unit.alpha,
           solver_active_seconds:1,limit_seconds:unit.activeBudgetSeconds,solver_running:false }] } },
@@ -563,6 +578,12 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     expect(() => assertFastPilotPoint(envelope.request, { ...envelope.scope, stage: 3 }, point, 3)).toThrow(guardError);
   }
   await deliver(db,envelope,[report],refused);
+  if (clipped) {
+    // Archived failures cannot settle with a metadata-only receipt.
+    expect(await issueProgressiveRemoteDiagnosticReceipts(db,executionId)).toEqual([]);
+    expect(await db.execute(sql`SELECT active_seconds FROM progressive_cfd_attempts
+      WHERE token=${unit.token}::uuid`)).toEqual([{active_seconds:1}]);
+  }
   await expect(assertProgressiveCfdEvidenceJob(db, executionId, executionId, undefined, "unsigned-local"))
     .rejects.toThrow("requires the signed worker report");
   const [solver] = await db.execute(sql`SELECT instance_id FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
@@ -580,14 +601,15 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       headers:{ "x-xfoilfoam-solver-token":`isolated-targeted-diagnostic-recovery-${solverId}` },
       payload:{ promiseId,sourceInstanceId:solver.instance_id,fieldColorScales:[],results:[{
         aoaDeg:unit.alpha,engineJobId:executionId,engineCaseSlug:point.case_slug,remoteResultId:delivery.remoteResultId,
-        remoteResultAttemptId:delivery.remoteResultAttemptId,status:"done",source:"solved",stalled:!hold,unsteady:false,
+        remoteResultAttemptId:delivery.remoteResultAttemptId,status:clipped ? "failed" : "done",
+        source:clipped ? "queued" : "solved",stalled:!hold,unsteady:false,
         converged:hold,firstOrderFallback:false,fieldExtents:[],evidenceArtifacts:[],media:[],
         progressiveEvidence:delivery.progressiveEvidence,
       }] } });
     const response = await push();
     expect(response.statusCode,response.body).toBe(200);
     const [receipt] = response.json().progressiveEvidenceReceipts;
-    if (hold) {
+    if (hold || clipped) {
       const replay = await push();
       expect(replay.statusCode, replay.body).toBe(200);
       expect(replay.json().progressiveEvidenceReceipts).toEqual([receipt]);
@@ -627,6 +649,18 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   }
   const settled = await settleProgressiveRemoteJob(db,executionId);
   if (!hold) {
+    if (clipped) {
+      expect(await db.execute(sql`SELECT raw.cl,raw.cd,raw.cm,raw.error,
+        raw.evidence_payload->'quality_warnings' AS warnings,
+        raw.evidence_payload->>'failure_disposition' AS disposition,attempt.active_seconds,
+        ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
+        JOIN progressive_work work ON work.id=unit.work_id JOIN progressive_generations generation ON generation.id=work.generation_id
+        JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id
+        JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=attempt.token
+        JOIN result_attempts raw ON raw.id=evidence.result_attempt_id
+        WHERE attempt.token=${unit.token}::uuid`)).toEqual([{cl:null,cd:null,cm:null,error:point.error,
+          warnings:point.quality_warnings,disposition:"hard_solver",active_seconds:1,credited:false}]);
+    }
     expect(await db.execute(sql`SELECT raw.converged,raw.valid_for_polar,coalesce(classification.state='accepted',false) AS accepted,
       attempt.outcome='complete' AS complete,cell.current_result_attempt_id IS NOT DISTINCT FROM raw.id AS published
       FROM progressive_cfd_attempts attempt
