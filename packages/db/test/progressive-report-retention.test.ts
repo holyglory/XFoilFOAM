@@ -666,6 +666,8 @@ it("shares repeated large results losslessly across report history while preserv
   });
 }, 120_000);
 
+// Include the isolated PostgreSQL setup, trigger assertions and rollback
+// in the same outer budget as the adjacent backfill case.
 it("preserves JSONB integers, null versus absent, headers and immutable guards, including same-statement new payload visibility", async () => {
   await rolledBack(async (db) => {
     const input = await normalizedFixture(db);
@@ -844,7 +846,7 @@ it("preserves JSONB integers, null versus absent, headers and immutable guards, 
       WHERE jsonb_typeof(report->'result')='object' AND report#>>'{result,state}'='completed'`);
     expect(eligibility.n).toBe(2);
   });
-});
+}, 30_000);
 
 it("pins a bounded backfill cursor across SKIP LOCKED holes and resumes idempotently", async () => {
   // A second session cannot lock another session's TEMP table. Use one uniquely

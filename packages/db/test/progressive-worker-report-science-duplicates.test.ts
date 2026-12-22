@@ -941,6 +941,8 @@ it("does not start caller SQL when cancellation arrives before the queued restor
   } finally { stop.abort(); process.restore(); }
 });
 
+// Process startup and joining the reaped child share this test envelope.
+// invalidRestoreRequest still supplies the production read deadline.
 it("isolates a native delivery read and reaps its child when the archive pin is invalid", async () => {
   const { identity, expires } = invalidRestoreRequest();
   identity.archiveFormat = "shared-result-v1";
@@ -957,7 +959,7 @@ it("isolates a native delivery read and reaps its child when the archive pin is 
     expect(process.child?.connected).toBe(false);
     expect(execute).not.toHaveBeenCalled();
   } finally { stop.abort(); process.restore(); await Promise.allSettled([outcome]); }
-});
+}, 30_000);
 
 it.each(["statement", "lock"] as const)(
   "cancels a slow cold %s recheck, releases its transaction locks and restores caller/pool limits",
