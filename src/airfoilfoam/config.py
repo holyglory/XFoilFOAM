@@ -154,6 +154,9 @@ class Settings(BaseSettings):
         description="How to invoke OpenFOAM commands: 'docker' (run a container per command) or 'local' "
         "(run directly; used inside the OpenFOAM-based worker container).",
     )
+    enable_fast_finite_d: bool = Field(
+        default=False, description="Explicit opt-in on both the gateway and each serving OpenCFD 2606 worker.",
+    )
     openfoam_bashrc: str = Field(
         default="/usr/lib/openfoam/openfoam2606/etc/bashrc",
         description="Path to the OpenFOAM bashrc that must be sourced before running solvers.",

@@ -146,16 +146,28 @@ class RhoTailProjection:
 
 def check_compact_start(case, mesh, airfoil, resolved, outcome, fluid, solver, runner):
     """Rebuild the expected input from the stock wall resolution before potentialFoam."""
-    from .. import pipeline as p
-    from ..capabilities import FAST_RHO_COMPACT_MESHER
     from ..fast_rho_tail_admission import require_rho_tail_solver, rho_tail_stamp
-    from ..models import MeshParams
 
     require_rho_tail_solver(solver)
     spec = outcome.spec
     _require(solver.fast_rho_tail_version == 2 and spec.speed == 90 and airfoil.has_finite_trailing_edge
              and isinstance(runner, BudgetedRunner) and runner.limit(spec) == 900
              and runner.consumed(spec) == 0, "compact scope")
+    pin = checked_compact_grid(case, mesh, airfoil, resolved, outcome, fluid)
+    stamp = json.loads(_read(case / "constant/numericalExecution.json"))
+    _require(stamp.get("fast_rho_tail") == rho_tail_stamp(2) and "fast_gas_selector" not in stamp
+             and float(root_entry(_read(case / "system/controlDict").decode(), "endTime")) == 2300,
+             "compact controls")
+    return pin
+
+
+def checked_compact_grid(case, mesh, airfoil, resolved, outcome, fluid):
+    """Common direct, fresh compact grid proof. The caller owns solver and startup authorization."""
+    from .. import pipeline as p
+    from ..capabilities import FAST_RHO_COMPACT_MESHER
+    from ..models import MeshParams
+
+    spec = outcome.spec
     stock = MeshParams(n_surface=84, n_radial=52, n_wake=40, target_y_plus=40)
     expected = p.resolve_mesh_params(stock, spec, fluid).model_copy(update={"mesher": FAST_RHO_COMPACT_MESHER})
     _require(resolved == expected, "compact wall resolution")
@@ -173,10 +185,6 @@ def check_compact_start(case, mesh, airfoil, resolved, outcome, fluid, solver, r
              and manifest["qaVerdict"]["failedChecks"] == 0
              and _read(case / "mesh-evidence/system/blockMeshDict") ==
              mesher.build_dict(airfoil, expected, spec.chord).encode(), "compact mesh")
-    stamp = json.loads(_read(case / "constant/numericalExecution.json"))
-    _require(stamp.get("fast_rho_tail") == rho_tail_stamp(2) and "fast_gas_selector" not in stamp
-             and float(root_entry(_read(case / "system/controlDict").decode(), "endTime")) == 2300,
-             "compact controls")
     return grid["manifest_sha256"]
 
 

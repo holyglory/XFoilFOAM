@@ -137,7 +137,8 @@ def complete_rans_hold(directory, result, runner, parameters, spec, n_proc, time
     control = control_path.read_text()
     solution = solution_path.read_text()
     maximum = float(root_entry(control, "endTime"))
-    if (parameters.fast_rho_tail_version is not None or getattr(parameters, "fast_gas_selector_version", None) is not None) and (
+    if (parameters.fast_rho_tail_version is not None or getattr(parameters, "fast_gas_selector_version", None) is not None
+            or getattr(parameters, "fast_finite_d_version", None) is not None) and (
             maximum != 2300 or parameters.n_iterations != maximum):
         raise InfrastructureError("FAST rho tail hold lost its original iteration ceiling")
     if not math.isfinite(maximum) or not maximum.is_integer() or maximum < current:
@@ -171,6 +172,9 @@ def complete_rans_hold(directory, result, runner, parameters, spec, n_proc, time
             (directory / f"log.ransHold.{evidence.name}").write_text(continued.stdout)
             history += f"\n{HOLD_MARKER} {json.dumps(request, allow_nan=False)}\n" + continued.stdout
             result = replace(continued, stdout=history)
+            if getattr(parameters, "fast_finite_d_version", None) is not None:
+                (directory / "log.a0").write_text(history)
+                runner.check_stopped_command(directory, continued)
             check_material_domain(directory, continued)
             if cancel_check:
                 cancel_check()

@@ -19,6 +19,12 @@ class CompressibleCaseBuilder(CaseBuilder):
                  solver_family: Literal["rhoSimpleFoam", "rhoPimpleFoam", "rhoCentralFoam"],
                  turbulent_prandtl: float, time_window: CompressibleTimeWindow | None = None, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.solver.fast_finite_d_version is not None:
+            from ..fast_finite_d_admission import require_finite_d_solver
+            require_finite_d_solver(self.solver)
+            if (solver_family != "rhoSimpleFoam" or turbulent_prandtl != 0.85 or time_window is not None
+                    or self.spec.speed != 166 or self.spec.aoa_deg != 0):
+                raise ValueError("FAST finite D requires its reviewed steady generator")
         if self.solver.fast_gas_selector_version is not None:
             from ..fast_gas_selector_admission import require_gas_selector_solver
             require_gas_selector_solver(self.solver)
@@ -128,6 +134,9 @@ class CompressibleCaseBuilder(CaseBuilder):
         if self.solver.fast_rho_tail_version is not None:
             from ..fast_rho_tail_admission import rho_tail_stamp
             pilot = {"fast_rho_tail": rho_tail_stamp(self.solver.fast_rho_tail_version)}
+        if self.solver.fast_finite_d_version is not None:
+            from ..fast_finite_d_admission import finite_d_stamp
+            pilot = {"fast_finite_d": finite_d_stamp()}
         self._p("constant", "numericalExecution.json").write_text(json.dumps({
             **pilot,
             "version": 1, "solver_family": self.solver_family,
@@ -263,7 +272,14 @@ class CompressibleCaseBuilder(CaseBuilder):
                 solution["solvers"]["rhoFinal"] = {"solver": "diagonal"}
                 solution["PIMPLE"] = {"momentumPredictor": "yes", "nOuterCorrectors": 3, "nCorrectors": 2,
                                       "nNonOrthogonalCorrectors": 1, "transonic": "yes"}
-            solution["relaxationFactors"] = {"fields": {"p": 0.3, "rho": 0.01}, "equations": {"U": 0.3 if self.solver_family == "rhoSimpleFoam" else 0.7, energy_field: self.solver.compressible_energy_relaxation, **{name: 0.5 for name in turb.solver_vars}}}
+            velocity = 0.3 if self.solver_family == "rhoSimpleFoam" else 0.7
+            if self.solver.fast_finite_d_version is not None:
+                velocity = 0.45
+            solution["relaxationFactors"] = {
+                "fields": {"p": 0.3, "rho": 0.01},
+                "equations": {"U": velocity, energy_field: self.solver.compressible_energy_relaxation,
+                              **{name: 0.5 for name in turb.solver_vars}},
+            }
         write_foam_dict(self._p("system", "fvSolution"), "dictionary", "fvSolution", solution)
 
     def _write_zero(self, turb) -> None:
