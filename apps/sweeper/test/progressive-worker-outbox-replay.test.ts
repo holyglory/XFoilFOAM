@@ -1327,8 +1327,12 @@ it.each(["stopped", "active", "different-archive", "generic-error"] as const)(
               identity.signal.addEventListener("abort", () => reject(new Error("fixture transport aborted")), { once: true });
             });
           });
-          installProgressiveReportArchiveReader({ read }, { timeoutMs: 100 });
-          const fetcher = vi.fn<typeof fetch>(async () => { throw new Error("Archived progressive full report read timed out"); });
+          // Only the three deliberately stalled readers need a forced deadline.
+          // In the lookalike case the normal read (including both owner queries)
+          // must finish so the transport itself supplies the identically worded error.
+          installProgressiveReportArchiveReader({ read }, kind === "generic-error" ? {} : { timeoutMs: 100 });
+          const transportError = new Error("Archived progressive full report read timed out");
+          const fetcher = vi.fn<typeof fetch>(async () => { throw transportError; });
           try {
             let previousError = "";
             for (let attempt = 0; attempt < 2; attempt++) {
@@ -1337,7 +1341,12 @@ it.each(["stopped", "active", "different-archive", "generic-error"] as const)(
               if (attempt === 1 && kind === "different-archive")
                 await db.execute(sql`UPDATE progressive_worker_delivery_failures SET last_error=${previousError + " different identity"}
                   WHERE sim_job_id=${input.executionId}::uuid AND result_attempt_id=${point.resultAttemptId}::uuid`);
-              await expect(deliverNextProgressiveWorkerEvidence(db, fetcher)).rejects.toThrow("timed out");
+              const delivery = deliverNextProgressiveWorkerEvidence(db, fetcher);
+              await expect(delivery).rejects.toThrow("timed out");
+              if (kind === "generic-error") {
+                await expect(delivery).rejects.toBe(transportError);
+                expect(fetcher).toHaveBeenCalledTimes(attempt + 1);
+              }
               const [failure] = await db.execute(sql`SELECT state,last_error,last_http_status,
                 extract(epoch FROM retry_after-clock_timestamp())::float AS delay
                 FROM progressive_worker_delivery_failures WHERE sim_job_id=${input.executionId}::uuid
@@ -1345,7 +1354,9 @@ it.each(["stopped", "active", "different-archive", "generic-error"] as const)(
               expect(failure.state).toBe("retry");
               expect(failure.last_http_status).toBeNull();
               previousError = String(failure.last_error);
-              if (kind !== "generic-error") {
+              if (kind === "generic-error") {
+                expect(previousError).toBe(transportError.message);
+              } else {
                 expect(previousError).toMatch(/\[bundle=[a-f0-9-]+; archive=[a-f0-9]{64}; format=jsonl; storedBytes=23; memberBytes=\d+\]$/);
                 expect(fetcher).not.toHaveBeenCalled();
               }

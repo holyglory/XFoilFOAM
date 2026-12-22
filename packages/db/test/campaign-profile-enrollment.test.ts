@@ -207,6 +207,8 @@ import {
   progressiveArchiveMembers,
   archivedMomentumDictionary,
 } from "./progressive-archive-data";
+import { resolveEngineRuntimeBuild } from "../../../apps/api/src/engine-provenance";
+import { steadySchemeStatusSql } from "../src/steady-scheme";
 import { solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "../src/schema";
 import { recordProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
 import { progressiveRemotePointProjection } from "../src/progressive-remote-point-projection";
@@ -17330,6 +17332,16 @@ describe("progressive CFD evidence accounting", () => {
               failure_disposition: _failure,
               ...point
             } = basePoint;
+            // The final dictionary is part of the signed archive inventory. A
+            // converged report or a force history alone cannot prove its order.
+            const steadyArchive = scientificState === "accepted" ? {
+              evidenceBase: point.case_slug,
+              manifest: Buffer.from(JSON.stringify({ files: [
+                ...parseEvidenceManifest(progressiveArchiveManifestBytes).bundled,
+                archivedMomentumDictionary(bound.envelope.request.solver!),
+              ] })),
+            } : undefined;
+            const manifestBytes = steadyArchive?.manifest ?? progressiveArchiveManifestBytes;
             const physical = fixture.execution.snapshot;
             expect(physical.flowState.speedMps).toBe(sample.speed);
             expect(physical.referenceGeometry.referenceLengthM).toBe(
@@ -17354,6 +17366,7 @@ describe("progressive CFD evidence accounting", () => {
                       : null,
                   attempts: fixture.leases.map((selected) => ({
                     ...point,
+                    ...(steadyArchive && { method_key: "openfoam.rans", fidelity: "rans" }),
                     aoa_deg: selected.alpha,
                     converged: scientificState === "accepted",
                     error: null,
@@ -17367,9 +17380,8 @@ describe("progressive CFD evidence accounting", () => {
                               kind: "manifest",
                               path: "evidence_manifest.json",
                               mime_type: "application/json",
-                              sha256: progressiveArchiveManifestSha256,
-                              byte_size:
-                                progressiveArchiveManifestBytes.byteLength,
+                              sha256: createHash("sha256").update(manifestBytes).digest("hex"),
+                              byte_size: manifestBytes.byteLength,
                             },
                           ],
                   })),
@@ -17472,9 +17484,14 @@ describe("progressive CFD evidence accounting", () => {
                 cl_cd=${projection.clCd}, converged=${projection.converged}
               WHERE id=${cell.id}::uuid
             `);
+              const runtime = await resolveEngineRuntimeBuild(db, projection.engine);
+              if (!runtime) throw new Error("Missing signed storage recovery runtime");
+              expect(runtime.solverImplementationId).toBe(job.solverImplementationId);
               const [attempt] = await db
                 .insert(resultAttempts)
                 .values({
+                  solverImplementationId: runtime.solverImplementationId,
+                  solverRuntimeBuildId: runtime.solverRuntimeBuildId,
                   resultId: String(cell.id),
                   airfoilId: String(job.airfoilId),
                   bcId: String(cell.bc_id),
@@ -17818,7 +17835,15 @@ describe("progressive CFD evidence accounting", () => {
                 )[0].remote_result_attempt_id as string,
                 resultAttemptId: attempt.id,
               };
-              await retainStorageRecoveryArchive(db, delivery);
+              if (steadyArchive) {
+                expect(await db.execute(sql`SELECT ${steadySchemeStatusSql(attempt.id)} AS status`))
+                  .toEqual([{ status: "unverified" }]);
+              }
+              await retainStorageRecoveryArchive(db, delivery, steadyArchive);
+              if (steadyArchive) {
+                expect(await db.execute(sql`SELECT ${steadySchemeStatusSql(attempt.id)} AS status`))
+                  .toEqual([{ status: "matched" }]);
+              }
             }
             if (
               scientificState === "wrong-reynolds" ||
