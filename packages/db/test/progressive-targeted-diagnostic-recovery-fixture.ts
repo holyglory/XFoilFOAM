@@ -459,7 +459,8 @@ function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullab
 }
 
 async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: RetainWakeArchive,
-  scenario: "rejected" | "wrong-order" | "pressure-stop" | "changed-log" | "changed-mesh" | "changed-final" | "changed-startup" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted" | "accepted-history") {
+  scenario: "rejected" | "wrong-order" | "pressure-stop" | "changed-log" | "changed-mesh" | "changed-final" | "changed-startup" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted" | "accepted-history",
+  options: { afterArchive?: (connection: DB, delivery: ProgressiveRemoteEvidenceDelivery & {resultAttemptId:string}) => Promise<void> } = {}) {
   const mismatch = scenario.startsWith("changed-");
   const clipped = scenario === "pressure-stop";
   const hold = !clipped && scenario !== "rejected";
@@ -737,6 +738,10 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       await expect(readProgressiveEvidenceCustodyReceipt(db, delivery, randomUUID()))
         .rejects.toThrow("requires a complete registered archive");
     }
+    if (options.afterArchive) {
+      await options.afterArchive(db,{...delivery,resultAttemptId:receipt.resultAttemptId});
+      return;
+    }
     expect(await classify()).toBe(hold && !mismatch ? 1 : 0);
     expect(await db.execute(sql`
       SELECT classification.state FROM result_classifications classification
@@ -749,6 +754,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
         ]);
     }
   });
+  if (options.afterArchive) return;
   if (mismatch) {
     await expect(settleProgressiveRemoteJob(db,executionId)).rejects.toThrow("differs from the verified archive members");
     expect(await db.execute(sql`SELECT raw.id FROM result_attempts raw JOIN results cell
@@ -1785,6 +1791,19 @@ export async function verifyPaidHistoryWakePilot(root: DB, initial: Envelope, ar
     await rollback(db,"no charged fourth attempt after never-start",async tx=>{
       await cancelNeverStarted(tx,next);
       expect(await state(tx)).toMatchObject({state:"gap",attempts:3,active_seconds:14,credited:false});
+      await held(tx);
+    });
+    const { verifyPaidFastClassificationRace,verifyFailedPaidFastEvidenceRecheck } = await import("./paid-fast-classification-fixture");
+    await rollback(db,"settlement waits for classification instead of spending a paid success as a gap",async tx=>{
+      await exerciseFastPilotReport(tx,next,archive,"accepted",{afterArchive:verifyPaidFastClassificationRace});
+      expect(await state(tx)).toMatchObject({state:"complete",attempts:3,credited:true});
+      await held(tx);
+    });
+    await rollback(db,"exact historical paid failure is rechecked without a new start",async tx=>{
+      await (await import("../src/campaigns")).pauseCampaign(tx,campaign.campaignId);
+      await disableFastWakePolicy(tx,scope,reviewSha256);
+      await exerciseFastPilotReport(tx,next,archive,"accepted",{afterArchive:verifyFailedPaidFastEvidenceRecheck});
+      expect(await state(tx)).toMatchObject({state:"complete",attempts:3,active_seconds:15,credited:true});
       await held(tx);
     });
     await exerciseFastPilotReport(db,next,archive,"accepted");

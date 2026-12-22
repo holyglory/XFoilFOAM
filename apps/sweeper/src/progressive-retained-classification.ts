@@ -118,7 +118,7 @@ export async function classifyRetainedProgressiveEvidence(
           JOIN results cell ON cell.id = attempt.result_id
             AND cell.airfoil_id = attempt.airfoil_id AND cell.aoa_deg = attempt.aoa_deg
             AND cell.simulation_preset_revision_id = attempt.simulation_preset_revision_id
-          WHERE evidence.result_attempt_id = attempt.id AND work.stage = 3
+          WHERE evidence.result_attempt_id = attempt.id AND work.stage IN (2, 3)
             AND NOT generation.benchmark_only AND work.state IN ('pending', 'gap')
             AND unit.state IN ('pending', 'gap') AND unit.lease_token IS NULL
             AND unit.lease_owner IS NULL AND unit.lease_until IS NULL

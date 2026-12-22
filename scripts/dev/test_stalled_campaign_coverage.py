@@ -1709,7 +1709,8 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
             "worker-custody": (["pg16", "locks"], [
                 ("native-report-prefix", "native-prefix-postgres"),
                 ("legacy-worker-custody-contention", "isolated-worker"),
-                ("legacy-custody", "isolated-custody")]),
+                ("legacy-custody", "isolated-custody"),
+                ("pilot-native", "handoff")]),
             "relation-retention": (["pg16", "jsonb"], [
                 ("legacy-report-storage", "empty-schema"),
                 ("closed-job-custody", "closed-job-api"),
@@ -1758,6 +1759,11 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                     "id": case, "args": [] if graph_name == "progressive-report-archive" else [case],
                     "postgres": template}
         if graph_name == "progressive-report-archive":
+            expected_cases["pilot-client", "client"] = {
+                "id": "client", "args": ["@aerodb/engine-client", "test/local-time-step.test.ts",
+                                          "test/solver-budget.test.ts", "test/progressive-execution.test.ts"]}
+            expected_cases["pilot-client", "routing"] = {
+                "id": "routing", "args": ["@aerodb/sweeper", "test/progressive-remote-admission.test.ts"]}
             expected_cases["closed-job-custody", "closed-job-api"]["args"] = ["api"]
             expected_cases["closed-job-custody", "closed-job-native"] = {
                 "id": "closed-job-native", "args": ["native"]}

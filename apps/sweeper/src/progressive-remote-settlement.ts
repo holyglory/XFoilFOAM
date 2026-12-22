@@ -4,7 +4,7 @@ import {
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { requestRetainedProgressiveClassification } from "./progressive-retained-classification";
+import { classifyRetainedProgressiveEvidence, requestRetainedProgressiveClassification } from "./progressive-retained-classification";
 import {
   preparePublicationHistories,
   publicationHistoryJoin,
@@ -33,6 +33,7 @@ import {
   ProgressiveCfdEvidenceScopeClosed,
   recordProgressiveCfdMaterialDomainRecoveryPlans,
   requestedOrderEligibleSql,
+  steadySchemeStatusSql,
 } from "@aerodb/db";
 import { EngineClient, type JobResult } from "@aerodb/engine-client";
 import {
@@ -829,14 +830,19 @@ export async function settleProgressiveRemoteJob(db: DB, executionId: string) {
     // republish or retry a changed pin.
     return withPreparedProgressiveRemoteRetention(db, executionId, reader, settle, undefined, undefined, error);
   });
-  // Settlement can release a valid attempt into a pointer-less gap before a
-  // late classification. Wake the job verifier only after all ownership locks
-  // and archive preparation contexts have been released; never await it here.
-  if (result.kind === "settled") await requestRetainedProgressiveClassification(db, executionId);
+  // Keep the independent wake for older ingested gaps and for an archive
+  // arriving after the pre-publication classification read. Notify only
+  // after ownership locks and archive preparation contexts have unwound.
+  if (result.kind === "settled" || (result.kind === "waiting" && result.reason === "classification"))
+    await requestRetainedProgressiveClassification(db, executionId);
   return result;
 }
 
 async function publishForSettlement(db: DB, executionId: string) {
+  // Classification has its own archived-proof gate. In particular a closed
+  // pilot window can prevent normal publication without invalidating the
+  // already delivered point. Finish this bounded job's science first.
+  await classifyRetainedProgressiveEvidence(db, { jobIds: [executionId] });
   try {
     await publishAcceptedProgressiveAttempts(db, executionId);
   } catch (error) {
@@ -1031,6 +1037,19 @@ async function settleWithCurrentOwnership(db:DB, executionId:string, prepared?:P
       )
       .map((source) => source.resultAttemptId);
     if (finalAttemptIds.length) {
+      const [unclassified] = await connection.execute(sql`
+        SELECT raw.id FROM result_attempts raw
+        LEFT JOIN result_classifications classification ON classification.result_attempt_id = raw.id
+        WHERE raw.id IN (${sql.join(finalAttemptIds.map(id => sql`${id}::uuid`), sql`, `)})
+          AND raw.status = 'done' AND raw.valid_for_polar AND (
+            classification.id IS NULL OR (classification.state='rejected'
+              AND 'rans-unverified-momentum-scheme'=ANY(classification.reasons)
+              AND ${steadySchemeStatusSql(sql`raw.id`)}='unverified'))
+        LIMIT 1
+      `);
+      // Absence of a verdict is not a failed calculation. Retain the original
+      // claim until the independent verifier has a decisive classification.
+      if (unclassified) return { kind: "waiting" as const, reason: "classification" as const };
       // Read the selected point/classification/custody together without taking
       // canonical row locks outside the cache scope. This decision retires only
       // the historical job; later cache/review changes still own canonical truth.
