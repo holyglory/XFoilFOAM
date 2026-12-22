@@ -19,10 +19,11 @@ root = Path(sys.argv[1])
 action = sys.argv[2]
 fault = sys.argv[3] if len(sys.argv) > 3 else ""
 if action == "preview" and fault != "current":
-    # Only this disposable subprocess imports the original HUB reader.
-    sys.path.insert(0, str(root / ("drift" if fault == "reader-drift" else "legacy")))
+    # Only this disposable subprocess imports a historical HUB reader.
+    reader = {"reader-drift": "drift", "852182f7": "mapped"}.get(fault, "legacy")
+    sys.path.insert(0, str(root / reader))
     from airfoilfoam import retention
-    assert not hasattr(retention, "_full_strip_manifest_members")
+    assert hasattr(retention, "_full_strip_manifest_members") == (reader == "mapped")
 sys.path.insert(0, str(ROOT / "tests"))
 from test_evidence_migration import _FakeClient, _FakeBlob, _StoredObject
 from airfoilfoam.config import Settings
@@ -38,14 +39,19 @@ sha = lambda raw: hashlib.sha256(raw).hexdigest()
 
 
 def prepare():
-    revision = "fa203eb3f6c4458c27a94c9965a0539ff2c026af"
-    legacy = root / "legacy" / "airfoilfoam"
-    legacy.mkdir(parents=True)
-    for name in ("__init__", "config", "evidence_runtime", "evidence_store", "retention", "evidence_migration"):
-        path = f"src/airfoilfoam/{name}.py"
-        (legacy / f"{name}.py").write_bytes(subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT))
+    # Both reviewed sets include config.py. A new gateway feature flag in the
+    # checkout must not silently change which reader proves the second restore.
+    for folder, revision in (
+        ("legacy", "fa203eb3f6c4458c27a94c9965a0539ff2c026af"),
+        ("mapped", "852182f7dda02c6a60677a247bae70cf181ff727"),
+    ):
+        package = root / folder / "airfoilfoam"
+        package.mkdir(parents=True)
+        for name in ("__init__", "config", "evidence_runtime", "evidence_store", "retention", "evidence_migration"):
+            path = f"src/airfoilfoam/{name}.py"
+            (package / f"{name}.py").write_bytes(subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT))
     # A still-importable but unreviewed archive reader must fail before I/O.
-    drift = shutil.copytree(legacy, root / "drift" / "airfoilfoam") / "evidence_store.py"
+    drift = shutil.copytree(root / "legacy" / "airfoilfoam", root / "drift" / "airfoilfoam") / "evidence_store.py"
     drift.write_bytes(drift.read_bytes().replace(b"if fresh_download:", b"if fresh_download is True:", 1))
     job.mkdir(parents=True)
     (job / ".execute.lock").write_bytes(b"")

@@ -209,12 +209,14 @@ it("previews exact HUB archived time duplicates read-only through migrated PG an
     expect((second.native as typeof native).inventorySha256).toBe(native.inventorySha256);
     expect(second.scopeSha256).toBe(first.scopeSha256);
     expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("8");
-    const current=await preview("current");
-    expect(current.scopeSha256).toBe(first.scopeSha256);
-    expect(current.native).toEqual(first.native);
+    const mapped=await preview("852182f7");
+    expect(mapped.scopeSha256).toBe(first.scopeSha256);
+    expect(mapped.native).toEqual(first.native);
     expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("8");
     expect(await inventory()).toEqual(original);
-    for (const [fault,reason] of [["reader-drift","worker-reader-drift"],["mapper-drift","manifest-mapper-drift"]] as const) {
+    // The local R105 config includes finite D. It is not a reviewed HUB reader.
+    for (const [fault,reason] of [["current","worker-reader-drift"],["reader-drift","worker-reader-drift"],
+      ["mapper-drift","manifest-mapper-drift"]] as const) {
       await expect(preview(fault)).rejects.toThrow("native/"+reason);
       expect(await readFile(join(volume,"last-download-count"),"utf8")).toBe("0");
     }
