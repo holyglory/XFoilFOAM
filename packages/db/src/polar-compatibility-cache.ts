@@ -12,6 +12,7 @@ import {
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 
+import { requestedOrderEligibleSql } from "./steady-scheme";
 import type { DB } from "./client";
 import { progressiveBenchmarkAttemptSql } from "./progressive-recipe-policy";
 import { activeReviewVerdicts } from "./review-verdicts";
@@ -637,6 +638,7 @@ export async function refreshPolarCompatibilityCache(
       .select({
         resultId: results.id,
         resultAttemptId: resultAttempts.id,
+        requestedOrderEligible: requestedOrderEligibleSql(resultAttempts.id),
         meshRecoveryVersion: sql<unknown>`${resultAttempts.evidencePayload}->'mesh_recovery_version'`,
         simulationPresetRevisionId: results.simulationPresetRevisionId,
         // Compatibility caches are public evidence read models. Every
@@ -736,7 +738,7 @@ export async function refreshPolarCompatibilityCache(
     );
     const rows: CompatibilityEvidenceRow[] = [];
     for (const row of rawRows) {
-      if (!row.simulationPresetRevisionId) continue;
+      if (!row.simulationPresetRevisionId || !row.requestedOrderEligible) continue;
       const review = verdicts.get(row.resultId);
       if (review?.verdict === "exclude") continue;
       const gated = compatibilityClassificationWithQualityGate({

@@ -386,6 +386,8 @@ export interface PolarEvidencePoint {
   finalResidual?: number | null;
   iterations?: number | null;
   firstOrderFallback?: boolean | null;
+  /** Exclusion attached to this exact execution by its archived dictionary. */
+  steadySchemeExclusion?: string;
   validForPolar?: boolean | null;
   sourceGeometryCompatible?: boolean;
   /** SQL projects this from immutable evidence_artifacts without returning
@@ -559,6 +561,10 @@ export function baseRejectionReasons(p: PolarEvidencePoint): string[] {
   const reasons: string[] = [];
   if (p.sourceGeometryCompatible === false)
     reasons.push("unverified-source-geometry");
+  if (isSteadyRansEvidence(p)) {
+    if (p.steadySchemeExclusion) reasons.push(p.steadySchemeExclusion);
+    else if (p.firstOrderFallback) reasons.push("rans-declared-first-order-fallback");
+  }
   if (
     isSteadyRansEvidence(p) &&
     (p.ambiguousRansForceGeneration === true ||

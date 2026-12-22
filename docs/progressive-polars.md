@@ -2305,6 +2305,34 @@ archive from being selected. Future retry and claim deadlines use the same
 eligibility checks. This keeps an expanding completed-results catalog from
 dominating every archive-transfer pass without changing evidence acceptance.
 
+### Effective steady momentum order
+
+For a pressure-based steady SIMPLE run the immutable execution request
+(`sim_jobs.request_payload.engineRequest.solver`) names the requested family
+and momentum scheme. A later angle can inherit a dictionary from an earlier
+cold fallback even when its own fallback flag is false. Compare the exact
+attempt’s current verified GCS archive member `openfoam/system/fvSchemes` to
+the witnessed full dictionary length and SHA-256 for that family. The
+`rhoSimpleFoam` witnesses include the energy terms. Neither an initializer
+dictionary nor a different angle, setup revision or selected result can
+substitute. New dictionary variants require independent byte verification.
+
+A deliberate upwind request may match. A declared first-order fallback,
+a different effective scheme or an unverified dictionary cannot supply
+requested-order credit, canonical selection, a donor or a fit observation
+or history. Preserve the raw attempt and its provenance. Retain the excluded
+member in a refit with a reason, null coefficients and no contribution.
+Existing models that used it cannot be replayed as current evidence.
+The decision follows the attempt, so a later valid solve of the same
+angle remains eligible.
+
+Migration 0279 invalidates affected FAST projections when the exact
+dictionary link changes. It performs no historical repair. Before relying
+on previously computed FAST totals, review existing credits against the
+updated witness, resolve missing member links from authenticated archives
+and refresh affected projections. A matching hash on an unlinked artifact
+alone does not prove which dictionary was executed.
+
 ### Source-preserving precise execution
 
 The source-preserving adapter uses OpenCFD 2606 numerical revision 2 and the

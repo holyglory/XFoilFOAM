@@ -1,5 +1,6 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { sql } from "drizzle-orm";
+import { requestedOrderEligibleSql } from "./steady-scheme";
 import {
   FAST_WALL_SPACING_POLICY,
   PRECISE_SOLVER_SELECTION_POLICY,
@@ -405,7 +406,7 @@ async function readUnsupportedFastCells(db: DB, generationIds: string[]) {
           JOIN result_classifications classification
             ON classification.result_attempt_id=raw.id AND classification.state='accepted'
           WHERE attempt.unit_id=source_unit.id AND raw.status='done'
-            AND raw.source='solved' AND raw.valid_for_polar
+            AND raw.source='solved' AND raw.valid_for_polar AND ${requestedOrderEligibleSql(sql`raw.id`)}
             AND coalesce((SELECT review.verdict FROM result_review_verdicts review
               WHERE review.result_id=raw.result_id AND review."revokedAt" IS NULL
               ORDER BY review."createdAt" DESC,review.id DESC LIMIT 1),'waive')
@@ -428,6 +429,7 @@ async function readUnsupportedFastCells(db: DB, generationIds: string[]) {
             ON source_generation_proof.id=source_work_proof.generation_id
           WHERE reuse.successor_unit_id=source_unit.id
             AND reuse.source_generation_id=source_generation_proof.id
+            AND ${requestedOrderEligibleSql(sql`reuse.source_result_attempt_id`)}
         )
         AND NOT EXISTS (
           SELECT 1
@@ -448,7 +450,7 @@ async function readUnsupportedFastCells(db: DB, generationIds: string[]) {
             AND informative_job."ingestedAt" IS NOT NULL
             AND (informative_job.ingest_lease_expires_at IS NULL
               OR informative_job.ingest_lease_expires_at <= clock_timestamp())
-            AND informative_raw.status IN ('done','failed')
+            AND informative_raw.status IN ('done','failed') AND ${requestedOrderEligibleSql(sql`informative_raw.id`)}
             AND informative_raw.evidence_payload IS NOT NULL
             AND jsonb_typeof(informative_raw.evidence_payload)='object'
             AND informative_raw.cl IS NOT NULL
@@ -791,7 +793,7 @@ async function reusePreviousCfdEvidenceProofs(
       ON evidence.attempt_token=source_attempt.token
       AND evidence.result_attempt_id=reuse.source_result_attempt_id
       AND evidence.evidence_signature=reuse.source_evidence_signature
-    JOIN result_attempts raw ON raw.id=evidence.result_attempt_id
+    JOIN result_attempts raw ON raw.id=evidence.result_attempt_id AND ${requestedOrderEligibleSql(sql`raw.id`)}
     JOIN progressive_generations source_generation
       ON source_generation.id=reuse.source_generation_id
       AND source_generation.campaign_id=successor_generation.campaign_id

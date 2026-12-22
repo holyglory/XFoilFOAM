@@ -1,5 +1,6 @@
 import { NON_PHYSICAL_COEFFICIENT_LIMIT } from "@aerodb/core/polar-fit";
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { requestedOrderEligibleSql } from "./steady-scheme";
 import { archivedAttemptApplicationSha256Sql } from "./attempt-receipt-source";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
 import { PROGRESSIVE_BENCHMARK_PUBLICATION } from "./progressive-recipe-policy";
@@ -143,6 +144,7 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
       AND (progressive_preserves_source_geometry(jsonb_build_object('mesh_recovery_version',meta.mesh_recovery_version))
         OR NOT polar_geometry_requires_preservation(fr_target.physical->'geometry'))
       AND ${unambiguousForces()}
+      AND ${requestedOrderEligibleSql(sql`fr_raw.id`)}
       AND ${currentArchive()}
       AND (fr_raw.evidence_archive_id IS NULL OR
         ${archivedAttemptApplicationSha256Sql(sql`fr_raw`)}=fr_ev.evidence_signature)

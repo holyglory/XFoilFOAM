@@ -4,6 +4,7 @@ import {
 } from "@aerodb/core";
 import type { ProgressivePolarEstimate } from "../../engine-client/src/progressive-polar";
 import { sql } from "drizzle-orm";
+import { requestedOrderModelSql } from "./steady-scheme";
 import type { DB } from "./client";
 import { describeCondition } from "./progressive-catalog";
 import { SOURCE_GEOMETRY_POLICY_VERSION } from "./progressive-evidence-geometry";
@@ -236,7 +237,7 @@ export async function publicProgressivePolars(
     LEFT JOIN progressive_polar_fit_work fit ON fit.prediction_id = prediction.id
     LEFT JOIN progressive_polar_geometry_verifications verification ON verification.model_id = CASE WHEN fit.state = 'ready'
       THEN fit.model_id ELSE fit.policy_refresh_model_id END AND verification.policy_version = ${SOURCE_GEOMETRY_POLICY_VERSION} AND verification.source_geometry_compatible
-    LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND model.prediction_id = prediction.id
+    LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND model.prediction_id = prediction.id AND ${requestedOrderModelSql()}
     WHERE target.airfoil_id = ${airfoilId} AND EXISTS (
       SELECT 1 FROM progressive_generation_targets scope
       JOIN progressive_generations generation ON generation.id = scope.generation_id AND generation.epoch_id = epoch.id

@@ -32,6 +32,7 @@ import {
   progressiveCfdEffectiveBudgetSql,
   ProgressiveCfdEvidenceScopeClosed,
   recordProgressiveCfdMaterialDomainRecoveryPlans,
+  requestedOrderEligibleSql,
 } from "@aerodb/db";
 import { EngineClient, type JobResult } from "@aerodb/engine-client";
 import {
@@ -162,12 +163,14 @@ export async function promoteRetainedProgressiveAttempts(
       JOIN result_classifications classification
         ON classification.result_attempt_id = raw.id
         AND classification.state IN ('accepted', 'needs_urans')
+        AND ${requestedOrderEligibleSql(sql`raw.id`)}
       JOIN results result ON result.id = raw.result_id
       LEFT JOIN result_attempts current_attempt
         ON current_attempt.id = result.current_result_attempt_id
         AND current_attempt.result_id = result.id
       LEFT JOIN result_classifications current_classification
         ON current_classification.result_attempt_id = current_attempt.id
+        AND ${requestedOrderEligibleSql(sql`current_attempt.id`)}
       WHERE raw.id IN (${sql.join(
         input.attemptIds.map((id) => sql`${id}::uuid`),
         sql`, `,
@@ -286,6 +289,7 @@ export async function promoteRetainedProgressiveAttempts(
 async function publishStoppedAttempts(db: DB, executionId: string, status: "cancelled" | "ingesting", originalOwnersOnly = false) {
   const candidate = sql`a.sim_job_id=${executionId}::uuid AND a.status='done' AND a.valid_for_polar
     AND EXISTS (SELECT FROM result_classifications c WHERE c.result_attempt_id=a.id AND c.state='accepted')
+    AND ${requestedOrderEligibleSql(sql`a.id`)}
     AND EXISTS (SELECT FROM progressive_cfd_evidence receipt WHERE receipt.result_attempt_id=a.id)
     AND EXISTS (SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id IS NULL)`;
   if (!(await db.execute(sql`SELECT 1 FROM result_attempts a WHERE ${candidate} LIMIT 1`)).length) return;
@@ -322,8 +326,12 @@ async function publishAcceptedProgressiveAttempts(db: DB, executionId: string) {
           AND NOT ${progressiveBenchmarkAttemptSql(sql`raw.id`)}
           AND (
             classification.id IS NULL
+            OR (classification.state='rejected'
+              AND 'rans-unverified-momentum-scheme'=ANY(classification.reasons)
+              AND ${requestedOrderEligibleSql(sql`raw.id`)})
             OR (
               classification.state IN ('accepted', 'needs_urans')
+              AND ${requestedOrderEligibleSql(sql`raw.id`)}
               AND result.current_result_attempt_id IS DISTINCT FROM raw.id
               AND EXISTS (
                 SELECT 1 FROM solver_evidence_archives archive
@@ -1035,7 +1043,8 @@ async function settleWithCurrentOwnership(db:DB, executionId:string, prepared?:P
             AND result.airfoil_id = raw.airfoil_id
             AND result.simulation_preset_revision_id = raw.simulation_preset_revision_id
             AND result.aoa_deg = raw.aoa_deg) AS selected_exact_cell,
-          (selected.status = 'done' AND selected.valid_for_polar AND selected_class.state = 'accepted') AS selected_accepted,
+          (selected.status = 'done' AND selected.valid_for_polar AND selected_class.state = 'accepted'
+            AND ${requestedOrderEligibleSql(sql`selected.id`)}) AS selected_accepted,
           (result.status = 'done' AND result.source = 'solved'
             AND result.sim_job_id = selected.sim_job_id
             AND owner.status IN ('done','failed','cancelled')
@@ -1066,6 +1075,7 @@ async function settleWithCurrentOwnership(db:DB, executionId:string, prepared?:P
           sql`, `,
         )})
           AND raw.status = 'done' AND raw.valid_for_polar AND classification.state = 'accepted'
+          AND ${requestedOrderEligibleSql(sql`raw.id`)}
           AND NOT ${progressiveBenchmarkAttemptSql(sql`raw.id`)}
           AND coalesce((SELECT review.verdict FROM result_review_verdicts review WHERE review.result_id = result.id
             AND review."revokedAt" IS NULL ORDER BY review."createdAt" DESC, review.id DESC LIMIT 1), '') NOT IN ('exclude', 'defer')

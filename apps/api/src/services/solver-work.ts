@@ -12,6 +12,7 @@ import {
   airfoils,
   simulationPresetRevisions,
   solverGeometryCompatibility,
+  requestedOrderEligibleSql,
 } from "@aerodb/db";
 import { and, eq, isNull, sql } from "drizzle-orm";
 
@@ -1103,6 +1104,7 @@ async function loadResultRows(
      AND selected_attempt.result_id = r.id
     LEFT JOIN result_classifications rc
       ON rc.result_attempt_id = selected_attempt.id
+      AND (rc.state NOT IN ('accepted','needs_urans') OR ${requestedOrderEligibleSql(sql`selected_attempt.id`)})
     LEFT JOIN result_media_repairs rmr
       ON rmr.result_id = r.id
      AND rmr.result_attempt_id = selected_attempt.id
@@ -1202,6 +1204,7 @@ async function loadCampaignPointRows(
      AND selected_attempt.result_id = r.id
     LEFT JOIN result_classifications rc
       ON rc.result_attempt_id = selected_attempt.id
+      AND (rc.state NOT IN ('accepted','needs_urans') OR ${requestedOrderEligibleSql(sql`selected_attempt.id`)})
     LEFT JOIN result_media_repairs rmr
       ON rmr.result_id = r.id
      AND rmr.result_attempt_id = selected_attempt.id
@@ -1255,6 +1258,7 @@ async function loadAttempts(
            a.error, a.quality_warnings, a."createdAt" AS created_at
     FROM result_attempts a
     LEFT JOIN result_classifications rc ON rc.result_attempt_id = a.id
+      AND (rc.state NOT IN ('accepted','needs_urans') OR ${requestedOrderEligibleSql(sql`a.id`)})
     LEFT JOIN result_media_repairs rmr
       ON rmr.result_id = a.result_id AND rmr.result_attempt_id = a.id
     WHERE a.result_id = ANY(${`{${resultIds.join(",")}}`}::uuid[])

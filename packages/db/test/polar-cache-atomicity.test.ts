@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { steadySchemeStatusSql } from "../src/steady-scheme";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
@@ -33,6 +35,10 @@ import {
   schedulingProfiles,
   simulationPresets,
   simulationPresetRevisions,
+  simJobs,
+  solverImplementations,
+  solverRuntimeBuilds,
+  solverEvidenceArtifactMembers,
   solverEvidenceArtifacts,
   solverEvidenceArchives,
   solverEvidenceBlobs,
@@ -1967,6 +1973,126 @@ describe("revision polar cache transaction boundary", () => {
     60_000,
   );
 
+  it("uses only the final archived fvSchemes for each RANS attempt, preserving the march and later good results", async () => {
+    await withRetirementLedger(async (tx, reducerId) => {
+      const [implementation] = await tx.select().from(solverImplementations).limit(1);
+      const [runtime] = await tx.insert(solverRuntimeBuilds).values({
+        solverImplementationId: implementation.id, buildId: PREFIX,
+        provenanceKey: createHash("sha256").update(PREFIX).digest("hex"),
+        applicationSourceSha256: createHash("sha256").update(`${PREFIX}-runtime`).digest("hex"),
+      }).returning();
+      const owner = {
+        airfoilId, methodKey: "openfoam.rans", solverImplementationId: implementation.id,
+        solverRuntimeBuildId: runtime.id,
+      };
+      const solver = (family: string, requested: string) => ({
+        flow_solver_family: family, momentum_scheme: requested, warm_start: true,
+      });
+      const job = async (label: string, family: string, order: string) => {
+        const [created] = await tx.insert(simJobs).values({
+          ...owner, status: "done", engineJobId: `${PREFIX}-scheme-${label}`,
+          referenceChordM: 1, bcIds: [bcId], simulationPresetRevisionId: revisionId,
+          requestPayload: { engineRequest: { solver: solver(family, order), aoa: { angles: [6, 7] } } },
+        }).returning();
+        return created;
+      };
+      const rho = ["rhoSimpleFoam", "linearUpwind"] as const;
+      const simple = ["simpleFoam", "linearUpwind"] as const;
+      const upwind = ["simpleFoam", "upwind"] as const;
+      let sequence = 0;
+      const linearRho = ["167be2b16c6ae8830a357a20a0f4e760b6192f94e516f1fdb99cc23f40fd552c", 1666] as const;
+      const firstRho = ["9e0f41ea07301e17a2d3b29473a31acacda9dd764aa01bb93b36362d8cd59256", 1610] as const;
+      const firstSimple = ["2f372f6296f60f1ad91e242fac0402af1f5d8ef36b7c235588a262b6d9763cde", 1372] as const;
+      const linearSimple = ["134ada53a61513d991946f7e548e1de8c8bf82e8ec3a14bea0367d39737b145e", 1386] as const;
+      const cell = { airfoilId, bcId, simulationPresetRevisionId: revisionId, aoaDeg: 7 };
+      const solved = { status: "done", source: "solved", regime: "rans", converged: true,
+        cl: 0.6, cd: 0.02, cm: -0.04, clCd: 30, solvedAt: new Date() } as const;
+      const [result] = await tx.insert(results).values({ ...cell, ...solved, fidelity: "rans" }).returning();
+      const final = "openfoam/system/fvSchemes";
+      const shadow = "openfoam/pressure_initialization/attempt-a/system/fvSchemes";
+      const issue = async (request: readonly [string, string], bytes: readonly [string, number], options: {
+        declared?: boolean; nestedOnly?: boolean; wrongCase?: boolean; shadow?: readonly [string, number];
+      } = {}) => {
+        // A later solve at the same angle has its own execution and archive.
+        const execution = await job(String(++sequence), ...request);
+        const exact = { ...owner, resultId: result.id, aoaDeg: cell.aoaDeg, simJobId: execution.id,
+          engineJobId: execution.engineJobId, engineCaseSlug: "case_a7" };
+        const [attempt] = await tx.insert(resultAttempts).values({
+          ...cell, ...solved, ...exact, iterations: 1382, validForPolar: true,
+          firstOrderFallback: !!options.declared,
+          evidencePayload: { fidelity: "rans", iterations: 1382, first_order_fallback: !!options.declared },
+        }).returning();
+        const key = `${PREFIX}/${attempt.id}`;
+        const hash = createHash("sha256").update(key).digest("hex");
+        const artifact = { ...exact, resultAttemptId: attempt.id };
+        const [bundle, manifest] = await tx.insert(solverEvidenceArtifacts).values([
+          { ...artifact, kind: "engine_bundle", storageKey: `${key}.tar.zst`,
+            mimeType: "application/zstd", sha256: hash, byteSize: 1024 },
+          { ...artifact, kind: "manifest", storageKey: `${key}/evidence_manifest.json`,
+            mimeType: "application/json", sha256: "a".repeat(64), byteSize: 128 },
+        ]).returning();
+        const [blob] = await tx.insert(solverEvidenceBlobs).values({
+          backend: "gcs", bucket: `${PREFIX}-test-bucket`, objectKey: bundle.storageKey, generation: "1",
+          compression: "zstd", mimeType: bundle.mimeType, sha256: hash, byteSize: 1024, crc32c: "AAAAAA==",
+          uncompressedTarSha256: "e".repeat(64), uncompressedTarByteSize: 8192, verifiedAt: new Date(),
+        }).returning();
+        const [archive] = await tx.insert(solverEvidenceArchives).values({
+          resultId: result.id, resultAttemptId: attempt.id, sourceArtifactId: bundle.id, blobId: blob.id,
+        }).returning();
+        await tx.insert(solverEvidenceArtifactMembers).values({
+          archiveId: archive.id, artifactId: manifest.id, memberPath: "evidence_manifest.json",
+        });
+        const add = async (memberPath: string, [sha256, byteSize]: readonly [string, number]) => {
+          const [dict] = await tx.insert(solverEvidenceArtifacts).values({
+            ...artifact, kind: "dictionary", role: "dictionary", storageKey: `${key}/${memberPath}`,
+            engineCaseSlug: options.wrongCase ? "case_a6" : exact.engineCaseSlug, mimeType: "text/plain", sha256, byteSize,
+          }).returning();
+          await tx.insert(solverEvidenceArtifactMembers).values({ archiveId: archive.id, artifactId: dict.id, memberPath });
+        };
+        await add(options.nestedOnly ? shadow : final, bytes);
+        if (options.shadow) await add(shadow, options.shadow);
+        return attempt;
+      };
+      const hidden = await issue(rho, firstRho, { shadow: linearRho });
+      const declared = await issue(rho, firstRho, { declared: true });
+      const sibling = await issue(simple, firstSimple);
+      const correct = await issue(rho, linearRho, { shadow: firstRho });
+      const checks = new Map([
+        [hidden.id, "mismatch"], [declared.id, "declared_fallback"], [sibling.id, "mismatch"],
+        [correct.id, "matched"], [(await issue(upwind, firstSimple)).id, "matched"],
+        [(await issue(simple, linearSimple)).id, "matched"],
+        [(await issue(simple, linearSimple, { nestedOnly: true })).id, "unverified"],
+        [(await issue(simple, linearSimple, { wrongCase: true })).id, "unverified"],
+        [(await issue(rho, linearSimple)).id, "unverified"],
+        [(await issue(["rhoSimpleFoam", "unknown"], linearRho)).id, "unverified"],
+        [(await issue(upwind, linearSimple)).id, "mismatch"],
+        [(await issue(rho, ["0".repeat(64), 1666])).id, "unverified"],
+      ]);
+      for (const [id, status] of checks)
+        expect(await tx.execute(sql`SELECT ${steadySchemeStatusSql(id)} AS status`)).toEqual([{ status }]);
+      const pair = await retirementPair(tx, reducerId, result.id, hidden.id);
+      await tx.update(results).set(pair.pointers).where(eq(results.id, result.id));
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      const readCell = async () => (await tx.select().from(results).where(eq(results.id, result.id)))[0]!;
+      expect(await readCell()).toMatchObject({
+        currentResultAttemptId: null, currentCanonicalSelectionId: null, currentResultInterpretationId: null,
+      });
+      const verdict = async (id: string) => (await tx.select().from(resultClassifications)
+        .where(eq(resultClassifications.resultAttemptId, id)))[0]!;
+      expect(await verdict(hidden.id)).toMatchObject({ state: "rejected",
+        reasons: expect.arrayContaining(["rans-momentum-scheme-mismatch"]) });
+      expect(await verdict(declared.id)).toMatchObject({ state: "rejected",
+        reasons: expect.arrayContaining(["rans-declared-first-order-fallback"]) });
+      await tx.update(results).set({ currentResultAttemptId: correct.id }).where(eq(results.id, result.id));
+      await refreshPolarCacheForRevision(tx, airfoilId, revisionId);
+      expect((await verdict(correct.id)).state).toBe("accepted");
+      expect((await readCell()).currentResultAttemptId).toBe(correct.id);
+      expect(await tx.select().from(resultAttempts).where(eq(resultAttempts.id, hidden.id))).toEqual([hidden]);
+      expect(await tx.select().from(resultCanonicalSelections).where(eq(resultCanonicalSelections.id, pair.selection.id)))
+        .toEqual([pair.selection]);
+    });
+  }, 60_000);
+
   it("rejects ambiguous raw RANS force generations in both attempt and result refreshes", async () => {
     const engineJobId = `${PREFIX}-ambiguous-rans-generation`;
     const cases = [
@@ -2060,11 +2186,12 @@ describe("revision polar cache transaction boundary", () => {
             converged: true,
             stalled: false,
             iterations: 1382,
-            firstOrderFallback: true,
+            // The unambiguous continuation is also a requested-order control.
+            firstOrderFallback: name !== "continuation",
             evidencePayload: {
               fidelity: "rans",
               iterations: 1382,
-              first_order_fallback: true,
+              first_order_fallback: name !== "continuation",
               evidence_artifacts: forcePaths.map((path) => ({
                 kind: "force_coefficients",
                 path,

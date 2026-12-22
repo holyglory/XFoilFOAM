@@ -36,6 +36,7 @@ import {
   simJobs,
   simulationPresetRevisions,
   simulationPresets,
+  requestedOrderEligibleSql,
 } from "@aerodb/db";
 import {
   POLAR_COMPATIBILITY_VERSION,
@@ -388,6 +389,7 @@ export async function loadSimulationWorks(
       regime: resultAttempts.regime,
       source: resultAttempts.source,
       validForPolar: resultAttempts.validForPolar,
+      requestedOrder: requestedOrderEligibleSql(resultAttempts.id),
       state: resultClassifications.state,
       meshRecoveryVersion: sql<unknown>`${resultAttempts.evidencePayload}->'mesh_recovery_version'`,
     })
@@ -423,7 +425,7 @@ export async function loadSimulationWorks(
       rejectedRansCount: 0,
       uransAttemptCount: 0,
     };
-    const compatible = geometryCompatibility.get(row.attemptId) === true;
+    const compatible = row.requestedOrder && geometryCompatibility.get(row.attemptId) === true;
     if (row.regime === "urans") counts.uransAttemptCount += 1;
     if (row.regime === "rans" && compatible && row.state === "accepted")
       counts.acceptedRansCount += 1;
@@ -525,6 +527,7 @@ async function loadSolvedRows(
         isNotNull(resultAttempts.cd),
         isNull(resultReviewVerdicts.id),
         inArray(resultClassifications.state, ["accepted", "needs_urans"]),
+        requestedOrderEligibleSql(resultAttempts.id),
         sql`NOT ${progressiveBenchmarkAttemptSql(sql`${resultAttempts.id}`)}`,
       ),
     );
@@ -683,6 +686,13 @@ async function loadRevisionFits(
         eq(polarFitSets.airfoilId, airfoilId),
         eq(polarFitSets.fitVersion, POLAR_FIT_VERSION),
         eq(polarFitSets.isCurrent, true),
+        sql`NOT EXISTS (
+          SELECT FROM results owner
+          WHERE owner.airfoil_id=${polarFitSets.airfoilId}
+            AND owner.simulation_preset_revision_id=${polarFitSets.simulationPresetRevisionId}
+            AND owner.current_result_attempt_id IS NOT NULL
+            AND NOT ${requestedOrderEligibleSql(sql`owner.current_result_attempt_id`)}
+        )`,
         sql`NOT ${progressiveRevisionHasBenchmarkSql(sql`${polarFitSets.airfoilId}`, sql`${polarFitSets.simulationPresetRevisionId}`)}`,
       ),
     );
@@ -752,6 +762,13 @@ async function loadCompatibilityCache(
         ),
         inArray(polarCompatibilityFitSets.compatibilityHash, hashes),
         eq(polarCompatibilityFitSets.isCurrent, true),
+        sql`NOT EXISTS (
+          SELECT FROM polar_compatibility_fit_members member
+          JOIN results owner ON owner.id=member.result_id
+          WHERE member.fit_set_id=${polarCompatibilityFitSets.id}
+            AND owner.current_result_attempt_id IS NOT NULL
+            AND NOT ${requestedOrderEligibleSql(sql`owner.current_result_attempt_id`)}
+        )`,
         eq(polarCompatibilityFitSets.fitVersion, POLAR_FIT_VERSION),
       ),
     );

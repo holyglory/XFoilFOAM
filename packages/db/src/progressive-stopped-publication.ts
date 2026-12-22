@@ -1,5 +1,6 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { sql } from "drizzle-orm";
+import { requestedOrderEligibleSql } from "./steady-scheme";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import { progressiveBenchmarkAttemptSql } from "./progressive-recipe-policy";
 import type { DB } from "./client";
@@ -177,7 +178,7 @@ export async function readStoppedAcceptedProgressivePublication(
       JOIN result_classifications classification ON classification.result_attempt_id=raw.id AND classification.state='accepted'
       JOIN results result ON result.id=raw.result_id
       WHERE raw.id=${entry.resultAttemptId}::uuid AND raw.sim_job_id=${executionId}::uuid AND raw.engine_job_id=${executionId}
-        AND raw.status='done' AND raw.valid_for_polar AND NOT ${progressiveBenchmarkAttemptSql(sql`raw.id`)}
+        AND raw.status='done' AND raw.valid_for_polar AND ${requestedOrderEligibleSql(sql`raw.id`)} AND NOT ${progressiveBenchmarkAttemptSql(sql`raw.id`)}
         AND (${includeOccupied} OR result.current_result_attempt_id IS NULL)
         AND coalesce((SELECT review.verdict::text FROM result_review_verdicts review
           WHERE review.result_id=result.id AND review."revokedAt" IS NULL
@@ -255,7 +256,7 @@ export async function lockStoppedPublicationResults(db: DB, executionId: string,
       AND result.aoa_deg=raw.aoa_deg AND NOT ${foreignCellPromise(executionId)}
       AND (result.sim_job_id=raw.sim_job_id OR (NOT ${originalOwnersOnly} AND result.sim_job_id IS NULL))
       AND NOT ${progressiveBenchmarkAttemptSql(sql`raw.id`)}
-      AND raw.sim_job_id=${executionId}::uuid AND raw.status='done' AND raw.valid_for_polar
+      AND raw.sim_job_id=${executionId}::uuid AND raw.status='done' AND raw.valid_for_polar AND ${requestedOrderEligibleSql(sql`raw.id`)}
       AND coalesce((SELECT review.verdict::text FROM result_review_verdicts review
         WHERE review.result_id=result.id AND review."revokedAt" IS NULL
         ORDER BY review."createdAt" DESC,review.id DESC LIMIT 1),'') NOT IN ('exclude','defer')

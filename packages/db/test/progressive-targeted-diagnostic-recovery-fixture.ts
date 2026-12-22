@@ -28,6 +28,7 @@ import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressiv
 import { classifyRetainedProgressiveEvidence } from "../../../apps/sweeper/src/progressive-retained-classification";
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../../../apps/sweeper/src/build-request";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
+import { archivedMomentumDictionary } from "./progressive-archive-data";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
 import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
 import { activateFastWakePolicy, disableFastWakePolicy, previewFastWakePolicy } from "../src/progressive-fast-wake-policy";
@@ -327,7 +328,7 @@ type RetainWakeArchive = (db: DB, delivery: ProgressiveRemoteEvidenceDelivery & 
 
 const clippedLine = "pressureControl: p max 2.10123e+05\n";
 
-function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock" | "segmented",
+function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullable<Envelope["request"]["solver"]>, selected?: "stock" | "segmented",
   trigger?: "none" | "enthalpy" | "stock_sonic", clipped = false, history?: {job:string; speed:number},
   compact = false) {
   const file = (path: string, role: string, bytes: string) => ({
@@ -345,7 +346,9 @@ function pilotArchive(slug: string, rho: boolean, end: number, selected?: "stock
     : "isolated marched SIMPLE log\n" + (history ? `execution ${history.job}\n` : ""));
   const initial = coefficients(0, end - 200);
   const final = coefficients(end - 200, end);
-  const files = clipped ? [log] : [log, initial, final];
+  // Keep the log first and the final force segment last on the wake path.
+  const dictionary = archivedMomentumDictionary(solver);
+  const files = clipped ? [log, dictionary] : [log, dictionary, initial, final];
   if (rho) files.push(file("openfoam/constant/numericalExecution.json", "dictionary",
     JSON.stringify({ [selected ? "fast_gas_selector" : "fast_rho_tail"]: { version: trigger || compact ? 2 : 1, maximum_iterations: end,
       ...(compact ? {recipe_id:"openfoam-fast-rho-tail-v2",mesher:"blockmesh-cgrid-finite-compact-v1",
@@ -461,7 +464,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     point.case_slug = history || compact ? `c${String(polar.chord).replace(".","p")}_u${polar.speed}` : "c0p05_u166";
     point.solver_budget = { version: 1, scope: "physical_case_v1", limit_seconds: 900, exhausted: false };
   }
-  const fixture = pilotArchive(point.case_slug!,rho,end,gas ? selected : undefined,v2 ? trigger : undefined,clipped,history,compact);
+  const fixture = pilotArchive(point.case_slug!,rho,end,envelope.request.solver!,gas ? selected : undefined,v2 ? trigger : undefined,clipped,history,compact);
   const pin = (path:string) => fixture.artifacts.find(a => a.path==="a0/evidence/"+path)!;
   const compactPins = {mesh_manifest_sha256:"openfoam/mesh_evidence/manifest.json",
     final_u_sha256:`time_directories/${end}/U`,final_t_sha256:`time_directories/${end}/T`,

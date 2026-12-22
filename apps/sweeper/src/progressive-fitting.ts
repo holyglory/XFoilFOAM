@@ -249,6 +249,8 @@ function candidateFor(
     hasAmbiguousRansForceGeneration(payload)
   )
     return excluded(candidate, "ambiguous-rans-force-generation");
+  if (evidence.steadySchemeExclusion)
+    return excluded(candidate, evidence.steadySchemeExclusion);
   if (["exclude", "defer"].includes(evidence.review?.verdict ?? ""))
     return excluded(candidate, `review_${evidence.review!.verdict}`);
   if (evidence.classification?.state === "superseded_by_urans")

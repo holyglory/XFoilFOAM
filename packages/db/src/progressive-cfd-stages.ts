@@ -1,6 +1,7 @@
 import { nextFastAnchor, PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import type { ProgressivePolarEstimate } from "../../engine-client/src/progressive-polar";
 import { sql, type SQL } from "drizzle-orm";
+import { requestedOrderModelSql } from "./steady-scheme";
 import { canonicalAnalysisJson } from "./analysis-target";
 import type { DB } from "./client";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
@@ -433,7 +434,7 @@ export async function advanceProgressiveCfdStages(db: DB) {
         LEFT JOIN progressive_polar_fit_work fit ON fit.prediction_id = link.prediction_id
       LEFT JOIN progressive_polar_geometry_verifications verification ON verification.model_id = fit.model_id
         AND verification.policy_version = ${SOURCE_GEOMETRY_POLICY_VERSION} AND verification.source_geometry_compatible
-      LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND fit.state = 'ready'
+      LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND fit.state = 'ready' AND ${requestedOrderModelSql()}
       WHERE generation.campaign_id = ${campaign.id} AND generation.epoch_id = ${epoch.id}
         AND generation.plan_revision_id = (SELECT current_plan_revision_id FROM sim_campaigns WHERE id = ${campaign.id})
         AND generation.status = 'active' AND work.stage IN (2, 3) AND work.stage = ${effectiveProgressiveStageSql()} AND work.state = 'pending'
