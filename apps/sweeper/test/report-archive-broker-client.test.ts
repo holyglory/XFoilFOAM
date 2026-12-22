@@ -372,11 +372,21 @@ it.each(["owner error", "exact bytes", "damaged EOF"] as const)(
     let reading: Promise<string> | undefined;
     let child: ChildProcess | undefined;
     let closed = false;
+    let started: number | undefined;
+    let spawnMs: number | undefined;
+    let ownerRequestMs: number | undefined;
     const emit = ChildProcess.prototype.emit;
     const observe = vi.spyOn(ChildProcess.prototype, "emit").mockImplementation(
       function (this: ChildProcess, event: string | symbol, ...args: unknown[]) {
         if (this.spawnargs?.some(arg => arg.endsWith("/progressive-worker-report-read-process.ts"))) {
           child = this;
+          // The SQL request is the first positive signal that the real child
+          // loaded both readers. Never record the query or restart its clock.
+          if (started !== undefined) {
+            if (event === "spawn") spawnMs = performance.now() - started;
+            if (event === "message" && (args[0] as { kind?: string } | null)?.kind === "sql")
+              ownerRequestMs ??= performance.now() - started;
+          }
           if (event === "close") closed = true;
         }
         return Reflect.apply(emit, this, [event, ...args]);
@@ -407,7 +417,7 @@ it.each(["owner error", "exact bytes", "damaged EOF"] as const)(
       // Each real child keeps its original ten-second deadline. Give that
       // single operation and its mandatory join a finite harness budget;
       // three child startups must not share Vitest's default five seconds.
-      const started = performance.now();
+      started = performance.now();
       reading = reader.read(
         { ...identity, signal: stop.signal },
         f.db,
@@ -420,15 +430,12 @@ it.each(["owner error", "exact bytes", "damaged EOF"] as const)(
           message: "Worker report restoration process failed",
         });
       await awaitReader(stop.signal);
+      expect(ownerRequestMs, "Expected the child to request ownership before the deadline").toBeDefined();
       expect(f.execute).toHaveBeenCalledOnce();
       expect(child?.pid).toBeGreaterThan(0);
       expect(child?.pid).not.toBe(process.pid);
       expect(closed, "The child must be reaped before its read settles").toBe(true);
       expect(child?.connected).toBe(false);
-      console.info("Isolated worker JSONL stage", {
-        stage,
-        elapsedMs: performance.now() - started,
-      });
     } finally {
       stop.abort();
       try {
@@ -437,6 +444,9 @@ it.each(["owner error", "exact bytes", "damaged EOF"] as const)(
       } finally {
         observe.mockRestore();
         vi.unstubAllEnvs();
+        if (started !== undefined) console.info("Isolated worker JSONL stage", {
+          stage, spawnMs, ownerRequestMs, elapsedMs: performance.now() - started,
+        });
       }
     }
   },
@@ -486,7 +496,10 @@ it("queues a second local JSONL scan instead of falling back to the parent when 
       f.db,
       { deadlineAtMs: Date.now() + 10_000 },
     );
-    await firstQuery;
+    // A cold-start failure must surface immediately, even before the first
+    // ownership query. Only an observed query permits the competing read.
+    await Promise.race([firstQuery, first]);
+    expect(held).toBe(false);
     second = reader.read(
       { ...f.identity, signal: secondAbort.signal },
       f.db,

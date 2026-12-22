@@ -1723,7 +1723,6 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                 ("science-duplicate-reclamation", "isolated-owner")]),
             "report-protocol": (["pg16", "jsonb", "time"], [
                 ("report-protocol", "isolated-retention"),
-                ("terminal-recovery", "physical-stop"),
                 ("terminal-recovery", "recovery")]),
         },
         "stalled-campaign-recovery": {
@@ -1769,15 +1768,20 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                 "id": "routing", "args": ["@aerodb/sweeper", "test/progressive-remote-admission.test.ts"]}
             terminal = next(c for c in graph["check"] if c["name"] == "terminal-recovery")
             assert terminal["after"] == ["worker-replay", "closed-job-custody"]
-            assert terminal["env"] == {"CAMPAIGN_ENROLLMENT_CASE_DB": "1"}
-            assert terminal["case_command"] == [
+            assert terminal["case_command"] == ["/usr/bin/env"]
+            enrollment = [
                 "/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/db",
                 "test/campaign-profile-enrollment.test.ts", "-t",
             ]
             stop = " and holds CPU through promise expiry until physical stop"
             dispatch = "progressive remote dispatch pins one exact request"
-            expected_cases["terminal-recovery", "physical-stop"]["args"] = [dispatch + stop]
+            # The registered intake test creates true HUB and worker DBs on
+            # the governed run fixture. A case-only role cannot create DBs.
+            expected_cases["terminal-recovery", "physical-stop"] = {
+                "id": "physical-stop", "args": ["CAMPAIGN_ENROLLMENT_CASE_DB=0", *enrollment, dispatch + stop],
+            }
             expected_cases["terminal-recovery", "recovery"]["args"] = [
+                "CAMPAIGN_ENROLLMENT_CASE_DB=1", *enrollment,
                 "terminal evidence inventory preserves exact ownership|"
                 "recovers an authenticated mixed RANS promotion from a fresh stage-2 execution|"
                 f"{dispatch}(?!{stop})|progressive remote dispatch composes only after authenticated capabilities"
