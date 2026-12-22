@@ -1111,7 +1111,10 @@ async function settleWithCurrentOwnership(db:DB, executionId:string, prepared?:P
         }
         return {
           kind: "waiting" as const,
-          reason: "accepted_point_publication",
+          reason: "accepted_point_publication" as const,
+          // A real locked recheck found no stopped point it could publish.
+          // A valid candidate that merely lost a race must remain urgent.
+          cancelledPublicationBlocked: historical === "cancelled" && !stoppedAcceptedIds.length,
         };
       }
     }

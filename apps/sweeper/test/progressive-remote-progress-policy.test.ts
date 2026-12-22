@@ -1,5 +1,11 @@
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { archivedMomentumDictionary } from "../../../packages/db/test/progressive-archive-data";
+import { parseEvidenceManifest } from "../../../packages/db/src/evidence-archive-manifest";
+import { registerVerifiedBrokeredEvidenceArchive } from "../../../packages/db/src/brokered-evidence-archive";
+import { solverEvidenceArtifacts } from "../../../packages/db/src/schema";
+import { steadySchemeStatusSql } from "../../../packages/db/src/steady-scheme";
+import { resolveEngineRuntimeBuild } from "../src/engine-provenance";
 import { readFileSync } from "node:fs";
 import { parseCoordinates } from "@aerodb/core";
 import { airfoils, analysisContentHash, categories, createClient, mediums, progressiveReportedPointSources, sealProgressiveRemoteExecution, validateProgressiveRemoteReport, type ProgressiveRemoteReport } from "@aerodb/db";
@@ -655,9 +661,18 @@ it("classifies a healthy settled precise job through the native verifier after a
         request: { execution_id: id, airfoil: { name: String(context.slug) }, chord_lengths: [chord], speeds: [19.876543],
           aoa: { angles: [alpha] }, expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "classification-regression",
           expected_solver_budget_version: 2, expected_mesh_recovery_version: 3,
-          solver: { warm_start: true }, resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
+          solver: { warm_start: true, flow_solver_family: "simpleFoam", momentum_scheme: "linearUpwind" },
+          resources: { case_concurrency: 1, case_solver_budget_seconds: 900 } } });
       const runtime = { ...OPENCFD_2606_ENGINE, build_id: "classification-regression", application_source_sha256: analysisContentHash({ namespace }) };
+      // The verifier must reach the missing hold certificate with a proven
+      // requested order, even after an unrelated job's transaction fails.
+      const provenance = await resolveEngineRuntimeBuild(db, runtime);
+      if (!provenance) throw new Error("Missing retained classification runtime");
+      const bytes = Buffer.from(JSON.stringify({ files: [archivedMomentumDictionary(envelope.request.solver!)] }));
+      const manifestSha256 = createHash("sha256").update(bytes).digest("hex");
       const payload = { aoa_deg: alpha, case_slug: `a${alpha}`, fidelity: "rans", rans_hold_certificate: null, cl: 0.6, cd: 0.02, cm: -0.03,
+        method_key: "openfoam.rans", evidence_artifacts: [{ kind: "manifest", path: `a${alpha}/evidence_manifest.json`,
+          mime_type: "application/json", sha256: manifestSha256, byte_size: bytes.byteLength }],
         engine: runtime, execution_pool: "classification-regression",
         converged: true, unsteady: false, first_order_fallback: false, solver_active_seconds: 48, mesh_recovery_version: 3,
         steady_history: { iterations: [200,400,600,800,1000,1200,1400,1600,1800,2000], cl: Array(10).fill(0.6),
@@ -686,9 +701,28 @@ it("classifies a healthy settled precise job through the native verifier after a
       await db.execute(sql`INSERT INTO results(id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source)
         VALUES(${resultId}::uuid,${context.airfoil_id}::uuid,${setup.bcId}::uuid,${setup.revisionId}::uuid,${alpha},'pending','queued')`);
       await db.execute(sql`INSERT INTO result_attempts(id,result_id,sim_job_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source,regime,
-        valid_for_polar,converged,unsteady,stalled,first_order_fallback,cl,cd,cm,engine_job_id,engine_case_slug,evidence_payload)
+        valid_for_polar,converged,unsteady,stalled,first_order_fallback,cl,cd,cm,engine_job_id,engine_case_slug,evidence_payload,
+        method_key,solver_implementation_id,solver_runtime_build_id)
         VALUES(${rawId}::uuid,${resultId}::uuid,${id}::uuid,${context.airfoil_id}::uuid,${setup.bcId}::uuid,${setup.revisionId}::uuid,${alpha},
-        'done','solved','rans',true,true,false,false,false,0.6,0.02,-0.03,${id},${`a${alpha}`},${JSON.stringify(payload)}::jsonb)`);
+        'done','solved','rans',true,true,false,false,false,0.6,0.02,-0.03,${id},${payload.case_slug},${JSON.stringify(payload)}::jsonb,
+        ${payload.method_key},${provenance.solverImplementationId}::uuid,${provenance.solverRuntimeBuildId}::uuid)`);
+      const digest = analysisContentHash({ rawId, manifestSha256 });
+      const identity = { bucket: "isolated-classification", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
+        storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ digest }), tarByteSize: 8192,
+        crc32c: "ImIEBA==", manifestSha256, manifestByteSize: bytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date() };
+      const owner = { ...provenance, resultId, resultAttemptId: rawId, airfoilId: airfoil.id, simJobId: id,
+        engineJobId: id, engineCaseSlug: payload.case_slug, methodKey: payload.method_key, aoaDeg: alpha };
+      const [bundle, manifest] = await db.insert(solverEvidenceArtifacts).values([
+        { ...owner, kind: "engine_bundle", storageKey: identity.objectKey, mimeType: "application/zstd",
+          sha256: digest, byteSize: identity.storedByteSize },
+        { ...owner, kind: "manifest", storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json",
+          sha256: manifestSha256, byteSize: bytes.byteLength },
+      ]).returning();
+      await registerVerifiedBrokeredEvidenceArchive(db, {
+        resultId, resultAttemptId: rawId, sourceArtifactId: bundle.id, manifestArtifactId: manifest.id,
+        evidenceBase: payload.case_slug, identity, memberSet: parseEvidenceManifest(bytes).memberSet,
+      });
+      expect(await db.execute(sql`SELECT ${steadySchemeStatusSql(rawId)} AS status`)).toEqual([{ status: "matched" }]);
       await db.execute(sql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
         VALUES(${token}::uuid,${rawId}::uuid,${analysisContentHash(payload)},48)`);
       await db.execute(sql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)

@@ -7,6 +7,8 @@ const PROGRESSIVE_SETTLEMENT_JOB_LIMIT = 128;
 const PROGRESSIVE_NORMAL_SETTLEMENT_JOB_HEADROOM = 6;
 const PROGRESSIVE_CLOSED_SETTLEMENT_JOB_RESERVE = 2;
 const PROGRESSIVE_HISTORICAL_SETTLEMENT_JOB_RESERVE = 2;
+export const CANCELLED_REVIEW_MS = 5 * 60_000;
+const MAX_CANCELLED_REVIEW_MEMBERS = 128;
 
 const unappliedReports = sql`EXISTS (
   SELECT 1 FROM progressive_remote_report_obligations obligation
@@ -161,13 +163,13 @@ export function progressiveReportJobsSql(
     LIMIT ${PROGRESSIVE_REPORT_JOB_LIMIT}`;
 }
 
-// Only consult freshness for terminal candidates whose sole obligations are
-// classification/publication. These keyed header/receipt probes never resolve
+// Consult freshness for historical classification/publication reviews and
+// observed cancelled waits. These keyed header/receipt probes never resolve
 // archived report payloads or read archive bytes. Historical raw custody can
 // cover an outstanding point only under its original closed owner; it never
 // becomes a scientific receipt.
 // Unknown physical custody and ownership stay in the urgent set.
-const unchangedHistoricalSettlement = sql`coalesce((
+const unchangedHistoricalSettlement = (retained: boolean) => sql`coalesce((
   job."polledAt" IS NOT NULL
   -- Retirement touches a closed promise's updatedAt even on a no-op review.
   -- Active promises have their own urgent reason; close events are meaningful.
@@ -196,7 +198,9 @@ const unchangedHistoricalSettlement = sql`coalesce((
     WHERE attempt.sim_job_id = job.id
       AND (unit.state = 'leased' OR unit.lease_token IS NOT NULL
         OR unit.lease_owner IS NOT NULL OR unit.lease_until IS NOT NULL))
-  AND (
+  -- The retained CTE already requires a current archive or diagnostic for
+  -- every source. Do not rescan all repeated sources for that lane.
+  ${retained ? sql`` : sql`AND (
     -- Cumulative reports repeat points. Materialize the exact source rows once,
     -- then probe custody once per signature and report proof once per sequence.
     -- OFFSET fences keep full primary-key probes even with skewed statistics.
@@ -285,7 +289,7 @@ const unchangedHistoricalSettlement = sql`coalesce((
         -- content pin and owner proof cannot be borrowed from a later report.
         WHERE historical.point_content_signature IS NULL OR report.sequence IS NULL
       )
-  )
+  )`}
   AND NOT EXISTS (SELECT 1 FROM progressive_historical_raw_archives historical
     WHERE historical.sim_job_id = job.id AND historical.verified_at > job."polledAt")
   AND NOT EXISTS (SELECT 1 FROM progressive_remote_reports report
@@ -323,17 +327,108 @@ const unchangedHistoricalSettlement = sql`coalesce((
     ))
 ), false)`;
 
+// The last poll time also rotates on errors and explicit reviews. Bind an
+// automatic wait to the headers observed *before* archive I/O instead. Row
+// versions are only cache invalidators; no version can authorize settlement.
+// Use only job-keyed metadata, never resolve the signed report payload here.
+const cancelledReviewKey = sql`CASE WHEN job.status='cancelled'
+    AND job.engine_state IN ('completed','failed','cancelled')
+    AND promise.status IN ('expired','cancelled')
+    -- Oversized or ownerless evidence inventories take the original path.
+    AND EXISTS (SELECT FROM result_attempts raw WHERE raw.sim_job_id=job.id)
+    AND NOT EXISTS (SELECT FROM result_attempts raw WHERE raw.sim_job_id=job.id OFFSET ${MAX_CANCELLED_REVIEW_MEMBERS})
+    AND NOT EXISTS (SELECT FROM progressive_cfd_attempts attempt WHERE attempt.sim_job_id=job.id OFFSET ${MAX_CANCELLED_REVIEW_MEMBERS})
+  THEN encode(sha256(convert_to(jsonb_build_array(
+    job.campaign_id,job.engine_state,dispatch.content_signature,promise.id,promise.status,promise.xmin::text,
+    (SELECT jsonb_build_array(owner.status,owner.current_plan_revision_id) FROM sim_campaigns owner WHERE owner.id=job.campaign_id),
+    (SELECT solver.revoked_at IS NULL FROM registered_remote_solvers solver WHERE solver.id=dispatch.solver_id),
+    (SELECT stopped.proof_signature FROM progressive_cfd_execution_stops stopped WHERE stopped.sim_job_id=job.id),
+    (SELECT report.content_signature FROM progressive_remote_reports report
+      WHERE report.sim_job_id=job.id ORDER BY report.sequence DESC LIMIT 1),
+    (SELECT jsonb_agg(jsonb_build_array(attempt.token,attempt.xmin::text,unit.xmin::text,
+        work.xmin::text,generation.status,generation.stage,generation.plan_revision_id,epoch.current) ORDER BY attempt.token)
+      FROM progressive_cfd_attempts attempt LEFT JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+      LEFT JOIN progressive_work work ON work.id=unit.work_id
+      LEFT JOIN progressive_generations generation ON generation.id=work.generation_id
+      LEFT JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id
+      WHERE attempt.sim_job_id=job.id),
+    (SELECT jsonb_agg(jsonb_build_array(raw.id,raw.xmin::text,receipt.point_content_signature,
+        receipt.storage_only,archive.xmin::text,classification.xmin::text,cell.xmin::text,evidence.xmin::text,
+        -- A foreign reservation can end by wall clock without a row update.
+        (SELECT jsonb_build_array(other.id,other.xmin::text,other."expiresAt">statement_timestamp())
+          FROM sync_sweep_promise_points point JOIN sync_sweep_promises other ON other.id=point.promise_id
+          WHERE point.airfoil_id=cell.airfoil_id AND point.simulation_preset_revision_id=cell.simulation_preset_revision_id
+            AND point.aoa_deg=cell.aoa_deg AND point.status='active' AND other.status='active')
+      ) ORDER BY raw.id)
+      FROM result_attempts raw
+      LEFT JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=raw.id
+      LEFT JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id=job.id AND receipt.result_attempt_id=raw.id
+      LEFT JOIN solver_evidence_archives archive ON archive.result_attempt_id=raw.id AND archive.state='current'
+      LEFT JOIN result_classifications classification ON classification.result_attempt_id=raw.id
+      LEFT JOIN results cell ON cell.id=raw.result_id
+      WHERE raw.sim_job_id=job.id)
+  )::text,'UTF8')), 'hex') END`;
+
+export type CancelledReview = {
+  id: string;
+  startedAt: string;
+  key: string;
+  reason: "campaign_lock" | "accepted_point_publication" | "incomplete";
+};
+
 export function progressiveSettlementJobsSql(
   jobIds?: string[],
-  options: { automatic?: boolean } = {},
+  options: { automatic?: boolean; cancelledReviews?: readonly CancelledReview[] } = {},
 ) {
   // Explicit manual scopes and the ordinary API retain their exact ordering.
   const automatic = options.automatic === true && jobIds === undefined;
   const reason = (historical: boolean) => automatic ? sql`, ${historical}::boolean AS historical_reason` : sql``;
+  const reviews = automatic ? options.cancelledReviews : undefined;
+  // Filter before both the reserved closed slots and the overflow lane.
+  // Expiry starts at selection, even if preparation took minutes.
+  const backoff = reviews?.length ? sql`AND NOT EXISTS (
+    SELECT 1 FROM (VALUES ${sql.join(reviews.map(review =>
+      sql`(${review.id}::uuid,${review.startedAt}::timestamptz,${review.key}::text,${review.reason}::text)`), sql`,`)})
+      prior(id,started_at,review_key,reason)
+    WHERE prior.id=job.id AND prior.started_at=job."polledAt" AND prior.review_key=retained.review_key
+      AND prior.started_at > statement_timestamp() - ${CANCELLED_REVIEW_MS} * interval '1 millisecond'
+      AND prior.started_at <= statement_timestamp()
+      AND ${unchangedHistoricalSettlement(true)}
+      AND NOT EXISTS (SELECT FROM sync_brokered_evidence_uploads upload
+        WHERE upload.promise_id=dispatch.promise_id AND upload.solver_id=dispatch.solver_id
+          AND greatest(upload."createdAt",upload."updatedAt",upload.bound_at,upload.verified_at,upload.revoked_at)
+            > job."polledAt")
+      AND NOT EXISTS (SELECT FROM progressive_cfd_attempts attempt
+        LEFT JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+        WHERE attempt.sim_job_id=job.id AND (attempt.outcome='running' OR attempt.finished_at IS NULL
+          OR unit.state IS DISTINCT FROM 'gap' OR greatest(attempt.started_at,attempt.finished_at)>job."polledAt"
+          OR EXISTS (SELECT FROM progressive_cfd_attempts sibling WHERE sibling.unit_id=attempt.unit_id
+            AND (sibling.outcome='running' OR greatest(sibling.started_at,sibling.finished_at)>job."polledAt"))))
+      AND CASE WHEN prior.reason='campaign_lock' THEN job.campaign_id IS NULL
+        ELSE campaign.id IS NOT NULL AND EXISTS (SELECT FROM progressive_cfd_attempts owner WHERE owner.sim_job_id=job.id)
+        END
+      AND NOT EXISTS (
+        SELECT FROM result_attempts raw
+        LEFT JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id=job.id AND receipt.result_attempt_id=raw.id
+        LEFT JOIN solver_evidence_archives archive ON archive.result_attempt_id=raw.id AND archive.state='current'
+        LEFT JOIN result_classifications classification ON classification.result_attempt_id=raw.id
+        LEFT JOIN results cell ON cell.id=raw.result_id
+        WHERE raw.sim_job_id=job.id AND (
+          receipt.result_attempt_id IS NULL OR archive.result_attempt_id IS NULL OR cell.id IS NULL
+          OR cell.current_result_attempt_id IS NOT NULL OR cell.sim_job_id IS NOT NULL
+          OR (raw.status='failed' AND NOT raw.valid_for_polar AND
+                (classification.result_attempt_id IS NULL OR classification.state='rejected')
+            OR raw.status='done' AND cell.status='pending' AND cell.source='queued' AND (
+                prior.reason='campaign_lock' AND receipt.storage_only AND raw.regime='rans' AND classification.result_attempt_id IS NULL
+                OR prior.reason='accepted_point_publication' AND NOT receipt.storage_only
+                  AND job.request_payload#>>'{progressive,stage}'='3' AND raw.regime='urans'
+                  AND (classification.state='rejected' OR (classification.state='accepted' AND raw.valid_for_polar AND NOT raw.unsteady))
+              )) IS NOT TRUE))
+  )` : sql``;
   // Build the complete keyed set before checking report history or computing
   // cohort priority. UNION removes overlapping reasons without sampling jobs.
   return sql`WITH retained AS MATERIALIZED (
-    SELECT job.id AS sim_job_id
+    SELECT job.id AS sim_job_id ${automatic ? sql`, ${cancelledReviewKey} AS review_key` : sql``}
     FROM sim_jobs job
     JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id = job.id
     LEFT JOIN sync_sweep_promises promise ON promise.id = dispatch.promise_id
@@ -439,7 +534,7 @@ export function progressiveSettlementJobsSql(
     SELECT job.id AS sim_job_id, job.campaign_id,
       retained.sim_job_id IS NOT NULL AS ready_closed,
       ${automatic ? sql`CASE WHEN candidate.historical_candidate AND retained.sim_job_id IS NULL
-        THEN ${unchangedHistoricalSettlement} ELSE false END AS historical_only,` : sql``}
+        THEN ${unchangedHistoricalSettlement(false)} ELSE false END AS historical_only, retained.review_key,` : sql``}
       coalesce(cohort_priority.priority, 1) AS cohort_priority,
       CASE WHEN campaign.status IN ('active', 'attention', 'paused') THEN 0 ELSE 1 END AS campaign_priority,
       CASE WHEN job.status = 'ingesting' AND job.engine_state IN ('completed', 'failed', 'cancelled')
@@ -461,6 +556,7 @@ export function progressiveSettlementJobsSql(
       WHERE attempt.sim_job_id = job.id
     ) cohort_priority ON true
     WHERE NOT ${unappliedReports}
+      ${backoff}
   ), ${automatic ? sql`historical_head AS MATERIALIZED (
       SELECT eligible.* FROM eligible WHERE historical_only
         -- Only fully proven unchanged history waits; changed obligations stay urgent.
@@ -491,7 +587,7 @@ export function progressiveSettlementJobsSql(
         AND NOT EXISTS (SELECT 1 FROM closed_head selected WHERE selected.sim_job_id = eligible.sim_job_id)
         ${automatic ? sql`AND NOT eligible.historical_only` : sql``}
     )
-    SELECT sim_job_id, campaign_id ${automatic ? sql`, historical_only, statement_timestamp()::text AS review_started_at` : sql``} FROM ordered
+    SELECT sim_job_id, campaign_id ${automatic ? sql`, historical_only, review_key, statement_timestamp()::text AS review_started_at` : sql``} FROM ordered
     ORDER BY ${automatic ? sql`lane, CASE WHEN historical_only THEN last_polled_at END,` : sql``}
       cohort_priority, campaign_priority, ${automatic ? sql`` : sql`lane,`} lifecycle_priority, last_polled_at, sim_job_id
     LIMIT ${PROGRESSIVE_SETTLEMENT_JOB_LIMIT}`;

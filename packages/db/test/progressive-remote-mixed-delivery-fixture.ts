@@ -7,7 +7,10 @@ import { analysisContentHash } from "../src/analysis-target";
 import { progressiveCfdAttempts, progressiveRemoteDispatches, resultAttempts, simJobs, solverEvidenceArtifacts, syncBrokeredEvidenceUploads, syncSweepPromises } from "../src/schema";
 import { registerVerifiedBrokeredEvidenceArchive } from "../src/brokered-evidence-archive";
 import { readProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
-import { progressiveArchiveManifestBytes, progressiveArchiveManifestSha256, progressiveArchiveMembers } from "./progressive-archive-data";
+import { archivedMomentumDictionary, progressiveArchiveManifestBytes } from "./progressive-archive-data";
+import { parseEvidenceManifest } from "../src/evidence-archive-manifest";
+import { steadySchemeStatusSql } from "../src/steady-scheme";
+import { resolveEngineRuntimeBuild } from "../../../apps/api/src/engine-provenance";
 import { assertProgressiveCfdEvidenceJob } from "../src/progressive-cfd-evidence";
 import { sealProgressiveRemoteExecution, type ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import { progressiveReportedPointSources, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
@@ -334,8 +337,21 @@ async function exerciseMixedProgressiveRemoteDelivery(
       WHERE job.id=${executionId}::uuid`);
     result.polars[0].reynolds = Number(physicalSetup.reynolds);
     const polar = result.polars[0];
+    // Keep the reported manifest, brokered upload and executed final dictionary
+    // identical. Storage-only failures retain their original inventory.
+    const manifestBytes = closedStorage ? progressiveArchiveManifestBytes : Buffer.from(JSON.stringify({ files: [
+      ...parseEvidenceManifest(progressiveArchiveManifestBytes).bundled,
+      archivedMomentumDictionary(envelope.request.solver!),
+    ] }));
+    const manifestSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+    const archive = parseEvidenceManifest(manifestBytes);
     const physical = {
       ...polar.attempts![0], converged: !closedStorage, stalled: false,
+      ...(!closedStorage && {
+        method_key: "openfoam.rans", fidelity: "rans" as const,
+        evidence_artifacts: polar.attempts![0].evidence_artifacts!.map(artifact =>
+          artifact.kind === "manifest" ? { ...artifact, sha256: manifestSha256, byte_size: manifestBytes.byteLength } : artifact),
+      }),
       error: closedStorage ? "Retained failed physical source" : null, cm: 0,
     };
     if (!closedStorage) delete physical.failure_disposition;
@@ -539,12 +555,16 @@ async function exerciseMixedProgressiveRemoteDelivery(
     }
     const entry = prepared.get(physical.aoa_deg)!;
     const projection = progressiveRemotePointProjection(entry.source);
+    const runtime = await resolveEngineRuntimeBuild(connection, projection.engine);
+    if (!runtime) throw new Error("Missing signed mixed-delivery engine runtime");
     const [job] = await connection.execute(sql`SELECT airfoil_id,bc_ids,simulation_preset_revision_id,campaign_id
       FROM sim_jobs WHERE id=${executionId}::uuid`);
     const [cell] = await connection.execute(sql`SELECT id FROM results
       WHERE airfoil_id=${job.airfoil_id}::uuid AND simulation_preset_revision_id=${job.simulation_preset_revision_id}::uuid
         AND aoa_deg=${physical.aoa_deg}`);
     const values: typeof resultAttempts.$inferInsert = {
+      solverImplementationId: runtime.solverImplementationId,
+      solverRuntimeBuildId: runtime.solverRuntimeBuildId,
       resultId: String(cell.id),
       airfoilId: String(job.airfoil_id),
       bcId: (job.bc_ids as string[])[0],
@@ -648,9 +668,8 @@ async function exerciseMixedProgressiveRemoteDelivery(
       generation: "9007199254740993123", crc32c: "ImIEBA==",
       storedSha256: "c".repeat(64), storedByteSize: 500,
       tarSha256: "d".repeat(64), tarByteSize: 1500,
-      manifestSha256: progressiveArchiveManifestSha256,
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength,
-      zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+      manifestSha256, manifestByteSize: manifestBytes.byteLength,
+      zstdLevel: 3, bundledFileCount: archive.bundled.length, verifiedAt: new Date(),
     };
     await connection.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
       request_payload=coalesce(request_payload,'{}'::jsonb)||${JSON.stringify({ solverId: envelope.solverId })}::jsonb
@@ -679,20 +698,80 @@ async function exerciseMixedProgressiveRemoteDelivery(
       ...owner, kind: "manifest", storageKey: `${identity.objectKey}.manifest`,
       mimeType: "application/json", sha256: identity.manifestSha256, byteSize: identity.manifestByteSize,
     }).returning();
-    await connection.update(syncBrokeredEvidenceUploads).set({
-      state: "bound", boundAt: new Date(), canonicalResultId: raw.resultId,
+    const resultId = raw.resultId;
+    const bind = (db: DB) => db.update(syncBrokeredEvidenceUploads).set({
+      state: "bound", boundAt: new Date(), canonicalResultId: resultId,
       canonicalResultAttemptId: raw.id, canonicalArtifactId: bundle.id,
     }).where(eq(syncBrokeredEvidenceUploads.id, uploadId));
-    await registerVerifiedBrokeredEvidenceArchive(connection, {
-      resultId: raw.resultId, resultAttemptId: raw.id, sourceArtifactId: bundle.id,
+    const register = (db: DB) => registerVerifiedBrokeredEvidenceArchive(db, {
+      resultId, resultAttemptId: raw.id, sourceArtifactId: bundle.id,
       manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
-      memberSet: progressiveArchiveMembers,
+      memberSet: archive.memberSet,
     });
+    if (closedStorage) {
+      // The archive can be current before the broker has bound the upload.
+      // A stopped expired owner with only gaps still owes its exact receipt.
+      const restore = new Error("Restore unresolved cancelled archive review");
+      await connection.transaction(async (nested) => {
+        const scoped = nested as unknown as DB;
+        await register(scoped);
+        await scoped.execute(sql`UPDATE sim_jobs SET "finishedAt"=clock_timestamp() WHERE id=${executionId}::uuid`);
+        await scoped.execute(sql`UPDATE results SET sim_job_id=NULL,status='pending',source='queued'
+          WHERE sim_job_id=${executionId}::uuid`);
+        const select = async (ids?: string[]) =>
+          (await selectProgressiveRemoteProgressJobs(scoped, ids, 8, { automatic: true }))
+            .terminalJobs.filter(row => row.sim_job_id === executionId);
+        expect(await readProgressiveRemoteRetention(scoped, executionId)).toMatchObject({
+          kind: "waiting", reason: "archives", pendingCount: 1,
+        });
+        expect(await select()).toMatchObject([{ historical_only: false }]);
+        expect(await reconcileProgressiveRemoteProgress(scoped, { automatic: true }))
+          .toMatchObject({ settled: 1, applied: 0, indexed: 0, stopped: 0, errors: [] });
+        expect(await select()).toEqual([]);
+        expect(await reconcileProgressiveRemoteProgress(scoped, { automatic: true }))
+          .toMatchObject({ settled: 0, waiting: 0, errors: [] });
+        expect(await select([executionId])).toHaveLength(1);
+        expect(await scoped.execute(sql`SELECT status, "ingestedAt" FROM sim_jobs WHERE id=${executionId}::uuid`))
+          .toEqual([{ status: "cancelled", ingestedAt: null }]);
+        await bind(scoped);
+        expect(await select()).toMatchObject([{ historical_only: false }]);
+        expect(await reconcileProgressiveRemoteProgress(scoped, { automatic: true }))
+          .toMatchObject({ settled: 1, waiting: 0, errors: [] });
+        expect(await scoped.execute(sql`SELECT status, "ingestedAt" IS NOT NULL AS ingested
+          FROM sim_jobs WHERE id=${executionId}::uuid`)).toEqual([{ status: "cancelled", ingested: true }]);
+        expect(await scoped.execute(sql`SELECT attempt.token,attempt.outcome,unit.id,unit.state,unit.lease_token
+          FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+          WHERE attempt.sim_job_id=${executionId}::uuid ORDER BY unit.aoa_deg`)).toEqual(before);
+        throw restore;
+      }).catch(error => { if (error !== restore) throw error; });
+    }
+    await bind(connection);
+    await register(connection);
     await readProgressiveEvidenceCustodyReceipt(connection, delivery, uploadId);
     expect(await readProgressiveRemoteRetention(connection, executionId)).toMatchObject({
       kind: "retained", sources: [{ resultAttemptId: raw.id, archived: true, storageOnly: closedStorage }],
     });
     if (closedStorage) {
+      // The campaign row can disappear with the job, signed receipt, archive
+      // and stop still present. A real missing-owner wait must not hot-loop.
+      const restore = new Error("Restore cancelled campaign owner");
+      await connection.transaction(async nested => {
+        const scoped = nested as unknown as DB;
+        await scoped.execute(sql`UPDATE sim_jobs SET campaign_id=NULL, "finishedAt"=clock_timestamp()
+          WHERE id=${executionId}::uuid`);
+        await scoped.execute(sql`UPDATE results SET sim_job_id=NULL,status='pending',source='queued'
+          WHERE sim_job_id=${executionId}::uuid`);
+        const auto = () => reconcileProgressiveRemoteProgress(scoped, { automatic: true });
+        expect(await settleProgressiveRemoteJob(scoped, executionId)).toMatchObject({ kind: "waiting", reason: "campaign_lock" });
+        expect(await auto()).toMatchObject({ settled: 0, waiting: 1, errors: [] });
+        expect(await auto()).toMatchObject({ settled: 0, waiting: 0, errors: [] });
+        expect(await reconcileProgressiveRemoteProgress(scoped, { automatic: true, jobIds: [executionId] }))
+          .toMatchObject({ settled: 0, waiting: 1, errors: [] });
+        expect(await auto()).toMatchObject({ settled: 0, waiting: 1, errors: [] });
+        await scoped.execute(sql`UPDATE sim_jobs SET campaign_id=${job.campaign_id}::uuid WHERE id=${executionId}::uuid`);
+        expect(await auto()).toMatchObject({ settled: 1, waiting: 0, errors: [] });
+        throw restore;
+      }).catch(error => { if (error !== restore) throw error; });
       expect(await connection.execute(progressiveSettlementJobsSql([executionId]))).toMatchObject([{ sim_job_id: executionId }]);
       for (const mutation of [
         sql`UPDATE sim_jobs SET engine_job_id=${randomUUID()} WHERE id=${executionId}::uuid`,
@@ -800,6 +879,8 @@ async function exerciseMixedProgressiveRemoteDelivery(
       expect(await readProgressiveRemoteRetention(connection, executionId)).toMatchObject({ kind: "retained", sources: [{ archived: true, storageOnly: true }] });
       throw rollback;
     }
+    expect(await connection.execute(sql`SELECT ${steadySchemeStatusSql(raw.id)} AS status`))
+      .toEqual([{ status: "matched" }]);
     await refreshPolarClassificationsForJob(connection, String(job.airfoil_id), String(job.simulation_preset_revision_id), executionId);
     const [beforePublication] = await connection.execute(sql`SELECT result.current_result_attempt_id,classification.state
       FROM result_attempts attempt JOIN results result ON result.id=attempt.result_id
