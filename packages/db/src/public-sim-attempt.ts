@@ -1,5 +1,6 @@
 import { sql, type SQLWrapper } from "drizzle-orm";
 import { requestedOrderModelSql } from "./steady-scheme";
+import { publishedModelSql } from "./progressive-model-policy";
 import { resultAttempts } from "./schema";
 
 /** The existing public diagnostic scope, shared by detail and stored-media reads.
@@ -32,7 +33,8 @@ export function publicSimAttemptVisibleSql(
           AND campaign.status IN ('active', 'attention', 'paused', 'completed')
           OR EXISTS (
             SELECT 1 FROM progressive_polar_model_evidence member
-            JOIN progressive_polar_models model ON model.id = member.model_id AND ${requestedOrderModelSql()}
+            JOIN progressive_polar_models model ON model.id = member.model_id
+              AND ${publishedModelSql()} AND ${requestedOrderModelSql()}
             JOIN progressive_polar_fit_work fit ON fit.model_id = model.id
               AND fit.prediction_id = model.prediction_id AND fit.state = 'ready'
             JOIN neuralfoil_predictions prediction ON prediction.id = model.prediction_id
