@@ -2511,6 +2511,42 @@ node --import tsx packages/db/src/recover-steady-momentum.ts --prepare-reopen pr
    reopens work, grants retries, starts a solver or changes scheduling.
    Ambiguous force generation approvals cannot be used for this repair.
 
+#### Withdrawing one reused precise credit
+
+Use a separate Hub review when a stopped precise attempt later completed
+its own unit through an evidence reuse receipt. A skip in the direct
+operator or a failed job is insufficient proof. Start from the approved
+source and the unique recorded reuse edge. Keep the campaign paused and
+all dedicated windows ended, even ones that expired.
+
+```sh
+node --import tsx packages/db/src/recover-steady-momentum.ts --preview-reuse selection.json
+node --import tsx packages/db/src/recover-steady-momentum.ts --apply-reuse reviewed-manifest.json
+```
+
+The selection has the same four scope IDs and exactly one item in
+`attempts` as above. Add one `reuse` object with the following fields.
+
+- Copy `successorUnitId`, `sourceAttemptToken`, `sourceGenerationId` and
+  `sourceExecutionRecipeId` from the exact reuse receipt. The source and
+  credited unit must be identical and in the active current generation.
+- Pin `targetId` and the numeric `aoaDeg` of the precise work.
+- Supply the verified archive's `archiveSha256`, numeric `archiveBytes`,
+  decimal string `generation` and `crc32c`. Keep the dictionary member
+  pins in the original attempt. Preview requires an undisclosed
+  `simpleFoam` order mismatch and refuses independent force ambiguity.
+
+Review the one proposed gap, selection and fit impacts. Pass only the
+returned `manifest` to apply. Apply rechecks the producer, receipt,
+accounting, reservations, stop and current selection under the admission
+and publication locks. A second consumer, pending scope change, live
+transfer or changed ownership blocks repair. No cloud reads are made.
+Recheck the rebuilt fit for a single ineligible observation with no
+coefficients, history or contribution from the withdrawn attempt. The
+raw point, paid attempt outcome, reuse receipt, archived files and
+historical models remain intact. This manifest cannot prepare a retry,
+promote work or change the campaign pause or FAST pilot state.
+
 ### Source-preserving precise execution
 
 The source-preserving adapter uses OpenCFD 2606 numerical revision 2 and the

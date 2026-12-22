@@ -327,6 +327,18 @@ export async function cleanupCampaignFixtures(
             sql`, `,
           )})
       `);
+      // Reuse cascades from the credited unit, but has restrictive source
+      // FKs that can fire before the unit cascade, even in one generation.
+      // Remove only links with both endpoints in the same owned campaign.
+      await db.execute(sql`
+        DELETE FROM progressive_cfd_evidence_reuses reuse
+        USING progressive_generations source
+        JOIN progressive_generations successor ON successor.campaign_id=source.campaign_id
+        JOIN progressive_work work ON work.generation_id=successor.id
+        JOIN progressive_cfd_units unit ON unit.work_id=work.id
+        WHERE source.campaign_id=ANY(${sql.param(campaignIds)}::uuid[])
+          AND source.id=reuse.source_generation_id AND unit.id=reuse.successor_unit_id
+      `);
       await db.execute(sql`
         DELETE FROM progressive_generations generation
         WHERE generation.campaign_id IN (${sql.join(
