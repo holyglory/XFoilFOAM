@@ -112,6 +112,7 @@ async function locallyReady(db: DB, checks: readonly StartCheck[], remoteSlots =
 }
 
 interface StartStep<Value> extends StartCheck {
+  intentDeadline?: number;
   operation: (connection: DB) => Promise<Value>;
   phase: (phase: PermitPhase) => void;
 }
@@ -215,8 +216,9 @@ class PilotPhase<Value> {
   private readonly pending = new Map<string, WaitingStep<Value>[]>();
   private timer?: ReturnType<typeof setTimeout>;
   private readonly remaining: Set<string>;
+  private flushBy = Infinity;
 
-  constructor(private readonly db: DB, ids: readonly string[]) {
+  constructor(private readonly db: DB, ids: readonly string[], private readonly finiteWaitMs = 250) {
     this.remaining = new Set(ids);
   }
 
@@ -225,9 +227,20 @@ class PilotPhase<Value> {
       if (!this.remaining.has(step.envelope.scope.executionId))
         throw new Error("Unassigned or repeated dedicated FAST admission");
       const group = this.pending.get(key) ?? [];
-      group.push({ ...step, queuedAt: performance.now(), resolve, reject });
+      const queuedAt = performance.now();
+      group.push({ ...step, queuedAt, resolve, reject });
       this.pending.set(key, group);
-      this.timer ??= setTimeout(() => this.flush(), 250);
+      // A split repeats the serialized capacity, disk and engine turns. Absorb
+      // brief D owner/probe/grant skew outside the lock. Never defer a short
+      // grant, a different family or the final permit beyond its normal wait.
+      const wait = step.envelope.fastFiniteD &&
+        (step.intentDeadline === undefined || step.intentDeadline - queuedAt >= GLOBAL_ADMISSION_WAIT_MS)
+        ? this.finiteWaitMs : 250;
+      if (queuedAt + wait < this.flushBy) {
+        clearTimeout(this.timer);
+        this.flushBy = queuedAt + wait;
+        this.timer = setTimeout(() => this.flush(), wait);
+      }
       this.leave(step.envelope.scope.executionId);
     });
   }
@@ -239,6 +252,7 @@ class PilotPhase<Value> {
   private flush() {
     clearTimeout(this.timer);
     this.timer = undefined;
+    this.flushBy = Infinity;
     for (const group of this.pending.values())
       void runTogether(this.db, group).catch(error => group.forEach(step => step.reject(error)));
     this.pending.clear();
@@ -253,15 +267,40 @@ export class PilotAdmissionBatch {
   readonly submit: PilotPhase<JobStatus>;
 
   constructor(db: DB, ids: readonly string[], readonly owner: PilotOwner) {
-    this.ready = new PilotPhase(db, ids);
-    this.intent = new PilotPhase(db, ids);
+    // D owner reads can differ by a second, and independent discovery
+    // plus hub authorization by two. A complete group still leaves at once.
+    this.ready = new PilotPhase(db, ids, 1_500);
+    this.intent = new PilotPhase(db, ids, 2_500);
     this.submit = new PilotPhase(db, ids);
   }
 
-  leave(id: string) {
+  // Once a group has finished its engine calls, its independent job writes
+  // can finish out of order. Avoid turning a small difference into separate
+  // refill pages for the rest of the tick. Never wait for an outstanding
+  // probe, grant or engine call here, or block refill indefinitely on a write.
+  private readonly persisting = new Set<string>();
+  private refill?: Promise<void>;
+  private release?: () => void;
+
+  beginFiniteDPersist(id: string) {
+    this.persisting.add(id);
+  }
+
+  leave(id: string, submitted: boolean) {
     this.ready.leave(id);
     this.intent.leave(id);
     this.submit.leave(id);
+    if (!this.persisting.delete(id)) return;
+    if (!this.persisting.size) {
+      this.release?.();
+      this.release = undefined;
+      this.refill = undefined;
+    } else if (submitted) {
+      return this.refill ??= new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 1_000);
+        this.release = () => { clearTimeout(timer); resolve(); };
+      });
+    }
   }
 }
 
@@ -352,8 +391,9 @@ export async function submitProgressiveRemoteJob(
     outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing, pilotWindowId, batch, ordinary);
     return outcome;
   } finally {
-    batch?.leave(executionId);
+    const refill = batch?.leave(executionId, outcome?.kind === "submitted");
     timing.finish(outcome?.kind ?? "error");
+    if (refill) await refill;
   }
 }
 
@@ -600,7 +640,7 @@ async function submitTimedRemoteJob(
   const token = randomUUID();
   let checkpointChanged = false;
   const reservation = await admit(batch?.intent, {
-    envelope, phase: timing.permit("intent"),
+    envelope, intentDeadline: deadline, phase: timing.permit("intent"),
     operation: async (connection) => {
       await connection.execute(
         sql`SELECT id FROM sim_jobs WHERE id = ${executionId}::uuid FOR UPDATE`,
@@ -719,6 +759,7 @@ async function submitTimedRemoteJob(
       kind: "stop_required",
       reason: "The engine acknowledged a different physical case scope",
     };
+  if (finite && key) batch?.beginFiniteDPersist(executionId);
   timing.enter("persist");
   await persistEngineRuntimeForJob(db, executionId, status.engine);
   const [recorded] = await db.execute(sql`
