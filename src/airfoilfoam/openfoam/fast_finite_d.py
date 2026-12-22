@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+from typing import NoReturn
 
 from ..fast_finite_d_admission import finite_d_stamp, validate_finite_d_request
 from ..material_domain import check_material_domain
@@ -338,6 +339,75 @@ class FiniteDRun:
         require(prior == runner.consumed(self.spec), "unmatched billable time")
 
 
+def _verify_cap_archive(directory, outcome):
+    """Bind the rejected attempt's entire inventory to the locally sealed generation."""
+    from ..evidence_store import EvidenceStoreError, verify_local_archive_manifest_members
+
+    base = "a0/evidence/"
+    manifest, = [a for a in outcome.evidence_artifacts if a.kind == "manifest"]
+    bundle, = [a for a in outcome.evidence_artifacts if a.kind == "engine_bundle"]
+    require(manifest.path == base + "evidence_manifest.json" and bundle.path == base + "engine_evidence.tar.zst",
+            "cap archive scope")
+    raw = read(directory / manifest.path)
+    path = directory / bundle.path
+    require(sha(raw) == manifest.sha256 and len(raw) == manifest.byte_size
+            and path.resolve(strict=True) == path.absolute() and path.is_file()
+            and path.stat().st_nlink == 1 and path.stat().st_size == bundle.byte_size, "cap archive identity")
+    files = json.loads(raw)["files"]
+    members = {(base + f["path"], f["role"], f["byteSize"], f["sha256"]) for f in files}
+    require(len(members) == len(files) == len(outcome.evidence_artifacts) - 2
+            and members == {(a.path, a.role, a.byte_size, a.sha256) for a in outcome.evidence_artifacts
+                            if a.kind not in ("manifest", "engine_bundle")}, "cap archive inventory")
+    try:
+        record, count = verify_local_archive_manifest_members(path, expected_manifest=raw)
+    except EvidenceStoreError as exc:
+        raise InfrastructureError("Unverified FAST finite D cap archive") from exc
+    require(record.stored_sha256 == bundle.sha256 and record.stored_size == bundle.byte_size
+            and count == len(files), "cap archive contents")
+
+
+def _reject_primary_cap(directory, outcome, stdout, coefficient, run, runner) -> NoReturn:
+    """A stable force window can reach this guard without a native SIMPLE stop.
+
+    The common verifier has already authenticated the clock, cold start, log
+    and window. Only an uninterrupted primary can prove this negative result.
+    Never construct a positive guard from a trajectory missing its marker.
+    """
+    cap = finite_d_stamp()["maximum_iterations"]
+    cert = outcome.rans_hold_certificate
+    require(outcome.iterations == cap and len(run.calls) == 1 and set(run.snapshots) == {0, cap}
+            and HOLD_MARKER not in stdout and not any(directory.glob("log.ransHold.*"))
+            and not os.path.lexists(directory / "system/ransHold"), "ambiguous SIMPLE stop")
+    log = stdout.rstrip()
+    require(log.endswith("\nEnd") and log.count("\nEnd") == 1, "incomplete cap log")
+    steps = re.split(r"(?m)^Time = (\d+)\n", log[:-4])
+    require(len(steps) == 2 * cap + 1 and log.count("\nTime = ") == cap, "incomplete cap timeline")
+    header = steps[0]
+    hold._header(header)
+    require(re.findall(r"(?im)^.*\b(?:SIMPLE|converg\w*)\b.*$", header) == ["SIMPLE: convergence criteria"]
+            and re.findall(r"(?m)^ +field (\w+)\s+tolerance (\S+)$", header) ==
+            [(name, "0.0001") for name in ("p", "U", "e", "k", "omega")], "cap convergence criteria")
+    for step in range(1, cap + 1):
+        require(steps[2 * step - 1] == str(step), "cap timeline")
+        bounded = hold._step(steps[2 * step])
+        require(not bounded or step < cert.start_iteration, "limited final cap window")
+    hold._forces(directory, outcome, coefficient, [0], cert)
+    require(outcome.cd > 0, "cap drag")
+    hold._final_y_plus(directory, outcome, cap)
+    _compact_fields(directory, outcome, cert, run)
+    _verify_cap_archive(directory, outcome)
+    runner.check_owner()
+    raise HardSolverError(f"FAST finite D reached the {cap}-iteration cap without native SIMPLE convergence")
+
+
+def _compact_fields(directory, outcome, window, run):
+    end = window.end_iteration
+    peak, sonic = fast_gas_fields.final_mach(directory, outcome, end, run.context.gas, run.pin, compact=True)
+    require(not sonic and math.isclose(peak, run.snapshots[end]["cells"]["max_mach"], rel_tol=1e-14),
+            "independent Mach replay")
+    return dict(max_local_mach=peak, sonic_cells=0, **hold.compact_members(directory, outcome, window))
+
+
 def guard_finite_d_hold(directory, outcome, stdout, coefficient, runner):
     """Emit the distinct positive proof only after archived, post-hold replay."""
     run = outcome.finite_d_run
@@ -351,17 +421,15 @@ def guard_finite_d_hold(directory, outcome, stdout, coefficient, runner):
         raise HardSolverError("FAST finite D has no certified hold")
     try:
         run.verify_clock(runner, stdout)
-        proof, reason = hold.prove_rho_hold(directory, outcome, stdout, coefficient, run.verify_startup)
+        try:
+            proof, reason = hold.prove_rho_hold(directory, outcome, stdout, coefficient, run.verify_startup)
+        except hold._MissingSimpleConvergence:
+            _reject_primary_cap(directory, outcome, stdout, coefficient, run, runner)
         if proof is None:
             raise HardSolverError("FAST finite D refused " + reason)
-        peak, sonic = fast_gas_fields.final_mach(
-            directory, outcome, proof.end_iteration, run.context.gas, run.pin, compact=True,
-        )
-        require(not sonic and math.isclose(peak, run.snapshots[proof.end_iteration]["cells"]["max_mach"],
-                                           rel_tol=1e-14), "independent Mach replay")
         outcome.fast_finite_d_hold_guard = FastFiniteDHoldGuard(
             **proof.model_dump(), startup_sha256=sha(run.document()), mesh_manifest_sha256=run.pin,
-            max_local_mach=peak, sonic_cells=0, **hold.compact_members(directory, outcome, proof),
+            **_compact_fields(directory, outcome, proof, run),
         )
     except (hold._Unproven, OSError, ValueError, TypeError, KeyError, IndexError, ArithmeticError) as exc:
         raise InfrastructureError("Unverified FAST finite D hold evidence") from exc

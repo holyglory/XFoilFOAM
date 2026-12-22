@@ -116,12 +116,19 @@ def _startup(directory, outcome) -> bool:
     return True
 
 
+class _MissingSimpleConvergence(_Unproven):
+    """Absence alone proves neither convergence nor a numerical failure."""
+
+
 def _steps(directory, outcome, stdout, end):
     # Consume exactly the separator added by complete_rans_hold, preserving
     # every byte of the original stdout of each continued invocation.
     parts = re.split(rf"\n{HOLD_MARKER} ([^\n]*)\n", stdout)
     _require(len(parts) // 2 == stdout.count(HOLD_MARKER) <= (_CAP - 1) // _SIZE, "hold_chain")
-    _require(stdout.count("SIMPLE solution converged in ") == 1, "native_convergence")
+    markers = stdout.count("SIMPLE solution converged in ")
+    if not markers:
+        raise _MissingSimpleConvergence("native_convergence")
+    _require(markers == 1, "native_convergence")
     holds = {}
     for path in directory.glob("log.ransHold.*"):
         identifier = path.name.removeprefix("log.ransHold.")

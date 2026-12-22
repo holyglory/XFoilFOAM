@@ -2517,6 +2517,9 @@ def test_finite_d_requires_authenticated_explicit_exact_scope(finite_d_request, 
     "unsafe_primary", "pressure_log", "pressure", "material", "turbulence", "sonic", "patch_sonic",
     "archive_drift", "flux_drift", "endpoint", "wrong_patch", "budget", "hold_drift", "hold_material",
     "auto96", "control", "changed_owner",
+    "cap_proved", "cap_converged", "cap_short", "cap_timeout", "cap_unread", "cap_truncated", "cap_gap",
+    "cap_partial", "cap_criteria", "cap_duplicate", "cap_wrong_stop", "cap_missing_force", "cap_limited",
+    "cap_clock", "cap_bundle", "cap_endpoint",
 ])
 def test_finite_d_registered_single_trajectory(archive_tmp_path, monkeypatch, finite_d_request, fault):
     import hashlib
@@ -2558,7 +2561,7 @@ def test_finite_d_registered_single_trajectory(archive_tmp_path, monkeypatch, fi
             jobs.execute_job(job, source, settings=settings, store=store)
         assert not history.invocations
         return
-    if fault in ("archive_drift", "flux_drift", "endpoint", "hold_drift"):
+    if fault in ("archive_drift", "flux_drift", "endpoint", "hold_drift", "cap_clock", "cap_bundle", "cap_endpoint"):
         archive = pipeline._archive_case_evidence
 
         def changed(case, post, outcome, **kwargs):
@@ -2568,7 +2571,14 @@ def test_finite_d_registered_single_trajectory(archive_tmp_path, monkeypatch, fi
                 path.write_text(path.read_text().replace("0.45;", "0.3;"))
                 return archive(case, post, outcome, **kwargs)
             archive(case, post, outcome, **kwargs)
-            if fault == "archive_drift":
+            if fault == "cap_clock":
+                outcome.finite_d_run.calls[0]["after"] -= 0.001
+            elif fault == "cap_bundle":
+                path = case / "a0/evidence/engine_evidence.tar.zst"
+                path.write_bytes(path.read_bytes()[:-1])
+            elif fault == "cap_endpoint":
+                (case / "2300").rename(case / "2299")
+            elif fault == "archive_drift":
                 receipt, = [a for a in outcome.evidence_artifacts if a.path.endswith("fast_finite_d/startup.json")]
                 receipt.sha256 = "f"*64
             elif fault == "flux_drift":
@@ -2590,6 +2600,32 @@ def test_finite_d_registered_single_trajectory(archive_tmp_path, monkeypatch, fi
     assert result.scheduling.resolved_case_concurrency == 1
     assert not point.first_order_fallback and point.solver_budget.limit_seconds == 900
     assert point.fast_rho_tail_hold_guard is point.fast_gas_selector_hold_guard is point.fast_wake_hold_guard is None
+    if (fault or "").startswith("cap_"):
+        assert 0 < point.solver_active_seconds < 900 and not point.solver_budget.exhausted
+        assert history.invocations == [(0, 2299 if fault == "cap_short" else 2300)]
+        assert not point.unsteady and not source.solver.transient_fallback
+        assert source.solver.rans_failure_policy == "continue"
+        if fault == "cap_converged":
+            assert result.state == "completed" and polar.points == [point] and point.converged
+            assert point.fast_finite_d_hold_guard.end_iteration == point.iterations == 2300
+            assert point.rans_hold_certificate.certified
+            return
+        # A measured rejection belongs to the attempt, not a job-level launch failure.
+        assert result.state == "failed" and result.failure_disposition is None, detail
+        if fault == "cap_proved":
+            assert point.iterations == 2300 and point.failure_disposition == "hard_solver", detail
+            assert "2300-iteration cap without native SIMPLE convergence" in point.error
+            base = store.job_dir(job) / "cases" / point.case_slug / "a0/evidence"
+            record, count = verify_local_archive_manifest_members(
+                base/"engine_evidence.tar.zst", expected_manifest=(base/"evidence_manifest.json").read_bytes(),
+            )
+            bundle, = [a for a in point.evidence_artifacts if a.kind == "engine_bundle"]
+            assert count > 20 and record.stored_sha256 == bundle.sha256
+            call, = json.loads((base/"openfoam/fast_finite_d/startup.json").read_bytes())["calls"]
+            assert call["exit"] == 0 and not call["timed_out"] and not call["restart"]
+            assert call["before"] == 0 and call["after"] == point.solver_active_seconds
+        else:
+            assert point.failure_disposition == "infrastructure", detail
     if fault not in (None, "continued", "auto96"):
         assert not polar.points and not point.converged and point.rans_hold_certificate is None, detail
         assert "fast_finite_d_hold_guard" not in point.model_dump()

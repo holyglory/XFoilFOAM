@@ -103,6 +103,32 @@ def _fields(directory, fault):
         )
 
 
+def _primary_log(text, end, fault):
+    # Mirror the OpenCFD convergence criteria block from both real capped
+    # primaries. Their force channels held even though SIMPLE never stopped.
+    marker = f"SIMPLE solution converged in {end} iterations"
+    setup = "SIMPLE: convergence criteria\n" + "".join(
+        f"    field {field}\t tolerance 0.0001\n" for field in ("p", "U", "e", "k", "omega")
+    )
+    text = text.replace("Starting time loop", setup + "Starting time loop")
+    if fault == "cap_converged":
+        return text
+    if fault == "cap_duplicate":
+        return text.replace(marker, marker + "\n" + marker)
+    if fault == "cap_wrong_stop":
+        return text.replace(marker, "SIMPLE solution converged in 2299 iterations")
+    text = text.replace(marker, "")
+    if fault == "cap_truncated":
+        return text.removesuffix("End\n\n")
+    if fault == "cap_gap":
+        return text.replace("Time = 113\n", "Time = 114\n")
+    if fault == "cap_partial":
+        return text.replace("Solving for e,", "Solving for h,", 1)
+    if fault == "cap_criteria":
+        return text.replace("tolerance 0.0001", "tolerance 0.01", 1)
+    return text
+
+
 def applications(monkeypatch, settings, root, fault):
     """Keep the real launch, metering, wall check, read observer and postprocessing evidence."""
     trace = root/"stdout"
@@ -112,17 +138,20 @@ def applications(monkeypatch, settings, root, fault):
         "sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())\n"
     )
     inputs = ["system/fvSolution", "0/U", "0/flux105/U.patches", "0/p", "0/T", "0/phi", "0/flux105/phi.patches"]
-    if fault == "header_only":
+    if fault in ("header_only", "cap_unread"):
         inputs.pop()
     command = shlex.join([sys.executable, "-c", child, str(trace), *inputs])
     bashrc = root/"fixture-bashrc"
     bashrc.write_text(f"rhoSimpleFoam() {{ exec {command}; }}\n")
     settings.openfoam_bashrc = str(bashrc)
     continued = fault in ("continued", "unsafe_primary", "hold_drift", "hold_material", "budget")
-    history = RhoTailRunner(60 if continued else 260, {
+    cap = (fault or "").startswith("cap_")
+    initial = (2299 if fault == "cap_short" else 2300) if cap else (60 if continued else 260)
+    history = RhoTailRunner(initial, {
         "pressure_log": {1: "pressureControl: p min -2431\n"},
         "turbulence": {239: "bounding omega, min: -1\n"},
-    }.get(fault, {}), fault)
+        "cap_limited": {2299: "bounding k, min: -1\n"},
+    }.get(fault, {}), "stable_primary" if cap else fault)
 
     if fault == "budget":
         from types import SimpleNamespace
@@ -161,6 +190,11 @@ def applications(monkeypatch, settings, root, fault):
                     return RunResult(command, 1, "failed physical command\n")
                 result = history.solver(case_dir, command, 1, timeout, restart=bool(history.invocations))
                 end = history.invocations[-1][1]
+                if cap:
+                    result.stdout = _primary_log(result.stdout, end, fault)
+                    if fault == "cap_missing_force":
+                        path = case_dir/"postProcessing/forceCoeffs1/0/coefficient.dat"
+                        path.write_text(path.read_text().replace("\n42 0.02", "\n43 0.02"))
                 fields = "sonic" if fault == "unsafe_primary" and end == 60 else fault
                 if fault == "hold_material" and end == 260:
                     fields = "material"
@@ -168,11 +202,13 @@ def applications(monkeypatch, settings, root, fault):
                 trace.write_text(result.stdout)
                 actual = super().run(case_dir, command, timeout=min(timeout, 8), monitor=monitor)
                 assert actual == result
+                if fault == "cap_timeout":
+                    return RunResult(command, 124, actual.stdout, timed_out=True)
                 return actual
             if "yPlus" in command:
                 return history.run(case_dir, command)
             if command == OPENCFD_2606.vtk_latest_time_command:
-                export = case_dir / "VTK" / f"{case_dir.name}_260"
+                export = case_dir / "VTK" / f"{case_dir.name}_{history.invocations[-1][1]}"
                 export.mkdir(parents=True)
                 (export/"internal.vtu").write_bytes(b"fixture exported field")
                 return RunResult(command, 0, "")
