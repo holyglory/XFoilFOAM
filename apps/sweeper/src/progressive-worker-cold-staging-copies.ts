@@ -928,7 +928,28 @@ async function withHistoricalSql<T>(
 // One optional cold process at a time bounds aggregate heap/decoded buffers.
 // Busy, failed and oversized tasks preserve ordinary ingestion; active/warm
 // selection and explicit recovery never wait for this process.
-let coldPreparationRunning = false;
+let coldPreparation: { db: DB; job: string; done: AbortController } | undefined;
+
+// The ordinary ingest lease belongs to the job, not to an individual
+// sequence. Neither other jobs nor other databases share this proof.
+export function historicalStagingInProgress(
+  db: DB,
+  job: string,
+): AbortSignal | undefined {
+  return coldPreparation?.db === db && coldPreparation.job === job
+    ? coldPreparation.done.signal
+    : undefined;
+}
+
+function occupyColdPreparation(db: DB, job: string) {
+  if (coldPreparation) return;
+  const done = new AbortController();
+  coldPreparation = { db, job, done };
+  return () => {
+    coldPreparation = undefined;
+    done.abort();
+  };
+}
 
 // Only this factory's root pool can opt in. In particular, a transaction,
 // proxy or explicitly supplied database must never be redirected to the env DB.
@@ -950,12 +971,9 @@ export async function coverIsolatedHistoricalWorkerStagingCopies(
   if (!defaultHistoricalDatabases.has(db) || db instanceof PgTransaction)
     return null;
   if (options.signal?.aborted) throw new Error("Historical preparation aborted");
-  if (
-    defaultHistoricalDatabases.get(db) !== databaseUrl() ||
-    coldPreparationRunning
-  )
-    return 0;
-  coldPreparationRunning = true;
+  if (defaultHistoricalDatabases.get(db) !== databaseUrl()) return 0;
+  const release = occupyColdPreparation(db, job);
+  if (!release) return 0;
   const expires = Date.now() + PREPARATION_MS;
   try {
     // Only the exact installer-created default pool opts in. The child uses
@@ -978,7 +996,7 @@ export async function coverIsolatedHistoricalWorkerStagingCopies(
     );
   } finally {
     // The supervisor has reaped the process before this shared slot is free.
-    coldPreparationRunning = false;
+    release();
   }
 }
 
@@ -1037,8 +1055,8 @@ export async function prepareHistoricalWorkerStagingCopies(
   options: { signal?: AbortSignal; onPageRead?: () => void } = {},
 ): Promise<HistoricalWorkerStagingPreparation | null> {
   if (options.signal?.aborted) throw new Error("Historical preparation aborted");
-  if (coldPreparationRunning) return null;
-  coldPreparationRunning = true;
+  const release = occupyColdPreparation(db, job);
+  if (!release) return null;
   const started = Date.now(),
     expires = started + PREPARATION_MS;
   try {
@@ -1076,7 +1094,7 @@ export async function prepareHistoricalWorkerStagingCopies(
     return token;
   } finally {
     // Includes termination/reaping and any caller-owned SQL rollback/drain.
-    coldPreparationRunning = false;
+    release();
   }
 }
 

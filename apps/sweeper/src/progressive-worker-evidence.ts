@@ -31,6 +31,7 @@ import {
   prepareHistoricalWorkerStagingCopies,
   coverPreparedHistoricalWorkerStagingCopies,
   coverIsolatedHistoricalWorkerStagingCopies,
+  historicalStagingInProgress,
 } from "./progressive-worker-cold-staging-copies";
 import { reusableProgressiveReportAttempts } from "./progressive-evidence-reuse";
 import {
@@ -463,25 +464,31 @@ export async function stageNextProgressiveWorkerEvidence(
       });
       if (!selected) return undefined;
       if (hooks.signal?.aborted) return undefined;
-      if (selected.large_local === true) {
-        const busy = localProofs.get(db);
+      const isolatedHistory = selected.cold_history === true || selected.large_local === true;
+      if (selected.closed_history === true && isolatedHistory) {
+        // A busy child has not disproved coverage. Another preference can
+        // select this same closed job while its page is being authenticated.
+        // Yield without taking the job lease, then select and recheck afresh.
+        const busy = (selected.large_local === true ? localProofs.get(db)?.signal : undefined)
+          ?? historicalStagingInProgress(db, String(selected.sim_job_id));
         if (busy) {
           // No SQL borrower is held here. Bound the wait so fresh active work
           // gets another turn even during a slow proof. Avoid a ready-wake spin.
-          const signal = hooks.signal ? AbortSignal.any([busy.signal, hooks.signal]) : busy.signal;
+          const signal = hooks.signal ? AbortSignal.any([busy, hooks.signal]) : busy;
           await delay(500, undefined, { signal }).catch((error) => {
             if (!signal.aborted) throw error;
           });
           return undefined;
         }
-        localProof = new AbortController();
-        localProofs.set(db, localProof);
+        if (selected.large_local === true) {
+          localProof = new AbortController();
+          localProofs.set(db, localProof);
+        }
       }
       pending = {
         sim_job_id: String(selected.sim_job_id),
         sequence: Number(selected.sequence),
       };
-      const isolatedHistory = selected.cold_history === true || selected.large_local === true;
       if (selected.closed_history === true) {
         const { sim_job_id, sequence } = pending;
         // Cold originals and large normalized payloads are prepared before

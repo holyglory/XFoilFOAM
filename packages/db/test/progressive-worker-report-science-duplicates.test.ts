@@ -25,6 +25,7 @@ import { encodeLegacyPage } from "../src/legacy-report-storage-codec";
 import * as legacyPageCodec from "../src/legacy-report-storage-codec";
 import * as productPageReads from "../../../apps/sweeper/src/legacy-worker-report-product-read";
 import * as coldStaging from "../../../apps/sweeper/src/progressive-worker-cold-staging-copies";
+import * as coldSupervisor from "../../../apps/sweeper/src/progressive-worker-cold-staging-supervisor";
 import {
   prepareHistoricalWorkerStagingCopies,
   coverPreparedHistoricalWorkerStagingCopies,
@@ -3292,13 +3293,40 @@ it("contains real ROOT cold lock/idle failures, joins workers and retries withou
         await root.db.execute(
           sql`DELETE FROM progressive_worker_staging_copies WHERE sim_job_id=${f.executionId}::uuid`,
         );
-        // Retry through the production selector/factory, with no RPC preparation
-        // or new evidence lease/attempt. Repeated selection cannot invent success.
-        expect(
-          await stageNextProgressiveWorkerEvidence(root.db, noEngine, {
-            afterEvidenceClaimed: claimed,
-          }),
-        ).toBe(true);
+        // The two service preferences can select the same archived page.
+        // Hold the real supervisor at admission, before it takes any locks.
+        // A busy slot must not turn a closed job into an ingesting worker.
+        const owner = sql`SELECT status,xmin::text,ingest_lease_token FROM sim_jobs
+          WHERE id=${f.executionId}::uuid`;
+        const untouched = await observer.db.execute(owner);
+        const entered = restoreGate(), resume = restoreGate();
+        const run = coldSupervisor.runHistoricalStagingProcess;
+        const supervisor = vi.spyOn(coldSupervisor, "runHistoricalStagingProcess")
+          .mockImplementationOnce(async (request, options) => {
+            entered.resolve();
+            await resume.promise;
+            return run(request, options);
+          });
+        const retry = stageNextProgressiveWorkerEvidence(root.db, noEngine, {
+          afterEvidenceClaimed: claimed,
+        });
+        try {
+          await Promise.race([entered.promise, retry.then(() => {
+            throw new Error("Missing historical preparation");
+          })]);
+          expect(await stageNextProgressiveWorkerEvidence(root.db, noEngine, {
+            preferActive: true, afterEvidenceClaimed: claimed,
+          })).toBe(false);
+          expect(await observer.db.execute(owner)).toEqual(untouched);
+          expect(await coveredRows(f)).toEqual([]);
+          expect(await retainedArchiveState(f)).toEqual(before);
+        } finally {
+          resume.resolve();
+          await retry.catch(() => {});
+          supervisor.mockRestore();
+        }
+        expect(await retry).toBe(true);
+        expect(await observer.db.execute(owner)).toEqual(untouched);
         expect(legacy).not.toHaveBeenCalled();
         expect(claimed).not.toHaveBeenCalled();
         expect((await coveredRows(f)).map((r) => r.sequence)).toEqual([3473]);
