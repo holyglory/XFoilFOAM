@@ -57,7 +57,7 @@ import {
 } from "./closed-working-file-read-lane";
 import { configuredDeploymentRole } from "./config";
 import { assertRegisteredCheckpointReleased } from "./registered-retention-owner";
-import { FileRetentionHold, RetentionFiles } from "./retention-files";
+import { type FiniteDRetirement, FileRetentionHold, RetentionFiles } from "./retention-files";
 import {
   prepareWorkerRetirementFrameImages,
   WorkerFrameImageTransferBudget,
@@ -107,6 +107,7 @@ type Packet = {
   manifests?: ClosedProgressiveManifest[];
   readbacks?: ClosedProgressiveReadback[];
   ransTimes?: Record<string, string>;
+  finiteD?: FiniteDRetirement;
   originalMedia?: WorkerRetirementOriginalMedia[];
   selectedMedia?: WorkerRetirementOriginalMedia[];
   selectedMediaInventory?: {
@@ -948,6 +949,10 @@ async function retireClosedWorkerJobInternal(
             if (id !== job || !upload || !uuid.test(upload) || times[upload] !== undefined)
               throw Error("Ambiguous archived steady time owner");
             times[upload] = encoded;
+          }, proof => {
+            if (id !== job || !uuid.test(proof.upload) || packet.finiteD)
+              throw Error("Ambiguous finite D retirement owner");
+            packet.finiteD = proof;
           });
         },
         async reclaimClosedProgressiveFiles(
@@ -1011,6 +1016,7 @@ async function retireClosedWorkerJobInternal(
       replay.readbacks.length !== saved.verifiedArchives ||
       !replay.readbacks.every((r) => r.restored) ||
       replay.points.length !== saved.verifiedArchives ||
+      (packet.finiteD && (replay.points.length !== 1 || replay.points[0]?.pointSignature !== packet.finiteD.pointSignature)) ||
       replay.points.some(
         (p) =>
           (!prior.media.length

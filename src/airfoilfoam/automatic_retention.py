@@ -81,6 +81,9 @@ def manifest_identity(root, proof):
 
 
 _RANS_TIME_LIMIT = 8192
+_FINITE_D_START = "openfoam/fast_finite_d/startup.json"
+_FINITE_D_START_LIMIT = 128 * 1024
+_FINITE_D_RESULT_LIMIT = 4 * 1024**2
 
 
 def _saved_rans_time(manifest, members):
@@ -120,12 +123,20 @@ def restore_archive(root, packet, stream):
     # bytes. Extract them in the same full verified pass, keeping the original
     # deterministic sample and durable restore identity exactly as before.
     saved = _saved_rans_time(manifest, members) if packet.get("captureRansTime") is True else None
+    # The D receipt lives only in the archive after local reclaim. Capture it
+    # during this same verified pass, solely for the native retirement peer.
+    starts = [row for row in members if row["path"] == _FINITE_D_START] if packet.get("captureFiniteD") is True else []
+    if starts:
+        require(len(starts) == 1 and manifest["methodKey"] == "openfoam.rans" and manifest["unsteady"] is False
+                and starts[0]["role"] == "quality_evidence" and type(starts[0]["byteSize"]) is int
+                and 0 < starts[0]["byteSize"] <= _FINITE_D_START_LIMIT, "invalid archived finite D startup")
     extra = {}
     prefixes = [sample_name]
     required = pointer.stored_size + sample_size + len(raw)
-    if saved and saved["path"] != sample_name:
-        prefixes.append(saved["path"])
-        required += saved["byteSize"]
+    for member in [saved, *starts]:
+        if member and member["path"] != sample_name:
+            prefixes.append(member["path"])
+            required += member["byteSize"]
     # Use an anonymous file for the compressed stream. SIGTERM or a container restart closes it.
     with tempfile.TemporaryFile() as archive:
         scratch = Path(tempfile.gettempdir())
@@ -158,6 +169,16 @@ def restore_archive(root, packet, stream):
                 require(len(body) == saved["byteSize"] and hashlib.sha256(body).hexdigest() == saved["sha256"],
                         "restored steady time differs from the original manifest")
                 extra["ransTime"] = base64.b64encode(body).decode("ascii")
+            if starts:
+                with (restored / _FINITE_D_START).open("rb") as source:
+                    body = source.read(_FINITE_D_START_LIMIT + 1)
+                require(len(body) == starts[0]["byteSize"] and hashlib.sha256(body).hexdigest() == starts[0]["sha256"],
+                        "restored finite D startup differs from the original manifest")
+                # The controller computes the canonical reported point signature
+                # from these exact bytes. Recheck them under the publication lock.
+                result, _ = regular_json(root / "result.json", _FINITE_D_RESULT_LIMIT)
+                extra["finiteD"] = {"startup": base64.b64encode(body).decode("ascii"),
+                                    "result": base64.b64encode(result).decode("ascii")}
     return {"manifestSha256": proof["manifestSha256"], "memberSetSha256": set_sha, "memberCount": count,
             "sample": {"path": sample_name, "byteSize": sample_size, "sha256": sample_sha}, **extra}
 

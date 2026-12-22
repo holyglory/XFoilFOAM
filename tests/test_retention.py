@@ -27,6 +27,7 @@ from airfoilfoam.material_domain import material_domain_failure
 from airfoilfoam.openfoam.runner import RunResult
 from airfoilfoam.pipeline import CaseOutcome
 from airfoilfoam.retention import JobRetentionRefused, delete_job_dir, strip_job_dir
+from test_api import fast_wake_request, finite_d_request, rho_tail_request  # noqa: F401
 from test_hz_processor_custody import (  # noqa: F401
     _assert_terminal_rank_effect,
     _inventory_snapshot,
@@ -6427,6 +6428,58 @@ def _retirement_pressure_start(case, variant, fault):
 
 
 @pytest.fixture
+def retirement_finite_d(tmp_path, monkeypatch, finite_d_request):
+    """Use the gateway fixture's registered native D producer, including a real hold restart."""
+    from types import SimpleNamespace
+    from airfoilfoam import jobs
+    from airfoilfoam.models import PolarRequest
+    from airfoilfoam.storage import JobStore
+    from airfoilfoam.submission import register_stable_submission
+    from finite_d_fixture import applications
+
+    volume = tmp_path / "producer"
+    volume.mkdir()
+    settings = Settings(data_dir=volume, cache_dir=volume / "cache", cpu_token_state_path=volume / "tokens.json",
+                        worker_cpu_budget=1, case_concurrency=1, solver_processes=1, openfoam_runner="local",
+                        enable_fast_finite_d=True)
+    source = PolarRequest.model_validate(finite_d_request)
+    job = str(source.execution_id)
+    store = JobStore(settings)
+    with monkeypatch.context() as native:
+        applications(native, settings, volume, "continued")
+        register_stable_submission(store, source, lambda identity, _: identity)
+        result = jobs.execute_job(job, source, settings=settings, store=store)
+    polar, = result.polars
+    point, = polar.attempts
+    assert point.converged and point.fast_finite_d_hold_guard and polar.points == [point]
+    return SimpleNamespace(job=job, root=store.job_dir(job), submission=store.submission_dir(job),
+                           polar=polar.model_dump(mode="json"), point=point.model_dump(mode="json"))
+
+
+def _finite_retirement_read(volume, job, proof, archive, path):
+    """Round-trip the real file peer and registered signature function without network or a database."""
+    import subprocess
+    import sys
+
+    run = subprocess.run(["node", "--import", "tsx", "--input-type=module", "-e", """
+        import {RetentionFiles} from './src/retention-files.ts';
+        import {readFileSync,createReadStream} from 'node:fs';
+        import {Readable} from 'node:stream';
+        const {volume,job,proof,archive,path}=JSON.parse(readFileSync(0,'utf8'));
+        const peer=new RetentionFiles(volume);
+        await peer.reclaimClosedProgressiveFiles(job,[proof]);
+        let finite;
+        const verified=await peer.restoreArchive(job,proof,archive,Readable.toWeb(createReadStream(path)),
+          AbortSignal.timeout(30000),undefined,value=>{finite=value});
+        process.stdout.write(JSON.stringify({verified,finite}));
+    """], cwd=Path(__file__).parents[1] / "apps/sweeper",
+        input=json.dumps(dict(volume=str(volume), job=job, proof=proof, archive=archive, path=str(path))),
+        env={**os.environ, "AIRFOILFOAM_RETENTION_PYTHON": sys.executable}, text=True, capture_output=True, timeout=60)
+    assert run.returncode == 0, run.stderr[-1200:]
+    return json.loads(run.stdout)
+
+
+@pytest.fixture
 def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     """The native stdin/controller boundary with eight real, fully restored archives.
 
@@ -6455,12 +6508,14 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     material_diagnostic_count = options.get("materialDiagnostics", 0) if isinstance(options, dict) else 0
     pressure = options.get("pressure") if isinstance(options, dict) else None
     pressure_fault = options.get("pressureFault") if pressure else None
+    finite_fault = options.get("finiteDFault") if isinstance(options, dict) else None
+    finite = request.getfixturevalue("retirement_finite_d") if options == "finite-d" or finite_fault else None
     cancelled_partial = isinstance(partial_count, int) and partial_count > 0
     empty = options == "failed-no-media"
     legacy_rans = options == "closed-stripped-rans"
-    rans = marched or bool(pressure) or options == "accepted-rans" or legacy_rans or bool(legacy_count) or (
+    rans = marched or bool(pressure) or bool(finite) or options == "accepted-rans" or legacy_rans or bool(legacy_count) or (
         isinstance(options, dict) and options.get("acceptedRans", False))
-    job = "8810be0c-7dae-4539-9024-a738a4950e7b"
+    job = finite.job if finite else "8810be0c-7dae-4539-9024-a738a4950e7b"
     root = tmp_path / "jobs" / job
     fence = tmp_path / "submissions" / job
     sha = lambda raw: hashlib.sha256(raw).hexdigest()
@@ -6491,6 +6546,16 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         for key in ("receipt", "readback"):
             row[key]["sourceSha256"] = source_hash(row[key]["source"])
 
+    def bind_archive(folder, auth):
+        _write_json(folder / "brokered_hub_binding.database.json", {"schemaVersion": 1,
+                    "state": "hub_progressive_custody", "authorization": auth})
+        intent = {"schemaVersion": 1, "kind": "brokered-local-evidence-reclaim-intent", "authorization": auth,
+                  "paths": [], "plannedPathCount": 0, "plannedBytes": 0}
+        _write_json(folder / "brokered_local_reclaim.intent.json", intent)
+        _write_json(folder / "brokered_local_reclaim.json", {"schemaVersion": 1, "state": "complete", "authorization": auth,
+                    "deletedPaths": [], "bytesDeleted": 0,
+                    "intentSha256": sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode())})
+
     _write(root / ".execute.lock", b"")
     if not (isinstance(options, dict) and options.get("missingPublication")):
         _write(root / ".publication.lock", b"")
@@ -6500,12 +6565,16 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                     "recorded_at": "2026-01-01", "request_sha256": "1" * 64})
     _write_json(root / "request.json", {"execution_id": job})
     state = "cancelled" if cancelled_partial else ("failed" if empty else "completed")
-    case_count = 1 if pressure else partial_count or legacy_count or material_diagnostic_count or 8
+    case_count = 1 if pressure or finite else partial_count or legacy_count or material_diagnostic_count or 8
     total_cases = 5 if cancelled_partial else case_count
     _write_json(root / "status.json", {"job_id": job, "state": state, "phase": state,
                 "completed_cases": case_count, "total_cases": total_cases, "active_pids": [], "cpu_tokens_held": 0,
                 "cpu_tokens_waiting": 0, "active_solver": None, "active_case_slug": None})
-    mesh_dir = root / "cases/c0p05_u166/constant/polyMesh"
+    slug = finite.point["case_slug"] if finite else "c0p05_u166"
+    mesh_dir = root / "cases" / slug / "constant/polyMesh"
+    if finite:
+        _write(root / "request.json", (finite.root / "request.json").read_bytes())
+        _write(fence / ".submission-dispatching.json", (finite.submission / ".submission-dispatching.json").read_bytes())
     if pressure:
         decision, pressure_point, selector_members = _retirement_pressure_start(mesh_dir.parents[1], pressure, pressure_fault)
     if marched:
@@ -6523,13 +6592,13 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     fields = ("vorticity", "turbulent_viscosity", "turbulent_kinetic_energy", "velocity_x", "velocity_y",
               "pressure", "pressure_coefficient", "velocity_magnitude")
     for index, angle in enumerate(range(-5, -5 + case_count)):
-        if pressure:
+        if pressure or finite:
             angle = 0
         if index == 7 and isinstance(options, dict) and "angle" in options:
             angle = options["angle"]
-        case = root / "cases/c0p05_u166"
+        case = root / "cases" / slug
         solver = case if rans else case / f"transient_a{index}"
-        directory = f"cases/c0p05_u166/a{index}/evidence"
+        directory = f"cases/{slug}/a{index}/evidence"
         folder = root / directory
         images = {}
         kept = []
@@ -6551,10 +6620,35 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                 images[field] = f"a{index}/images/{field}.png"
                 kept.append({"path": thumb.relative_to(root).as_posix(), "field": field,
                              "sha256": sha(thumb.read_bytes()), "byteSize": thumb.stat().st_size})
-        members = {} if marched else {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
+        members = {} if marched or finite else {f"time_directories/1/{field}": f"original {index} {field}".encode() for field in ("U", "p")}
         for name, raw in members.items():
             _write(solver / Path(name).relative_to("time_directories"), raw)
         pressure_roles = {}
+        if finite:
+            # Use the actual D archive inputs, hold and final fields. The mock
+            # renderer does not produce native VTK, covered by the marched cases.
+            origin = finite.root / "cases" / slug
+            for entry in finite.point["evidence_artifacts"]:
+                name = entry["path"].removeprefix("a0/evidence/")
+                if not name.startswith(("openfoam/", "time_directories/")):
+                    continue
+                raw = (origin / entry["path"]).read_bytes()
+                assert sha(raw) == entry["sha256"]
+                members[name] = raw
+                pressure_roles[name] = entry["role"]
+            for tree in ("0", "system", "constant", "postProcessing", str(finite.point["iterations"])):
+                shutil.copytree(origin / tree, case / tree, dirs_exist_ok=True)
+            for log in origin.glob("log.*"):
+                _write(case / log.name, log.read_bytes())
+            patch = "openfoam/fast_finite_d/0/flux105/U.patches"
+            if finite_fault == "missing":
+                del members[patch], pressure_roles[patch]
+            elif finite_fault == "role":
+                pressure_roles[patch] = "log"
+            elif finite_fault == "foreign":
+                members[patch] = members[patch.replace("U.patches", "phi.patches")]
+            elif finite_fault == "guard":
+                finite.point.pop("fast_finite_d_hold_guard")
         if pressure:
             slug = "other" if pressure_fault == "wrong-case" else case.name
             for path in (case / "pressure_initialization").rglob("*"):
@@ -6593,7 +6687,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
                 body = f"exact initializer {index} {name}".encode()
                 _write(case / "pressure_initialization" / initializer / name, body)
                 members[f"openfoam/pressure_initialization/{case.name}/{initializer}/{name}"] = body
-        if rans:
+        if rans and not finite:
             log = f"Time = {index + 1}\nconverged steady solver\n".encode()
             members[f"openfoam/logs/{case.name}/log.simpleFoam"] = log
             _write(case / "log.simpleFoam", log)
@@ -6675,30 +6769,25 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         auth = {"jobId": job, "caseSlug": case.name, "evidenceBase": f"a{index}/evidence", "receiptHmac": "f" * 64,
                 "receipt": {"schemaVersion": 1, "kind": "hub-progressive-evidence-custody", "source": signed_source,
                             "brokeredUploadId": upload, "remote": archive}}
-        _write_json(folder / "brokered_hub_binding.database.json", {"schemaVersion": 1,
-                    "state": "hub_progressive_custody", "authorization": auth})
-        intent = {"schemaVersion": 1, "kind": "brokered-local-evidence-reclaim-intent", "authorization": auth,
-                  "paths": [], "plannedPathCount": 0, "plannedBytes": 0}
-        _write_json(folder / "brokered_local_reclaim.intent.json", intent)
-        _write_json(folder / "brokered_local_reclaim.json", {"schemaVersion": 1, "state": "complete", "authorization": auth,
-                    "deletedPaths": [], "bytesDeleted": 0,
-                    "intentSha256": sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode())})
+        bind_archive(folder, auth)
         artifacts = [{"kind": "manifest", "path": f"a{index}/evidence/evidence_manifest.json",
                       "sha256": sha(manifest_raw), "byte_size": len(manifest_raw)},
                      {"kind": "engine_bundle", "path": f"a{index}/evidence/engine_evidence.tar.zst",
                       "sha256": record.stored_sha256, "byte_size": record.stored_size}]
-        if pressure and not excluded_start:
+        if (pressure or finite) and not excluded_start:
             for name, role in pressure_roles.items():
                 artifacts.append({"kind": pipeline._artifact_kind_for_role(role), "role": role,
                                   "path": f"a0/evidence/{name}", "sha256": sha(members[name]),
                                   "byte_size": len(members[name])})
-        proof["catalogSha256"] = sha("\n".join(sorted(f"{a['kind']}\tjobs/{job}/cases/{case.name}/{a['path']}\t{a['byte_size']}\t{a['sha256']}"
+        proof["catalogSha256"] = sha("\n".join(sorted(f"{'mesh' if a['kind'] == 'mesh_evidence' else a['kind']}\tjobs/{job}/cases/{case.name}/{a['path']}\t{a['byte_size']}\t{a['sha256']}"
                                                       for a in artifacts)).encode())
         attempts.append({"case_slug": case.name, "aoa_deg": float(angle), "method_key": "openfoam.rans" if rans else "openfoam.urans",
                          "unsteady": False if rans else not success, "converged": success, "error": None if success else "retained failed attempt",
                          "images": images, "mean_images": {}, "video": {}, "evidence_artifacts": artifacts})
         if pressure:
             attempts[-1].update(pressure_point)
+        if finite:
+            attempts[-1] = {**finite.point, "images": images, "evidence_artifacts": artifacts}
         if legacy_count:
             attempts[-1].update(cl=0.43, cd=0.018, cm=-0.03)
         restored = restore_archive(root, {"archive": archive, "manifest": proof, "captureRansTime": marched},
@@ -6736,7 +6825,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         for attempt in attempts:
             for artifact in attempt["evidence_artifacts"]:
                 artifact["mime_type"] = ("application/json" if artifact["kind"] == "manifest" else
-                                         pipeline._evidence_mime(Path(artifact["path"])) if pressure and artifact.get("role")
+                                         pipeline._evidence_mime(Path(artifact["path"])) if (pressure or finite) and artifact.get("role")
                                          else "application/zstd")
         attempts = [PolarPoint.model_validate(attempt).model_dump(mode="json") for attempt in attempts]
     polar_attempts = attempts
@@ -6749,7 +6838,19 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         ordered_aoas.extend(point["aoa_deg"] for point in attempts if point["aoa_deg"] not in ordered_aoas)
         polar_attempts = [by_aoa[aoa] for aoa in ordered_aoas]
     _write_json(root / "result.json", {"job_id": job, "state": state,
-                "polars": [{"points": attempts, "attempts": polar_attempts}]})
+                "polars": [{**(finite.polar if finite else {}), "points": attempts, "attempts": polar_attempts}]})
+    if finite:
+        read = _finite_retirement_read(tmp_path, job, proof, archive, record.path)
+        assert read["verified"] == reads[0]["restored"]
+        # Complete the isolated broker fixture with the actual reported point
+        # signature before issuing the ordinary file-removal receipt.
+        signature = read["finite"]["pointSignature"]
+        signed_source["progressiveEvidence"]["pointContentSignature"] = signature
+        bind_archive(folder, auth)
+        for pair in media:
+            for side in ("receipt", "readback"):
+                pair[side]["source"]["pointSignature"] = signature
+            refresh_source(pair)
     if legacy_rans or legacy_count or cancelled_partial:
         # The old generic cleanup removed case state, without creating an
         # ordinary point-by-point working-file receipt. Keep that distinction;
@@ -6772,6 +6873,8 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
         packet["ordinaryPlan"] = ordinary["plan"]
     if marched:
         packet["ransTimes"] = captured
+    if finite:
+        packet["finiteD"] = read["finite"]
     if not empty:
         packet["originalMedia"] = media
     if isinstance(options, dict) and options.get("selected"):
@@ -7738,6 +7841,89 @@ def test_worker_retirement_refuses_unowned_pressure_archive(worker_retirement_jo
     assert "refused" in state.call()
     assert _retention_snapshot(state.root) == before
     assert not (state.fence / ".retirement-intent").exists()
+
+
+@pytest.mark.parametrize("worker_retirement_job", [
+    pytest.param({"finiteDFault": fault}, id=fault) for fault in ("missing", "role", "foreign", "guard")
+], indirect=True)
+def test_worker_retirement_refuses_unowned_finite_d_archive(worker_retirement_job):
+    state = worker_retirement_job
+    before = _retention_snapshot(state.root)
+    refused = state.call()
+    assert "finite D" in refused["refused"], refused
+    assert _retention_snapshot(state.root) == before and not (state.fence / ".retirement-intent").exists()
+
+
+@pytest.mark.parametrize("worker_retirement_job", ["finite-d"], indirect=True)
+def test_worker_retirement_pins_finite_d_includes_before_detach(worker_retirement_job):
+    state = worker_retirement_job
+    packet = state.packet
+    finite = packet["finiteD"]
+    case, = (state.root / "cases").iterdir()
+    initial = case / "0"
+    patches = initial / "flux105"
+    startup = json.loads(base64.b64decode(finite["startup"]))
+    assert startup["execution_id"] == packet["job"]
+    assert hashlib.sha256((state.root / "result.json").read_bytes()).hexdigest() == finite["resultSha256"]
+
+    def held(value=packet):
+        before = _retention_snapshot(state.root)
+        assert "refused" in state.call(value)
+        assert _retention_snapshot(state.root) == before
+        assert not (state.fence / ".retirement-intent").exists()
+
+    held({k: v for k, v in packet.items() if k != "finiteD"})
+    for key in ("upload", "resultSha256", "pointSignature", "startup"):
+        held({**packet, "finiteD": {**finite, key: "0" * 64}})
+    for name in ("U", "phi", "flux105/U.patches", "flux105/phi.patches"):
+        path = initial / name
+        raw = path.read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == startup["startup_files"][name]
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        held()
+        path.unlink()
+        held()
+        outside = _write(state.volume / ("copy-" + path.name), raw)
+        for link in (path.hardlink_to, path.symlink_to):
+            link(outside)
+            held()
+            path.unlink()
+        path.write_bytes(raw)
+    for extra in (patches / "p.patches", patches / "T", case / "U.patches", case / "pressure-initialization.json"):
+        _write(extra, (patches / "U.patches").read_bytes())
+        held()
+        extra.unlink()
+    for path in (state.root / "request.json", state.fence / ".submission-dispatching.json"):
+        raw = path.read_bytes()
+        entry = json.loads(raw)
+        if path.name == "request.json":
+            entry["airfoil"]["name"] += "-other"
+        else:
+            entry["request_sha256"] = "0" * 64
+        _write_json(path, entry)
+        held()
+        path.write_bytes(raw)
+
+    preview = state.call()
+    assert "result" in preview, preview
+    observed = _retention_snapshot(state.root)
+    apply = {**packet, **preview["result"], "action": "apply"}
+    patch = patches / "phi.patches"
+    raw = patch.read_bytes()
+    patch.write_bytes(raw + b"\n")
+    held(apply)
+    patch.write_bytes(raw)
+    held(apply)  # restored bytes cannot reuse the previous inode/time seal
+    apply.update(state.call()["result"])
+    result = state.call(apply)["result"]
+    assert result["status"] == "removed" and not state.root.exists()
+    assert state.call({**apply, "action": "recover"})["result"] == result
+    destination = state.volume / "independent-readback"
+    extract_verified_evidence_archive(state.archive_paths[0], destination, compression="zstd",
+        expected_manifest=observed[f"cases/{case.name}/a0/evidence/evidence_manifest.json"][1])
+    for name in ("U.patches", "phi.patches"):
+        assert (destination / "openfoam/fast_finite_d/0/flux105" / name).read_bytes() == (
+            observed[f"cases/{case.name}/0/flux105/{name}"][1])
 
 
 @pytest.mark.parametrize("worker_retirement_job", [{"pressure": "tail-1"}], indirect=True)

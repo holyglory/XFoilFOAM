@@ -24,7 +24,9 @@ from pathlib import Path, PurePosixPath
 
 import google_crc32c
 
-from .automatic_retention import inode, manifest_identity, named_owner, regular_json, require
+from .automatic_retention import (
+    _FINITE_D_START, _FINITE_D_START_LIMIT, inode, manifest_identity, named_owner, regular_json, require,
+)
 from .closed_progressive_retention import _case_path, _point_media, reclaim_closed_progressive_files
 from .evidence_store import manifest_bundle_member_set_sha256
 from .retention import JobRetentionRefused
@@ -383,7 +385,14 @@ def _scientific(root, packet):
                 "unaccounted evidence remains")
     _, request = regular_json(root / "request.json", 2 * 1024**2)
     _, status = regular_json(root / "status.json", 1024**2)
-    _, result = regular_json(root / "result.json", 128 * 1024**2)
+    result_raw, result = regular_json(root / "result.json", 128 * 1024**2)
+    finite = packet.get("finiteD")
+    if finite is not None or (isinstance(request.get("solver"), dict) and "fast_finite_d_version" in request["solver"]):
+        require(isinstance(finite, dict) and not partial_cancelled and with_media and len(proofs) == 1
+                and len(result["polars"]) == 1 and len(result["polars"][0]["attempts"]) == 1
+                and hashlib.sha256(result_raw).hexdigest() == finite["resultSha256"],
+                "missing or changed finite D retirement owner")
+    del result_raw
     if partial_cancelled:
         require(request.get("execution_id") == status["job_id"] == result["job_id"] == root.name and
                 status["state"] == status["phase"] == result["state"] == "cancelled" and
@@ -463,6 +472,12 @@ def _scientific(root, packet):
                             point["status"] == ("done" if success else "failed"),
                             "cancelled partial archive is not bound to its scientific point")
                 archive_attempts.add(source["remoteResultAttemptId"])
+                if finite is not None:
+                    require(rans and success and key == f"cases/{attempt['case_slug']}/a0/evidence"
+                            and finite["upload"] == item["brokeredUploadId"]
+                            and _SHA.fullmatch(finite["pointSignature"])
+                            and finite["pointSignature"] == source["progressiveEvidence"]["pointContentSignature"],
+                            "finite D point differs from signed archive owner")
                 if rans:
                     case = PurePosixPath(key).parents[1]
                     steady_cases.setdefault(case, []).append(
@@ -482,7 +497,7 @@ def _scientific(root, packet):
     require(not by_path, "unmatched archive")
     require(not restored_times, "unmatched restored steady time")
     for case, sources in steady_cases.items():
-        archived = _marched_working_files(root, case, sources)
+        archived = _marched_working_files(root, case, sources, request, finite)
         if archived:
             copies["vtkContentSealed"] = True
             copies.setdefault("marchedCases", set()).add(case.as_posix())
@@ -514,6 +529,101 @@ def _scientific(root, packet):
 _ZONES = {"cellZones", "faceZones", "pointZones", "nonOrthoFaces"}
 _ZONE_PATH = r"constant/polyMesh/(?:(?:cell|face|point)Zones|sets/nonOrthoFaces)"
 _MATERIAL_DOMAIN_DIAGNOSTIC = "material-domain-diagnostic.json"
+
+
+def _finite_d_startup(root, case, point, members, own, request, finite):
+    """Only the registered cold D point owns these two mandatory OpenFOAM includes.
+
+    The producer certifies the physics. Bind its signed hold, exact restored
+    startup inventory and original dispatch here, even after local reclaim.
+    """
+    from pydantic_core import to_json
+
+    solver = request["solver"]
+    guard = point.get("fast_finite_d_hold_guard")
+    require(finite and guard and type(solver["fast_finite_d_version"]) is int and solver["fast_finite_d_version"] == 1
+            and not {"fast_gas_selector_version", "fast_rho_tail_version"} & solver.keys()
+            and all(point.get(key) is None for key in
+                    ("fast_wake_hold_guard", "fast_gas_selector_hold_guard", "fast_rho_tail_hold_guard"))
+            and solver["flow_solver_family"] == "rhoSimpleFoam" and solver["compressible_startup"] == "uniform_freestream"
+            and solver["n_iterations"] == 2300 and request["resources"]["case_solver_budget_seconds"] == 900
+            and request["speeds"] == [166] and request["aoa"]["angles"] == [0] and point["aoa_deg"] == 0
+            and point["first_order_fallback"] is False
+            and not any(name.startswith(("openfoam/pressure_initialization/", "openfoam/fast_gas_selector/"))
+                        or name.endswith(("/pressure-initialization.json", "/log.potentialFoam")) for name in members)
+            and not any(os.path.lexists(root / case / name) for name in
+                        ("pressure_initialization", "pressure-initialization.json", "log.potentialFoam")),
+            "ambiguous finite D startup")
+    cert = point["rans_hold_certificate"]
+    end = point["iterations"]
+    window = {"version": 1, "start_iteration": end - 199, "end_iteration": end, "sample_count": 200,
+              "k_bound_iterations": 0, "omega_bound_iterations": 0, "pressure_limited_iterations": 0, "sonic_cells": 0}
+    hashes = {"startup", "log", "coefficient", "mesh_manifest", "final_u", "final_t", "final_p"}
+    require(type(end) is int and 200 <= end <= 2300 and cert["certified"] is True
+            and cert["required_sample_count"] == 200 and type(point["solver_active_seconds"]) in (int, float)
+            and 0 < point["solver_active_seconds"] < 900
+            and set(guard) == set(window) | {"max_local_mach"} | {key + "_sha256" for key in hashes}
+            and all(type(guard[key]) is int and guard[key] == value for key, value in window.items())
+            and all(cert[key] == guard[key] for key in ("start_iteration", "end_iteration", "sample_count"))
+            and 0 < guard["max_local_mach"] < 1, "invalid finite D hold")
+
+    prefix = "openfoam/fast_finite_d/"
+    split = ("U", "phi", "flux105/U.patches", "flux105/phi.patches")
+    initial = (*split, "T", "p", "k", "omega", "nut", "alphat")
+    expected = {_FINITE_D_START, prefix + "U.freestream"} | {prefix + "0/" + name for name in initial}
+    artifacts = {}
+    for record in point["evidence_artifacts"]:
+        name = record["path"].removeprefix("a0/evidence/")
+        require(record["path"] == "a0/evidence/" + name and name not in artifacts,
+                "ambiguous finite D artifact")
+        artifacts[name] = record
+    require(all({name for name in index if name.startswith(prefix)} == expected for index in (members, artifacts)),
+            "incomplete or unknown finite D startup inventory")
+
+    def verified(name, role, digest):
+        entry, item = members[name], artifacts[name]
+        require(entry["role"] == role and type(entry["byteSize"]) is int and entry["byteSize"] > 0
+                and _SHA.fullmatch(digest) and entry["sha256"] == digest
+                and type(item["byte_size"]) is int and item["kind"] == ("field_data" if role == "quality_evidence" else role)
+                and (item["role"], item["byte_size"], item["sha256"]) == (role, entry["byteSize"], digest),
+                "finite D artifact differs from restored member")
+        return entry
+
+    start = verified(_FINITE_D_START, "quality_evidence", guard["startup_sha256"])
+    raw = base64.b64decode(finite["startup"], validate=True)
+    require(len(raw) == start["byteSize"] <= _FINITE_D_START_LIMIT and hashlib.sha256(raw).hexdigest() == start["sha256"],
+            "finite D receipt differs from restored startup")
+    data = json.loads(raw)
+    _, dispatch = regular_json(root.parent.parent / "submissions" / root.name / ".submission-dispatching.json", 65536)
+    # JobStore writes the indented model. Recover the producer's compact
+    # Pydantic serialization without normalizing numbers through JavaScript.
+    require(data["execution_id"] == root.name and data["request_sha256"] == dispatch["request_sha256"]
+            == hashlib.sha256(to_json(request)).hexdigest() and data["mesh_manifest_sha256"] == guard["mesh_manifest_sha256"]
+            and isinstance(data["calls"], list) and 1 <= len(data["calls"]) <= 12
+            and data["calls"][-1]["after"] == point["solver_active_seconds"]
+            and set(data["startup_files"]) == set(split) and data["startup"]["method"] == "D",
+            "finite D startup owner changed")
+    stamp = "constant/numericalExecution.json"
+    stamp_raw, numerical = regular_json(root / case / stamp, 65536)
+    require(hashlib.sha256(stamp_raw).hexdigest() == data["numerical_sha256"]
+            and numerical["fast_finite_d"] == data["recipe"] and data["recipe"]["version"] == 1
+            and data["recipe"]["recipe_id"] == "openfoam-fast-finite-d-v1"
+            and not {"fast_rho_tail", "fast_gas_selector"} & numerical.keys(), "finite D numerical identity changed")
+    own(case / stamp, verified("openfoam/" + stamp, "dictionary", data["numerical_sha256"]), "dictionary")
+    verified("openfoam/mesh_evidence/manifest.json", "mesh_evidence", guard["mesh_manifest_sha256"])
+    verified(f"openfoam/logs/{case.name}/log.a0", "log", guard["log_sha256"])
+    for field in ("U", "T", "p"):
+        verified(f"time_directories/{end}/{field}", "time_directory", guard[f"final_{field.lower()}_sha256"])
+    force = sorted(int(name.split("/")[-2]) for name in members
+                   if re.fullmatch(r"openfoam/postProcessing/forceCoeffs1/(0|[1-9][0-9]{0,3})/coefficient\.dat", name))
+    require(len(force) == len(data["calls"]) and force[0] == 0 and force[-1] < guard["start_iteration"],
+            "ambiguous finite D force history")
+    verified(f"openfoam/postProcessing/forceCoeffs1/{force[-1]}/coefficient.dat",
+             "force_coefficients", guard["coefficient_sha256"])
+    verified(prefix + "U.freestream", "dictionary", data["inputs"]["freestream_U"])
+    for name in initial:
+        digest = data["startup_files"][name] if name in split else data["inputs"]["0/" + name]
+        own(case / "0" / name, verified(prefix + "0/" + name, "dictionary", digest), "dictionary")
 
 
 def _pressure_startup(root, case, point, members, own, single):
@@ -650,7 +760,7 @@ def _pressure_documents(directory, members, archived, witness, decision, selecto
             "pressure decision differs from selected startup")
 
 
-def _marched_working_files(root, case, sources):
+def _marched_working_files(root, case, sources, request, finite):
     """Only accepted, independently restored angles of this exact base case.
 
     The producer appends hold UUIDs and VTK frames while marching. Repeated
@@ -699,6 +809,9 @@ def _marched_working_files(root, case, sources):
                     dictionaries.add(name.parts[3])
                 own(case / name.relative_to("openfoam"), entry, "dictionary")
         require(logs == requests and dictionaries <= requests, "unpaired RANS hold log and request")
+        if (finite is not None or point.get("fast_finite_d_hold_guard") is not None
+                or any(name.startswith("openfoam/fast_finite_d/") for name in members)):
+            _finite_d_startup(root, case, point, members, own, request, finite)
         _pressure_startup(root, case, point, members, own, len(sources) == 1)
         if saved is not None:
             require(manifest.get("windowStart") is None and manifest.get("windowEnd") is None,
@@ -798,6 +911,8 @@ def _entries(root, *, detached=False, copies=None, content=False, snapshot=None)
                         for folder in ("VTK", "system/ransHold"))
     exact_trees += tuple(f"{case}/pressure_initialization/" for case in (copies or {}).get("marchedCases", ())
                          if f"{case}/pressure-initialization.json" in marched)
+    exact_trees += tuple(f"{case}/0/flux105/" for case in (copies or {}).get("marchedCases", ())
+                         if f"{case}/0/flux105/U.patches" in marched)
     exact_dirs = {parent.as_posix() for path in marched if path.startswith(exact_trees)
                   for parent in PurePosixPath(path).parents}
     outstanding = set(marched)

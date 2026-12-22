@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import type { ProgressiveEvidenceCustodyReceipt } from "@aerodb/db";
 import type { JobResult } from "@aerodb/engine-client";
 import type {
@@ -15,6 +17,8 @@ const sourceRoot = fileURLToPath(new URL("../../../src/", import.meta.url));
 const installed = "/opt/airfoilfoam-retention/bin/python";
 const main = "import sys; sys.path.insert(0, sys.argv.pop(1)); from airfoilfoam.automatic_retention import main; main()";
 type Packet = { action: string; job: string; [key: string]: unknown };
+type FiniteDRead = { startup: string; result: string };
+export type FiniteDRetirement = { upload: string; pointSignature: string; resultSha256: string; startup: string };
 
 export type LegacyClosedRansInventory = {
   version: 1;
@@ -107,24 +111,43 @@ export class RetentionFiles implements ClosedProgressiveBackend {
   }
 
   async restoreArchive(job: string, manifest: ClosedProgressiveManifest, archive: ProgressiveEvidenceCustodyReceipt["remote"],
-                       body: ReadableStream<Uint8Array>, signal: AbortSignal, captureRansTime?: (encoded: string) => void) {
+                       body: ReadableStream<Uint8Array>, signal: AbortSignal, captureRansTime?: (encoded: string) => void,
+                       captureFiniteD?: (proof: FiniteDRetirement) => void) {
     const owner = this.owners.get(job);
     if (!owner) throw new Error("Archive restore has no native preview identity");
-    const result = await this.run<VerifiedArchiveRestore & { ransTime?: string }>({
+    const result = await this.run<VerifiedArchiveRestore & { ransTime?: string; finiteD?: FiniteDRead }>({
       action: "restore", job, manifest, archive, owner,
       ...(captureRansTime && !manifest.regime ? { captureRansTime: true } : {}),
+      ...(captureFiniteD && !manifest.regime ? { captureFiniteD: true } : {}),
     }, body, signal);
     if (!result || result.manifestSha256 !== manifest.manifestSha256 || result.memberCount !== archive.bundledFileCount + 1 ||
         !/^[0-9a-f]{64}$/.test(result.memberSetSha256) || !result.sample || !/^[0-9a-f]{64}$/.test(result.sample.sha256))
       throw new Error("Native restored member inventory differs from signed custody");
     // Keep temporary solver bytes out of the signed restore identity, the
     // persisted receipt and every generic readback.
-    const { ransTime, ...verified } = result;
+    const { ransTime, finiteD, ...verified } = result;
     if (ransTime !== undefined) {
       if (!captureRansTime || manifest.regime || typeof ransTime !== "string" ||
           !ransTime.length || ransTime.length > 4 * Math.ceil(8192 / 3))
         throw new Error("Unrequested or oversized archived steady time");
       captureRansTime(ransTime);
+    }
+    if (finiteD !== undefined) {
+      if (!captureFiniteD || manifest.regime || typeof finiteD?.startup !== "string" ||
+          !finiteD.startup.length || finiteD.startup.length > 4 * Math.ceil(128 * 1024 / 3) ||
+          typeof finiteD.result !== "string" || !finiteD.result.length || finiteD.result.length > 4 * Math.ceil(4 * 1024 ** 2 / 3))
+        throw new Error("Unrequested or oversized finite D retirement evidence");
+      const upload = manifest.brokeredUploadId;
+      const raw = Buffer.from(finiteD.result, "base64");
+      const local: JobResult = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+      const polar = local.polars?.[0];
+      const point = polar?.points?.[0];
+      if (!upload || raw.toString("base64") !== finiteD.result || local.job_id !== job || local.state !== "completed" ||
+          local.polars.length !== 1 || !point || polar.points.length !== 1 || !isDeepStrictEqual(polar.points, polar.attempts))
+        throw new FileRetentionHold("Ambiguous finite D retirement owner");
+      const { progressiveReportedPointSignature } = await import("@aerodb/db");
+      captureFiniteD({ upload, startup: finiteD.startup, resultSha256: createHash("sha256").update(raw).digest("hex"),
+        pointSignature: progressiveReportedPointSignature(local, polar, point) });
     }
     return verified;
   }
