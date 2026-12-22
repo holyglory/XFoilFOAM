@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
@@ -150,9 +151,30 @@ export async function verifyPaidWakeSuccessor(root: DB,campaignId:string,archive
       }
       step="predecessor closure";
       await close(v1,first.reviewSha256,predecessorWindowId);
-      await db.execute(sql`ANALYZE solver_evidence_archives,solver_evidence_artifact_members,
+      // Autovacuum can't observe this rollback-only transaction. Give the
+      // planner current fixture statistics at each completed window.
+      const refreshStats=()=>db.execute(sql`ANALYZE solver_evidence_archives,solver_evidence_artifact_members,
         solver_evidence_artifacts,solver_evidence_blobs,sync_brokered_evidence_uploads,result_attempts,
-        progressive_cfd_attempts,progressive_cfd_evidence,progressive_remote_dispatches`);
+        progressive_cfd_attempts,progressive_cfd_evidence,progressive_remote_dispatches,
+        progressive_cfd_units,progressive_work,sim_jobs,progressive_fast_wake_grants,progressive_fast_wake_claims`);
+      await refreshStats();
+      // Execute the operator's SELECT inside this rollback-only fixture.
+      // Bind values through the driver instead of interpolating psql text.
+      const screen=async (tx:DB,after_target="")=>{
+        const values:Record<string,string>={generation:generationId,campaign:campaignId,epoch:campaign.epochId,
+          plan:campaign.planRevisionId,signature:scopeSignature,solver:solverId,after_target};
+        const source=readFileSync(new URL("../../../docs/paid-wake-candidates.sql",import.meta.url),"utf8");
+        const query=source.slice(source.indexOf("WITH pinned"),source.indexOf(";\nROLLBACK"));
+        const parts=query.split(/:'([a-z_]+)'/);
+        expect(parts).toHaveLength(15);
+        const [row]=await tx.execute(sql.join(parts.map((part,i)=>i%2 ? sql`${values[part]}` : sql.raw(part)),sql``));
+        expect(row.scope_current).toBe(true);
+        return row;
+      };
+      step="unspent metadata screen";
+      const available=await screen(db);
+      expect(Number(available.possible_polars)).toBe(16);
+      expect(Number((await screen(db,String(available.next_target))).scanned)).toBe(0);
       const cli=["preview","--campaign-id",campaignId,"--generation-id",generationId,"--epoch-id",campaign.epochId,
         "--plan-revision-id",campaign.planRevisionId,"--solver-id",solverId,"--history",v2.history,
         "--scope-signature",scopeSignature,"--predecessor-window-id",predecessorWindowId,"--expires-at",base.expiresAt];
@@ -172,6 +194,7 @@ export async function verifyPaidWakeSuccessor(root: DB,campaignId:string,archive
         await pilotFixture.shadow(tx,"progressive_cfd_evidence");
         await tx.execute(sql`INSERT INTO pg_temp.progressive_cfd_evidence(attempt_token)
           SELECT token FROM progressive_cfd_attempts WHERE unit_id=${siblings[8]}::uuid ORDER BY started_at LIMIT 1`);
+        expect(Number((await screen(tx)).possible_polars)).toBe(15);
         await expect(previewFastWakePolicy(outerOperation(tx),v2)).rejects.toThrow("unambiguous original diagnostic coverage");
       });
       step="successor review";
@@ -290,14 +313,43 @@ export async function verifyPaidWakeSuccessor(root: DB,campaignId:string,archive
         for (const e of jobs) await exerciseFastPilotReport(db,e,archive,"accepted");
       }
       expect(waiting.size).toBe(0);
+      step="full successor close";
       await close(v2,next.reviewSha256,active);
+      await refreshStats();
       // Verify only the predecessor, with no new activation or reselection.
-      expect(await verifyWakePredecessor(db,follow)).toMatchObject({reviewSha256:next.reviewSha256,verifiedMembers:16});
-      await expect(previewFastWakePolicy(operation,follow)).rejects.toThrow("missing failed parent");
-      expect(await history()).toEqual(original);
-      expect(await db.execute(sql`SELECT FROM progressive_cfd_units unit JOIN progressive_work work ON unit.work_id=work.id
+      step="sixteen current stopped archive witnesses";
+      // Even with incomplete statistics on the newly inserted history, an
+      // unrelated result must not multiply a unit's dispatch and archive reads.
+      const [sample]=await db.execute(sql`EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF)
+        SELECT (${fastRansCreditSql()}) IS TRUE AS credited FROM progressive_cfd_units unit
+        JOIN progressive_work work ON unit.work_id=work.id
         JOIN progressive_generations generation ON generation.id=work.generation_id
-        WHERE unit.id=ANY(${sql.param(candidates)}::uuid[]) AND ${fastRansCreditSql()}`)).toHaveLength(24);
+        WHERE unit.id=${v2.unitIds[0]}::uuid`);
+      type PlanNode = {Alias?:string;"Actual Loops":number;Plans?:PlanNode[]};
+      function reads(node:PlanNode):number {
+        const loops=node.Alias==="fr_dispatch" ? node["Actual Loops"] : 0;
+        return loops+(node.Plans??[]).reduce((sum,child)=>sum+reads(child),0);
+      }
+      const measured=sample["QUERY PLAN"][0];
+      expect(reads(measured.Plan)).toBe(1);
+      console.info("one archived credit ms",measured["Execution Time"]);
+      const statements:string[]=[];
+      const started=Date.now();
+      expect(await verifyWakePredecessor(outerOperation(db,undefined,statements),follow))
+        .toMatchObject({reviewSha256:next.reviewSha256,verifiedMembers:16});
+      expect(statements.filter(q=>q.includes("openfoam/system/fvschemes"))).toHaveLength(1);
+      console.info("16-member signed wake predecessor verified in ms",Date.now()-started);
+      step="spent unit refusal";
+      await expect(previewFastWakePolicy(operation,follow)).rejects.toThrow("missing failed parent");
+      expect(Number((await screen(db)).possible_polars)).toBe(0);
+      expect(await history()).toEqual(original);
+      step="all 24 current FAST credits";
+      const credits=await db.execute(sql`SELECT unit.id, (${fastRansCreditSql()}) IS TRUE AS credited
+        FROM progressive_cfd_units unit JOIN progressive_work work ON unit.work_id=work.id
+        JOIN progressive_generations generation ON generation.id=work.generation_id
+        WHERE unit.id=ANY(${sql.param(candidates)}::uuid[])`);
+      expect(credits).toHaveLength(24);
+      expect(credits.every(row=>row.credited===true)).toBe(true);
       expect(await db.execute(sql`SELECT FROM progressive_fast_wake_claims WHERE unit_id=ANY(${sql.param(siblings)}::uuid[])`))
         .toHaveLength(0);
     });

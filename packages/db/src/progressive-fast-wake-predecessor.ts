@@ -113,63 +113,77 @@ export async function verifyWakePredecessor(db:DB, s:FastWakePolicyScope, expect
       analysisContentHash(stablePilotCapabilities(worker.capabilities).stable)})===workerSha256,
     "worker identity or gateway changed");
 
+  // Keep the entire custody join correlated to one reviewed position.
+  // Two matches suffice to reject an ambiguous position. Never pick an
+  // arbitrary first archive or restore the same credit for a second unit.
   const rows = await previousCredits(db,sql`
-    SELECT u.id,u.aoa_deg,work.target_id,work.id AS work_id,a.token,a.execution_recipe_id,a.sim_job_id,a.active_seconds,
-      d.envelope,d.promise_id,d.content_signature,j.request_payload->'remoteStartAuthorization' AS authorization,
-      st.proof,st.proof_signature,e.result_attempt_id,e.evidence_signature,u.active_seconds AS charged,
-      runtime.id AS runtime_id,runtime.build_id,runtime.application_source_sha256,
-      receipt.point_content_signature,ar.id AS archive_id,ar.blob_id,b.generation,b.sha256,
-      scheme.id AS dictionary_id,scheme.sha256 AS dictionary_sha256,scheme.byte_size AS dictionary_bytes
-    FROM progressive_fast_wake_grants gr JOIN progressive_fast_wake_claims claim USING(unit_id)
-    JOIN progressive_cfd_units u ON u.id=claim.unit_id AND u.attempts=3 AND u.state='complete'
-    JOIN progressive_work work ON work.id=u.work_id AND work.stage=2
-    JOIN progressive_generations g ON g.id=work.generation_id AND g.id=${s.generationId}::uuid
-    JOIN progressive_cfd_attempts a ON a.token=claim.attempt_token AND a.unit_id=u.id AND a.outcome='complete'
-      AND a.owner='remote-progressive-'||${s.solverId}::text AND a.execution_recipe_id=gr.recipe_id
-      AND a.active_seconds>0 AND a.finished_at IS NOT NULL
-    JOIN registered_short_work_only_windows win ON win.id=${s.predecessorWindowId}::uuid
-      AND a.started_at>=win.opened_at AND a.started_at<win.expires_at AND a.finished_at<=win.ended_at
-    JOIN sim_jobs j ON j.id=a.sim_job_id AND j.engine_job_id=j.id::text AND j.campaign_id=g.campaign_id
-      AND j.request_payload->>'fastPilotWindowId'=win.id::text AND j.status='done' AND j.engine_state='completed'
-      AND j.total_cases=1 AND j.completed_cases=1 AND j."ingestedAt" IS NOT NULL
-      AND NOT (j.request_payload ? 'fastRhoRollout')
-    JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id AND d.solver_id=win.solver_id
-      AND d.envelope->'request'=j.request_payload->'engineRequest' AND d.envelope->'scope'=j.request_payload->'progressive'
-      AND NOT (d.envelope ? 'fastRhoRollout')
-      AND j.request_payload#>>'{remoteStartAuthorization,kind}'='authorized'
-      AND j.request_payload#>>'{remoteStartAuthorization,executionId}'=j.id::text
-      AND j.request_payload#>>'{remoteStartAuthorization,contentSignature}'=d.content_signature
-      AND (j.request_payload#>>'{remoteStartAuthorization,authorizedAt}')::timestamptz>=date_trunc('milliseconds',a.started_at)
-      AND (j.request_payload#>>'{remoteStartAuthorization,authorizedAt}')::timestamptz
-        < (j.request_payload#>>'{remoteStartAuthorization,expiresAt}')::timestamptz
-      AND (j.request_payload#>>'{remoteStartAuthorization,expiresAt}')::timestamptz<=win.expires_at
-    JOIN progressive_cfd_execution_stops st ON st.sim_job_id=j.id AND st.engine_job_id=j.engine_job_id AND st.epoch_id=g.epoch_id
-    JOIN progressive_cfd_evidence e ON e.attempt_token=a.token AND e.solver_active_seconds=a.active_seconds
-    JOIN result_attempts raw ON raw.id=e.result_attempt_id AND raw.sim_job_id=j.id AND raw.engine_job_id=j.engine_job_id
-      AND raw.aoa_deg=u.aoa_deg AND raw.airfoil_id=j.airfoil_id AND raw.simulation_preset_revision_id=j.simulation_preset_revision_id
-    JOIN solver_runtime_builds runtime ON runtime.id=raw.solver_runtime_build_id
-      AND btrim(runtime.build_id)<>'' AND runtime.application_source_sha256 ~ '^[0-9a-f]{64}$'
-    JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id=j.id
-      AND receipt.result_attempt_id=raw.id AND NOT receipt.storage_only
-    JOIN solver_evidence_archives ar ON ar.result_attempt_id=raw.id AND ar.result_id=raw.result_id AND ar.state='current'
-    JOIN solver_evidence_blobs b ON b.id=ar.blob_id AND b."verifiedAt" IS NOT NULL
-    -- The ordinary credit predicate checks the effective momentum order
-    -- against this attempt's witnessed dictionary. Bind its exact member
-    -- in the review digest as well, including on an R101 predecessor.
-    JOIN solver_evidence_artifact_members member ON member.archive_id=ar.id
-      AND member.member_path='openfoam/system/fvSchemes'
-    JOIN solver_evidence_artifacts scheme ON scheme.id=member.artifact_id
-      AND scheme.result_attempt_id=raw.id AND scheme.result_id=raw.result_id
-    WHERE gr.review_sha256=${prior.review_sha256}
-      AND NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses adopted WHERE adopted.successor_unit_id=u.id)
-      AND NOT EXISTS (SELECT FROM progressive_cfd_attempts other
-        WHERE other.unit_id=u.id AND other.outcome='complete' AND other.token<>a.token)
-      AND ${fastRansCreditSql("u","work","g")}
-    ORDER BY u.id LIMIT 17`);
+    WITH custody AS MATERIALIZED (
+      SELECT witness.*
+      FROM unnest(${sql.param(review.scope.unitIds)}::uuid[]) AS reviewed(id)
+      CROSS JOIN LATERAL (
+        SELECT u.id,u.aoa_deg,work.target_id,work.id AS work_id,a.token,a.execution_recipe_id,a.sim_job_id,a.active_seconds,
+          d.envelope,d.promise_id,d.content_signature,j.request_payload->'remoteStartAuthorization' AS authorization,
+          st.proof,st.proof_signature,e.result_attempt_id,e.evidence_signature,u.active_seconds AS charged,
+          runtime.id AS runtime_id,runtime.build_id,runtime.application_source_sha256,
+          receipt.point_content_signature,ar.id AS archive_id,ar.blob_id,b.generation,b.sha256,
+          scheme.id AS dictionary_id,scheme.sha256 AS dictionary_sha256,scheme.byte_size AS dictionary_bytes
+        FROM progressive_fast_wake_grants gr
+        JOIN progressive_fast_wake_claims claim ON claim.unit_id=gr.unit_id
+        JOIN progressive_cfd_units u ON u.id=claim.unit_id AND u.attempts=3 AND u.state='complete'
+        JOIN progressive_work work ON work.id=u.work_id AND work.stage=2
+        JOIN progressive_generations g ON g.id=work.generation_id AND g.id=${s.generationId}::uuid
+        JOIN progressive_cfd_attempts a ON a.token=claim.attempt_token AND a.unit_id=u.id AND a.outcome='complete'
+          AND a.owner='remote-progressive-'||${s.solverId}::text AND a.execution_recipe_id=gr.recipe_id
+          AND a.active_seconds>0 AND a.finished_at IS NOT NULL
+        JOIN registered_short_work_only_windows win ON win.id=${s.predecessorWindowId}::uuid
+          AND a.started_at>=win.opened_at AND a.started_at<win.expires_at AND a.finished_at<=win.ended_at
+        JOIN sim_jobs j ON j.id=a.sim_job_id AND j.engine_job_id=j.id::text AND j.campaign_id=g.campaign_id
+          AND j.request_payload->>'fastPilotWindowId'=win.id::text AND j.status='done' AND j.engine_state='completed'
+          AND j.total_cases=1 AND j.completed_cases=1 AND j."ingestedAt" IS NOT NULL
+          AND NOT (j.request_payload ? 'fastRhoRollout')
+        JOIN progressive_remote_dispatches d ON d.sim_job_id=j.id AND d.solver_id=win.solver_id
+          AND d.envelope->'request'=j.request_payload->'engineRequest' AND d.envelope->'scope'=j.request_payload->'progressive'
+          AND NOT (d.envelope ? 'fastRhoRollout')
+          AND j.request_payload#>>'{remoteStartAuthorization,kind}'='authorized'
+          AND j.request_payload#>>'{remoteStartAuthorization,executionId}'=j.id::text
+          AND j.request_payload#>>'{remoteStartAuthorization,contentSignature}'=d.content_signature
+          AND (j.request_payload#>>'{remoteStartAuthorization,authorizedAt}')::timestamptz>=date_trunc('milliseconds',a.started_at)
+          AND (j.request_payload#>>'{remoteStartAuthorization,authorizedAt}')::timestamptz
+            < (j.request_payload#>>'{remoteStartAuthorization,expiresAt}')::timestamptz
+          AND (j.request_payload#>>'{remoteStartAuthorization,expiresAt}')::timestamptz<=win.expires_at
+        JOIN progressive_cfd_execution_stops st ON st.sim_job_id=j.id AND st.engine_job_id=j.engine_job_id AND st.epoch_id=g.epoch_id
+        JOIN progressive_cfd_evidence e ON e.attempt_token=a.token AND e.solver_active_seconds=a.active_seconds
+        JOIN result_attempts raw ON raw.id=e.result_attempt_id AND raw.sim_job_id=j.id AND raw.engine_job_id=j.engine_job_id
+          AND raw.aoa_deg=u.aoa_deg AND raw.airfoil_id=j.airfoil_id AND raw.simulation_preset_revision_id=j.simulation_preset_revision_id
+        JOIN solver_runtime_builds runtime ON runtime.id=raw.solver_runtime_build_id
+          AND btrim(runtime.build_id)<>'' AND runtime.application_source_sha256 ~ '^[0-9a-f]{64}$'
+        JOIN progressive_remote_evidence_receipts receipt ON receipt.sim_job_id=j.id
+          AND receipt.result_attempt_id=raw.id AND NOT receipt.storage_only
+        JOIN solver_evidence_archives ar ON ar.result_attempt_id=raw.id AND ar.result_id=raw.result_id AND ar.state='current'
+        JOIN solver_evidence_blobs b ON b.id=ar.blob_id AND b."verifiedAt" IS NOT NULL
+        -- The ordinary credit predicate checks the effective momentum order
+        -- against this attempt's witnessed dictionary. Bind its exact member
+        -- in the review digest as well, including on an R101 predecessor.
+        JOIN solver_evidence_artifact_members member ON member.archive_id=ar.id
+          AND member.member_path='openfoam/system/fvSchemes'
+        JOIN solver_evidence_artifacts scheme ON scheme.id=member.artifact_id
+          AND scheme.result_attempt_id=raw.id AND scheme.result_id=raw.result_id
+        WHERE gr.unit_id=reviewed.id AND gr.review_sha256=${prior.review_sha256}
+          AND NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses adopted WHERE adopted.successor_unit_id=u.id)
+          AND NOT EXISTS (SELECT FROM progressive_cfd_attempts other
+            WHERE other.unit_id=u.id AND other.outcome='complete' AND other.token<>a.token)
+        LIMIT 2
+      ) witness
+    )
+    SELECT custody.*, (${fastRansCreditSql()}) IS TRUE AS credited
+    FROM custody JOIN progressive_cfd_units unit ON unit.id=custody.id
+    JOIN progressive_work work ON work.id=unit.work_id
+    JOIN progressive_generations generation ON generation.id=work.generation_id
+    ORDER BY custody.id LIMIT 17`);
   requirePrior(rows.length===review.units.length && new Set(rows.map(r=>r.id)).size===rows.length &&
-    rows.every(r=>r.build_id===rows[0].build_id && r.application_source_sha256===rows[0].application_source_sha256),
+    rows.every(r=>r.credited===true && r.build_id===rows[0].build_id && r.application_source_sha256===rows[0].application_source_sha256),
     "every previous member needs its exact signed, stopped, currently credited archive");
-  const pins = rows.map(({envelope,proof,...pin})=>{
+  const pins = rows.map(({envelope,proof,credited:_credited,...pin})=>{
     const stop = proof as EngineExecutionStopProof;
     validateProgressiveExecutionStopProof(stop);
     const execution = verifyProgressiveRemoteExecution(envelope,{executionId:String(pin.sim_job_id),solverId:s.solverId,

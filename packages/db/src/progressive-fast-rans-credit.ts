@@ -155,6 +155,10 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
           AND NOT EXISTS (SELECT FROM result_classifications veto WHERE veto.result_id=cell.id
             AND cell.current_result_attempt_id=fr_raw.id
             AND (veto.state<>'accepted' OR veto.superseded_by_result_id IS NOT NULL OR veto.regime<>'rans'))
+        -- Keep this primary-key lookup correlated to the proven attempt.
+        -- Pulling results into the outer join can repeat every dispatch,
+        -- manifest and hold proof once per unrelated result.
+        OFFSET 0
       )
       AND NOT EXISTS (SELECT FROM result_review_verdicts review WHERE review.result_id=fr_raw.result_id
         AND review."revokedAt" IS NULL AND review.verdict IN ('exclude','defer'))

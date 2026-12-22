@@ -312,6 +312,34 @@ reviewed list of twelve can sponsor up to sixteen. Twelve on a list of
 sixteen cannot sponsor a new group, even after expiry or withdrawal. An activation consumes
 the link even if no jobs eventually run. Review any interruption separately.
 
+### Counting remaining paid candidates
+
+The maximum of sixteen is a ceiling. Never pad a list with fresh angles or
+a second unit on the same polar. One review spends its predecessor even if
+the window later closes short. After a successful list of twelve, use that
+new window as the predecessor for a separately reviewed list of at most
+sixteen eligible units. Continue only on full current credit for the prior
+list. No paid successor can be inferred from a private trial.
+
+For a bounded read-only shortlist, use the exact paused generation, epoch,
+plan, campaign, scope signature and registered solver. In psql start with
+`after_target` set to the empty string. Page by the returned target cursor.
+The six other psql variables are `generation`, `campaign`, `epoch`, `plan`,
+`signature` and `solver`. Stop on an unexpected scope, changed ownership,
+or a timeout. Page results describe individual observations. A page may
+contain zero candidates. Only a short grid page ends the scan.
+
+Run [the read-only screen](../../docs/paid-wake-candidates.sql) in
+psql with those seven variables. Require `scope_current=true`. Keep the
+returned work and unit UUID pairs private. The cursor advances through
+up to 128 targets per page, including other speeds.
+
+`possible_polars` is an upper bound for pending unspent paid-history work on this page.
+Only the official preview authenticates both signed sweeps, including the
+sibling, and the unclaimed plan against the new scope. Keep one selected
+unit per polar. Existing nominations, current quota, worker readiness and
+the independent window checks still decide whether any job can start.
+
 ### Preview on the HUB
 
 1. Keep the worker disabled and check the previous operator receipts, including
