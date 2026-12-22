@@ -1996,6 +1996,13 @@
       "when": 1797904800000,
       "tag": "0284_exact_crossed_wall_holds",
       "breakpoints": true
+    },
+    {
+      "idx": 285,
+      "version": "7",
+      "when": 1797975000000,
+      "tag": "0285_progressive_publication_recheck",
+      "breakpoints": true
     }
   ]
 }

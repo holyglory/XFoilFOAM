@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { runRetainedProgressiveClassificationService } from "./progressive-retained-classification";
+import { runProgressivePublicationRecheckService } from "./progressive-publication-recheck";
 import {
   reconcileProgressiveGenerationRequest,
   initializeProgressiveCfdWork,
@@ -51,7 +52,7 @@ function configuredProgressiveFitConcurrency(
 export { classifyRetainedProgressiveEvidence, type RetainedProgressiveClassificationCursor }
   from "./progressive-retained-classification";
 
-/** Both lanes share shutdown, but classification never blocks fitting or admission. */
+/** All lanes share shutdown; proof repair and classification never block fitting or admission. */
 export async function runProgressiveBaselineService(
   db: DB,
   notifications: Pick<Sql, "listen">,
@@ -65,6 +66,7 @@ export async function runProgressiveBaselineService(
   if (signal.aborted) stop();
   const lanes = [
     runRetainedProgressiveClassificationService(db, notifications, owner.signal, report),
+    runProgressivePublicationRecheckService(db, notifications, owner.signal, report),
     runProgressiveBaselineWork(db, notifications, engine, owner.signal, report),
   ];
   try {

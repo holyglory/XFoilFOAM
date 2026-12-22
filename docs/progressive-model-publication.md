@@ -18,8 +18,10 @@ withdrawals. Do not remove the triggers under a running new reader.
 Use the reviewed Node workspace on the hub to populate the existing
 selection in pages. The migration alone leaves the cache cold. New readers
 serve the genuine selected NeuralFoil prediction while its model lacks
-proof. For continuous composite availability, warm before switching readers
-and repeat after coordinated corrections. Never take the epoch from a
+proof. For continuous composite availability, warm before switching readers.
+From 0285 onward, revocation of a current ready selection records an automatic
+recheck. Reviewed warming remains available for
+historical gaps and coordinated policy changes. Never take the epoch from a
 previous run. Compare it to the current campaign epoch.
 
 ```sh
@@ -53,9 +55,45 @@ scheduled. A gap requires separate review. Neither is reset here.
 Refitting clears only the selected ready fit pointer and queues the normal
 bounded fitter. Its prior model remains immutable. No solver retry, new
 scientific credit or campaign activation is requested. Monitor held rows
-and the ordinary fit backlog. A missing proof alone cannot enqueue work.
+and the ordinary fit backlog. A missing proof alone cannot enqueue a refit.
 A member absent from contributors may have contributed a history or direct
 observation. It must satisfy the same full exclusion contract as before.
+
+## Automatic proof rechecks
+
+Install migration 0285 after 0284 and before the matching hub sweeper. It adds
+derived queue metadata and leaves the existing
+revocation function, dependency index, proof function, policy hash and source
+fences unchanged. The migration does not scan or warm historical selections.
+The reviewed warm command remains available for gaps predating installation.
+
+Revoking a certificate records only its exact current ready selection in the
+same transaction. A busy first proof at fit selection also creates work. The
+worker rechecks the live epoch, latest prediction, selected model, source
+version, absence of a fit lease and current geometry verification before using
+the unchanged full database proof. It never fits a replacement or changes
+scientific evidence, fit attempts, selections, campaign credit or solver work.
+Until a positive proof commits, public reads keep their normal genuine
+prediction fallback. A negative proof is cached and leaves the queue; an
+obsolete or incompatible selection is discarded without repeated checks.
+
+Each batch admits at most 16 models and 512 evidence members, with at most
+256 members per model, a five-second statement budget and a 100-millisecond
+lock budget per model. Contended proofs sleep for 2, 4, 8, 16, 32 and then at
+most 60 seconds between attempts. The counter stops growing at six; the work
+does not expire just because a source transaction remains busy. A queue row
+held by another reviewer causes a two-second delay instead of a tight loop.
+The queue's due index supplies both bounded pages and the next retry deadline.
+
+A separate notification drain runs on startup and reconnect, and wakes at the
+persisted retry deadline. It does not poll the model catalogue or block fitting
+and evidence classification. Successful positive and negative proofs remove
+their queue entries atomically. Source rollback also rolls back revocation and
+queue insertion. On application rollback, retain the database objects and queue;
+they remain compatible with the earlier 0284 writer, and a later worker restart
+resumes pending checks. Existing rules against rolling readers below 0284 stay
+in force. Migration registration, coordinated rollout and live qualification
+remain operator actions.
 
 ## Crossed wall backstop (0284)
 

@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { expect } from "vitest";
-import type { DB } from "../src/client";
+import type { DB, Sql } from "../src/client";
+import { runProgressivePublicationRecheckService } from "../../../apps/sweeper/src/progressive-publication-recheck";
 import { requestedOrderModelSql } from "../src/steady-scheme";
 import {
   MODEL_PUBLICATION_POLICY,
@@ -10,6 +11,7 @@ import {
 } from "../src/progressive-model-policy";
 import { reviewPublicationPage } from "../src/progressive-publication-review";
 import { publicProgressivePolars } from "../src/progressive-public";
+import { recheckProgressivePublications } from "../src/progressive-publication-recheck";
 
 // Preserve the original assertion or database error if a rollback-only
 // scenario fails midway through its checks.
@@ -36,6 +38,7 @@ export async function assertPublicationReview(
   epoch: string,
   profile: string,
   revision: string,
+  notifications: Pick<Sql, "listen">,
 ) {
   const page = {
     epoch,
@@ -48,6 +51,13 @@ export async function assertPublicationReview(
     tx.execute(sql`
     SELECT ${requestedOrderModelSql()} AS authoritative, ${publishedModelSql()} AS visible
     FROM progressive_polar_models model WHERE model.id=${id}`);
+  const repair = (tx: DB = db) => recheckProgressivePublications(tx, { modelIds: [id], limit: 1 });
+  const due = () => db.execute(sql`UPDATE progressive_publication_rechecks
+    SET not_before=clock_timestamp() WHERE model_id=${id}`);
+  const immutable = await db.execute(sql`SELECT request,response,source_signature
+    FROM progressive_polar_models WHERE id=${id}`);
+  const fitBefore = await db.execute(sql`SELECT state,model_id,source_version,attempts,lease_token
+    FROM progressive_polar_fit_work WHERE prediction_id=${prediction}`);
   const query = new PgDialect().sqlToQuery(
     requestedOrderModelSql().inlineParams(),
   );
@@ -62,6 +72,21 @@ export async function assertPublicationReview(
   expect(await visibility(db)).toEqual([
     { authoritative: true, visible: true },
   ]);
+  // An old writer's first selected proof can be busy before a certificate
+  // ever exists. The selection trigger must still create durable exact work.
+  await db.transaction(async holder => {
+    await holder.execute(sql`SELECT slot FROM progressive_publication_fences
+      WHERE slot=ANY(progressive_publication_slots(progressive_publication_keys(${id})))
+      ORDER BY slot FOR SHARE`);
+    await rolledBack(db, async tx => {
+      await tx.execute(sql`DELETE FROM progressive_model_publications WHERE model_id=${id}`);
+      await tx.execute(sql`DELETE FROM progressive_publication_rechecks WHERE model_id=${id}`);
+      await tx.execute(sql`UPDATE progressive_polar_fit_work SET model_id=model_id WHERE prediction_id=${prediction}`);
+      expect(await tx.execute(sql`SELECT FROM progressive_model_publications WHERE model_id=${id}`)).toEqual([]);
+      expect(await tx.execute(sql`SELECT model_id FROM progressive_publication_rechecks
+        WHERE model_id=${id}`)).toEqual([{ model_id: id }]);
+    });
+  });
   await expect(
     db.execute(
       sql`UPDATE progressive_model_publications SET allowed=false WHERE model_id=${id}`,
@@ -82,12 +107,26 @@ export async function assertPublicationReview(
   await db.transaction(async (writer) => {
     await writer.execute(touch);
     await expect(warm(db)).rejects.toThrow("Busy");
+    // Both publisher directions use the real 0282 fence. Contention remains
+    // bounded even beyond six attempts, without giving up on a valid model.
+    for (let retry = 0; retry < 7; retry++) {
+      await due();
+      const sleeping = await repair();
+      expect(sleeping).toMatchObject({ checked: 0, deferred: 1 });
+      expect(sleeping.nextAt).toBeInstanceOf(Date);
+      expect(await repair()).toMatchObject({ checked: 0, deferred: 0 });
+    }
+    expect(await db.execute(sql`SELECT failures,not_before>clock_timestamp() AS sleeping
+      FROM progressive_publication_rechecks WHERE model_id=${id}`)).toEqual([{ failures: 6, sleeping: true }]);
   });
   expect(await visibility(db)).toEqual([
     { authoritative: true, visible: false },
   ]);
+  // Advance the persisted retry deadline as a timer would. There is no new
+  // source event, new fit, or manual publication warm after the writer exits.
+  await due();
   await db.transaction(async (publisher) => {
-    expect(await warm(publisher as unknown as DB)).toMatchObject({
+    expect(await repair(publisher as unknown as DB)).toMatchObject({
       checked: 1,
       allowed: 1,
     });
@@ -101,20 +140,62 @@ export async function assertPublicationReview(
   expect(await visibility(db)).toEqual([
     { authoritative: true, visible: true },
   ]);
-  await db.execute(touch);
+  // A FAST result's terminal timestamp can land after its scientific input
+  // was fitted. Use the actual attempt dependency, without changing its
+  // coefficients, classification or archived original evidence.
+  await db.execute(sql`UPDATE result_attempts SET "solvedAt"=clock_timestamp()
+    WHERE id=${attempt}::uuid`);
   expect(await visibility(db)).toEqual([
     { authoritative: true, visible: false },
   ]);
-  expect(await warm(db)).toMatchObject({ checked: 1, allowed: 1 });
+  // A late unchanged execution write can revoke a fit selected earlier.
+  // Its exact model must survive as durable recheck work without a refit.
+  expect(await db.execute(sql`SELECT model_id FROM progressive_publication_rechecks
+    WHERE model_id=${id}`)).toEqual([{ model_id: id }]);
+  await db.transaction(async holder => {
+    await holder.execute(sql`SELECT model_id FROM progressive_publication_rechecks
+      WHERE model_id=${id} FOR UPDATE`);
+    const blocked = await repair();
+    expect(blocked).toMatchObject({ checked: 0, deferred: 0 });
+    expect(blocked.nextAt!.getTime()).toBeGreaterThan(Date.now());
+  });
+  expect(await repair()).toMatchObject({ checked: 1, allowed: 1, held: 0 });
+  expect(await repair()).toMatchObject({ checked: 0, deferred: 0 });
+  expect(await visibility(db)).toEqual([{ authoritative: true, visible: true }]);
+  expect((await publicProgressivePolars(db, profile, revision))
+    .find(row => row.modelId === id)?.curves.map(row => row.method)).toContain("composite");
+
+  for (const change of [
+    sql`UPDATE progressive_polar_fit_work SET source_version=source_version+1 WHERE prediction_id=${prediction}`,
+    sql`UPDATE progressive_polar_fit_work SET state='pending',model_id=NULL WHERE prediction_id=${prediction}`,
+    sql`UPDATE calculation_epochs SET current=false WHERE id=${epoch}::uuid`,
+    sql`DELETE FROM progressive_polar_geometry_verifications WHERE model_id=${id}`,
+    sql`INSERT INTO neuralfoil_predictions(id,epoch_id,target_id,payload,created_at)
+      SELECT encode(sha256(convert_to(p.id||':publication-recheck-successor','UTF8')),'hex'),
+        p.epoch_id,p.target_id,p.payload,clock_timestamp()+interval '1 second'
+      FROM neuralfoil_predictions p WHERE p.id=${prediction}`,
+  ]) await rolledBack(db, async tx => {
+    await tx.execute(touch);
+    await tx.execute(change);
+    expect(await repair(tx)).toMatchObject({ checked: 0, discarded: 1 });
+    expect(await repair(tx)).toMatchObject({ checked: 0, discarded: 0 });
+    expect(await tx.execute(sql`SELECT FROM progressive_model_publications WHERE model_id=${id}`)).toEqual([]);
+  });
+  await rolledBack(db, async tx => {
+    await tx.execute(touch);
+    await tx.execute(sql`DELETE FROM progressive_polar_geometry_verifications WHERE model_id=${id}`);
+    await tx.execute(sql`INSERT INTO progressive_polar_geometry_verifications
+      (model_id,policy_version,source_geometry_compatible) VALUES(${id},1,false)`);
+    expect(await repair(tx)).toMatchObject({ checked: 0, discarded: 1 });
+    expect(await tx.execute(sql`SELECT FROM progressive_model_publications WHERE model_id=${id}`)).toEqual([]);
+  });
 
   for (const change of [
     sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,
       '{engineRequest,solver,momentum_scheme}','"unrecognized"') WHERE id=${job}::uuid`,
     sql`UPDATE result_attempts SET first_order_fallback=true WHERE id=${attempt}::uuid`,
-    sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,simulation_preset_revision_id,
-        aoa_deg,classifier_version,state,reasons)
-        SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'test-review','rejected',
-          ARRAY['rans-stale-terminal-fields'] FROM result_attempts WHERE id=${attempt}::uuid`,
+    sql`UPDATE result_classifications SET state='rejected',reasons=ARRAY['rans-stale-terminal-fields']
+      WHERE result_attempt_id=${attempt}::uuid`,
     sql`INSERT INTO result_wall_withdrawals(result_attempt_id,result_id,review_signature,audit_sha256,proof)
       SELECT id,result_id,repeat('7',64),repeat('8',64),jsonb_build_object('resultAttemptId',id,
         'resultId',result_id,'auditSha256',repeat('8',64),'wallSha256',repeat('9',64),
@@ -126,6 +207,18 @@ export async function assertPublicationReview(
       expect(await visibility(tx)).toEqual([
         { authoritative: false, visible: false },
       ]);
+      const before = await tx.execute(sql`SELECT state,model_id,source_version,attempts,lease_token
+        FROM progressive_polar_fit_work WHERE prediction_id=${prediction}`);
+      const [queued] = await tx.execute(sql`SELECT 1 FROM progressive_publication_rechecks WHERE model_id=${id}`);
+      const selected = before[0].state === "ready" && before[0].model_id === id;
+      expect(await repair(tx)).toMatchObject({ checked: queued && selected ? 1 : 0,
+        allowed: 0, held: queued && selected ? 1 : 0 });
+      expect(await repair(tx)).toMatchObject({ checked: 0, held: 0 });
+      expect(await tx.execute(sql`SELECT state,model_id,source_version,attempts,lease_token
+        FROM progressive_polar_fit_work WHERE prediction_id=${prediction}`)).toEqual(before);
+      expect((await publicProgressivePolars(tx, profile, revision))
+        .find(row => row.modelId === id)).toBeUndefined();
+      await tx.execute(sql`DELETE FROM progressive_model_publications WHERE model_id=${id}`);
       // Supplying a forged positive flag and empty dependencies must be useless.
       expect(
         await tx.execute(sql`INSERT INTO progressive_model_publications(model_id,allowed,policy_sha256,dependencies)
@@ -136,6 +229,46 @@ export async function assertPublicationReview(
       { authoritative: true, visible: true },
     ]);
   }
+  expect(await db.execute(sql`SELECT request,response,source_signature
+    FROM progressive_polar_models WHERE id=${id}`)).toEqual(immutable);
+  expect(await db.execute(sql`SELECT state,model_id,source_version,attempts,lease_token
+    FROM progressive_polar_fit_work WHERE prediction_id=${prediction}`)).toEqual(fitBefore);
+  expect(await repair()).toMatchObject({ checked: 0, deferred: 0, discarded: 0 });
+  // Two real service lifecycles, with a source event committed while no
+  // listener exists. Startup must discover the durable work without a hint.
+  for (let restart = 0; restart < 2; restart++) {
+    await db.execute(touch);
+    expect(await visibility(db)).toEqual([{ authoritative: true, visible: false }]);
+    const owner = new AbortController();
+    let restored!: () => void;
+    let failed!: (error: Error) => void;
+    let deadline!: ReturnType<typeof setTimeout>;
+    const observed = new Promise<void>((resolve, reject) => {
+      restored = resolve;
+      failed = reject;
+      deadline = setTimeout(() => reject(new Error("Publication startup did not restore its queued model")), 10_000);
+    });
+    const running = runProgressivePublicationRecheckService(db, notifications, owner.signal, receipt => {
+      if (receipt.allowed === 1) restored();
+      if (receipt.reason) failed(new Error("Publication service rejected its queued check"));
+    });
+    try {
+      await Promise.race([observed, running.then(() => {
+        throw new Error("Publication service stopped before restoring its model");
+      })]);
+    } finally {
+      clearTimeout(deadline);
+      owner.abort();
+      await running;
+    }
+    expect(await visibility(db)).toEqual([{ authoritative: true, visible: true }]);
+    expect((await publicProgressivePolars(db, profile, revision))
+      .find(row => row.modelId === id)?.curves.map(row => row.method)).toContain("composite");
+  }
+  expect(await db.execute(sql`SELECT request,response,source_signature
+    FROM progressive_polar_models WHERE id=${id}`)).toEqual(immutable);
+  expect(await db.execute(sql`SELECT state,model_id,source_version,attempts,lease_token
+    FROM progressive_polar_fit_work WHERE prediction_id=${prediction}`)).toEqual(fitBefore);
   await rolledBack(db, async (tx) => {
     const current = async () =>
       (await publicProgressivePolars(tx, profile, revision)).find(
@@ -271,5 +404,21 @@ export async function measurePublication(
       await tx.execute(sql`SELECT count(*)::int AS remaining FROM progressive_model_publications c
       JOIN measurement_ids x ON x.id=c.model_id`),
     ).toEqual([{ remaining: 891 }]);
+    // A restart drains only the due queue, even with many obsolete models.
+    // Preserve all immutable fits and their remaining certificates.
+    await tx.execute(sql`INSERT INTO progressive_publication_rechecks(model_id,prediction_id,epoch_id,source_version)
+      SELECT x.id,p.id,p.epoch_id,f.source_version FROM measurement_ids x
+      JOIN neuralfoil_predictions p ON p.id=${prediction}
+      JOIN progressive_polar_fit_work f ON f.prediction_id=p.id`);
+    await tx.execute(sql`ANALYZE progressive_publication_rechecks`);
+    const [queuedPlan] = await tx.execute(sql`EXPLAIN (FORMAT JSON)
+      SELECT model_id FROM progressive_publication_rechecks WHERE not_before<=statement_timestamp()
+      ORDER BY not_before,model_id LIMIT 16`);
+    expect(JSON.stringify(queuedPlan)).toContain("progressive_publication_rechecks_due");
+    expect(await recheckProgressivePublications(tx)).toMatchObject({ checked: 0, discarded: 16 });
+    expect(await tx.execute(sql`SELECT count(*)::int AS n FROM progressive_publication_rechecks q
+      JOIN measurement_ids x ON x.id=q.model_id`)).toEqual([{ n: 876 }]);
+    expect(await tx.execute(sql`SELECT count(*)::int AS n FROM progressive_polar_models m
+      JOIN measurement_ids x ON x.id=m.id`)).toEqual([{ n: 892 }]);
   });
 }

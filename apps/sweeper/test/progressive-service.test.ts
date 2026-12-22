@@ -6,6 +6,7 @@ import { fastWakePolicyFailure, runFastWakePolicyCli } from "../src/fast-wake-po
 
 const mocks = vi.hoisted(() => ({
   client: vi.fn(),
+  publication: vi.fn(),
   previewWake: vi.fn(),
   activateWake: vi.fn(),
   disableWake: vi.fn(),
@@ -87,6 +88,12 @@ vi.mock("../src/progressive-fit-concurrency", () => ({
   runProgressiveFitBatches: mocks.fit,
 }));
 
+vi.mock("@aerodb/db/progressive-publication-recheck", () => ({
+  PUBLICATION_RECHECK_CHANNEL: "progressive_publication_changed",
+  recheckProgressivePublications: mocks.publication,
+}));
+
+import { runProgressivePublicationRecheckService } from "../src/progressive-publication-recheck";
 import { classifyRetainedProgressiveEvidence, runProgressiveBaselineService } from "../src/progressive-service";
 import { RETAINED_CLASSIFICATION_CHANNEL, runRetainedProgressiveClassificationService,
   type RetainedProgressiveClassificationCursor } from "../src/progressive-retained-classification";
@@ -100,6 +107,7 @@ function notifications() {
 }
 
 beforeEach(() => {
+  mocks.publication.mockResolvedValue({ checked: 0, deferred: 0, discarded: 0, nextAt: null });
   mocks.fastPass.mockResolvedValue(0);
   mocks.expiredDeliveries.mockResolvedValue(0);
   mocks.diagnosticReviews.mockResolvedValue({ inspected: 0, inserted: 0, deferred: 0, stale: 0 });
@@ -263,7 +271,7 @@ it("runs stage maintenance again without a solver notification and cleans its wa
 
   owner.abort();
   await running;
-  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(channel.unlisten).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -361,7 +369,7 @@ it("keeps remote expiry cadence after a notification wake without duplicating ti
         : []),
   } as unknown as DB;
   let notify!: () => void;
-  const unlisten = [vi.fn(async () => {}), vi.fn(async () => {})];
+  const unlisten = [vi.fn(async () => {}), vi.fn(async () => {}), vi.fn(async () => {})];
   let subscription = 0;
   const channel = {
     listen: vi.fn(async (_name: string, callback: () => void) => {
@@ -385,9 +393,10 @@ it("keeps remote expiry cadence after a notification wake without duplicating ti
     owner.abort();
     await running;
   }
-  expect(channel.listen).toHaveBeenCalledTimes(2);
+  expect(channel.listen).toHaveBeenCalledTimes(3);
   expect(unlisten[0]).toHaveBeenCalledOnce();
   expect(unlisten[1]).toHaveBeenCalledOnce();
+  expect(unlisten[2]).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -452,7 +461,7 @@ it.each([false, true])("continues committed spent pages through contention and a
     owner.abort();
     await run;
   }
-  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(channel.unlisten).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -513,7 +522,7 @@ it.each([false, true])("keeps committed pages and campaign cursors while diagnos
     owner.abort();
     await run;
   }
-  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(channel.unlisten).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -541,7 +550,7 @@ it("keeps contention delays capped at thirty seconds while diagnostic retries wa
     owner.abort();
     await run;
   }
-  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(channel.unlisten).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -586,7 +595,7 @@ it.each(["spent", "diagnostic"] as const)("waits for the other maintenance opera
   }
   expect(mocks.spent).toHaveBeenCalledOnce();
   expect(mocks.diagnosticReviews).toHaveBeenCalledOnce();
-  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(channel.unlisten).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -611,7 +620,7 @@ it("keeps the spent-page error delay when diagnostic reviews have inspected work
     owner.abort();
     await run;
   }
-  expect(channel.unlisten).toHaveBeenCalledTimes(2);
+  expect(channel.unlisten).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -712,5 +721,63 @@ it("classifies a terminal job wake immediately in its own lane without waiting f
     await running;
   }
   expect(unlisten).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+
+it("repairs revoked publication on startup, due retry and reconnect without polling held models", async () => {
+  vi.useFakeTimers();
+  const owner = new AbortController();
+  const unlisten = vi.fn(async () => {});
+  let notify!: () => void;
+  let reconnect!: () => void;
+  const channel = { listen: vi.fn(async (_: string, changed: () => void, connected: () => void) => {
+    notify = changed; reconnect = connected; return { unlisten };
+  }) } as unknown as Pick<Sql, "listen">;
+  mocks.publication.mockResolvedValueOnce({ checked: 0, deferred: 1, discarded: 0,
+    nextAt: new Date(Date.now() + 2_000) });
+  const run = runProgressivePublicationRecheckService({} as DB, channel, owner.signal, () => {});
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.publication).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(mocks.publication).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.publication).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(mocks.publication).toHaveBeenCalledTimes(2);
+    reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.publication).toHaveBeenCalledTimes(3);
+    let release!: (value: unknown) => void;
+    mocks.publication.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    notify();
+    await vi.advanceTimersByTimeAsync(0);
+    notify();
+    release({ checked: 1, deferred: 0, discarded: 0, nextAt: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.publication).toHaveBeenCalledTimes(5);
+  } finally { owner.abort(); await run; }
+  expect(unlisten).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("backs off publication database failures while preserving shutdown and the durable retry", async () => {
+  vi.useFakeTimers();
+  const owner = new AbortController();
+  const channel = notifications();
+  const report = vi.fn();
+  mocks.publication.mockRejectedValueOnce(new Error("unavailable"));
+  const run = runProgressivePublicationRecheckService({} as DB, channel, owner.signal, report);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.publication).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(mocks.publication).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.publication).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenCalledWith({ component: "progressive-publication-recheck", reason: "recheck-pass-failed" });
+  } finally { owner.abort(); await run; }
+  expect(channel.unlisten).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });

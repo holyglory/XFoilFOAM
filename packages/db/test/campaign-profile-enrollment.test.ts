@@ -16397,6 +16397,9 @@ describe("persistent progressive polar cache", () => {
     await db
       .update(resultAttempts)
       .set({
+        status: "done", source: "solved", validForPolar: true,
+        cl: 0.12, cd: 0.025, cm: -0.035, clCd: 0.12 / 0.025,
+        converged: true, stalled: false, unsteady: false, firstOrderFallback: false,
         evidencePayload: {
           solver_active_seconds: 40,
           cl: 0.12,
@@ -16407,6 +16410,10 @@ describe("persistent progressive polar cache", () => {
       })
       .where(eq(resultAttempts.id, evidence));
     await registerSchemeArchive(evidence, "fit");
+    await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,
+      simulation_preset_revision_id,aoa_deg,classifier_version,state)
+      SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'publication-recheck-positive','accepted'
+      FROM result_attempts WHERE id=${evidence}::uuid`);
     await fixture.record([evidence]);
     const lease = (await fixture.acquire())!;
     const request = fittingRequest(lease);
@@ -16465,7 +16472,7 @@ describe("persistent progressive polar cache", () => {
       ),
     ).rejects.toThrow("immutable");
     await assertPublicationReview(db, id, evidence, fixture.composed.jobId, fixture.predictionId,
-      lease.source.epochId, originalId, fixture.leases[0].revisionId);
+      lease.source.epochId, originalId, fixture.leases[0].revisionId, client.sql);
     await fixture.record([evidence]);
     expect(await fixture.acquire()).toBeNull();
   }, 120_000);
