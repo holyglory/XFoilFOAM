@@ -57,6 +57,61 @@ and the ordinary fit backlog. A missing proof alone cannot enqueue work.
 A member absent from contributors may have contributed a history or direct
 observation. It must satisfy the same full exclusion contract as before.
 
+## Crossed wall backstop (0284)
+
+Deploy the database change before the matching readers and writers. Drain
+older publication and fitter code during the cutover. Rolling a reader
+back below 0284 loses the point and history guards. Keep the negative
+evidence and the triggers installed. No campaign, retry or scheduling
+authority is created by this change.
+
+`result_wall_withdrawals` remains the original signed review inventory.
+`result_wall_holds` records its exact attempts and independently identified
+siblings. A sibling requires the same airfoil UUID and all three mesh
+artifacts at the exact OpenFOAM paths in one verified archive belonging
+to that attempt. Every SHA-256 and byte count must agree. Neither a shared
+result ID nor a similar filename proves that identity. Matching uses the
+verified logical members across storage generations. A later supersession
+or removed link cannot lift the hold. Stored classifications, attempted
+work, selections and histories remain available as historical evidence.
+
+The migration checks the old and new rendered policy hashes and removes
+affected publication certificates through the 0282 dependency index. The
+new reader explicitly accepts surviving 0282 proofs only for this exact
+upgrade. A refresh issues current proofs. When a hold appears, a prior
+model with an exclusion-only input may pass a fresh check. An affected
+contributor, usable observation or history cannot. An absent certificate
+serves the real prior until checked.
+
+For one **known current prediction ID**, use the configured hub sweeper
+container with its normal engine and archive readers. Start with warm.
+An allowed verdict needs no fit. For a held verdict inspect the preview
+IDs, source version, evidence counts and review digest before applying.
+
+```sh
+cd apps/sweeper
+node --import tsx src/refit-reviewed-wall.ts --epoch="$EPOCH" --prediction="$PREDICTION" --warm
+node --import tsx src/refit-reviewed-wall.ts --epoch="$EPOCH" --prediction="$PREDICTION" --preview
+node --import tsx src/refit-reviewed-wall.ts --epoch="$EPOCH" --prediction="$PREDICTION" --apply="$REVIEW"
+```
+
+Only an unleased ready selection with a failed current certificate,
+a crossed-wall input and a matching full live review can be requeued.
+The exact source version must still be pending and unclaimed after
+requeue. The normal enabled hub fitter uses one 180-second lease, its
+existing 120-second request timeout, current campaign scope and real
+history revalidation. A concurrent claimant retains its lease. Failed
+attempts consume the ordinary bounded fit allowance. A pending, leased
+or exhausted item cannot be reset with this command.
+
+Count only `verified: true` as a confirmed replacement. This requires a
+different immutable model selected on the same prediction and source
+version, live geometry and publication proof, and retention of every
+held member as an exclusion. The fit may have no CFD contributors.
+Neither a stored fit nor a successful review grants solver credit.
+After interruption check the exact prediction, fit lease and current
+certificate before deciding on any further operation.
+
 ## Consistency
 
 The publication key combines the immutable model and a SHA-256 of the live

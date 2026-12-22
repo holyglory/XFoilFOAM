@@ -1,4 +1,4 @@
-import { airfoils, publicSimAttemptVisibleSql, resultAttempts, results } from "@aerodb/db";
+import { airfoils, crossedWallSql, publicSimAttemptVisibleSql, resultAttempts, results } from "@aerodb/db";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import { db } from "../db";
 
@@ -30,6 +30,7 @@ export async function resolvePublicMediaAttempt(
     .leftJoin(airfoils, eq(airfoils.id, results.airfoilId))
     .where(and(
       eq(results.id, resultId),
+      resultAttemptId ? undefined : sql`NOT ${crossedWallSql(results.currentResultAttemptId)}`,
       resultAttemptId
         ? or(
             eq(resultAttempts.id, results.currentResultAttemptId),

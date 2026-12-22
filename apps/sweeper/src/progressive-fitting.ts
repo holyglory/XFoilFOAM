@@ -515,6 +515,7 @@ export async function runProgressiveFitBatch(
     requireSweeperEnabled?: boolean;
     requireCfdEvidence?: boolean;
     currentCampaignEvidenceOnly?: boolean;
+    reviewedRefit?: { predictionId: string; epoch: string; version: number };
   } = {},
 ): Promise<{ claimed: number; stored: number; errors: string[] }> {
   let lease: ProgressiveFitLease | null;
@@ -522,6 +523,10 @@ export async function runProgressiveFitBatch(
     lease = await claimProgressivePolarFit(db, {
       owner,
       leaseSeconds: 180,
+      ...(options.reviewedRefit ? {
+        predictionId: options.reviewedRefit.predictionId,
+        reviewedRefit: options.reviewedRefit,
+      } : {}),
       archiveReader: options.archiveReader ?? sweeperAttemptArchiveReader(),
       requireCfdEvidence: options.requireCfdEvidence ?? true,
       currentCampaignEvidenceOnly: options.currentCampaignEvidenceOnly ?? false,

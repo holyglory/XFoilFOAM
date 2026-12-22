@@ -1989,6 +1989,13 @@
       "when": 1797901200000,
       "tag": "0283_paused_fast_finite_d",
       "breakpoints": true
+    },
+    {
+      "idx": 284,
+      "version": "7",
+      "when": 1797904800000,
+      "tag": "0284_exact_crossed_wall_holds",
+      "breakpoints": true
     }
   ]
 }

@@ -465,6 +465,7 @@ export async function claimProgressivePolarFit(
     owner: string;
     leaseSeconds: number;
     predictionId?: string;
+    reviewedRefit?: { epoch: string; version: number };
     requireCfdEvidence?: boolean;
     currentCampaignEvidenceOnly?: boolean;
     requireSweeperEnabled?: boolean;
@@ -484,6 +485,9 @@ export async function claimProgressivePolarFit(
       sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`,
     );
     if (!epoch) throw new Error("Calculation epoch is missing");
+    if (input.reviewedRefit && (!input.predictionId || input.reviewedRefit.epoch !== epoch.id ||
+      !input.requireSweeperEnabled || !input.requireCfdEvidence || !input.currentCampaignEvidenceOnly))
+      throw new Error("Reviewed fit scope changed");
     // Keep evidence admission behind lease eligibility. SQL predicate order alone
     // does not prevent receipt/reuse scans when every fit is ready or leased.
     // Recheck the live work row below when locking observes a concurrent lease.
@@ -506,7 +510,11 @@ export async function claimProgressivePolarFit(
       SELECT work.prediction_id, work.source_version, work.attempts
       FROM candidates prediction
       JOIN progressive_polar_fit_work work ON work.prediction_id = prediction.prediction_id
-      WHERE (work.state = 'pending'
+      WHERE ${input.reviewedRefit ? sql`work.source_version=${input.reviewedRefit.version}
+          AND work.state='pending' AND work.attempts=0 AND work.lease_token IS NULL
+          AND work.lease_owner IS NULL AND work.lease_until IS NULL AND work.model_id IS NULL
+          AND work.policy_refresh_model_id IS NULL AND` : sql``}
+        (work.state = 'pending'
         OR (work.state = 'leased' AND work.lease_until <= clock_timestamp())
         OR (work.state = 'ready' AND work.model_id IS NULL))
       ${

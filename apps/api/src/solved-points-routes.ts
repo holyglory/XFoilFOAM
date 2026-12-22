@@ -8,6 +8,7 @@
 import {
   airfoils,
   resultClassifications,
+  crossedWallSql,
   requestedOrderEligibleSql,
   results,
   simulationPresetRevisions,
@@ -82,7 +83,8 @@ export async function registerSolvedPointsRoutes(app: FastifyInstance): Promise<
           cl: results.cl,
           cd: results.cd,
           clCd: results.clCd,
-          classificationState: resultClassifications.state,
+          classificationState: sql<typeof resultClassifications.$inferSelect.state | null>`CASE
+            WHEN ${crossedWallSql(results.currentResultAttemptId)} THEN 'rejected' ELSE ${resultClassifications.state} END`,
           solvedAt: results.solvedAt,
         })
         .from(results)

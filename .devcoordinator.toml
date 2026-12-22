@@ -2843,6 +2843,12 @@ tier="development"
 requires=["ingest-seed"]
 command=["/usr/bin/corepack","pnpm","--filter","@aerodb/sweeper","exec","vitest","run","test/replace-guard.test.ts","test/ingest-lease.test.ts"]
 [[test.progressive.check]]
+name="crossed-wall-backstop"
+tier="development"
+requires=["dependencies","fixture-ownership"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","withdraws crossed wall|guards crossed wall|publishes a real fitted curve"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+[[test.progressive.check]]
 name="withdrawn-rans-retry"
 tier="development"
 requires=["dependencies","fixture-ownership"]

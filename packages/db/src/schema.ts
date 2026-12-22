@@ -2346,6 +2346,28 @@ export const solverEvidenceArchives = pgTable(
   }),
 );
 
+/** Negative publication evidence. The trigger captures permanent owner and
+ * byte identities independently of the mutable canonical result and archive links. */
+export const resultWallHolds = pgTable("result_wall_holds", {
+  id: uuid("id").primaryKey(),
+  resultId: uuid("result_id").notNull(),
+  airfoilId: uuid("airfoil_id").notNull(),
+  reviewedAttemptId: uuid("reviewed_attempt_id").notNull(),
+  reviewSignature: text("review_signature").notNull(),
+  members: jsonb("members").$type<Record<string, [string, number]>>(),
+  archiveId: uuid("archive_id"),
+  memberIds: uuid("member_ids").array(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, t => ({
+  byResult: index("result_wall_holds_result_idx").on(t.resultId),
+  byMesh: index("result_wall_mesh_key_idx").on(t.airfoilId, t.members)
+    .where(sql`${t.id}=${t.reviewedAttemptId} AND ${t.members} IS NOT NULL`),
+  shape: check("wall_hold_source", sql`(
+    (${t.id}=${t.reviewedAttemptId} AND ${t.archiveId} IS NULL AND ${t.memberIds} IS NULL) OR
+    (${t.id}<>${t.reviewedAttemptId} AND ${t.archiveId} IS NOT NULL AND ${t.members} IS NOT NULL
+      AND ${t.memberIds} IS NOT NULL AND cardinality(${t.memberIds})=3))`),
+}));
+
 /** Immutable exclusion receipt. Raw attempts, interpretations and selections remain intact. */
 export const resultWallWithdrawals = pgTable("result_wall_withdrawals", {
   resultAttemptId: uuid("result_attempt_id").primaryKey(),

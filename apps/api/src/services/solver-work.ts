@@ -1049,8 +1049,9 @@ async function loadResultRows(
       selected_attempt.quality_warnings,
       r.auto_retried_at,
       COALESCE(selected_attempt."solvedAt", selected_attempt."createdAt", r."updatedAt") AS updated_at,
-      rc.state::text AS classification_state,
-      rc.reasons AS classification_reasons,
+      CASE WHEN wall.id IS NOT NULL THEN 'rejected' ELSE rc.state::text END AS classification_state,
+      CASE WHEN wall.id IS NOT NULL THEN array_prepend('crossed-airfoil-wall-v1',
+        array_remove(coalesce(rc.reasons,'{}'),'crossed-airfoil-wall-v1')) ELSE rc.reasons END AS classification_reasons,
       COALESCE(
         NULLIF(selected_attempt.evidence_payload -> 'frame_track', 'null'::jsonb),
         selected_attempt.evidence_payload -> 'frameTrack'
@@ -1102,6 +1103,7 @@ async function loadResultRows(
     LEFT JOIN result_attempts selected_attempt
       ON selected_attempt.id = r.current_result_attempt_id
      AND selected_attempt.result_id = r.id
+    LEFT JOIN result_wall_holds wall ON wall.id=selected_attempt.id
     LEFT JOIN result_classifications rc
       ON rc.result_attempt_id = selected_attempt.id
       AND (rc.state NOT IN ('accepted','needs_urans') OR ${requestedOrderEligibleSql(sql`selected_attempt.id`)})
@@ -1148,8 +1150,9 @@ async function loadCampaignPointRows(
       selected_attempt.quality_warnings,
       r.auto_retried_at,
       COALESCE(selected_attempt."solvedAt", selected_attempt."createdAt", r."updatedAt", p."updatedAt") AS updated_at,
-      rc.state::text AS classification_state,
-      rc.reasons AS classification_reasons,
+      CASE WHEN wall.id IS NOT NULL THEN 'rejected' ELSE rc.state::text END AS classification_state,
+      CASE WHEN wall.id IS NOT NULL THEN array_prepend('crossed-airfoil-wall-v1',
+        array_remove(coalesce(rc.reasons,'{}'),'crossed-airfoil-wall-v1')) ELSE rc.reasons END AS classification_reasons,
       COALESCE(
         NULLIF(selected_attempt.evidence_payload -> 'frame_track', 'null'::jsonb),
         selected_attempt.evidence_payload -> 'frameTrack'
@@ -1202,6 +1205,7 @@ async function loadCampaignPointRows(
     LEFT JOIN result_attempts selected_attempt
       ON selected_attempt.id = r.current_result_attempt_id
      AND selected_attempt.result_id = r.id
+    LEFT JOIN result_wall_holds wall ON wall.id=selected_attempt.id
     LEFT JOIN result_classifications rc
       ON rc.result_attempt_id = selected_attempt.id
       AND (rc.state NOT IN ('accepted','needs_urans') OR ${requestedOrderEligibleSql(sql`selected_attempt.id`)})
@@ -1253,10 +1257,13 @@ async function loadAttempts(
            a.result_id, a.regime::text AS regime,
            a.evidence_payload ->> 'fidelity' AS fidelity,
            a.status::text AS status, a.valid_for_polar,
-           rc.state::text AS classification_state, rc.reasons AS classification_reasons,
+           CASE WHEN wall.id IS NOT NULL THEN 'rejected' ELSE rc.state::text END AS classification_state,
+           CASE WHEN wall.id IS NOT NULL THEN array_prepend('crossed-airfoil-wall-v1',
+        array_remove(coalesce(rc.reasons,'{}'),'crossed-airfoil-wall-v1')) ELSE rc.reasons END AS classification_reasons,
            rc.superseded_by_result_id, rmr.state AS media_repair_state,
            a.error, a.quality_warnings, a."createdAt" AS created_at
     FROM result_attempts a
+    LEFT JOIN result_wall_holds wall ON wall.id=a.id
     LEFT JOIN result_classifications rc ON rc.result_attempt_id = a.id
       AND (rc.state NOT IN ('accepted','needs_urans') OR ${requestedOrderEligibleSql(sql`a.id`)})
     LEFT JOIN result_media_repairs rmr

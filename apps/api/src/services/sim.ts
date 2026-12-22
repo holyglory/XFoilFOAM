@@ -36,6 +36,7 @@ import {
   simUransVerifyQueue,
   solverEvidenceArtifacts,
   activeReviewVerdict,
+  crossedWallSql,
   requestedOrderEligibleSql,
 } from "@aerodb/db";
 import type { SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
@@ -737,7 +738,9 @@ export async function assembleSim(
     const [selected] = await pointStage("selection", db
       .select({
         ...selectedDetailColumns,
-        classification: resultClassifications.state,
+        // Keep the exact diagnostic accessible, with its effective negative verdict.
+        classification: sql<typeof resultClassifications.$inferSelect.state | null>`CASE
+          WHEN ${crossedWallSql(resultAttempts.id)} THEN 'rejected' ELSE ${resultClassifications.state} END`,
         reynolds: simulationPresetRevisions.reynolds,
       })
       .from(results)
