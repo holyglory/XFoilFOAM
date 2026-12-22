@@ -2340,6 +2340,75 @@ updated witness, resolve missing member links from authenticated archives
 and refresh affected projections. A matching hash on an unlinked artifact
 alone does not prove which dictionary was executed.
 
+#### Reviewing a crossed physical wall
+
+The hub operation in migration 0281 uses two reviewed, read-only wall
+audits. Use a release containing the new schema and reader together.
+The schema creates an empty immutable withdrawal ledger. Installation
+alone changes no results, campaign stages or schedules. Keep the affected
+campaign paused and closed sources unleased during review and apply.
+
+The first input covers 1,145 selected attempts. The second covers 494
+additional contributors, including multiple attempts on the same unit.
+Use the original owner rosters, not the derived `units.ndjson`. Keep the
+two `audit.json` files in different directories. Each contains the verified
+unit stream. Exact SHA-256 pins in `wall-audit-seals.ts` bind the audits,
+rosters, streams, retrieval receipts and independent order review. Neither
+a profile name nor a source-contour finding selects any evidence.
+
+The audits prove strict self-intersections on both layers of the closed
+airfoil wall. For a shared witness the reader requires all three original
+`openfoam/constant/polyMesh/{points,faces,boundary}` member hashes and lengths
+to match the directly verified representative. It independently checks
+the current GCS archive, generation, manifest and complete job, stop,
+attempt, receipt and unit identity on the hub for **each** affected
+attempt. There is no live cloud fetch. Missing proof or changed ownership
+stops the entire operation.
+
+In a private directory keep the review outside the source tree. Run the
+following from the repository root with the five absolute input paths
+and the private review file path set by the operator.
+
+```sh
+umask 077
+set -- "$AUDIT114" "$ROSTER114" "$AUDIT115" "$ROSTER115" "$ORDER115"
+node --import tsx packages/db/src/withdraw-crossed-walls.ts --preview "$@" > "$REVIEW"
+```
+
+Review the complete plan, selection, prior reasons, affected caches and
+prediction IDs before authorizing any apply. Expect 245 exact attempts on
+81 targets, including 156 former credits and 89 additional contributors.
+The five precise order overlaps are independently checked against the
+executed dictionary. Preserve any previous rejection. If the order review
+ran first, an already withdrawn exact gap gets only the additional wall
+receipt. With the wall review first, both reasons are recorded together.
+Exclude those five from further order work. An independent order operation
+needs a fresh preview for any changed targets.
+
+Provide the separately reviewed `signature` printed in the manifest.
+Use the same inputs and reviewed file.
+
+```sh
+node --import tsx packages/db/src/withdraw-crossed-walls.ts --apply "$@" "$REVIEW" "$SIGNATURE"
+```
+
+Apply recomputes the plan under the admission fence and commits all
+withdrawals in one transaction. Drift requires a new review. A replay
+of a complete matching operation reports `unchanged`. It never rewrites
+a sibling selection. Retain the review and private inputs for audit.
+
+The receipt permanently excludes the attempt from accepted CFD,
+FAST and precise credit, fit observations and histories. The original
+evidence, interpretation history, archives and charged execution time
+remain available. Only a proven current completion can become a gap.
+The operation grants no retry, allocation or stage advance. Normal
+FAST invalidation still requires fresh credit checks. Retire current
+revision and compatibility caches for affected selections and refit
+each affected prediction through the normal queue, including policy
+fallbacks. Until the refit is available, a missing cached estimate stays
+unavailable. The fit may retain an actual NeuralFoil baseline. A target
+with no prediction gets no invented prediction or work.
+
 #### Reviewing a stale steady field endpoint
 
 A matching momentum order says nothing about when the fields were written.
