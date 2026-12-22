@@ -7,10 +7,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 from ..models import CaseSolverBudget, SolverBudgetProgress, SolverCaseAllocation
-from .runner import InfrastructureError, InsufficientMpiSlotsError, RunResult, Runner
+from .runner import InfrastructureError, InsufficientMpiSlotsError, NativeRunner, RunResult, Runner
 
 
 @dataclass
@@ -109,6 +110,11 @@ class BudgetedRunner(Runner):
     def run(self, case_dir, command, timeout=7200, monitor=None) -> RunResult:
         return self.inner.run(case_dir, command, timeout=timeout, monitor=monitor)
 
+    def application(self, case_dir, app, args="", timeout=7200, monitor=None, environment=None):
+        # Retain native preflight for utilities such as potentialFoam.
+        target = self.inner if isinstance(self.inner, NativeRunner) else super()
+        return target.application(case_dir, app, args, timeout, monitor, environment)
+
     def progress(self, job_id: str) -> SolverBudgetProgress:
         cases = self.snapshot()
         return SolverBudgetProgress(version=1, job_id=job_id, observed_at=datetime.now(timezone.utc), cases=cases)
@@ -134,12 +140,15 @@ class BudgetedRunner(Runner):
                 if not decomposed.ok:
                     return decomposed
                 preparation = decomposed.stdout
+            else:
+                launch = (self.inner.checked_solver(case_dir) if isinstance(self.inner, NativeRunner)
+                          else partial(self.inner.solver, case_dir))
             started = time.monotonic()
             with budget.lock:
                 budget.started_at = started
             try:
                 if n_proc <= 1:
-                    result = self.inner.solver(case_dir, app, n_proc, timeout=min(timeout, remaining), restart=restart, monitor=monitor)
+                    result = launch(app, n_proc, timeout=min(timeout, remaining), restart=restart, monitor=monitor)
                 else:
                     result = self.inner._parallel_solver(case_dir, app, n_proc,
                                                          timeout=min(timeout, remaining), monitor=monitor)

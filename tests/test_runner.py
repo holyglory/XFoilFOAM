@@ -324,6 +324,9 @@ def native_rank_runner(tmp_path, monkeypatch):
         f"export PATH={shlex.quote(str(binary))}:/usr/bin:/bin\n"
         f"export TMPDIR={shlex.quote(str(temporary_root))}\n"
     )
+    from solver_wall_fixture import wall_mesh
+
+    wall_mesh(tmp_path)
     return LocalRunner(Settings(_env_file=None, openfoam_bashrc=str(bashrc), worker_cpu_budget=4))
 
 

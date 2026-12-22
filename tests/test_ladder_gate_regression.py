@@ -498,7 +498,13 @@ def _native_solver_exit(case_dir, app, *, monitored=False, disposition="sigfpe")
     """)
     startup = tools_dir / "fixture-startup.sh"
     startup.write_text(f"export PATH={shlex.quote(str(tools_dir))}:/usr/bin:/bin\n")
+    from solver_wall_fixture import wall_mesh
+
     case_dir.mkdir(parents=True, exist_ok=True)
+    # Standalone process probes need an admissible wall. A march already
+    # owns its shared mesh and must retain it byte for byte.
+    if not (case_dir / "constant/polyMesh").exists():
+        wall_mesh(case_dir)
     runner = LocalRunner(Settings(
         _env_file=None, worker_cpu_budget=2, openfoam_bashrc=str(startup),
     ))
@@ -535,12 +541,12 @@ def _precalc_march_journey(
     monkeypatch.setattr("airfoilfoam.openfoam.budget.time.monotonic", lambda: clock["now"])
     airfoil = load_airfoil("naca0012-regression", airfoil_text, None, AirfoilFormat.auto)
     mesh_dir = tmp_path / "mesh"
-    shared = mesh_dir / "constant/polyMesh"
-    shared.mkdir(parents=True)
-    mesh_bytes = {}
-    for name in ("points", "faces", "owner", "neighbour", "boundary"):
-        mesh_bytes[name] = f"shared test mesh: {name}\n".encode()
-        (shared / name).write_bytes(mesh_bytes[name])
+    from solver_wall_fixture import wall_mesh
+
+    shared = wall_mesh(mesh_dir)
+    for name in ("owner", "neighbour"):
+        (shared / name).write_text(f"shared test mesh: {name}\n")
+    mesh_bytes = {path.name: path.read_bytes() for path in shared.iterdir()}
     profile = SolverParams(
         n_iterations=3000, force_transient=True, transient_fallback=True,
         urans_fidelity=fidelity, rans_failure_policy="continue",

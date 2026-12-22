@@ -3530,6 +3530,36 @@ def test_continuation_chunk_timeout_keeps_grade_and_marks_continuable(tmp_path, 
     assert pipeline.URANS_BUDGET_STOP_MARKER in result.quality.reason
 
 
+@pytest.mark.parametrize("refine", [False, True], ids=["continuation", "refinement"])
+def test_changed_wall_on_next_transient_launch_stays_a_mesh_failure(tmp_path, monkeypatch, refine):
+    from airfoilfoam.openfoam.runner import DeterministicMeshError, LocalRunner
+    from solver_wall_fixture import archived_wall, wall_mesh
+
+    # A short history needs a continuation. A long but sparsely sampled
+    # history needs a copied refinement. Neither may absorb a wall refusal.
+    calls = _install_continuation_fakes(
+        monkeypatch, period=0.5, spans=[8.0 if refine else 1.0], wall_seconds=1.0,
+        quality_ok_at_end=False, failure_reason="frames/cycle 10.00 < 20.00" if refine else None,
+        failure_frames_per_cycle=10.0 if refine else 0.0,
+    )
+    first = pipeline._run_transient_attempt
+    runner = LocalRunner(Settings(_env_file=None))
+    monkeypatch.setattr(runner, "run", lambda *a, **k: pytest.fail("launched with crossed wall"))
+
+    def attempt(tcase, *args, **kwargs):
+        points, faces = archived_wall("crossed" if calls else "clear")
+        wall_mesh(tcase, points=points, faces=faces)
+        if not calls:
+            return first(tcase, *args, **kwargs)
+        assert kwargs["refined"] is refine
+        return runner.solver(tcase, "pimpleFoam", 1, restart=True)
+
+    monkeypatch.setattr(pipeline, "_run_transient_attempt", attempt)
+    with pytest.raises(DeterministicMeshError, match="bottom crossing at faces 1 and 258"):
+        _run_transient_for_test(tmp_path / "case", SolverParams(), timeout=7200)
+    assert len(calls) == 1
+
+
 def test_continuation_chunk_crash_does_not_claim_continuable(tmp_path, monkeypatch):
     # False-positive guard: a chunk that CRASHED (divergence/solver error, not
     # a timeout) must keep the honest partial grade WITHOUT the continuable
