@@ -38,7 +38,10 @@ import {
   type WorkerRetirementOriginalMedia,
 } from "./worker-retirement-original-media";
 import { prepareWorkerRetirementDualMedia } from "./worker-retirement-dual-media";
-import { inRetirementPhase, retirementFailure, workerRetirementDiagnostic } from "./worker-retirement-diagnostics";
+import {
+  inRetirementPhase, retirementFailure, workerRetirementDiagnostic,
+  unmeasuredRetention, workerRetentionTiming, type MeasureRetention,
+} from "./worker-retirement-diagnostics";
 import {
   readCurrentWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
@@ -378,10 +381,11 @@ async function native(options: Options, packet: Packet, gate?: WorkerDetachFence
   return result;
 }
 
-const ordinaryEligible = sql`((j.status='cancelled' AND j.engine_state='failed') OR
-    (j.status IN ('done','failed','cancelled') AND j.engine_state='completed'
-      AND j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$')) AND j.engine_job_id=j.id::text
-    AND j."ingestedAt" IS NOT NULL AND j.stripped_at IS NULL
+const ordinaryTerminal = sql`((j.status='cancelled' AND j.engine_state='failed') OR
+    (j.status IN ('done','failed','cancelled') AND j.engine_state='completed')) AND j.engine_job_id=j.id::text
+    AND j."ingestedAt" IS NOT NULL AND j.stripped_at IS NULL`;
+const ordinaryEligible = sql`${ordinaryTerminal}
+    AND (j.engine_state='failed' OR j.strip_report#>>'{closedProgressiveFiles,mediaSha256}' ~ '^[a-f0-9]{64}$')
     AND j.request_payload->>'remoteSolver'='true' AND j.request_payload ? 'remoteProgressiveExecution'
     AND j.strip_report#>>'{closedProgressiveFiles,outcome}'='duplicate-files'
     AND j.strip_report#>>'{closedProgressiveFiles,complete}'='true'
@@ -854,6 +858,7 @@ async function retireClosedWorkerJobInternal(
   db: DB,
   job: string,
   options: Options,
+  measure: MeasureRetention = unmeasuredRetention,
 ): Promise<Receipt> {
   const { action, signal, timeoutMs } = options;
   if (
@@ -868,12 +873,12 @@ async function retireClosedWorkerJobInternal(
   )
     throw Error("Invalid worker retirement scope");
   signal.throwIfAborted();
-  const prior = await inRetirementPhase("local-ownership", () => db.transaction(async (raw) => {
+  const prior = await measure("ownership", () => inRetirementPhase("local-ownership", () => db.transaction(async (raw) => {
     await raw.execute(
       sql`SELECT set_config('statement_timeout',${String(timeoutMs)},true),set_config('jit','off',true)`,
     );
     return readState(raw as unknown as DB, job);
-  }));
+  })));
   const { saved, indexed, retirement } = prior;
   if (
     options.ordinaryPlan !== undefined &&
@@ -914,25 +919,26 @@ async function retireClosedWorkerJobInternal(
     throw Error("Missing original media retirement authority");
   let workingPaths: string[] | undefined;
   const prepareMissingOriginals = action === "apply" && !retirement;
-  await released(db, job, prior, signal, prepareMissingOriginals);
+  const checkRelease = (prepare = false) => measure("releaseCheck", () => released(db, job, prior, signal, prepare));
+  await checkRelease(prepareMissingOriginals);
   let authorization = retirement;
   if (action === "recover") {
     if (!retirement || retirement.plan !== options.plan)
       throw Error("Missing durable retirement authorization");
     if (prior.media.length) {
-      const prepared = await inRetirementPhase("source", () => prepareWorkerRetirementDualMedia(
+      const prepared = await measure("media", () => inRetirementPhase("source", () => prepareWorkerRetirementDualMedia(
         db,
         job,
         { rows: prior.media, prior: retirement.originalMedia, selectedPrior: retirement.selectedMedia,
           aggregate: { planSha256: saved.planSha256, scientificSha256: saved.scientificSha256,
-            mediaSha256: saved.mediaSha256! }, signal },
-      ));
+            mediaSha256: saved.mediaSha256! }, signal, measure },
+      )));
       packet.originalMedia = prepared.originalMedia;
       packet.selectedMedia = prepared.selectedMedia;
     }
   } else {
     const peer = new RetentionFiles(options.volume, signal);
-    const replay = await inRetirementPhase("archive-replay", () => closedProgressiveJob(
+    const replay = await measure("archiveReplay", () => inRetirementPhase("archive-replay", () => closedProgressiveJob(
       db,
       {
         restoreArchive(id, manifest, remote, body, nativeSignal) {
@@ -987,7 +993,7 @@ async function retireClosedWorkerJobInternal(
         prepareFrameCustody: (id, points, frameSignal) =>
           prepareClosedFrameImageCustody(db, id, options.volume, points, frameSignal),
       },
-    ));
+    )));
     if (
       !("workingRead" in replay) ||
       !isDeepStrictEqual(replay.workingRead, indexed) ||
@@ -1040,7 +1046,7 @@ async function retireClosedWorkerJobInternal(
     if (prior.media.length) {
       if (!replay.plan.mediaFiles)
         throw Error("Missing native original media inventory");
-      const prepared = await inRetirementPhase("source", () => prepareWorkerRetirementDualMedia(
+      const prepared = await measure("media", () => inRetirementPhase("source", () => prepareWorkerRetirementDualMedia(
         db,
         job,
         {
@@ -1054,9 +1060,9 @@ async function retireClosedWorkerJobInternal(
           ...(prepareMissingOriginals
             ? { transfer: { mediaRoot: options.volume } }
             : {}),
-          signal,
+          signal, measure,
         },
-      ));
+      )));
       packet.originalMedia = prepared.originalMedia;
       packet.selectedMedia = prepared.selectedMedia;
       const restored = createHash("sha256")
@@ -1081,7 +1087,7 @@ async function retireClosedWorkerJobInternal(
       throw Error("Original media has no exact worker row or custody receipt");
     }
     workingPaths = replay.plan.workingPaths;
-    const preview = await native(options, { ...packet, action: "preview" });
+    const preview = await measure("preview", () => native(options, { ...packet, action: "preview" }));
     if (
       (options.plan && preview.plan !== options.plan) ||
       (retirement &&
@@ -1090,7 +1096,7 @@ async function retireClosedWorkerJobInternal(
           preview.allocatedBytes !== retirement.allocatedBytes))
     )
       throw Error("Physical retirement plan changed");
-    await released(db, job, prior, signal);
+    await checkRelease();
     if (action === "preview") return preview;
     if (!authorization) {
       const intent = {
@@ -1118,21 +1124,21 @@ async function retireClosedWorkerJobInternal(
             }
           : {}),
       };
-      await fenced(db, job, prior, timeoutMs, signal, (tx) => persist(tx, job, intent));
+      await measure("authorize", () => fenced(db, job, prior, timeoutMs, signal, (tx) => persist(tx, job, intent)));
       authorization = intent;
     }
   }
   if (!authorization) throw Error("Retirement has no durable authorization");
   const pinned = authorization;
-  await released(db, job, prior, signal);
+  await checkRelease();
   const expected = { ...prior, retirement: pinned };
-  const result = await native(options, {
+  const result = await measure("remove", () => native(options, {
     ...packet, plan: pinned.plan, files: pinned.files, allocatedBytes: pinned.allocatedBytes,
   }, detach => fenced(db, job, expected, timeoutMs, signal, async tx => {
     if ((!saved.automaticVerification || prior.media.length) && workingPaths)
       await assertWorkingPathsUnreferenced(tx, job, workingPaths);
     await detach(async () => { await tx.execute(sql`SELECT 1`); });
-  }));
+  })));
   if (result.files !== pinned.files || result.allocatedBytes !== pinned.allocatedBytes)
     throw Error("Retirement result does not match the authorized tree");
   // A lost reply leaves the durable authorization for recovery. Only a
@@ -1244,19 +1250,26 @@ async function findNextWorkerRetirement(db: DB) {
       ordinary: string;
       queueLane: WorkerRetirementQueueLane;
     }>(sql`WITH queued AS MATERIALIZED (
-      SELECT j.id,j.strip_report->'workerRetirement' AS retirement,
+      -- Keep the durable turn, never spool a removed job's entire tree of
+      -- original and selected receipts into both materialized queues.
+      SELECT j.id,j.strip_report ? 'workerRetirement' AS has_retirement,
+        j.strip_report#>>'{workerRetirement,state}' AS retirement_state,
+        j.strip_report#>>'{workerRetirement,authorizedAt}' AS authorized_at,
+        j.strip_report#>>'{workerRetirement,queueLane}' AS retirement_lane,
+        j.strip_report#>>'{workerRetirement,plan}' AS "authorization",
         j.strip_report->'workerRetirementRetry' AS retry,
         j.strip_report#>>'{closedProgressiveFiles,planSha256}' AS ordinary,
         (j.strip_report#>>'{closedProgressiveFiles,bytes}')::bigint AS bytes,
         CASE WHEN ${singleFastCompletion}
           AND j.strip_report#>>'{closedProgressiveFiles,automaticVerification,state}'='verified'
           THEN j."ingestedAt" END AS fast_arrival
-      -- Expose the existing partial-index predicate, then detoast each JSON
-      -- object once. OFFSET 0 retains that boundary without changing eligible.
+      -- Use the partial index and discard non-terminal or stripped rows
+      -- before detoasting either payload. Keep full eligibility outside.
       FROM (SELECT id,status,engine_state,engine_job_id,"ingestedAt",stripped_at,
         request_payload || '{}'::jsonb AS request_payload,
         strip_report || '{}'::jsonb AS strip_report,ingest_lease_token,ingest_lease_expires_at
-        FROM sim_jobs WHERE strip_report ?| ARRAY['closedProcessorFileRead','closedWorkingFileRead','processorRegistered'] OFFSET 0) j
+        FROM sim_jobs j WHERE strip_report ?| ARRAY['closedProcessorFileRead','closedWorkingFileRead','processorRegistered']
+          AND ${ordinaryTerminal} OFFSET 0) j
       WHERE ${eligible}
     ), classified AS MATERIALIZED (
       SELECT *,CASE WHEN retry IS NULL THEN CASE WHEN fast_arrival IS NULL THEN 0 ELSE 3 END
@@ -1265,19 +1278,19 @@ async function findNextWorkerRetirement(db: DB) {
           AND coalesce((retry->>'progressBytes')::bigint,0)>0 THEN 1
         ELSE 2 END AS lane,
         (retry->>'attemptedAt')::timestamptz AS attempted,
-        (retirement->>'authorizedAt')::timestamptz AS authorized
+        authorized_at::timestamptz AS authorized
       FROM queued
     ), recent AS MATERIALIZED (
       -- Reuse the same eligible-row snapshot, including not-yet-due retries
       -- and completed authorizations. Successful work must advance fairness
       -- too; a process restart must not reset it. No second job-table scan.
       SELECT id,greatest(attempted,authorized) AS stamp,
-        retirement->>'state'='removed' AND retry IS NULL AS removed,
+        retirement_state='removed' AND retry IS NULL AS removed,
         CASE WHEN attempted>coalesce(authorized,'-infinity') THEN
         CASE retry->>'queueLane' WHEN 'new' THEN CASE WHEN fast_arrival IS NULL THEN 0 ELSE 3 END
           WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
           ELSE CASE WHEN lane=1 THEN 1 ELSE 2 END END
-        ELSE CASE retirement->>'queueLane' WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
+        ELSE CASE retirement_lane WHEN 'preparation' THEN 1 WHEN 'retry' THEN 2
           ELSE CASE WHEN fast_arrival IS NULL THEN 0 ELSE 3 END END
         END AS lane
       FROM classified WHERE greatest(attempted,authorized) IS NOT NULL
@@ -1288,15 +1301,15 @@ async function findNextWorkerRetirement(db: DB) {
       SELECT lane, lane=3 AND removed AND
         (SELECT count(*) FROM recent WHERE lane=3 AND removed)<4 AS continue_fast
       FROM recent ORDER BY stamp DESC,id LIMIT 1
-    ) SELECT id,retirement->>'plan' AS authorization,ordinary,
+    ) SELECT id,"authorization",ordinary,
       CASE lane WHEN 1 THEN 'preparation' WHEN 2 THEN 'retry' ELSE 'new' END AS "queueLane"
       FROM classified
-      WHERE COALESCE(retirement->>'state','authorized')='authorized'
+      WHERE COALESCE(retirement_state,'authorized')='authorized'
         AND COALESCE((retry->>'after')::timestamptz,'-infinity')<=now()
       -- Preserve recovery priority and the three historical turns. Give
       -- verified FAST first attempts a turn before the next largest-file
       -- selection. Any hold rejoins the normal paced retries.
-      ORDER BY (retirement IS NOT NULL) DESC,
+      ORDER BY has_retirement DESC,
         CASE WHEN lane=3 AND (SELECT continue_fast FROM previous) THEN -1
           ELSE mod(lane-coalesce((SELECT lane FROM previous),2)+7,4) END,
         attempted ASC NULLS FIRST,CASE WHEN lane=3 THEN fast_arrival END,
@@ -1311,6 +1324,7 @@ export async function retireNextWorkerJob(
   signal: AbortSignal,
   volume = process.env.MEDIA_DIR ?? "/data/airfoilfoam",
   retentionSql?: Sql,
+  timing = workerRetentionTiming(),
 ): Promise<WorkerRetentionReceipt | null> {
   if (configuredDeploymentRole() !== "remote-solver" || signal.aborted)
     return null;
@@ -1320,7 +1334,7 @@ export async function retireNextWorkerJob(
       receipt: WorkerRetentionReceipt | null;
     };
     const chooseReverification = async (): Promise<LaneAttempt> => {
-      const candidate = await findNextClosedWorkingFileReverification(db);
+      const candidate = await timing.measure("selectReverify", () => findNextClosedWorkingFileReverification(db));
       if (!candidate) return { selected: false, receipt: null };
       return {
         selected: true,
@@ -1333,7 +1347,7 @@ export async function retireNextWorkerJob(
       };
     };
     const chooseRetirement = async (): Promise<LaneAttempt> => {
-      const [candidate] = await findNextWorkerRetirement(db);
+      const [candidate] = await timing.measure("selectRetire", () => findNextWorkerRetirement(db));
       if (!candidate) return { selected: false, receipt: null };
       const job = candidate.id;
       const deadline = AbortSignal.any([
@@ -1358,7 +1372,7 @@ export async function retireNextWorkerJob(
             volume,
             signal: deadline,
             timeoutMs: 30_000,
-          }),
+          }, timing.measure),
         );
       } catch (error) {
         if (signal.aborted) return { selected: true, receipt: null };
@@ -1409,13 +1423,14 @@ export async function retireNextWorkerJob(
             job,
             held: reason,
             diagnostic: workerRetirementDiagnostic(error),
+            timing: timing.snapshot(),
           }),
         );
       }
       return { selected: true, receipt };
     };
     const chooseRead = async (): Promise<LaneAttempt> => {
-      const candidate = await findNextClosedWorkingFileRead(db);
+      const candidate = await timing.measure("selectRead", () => findNextClosedWorkingFileRead(db));
       if (!candidate) return { selected: false, receipt: null };
       return { selected: true, receipt: await registerClosedWorkingFileCandidate(db, candidate, signal, volume, retentionSql) };
     };

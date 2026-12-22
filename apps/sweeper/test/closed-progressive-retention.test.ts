@@ -71,6 +71,8 @@ import {
   readProgressiveReport,
 } from "@aerodb/db/progressive-report-reader";
 import { retireCancelledWorkers, retireClosedWorkerJob, retireNextWorkerJob, retireUnstartedWorkers } from "../src/worker-retirement";
+import { workerRetentionTiming } from "../src/worker-retirement-diagnostics";
+import { workerOriginalMediaSource, workerOriginalMediaSources } from "../src/original-media-custody-client";
 import { retireLegacyClosedRansJob } from "../src/legacy-closed-rans-retirement";
 import {
   applyLegacyClosedRansList,
@@ -2053,6 +2055,12 @@ print(json.dumps(reclaim_closed_progressive_files(Path(sys.argv[1])/"jobs"/p["jo
         const originalQuery = fencedQuery.replace(fencedSource!,"FROM sim_jobs j");
         const fencedRows = await db.execute(sql.raw(fencedQuery));
         expect(fencedRows).toEqual(await db.execute(sql.raw(originalQuery)));
+        // The real removed owner still advances the durable turn without
+        // spooling its full receipt through both materialized queues.
+        const removed = fencedRows.find(row => row.id===id);
+        expect(removed).toMatchObject({has_retirement:true,retirement_state:"removed",retirement_lane:"new",
+          authorization:(await report() as {workerRetirement:{plan:string}}).workerRetirement.plan});
+        expect(removed).not.toHaveProperty("retirement");
         const semanticIds = new Set<string>(semanticCases.map(v => v.id));
         expect(fencedRows.filter(v => semanticIds.has(String(v.id))).map(v => String(v.id)).sort())
           .toEqual(semanticCases.filter(v => v.eligible).map(v => v.id).sort());
@@ -2355,6 +2363,8 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
   const store = new ResultMediaObjectStore("isolated-original-media","worker-original-media/v1",cloud.storage);
   const receipts = new Map<string,import("@aerodb/core/original-media-custody").OriginalMediaCustodyReceipt>();
   const challenges: {id:string;nonce:string}[] = [];
+  const fastPuts: string[] = [];
+  let busyPut = 0;
   const archiveIndex = new Map<string,{job:string;index:number;remote:ProgressiveEvidenceCustodyReceipt["remote"]}>();
   let archiveReads = 0;
   let archiveFault: "generation" | "corrupt" | null = null;
@@ -2392,6 +2402,8 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       if (req.headers["x-xfoilfoam-solver-token"] !== token) return reply.code(401).send();
       const value = parseOriginalMediaSourceHeader(req.headers[ORIGINAL_MEDIA_SOURCE_HEADER]);
       if (value.executionId !== req.params.job || value.mediaId !== req.params.media) return reply.code(400).send();
+      if (fast && fastPuts.push(value.mediaId) === busyPut)
+        return reply.code(503).send({message:"private provider detail"});
       const path = join(volume,"hub-originals",req.params.media);
       await mkdir(join(volume,"hub-originals"),{recursive:true});
       await writeFile(path,req.body);
@@ -2513,7 +2525,7 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
     };
     const {generated,points,envelope,old,foil,bc,scale,mirror} = await seedRans(job,promiseId);
     if (dual && !selectedMissing) {
-      const {workerOriginalMediaSource,putWorkerOriginalMediaCustody} = await import("../src/original-media-custody-client");
+      const {putWorkerOriginalMediaCustody} = await import("../src/original-media-custody-client");
       const selectedRows = await db.execute<{id:string}>(sql`SELECT id FROM result_media
         WHERE storage_key LIKE ${`jobs/${job}/%/evidence/scaled_media/default_v1_zoom2/v8/%`} ORDER BY id`);
       for (const row of selectedRows) {
@@ -2604,6 +2616,31 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       const rows = await db.execute<{id:string;result_id:string;field:string;storage_key:string;slug:string}>(sql`
         SELECT m.id,m.result_id,m.field,m.storage_key,f.slug FROM result_media m
         JOIN result_attempts a ON a.id=m.result_attempt_id JOIN airfoils f ON f.id=a.airfoil_id`);
+      // Initial discovery authenticates one assignment and one exact join for
+      // all eight. Compare to the real, still per-request source checks.
+      const ids = rows.filter(row => row.storage_key.startsWith("jobs/"+job+"/")).map(row => row.id).reverse();
+      const foreign = rows.find(row => !ids.includes(row.id))!.id;
+      expect(ids).toHaveLength(8);
+      let statements = 0;
+      const observedDb = new Proxy(db,{get(target,key) {
+        if (key !== "execute") return Reflect.get(target,key);
+        return (query: Parameters<DB["execute"]>[0]) => { statements++; return target.execute(query); };
+      }});
+      const sources = await workerOriginalMediaSources(observedDb,job,ids,opts.signal);
+      expect(statements).toBe(2);
+      statements = 0;
+      for (const [index,id] of ids.entries())
+        expect(sources[index]).toEqual(await workerOriginalMediaSource(observedDb,job,id));
+      expect(statements).toBe(16);
+      await expect(workerOriginalMediaSources(db,job,[...ids,foreign],opts.signal)).rejects.toThrow("No exact");
+      await expect(workerOriginalMediaSources(db,job,[...ids,ids[0]!],opts.signal)).rejects.toThrow("inventory");
+      await expect(workerOriginalMediaSources(db,job,ids,AbortSignal.abort())).rejects.toMatchObject({name:"AbortError"});
+      // This fixture allows a duplicate retained association. Even two
+      // returned rows cannot cover one local plus one foreign media ID.
+      const [copy] = await db.execute(sql`INSERT INTO progressive_worker_hub_receipts
+        SELECT * FROM progressive_worker_hub_receipts WHERE sim_job_id=${job} RETURNING ctid::text AS location`);
+      await expect(workerOriginalMediaSources(db,job,[ids[0]!,foreign],opts.signal)).rejects.toThrow("No exact");
+      await db.execute(sql`DELETE FROM progressive_worker_hub_receipts WHERE ctid=${copy!.location}::tid`);
       const routes = new Map<string,string>();
       for (const row of rows) {
         routes.set("http://node-api:4000/api/result-media/"+row.id,row.storage_key);
@@ -2666,10 +2703,16 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
           jsonb_set(strip_report,'{closedProgressiveFiles,bytes}',to_jsonb(40000000000::bigint))
         FROM sim_jobs WHERE id=${job}`);
       const finalMs: number[]=[];
+      const turns = [];
       for (const id of [job,...extras.slice(0,3)]) {
         const started=performance.now();
-        expect(await retireNextWorkerJob(db,opts.signal,volume,lease.sql)).toMatchObject({job:id,status:"removed"});
+        const timing = workerRetentionTiming();
+        expect(await retireNextWorkerJob(db,opts.signal,volume,lease.sql,timing)).toMatchObject({job:id,status:"removed"});
         finalMs.push(Math.round(performance.now()-started));
+        turns.push(timing.snapshot());
+        expect(timing.snapshot().steps).toMatchObject({selectRetire:{calls:1},releaseCheck:{calls:3},
+          archiveReplay:{calls:1},inventory:{calls:1},upload:{calls:8},challenge:{calls:8},
+          preview:{calls:1},authorize:{calls:1},remove:{calls:1}});
         expect(existsSync(join(volume,"jobs",id))).toBe(false);
         expect(existsSync(join(volume,"submissions",id,".submission-accepted.json"))).toBe(true);
       }
@@ -2681,7 +2724,44 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       expect(receipts.size).toBe(32);
       expect((await snapshot()).report).toMatchObject({workerRetirement:{state:"removed",queueLane:"new"}});
       expect(await db.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${job}`)).toEqual(science);
-      console.info("FAST workspace retention", {stripped,stripMs,finalMs,originals:receipts.size,archiveReads});
+      console.info("FAST workspace retention", JSON.stringify({stripped,stripMs,finalMs,turns,originals:receipts.size,archiveReads}));
+
+      // A 503 during the fourth serialized PUT cannot authorize removal,
+      // repeat the PUT in this turn, or become bounded preparation progress.
+      const pending = extras[3]!;
+      busyPut = fastPuts.length + 4;
+      const warn = vi.spyOn(console,"warn").mockImplementation(() => {});
+      try {
+        expect(await retireNextWorkerJob(db,opts.signal,volume,lease.sql)).toBeNull();
+        expect(warn).toHaveBeenCalledTimes(1);
+        const logged = String(warn.mock.calls[0]![0]);
+        expect(logged).not.toContain("private provider detail");
+        expect(JSON.parse(logged)).toMatchObject({job:pending,
+          diagnostic:{phase:"upload",code:"http-503",httpStatus:503},
+          timing:{steps:{inventory:{calls:1},upload:{calls:4}}}});
+      } finally { warn.mockRestore(); }
+      expect(fastPuts).toHaveLength(busyPut);
+      expect(receipts.size).toBe(35);
+      const [pendingState] = await db.execute(sql`SELECT strip_report ? 'workerRetirement' AS authorized,
+        (strip_report#>>'{workerRetirementRetry,after}')::timestamptz -
+        (strip_report#>>'{workerRetirementRetry,attemptedAt}')::timestamptz > interval '29 minutes' AS paced
+        FROM sim_jobs WHERE id=${pending}`);
+      expect(pendingState).toEqual({authorized:false,paced:true});
+      expect(existsSync(join(volume,"jobs",pending))).toBe(true);
+      expect(await retireNextWorkerJob(db,opts.signal,volume,lease.sql)).toBeNull();
+      expect(archiveReads).toBe(16);
+      // Simulate cooldown expiry. Rediscover the three immutable uploads,
+      // restore the archive again and challenge all eight before one detach.
+      await db.execute(sql`UPDATE sim_jobs SET strip_report=jsonb_set(strip_report,'{workerRetirementRetry,after}',
+        to_jsonb((clock_timestamp()-interval '1 second')::text)) WHERE id=${pending}`);
+      const retryTiming = workerRetentionTiming();
+      expect(await retireNextWorkerJob(db,opts.signal,volume,lease.sql,retryTiming)).toMatchObject({job:pending,status:"removed"});
+      expect(retryTiming.snapshot().steps).toMatchObject({upload:{calls:5},challenge:{calls:8},remove:{calls:1}});
+      expect(archiveReads).toBe(17);
+      expect(receipts.size).toBe(40);
+      expect(fastPuts).toHaveLength(41);
+      expect(new Set(fastPuts.slice(32)).size).toBe(8);
+      expect(existsSync(join(volume,"jobs",pending))).toBe(false);
       return;
     }
     if (unbundled) {

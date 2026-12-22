@@ -1424,12 +1424,16 @@ it.each([8, 64])("looks up %i originals in bounded signed-point groups and repla
 
 function observeWorkerOwnerLoads(db: DB) {
   const execute = db.execute.bind(db), dialect = new PgDialect();
-  let count = 0;
+  let count = 0, sources = 0;
   const observer = vi.spyOn(db, "execute").mockImplementation((...args) => {
-    if (dialect.sqlToQuery(args[0] as SQL).sql.includes(" AS worker_instance")) count++;
+    const statement = dialect.sqlToQuery(args[0] as SQL).sql;
+    if (statement.includes(" AS worker_instance")) count++;
+    if (statement.includes("FROM result_media media") &&
+        statement.includes("JOIN progressive_worker_hub_receipts retained")) sources++;
     return execute(...args);
   });
-  return { get count() { return count; }, reset() { count = 0; }, restore() { observer.mockRestore(); } };
+  return { get count() { return count; }, get sources() { return sources; },
+    reset() { count = sources = 0; }, restore() { observer.mockRestore(); } };
 }
 
 it("groups interleaved eight-point receipt discovery without changing source order or fresh object reads", async () => {
@@ -1484,7 +1488,10 @@ it("groups interleaved eight-point receipt discovery without changing source ord
           await probe.idle();
           expect(lookups).toBe(16);
           expect(checks).toHaveBeenCalledTimes(16+64);
-          expect(owners.count).toBe(64+16+2*64);
+          // One initial inventory, 16 receipt owners, then fresh ownership
+          // and exact source reads before AND after each object challenge.
+          expect(owners.count).toBe(1+16+2*64);
+          expect(owners.sources).toBe(1+2*64);
           expect(proofs.map(proof => proof.receipt.source)).toEqual(sources);
           expect(new Set(proofs.map(proof => proof.challengeId)).size).toBe(64);
           expect(x.cloud.state.reads-reads).toBe(64);
@@ -1495,11 +1502,13 @@ it("groups interleaved eight-point receipt discovery without changing source ord
         expect((await readCurrentWorkerOriginalMediaCustody(x.db,source.executionId,source.mediaId,AbortSignal.timeout(30_000))).source)
           .toEqual(source);
         expect(owners.count).toBe(1);
+        expect(owners.sources).toBe(1);
         owners.reset();
         await putWorkerOriginalMediaCustody(x.db,root,source.executionId,source.mediaId);
         expect(owners.count).toBe(2);
+        expect(owners.sources).toBe(2);
         console.info("eight-point receipt discovery SQL",{images:64,ungroupedReceiptChecks:64,
-          groupedReceiptChecks:16,workerOwnerLoadsPerVerification:2,singleReceiptOwnerLoads:1});
+          groupedReceiptChecks:16,initialOwnerLoads:1,initialSourceJoins:1,workerOwnerLoadsPerVerification:2,singleReceiptOwnerLoads:1});
       } finally { owners.restore(); }
     } finally {
       vi.unstubAllGlobals();await x.app.close();await rm(root,{recursive:true,force:true});

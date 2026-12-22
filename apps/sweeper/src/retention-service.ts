@@ -10,6 +10,7 @@ import { retentionConfigFromEnv, retentionTick } from "./retention";
 import { reclaimProgressiveRestartState } from "./progressive-restart-retention";
 import { configuredDeploymentRole } from "./config";
 import { retireCancelledWorkers, retireNextWorkerJob, retireUnstartedWorkers } from "./worker-retirement";
+import { workerRetentionTiming } from "./worker-retirement-diagnostics";
 
 export async function runRetentionService(
   db: DB,
@@ -61,19 +62,23 @@ async function runWorkerRetirement(
   if (configuredDeploymentRole() !== "remote-solver" || retentionConfigFromEnv().stripMaxPerTick < 1) return;
   while (!signal.aborted) {
     let wait = 15_000;
+    const timing = workerRetentionTiming();
     try {
       const receipt = await retireNextWorkerJob(
         db,
         signal,
         undefined,
         closedWorkerRetentionSql,
+        timing,
       );
       if (receipt) {
-        console.log(JSON.stringify({component:"remote-workspace-retention", ...receipt}));
+        console.log(JSON.stringify({component:"remote-workspace-retention", ...receipt, timing:timing.snapshot()}));
         wait = 1000;
       }
     } catch {
-      if (!signal.aborted) console.error("[sweeper] remote workspace retention deferred");
+      if (!signal.aborted) console.error(JSON.stringify({
+        component:"remote-workspace-retention", deferred:true, timing:timing.snapshot(),
+      }));
     }
     if (!signal.aborted) await delay(wait, undefined, {signal}).catch(error => {
       if (!signal.aborted) throw error;
