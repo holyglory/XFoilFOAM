@@ -101,6 +101,24 @@ export async function verifyAdoptedEvidenceAccess(
         VALUES(${predictionId},'ready',${modelId})
         ON CONFLICT (prediction_id) DO UPDATE SET state='ready',model_id=EXCLUDED.model_id`);
       expect(await read()).toEqual(before);
+      // A stale contributor cannot make an unverified steady source visible
+      // after its campaign scope has closed. Restore the link by rollback.
+      const missing = new Error("Restore model contributor archive link");
+      try {
+        await expect(connection.transaction(async child => {
+          setConnection(child as unknown as DB);
+          const removed = await child.execute(sql`DELETE FROM solver_evidence_artifact_members m
+            USING solver_evidence_archives a WHERE a.id=m.archive_id AND a.state='current'
+              AND a.result_attempt_id=${source.attemptId}::uuid AND m.member_path='openfoam/system/fvSchemes'
+            RETURNING m.archive_id`);
+          expect(removed).toHaveLength(1);
+          expect(await read()).toBeNull();
+          throw missing;
+        })).rejects.toBe(missing);
+      } finally {
+        setConnection(connection);
+      }
+      expect(await read()).toEqual(before);
       for (const state of ["pending", "leased", "gap"]) {
         await connection.execute(
           sql`UPDATE progressive_polar_fit_work SET state=${state},

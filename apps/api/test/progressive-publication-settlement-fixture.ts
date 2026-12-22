@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { eq, inArray, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { resultAttempts, resultClassifications, type DB } from "@aerodb/db";
+import {
+  analysisContentHash, registerVerifiedBrokeredEvidenceArchive, resultAttempts, resultClassifications,
+  simJobs, solverEvidenceArtifacts, steadySchemeStatusSql, type DB,
+} from "@aerodb/db";
+import type { SteadyArchive } from "../../../packages/db/test/progressive-archive-data";
 import {
   promoteRetainedProgressiveAttempts,
   settleProgressiveRemoteJob,
@@ -25,11 +29,26 @@ export async function verifyProgressivePublicationPrecedence(
   db: DB,
   executionId: string,
   resultAttemptId: string,
+  archive: SteadyArchive,
 ) {
   const [attempt] = await db
     .select()
     .from(resultAttempts)
     .where(eq(resultAttempts.id, resultAttemptId));
+  // A verified bundle and force file alone do not prove the executed scheme.
+  const missing = new Error("Restore the exact steady dictionary link");
+  await expectRollback(missing, db.transaction(async tx => {
+    const removed = await tx.execute(sql`DELETE FROM solver_evidence_artifact_members m
+      USING solver_evidence_archives a WHERE a.id=m.archive_id AND a.state='current'
+        AND a.result_attempt_id=${resultAttemptId}::uuid AND m.member_path='openfoam/system/fvSchemes'
+      RETURNING m.archive_id`);
+    expect(removed).toHaveLength(1);
+    expect(await tx.execute(sql`SELECT ${steadySchemeStatusSql(resultAttemptId)} AS scheme`))
+      .toEqual([{ scheme: "unverified" }]);
+    throw missing;
+  }));
+  expect(await db.execute(sql`SELECT ${steadySchemeStatusSql(resultAttemptId)} AS scheme`))
+    .toEqual([{ scheme: "matched" }]);
   let [classification] = await db
     .select()
     .from(resultClassifications)
@@ -130,6 +149,45 @@ export async function verifyProgressivePublicationPrecedence(
       throw rollback;
     }));
   }
+  // The competing RANS publication needs its own execution and current
+  // archive. Otherwise it ranks as unverified, never exercising a real tie.
+  const insertSteadyPeer = async (tx: DB, selectedId: string) => {
+    const [job] = await tx.select().from(simJobs).where(eq(simJobs.id, executionId));
+    const jobId = randomUUID();
+    await tx.insert(simJobs).values({
+      id: jobId, engineJobId: jobId, airfoilId: attempt.airfoilId, bcIds: job.bcIds,
+      simulationPresetRevisionId: attempt.simulationPresetRevisionId, referenceChordM: job.referenceChordM,
+      methodKey: attempt.methodKey, solverImplementationId: attempt.solverImplementationId,
+      solverRuntimeBuildId: attempt.solverRuntimeBuildId, status: "done", engineState: "completed",
+      totalCases: 1, completedCases: 1, finishedAt: new Date(), ingestedAt: new Date(),
+      requestPayload: { engineRequest: (job.requestPayload as { engineRequest: unknown }).engineRequest },
+    });
+    await tx.insert(resultAttempts).values({ ...attempt, id: selectedId, simJobId: jobId, engineJobId: jobId });
+    const owner = {
+      resultId: attempt.resultId!, resultAttemptId: selectedId, airfoilId: attempt.airfoilId,
+      simJobId: jobId, engineJobId: jobId, engineCaseSlug: attempt.engineCaseSlug, aoaDeg: attempt.aoaDeg,
+      methodKey: attempt.methodKey, solverImplementationId: attempt.solverImplementationId,
+      solverRuntimeBuildId: attempt.solverRuntimeBuildId,
+    };
+    const digest = analysisContentHash({ jobId, manifest: archive.manifestSha256 });
+    const objectKey = `evidence/${digest}.tar.zst`;
+    const [bundle, manifest] = await tx.insert(solverEvidenceArtifacts).values([
+      { ...owner, kind: "engine_bundle", storageKey: objectKey, mimeType: "application/zstd",
+        sha256: digest, byteSize: 500 },
+      { ...owner, kind: "manifest", storageKey: objectKey + ".manifest", mimeType: "application/json",
+        sha256: archive.manifestSha256, byteSize: archive.manifestBytes.byteLength },
+    ]).returning();
+    await registerVerifiedBrokeredEvidenceArchive(tx, {
+      resultId: owner.resultId, resultAttemptId: selectedId, sourceArtifactId: bundle.id, manifestArtifactId: manifest.id,
+      evidenceBase: "isolated-case", memberSet: archive.memberSet, identity: {
+        bucket: "isolated-precedence", objectKey, generation: "1", storedSha256: digest, storedByteSize: bundle.byteSize,
+        tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 8192, crc32c: "ImIEBA==", zstdLevel: 3,
+        manifestSha256: archive.manifestSha256, manifestByteSize: manifest.byteSize,
+        bundledFileCount: archive.memberSet.length - 1, verifiedAt: new Date(),
+      },
+    });
+    expect(await tx.execute(sql`SELECT ${steadySchemeStatusSql(selectedId)} AS scheme`)).toEqual([{ scheme: "matched" }]);
+  };
   const expectedCache = async (connection: DB, count: number) => {
     expect(
       await connection.execute(sql`SELECT accepted_point_count FROM polar_fit_sets
@@ -152,16 +210,16 @@ export async function verifyProgressivePublicationPrecedence(
         const connection = raw as unknown as DB;
         const selectedId = randomUUID();
         const regime = scenario === "same-rank" ? "rans" : "urans";
-        await connection.insert(resultAttempts).values({
+        if (regime === "rans") await insertSteadyPeer(connection, selectedId);
+        else await connection.insert(resultAttempts).values({
           ...attempt,
           id: selectedId,
           simJobId: null,
           engineJobId: `isolated-precedence-${selectedId}`,
-          regime,
-          unsteady: regime === "urans",
+          regime, methodKey: "openfoam.urans", unsteady: true,
           evidencePayload: {
             ...(attempt.evidencePayload as Record<string, unknown>),
-            fidelity: regime === "urans" ? "urans_full" : "rans",
+            fidelity: "urans_full", method_key: "openfoam.urans",
           },
         });
         await connection.insert(resultClassifications).values({
@@ -216,12 +274,7 @@ export async function verifyProgressivePublicationPrecedence(
     db.transaction(async (raw) => {
       const connection = raw as unknown as DB;
       const selectedId = randomUUID();
-      await connection.insert(resultAttempts).values({
-        ...attempt,
-        id: selectedId,
-        simJobId: null,
-        engineJobId: `isolated-unclassified-publication-${selectedId}`,
-      });
+      await insertSteadyPeer(connection, selectedId);
       await connection.insert(resultClassifications).values({
         ...classification,
         id: randomUUID(),
@@ -352,12 +405,7 @@ export async function verifyProgressivePublicationPrecedence(
     db.transaction(async (raw) => {
       const connection = raw as unknown as DB;
       const selectedId = randomUUID();
-      await connection.insert(resultAttempts).values({
-        ...attempt,
-        id: selectedId,
-        simJobId: null,
-        engineJobId: `isolated-cancelled-publication-${selectedId}`,
-      });
+      await insertSteadyPeer(connection, selectedId);
       await connection.insert(resultClassifications).values({
         ...classification,
         id: randomUUID(),

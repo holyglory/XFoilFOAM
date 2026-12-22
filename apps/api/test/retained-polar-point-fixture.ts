@@ -13,7 +13,6 @@ import { archiveProgressiveReportBatch } from "../../sweeper/src/progressive-rep
 import { SettlementGcs } from "../../sweeper/test-support/attempt-settlement-fixture";
 import { env } from "../src/env";
 import { randomUUID } from "node:crypto";
-import { progressiveArchiveManifestBytes } from "../../../packages/db/test/progressive-archive-data";
 import {
   verifyProgressiveEvidenceCustodyReceipt,
   type ProgressiveEvidenceCustodyReceipt,
@@ -39,6 +38,7 @@ export async function verifyOriginalPointReceiptReturn(
     ProgressiveEvidenceCustodyReceipt,
     "brokeredUploadId" | "remote"
   >,
+  manifestBytes: Buffer,
 ) {
   const rollback = new Error("Rollback closed point receipt fixture"),
     store = new SettlementGcs();
@@ -238,7 +238,7 @@ export async function verifyOriginalPointReceiptReturn(
             Buffer.from(
               `--${boundary}\r\nContent-Disposition: form-data; name="manifest"\r\nContent-Type: application/json\r\n\r\n${manifest}\r\n--${boundary}\r\nContent-Disposition: form-data; name="evidence_manifest"; filename="evidence_manifest.json"\r\nContent-Type: application/json\r\n\r\n`,
             ),
-            progressiveArchiveManifestBytes,
+            manifestBytes,
             Buffer.from(`\r\n--${boundary}--\r\n`),
           ]);
           return app.inject({

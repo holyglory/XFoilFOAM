@@ -17,9 +17,9 @@ import {
 } from "@aerodb/db";
 import { registerSyncRoutes, type importPolarPush } from "../src/sync-routes";
 import { verifyProgressivePolarArchiveImport } from "./progressive-polar-archive-fixture";
+import type { SteadyArchive } from "../../../packages/db/test/progressive-archive-data";
 import { measureHistoryPush, withOffloadedReplay } from "./progressive-force-history-fixture";
 import { assembleSim } from "../src/services/sim";
-import { verifyAdoptedEvidenceAccess } from "./progressive-adopted-evidence-fixture";
 import { readProgressiveRemoteRetention } from "../../../packages/db/src/progressive-remote-retention";
 import { resolveStoredProgressiveReport } from "@aerodb/db/progressive-report-reader";
 import { verifyProgressiveLateStopStorage } from "./progressive-late-stop-storage-fixture";
@@ -99,6 +99,7 @@ export async function verifyProgressivePolarImport(
   db: DB,
   delivery: ProgressiveRemoteEvidenceDelivery,
   advisorySql: Sql,
+  steadyArchive: SteadyArchive,
   historySamples?: number,
 ) {
   if (isolated.connection)
@@ -198,7 +199,7 @@ export async function verifyProgressivePolarImport(
       const [retained] = first.progressiveEvidenceReceipts;
       if (!existing) createdResultId = retained.resultId;
       await verifyProgressivePolarArchiveImport({
-        db, app, token, payload: sparse, delivery, retained, historySamples,
+        db, app, token, payload: sparse, delivery, retained, historySamples, steadyArchive,
         setConnection: connection => { isolated.connection = connection; },
       });
       await db.execute(sql`DELETE FROM progressive_remote_evidence_receipts WHERE sim_job_id = ${delivery.engineJobId}::uuid`);
@@ -546,6 +547,7 @@ export async function verifyProgressivePolarImport(
               retained.json().progressiveEvidenceReceipts[0].resultAttemptId,
           },
           storageOnly: true,
+          steadyArchive,
           setConnection: (connection) => {
             isolated.connection = connection;
           },
@@ -599,6 +601,7 @@ export async function verifyProgressivePolarImport(
       token,
       payload,
       delivery,
+      steadyArchive,
       retained: {
         resultId: receipt.resultId,
         resultAttemptId: receipt.resultAttemptId,
@@ -641,18 +644,6 @@ export async function verifyProgressivePolarImport(
       status: "evidence",
       observation: { converged: projection.converged === true },
     });
-    await verifyAdoptedEvidenceAccess(
-      db,
-      {
-        executionId: delivery.engineJobId,
-        slug: String(profile.slug),
-        resultId: receipt.resultId,
-        attemptId: receipt.resultAttemptId,
-      },
-      (connection) => {
-        isolated.connection = connection;
-      },
-    );
     expect(
       await assembleSim(
         String(profile.slug),

@@ -7,6 +7,7 @@ import { expect, vi } from "vitest";
 import type { JobResult } from "../../engine-client/src";
 import type { DB, Sql } from "../src/client";
 import {
+  type SteadyArchive,
   progressiveArchiveManifestBytes,
   progressiveArchiveManifestSha256,
 } from "./progressive-archive-data";
@@ -78,6 +79,7 @@ export async function verifyProgressiveRemoteEvidenceSource(
   envelope: ProgressiveRemoteExecutionEnvelope,
   report: ProgressiveRemoteReport,
   advisorySql: Sql,
+  archive: SteadyArchive,
 ) {
   const source = resolveProgressiveReportedPoint(report.result!, {
     alpha: envelope.scope.units[0].alpha,
@@ -191,20 +193,20 @@ export async function verifyProgressiveRemoteEvidenceSource(
   });
   expect(() =>
     assertProgressiveReportedManifest(resolved!, {
-      manifestSha256: progressiveArchiveManifestSha256,
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength,
+      manifestSha256: archive.manifestSha256,
+      manifestByteSize: archive.manifestBytes.byteLength,
     }),
   ).not.toThrow();
   expect(() =>
     assertProgressiveReportedManifest(resolved!, {
       manifestSha256: "b".repeat(64),
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength,
+      manifestByteSize: archive.manifestBytes.byteLength,
     }),
   ).toThrow("reported source evidence");
   expect(() =>
     assertProgressiveReportedManifest(resolved!, {
-      manifestSha256: progressiveArchiveManifestSha256,
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength + 1,
+      manifestSha256: archive.manifestSha256,
+      manifestByteSize: archive.manifestBytes.byteLength + 1,
     }),
   ).toThrow("reported source evidence");
   await expect(
@@ -266,7 +268,7 @@ export async function verifyProgressiveRemoteEvidenceSource(
     ...input,
     remoteResultId: randomUUID(),
     remoteResultAttemptId: randomUUID(),
-  });
+  }, archive);
   await verifyProgressivePolarImport(
     db,
     {
@@ -275,5 +277,6 @@ export async function verifyProgressiveRemoteEvidenceSource(
       remoteResultAttemptId: randomUUID(),
     },
     advisorySql,
+    archive,
   );
 }

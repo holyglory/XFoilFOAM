@@ -2399,33 +2399,85 @@ describe("remote solver sync validation regressions", () => {
     const applicationSourceSha256 = sha256(
       Buffer.from(`${PREFIX}:remote-application-source`),
     );
+    const engine = {
+      family: "openfoam",
+      distribution: "opencfd",
+      version: "2406",
+      numericsRevision: "1",
+      adapterContractVersion: 1,
+      buildId: `${PREFIX}-remote-build`,
+      sourceRevision: null,
+      imageDigest: null,
+      applicationSourceSha256,
+      packageSha256: null,
+      binarySha256: null,
+      architecture: "x86_64",
+    };
+    const bundleBytes = Buffer.from(`${PREFIX}:generic-engine-bundle`);
+    const bundle = {
+      kind: "engine_bundle",
+      field: null,
+      role: "evidence",
+      mimeType: "application/gzip",
+      sha256: sha256(bundleBytes),
+      byteSize: bundleBytes.byteLength,
+      downloadUrl: "/artifacts/generic-engine-bundle/download",
+    };
+
+    // Generic sync retains the runtime but has no local steady job/request
+    // or authenticated final dictionary. Its manifest cannot grant selection.
+    const remoteResultId = `${PREFIX}-unverified-steady-remote-result`;
+    const manifest = artifactItem("generic-engine-bundle-unselected-manifest");
+    const pushed = await postPolars(polarPayload([makePoint(726.901, {
+      methodKey: "openfoam.rans", engine, engineJobId: remoteResultId, evidenceArtifacts: [manifest],
+    })]));
+    expect(pushed.statusCode, pushed.body).toBe(200);
+    const held = await resultAt(726.901);
+    expect(held?.currentResultAttemptId).toBeNull();
+    const [retained] = await db
+      .select({
+        id: resultAttempts.id, job: resultAttempts.simJobId, runtime: resultAttempts.solverRuntimeBuildId,
+        state: resultClassifications.state, reasons: resultClassifications.reasons,
+        manifest: solverEvidenceArtifacts.sha256,
+      })
+      .from(resultAttempts)
+      .innerJoin(resultClassifications, eq(resultClassifications.resultAttemptId, resultAttempts.id))
+      .innerJoin(solverEvidenceArtifacts, eq(solverEvidenceArtifacts.resultAttemptId, resultAttempts.id))
+      .where(and(eq(resultAttempts.resultId, held!.id), eq(solverEvidenceArtifacts.kind, "manifest")));
+    expect(retained).toMatchObject({
+      job: null, runtime: expect.any(String), manifest: manifest.sha256, state: "rejected",
+      reasons: expect.arrayContaining(["rans-unverified-momentum-scheme"]),
+    });
+    cleanupRuntimeBuildIds.add(retained.runtime!);
+    const refused = await runUpstreamEvidenceExport({
+      ...bundle, remoteArtifactId: `${PREFIX}-unselected-bundle`, remoteResultId,
+      remoteResultAttemptId: retained.id, generationManifestSha256: manifest.sha256,
+    }, "db_only_remote_assets");
+    expect(refused.response.statusCode, refused.response.body).toBe(200);
+    const refusal = refused.response.json().lastRun;
+    expect(refusal.imported).toBe(0);
+    expect(refusal.conflicts).toHaveLength(1);
+    cleanupConflictIds.add(refusal.conflicts[0]);
+    expect(refused.urls.some(url => url.includes("/download"))).toBe(false);
+    expect(await db.select({ id: solverEvidenceArtifacts.id }).from(solverEvidenceArtifacts)
+      .where(and(eq(solverEvidenceArtifacts.resultAttemptId, retained.id),
+        eq(solverEvidenceArtifacts.kind, "engine_bundle")))).toHaveLength(0);
+
+    // Keep the exact remote build and the real selected-generation path.
+    // The full unsteady fixture supplies its own time history and video.
     const fixture = await createSelectedRemoteAssetGeneration(
-      726.901,
+      726.902,
       "generic-engine-bundle",
-      {
-        methodKey: "openfoam.rans",
-        engine: {
-          family: "openfoam",
-          distribution: "opencfd",
-          version: "2406",
-          numericsRevision: "1",
-          adapterContractVersion: 1,
-          buildId: `${PREFIX}-remote-build`,
-          sourceRevision: null,
-          imageDigest: null,
-          applicationSourceSha256,
-          packageSha256: null,
-          binarySha256: null,
-          architecture: "x86_64",
-        },
-      },
+      { ...uransEvidencePatch("generic-engine-bundle"), methodKey: "openfoam.urans", engine },
     );
     const [runtime] = await db
       .select({
         id: solverRuntimeBuilds.id,
+        state: resultClassifications.state,
         applicationSourceSha256: solverRuntimeBuilds.applicationSourceSha256,
       })
       .from(resultAttempts)
+      .innerJoin(resultClassifications, eq(resultClassifications.resultAttemptId, resultAttempts.id))
       .innerJoin(
         solverRuntimeBuilds,
         eq(resultAttempts.solverRuntimeBuildId, solverRuntimeBuilds.id),
@@ -2433,22 +2485,15 @@ describe("remote solver sync validation regressions", () => {
       .where(eq(resultAttempts.id, fixture.result.currentResultAttemptId!))
       .limit(1);
     expect(runtime?.applicationSourceSha256).toBe(applicationSourceSha256);
+    expect(runtime).toMatchObject({ id: retained.runtime, state: "accepted" });
     cleanupRuntimeBuildIds.add(runtime!.id);
-    const bundleBytes = Buffer.from(`${PREFIX}:generic-engine-bundle`);
-    const remoteArtifactId = `${PREFIX}-generic-engine-bundle-artifact`;
     const run = await runUpstreamEvidenceExport(
       {
-        remoteArtifactId,
+        ...bundle,
+        remoteArtifactId: `${PREFIX}-generic-engine-bundle-artifact`,
         remoteResultId: fixture.remoteResultId,
         remoteResultAttemptId: fixture.result.currentResultAttemptId,
-        kind: "engine_bundle",
-        field: null,
-        role: "evidence",
-        mimeType: "application/gzip",
-        sha256: sha256(bundleBytes),
-        byteSize: bundleBytes.byteLength,
         generationManifestSha256: fixture.manifest.sha256,
-        downloadUrl: "/artifacts/generic-engine-bundle/download",
       },
       "db_only_remote_assets",
     );
@@ -2461,6 +2506,7 @@ describe("remote solver sync validation regressions", () => {
     const [stored] = await db
       .select({
         kind: solverEvidenceArtifacts.kind,
+        runtime: solverEvidenceArtifacts.solverRuntimeBuildId,
         role: solverEvidenceArtifacts.role,
         engineUrl: solverEvidenceArtifacts.engineUrl,
       })
@@ -2476,6 +2522,7 @@ describe("remote solver sync validation regressions", () => {
       )
       .limit(1);
     expect(stored).toMatchObject({
+      runtime: runtime!.id,
       kind: "engine_bundle",
       role: "evidence",
       engineUrl:
