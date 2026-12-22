@@ -4,9 +4,9 @@ import type { DB } from "./client";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
 import { FAST_WAKE_MESHER_V1 as FAST_WAKE_MESHER, isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
+import { FastWakeAuthorityError } from "./progressive-fast-wake-identity";
 
-export { FAST_WAKE_MESHER };
-export class FastWakeAuthorityError extends Error {}
+export { FAST_WAKE_MESHER, FastWakeAuthorityError };
 export const FAST_WAKE_REVIEW_LIMIT = 8;
 
 // Probe the grant ledger first, after the campaign mutex. The empty path

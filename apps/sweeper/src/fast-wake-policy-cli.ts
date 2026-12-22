@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { FastWakeWorkerIdentityError } from "@aerodb/db/progressive-fast-wake-identity";
 import type {
   activateFastWakePolicy, disableFastWakePolicy, FastWakePolicyScope, previewFastWakePolicy,
 } from "@aerodb/db";
@@ -124,12 +125,15 @@ export async function runFastWakePolicyCli(args: string[]): Promise<FastWakePoli
 }
 
 // A lost response can follow a committed change. Never echo SQL, signed bodies or arguments.
-export function fastWakePolicyFailure(error: unknown) {
+export function fastWakePolicyFailure(error: unknown, action?: string) {
   const invalid = error instanceof InvalidCommand ||
     (error instanceof Error && "code" in error && typeof error.code === "string" &&
       error.code.startsWith("ERR_PARSE_ARGS_"));
   return invalid
     ? { exitCode: 2, message: HELP }
+    : action === "preview" && error instanceof FastWakeWorkerIdentityError
+    ? { exitCode: 1, message: "FAST wake preview refused: worker identity or gateway changed.\n" +
+        JSON.stringify(error.previewDiagnostic) }
     : { exitCode: 1, message: "FAST wake operation unconfirmed. Inspect the exact HUB policy and grants before retrying." };
 }
 
@@ -137,7 +141,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--help") console.log(HELP);
   else runFastWakePolicyCli(args).then(receipt => console.log(JSON.stringify(receipt))).catch(error => {
-    const { message, exitCode } = fastWakePolicyFailure(error);
+    const { message, exitCode } = fastWakePolicyFailure(error,args[0]);
     console.error(message);
     process.exitCode = exitCode;
   });

@@ -14,6 +14,7 @@ import { fastRansCreditSql } from "../src/progressive-fast-rans-credit";
 import { activateFastWakePolicy, disableFastWakePolicy, previewFastWakePolicy,
   type FastWakePolicyScope } from "../src/progressive-fast-wake-policy";
 import { verifyWakePredecessor } from "../src/progressive-fast-wake-predecessor";
+import { FastWakeWorkerIdentityError } from "../src/progressive-fast-wake-identity";
 import { authorizeProgressiveRemoteStart } from "../src/progressive-remote-start";
 import { recoverTargetedDiagnosticRetries } from "../src/progressive-targeted-diagnostic-recovery";
 import { REGISTERED_FAST_PILOT } from "../src/registered-fast-pilot";
@@ -230,14 +231,58 @@ export async function verifyPaidWakeSuccessor(root: DB,campaignId:string,archive
         await revoke(tx);
         await expect(activateFastWakePolicy(outerOperation(tx),v2,next.reviewSha256)).rejects.toThrow("currently credited");
       });
-      await rollback(db,"new worker build cannot inherit an eight-job success",async tx=>{
+      const predecessorState = (tx: DB) => tx.execute(sql`
+        SELECT unit.id,unit.attempts,unit.active_seconds,e.result_attempt_id,e.evidence_signature,
+          runtime.build_id,runtime.application_source_sha256,win.plan,win.plan_sha256,
+          (SELECT count(*)::int FROM progressive_fast_wake_grants) AS grants,
+          (SELECT count(*)::int FROM progressive_fast_wake_claims) AS claims,
+          (SELECT count(*)::int FROM progressive_fast_wake_policies) AS policies
+        FROM progressive_cfd_units unit JOIN progressive_fast_wake_claims claim ON claim.unit_id=unit.id
+        JOIN progressive_cfd_evidence e ON e.attempt_token=claim.attempt_token
+        JOIN result_attempts raw ON raw.id=e.result_attempt_id
+        JOIN solver_runtime_builds runtime ON runtime.id=raw.solver_runtime_build_id
+        JOIN registered_short_work_only_windows win ON win.id=${predecessorWindowId}::uuid
+        WHERE unit.id=ANY(${sql.param(v1.unitIds)}::uuid[]) ORDER BY unit.id`);
+      await rollback(db,"changed build refuses preview and activation without relabelling or spending prior credit",async tx=>{
+        const preserved = await predecessorState(tx);
+        expect(preserved).toHaveLength(8);
         await tx.execute(sql`UPDATE registered_remote_solvers SET build_version='different' WHERE id=${solverId}::uuid`);
-        await expect(previewFastWakePolicy(outerOperation(tx),v2)).rejects.toThrow("worker identity");
+        const refusal = await previewFastWakePolicy(outerOperation(tx),v2).catch(error=>error);
+        expect(refusal).toBeInstanceOf(FastWakeWorkerIdentityError);
+        expect(refusal.previewDiagnostic).toEqual({version:1,code:"paid_wake_predecessor_worker_mismatch",
+          currentBindingAvailable:true,gatewayReady:true,currentBuildPresent:true,changedFields:["workerBuild"],
+          buildTransitionSupported:false});
+        await expect(activateFastWakePolicy(outerOperation(tx),v2,next.reviewSha256)).rejects.toThrow("worker identity");
+        expect(await predecessorState(tx)).toEqual(preserved);
+        expect(await history()).toEqual(original);
+      });
+      await rollback(db,"missing current worker binding remains a refusal with no invented identity",async tx=>{
+        await tx.execute(sql`UPDATE registered_remote_solvers SET last_heartbeat_at=clock_timestamp()-interval '3 minutes'
+          WHERE id=${solverId}::uuid`);
+        const refusal = await previewFastWakePolicy(outerOperation(tx),v2).catch(error=>error);
+        expect(refusal).toBeInstanceOf(FastWakeWorkerIdentityError);
+        expect(refusal.previewDiagnostic).toMatchObject({currentBindingAvailable:false,gatewayReady:false,
+          currentBuildPresent:false,changedFields:[],buildTransitionSupported:false});
+      });
+      await rollback(db,"lost wake gateway remains distinct from a changed build",async tx=>{
+        await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,'{progressiveExecution}',
+          (metadata->'progressiveExecution')-'fastWakeGatewayVersion') WHERE id=${solverId}::uuid`);
+        const refusal = await previewFastWakePolicy(outerOperation(tx),v2).catch(error=>error);
+        expect(refusal).toBeInstanceOf(FastWakeWorkerIdentityError);
+        expect(refusal.previewDiagnostic).toMatchObject({currentBindingAvailable:true,gatewayReady:false,
+          changedFields:["workerCapabilitiesSha256"],buildTransitionSupported:false});
       });
       expect(await activateFastWakePolicy(operation,v2,next.reviewSha256)).toMatchObject({activated:true});
       expect(await activateFastWakePolicy(operation,v2,next.reviewSha256)).toMatchObject({activated:false});
       await expect(previewFastWakePolicy(operation,v2)).rejects.toThrow("unspent predecessor");
       step="successor V3 opening";
+      await rollback(db,"a changed build cannot open a policy reviewed on the original worker",async tx=>{
+        const preserved = await predecessorState(tx);
+        await tx.execute(sql`UPDATE registered_remote_solvers SET build_version='different' WHERE id=${solverId}::uuid`);
+        await expect(previewRegisteredShortWorkOnly(tx,solverId,new Date(Date.now()+300_000),REGISTERED_FAST_PILOT,
+          {wakeReviewSha256:next.reviewSha256})).rejects.toThrow();
+        expect(await predecessorState(tx)).toEqual(preserved);
+      });
       const active=await open(v2,next.reviewSha256);
       await expect(endRegisteredShortWorkOnly(db,solverId,active)).rejects.toThrow("fresh disabled");
       const waiting=new Set(v2.unitIds);

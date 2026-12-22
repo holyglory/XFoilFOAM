@@ -8,6 +8,7 @@ import { fastRansCreditSql } from "./progressive-fast-rans-credit";
 import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT, FastWakeAuthorityError } from "./progressive-fast-wake";
 import { PAID_WAKE_HISTORY, PAID_WAKE_IN_FLIGHT, PAID_WAKE_SUCCESSOR, PAID_WAKE_SUCCESSOR_LIMIT } from "./progressive-fast-wake-history";
 import type { FastWakePolicyScope, WakeReview } from "./progressive-fast-wake-policy";
+import { FastWakeWorkerIdentityError } from "./progressive-fast-wake-identity";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import { steadyMaintenanceBinding, type SteadyMaintenanceBinding } from "./registered-steady-maintenance";
 
@@ -109,10 +110,11 @@ export async function verifyWakePredecessor(db:DB, s:FastWakePolicyScope, expect
     "expected a disabled, ended, unspent predecessor on the current paused scope");
   const worker = await steadyMaintenanceBinding(db,s.solverId,new Date(s.expiresAt));
   const workerSha256 = wakeWorkerSha256(plan);
-  requirePrior(worker?.capabilities.fastWakeGatewayVersion===1 && !!worker.plan.workerBuild &&
-    wakeWorkerSha256({...worker.plan,workerCapabilitiesSha256:
-      analysisContentHash(stablePilotCapabilities(worker.capabilities).stable)})===workerSha256,
-    "worker identity or gateway changed");
+  const currentWorker = worker ? {...worker.plan,workerCapabilitiesSha256:
+    analysisContentHash(stablePilotCapabilities(worker.capabilities).stable)} : null;
+  if (!(worker?.capabilities.fastWakeGatewayVersion===1 && !!worker.plan.workerBuild &&
+      currentWorker && wakeWorkerSha256(currentWorker)===workerSha256))
+    throw new FastWakeWorkerIdentityError(plan,currentWorker,worker?.capabilities.fastWakeGatewayVersion===1);
 
   // Keep the entire custody join correlated to one reviewed position.
   // Two matches suffice to reject an ambiguous position. Never pick an

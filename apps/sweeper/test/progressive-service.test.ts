@@ -3,6 +3,7 @@ import type { DB, Sql } from "@aerodb/db";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { fastWakePolicyFailure, runFastWakePolicyCli } from "../src/fast-wake-policy-cli";
+import { FastWakeAuthorityError, FastWakeWorkerIdentityError } from "@aerodb/db/progressive-fast-wake-identity";
 
 const mocks = vi.hoisted(() => ({
   client: vi.fn(),
@@ -182,6 +183,8 @@ describe("reviewed FAST wake operator alongside paused campaign maintenance", ()
       ["disable", ...base, ...one], ["activate", ...base, ...one, ...approval, ...approval],
       ["disable", ...base, ...one, "--review-sha256", digest.slice(1)],
       ["activate", ...base, ...one, ...approval, "--resume"], ["run", ...base, ...one],
+      ["preview", ...base, ...one, "--allow-build-change"],
+      ["preview", ...base, ...one, "--build-transition-sha256", digest],
     ]) await expect(runFastWakePolicyCli(args)).rejects.toThrow();
     expect(mocks.client).not.toHaveBeenCalled();
   });
@@ -204,6 +207,32 @@ describe("reviewed FAST wake operator alongside paused campaign maintenance", ()
     expect(mocks.disableWake).not.toHaveBeenCalled();
     expect(mocks.installReports).toHaveBeenLastCalledWith(null);
     expect(end).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports only fixed identity fields on a refused preview and keeps mutations unconfirmed", async () => {
+    const privateValue = "private registration / signed body / credential";
+    const refusal = new FastWakeWorkerIdentityError({workerBuild: privateValue, credentialVersion: 1},
+      {workerBuild: "changed " + privateValue, credentialVersion: 2}, true);
+    expect(refusal).toBeInstanceOf(FastWakeAuthorityError);
+    // The operator process receives the actual refusal, closes its readers
+    // and client, and cannot activate or disable anything while previewing.
+    mocks.previewWake.mockRejectedValueOnce(refusal);
+    await expect(runFastWakePolicyCli(["preview", ...base, ...units])).rejects.toBe(refusal);
+    const formatted = fastWakePolicyFailure(refusal,"preview");
+    expect(formatted.exitCode).toBe(1);
+    expect(JSON.parse(formatted.message.split("\n")[1])).toEqual({
+      version: 1, code: "paid_wake_predecessor_worker_mismatch", currentBindingAvailable: true,
+      gatewayReady: true, currentBuildPresent: true, changedFields: ["credentialVersion","workerBuild"],
+      buildTransitionSupported: false,
+    });
+    expect(formatted.message).not.toContain(privateValue);
+    for (const action of [undefined,"activate","disable","unknown"])
+      expect(fastWakePolicyFailure(refusal,action)).toEqual(fastWakePolicyFailure(new Error(privateValue)));
+    expect(fastWakePolicyFailure(new Error(privateValue),"preview").message).not.toContain(privateValue);
+    expect(mocks.activateWake).not.toHaveBeenCalled();
+    expect(mocks.disableWake).not.toHaveBeenCalled();
+    expect(mocks.installReports).toHaveBeenLastCalledWith(null);
+    expect(end).toHaveBeenCalledTimes(1);
   });
 });
 
