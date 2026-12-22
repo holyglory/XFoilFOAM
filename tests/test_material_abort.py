@@ -109,6 +109,9 @@ else:
         print('continued')
 """
     bashrc = tmp_path / "fixture-bashrc"
+    from solver_wall_fixture import wall_mesh
+
+    wall_mesh(tmp_path)
     runner = LocalRunner(Settings(_env_file=None, openfoam_bashrc=str(bashrc)))
     runner.flow_execution = object()
 

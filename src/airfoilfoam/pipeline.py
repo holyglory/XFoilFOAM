@@ -56,6 +56,7 @@ from .evidence_store import (
 )
 from .meshing.base import MESH_WRITE_PRECISION, Mesher, MeshResult, get_mesher
 from .meshing.blockmesh import BlockMeshCGrid, FINITE_EDGE_TOPOLOGY
+from .meshing.wall import verify_airfoil_wall
 from .material_domain import check_material_domain, material_domain_failure
 from .models import (
     AperiodicMeanCertificate,
@@ -7565,9 +7566,9 @@ def _extend_transient_until_periods(
                 ),
             )
             break
-        except (InfrastructureError, MaterialDomainError):
-            # Runtime/launcher/storage failures do not become aerodynamic
-            # evidence merely because they happened during an extension chunk.
+        except (InfrastructureError, MaterialDomainError, DeterministicMeshError):
+            # Mesh and execution failures keep their original disposition
+            # even if a previous chunk already has a graded window.
             raise
         except OpenFOAMError as exc:
             result.quality = _quality_with(
@@ -7982,7 +7983,7 @@ def _run_transient(
         # A refined pass that timed out without gradable data must not discard
         # the completed base pass — fall back to the base result below.
         refined = None
-    except (InfrastructureError, MaterialDomainError):
+    except (InfrastructureError, MaterialDomainError, DeterministicMeshError):
         raise
     except HardSolverError:
         # Both failed numerical passes are a critical exhausted-recovery
@@ -10449,12 +10450,14 @@ def prepare_mesh(
         )
         if manifest is not None:
             _check_cancel(cancel_check)
-            if validate is not None:
-                try:
+            try:
+                # Cache hashes prove identity, not a simple airfoil outline.
+                verify_airfoil_wall(mesh_dir)
+                if validate is not None:
                     validate(mesh_dir, resolved)
-                except DeterministicMeshError as exc:
-                    cache.invalidate_mesh(mesh_key, reason=str(exc))
-                    raise
+            except DeterministicMeshError as exc:
+                cache.invalidate_mesh(mesh_key, reason=str(exc))
+                raise
             n_cells = int(manifest.get("nCells") or 0)
             if n_cells <= 0 and hasattr(mesher, "cell_count"):
                 n_cells = mesher.cell_count(resolved)
@@ -10488,6 +10491,7 @@ def prepare_mesh(
                 f"blockMesh output could not be preserved as evidence: {exc}"
             ) from exc
     _check_cancel(cancel_check)
+    verify_airfoil_wall(mesh_dir)
     verified = validate(mesh_dir, resolved) if validate is not None else True
     _check_cancel(cancel_check)
     result.extra.update({"meshCacheKey": mesh_key, "meshCacheHit": False})

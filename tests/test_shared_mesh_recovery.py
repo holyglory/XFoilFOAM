@@ -93,7 +93,10 @@ class CountingMesher(Mesher):
         self.runs += 1
         if self.events is not None:
             self.events.append((self.name, params.first_cell_height_chords))
+        from solver_wall_fixture import wall_mesh
+
         _fake_polymesh(case_dir, f"build-{self.runs}")
+        wall_mesh(case_dir, marker=f"build-{self.runs}")
         if self.name == "cartesian2d-external-boundary-layer":
             (case_dir / "log.cartesian2DMesh").write_text("isolated counting-mesher fixture\n")
         return MeshResult(
@@ -129,6 +132,171 @@ def _ladder_meshers(monkeypatch, events: list[tuple[str, float | None]]):
     )
     monkeypatch.setattr(pipeline, "get_mesher", lambda name: meshers[name])
     return meshers[pipeline.MESH_RECOVERY_PUBLIC_MESHER], meshers
+
+
+@pytest.mark.parametrize("source", ["clear", "crossed"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_archived_airfoil_wall_before_mesh_admission(
+    tmp_path, sharp_naca0012_selig_text, source, cached
+):
+    """Use one recipe for both pinned walls. A prior cache hash proves bytes only."""
+    from solver_wall_fixture import archived_wall, wall_mesh
+
+    points, faces = archived_wall(source)
+
+    class ArchivedMesh(CountingMesher):
+        def run_mesh(self, case_dir, params, runner):
+            result = super().run_mesh(case_dir, params, runner)
+            wall_mesh(case_dir, points=points, faces=faces)
+            return result
+
+    airfoil = _airfoil(sharp_naca0012_selig_text)
+    resolved = MeshParams(first_cell_height_chords=0.002)
+    mesher, cache = ArchivedMesh(), _cache(tmp_path)
+    key = cache.mesh_key(airfoil, 1.0, resolved, mesher=mesher)
+    if cached:
+        origin = tmp_path / "previous"
+        mesher.run_mesh(origin, resolved, NoopRunner())
+        assert cache.publish_mesh(key, origin / "constant/polyMesh", n_cells=7600)
+    checked = []
+
+    def prepare():
+        return pipeline.prepare_mesh(
+            tmp_path / "next", airfoil, resolved, 1.0, mesher, NoopRunner(), cache=cache,
+            validate=lambda directory, _: checked.append(directory) is None,
+        )
+
+    if source == "crossed":
+        with pytest.raises(DeterministicMeshError, match="airfoil wall.*cross") as failure:
+            prepare()
+        assert tasks._terminal_failure_disposition(failure.value) == FailureDisposition.deterministic_mesh
+        assert not (cache.mesh_root / key).exists()
+        assert not checked
+    else:
+        assert prepare().extra["meshCacheHit"] is cached
+        assert checked == [tmp_path / "next"]
+    assert mesher.runs == 1
+
+
+def _extruded_wall(directory, bottom, top=None):
+    from solver_wall_fixture import wall_mesh
+
+    points = [f"({x} {y} {z})" for z, side in (("0", bottom), ("0.01", top or bottom)) for x, y in side]
+    n = len(bottom)
+    faces = [[i, (i + 1) % n, n + (i + 1) % n, n + i] for i in range(n)]
+    # Native face order is not the contour traversal order.
+    return wall_mesh(directory, points=points, faces=faces[::2] + faces[1::2])
+
+
+@pytest.mark.parametrize("plane", ["top", "bottom"])
+def test_wall_checks_each_plane_at_decimal_precision(tmp_path, plane):
+    from airfoilfoam.meshing.wall import verify_airfoil_wall
+
+    # These endpoints coincide after rounding to double precision. Only one
+    # edge strictly crosses its opposite, very close to the finite closure.
+    sound = [(0, 1), (1, 1), (1, "1.00000000000000000000000000001"), (0, 2)]
+    crossed = [*sound[:2], (1, "0.99999999999999999999999999999"), sound[3]]
+    _extruded_wall(tmp_path, sound)
+    verify_airfoil_wall(tmp_path)
+    _extruded_wall(tmp_path, *([sound, crossed] if plane == "top" else [crossed, sound]))
+    with pytest.raises(DeterministicMeshError, match=plane + " crossing"):
+        verify_airfoil_wall(tmp_path)
+
+
+@pytest.mark.parametrize(("outline", "issue"), [
+    ([(1, 0), (0, 1), (0, -1)], None),  # sharp, one shared tip ID
+    ([(1, 1), (0, 1), (0, 0), (0, -1), (1, -1)], None),  # finite, adjacent straight panels
+    ([(1, 0), (0, 1), (0, -1), (1, 0)], "coincident"),  # different IDs at the same tip
+    ([(0, 0), (2, 0), (2, 1), (1, 0), (0, 1)], "nonadjacent contact"),
+    ([(2, 0), (0, 0), (1, 0), (1, 1), (2, 1)], "overlap"),
+])
+def test_wall_preserves_actual_closure_and_distinguishes_contact(tmp_path, outline, issue):
+    from airfoilfoam.meshing.wall import verify_airfoil_wall
+
+    poly = _extruded_wall(tmp_path, outline)
+    for name in ("faces", "points", "boundary"):
+        source = poly / name
+        source.with_suffix(".gz").write_bytes(gzip.compress(source.read_bytes()))
+        source.unlink()
+    if issue:
+        with pytest.raises(DeterministicMeshError, match=issue):
+            verify_airfoil_wall(tmp_path)
+    else:
+        verify_airfoil_wall(tmp_path)
+
+
+def test_wall_rejects_malformed_extrusion_and_ambiguous_restart(tmp_path):
+    from airfoilfoam.meshing.wall import verify_airfoil_wall
+    from solver_wall_fixture import wall_mesh
+
+    points = [f"({x + shift} {y} {z})" for z in (0, 1) for shift in (-2, 2)
+              for x, y in ((0, 0), (1, 1), (1, -1))]
+    faces = [[i, j, j + 6, i + 6] for i, j in enumerate((1, 2, 0, 4, 5, 3))]
+    wall_mesh(tmp_path, points=points, faces=faces)
+    with pytest.raises(DeterministicMeshError, match="disconnected loops"):
+        verify_airfoil_wall(tmp_path)
+    wall_mesh(tmp_path, faces=[[0, 4, 1, 3], [1, 2, 5, 4], [2, 0, 3, 5]])
+    with pytest.raises(DeterministicMeshError, match="inconsistent extrusion"):
+        verify_airfoil_wall(tmp_path)
+    wall_mesh(tmp_path, faces=[[0, 1, 4, 3], [1, 2, 5, 4], [2, 0, 3, 6]])
+    with pytest.raises(DeterministicMeshError, match="index"):
+        verify_airfoil_wall(tmp_path)
+    poly = wall_mesh(tmp_path)
+    (poly / "faces.gz").write_bytes(gzip.compress((poly / "faces").read_bytes()))
+    with pytest.raises(InfrastructureError, match="ambiguous"):
+        verify_airfoil_wall(tmp_path)
+    (poly / "faces.gz").unlink()
+    shadow = tmp_path / "4.2e-6/polyMesh"
+    (shadow / "sets").mkdir(parents=True)
+    verify_airfoil_wall(tmp_path)
+    (shadow / "points").write_bytes((poly / "points").read_bytes())
+    with pytest.raises(InfrastructureError, match="time-specific"):
+        verify_airfoil_wall(tmp_path)
+
+
+@pytest.mark.parametrize(("app", "ranks", "restart", "budgeted"), [
+    ("simpleFoam", 1, False, False),
+    ("rhoSimpleFoam", 1, True, True),
+    ("rhoCentralFoam", 1, False, True),
+    ("pimpleFoam", 2, True, True),
+    ("rhoPimpleFoam", 2, True, False),
+    ("potentialFoam -initialiseUBCs", 1, False, True),
+    ("/opt/xfoilfoam-thermophysics/bin/xfoilfoamAcousticStartup", 1, True, True),
+])
+@pytest.mark.parametrize("local", [True, False])
+def test_crossed_reattachment_stops_before_solver_or_decomposition(
+    tmp_path, monkeypatch, app, ranks, restart, budgeted, local
+):
+    from airfoilfoam.openfoam.budget import BudgetedRunner
+    from airfoilfoam.openfoam.runner import DockerRunner, LocalRunner
+    from solver_wall_fixture import archived_wall, wall_mesh
+
+    case = tmp_path / "case"
+    mesh = tmp_path / "shared"
+    inner = (LocalRunner if local else DockerRunner)(Settings(_env_file=None, worker_cpu_budget=2))
+    runner = BudgetedRunner(inner, 60) if budgeted else inner
+    spec = CaseSpec(chord=1, speed=30, aoa_deg=1)
+    if budgeted:
+        runner.begin_case(spec)
+
+    def launched(*args, **kwargs):
+        pytest.fail("No solver, preparation or Docker command may start for a crossed wall")
+
+    monkeypatch.setattr(inner, "run", launched)
+    monkeypatch.setattr(inner, "_parallel_solver", launched)
+    points, faces = archived_wall("clear")
+    wall_mesh(mesh, points=points, faces=faces)
+    pipeline._link_mesh(case, mesh, runner)
+    # A prior QA success for the recipe cannot vouch for a changed attachment.
+    points, faces = archived_wall("crossed")
+    wall_mesh(case, points=points, faces=faces)
+    with pytest.raises(DeterministicMeshError, match=r"bottom crossing at faces 1 and 258"):
+        if app.startswith(("potentialFoam", "/opt/")):
+            runner.application(case, app)
+        else:
+            runner.solver(case, app, ranks, restart=restart)
+    if budgeted:
+        assert runner.consumed(spec) == 0
 
 
 def test_shared_mesh_is_validated_before_publish_and_revalidated_on_cache_hit(

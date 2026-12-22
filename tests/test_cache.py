@@ -101,7 +101,10 @@ class CountingMesher(Mesher):
 
     def run_mesh(self, case_dir: Path, params: MeshParams, runner: Runner) -> MeshResult:
         self.mesh_runs += 1
+        from solver_wall_fixture import wall_mesh
+
         _fake_polymesh(case_dir, marker=f"build{self.mesh_runs}")
+        wall_mesh(case_dir, marker=f"build{self.mesh_runs}")
         return MeshResult(patches=self.patches(params), span_chords=params.span_chords, n_cells=1234)
 
 

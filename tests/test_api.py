@@ -247,6 +247,7 @@ def test_fast_wake_worker_cold_start_cache_and_qa(tmp_path, fast_wake_request, m
     calls = []
     qa = "Mesh non-orthogonality Max: 36 average: 8\nMesh OK.\n"
     extra_patch = ""
+    wall_source = "clear"
 
     class MeshRunner(Runner):
         def run(self, case_dir, command, timeout=7200, monitor=None):
@@ -258,11 +259,13 @@ def test_fast_wake_worker_cold_start_cache_and_qa(tmp_path, fast_wake_request, m
                 poly.mkdir(parents=True, exist_ok=True)
                 for name in ("points", "faces", "owner", "neighbour"):
                     (poly / name).write_text(f"{name} fixture\n")
-                (poly / "boundary").write_text(
-                    "airfoil { type wall; nFaces 169; }\ninlet { type patch; nFaces 248; }\n"
-                    "outlet { type patch; nFaces 105; }\nfrontAndBack { type empty; nFaces 26000; }\n"
-                    + extra_patch
-                )
+                from solver_wall_fixture import archived_wall, wall_mesh
+
+                points, faces = archived_wall(wall_source)
+                wall_mesh(case_dir, points=points, faces=faces, other=[
+                    ("inlet", "patch", 248), ("outlet", "patch", 105), ("frontAndBack", "empty", 26000),
+                    *([("wakeFine12", "patch", 1)] if extra_patch else []),
+                ])
                 return RunResult(command, 0, "nCells: 13000\n")
             if app == "checkMesh":
                 return RunResult(command, 0, qa)
@@ -311,6 +314,16 @@ def test_fast_wake_worker_cold_start_cache_and_qa(tmp_path, fast_wake_request, m
     with pytest.raises(DeterministicMeshError, match="mesher=blockmesh-cgrid-fast-wake-v1.*unresolved join"):
         run(True)
     assert calls.count("blockMesh") == 2 and calls.count("potentialFoam") == 2
+
+    # An otherwise successful build with a proper intersection must stop at
+    # mesh admission, even if the usual checkMesh verdict would be positive.
+    extra_patch = ""
+    wall_source = "crossed"
+    qa = "Mesh non-orthogonality Max: 36 average: 8\nMesh OK.\n"
+    before = len(calls)
+    with pytest.raises(DeterministicMeshError, match="airfoil wall.*crossing"):
+        run(True)
+    assert calls[before:] == ["blockMesh"]
 
 
 def test_settings_treat_empty_optional_compose_values_as_unset(monkeypatch):
@@ -1896,16 +1909,13 @@ def _gas_trajectory(tmp_path, monkeypatch, payload, speed, peaks, fault, selecte
                 poly.mkdir(parents=True, exist_ok=True)
                 for name in ("points", "faces", "owner", "neighbour", "boundary"):
                     (poly / name).write_text(f"{name} fixture {len(projections)}\n")
+                from solver_wall_fixture import wall_mesh
+
+                wall_mesh(case_dir, marker=f"fixture {len(projections)}", other=[
+                    ("inlet", "patch", 1), ("outlet", "patch", 1), ("frontAndBack", "empty", 4),
+                ])
                 if compact:
-                    boundary = """FoamFile { class polyBoundaryMesh; }
-4
-(
-airfoil { type wall; nFaces 2; startFace 1; }
-inlet { type patch; nFaces 1; startFace 3; }
-outlet { type patch; nFaces 1; startFace 4; }
-frontAndBack { type empty; nFaces 4; startFace 5; }
-)
-"""
+                    boundary = (poly / "boundary").read_text()
                     (poly / "boundary").write_text(
                         boundary.replace("outlet", "wakeFine3") if fault == "open_join" else
                         boundary.replace("startFace 5;", "startFace 6;") if fault == "bad_partition" else boundary)

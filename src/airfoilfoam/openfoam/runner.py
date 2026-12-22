@@ -14,6 +14,7 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -409,7 +410,30 @@ class Runner:
         return steps
 
 
-class LocalRunner(Runner):
+class NativeRunner(Runner):
+    """Recheck the actual attachment, including continued and warm cases."""
+
+    def checked_solver(self, case_dir: Path):
+        """Prepare this case before the solver-only clock starts."""
+        from ..meshing.wall import verify_airfoil_wall
+
+        verify_airfoil_wall(case_dir)
+        return partial(super().solver, case_dir)
+
+    def solver(self, case_dir, app, n_proc, timeout=7200, restart=False, monitor=None):
+        return self.checked_solver(case_dir)(app, n_proc, timeout, restart, monitor)
+
+    def application(self, case_dir, app, args="", timeout=7200, monitor=None, environment=None):
+        # Budgeted MPI decomposes separately before starting the solver clock.
+        # The startup utilities also read the mesh before the physical solve.
+        if Path(app.split(maxsplit=1)[0]).name in ("decomposePar", "potentialFoam", "xfoilfoamAcousticStartup"):
+            from ..meshing.wall import verify_airfoil_wall
+
+            verify_airfoil_wall(case_dir)
+        return super().application(case_dir, app, args, timeout, monitor, environment)
+
+
+class LocalRunner(NativeRunner):
     # Each job owns a fresh runner. Only a validated singleton can arm one
     # directory, and potentialFoam, yPlus and hold restarts never consume it.
     fast_rho_startup_case: Path | None = None
@@ -481,7 +505,7 @@ class LocalRunner(Runner):
         return result
 
 
-class DockerRunner(Runner):
+class DockerRunner(NativeRunner):
     # Each command runs in a fresh container that mounts only the case dir, so an
     # external symlink to a shared mesh would be a dangling link inside it.
     external_paths_visible = False
