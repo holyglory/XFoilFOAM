@@ -1,3 +1,4 @@
+import { paidWakeSpentSql } from "./progressive-fast-wake-history";
 import { sql, type SQL } from "drizzle-orm";
 import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import type { DB } from "./client";
@@ -76,7 +77,8 @@ export async function recoverUnboundProgressiveCfdLeases(
       SELECT unit.id, unit.lease_token, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
         ${progressiveCfdOrdinaryAttemptCountSql()} AS ordinary_attempts,
         ${progressiveCfdOrdinaryRetryHistoryAvailableSql()} AS ordinary_retry_history_available,
-        ${progressiveCfdMaterialPlanAllowsAttemptSql()} AS material_plan_allows_attempt
+        ${progressiveCfdMaterialPlanAllowsAttemptSql()} AS material_plan_allows_attempt,
+        ${paidWakeSpentSql(sql`unit.id`)} AS paid_wake
       FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
       JOIN progressive_generations generation ON generation.id = work.generation_id
       JOIN progressive_cfd_attempts attempt ON attempt.token = unit.lease_token AND attempt.unit_id = unit.id
@@ -89,7 +91,7 @@ export async function recoverUnboundProgressiveCfdLeases(
     `);
     for (const unit of units) {
       const retry =
-        unit.material_plan_allows_attempt === true &&
+        unit.paid_wake !== true && unit.material_plan_allows_attempt === true &&
         unit.ordinary_retry_history_available === true &&
         Number(unit.ordinary_attempts) < 2 &&
         Number(unit.active_seconds) < Number(unit.active_budget_seconds);
@@ -564,6 +566,7 @@ export async function retryTerminalProgressiveNoEvidenceGaps(
     // An independently authenticated material plan may still reopen its exact
     // diagnostic gap; it does not grant generic no-evidence retries.
     const requeueEligible = (verifiedMaterialGap = false) => sql`${materialPlanAllowsAttempt}
+      AND NOT ${paidWakeSpentSql(sql`unit.id`)}
       AND unit.active_seconds < ${progressiveCfdEffectiveBudgetSql(sql`unit`)}
       AND ((unit.attempts = 3 AND (${ordinaryRetryHistory} OR ${verifiedMaterialGap})) OR ${attemptAvailable})`;
     const claimEligible = sql`${materialPlanAllowsAttempt} AND ${attemptAvailable}

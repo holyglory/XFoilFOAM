@@ -1,3 +1,5 @@
+import { paidWakeSpentSql } from "./progressive-fast-wake-history";
+import { fastWakeBindingSql } from "./progressive-fast-wake";
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { sql, type SQL } from "drizzle-orm";
 import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
@@ -104,6 +106,7 @@ export function normalizeProgressiveMaterialDomainRecoveryRecipeSql(
 }
 
 interface RecoveryUnit {
+  paid_wake: boolean;
   id: string;
   token: string;
   aoa_deg: number;
@@ -229,6 +232,7 @@ export async function recordProgressiveCfdRecoveryPlans(
       );
     const units = (await connection.execute(sql`
       SELECT unit.id, attempt.token, unit.aoa_deg, recipe.recipe,
+        ${paidWakeSpentSql(sql`unit.id`,sql`attempt.token`)} AS paid_wake,
         job.request_payload->'engineRequest'->'solver'->>'flow_solver_family' AS executed_solver,
         recipe.execution_revision_id,
         claim.recovery_plan_id, work.stage, unit.policy_version, recovery.ordinal AS recovery_ordinal,
@@ -334,6 +338,24 @@ export async function recordProgressiveCfdRecoveryPlans(
         throw new Error(
           "Numerical recovery changed the exact original RANS promotion scope",
         );
+    }
+    // A paid-history wake already has a deferred ordinal-one plan. Never
+    // manufacture another on rejection or claim the existing plan. Run all
+    // stopped-owner, promotion and raw evidence validation above first.
+    if (units.some(u=>u.paid_wake)) {
+      const [bound] = await connection.execute(sql`
+        SELECT unit.id FROM progressive_cfd_attempts attempt
+        JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
+        JOIN progressive_work work ON work.id=unit.work_id
+        JOIN progressive_generations generation ON generation.id=work.generation_id
+        JOIN progressive_remote_dispatches dispatch ON dispatch.sim_job_id=attempt.sim_job_id
+        WHERE attempt.token=${units[0].token}::uuid AND attempt.sim_job_id=${simJobId}::uuid
+          AND ${fastWakeBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,
+            sql`attempt.execution_recipe_id`,sql`dispatch.solver_id`)}
+      `);
+      if (promotion || units.length!==1 || !bound || units[0].recovery_plan_id)
+        throw Error("Paid-history wake lost exclusive stopped ownership");
+      return 0;
     }
     let inserted = 0;
     for (const unit of units) {

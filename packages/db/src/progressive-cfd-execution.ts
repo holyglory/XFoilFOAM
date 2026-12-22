@@ -14,6 +14,7 @@ import type { DB } from "./client";
 import { effectiveProgressiveStageSql, progressiveFastBindingSql } from "./progressive-execution-policy";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
 import { gasSelectorRecipeVersion, rhoTailRecipeVersion, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
+import { paidWakeSpentSql } from "./progressive-fast-wake-history";
 import { fastWakeBindingSql, fastWakeRecipeSql } from "./progressive-fast-wake";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import {
@@ -161,7 +162,9 @@ export async function lockProgressiveCfdExecution(
         AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL
         AND ${rhoTailBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,undefined,undefined,tailKind)}))
       AND (wake.attempt_token IS NULL OR (recovery_claim.attempt_token IS NULL AND extension.unit_id IS NULL
-        AND local_claim.attempt_token IS NULL AND ${fastWakeBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`)}))
+        AND local_claim.attempt_token IS NULL
+        AND (${!!lease.fastPilot} OR NOT ${paidWakeSpentSql(sql`unit.id`)})
+        AND ${fastWakeBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`)}))
       AND work.state = 'pending' AND work.target_id = ${lease.targetId} AND scope.revision_id = ${lease.revisionId}
     FOR UPDATE OF generation, work, unit, attempt
   `);

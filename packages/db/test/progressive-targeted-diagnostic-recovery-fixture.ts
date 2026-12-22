@@ -216,7 +216,7 @@ async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteRep
 
 async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
   options: { originalSweep?: boolean; omitLast?: boolean; unstructured?: boolean; omitTerminal?: boolean;
-    infrastructureSibling?: boolean; cold?: boolean } = {}) {
+    infrastructureSibling?: boolean; cold?: boolean; failedJob?: boolean } = {}) {
   const { originalSweep = false } = options;
   const executionId = envelope.scope.executionId;
   const result = progressiveRemoteEvidenceResult(envelope);
@@ -251,8 +251,8 @@ async function diagnosticParent(db: DB, envelope: Envelope, failure: Failure,
   // repeats that exact point; an omitted or changed final point is ineligible.
   const final = structuredClone(earlier);
   final.sequence = 2;
-  final.status.state = "completed";
-  final.result!.state = "completed";
+  final.status.state = options.failedJob ? "failed" : "completed";
+  final.result!.state = options.failedJob ? "failed" : "completed";
   if (options.omitTerminal) final.result!.polars[0].attempts = [];
   final.result!.polars[0].rans_precalc_promotion = null;
   final.stopProof = { version: 1,job_id: executionId,execution_stopped: true,producer_stopped: true,
@@ -1294,6 +1294,8 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
           WHERE id=${solverId}::uuid`);
         await expect(preview(tx)).rejects.toThrow("current capable worker");
       });
+    } else if (scope.history) {
+      await expect(preview(db)).rejects.toThrow("clean current nominations");
     } else {
       await expect(preview(db)).rejects.toThrow("paused campaign");
       await pauseCampaign(db,campaignId);
@@ -1351,13 +1353,19 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
       await tx.execute(sql`UPDATE sweeper_state SET enabled=false WHERE id=1`);
       expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
     });
+    if (scope.history) await rollback(db,"a stale page after opening blocks the whole claim",async tx=>{
+      await tx.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}'
+        WHERE work_id=(SELECT work_id FROM progressive_cfd_units WHERE id=${scope.unitIds[0]}::uuid)`);
+      expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
+      expect(await tx.execute(sql`SELECT FROM progressive_fast_wake_claims WHERE unit_id=${scope.unitIds[0]}::uuid`)).toEqual([]);
+    });
     const dispatch = await prepareProgressiveRemoteDispatch(db,solverId);
     if (dispatch.kind!=="prepared") throw Error(`Dedicated ${family} admission failed: ${dispatch.reason}`);
     const {scope:execution,contentSignature,request} = dispatch.envelope;
     expect(execution.units).toHaveLength(1);
     expect(scope.unitIds).toContain(execution.units[0].unitId);
     if (freshId) {
-      expect(execution.units[0]).toMatchObject({ unitId:scope.unitIds[0],activeBudgetSeconds:893 });
+      expect(execution.units[0]).toMatchObject({ unitId:scope.unitIds[0],activeBudgetSeconds:scope.history ? 886 : 893 });
       expect(await db.execute(sql`SELECT spent.unit_id,spent.attempt_token FROM progressive_fast_wake_claims spent
         JOIN progressive_cfd_units u ON u.id=spent.unit_id AND u.lease_token=spent.attempt_token
         WHERE u.work_id=(SELECT work_id FROM progressive_cfd_units WHERE id=${freshId}::uuid)`))
@@ -1453,6 +1461,7 @@ async function verifyDedicatedFastWindow(db: DB, scope: import("../src/progressi
     await endRegisteredShortWorkOnly(db,solverId,windowId);
     expect(await start(db)).toMatchObject({kind:"wait"});
     if (family==="rho") await hook?.(dispatch.envelope,windowId);
+    return dispatch.envelope;
   } finally {
     if (priorRole===undefined) delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;
     else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=priorRole;
@@ -1571,6 +1580,128 @@ export async function verifyFastWakePilot(
     await db.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
       WHERE result_attempt_id IN (SELECT result_attempt_id FROM progressive_cfd_evidence WHERE attempt_token=${lease.token}::uuid)`);
     expect(await credited()).toBe(false);
+  });
+}
+
+export async function verifyPaidHistoryWakePilot(root: DB, initial: Envelope, archive: RetainWakeArchive) {
+  await rollback(root,"two paid stock failures, immutable deferred plan, one V3 steady opportunity",async db=>{
+    const {solverId,scope:{epochId,generationId,units}} = initial;
+    const unitId=units[0].unitId;
+    const [parent] = await db.execute(sql`SELECT campaign_id,plan_revision_id,scope_signature FROM progressive_generations
+      WHERE id=${generationId}::uuid`);
+    const campaign = {campaignId:String(parent.campaign_id),planRevisionId:String(parent.plan_revision_id),epochId};
+    const {parseFastWakePolicyCli} = await import("../../../apps/sweeper/src/fast-wake-policy-cli");
+    const argv = ["preview","--campaign-id",campaign.campaignId,"--plan-revision-id",campaign.planRevisionId,
+      "--generation-id",generationId,"--epoch-id",epochId,"--solver-id",solverId,"--unit-id",unitId,
+      "--expires-at",new Date(Date.now()+3600_000).toISOString()];
+    const historyArgs=["--history","two-paid-hard-v1"];
+    expect(()=>parseFastWakePolicyCli([...argv,...historyArgs,...historyArgs])).toThrow();
+    expect(()=>parseFastWakePolicyCli([...argv,"--history","any-failure"])).toThrow();
+    const {scope}=parseFastWakePolicyCli([...argv,...historyArgs]);
+    const {history:_,...ordinary} = scope;
+    const operation = outerOperation(db);
+    const fail = async (e:Envelope)=>{
+      await diagnosticParent(db,e,"hard_solver",{cold:true,failedJob:true});
+      await pending(db,e);
+    };
+    await fail(initial);
+    const repeated = await claim(db,initial);
+    expect(repeated).toHaveLength(2);
+    const second = await bindNext(db,initial,repeated);
+    expect(second.scope.recipeId).toBe(initial.scope.recipeId);
+    expect(second.scope.units.map(u=>u.activeBudgetSeconds)).toEqual([893,893]);
+    await fail(second);
+    const recovery = {simJobId:second.scope.executionId,mode:"dry-run" as const};
+    const proposal = await recoverTargetedDiagnosticRetries(operation,recovery);
+    expect(proposal.eligible).toBe(2);
+    expect(await recoverTargetedDiagnosticRetries(operation,{...recovery,mode:"apply",expectedSignature:proposal.scopeSignature}))
+      .toMatchObject({inserted:2});
+    const pass = await previewFastPassPolicy(db,campaign);
+    await activateFastPassPolicy(db,campaign,pass.reviewSha256);
+    await expect(previewFastWakePolicy(operation,ordinary)).rejects.toThrow("missing failed parent");
+    await expect(previewFastWakePolicy(operation,scope)).rejects.toThrow("non-paused");
+    const {pauseCampaign,resumeCampaign} = await import("../src/campaigns");
+    await pauseCampaign(db,campaign.campaignId);
+    await expect(previewFastWakePolicy(operation,{...scope,unitIds:Array.from({length:9},()=>randomUUID())}))
+      .rejects.toThrow("1–8 distinct");
+    await expect(previewFastWakePolicy(operation,{...scope,unitIds:units.map(u=>u.unitId)})).rejects.toThrow();
+    const snapshot = (tx:DB)=>tx.execute(sql`SELECT to_jsonb(p) AS plan,to_jsonb(a) AS attempt
+      FROM progressive_cfd_recovery_plans p JOIN progressive_cfd_attempts a ON a.unit_id=p.unit_id
+      WHERE p.unit_id IN (${unitIds(initial)}) AND a.sim_job_id IN (${initial.scope.executionId}::uuid,${second.scope.executionId}::uuid)
+      ORDER BY a.token`);
+    const before = await snapshot(db);
+    expect(before).toHaveLength(4);
+    await rollback(db,"the deferred plan must authenticate against the second parent",async tx=>{
+      await shadow(tx,"progressive_cfd_recovery_plans");
+      await tx.execute(sql`UPDATE pg_temp.progressive_cfd_recovery_plans SET diagnostic_signature=repeat('0',64)
+        WHERE unit_id=${unitId}::uuid`);
+      await expect(previewFastWakePolicy(outerOperation(tx),scope)).rejects.toThrow(/authenticated targeted source|deferred plan differs/);
+    });
+    const {review,reviewSha256}=await previewFastWakePolicy(operation,scope);
+    const {workId,deferred} = review.units[0];
+    expect(deferred).toMatchObject({firstToken:units[0].token,firstJob:initial.scope.executionId,firstSeconds:7,secondSeconds:7});
+    expect(review.units[0]).toMatchObject({executionId:second.scope.executionId,remainingSeconds:886});
+    const recover = (tx:DB,token:string)=>tx.execute(sql`INSERT INTO progressive_cfd_recovery_claims
+      (attempt_token,recovery_plan_id) VALUES (${token}::uuid,${deferred!.planId}::uuid)`);
+    await rollback(db,"a competing recovery wins before activation",async tx=>{
+      await recover(tx,units[0].token);
+      await expect(activateFastWakePolicy(outerOperation(tx),scope,reviewSha256)).rejects.toThrow("recovery ownership");
+    });
+    await expect(activateFastWakePolicy(operation,scope,"0".repeat(64))).rejects.toThrow("source changed");
+    expect(await activateFastWakePolicy(operation,scope,reviewSha256)).toMatchObject({activated:true,enabled:true});
+    expect(await activateFastWakePolicy(operation,scope,reviewSha256)).toMatchObject({activated:false});
+    await expect(previewFastWakePolicy(operation,{...scope,unitIds:[units[1].unitId]})).rejects.toThrow("missing failed parent");
+    const next = await verifyDedicatedFastWindow(db,scope,reviewSha256,"wake",async()=>{
+      const refresh={...campaign,generationId,scopeSignature:String(parent.scope_signature),workIds:[workId],
+        expiresAt:new Date(Date.now()+300_000).toISOString()};
+      const preview=await previewPausedFastPassRefresh(db,refresh);
+      expect(preview.review.targets).toMatchObject([{credited:0,quota:2,nominations:[{unitId},{unitId:null}]}]);
+      const applied=await applyPausedFastPassRefresh(db,refresh,preview.reviewSha256);
+      if (!applied.applied) throw Error("Missing clean paired-history nominations");
+      const freshId=applied.nominations[1].unitId;
+      await rollback(db,"no ordinary history claim on resume",async tx=>{
+        await resumeCampaign(tx,campaign.campaignId);
+        expect(await claim(tx,initial,true,true,1)).toEqual([]);
+        expect(await claim(tx,initial,false,true,1)).toMatchObject([{id:freshId}]);
+      });
+      return freshId;
+    });
+    const paid=next.scope.units[0];
+    expect(paid).toMatchObject({unitId,activeBudgetSeconds:886});
+    expect(next.scope.recipeId).not.toBe(initial.scope.recipeId);
+    expect(next.request.mesh).toMatchObject({mesher:FAST_WAKE_MESHER});
+    const state=async(tx:DB)=>(await tx.execute(sql`SELECT unit.state,unit.attempts,unit.active_seconds,
+      ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit JOIN progressive_work work ON unit.work_id=work.id
+      JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${unitId}::uuid`))[0];
+    const held=async(tx:DB)=>{
+      expect(await snapshot(tx)).toEqual(before);
+      expect(await tx.execute(sql`SELECT FROM progressive_cfd_recovery_claims WHERE recovery_plan_id=${deferred!.planId}::uuid`)).toEqual([]);
+      expect(await tx.execute(sql`SELECT attempt_token FROM progressive_fast_wake_claims WHERE unit_id=${unitId}::uuid`))
+        .toEqual([{attempt_token:paid.token}]);
+      expect(await retryTerminalProgressiveNoEvidenceGaps(tx)).toBe(0);
+      expect(await claim(tx,initial,true,true,1)).toEqual([]);
+    };
+    expect(await state(db)).toMatchObject({state:"leased",attempts:3,active_seconds:14,credited:false});
+    await expect(db.transaction(tx=>recover(tx as unknown as DB,paid.token))).rejects.toThrow();
+    await rollback(db,"rejected wake retains its plan and evidence",async tx=>{
+      await exerciseFastPilotReport(tx,next,archive,"rejected");
+      expect(await state(tx)).toMatchObject({state:"gap",attempts:3,credited:false});
+      await held(tx);
+    });
+    await rollback(db,"no charged fourth attempt after never-start",async tx=>{
+      await cancelNeverStarted(tx,next);
+      expect(await state(tx)).toMatchObject({state:"gap",attempts:3,active_seconds:14,credited:false});
+      await held(tx);
+    });
+    await exerciseFastPilotReport(db,next,archive,"accepted");
+    expect(await state(db)).toMatchObject({state:"complete",attempts:3,credited:true});
+    await held(db);
+    await refreshFastPassTargets(db,epochId);
+    expect(await db.execute(sql`SELECT credited FROM progressive_fast_pass_targets WHERE work_id=${workId}::uuid`)).toEqual([{credited:1}]);
+    await db.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
+      WHERE result_attempt_id IN (SELECT result_attempt_id FROM progressive_cfd_evidence WHERE attempt_token=${paid.token}::uuid)`);
+    expect(await state(db)).toMatchObject({credited:false});
+    await held(db);
   });
 }
 

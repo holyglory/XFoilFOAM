@@ -2,6 +2,8 @@ import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import { FAST_WAKE_POOL, isFastWakeEngine } from "../../engine-client/src/fast-wake";
+import { progressiveUnsteadyRecipe } from "./progressive-cfd-numerical-recovery";
+import { PAID_WAKE_HISTORY } from "./progressive-fast-wake-history";
 import { analysisContentHash } from "./analysis-target";
 import type { DB } from "./client";
 import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT, FastWakeAuthorityError } from "./progressive-fast-wake";
@@ -23,6 +25,7 @@ export interface FastWakePolicyScope {
   solverId: string;
   unitIds: readonly string[];
   expiresAt: string;
+  history?: typeof PAID_WAKE_HISTORY;
 }
 
 function requireWake(condition: unknown, message: string): asserts condition {
@@ -30,7 +33,9 @@ function requireWake(condition: unknown, message: string): asserts condition {
 }
 
 function validateScope(scope: FastWakePolicyScope) {
-  requireWake(Object.keys(scope).sort().join() === "campaignId,epochId,expiresAt,generationId,planRevisionId,solverId,unitIds" &&
+  const keys = ["campaignId","epochId","expiresAt","generationId","planRevisionId","solverId","unitIds"];
+  if (scope.history===PAID_WAKE_HISTORY) keys.push("history");
+  requireWake(Object.keys(scope).sort().join() === keys.sort().join() &&
     Array.isArray(scope.unitIds) && scope.unitIds.length >= 1 && scope.unitIds.length <= FAST_WAKE_REVIEW_LIMIT &&
     new Set(scope.unitIds).size === scope.unitIds.length &&
     [scope.campaignId, scope.generationId, scope.planRevisionId, scope.epochId, scope.solverId, ...scope.unitIds]
@@ -68,42 +73,94 @@ async function inspectUnit(db: DB, scope: FastWakePolicyScope, state: TargetedDi
     sealed.angles.includes(unit.aoa_deg), "requires the current subsonic stage-two target");
   const recipe = unit.recipe;
   const history = state.attempts.filter(entry => entry.unit_id === unitId);
-  const parent = history[0];
+  const paired = scope.history===PAID_WAKE_HISTORY;
+  const parent = history[paired ? 1 : 0];
+  const first = history[0];
+  const plans = state.plans.filter(plan => plan.unit_id===unitId);
+  const plan = plans[0];
   requireWake(["initial","adaptive"].includes(unit.purpose) && ["pending","gap"].includes(unit.state) &&
     unit.lease_token === null && unit.lease_owner === null && unit.lease_until === null &&
     row.retry_ready && row.retry_available && !row.extension && !row.publication_recovery &&
     !row.physical_receipt && !row.raw_attempt && !row.artifact && !row.competing_owner && !row.canonical_owner && !row.reserved &&
-    !state.plans.some(plan => plan.unit_id === unitId) && !state.claims.some(claim => claim.attempt_token === row.parent_attempt_token) &&
-    unit.attempts === 1 && history.length === 1 && parent.token === row.parent_attempt_token &&
-    parent.outcome === "failed" && parent.finished_at !== null && parent.active_seconds === unit.active_seconds &&
+    !state.claims.some(claim => claim.attempt_token === row.parent_attempt_token) &&
+    unit.attempts === (paired ? 2 : 1) && history.length===unit.attempts && parent.token===row.parent_attempt_token &&
+    plans.length===(paired ? 1 : 0) && parent.outcome==="failed" && parent.finished_at!==null &&
+    parent.active_seconds>0 && parent.active_seconds+(paired ? first.active_seconds : 0)===unit.active_seconds &&
     unit.active_seconds > 0 && unit.active_seconds < unit.active_budget_seconds &&
     unit.policy_version === PROGRESSIVE_COMPUTE_POLICY.version &&
     unit.active_budget_seconds === PROGRESSIVE_COMPUTE_POLICY.fastAnchorActiveSeconds,
-  "requires exactly one settled, uncredited failure with remaining ordinary allocation");
+  paired ? "requires two settled paid failures and one deferred plan" :
+    "requires exactly one settled, uncredited failure with remaining ordinary allocation");
   requireWake(["openfoam-fast-v1","openfoam-fast-wall-v2"].includes(recipe.recipe_id) &&
     recipe.mesh?.mesher === "blockmesh-cgrid" && !("timeCoordinate" in recipe) && !("publication" in recipe) &&
     same(recipe, { ...sealed.recipes.fast, selection: {
       solver: "simpleFoam", reason: "low_mach_with_sonic_margin", pressureKind: "kinematic",
     }, turbulentPrandtl: null }), "only an unmodified sealed steady FAST recipe is eligible");
-  const executed = diagnosticExecution(state, state.simJobId);
-  const request = executed.envelope.request;
-  const assigned = executed.envelope.scope.units.find(member => member.token === parent.token);
-  requireWake(executed.dispatch.solver_id === scope.solverId && parent.sim_job_id === state.simJobId &&
-    !executed.job.parent_job_id && executed.stop.proof.ownership_basis === "recorded_execution_namespace" &&
-    assigned?.unitId === unitId && assigned.activeBudgetSeconds === unit.active_budget_seconds &&
-    same(executed.recipe.recipe,recipe) && same(request.airfoil.points,target.physical.geometry) &&
-    request.mesh?.mesher === recipe.mesh.mesher && executed.recipe.snapshot.mesh.mesher === recipe.mesh.mesher &&
-    isFastWakeEngine(request.expected_engine) && request.expected_execution_pool === FAST_WAKE_POOL &&
-    request.expected_solver_budget_version === 2 && request.expected_local_time_step_version == null &&
-    request.solver?.local_time_step_smoothing == null &&
-    (request.resources?.solver_processes == null || request.resources.solver_processes === 1) &&
-    !request.continue_from && request.budget_override_s == null && request.solver?.force_transient === false &&
-    request.solver.transient_fallback === false && request.solver.urans_fidelity === undefined &&
-    request.solver.urans_quality_recovery === undefined && request.solver.flow_solver_family === "simpleFoam",
-  "historical assignment is not the exact registered cold steady execution");
-  const diagnostics = state.diagnostics.filter(entry => entry.sim_job_id === state.simJobId && entry.aoa_deg === unit.aoa_deg);
-  requireWake(diagnostics.length === 1 && diagnostics[0].receipt.version === 2 &&
-    diagnostics[0].receipt.failureKind === "hard_solver", "requires one structured hard-solver diagnosis");
+  if (paired) {
+    const expected = progressiveUnsteadyRecipe(recipe,"hard_solver");
+    if (expected) expected.uransFidelity="precalc";
+    const reason = "terminal execution has no measured case evidence";
+    requireWake(state.campaign.status==="paused" && generation.status==="active" &&
+      unit.state==="pending" && unit.error===reason && recipe.recipe_id==="openfoam-fast-wall-v2" &&
+      target.physical.flow.speedMps===30 && (unit.aoa_deg<0 || unit.aoa_deg>5) &&
+      first.sim_job_id!==parent.sim_job_id && first.execution_recipe_id===parent.execution_recipe_id &&
+      first.outcome==="failed" && first.finished_at && first.active_seconds>0 &&
+      first.error===reason && parent.error===reason && !state.claims.length &&
+      plan.ordinal===1 && plan.scope==="targeted" && plan.reason==="hard_solver" &&
+      plan.parent_job_id===parent.sim_job_id && plan.parent_attempt_token===parent.token &&
+      plan.diagnostic_attempt_id===null && TARGETED_DIAGNOSTIC_SHA.test(plan.diagnostic_signature) &&
+      expected && same(plan.recipe,expected) && plan.recipe.selection.solver==="pimpleFoam" &&
+      state.plans.every(p=>p.scope==="targeted" && p.parent_job_id===parent.sim_job_id),
+    "inexact paired hard history, recovery ownership, or non-paused campaign");
+  }
+  function inspectParent(attempt: typeof parent, allocation: number) {
+    const executed = diagnosticExecution(state,attempt.sim_job_id);
+    const request = executed.envelope.request;
+    const assigned = executed.envelope.scope.units.find(member => member.token === attempt.token);
+    requireWake(executed.dispatch.solver_id === scope.solverId &&
+      !executed.job.parent_job_id && executed.stop.proof.ownership_basis === "recorded_execution_namespace" &&
+      assigned?.unitId === unitId && assigned.activeBudgetSeconds === allocation &&
+      (!paired || (executed.job.total_cases===2 && executed.job.completed_cases===2 &&
+        executed.job.status==="failed" && executed.job.engine_state==="failed" &&
+        executed.envelope.scope.units.length===2 &&
+        executed.envelope.scope.units.every(member=>state.units.some(r=>r.unit.id===member.unitId)) &&
+        request.solver?.rans_failure_policy==="abort_for_precalc")) &&
+      same(executed.recipe.recipe,recipe) && same(request.airfoil.points,target.physical.geometry) &&
+      request.mesh?.mesher === recipe.mesh.mesher && executed.recipe.snapshot.mesh.mesher === recipe.mesh.mesher &&
+      isFastWakeEngine(request.expected_engine) && request.expected_execution_pool === FAST_WAKE_POOL &&
+      request.expected_solver_budget_version === 2 && request.expected_local_time_step_version == null &&
+      request.solver?.local_time_step_smoothing == null &&
+      (request.resources?.solver_processes == null || request.resources.solver_processes === 1) &&
+      !request.continue_from && request.budget_override_s == null && request.solver?.force_transient === false &&
+      request.solver.transient_fallback === false && request.solver.urans_fidelity === undefined &&
+      request.solver.urans_quality_recovery === undefined && request.solver.flow_solver_family === "simpleFoam",
+    "historical assignment is not the exact registered cold steady execution");
+    const diagnostics = state.diagnostics.filter(entry => entry.sim_job_id === attempt.sim_job_id && entry.aoa_deg === unit.aoa_deg);
+    requireWake(diagnostics.length === 1 && diagnostics[0].receipt.version === 2 &&
+      diagnostics[0].receipt.failureKind === "hard_solver", "requires one structured hard-solver diagnosis");
+    return {executed,diagnostics};
+  }
+  const {executed,diagnostics} = inspectParent(parent,unit.active_budget_seconds-(paired ? first.active_seconds : 0));
+  const prior = paired ? inspectParent(first,unit.active_budget_seconds) : null;
+  if (prior) {
+    requireWake(plan.diagnostic_point_content_signature===diagnostics[0].point_content_signature &&
+      same(prior.executed.envelope.request.mesh,executed.envelope.request.mesh) &&
+      same(prior.executed.envelope.request.solver,executed.envelope.request.solver),
+    "stock assignments or deferred source differ");
+    const [available] = await db.execute(sql`
+      SELECT 1 FROM progressive_cfd_recovery_plans p
+      JOIN progressive_cfd_attempts a ON a.token=${first.token}::uuid
+      JOIN progressive_cfd_attempts b ON b.token=p.parent_attempt_token
+      WHERE p.id=${plan.id}::uuid AND a.finished_at<=b.started_at AND b.finished_at<=p.created_at
+        AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_claims c WHERE c.recovery_plan_id=p.id)
+        AND NOT EXISTS (SELECT FROM progressive_cfd_local_step_claims c WHERE c.attempt_token=a.token)
+        AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews r
+          WHERE r.parent_job_id IN (a.sim_job_id,b.sim_job_id) AND r.state='pending')
+        AND NOT EXISTS (SELECT FROM progressive_cfd_units sibling WHERE sibling.work_id=${work.id}::uuid
+          AND (sibling.state IN ('leased','blocked','complete') OR sibling.lease_token IS NOT NULL))
+    `);
+    requireWake(available,"competing recovery, sibling or inexact chronology");
+  }
   const variant = { ...recipe, mesh: { ...recipe.mesh, mesher: FAST_WAKE_MESHER } };
   const recipeId = analysisContentHash({ sourceRevisionId: sealed.revision_id, recipe: variant });
   const [allowed] = await db.execute(sql`
@@ -140,14 +197,24 @@ async function inspectUnit(db: DB, scope: FastWakePolicyScope, state: TargetedDi
     parentToken: String(parent.token), executionId: state.simJobId, parentRecipeId: String(parent.execution_recipe_id),
     recipeId, remainingSeconds: Number(unit.active_budget_seconds) - Number(unit.active_seconds),
     pointContentSignature: String(diagnostics[0].point_content_signature),
+    ...(prior ? {deferred:{
+      firstToken:String(first.token), firstJob:String(first.sim_job_id), firstSeconds:Number(first.active_seconds),
+      secondSeconds:Number(parent.active_seconds), planId:String(plan.id), diagnosticSignature:String(plan.diagnostic_signature),
+      firstPoint:String(prior.diagnostics[0].point_content_signature),
+      firstStop:String(prior.executed.stop.proof_signature), secondStop:String(executed.stop.proof_signature),
+      firstAssignment:prior.executed.envelope.contentSignature, secondAssignment:executed.envelope.contentSignature,
+    }} : {}),
     historySha256: analysisContentHash({
+      ...(prior ? {first,plan,diagnostics:state.diagnostics,
+        headers:state.reports.map(r=>[r.sim_job_id,r.sequence,r.content_signature,r.sources_sha256,
+          r.inventory.inventory_signature,r.applied.content_signature])} : {}),
       generation: generation.scope_signature, unit, parent, receipt: diagnostics[0],
       stop: executed.stop.proof_signature, assignment: executed.envelope.contentSignature,
       reports: executed.reports.map(report => [report.sequence,report.content_signature,report.sources_sha256,
         report.inventory.inventory_signature,report.applied.content_signature]),
     }),
   };
-  return { unitReview, parent, variant };
+  return { unitReview, parent, variant, first };
 }
 
 type ReviewUnit = Awaited<ReturnType<typeof inspectUnit>>["unitReview"];
@@ -155,10 +222,15 @@ interface Review { scope: FastWakePolicyScope; mesher: string; units: ReviewUnit
 
 async function prepare(db: DB, scope: FastWakePolicyScope) {
   requireWake(!is(db,PgTransaction), "signed report preparation requires an unlocked root DB");
+  const paired = scope.history===PAID_WAKE_HISTORY;
   const rows = await db.execute(sql`
     SELECT unit.id, parent.sim_job_id FROM progressive_cfd_units unit
     JOIN progressive_cfd_attempts parent ON parent.unit_id=unit.id AND parent.outcome='failed'
-    WHERE unit.id=ANY(${sql.param(scope.unitIds)}::uuid[]) AND unit.attempts=1
+    ${paired ? sql`JOIN progressive_cfd_recovery_plans p ON p.unit_id=unit.id AND p.parent_attempt_token=parent.token
+      AND p.ordinal=1 AND NOT EXISTS (SELECT FROM progressive_fast_wake_policies used
+        WHERE used.review#>>'{scope,history}'=${PAID_WAKE_HISTORY})
+      AND NOT EXISTS (SELECT FROM progressive_fast_wake_grants old WHERE old.unit_id=unit.id)` : sql``}
+    WHERE unit.id=ANY(${sql.param(scope.unitIds)}::uuid[]) AND unit.attempts=${paired ? 2 : 1}
       AND ${scope.expiresAt}::timestamptz>clock_timestamp()
       AND ${scope.expiresAt}::timestamptz<=clock_timestamp()+interval '24 hours'
     LIMIT ${FAST_WAKE_REVIEW_LIMIT + 1}`);
@@ -174,17 +246,28 @@ async function prepare(db: DB, scope: FastWakePolicyScope) {
       for (const id of ids) inspected.push(await inspectUnit(tx,scope,state,id));
       return { state, inspected };
     });
-    await prepareTargetedDiagnosticSources(db,state,job,inspected.map(entry => entry.parent),(point,version) => {
-      // Only cold steady solves perform the recorded fallback to upwind. A
-      // failure string or merely being the first requested angle proves none of this.
-      requireWake(point.first_order_fallback === true && point.converged === false && point.unsteady === false &&
-        point.failure_disposition === "hard_solver" && point.fidelity === "rans" && point.method_key === "openfoam.rans" &&
-        (point.solver_active_seconds ?? 0)>0 && typeof version === "number" && Number.isInteger(version) && version>=3,
-      "missing signed cold steady fallback or source-preserving mesh proof");
-    });
+    const authenticate = (executionId: string, attempts: typeof state.attempts) =>
+      prepareTargetedDiagnosticSources(db,state,executionId,attempts,(point,version) => {
+        // Only cold steady solves perform the recorded fallback to upwind. A
+        // failure string or merely being the first requested angle proves none of this.
+        requireWake(point.first_order_fallback === true && point.converged === false && point.unsteady === false &&
+          point.failure_disposition === "hard_solver" && point.fidelity === "rans" && point.method_key === "openfoam.rans" &&
+          (point.solver_active_seconds ?? 0)>0 && typeof version === "number" && Number.isInteger(version) && version>=3,
+        "missing signed cold steady fallback or source-preserving mesh proof");
+      },paired ? "paired-hard-history" : undefined);
+    const authenticated = await authenticate(job,inspected.map(entry => entry.parent));
+    if (paired) {
+      requireWake(inspected.length===1 && authenticated.length===1 &&
+        authenticated[0].signature===inspected[0].unitReview.deferred?.diagnosticSignature,
+      "deferred plan differs from its authenticated second parent");
+      const [earlier] = await authenticate(inspected[0].first.sim_job_id,[inspected[0].first]);
+      requireWake(earlier?.pointContentSignature===inspected[0].unitReview.deferred?.firstPoint,
+        "earlier paid failure differs from the signed history");
+    }
     units.push(...inspected.map(entry => entry.unitReview));
   }
-  requireWake(units.length===scope.unitIds.length, "incomplete unit list");
+  requireWake(units.length===scope.unitIds.length && (!paired || new Set(units.map(u=>u.workId)).size===units.length),
+    "incomplete unit list or repeated paid-history polar");
   const review: Review = { scope, mesher: FAST_WAKE_MESHER, units: scope.unitIds.map(id => units.find(unit => unit.unitId===id)!) };
   return { review, reviewSha256: analysisContentHash(review) };
 }
@@ -255,7 +338,8 @@ export async function disableFastWakePolicy(db: DB, input: FastWakePolicyScope, 
 
 // Only the selected, locked retry enters here. No body restoration or new
 // scheduling decision is permitted at this point.
-async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverId: string, pilotWindowId: string | null) {
+async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverId: string, pilotWindowId: string | null,
+  selected: Record<string,unknown>) {
   const [row] = await db.execute(sql`
     SELECT policy.review, policy.review_sha256, permit.recipe_id, permit.parent_token,
       EXISTS (SELECT FROM unnest(page.ready_ids) nominee(id)
@@ -265,12 +349,22 @@ async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverI
     JOIN progressive_fast_pass_targets page ON page.work_id=${workId}::uuid
     WHERE permit.unit_id=${unitId}::uuid AND policy.solver_id=${solverId}::uuid
       AND NOT page.dirty AND NOT page.high AND permit.unit_id=ANY(page.ready_ids)
+      AND (NOT (policy.review->'scope' ? 'history') OR
+        (page.credited=0 AND page.checked_at>=policy.activated_at))
       AND policy.expires_at>clock_timestamp()
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=policy.review_sha256)
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_claims spent WHERE spent.unit_id=permit.unit_id)
     FOR SHARE OF permit,policy FOR UPDATE OF page SKIP LOCKED`);
   if (!row) return null;
-  if (row.has_fresh) {
+  const review = row.review as unknown as Review;
+  const unit = review.units.find(entry => entry.unitId===unitId);
+  const paired = review.scope.history===PAID_WAKE_HISTORY;
+  requireWake(paired ? selected.attempts===2 && unit?.deferred && selected.recovery_plan_id===unit.deferred.planId &&
+      selected.recovery_parent_job_id===unit.executionId && selected.remaining_active_seconds===unit.remainingSeconds
+    : selected.attempts===1 && !selected.recovery_plan_id && !selected.recovery_parent_job_id,
+    "competing claim authority or stale deferred parent");
+  let restrictedIds: readonly string[] = [];
+  if (row.has_fresh || paired) {
     // An ordinary worker must take the fresh position first. Only the exact
     // paused window can make that position unavailable to this executor.
     // Rebuild its binding here and recheck under the solver lock before lease.
@@ -280,6 +374,11 @@ async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverI
     if (!current || !("pilot" in current) || current.id!==pilotWindowId || current.pilot.fastWakeVersion!==1) return null;
     const plan = current.pilot.plan;
     if (plan.wakeReviewSha256!==row.review_sha256 || !plan.wakeUnitIds.includes(unitId)) return null;
+    restrictedIds = [...plan.wakeUnitIds,...plan.rhoUnitIds];
+    if (paired && (plan.version!==3 || plan.rhoReviewSha256 || plan.gasReviewSha256 || plan.gasV2ReviewSha256))
+      return null;
+  }
+  if (row.has_fresh) {
     // Both positions must already fit the clean first pass. Do not remove,
     // reorder or spend the planner's other nomination, even temporarily.
     const [sibling] = await db.execute(sql`
@@ -287,8 +386,8 @@ async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverI
       JOIN progressive_generation_targets scope ON scope.generation_id=page.generation_id AND scope.target_id=page.target_id
       JOIN progressive_cfd_units wake ON wake.work_id=page.work_id AND wake.id=${unitId}::uuid
       JOIN progressive_cfd_units fresh ON fresh.work_id=page.work_id AND fresh.id=ANY(page.ready_ids)
-      WHERE page.work_id=${workId}::uuid AND page.generation_id=${plan.generationId}::uuid
-        AND page.campaign_id=${plan.campaignId}::uuid AND page.credited=0 AND page.required>2
+      WHERE page.work_id=${workId}::uuid AND page.generation_id=${review.scope.generationId}::uuid
+        AND page.campaign_id=${review.scope.campaignId}::uuid AND page.credited=0 AND page.required>2
         AND cardinality(page.ready_ids)=2 AND fresh.id<>wake.id AND fresh.aoa_deg=ANY(scope.angles)
         AND fresh.purpose='adaptive' AND fresh.reason='steady-fast-passes-v1' AND fresh.recipe=wake.recipe
         AND fresh.policy_version=wake.policy_version AND fresh.active_budget_seconds=wake.active_budget_seconds
@@ -300,10 +399,8 @@ async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverI
         AND NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions e WHERE e.unit_id=fresh.id)
         AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews r WHERE r.unit_id=fresh.id)
       FOR SHARE OF fresh SKIP LOCKED`);
-    if (!sibling || plan.wakeUnitIds.includes(String(sibling.id)) || plan.rhoUnitIds.includes(String(sibling.id))) return null;
+    if (!sibling || restrictedIds.includes(String(sibling.id))) return null;
   }
-  const review = row.review as unknown as Review;
-  const unit = review.units.find(entry => entry.unitId===unitId);
   requireWake(unit && unit.recipeId===row.recipe_id && unit.parentToken===row.parent_token &&
     review.mesher===FAST_WAKE_MESHER && review.scope.solverId===solverId && analysisContentHash(review)===row.review_sha256,
   "missing immutable grant identity");
@@ -326,11 +423,13 @@ export async function tryFastWakeGrant(
       const selected = await read(tx);
       if (!selected) return null;
       requireWake(selected.wake && !selected.local_step_policy_id && !selected.budget_extension_id &&
-        !selected.recovery_plan_id && !selected.publication_recovery && selected.stage===2,
+        !selected.publication_recovery && selected.stage===2,
       "competing claim authority");
-      const recipe = await lockFastWakeGrant(tx,String(selected.id),String(selected.work_id),solverId,pilotWindowId);
+      const recipe = await lockFastWakeGrant(tx,String(selected.id),String(selected.work_id),solverId,pilotWindowId,selected);
       requireWake(recipe, "no exclusive reviewed position");
-      return { ...selected,recipe };
+      // Only after authenticating the exact deferred plan: never project it
+      // into a recovery lease or insert a recovery claim for this attempt.
+      return { ...selected,recipe,recovery_plan_id:null,recovery_parent_job_id:null };
     });
   } catch (error) {
     if (error instanceof FastWakeAuthorityError ||

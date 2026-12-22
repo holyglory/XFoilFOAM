@@ -20,6 +20,7 @@ import {
 } from "./progressive-execution-policy";
 import { fastPassAllowsUnitSql, fastPassFrontierSql } from "./progressive-fast-pass-admission";
 import { fastRansCreditSql } from "./progressive-fast-rans-credit";
+import { paidWakeOfferSql, paidWakeSpentSql } from "./progressive-fast-wake-history";
 import { fastWakeOfferSql, fastWakeRecipeSql } from "./progressive-fast-wake";
 import { assertProgressiveStorageEvidenceRecoveryHost } from "./progressive-storage-recovery-scope";
 
@@ -144,9 +145,8 @@ function pendingSlotSql() {
       WHERE extension.unit_id = unit.id AND extension.state IN ('pending','claimed'))
     AND NOT EXISTS (SELECT FROM progressive_diagnostic_retry_reviews review WHERE review.unit_id = unit.id)
     AND (unit.retry_after IS NULL OR unit.retry_after <= statement_timestamp())
-    -- Binding a new FAST attempt forbids a recovery claim, even when its
-    -- effective recipe would still be steady. Keep the plan intact and held.
-    AND NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = unit.id)
+    AND ((effective.wake AND unit.attempts=2)
+      OR NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans plan WHERE plan.unit_id = unit.id))
     AND ${retryProvenSql()}
     AND ${progressiveCfdMaterialPlanAllowsAttemptSql()}
     AND CASE WHEN unit.attempts = 0 THEN true ELSE unit.attempts < 4 AND (
@@ -312,8 +312,11 @@ async function readGrids(db: DB, page: Target[]) {
         FROM (SELECT * FROM progressive_cfd_units locked WHERE locked.work_id = work.id
           FOR SHARE OF locked SKIP LOCKED) unit
         CROSS JOIN LATERAL (SELECT CASE WHEN unit.attempts=1 AND unit.state IN ('pending','gap')
-          THEN ${fastWakeOfferSql()} IS TRUE ELSE false END AS wake OFFSET 0) pilot
-        CROSS JOIN LATERAL (SELECT pilot.wake, CASE WHEN pilot.wake THEN ${fastWakeRecipeSql(sql`unit.recipe`)}
+          THEN ${fastWakeOfferSql()} IS TRUE WHEN unit.attempts=2 THEN ${paidWakeOfferSql()}
+          ELSE false END AS wake OFFSET 0) pilot
+        CROSS JOIN LATERAL (SELECT pilot.wake, CASE WHEN pilot.wake OR
+          (unit.state='leased' AND unit.attempts=3 AND ${paidWakeSpentSql(sql`unit.id`,sql`unit.lease_token`)})
+          THEN ${fastWakeRecipeSql(sql`unit.recipe`)}
           WHEN unit.state IN ('pending','leased')
           THEN ${progressiveCfdUnitRecipeSql()} END AS recipe OFFSET 0) effective
       ), '[]'::jsonb) AS positions
@@ -718,7 +721,7 @@ async function pausedRefresh(db: DB, scope: PausedFastPassScope, approval?: stri
       SELECT unit.id, unit.work_id, unit.aoa_deg, unit.recipe
       FROM progressive_cfd_units unit JOIN progressive_work work ON work.id = unit.work_id
       JOIN progressive_generations generation ON generation.id = work.generation_id
-      WHERE work.id = ANY(${sql.param(scope.workIds)}::uuid[]) AND ${fastPassAllowsUnitSql()}`);
+      WHERE work.id = ANY(${sql.param(scope.workIds)}::uuid[]) AND ${fastPassAllowsUnitSql(false,paidWakeOfferSql())}`);
     const nominations = targets.flatMap(t => t.nominations.map(n => {
       const matches = ready.filter(u => u.work_id === t.workId && u.aoa_deg === n.alpha);
       if (matches.length !== 1 || (n.unitId !== null && n.unitId !== matches[0].id) ||
