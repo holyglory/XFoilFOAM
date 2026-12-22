@@ -315,6 +315,7 @@ export interface ClosedProgressiveBackend {
 
 type KeptImage = {
   currentImage?: MediaFile & { id: string; attemptId: string; legend: Record<string, unknown> | null };
+  noncurrent?: true;
   regime?: "urans";
   // Omitted only for the original instantaneous-PNG contract. Keeping that
   // spelling preserves already-issued native plans and media receipts.
@@ -425,7 +426,10 @@ async function registeredImages(
         'vmax',coalesce(shown.scale_vmax,ss.vmax),'policy',coalesce(shown.scale_policy,ss.scale_policy),
         'version',coalesce(shown.color_scale_version,ss.version),'status',ss.status) END) END AS current_image,
     a.regime AS source_regime,m.kind AS source_kind,m.role AS source_role,m.mime_type AS source_mime,
-    (a.sim_job_id=${jobId}::uuid AND a.engine_job_id=${jobId} AND a.result_id=m.result_id AND a.regime IN ('rans','urans') AND (r.current_result_attempt_id=a.id OR shown.id IS NOT NULL)
+    retained_custody.noncurrent,
+    (a.sim_job_id=${jobId}::uuid AND a.engine_job_id=${jobId} AND a.result_id=m.result_id AND a.regime IN ('rans','urans')
+     AND (r.current_result_attempt_id=a.id OR shown.id IS NOT NULL OR (retained_custody.noncurrent
+       AND m.kind='image' AND m.role='instantaneous' AND m.mime_type='image/png'))
      AND m.storage_key LIKE ${prefix + "%"}
      AND ((m.kind='image' AND m.role IN ('instantaneous','mean') AND m.mime_type='image/png')
        OR (m.kind='video' AND m.role='instantaneous' AND m.mime_type='video/mp4'))
@@ -443,14 +447,16 @@ async function registeredImages(
       AND shown.sha256~'^[a-f0-9]{64}$' AND shown.storage_key LIKE 'jobs/'||picked.engine_job_id||'/%'
     LEFT JOIN field_color_scales ss ON ss.id=shown.color_scale_id
     LEFT JOIN airfoils f ON f.id=a.airfoil_id LEFT JOIN field_color_scales s ON s.id=m.color_scale_id
+    LEFT JOIN LATERAL (SELECT ${noncurrentFastRansCustodySql(sql`a.id`)} AS noncurrent OFFSET 0) retained_custody ON true
     ORDER BY m.id LIMIT 257`);
   if (rows.length > 256) throw Error("The named job exceeds 256 registered media files");
   if (rows.some((r) => r.ok !== true) || new Set(rows.map((r) => r.id)).size !== rows.length)
     throw Error(
       "Keep-set requires a bounded inventory of exact current-job PNG/MP4 media rows",
     );
-  return rows.map(({ ok, source_regime, source_kind, source_role, source_mime, current_image, ...r }) => ({
+  return rows.map(({ ok, source_regime, source_kind, source_role, source_mime, current_image, noncurrent, ...r }) => ({
     ...r, ...(current_image ? { currentImage: current_image } : {}), ...(source_regime === "urans" ? { regime: "urans" } : {}),
+    ...(noncurrent ? { noncurrent: true } : {}),
     ...(source_kind === "image" && source_role === "instantaneous" ? {} : {
       kind: source_kind, role: source_role, mimeType: source_mime,
     }),
@@ -692,6 +698,19 @@ async function readKeptMedia(
     }
     const stable = `/api/result-media/${m.id}`;
     await readStoredFile(new URL(stable, api), file, signal, keptMediaType(m).mimeType);
+    if (m.noncurrent) {
+      // Like a superseded attempt, this exact retained attempt may have no
+      // public detail. Authenticate its stable bytes above and pin the actual
+      // diagnostic visibility; never require or manufacture a selected point.
+      if (!priorDetails.has(m.attemptId)) {
+        const prior = await readImageDetail(api, m, signal, true);
+        priorDetails.set(m.attemptId, prior);
+        priorVisibility[m.attemptId] = prior !== null;
+      }
+      const prior = priorDetails.get(m.attemptId);
+      if (prior) checkDisplayedImage(prior, m.field, m.id, m.legend);
+      continue;
+    }
     let displayed = results.get(m.resultId);
     if (!displayed) {
       const current = await readImageDetail(api, m, signal);
@@ -3623,6 +3642,66 @@ export const singleFastCompletion = sql`j.status='done' AND j.engine_state='comp
   AND j.request_payload#>>'{remoteProgressiveExecution,request,continue_from}' IS NULL
   AND j.request_payload#>>'{remoteProgressiveExecution,request,solver,flow_solver_family}' IN ('simpleFoam','rhoSimpleFoam')`;
 
+/** Custody only: the worker need not own the hub's scheme-witness catalogue.
+ * Keep its exact noncurrent rejection; never select or reclassify an attempt.
+ * Both callers still authenticate and fully restore the signed archive, prove
+ * media/checkpoint custody and recheck the native plan before removing bytes. */
+export function noncurrentFastRansCustodySql(attemptId: SQL) {
+  return sql`EXISTS (
+    SELECT FROM result_attempts retained JOIN (
+      SELECT owner.id,owner.status,owner.engine_job_id,owner.request_payload,
+        to_jsonb(owner)->>'engine_state' AS engine_state FROM sim_jobs owner
+    ) j ON j.id=retained.sim_job_id
+    JOIN results mirror ON mirror.id=retained.result_id
+    -- Older custody readers use compact row projections. Missing metadata
+    -- cannot authorize this branch. Current selections never expand payloads.
+    CROSS JOIN LATERAL (SELECT
+      CASE WHEN mirror.current_result_attempt_id IS NULL THEN to_jsonb(retained) END AS attempt,
+      CASE WHEN mirror.current_result_attempt_id IS NULL THEN to_jsonb(mirror) END AS cell OFFSET 0) metadata
+    WHERE retained.id=${attemptId} AND ${singleFastCompletion}
+      AND retained.engine_job_id=j.engine_job_id AND j.engine_job_id=j.id::text
+      AND retained.status='done' AND retained.regime='rans' AND metadata.attempt->'valid_for_polar'='true'::jsonb
+      AND metadata.attempt->'converged'='true'::jsonb AND metadata.attempt->'stalled'='false'::jsonb
+      AND metadata.attempt->'unsteady'='false'::jsonb AND metadata.attempt->'error'='null'::jsonb
+      AND metadata.attempt->>'source'='solved' AND metadata.attempt->>'method_key'='openfoam.rans'
+      AND mirror.current_result_attempt_id IS NULL
+      AND metadata.cell->'current_result_interpretation_id'='null'::jsonb
+      AND metadata.cell->'current_canonical_selection_id'='null'::jsonb
+      AND metadata.cell->>'status'='failed' AND metadata.cell->>'source'='queued'
+      AND metadata.cell->>'error'='solver evidence rejected: rans-unverified-momentum-scheme'
+      AND mirror.sim_job_id=retained.sim_job_id AND mirror.engine_job_id=retained.engine_job_id
+      AND mirror.engine_case_slug=retained.engine_case_slug
+      AND metadata.cell->>'airfoil_id'=metadata.attempt->>'airfoil_id'
+      AND metadata.cell->>'bc_id'=metadata.attempt->>'bc_id'
+      AND metadata.cell->>'simulation_preset_revision_id'=metadata.attempt->>'simulation_preset_revision_id'
+      AND metadata.cell->'aoa_deg'=metadata.attempt->'aoa_deg'
+      AND metadata.cell->>'regime'='rans' AND metadata.cell->>'fidelity'='rans'
+      AND NOT EXISTS(SELECT FROM results selected WHERE selected.current_result_attempt_id=retained.id)
+      AND EXISTS(SELECT FROM result_classifications review WHERE review.result_attempt_id=retained.id)
+      AND NOT EXISTS(SELECT FROM result_classifications review
+        WHERE (review.result_attempt_id=retained.id OR review.result_id=retained.result_id)
+          AND (review.state IS DISTINCT FROM 'rejected'
+            OR to_jsonb(review)->'reasons' IS DISTINCT FROM '["rans-unverified-momentum-scheme"]'::jsonb
+            OR to_jsonb(review)->>'regime' IS DISTINCT FROM 'rans'
+            OR to_jsonb(review)->'airfoil_id' IS DISTINCT FROM metadata.attempt->'airfoil_id'
+            OR to_jsonb(review)->'simulation_preset_revision_id' IS DISTINCT FROM metadata.attempt->'simulation_preset_revision_id'
+            OR to_jsonb(review)->'aoa_deg' IS DISTINCT FROM metadata.attempt->'aoa_deg'
+            OR to_jsonb(review)->'superseded_by_result_id' IS DISTINCT FROM 'null'::jsonb
+            OR btrim(coalesce(to_jsonb(review)->>'classifier_version',''))=''
+            OR (review.result_attempt_id IS NOT NULL AND review.result_attempt_id<>retained.id)
+            OR (review.result_id IS NOT NULL AND review.result_id<>retained.result_id)))
+      AND EXISTS(SELECT FROM progressive_worker_hub_receipts custody
+        JOIN progressive_worker_archive_receipts archive USING(sim_job_id,point_content_signature)
+        JOIN progressive_worker_archive_reclaims reclaimed USING(sim_job_id,point_content_signature)
+        WHERE custody.sim_job_id=retained.sim_job_id AND custody.result_attempt_id=retained.id
+          AND reclaimed.completed_at IS NOT NULL
+          AND custody.receipt @> jsonb_build_object('kind','retained-progressive-attempt','version',1,
+            'storageOnly',false,'executionId',j.id::text,'sequence',to_jsonb(custody)->'sequence',
+            'pointContentSignature',custody.point_content_signature,
+            'remoteResultAttemptId',retained.id::text,'remoteResultId',retained.result_id::text))
+    LIMIT 1 OFFSET 0)`;
+}
+
 // Only advance the normal first attempt for a positively closed mirror. A
 // stopped report, expired lease or reclaimed archive alone is insufficient.
 // Report compaction changes tuple versions after ingestion, so bind the durable
@@ -3675,7 +3754,7 @@ const completedFastHandoff = sql`${singleFastCompletion}
   AND EXISTS (SELECT FROM progressive_worker_hub_receipts h
     JOIN progressive_worker_archive_reclaims r USING(sim_job_id,point_content_signature)
     JOIN result_attempts a ON a.id=h.result_attempt_id AND a.sim_job_id=h.sim_job_id
-    JOIN results cell ON cell.id=a.result_id AND cell.current_result_attempt_id=a.id AND cell.status='done'
+    JOIN results cell ON cell.id=a.result_id
     WHERE h.sim_job_id=j.id AND r.completed_at IS NOT NULL
       AND h.receipt @> jsonb_build_object('kind','retained-progressive-attempt','version',1,'storageOnly',false,
         'executionId',j.id::text,'sequence',h.sequence,'pointContentSignature',h.point_content_signature,
@@ -3684,6 +3763,7 @@ const completedFastHandoff = sql`${singleFastCompletion}
       AND NOT a.unsteady AND a.error IS NULL AND a.engine_job_id=j.engine_job_id
       AND a.source='solved' AND a.method_key='openfoam.rans'
       AND cell.sim_job_id=j.id AND cell.engine_job_id=j.engine_job_id AND cell.engine_case_slug=a.engine_case_slug
+      AND ((cell.current_result_attempt_id=a.id AND cell.status='done') OR ${noncurrentFastRansCustodySql(sql`a.id`)})
     LIMIT 1 OFFSET 0)`;
 
 function firstAttemptReady(now: Date, ageMs: number) {

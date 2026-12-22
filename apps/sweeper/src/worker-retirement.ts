@@ -19,6 +19,7 @@ import { sql } from "drizzle-orm";
 import {
   closedProgressiveJob,
   singleFastCompletion,
+  noncurrentFastRansCustodySql,
   ClosedWorkerRetentionBusy,
   type ClosedProgressiveManifest,
   type ClosedProgressiveNativeOwner,
@@ -531,6 +532,8 @@ async function readState(
             AND point.simulation_preset_revision_id::text=to_jsonb(raw)->>'simulation_preset_revision_id'
             AND point.aoa_deg=raw.aoa_deg
             AND point.status='active')
+    ), noncurrent_custody AS MATERIALIZED (
+      SELECT a.id FROM owned a WHERE NOT ${legacy} AND ${noncurrentFastRansCustodySql(sql`a.id`)}
     ), original AS MATERIALIZED (
       SELECT ar.sim_job_id,ar.point_content_signature,ar.brokered_upload_id,h.result_attempt_id,ar.receipt,h.receipt AS hub,
         r.completed_at FROM progressive_worker_archive_receipts ar
@@ -559,7 +562,7 @@ async function readState(
           FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)),
         (SELECT jsonb_agg(jsonb_build_array(r.id,r.current_result_attempt_id,to_jsonb(r)->'status') ORDER BY r.id)
           FROM results r WHERE r.id IN (SELECT result_id FROM owned))) ELSE '[]'::jsonb END
-        || CASE WHEN EXISTS(SELECT FROM legacy_stale_mirror) THEN jsonb_build_array(
+        || CASE WHEN EXISTS(SELECT FROM legacy_stale_mirror) OR EXISTS(SELECT FROM noncurrent_custody) THEN jsonb_build_array(
           to_jsonb(j)->'airfoil_id',to_jsonb(j)->'simulation_preset_revision_id',to_jsonb(j)->'bc_ids',to_jsonb(p),
           (SELECT jsonb_agg(jsonb_build_array(raw.id,encode(sha256(convert_to(to_jsonb(raw)::text,'UTF8')),'hex')) ORDER BY raw.id)
             FROM result_attempts raw WHERE raw.id IN (SELECT id FROM owned)),
@@ -597,18 +600,20 @@ async function readState(
             AND to_jsonb(raw)->'source'='"solved"'::jsonb AND to_jsonb(raw)->'method_key'='"openfoam.rans"'::jsonb
             AND to_jsonb(raw)->'stalled'='false'::jsonb AND to_jsonb(raw)->'unsteady'='false'::jsonb
             AND to_jsonb(raw)->'error'='null'::jsonb)
-          AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
+          AND (EXISTS(SELECT FROM noncurrent_custody custody WHERE custody.id=a.id) OR (
+          EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
             AND r.sim_job_id=a.sim_job_id AND r.engine_job_id=a.engine_job_id AND r.engine_case_slug=a.engine_case_slug
             AND (to_jsonb(r)->>'status'='done' OR EXISTS(SELECT FROM legacy_stale_mirror mirror WHERE mirror.id=a.id)))
           AND (EXISTS(SELECT FROM classified_pair p WHERE p.id=a.id)
             OR NOT EXISTS(SELECT FROM result_classifications c WHERE (c.result_attempt_id=a.id OR c.result_id=a.result_id)
               AND (c.state IS DISTINCT FROM 'accepted' OR c.result_id IS DISTINCT FROM a.result_id
-                OR c.result_attempt_id IS DISTINCT FROM a.id)))))
+                OR c.result_attempt_id IS DISTINCT FROM a.id)))))))
         OR (a.status IS DISTINCT FROM 'failed' AND NOT (${hasMedia} AND a.status='done'
           AND EXISTS(SELECT FROM result_attempts raw WHERE raw.id=a.id AND to_jsonb(raw)->>'valid_for_polar'='true'
             AND to_jsonb(raw)->>'converged'='true' AND to_jsonb(raw)->>'source'='solved')
-          AND EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
-            AND (to_jsonb(r)->>'status'='done' OR EXISTS(SELECT FROM legacy_stale_mirror mirror WHERE mirror.id=a.id))))))
+          AND (EXISTS(SELECT FROM noncurrent_custody custody WHERE custody.id=a.id)
+            OR EXISTS(SELECT FROM results r WHERE r.id=a.result_id AND r.current_result_attempt_id=a.id
+            AND (to_jsonb(r)->>'status'='done' OR EXISTS(SELECT FROM legacy_stale_mirror mirror WHERE mirror.id=a.id)))))))
       AND EXISTS(SELECT FROM owned)
       AND NOT EXISTS(SELECT FROM original WHERE hub IS NULL OR completed_at IS NULL)
       AND NOT EXISTS(SELECT FROM owned a FULL JOIN original b ON b.result_attempt_id=a.id

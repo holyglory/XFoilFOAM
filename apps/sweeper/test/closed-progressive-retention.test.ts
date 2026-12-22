@@ -2327,8 +2327,8 @@ it("keeps exact-list legacy RANS review identities ordered, sequential and fail-
   expect(heldApply).toEqual(jobs);
 });
 
-it("runs the default sweeper past eight held jobs to retire a newly handed-off FAST angle", async () =>
-  exerciseRansRetirement({count:1,staleMirror:false,dual:false,selectedMissing:false}), 240000);
+it.each([false,true])("runs the default sweeper past eight held jobs to retire a newly handed-off FAST angle (noncurrent worker mirror %s)", async (noncurrent) =>
+  exerciseRansRetirement({count:1,staleMirror:false,dual:false,selectedMissing:false,noncurrent}), 240000);
 
 it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:false,selectedMissing:false},
@@ -2339,8 +2339,8 @@ it.each([{count:2,staleMirror:false,dual:false,selectedMissing:false},
   {count:8,staleMirror:false,dual:true,selectedMissing:false,archiveMismatch:true}])(
 "keeps closed stripped RANS evidence until explicit adoption verifies every survivor ($count complete RANS attempts, stale mirror $staleMirror, dual v8 $dual, selected missing $selectedMissing, unbundled $unbundled, mismatch $archiveMismatch)", exerciseRansRetirement, 240000);
 
-async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,unbundled,archiveMismatch}: {
-  count:number; staleMirror:boolean; dual:boolean; selectedMissing:boolean; unbundled?:boolean; archiveMismatch?:boolean;
+async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,unbundled,archiveMismatch,noncurrent=false}: {
+  count:number; staleMirror:boolean; dual:boolean; selectedMissing:boolean; unbundled?:boolean; archiveMismatch?:boolean; noncurrent?:boolean;
 }) {
   const fast = count === 1;
   vi.stubEnv("AIRFOILFOAM_DEPLOYMENT_ROLE","remote-solver");
@@ -2508,6 +2508,15 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
             simulation_preset_revision_id,aoa_deg,regime,classifier_version,state)
             VALUES(${randomUUID()},NULL,${p.attempt},${foil},${revision},${index},'rans','legacy-adoption-fixture','accepted')`);
         }
+        if (noncurrent) {
+          // HZ retains the executed calculation but cannot classify its order
+          // from the hub-owned archive catalogue. The hub's custody receipt
+          // must never turn this local scientific rejection into acceptance.
+          await db.execute(sql`UPDATE result_classifications SET result_id=NULL,state='rejected',
+            reasons=ARRAY['rans-unverified-momentum-scheme'] WHERE result_attempt_id=${p.attempt}`);
+          await db.execute(sql`UPDATE results SET current_result_attempt_id=NULL,status='failed',source='queued',
+            error='solver evidence rejected: rans-unverified-momentum-scheme' WHERE id=${result}`);
+        }
         await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE result_attempt_id=${p.attempt}`);
         await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt || ${JSON.stringify({version:1,
           kind:"retained-progressive-attempt",executionId:job,sequence:1,pointContentSignature:p.signed.receipt.source.progressiveEvidence.pointContentSignature,
@@ -2565,6 +2574,12 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       const duplicate = join(directory,"cases/foil/postProcessing/forceCoeffs/0/coefficient.dat");
       const source = await readFile(duplicate);
       const science = await db.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${job}`);
+      const localVerdict = async () => ({
+        results:await db.execute(sql`SELECT * FROM results WHERE sim_job_id=${job} ORDER BY id`),
+        classifications:await db.execute(sql`SELECT * FROM result_classifications WHERE result_attempt_id IN
+          (SELECT id FROM result_attempts WHERE sim_job_id=${job}) ORDER BY id`),
+      });
+      const originalVerdict = await localVerdict();
       const {RetentionFiles} = await import("../src/retention-files");
       const peer = new RetentionFiles(volume,opts.signal);
       const tick = () => stripTerminalJobs(db,{} as EngineClient,{mediaDir:volume,
@@ -2602,6 +2617,34 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
         await db.execute(hold);
         expect(await pass()).toBe(0);
         await db.execute(release);
+      }
+      if (noncurrent) {
+        // A hub-selected point alone is insufficient. Real failed attempts,
+        // scientific withdrawals, foreign identities and selected projections
+        // cannot borrow the exact noncurrent custody alternative.
+        for (const [hold,release] of [
+          [sql`UPDATE result_attempts SET status='failed',valid_for_polar=false WHERE sim_job_id=${job}`,
+            sql`UPDATE result_attempts SET status='done',valid_for_polar=true WHERE sim_job_id=${job}`],
+          [sql`UPDATE result_classifications SET reasons=ARRAY['rans-stale-terminal-fields'] WHERE result_attempt_id=${points[0]!.attempt}`,
+            sql`UPDATE result_classifications SET reasons=ARRAY['rans-unverified-momentum-scheme'] WHERE result_attempt_id=${points[0]!.attempt}`],
+          [sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id=${points[0]!.attempt}`,
+            sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id=${points[0]!.attempt}`],
+          [sql`UPDATE result_classifications SET aoa_deg=17 WHERE result_attempt_id=${points[0]!.attempt}`,
+            sql`UPDATE result_classifications SET aoa_deg=0 WHERE result_attempt_id=${points[0]!.attempt}`],
+          [sql`UPDATE results SET current_result_attempt_id=gen_random_uuid() WHERE sim_job_id=${job}`,
+            sql`UPDATE results SET current_result_attempt_id=NULL WHERE sim_job_id=${job}`],
+          [sql`UPDATE results SET current_canonical_selection_id=gen_random_uuid() WHERE sim_job_id=${job}`,
+            sql`UPDATE results SET current_canonical_selection_id=NULL WHERE sim_job_id=${job}`],
+          [sql`UPDATE results SET error='solver evidence rejected: rans-stale-terminal-fields' WHERE sim_job_id=${job}`,
+            sql`UPDATE results SET error='solver evidence rejected: rans-unverified-momentum-scheme' WHERE sim_job_id=${job}`],
+          [sql`UPDATE results SET engine_case_slug='foreign' WHERE sim_job_id=${job}`,
+            sql`UPDATE results SET engine_case_slug='foil' WHERE sim_job_id=${job}`],
+        ] as const) {
+          await db.execute(hold);
+          expect(await pass()).toBe(0);
+          await db.execute(release);
+        }
+        expect(await localVerdict()).toEqual(originalVerdict);
       }
       expect(archiveReads).toBe(0);
       expect(await snapshot()).toEqual(original);
@@ -2659,6 +2702,9 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
           return new Response(value,{headers:{"content-type":"image/png","content-length":String(value.length)}});
         }
         const resultId=url.searchParams.get("resultId");
+        if (noncurrent && rows.some(row=>row.result_id===resultId) &&
+            url.pathname.endsWith("/sim") && url.searchParams.has("resultAttemptId"))
+          return Response.json({error:"no solved OpenFOAM result for this point"},{status:404});
         const media=rows.filter(row=>row.result_id===resultId && url.href===
           `http://node-api:4000/api/airfoils/${row.slug}/sim?resultId=${resultId}`);
         if (!media.length) throw Error("Unexpected FAST media route");
@@ -2697,6 +2743,28 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       expect((await db.execute(sql`SELECT strip_report FROM sim_jobs WHERE id=${extras[4]!}`))[0]!.strip_report).toBeNull();
       expect(existsSync(duplicate)).toBe(false);
       expect(existsSync(directory)).toBe(true);
+      if (noncurrent) {
+        // The second consumer must enforce the same local noncurrent verdict
+        // before any further archive/media I/O or native authorization.
+        const readsBeforeRetirement = archiveReads;
+        for (const [hold,release] of [
+          [sql`UPDATE result_classifications SET reasons=ARRAY['rans-stale-terminal-fields'] WHERE result_attempt_id=${points[0]!.attempt}`,
+            sql`UPDATE result_classifications SET reasons=ARRAY['rans-unverified-momentum-scheme'] WHERE result_attempt_id=${points[0]!.attempt}`],
+          [sql`UPDATE results SET current_result_interpretation_id=gen_random_uuid() WHERE sim_job_id=${job}`,
+            sql`UPDATE results SET current_result_interpretation_id=NULL WHERE sim_job_id=${job}`],
+          [sql`UPDATE result_attempts SET status='failed',valid_for_polar=false WHERE sim_job_id=${job}`,
+            sql`UPDATE result_attempts SET status='done',valid_for_polar=true WHERE sim_job_id=${job}`],
+        ] as const) {
+          await db.execute(hold);
+          await expect(retireClosedWorkerJob(db,job,{...opts,action:"preview",retentionSql:lease.sql}))
+            .rejects.toThrow("No settled worker retirement authority");
+          await db.execute(release);
+          expect(existsSync(directory)).toBe(true);
+          expect(await snapshot()).toEqual(verified);
+          expect(archiveReads).toBe(readsBeforeRetirement);
+        }
+        expect(await localVerdict()).toEqual(originalVerdict);
+      }
       // A large historical queue entry competes with the verified cohort.
       // It deliberately has no custody and must only collect a paced hold.
       const large = randomUUID();
@@ -2726,6 +2794,7 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       expect(receipts.size).toBe(32);
       expect((await snapshot()).report).toMatchObject({workerRetirement:{state:"removed",queueLane:"new"}});
       expect(await db.execute(sql`SELECT * FROM result_attempts WHERE sim_job_id=${job}`)).toEqual(science);
+      expect(await localVerdict()).toEqual(originalVerdict);
       console.info("FAST workspace retention", JSON.stringify({stripped,stripMs,finalMs,turns,originals:receipts.size,archiveReads}));
 
       // A 503 during the fourth serialized PUT cannot authorize removal,
