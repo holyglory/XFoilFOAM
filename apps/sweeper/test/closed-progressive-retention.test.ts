@@ -2516,6 +2516,12 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
             reasons=ARRAY['rans-unverified-momentum-scheme'] WHERE result_attempt_id=${p.attempt}`);
           await db.execute(sql`UPDATE results SET current_result_attempt_id=NULL,status='failed',source='queued',
             error='solver evidence rejected: rans-unverified-momentum-scheme' WHERE id=${result}`);
+          // Production also classifies the now empty result. It has no RANS
+          // generation and cannot replace the separate rejected attempt.
+          await db.execute(sql`INSERT INTO result_classifications(id,result_id,result_attempt_id,airfoil_id,
+            simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
+            VALUES(${randomUUID()},${result},NULL,${foil},${revision},${index},NULL,'legacy-adoption-fixture',
+              'rejected',ARRAY['not-solved','missing-coefficients','not-converged'])`);
         }
         await db.execute(sql`UPDATE progressive_worker_evidence_attempts SET sequence=1 WHERE result_attempt_id=${p.attempt}`);
         await db.execute(sql`UPDATE progressive_worker_hub_receipts SET sequence=1,receipt=receipt || ${JSON.stringify({version:1,
@@ -2577,7 +2583,8 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       const localVerdict = async () => ({
         results:await db.execute(sql`SELECT * FROM results WHERE sim_job_id=${job} ORDER BY id`),
         classifications:await db.execute(sql`SELECT * FROM result_classifications WHERE result_attempt_id IN
-          (SELECT id FROM result_attempts WHERE sim_job_id=${job}) ORDER BY id`),
+          (SELECT id FROM result_attempts WHERE sim_job_id=${job})
+          OR result_id IN (SELECT id FROM results WHERE sim_job_id=${job}) ORDER BY id`),
       });
       const originalVerdict = await localVerdict();
       const {RetentionFiles} = await import("../src/retention-files");
@@ -2623,6 +2630,14 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
         // scientific withdrawals, foreign identities and selected projections
         // cannot borrow the exact noncurrent custody alternative.
         for (const [hold,release] of [
+          [sql`UPDATE result_classifications SET reasons=ARRAY['rans-stale-terminal-fields']
+             WHERE result_id IN (SELECT id FROM results WHERE sim_job_id=${job})`,
+            sql`UPDATE result_classifications SET reasons=ARRAY['not-solved','missing-coefficients','not-converged']
+             WHERE result_id IN (SELECT id FROM results WHERE sim_job_id=${job})`],
+          [sql`UPDATE result_classifications SET regime='rans' WHERE result_id IN (SELECT id FROM results WHERE sim_job_id=${job})`,
+            sql`UPDATE result_classifications SET regime=NULL WHERE result_id IN (SELECT id FROM results WHERE sim_job_id=${job})`],
+          [sql`UPDATE result_classifications SET state='accepted' WHERE result_id IN (SELECT id FROM results WHERE sim_job_id=${job})`,
+            sql`UPDATE result_classifications SET state='rejected' WHERE result_id IN (SELECT id FROM results WHERE sim_job_id=${job})`],
           [sql`UPDATE result_attempts SET status='failed',valid_for_polar=false WHERE sim_job_id=${job}`,
             sql`UPDATE result_attempts SET status='done',valid_for_polar=true WHERE sim_job_id=${job}`],
           [sql`UPDATE result_classifications SET reasons=ARRAY['rans-stale-terminal-fields'] WHERE result_attempt_id=${points[0]!.attempt}`,
@@ -2732,6 +2747,8 @@ async function exerciseRansRetirement({count,staleMirror,dual,selectedMissing,un
       const stripStarted=performance.now();
       const stripped = await tick();
       const stripMs=Math.round(performance.now()-stripStarted);
+      // Keep the measured tick even if a time-limited pass exits before retirement.
+      console.info("FAST workspace strip", JSON.stringify({noncurrent, stripped, stripMs, archiveReads}));
       const verified=await snapshot();
       expect(verified.report).toMatchObject({closedProgressiveFiles:{complete:true,automaticVerification:{state:"verified"}},
         closedWorkingFileRead:{assignment:envelope.contentSignature}});

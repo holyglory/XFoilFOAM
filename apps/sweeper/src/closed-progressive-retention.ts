@@ -3681,15 +3681,20 @@ export function noncurrentFastRansCustodySql(attemptId: SQL) {
       AND NOT EXISTS(SELECT FROM result_classifications review
         WHERE (review.result_attempt_id=retained.id OR review.result_id=retained.result_id)
           AND (review.state IS DISTINCT FROM 'rejected'
-            OR to_jsonb(review)->'reasons' IS DISTINCT FROM '["rans-unverified-momentum-scheme"]'::jsonb
-            OR to_jsonb(review)->>'regime' IS DISTINCT FROM 'rans'
+            -- HZ classifies the retained attempt and the empty result separately.
+            -- Only the empty projection can carry these three absence reasons.
+            OR NOT (
+              (review.result_attempt_id IS NOT DISTINCT FROM retained.id AND review.result_id IS NULL
+                AND to_jsonb(review)->'reasons' IS NOT DISTINCT FROM '["rans-unverified-momentum-scheme"]'::jsonb
+                AND to_jsonb(review)->>'regime' IS NOT DISTINCT FROM 'rans')
+              OR (review.result_id IS NOT DISTINCT FROM retained.result_id AND review.result_attempt_id IS NULL
+                AND to_jsonb(review)->'reasons' IS NOT DISTINCT FROM '["not-solved","missing-coefficients","not-converged"]'::jsonb
+                AND to_jsonb(review)->'regime' IS NOT DISTINCT FROM 'null'::jsonb))
             OR to_jsonb(review)->'airfoil_id' IS DISTINCT FROM metadata.attempt->'airfoil_id'
             OR to_jsonb(review)->'simulation_preset_revision_id' IS DISTINCT FROM metadata.attempt->'simulation_preset_revision_id'
             OR to_jsonb(review)->'aoa_deg' IS DISTINCT FROM metadata.attempt->'aoa_deg'
             OR to_jsonb(review)->'superseded_by_result_id' IS DISTINCT FROM 'null'::jsonb
-            OR btrim(coalesce(to_jsonb(review)->>'classifier_version',''))=''
-            OR (review.result_attempt_id IS NOT NULL AND review.result_attempt_id<>retained.id)
-            OR (review.result_id IS NOT NULL AND review.result_id<>retained.result_id)))
+            OR btrim(coalesce(to_jsonb(review)->>'classifier_version',''))=''))
       AND EXISTS(SELECT FROM progressive_worker_hub_receipts custody
         JOIN progressive_worker_archive_receipts archive USING(sim_job_id,point_content_signature)
         JOIN progressive_worker_archive_reclaims reclaimed USING(sim_job_id,point_content_signature)
