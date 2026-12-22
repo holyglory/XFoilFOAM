@@ -33,4 +33,9 @@ COPY src/airfoilfoam/worker_retirement.py src/airfoilfoam/worker_retirement_vtk.
 COPY src/airfoilfoam/processor_file_release_dispatch.py /app/src/airfoilfoam/
 RUN PYTHONPATH=/app/src /opt/airfoilfoam-retention/bin/python -B -c "from airfoilfoam.automatic_retention import main; from airfoilfoam.working_file_recovery import recover; from airfoilfoam.processor_file_restore import verified_processor_archive; from airfoilfoam.processor_file_probe import main as processor_probe_main; from airfoilfoam.processor_file_inventory import verify_local_processor_inventory; from airfoilfoam.processor_file_recovery import restore_processor_files, main as processor_recovery_main; from airfoilfoam.processor_file_release import prepare_processor_file_release, release_processor_files; from airfoilfoam.processor_file_release_dispatch import main as processor_release_main"
 
+# The guarded HZ successor verifies this on the image itself, alongside
+# the running sweeper's source bytes. No secrets or runtime settings.
+ARG HZ_CONTROL_RELEASE=""
+LABEL io.xfoilfoam.hz-control.release="${HZ_CONTROL_RELEASE}"
+
 FROM node-workspace AS node-runtime

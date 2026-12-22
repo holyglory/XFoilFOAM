@@ -28,6 +28,16 @@ WRITER_FILES = [
 ]
 ORIGINAL_WRITER_SHA = "3afbe6017e6410120dddeddf01f6e65cb4cb85bb25d652ca7321502d511e96d5"
 REPLACEMENT_WRITER_SHA = "5df8bb1ab21962972288dec6d0ee1658aca696f69176b1bea29cfd8b40ba8967"
+# R100g was the *replacement* in v1. Its eight admission files are still
+# identical in R104. Keep v1's two roles intact, including old intents.
+R100G = "da79019a412dee0d94ad2c54fc980c1e02f0b7cd"
+R100G_TREE = "c37b94c4338e4be13c5c38a4b2447113c0015126bdb2a2dfd850bf4c6c8e98dc"
+R100G_BUILD = "hz-fast-pilots-227d643ac93d-20261221"
+R100G_IMAGE = "sha256:968687f099611aa3176ade383ee92a318d0ac3be6887bd9708730d720f4a49ef"
+R100G_WRITER = "fbd7a0c5c10cb7e754fc901808c65e9f5d787f9037dbf10a4016a68d02add966"
+R100G_TIP = ["1797879600000", "c96c1f49faf94aec1e150ed348a54a7fd137bbf630f315255cc86b2e937a644b"]
+SUCCESSOR_FILES = [*WRITER_FILES, "retention-service", "worker-retirement",
+                   "worker-retirement-original-media", "original-media-custody-client"]
 WRITER_PROBE = r"""
 const fs = require('node:fs'), h = require('node:crypto').createHash('sha256');
 for (const name of process.argv.slice(1)) {
@@ -83,10 +93,45 @@ def validate_owner(owner):
             all(str(UUID(item)) == item for item in owner[:2]), "unknown transfer owner")
 
 
+def successor_source():
+    """Derive the destination only from the independently pinned, verified release."""
+    root = Path(__file__).resolve().parents[2]
+    h = hashlib.sha256()
+    for name in SUCCESSOR_FILES:
+        relative = f"apps/sweeper/src/{name}.ts"
+        path = root / relative
+        require(path.resolve() == path and path.is_file(), "unsafe HZ writer source")
+        h.update(relative.encode() + b"\0" + path.read_bytes() + b"\0")
+    require(h.hexdigest() != R100G_WRITER, "indistinguishable HZ destination")
+    migrations = root / "packages/db/migrations"
+    entries = json.loads((migrations / "meta/_journal.json").read_bytes())["entries"][277:]
+    journal = []
+    for i, entry in enumerate(entries, 277):
+        require(entry["idx"] == i and re.fullmatch(r"[0-9]{4}_[a-z0-9_]+", entry["tag"]),
+                "unexpected HZ migration sequence")
+        digest = hashlib.sha256((migrations / (entry["tag"] + ".sql")).read_bytes()).hexdigest()
+        journal.append([str(entry["when"]), digest])
+    require(len(journal) >= 6 and journal[0] == R100G_TIP, "unrecognized HZ journal")
+    return h.hexdigest(), journal
+
+
 class Handoff:
-    def __init__(self, state, revision, tree, writer, build, compose):
+    def __init__(self, state, revision, tree, writer, build, compose, action):
         self.path = state / "hz-control-transfer.json"
         self.binding = dict(version=1, revision=revision, tree=tree, writer=writer, build=build)
+        self.journal = None
+        source = os.environ.get("HZ_CONTROL_TRANSFER_FROM")
+        destination = os.environ.get("HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256")
+        candidate = os.environ.get("HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256")
+        if source or destination or candidate:
+            require(source == R100G and build == R100G_BUILD and
+                    (action == "reconcile" or os.environ.get("HZ_CONTROL_ORIGIN_TREE") == R100G_TREE) and
+                    revision != source and tree != R100G_TREE and destination == tree and
+                    os.environ.get("HZ_CONTROL_TRANSFER_CUTOVER") == revision, "unreviewed HZ transition")
+            target, self.journal = successor_source()
+            require(candidate == target, "HZ target writer differs from review")
+            self.binding.update(version=2, source=source, sourceTree=R100G_TREE,
+                                original=R100G_WRITER, replacement=target, originalImage=R100G_IMAGE)
         self.compose = compose
         self.psql = [*compose, "exec", "-T", "postgres", "psql", "-X", "-qAt", "-v",
                      "ON_ERROR_STOP=1", "-U", "aerodb", "-d", "aerodb"]
@@ -94,6 +139,61 @@ class Handoff:
 
     def query(self, sql):
         return json.loads(run(self.psql, (TIMEOUTS + "\n" + sql + "\n").encode()))
+
+    def verify_schema(self, original):
+        # A failed migration client may have lost the COMMIT reply. Check
+        # the complete suffix before allowing either writer to resume.
+        journal = self.query(f"""SELECT json_agg(json_build_array(created_at::text, hash) ORDER BY created_at)
+            FROM (SELECT created_at, hash FROM drizzle.__drizzle_migrations
+                  WHERE created_at >= {R100G_TIP[0]} ORDER BY created_at LIMIT {len(self.journal)+1}) m;""")
+        require(journal == ([R100G_TIP] if original else self.journal), "HZ writer schema differs")
+
+    def candidate_image(self):
+        # Compose builds the tag of the original service. Pin its immutable
+        # result before pausing, then recheck the tag before starting it.
+        tag = run(["docker", "inspect", "--format", "{{.Config.Image}}", self.binding["writer"]])
+        require(tag and not tag.startswith("-"), "missing HZ sweeper image reference")
+        image = run(["docker", "image", "inspect", "--format", "{{.Id}}", tag])
+        self.verify_target_image(image)
+        return image
+
+    def verify_target_image(self, image):
+        require(re.fullmatch("sha256:[0-9a-f]{64}", image) and image != R100G_IMAGE,
+                "missing HZ replacement image")
+        label = run(["docker", "image", "inspect", "--format",
+                     '{{index .Config.Labels "io.xfoilfoam.hz-control.release"}}', image])
+        require(label == self.binding["revision"] + ":" + self.binding["tree"], "HZ image release differs")
+
+    def verify_image(self, current, original):
+        image = run(["docker", "inspect", "--format", "{{.Image}}", current])
+        if original:
+            require(image == R100G_IMAGE, "original HZ image changed")
+        else:
+            require(image == self.binding["image"], "replacement HZ image changed")
+            self.verify_target_image(image)
+
+    def migration_finished(self):
+        # A detached Compose client can leave a migrator on the old journal.
+        # First exclude the client, then its possible in-flight DB transaction,
+        # and only then take a fresh snapshot of the journal.
+        name = "hz-solver2-migrate-" + self.binding["revision"]
+        require(not run(["docker", "ps", "-aq", "--filter", f"name=^/{name}$"]),
+                "HZ migrator still present")
+        require(self.query("""SELECT to_json(NOT EXISTS (SELECT FROM pg_stat_activity
+            WHERE datname=current_database() AND backend_type='client backend'
+              AND pid<>pg_backend_pid() AND xact_start<=statement_timestamp()));""") is True,
+                "HZ migration transaction unconfirmed")
+
+    def before_restart(self, row, original):
+        require(self.journal and self.inspect(row)[:2] == (True, "committed"), "unconfirmed HZ restart")
+        stopped = run([*self.compose, "ps", "--all", "-q", "sweeper"])
+        require(stopped == self.binding["writer"], "missing original HZ container")
+        self.verify_image(stopped, True)
+        if original:
+            self.migration_finished()
+        self.verify_schema(original)
+        if not original:
+            require(self.candidate_image() == row["image"], "retagged HZ replacement")
 
     def writer(self, expected="original"):
         current = run([*self.compose, "ps", "--status", "running", "-q", "sweeper"])
@@ -103,8 +203,15 @@ class Handoff:
         role = "original" if original else "replacement"
         require(re.fullmatch("[0-9a-f]{64}", current) and expected in (role, "reconcile"),
                 "missing or changed HZ sweeper")
-        proof = run(["docker", "exec", current, "node", "-e", WRITER_PROBE, *WRITER_FILES])
+        files = WRITER_FILES
         digest = ORIGINAL_WRITER_SHA if original else REPLACEMENT_WRITER_SHA
+        if self.journal:
+            self.verify_image(current, original)
+            if expected == "reconcile" and original:
+                self.migration_finished()
+            self.verify_schema(original)
+            files, digest = SUCCESSOR_FILES, self.binding[role]
+        proof = run(["docker", "exec", current, "node", "-e", WRITER_PROBE, *files])
         require(json.loads(proof) == [self.binding["build"], digest], "unreviewed HZ transfer writer")
 
     def preflight(self):
@@ -114,6 +221,8 @@ class Handoff:
 
     def arm(self):
         self.preflight()
+        if self.journal:
+            self.binding["image"] = self.candidate_image()
         # The old writer can update heartbeat columns concurrently. Lock just
         # the one settings row until the intent has reached durable storage.
         begin = f"""{TIMEOUTS}
@@ -132,6 +241,7 @@ SELECT json_build_object('owner',{IDENTITY},'prior',s.remote_solver_transfer_pau
                 require(type(row["prior"]) is bool and re.fullmatch(r"[1-9][0-9]{0,19}", row["xid"]),
                         "invalid transfer state")
                 raw = json.dumps({**self.binding, **row}, sort_keys=True).encode() + b"\n"
+                require(len(raw) < 1024, "oversized HZ transfer intent")
                 # Directory ACLs may supersede umask. Disallow access at creation.
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 with os.fdopen(fd, "wb") as stream:
@@ -159,6 +269,10 @@ SELECT json_build_object('owner',{IDENTITY},'prior',s.remote_solver_transfer_pau
         if pin:
             require(hashlib.sha256(raw).hexdigest() == pin, "transfer intent pin differs")
         row = json.loads(raw)
+        if self.journal:
+            require(re.fullmatch("sha256:[0-9a-f]{64}", row["image"]) and row["image"] != R100G_IMAGE,
+                    "invalid HZ replacement image")
+            self.binding["image"] = row["image"]
         require(set(row) == {*self.binding, "owner", "prior", "xid"} and
                 all(row[k] == v for k, v in self.binding.items()) and type(row["prior"]) is bool and
                 re.fullmatch(r"[1-9][0-9]{0,19}", row["xid"]), "transfer intent differs")
@@ -238,7 +352,7 @@ def main():
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
     require(re.fullmatch("[0-9a-f]{40}", revision) and re.fullmatch("[0-9a-f]{64}", tree)
             and re.fullmatch("[0-9a-f]{64}", writer) and build, "missing handoff binding")
-    handoff = Handoff(Path(state), revision, tree, writer, build, compose)
+    handoff = Handoff(Path(state), revision, tree, writer, build, compose, action)
     if action == "preflight":
         handoff.preflight()
     elif action == "arm":
@@ -250,6 +364,8 @@ def main():
         require(not run([*compose, "ps", "--status", "running", "-q", "sweeper"]),
                 "old sweeper still running")
         require(not handoff.counts(row, 0), "late HZ claim after writer stop")
+    elif action in ("rollback", "replacement"):
+        handoff.before_restart(handoff.read_intent(None), action == "rollback")
     elif action in ("restore-original", "restore-replacement", "reconcile"):
         pin = os.environ.get("HZ_CONTROL_TRANSFER_RECONCILE") if action == "reconcile" else None
         require(action != "reconcile" or pin, "missing recovery pin")

@@ -23,7 +23,8 @@ The exact invariants are:
 - both the base deployment Compose file and the external remote-solver
   override are used for every Compose operation
 - worker CPU budget, case concurrency, Celery concurrency, and container CPU
-  limit are one equal, validated capacity value; hz-solver2 currently uses 64
+  limit share one validated capacity value. The original cutover used
+  64 slots. The R100g handoff requires the current 96-slot profile
 - evidence bucket is empty, object prefix is `solver-evidence/v1`, compression
   is Zstandard level 10, and remote-only is explicitly false
 - the existing `results`, `engine_runtime`, and `pgdata` volumes remain mounted
@@ -48,12 +49,154 @@ docker compose \
   -f /opt/airfoils-pro/state/docker-compose.remote-solver.yml \
   config --format json \
   | python3 scripts/deploy/validate-remote-solver-compose.py \
-      --expected-cpu-slots 64
+      --expected-cpu-slots 96
 ```
 
 Promote the control-plane source through the existing atomic release workflow.
 An ordinary `vps-redeploy.sh` deployment deliberately rebuilds only the Node
 control plane and leaves the live 2406 API/worker untouched.
+
+## R100g to the reviewed R105 controller
+
+This is an operator procedure for the already completed 2606 installation on
+`hz-solver2`. Keep V7 on the present worker until its owner finishes it.
+Do not overlap this change with a live pilot, another deployment or reserved
+research. The control change keeps the R99 gateway and worker running.
+Installing the later engine and commissioning a finite D study are separate
+decisions. Neither operation grants solver work.
+
+### Confirm the exact pair
+
+* Obtain the qualified source and operator receipts and the successful HUB
+  rollout and health checks for the reviewed full revision. Confirm the
+  actual HUB/HZ pairing, returned research reservations and the one approved
+  maintenance window. Keep the campaign paused, HZ dispatch off at 96
+  slots, all pilot windows ended, all grants inactive and ordinary rollout
+  absent. Preserve the protected HUB job and all stored attempts and media.
+  Reconcile authorized wall and order withdrawals against current receipts
+  before freezing the baseline. Historical acceptance counts can change.
+* Use the established paired observations. Recheck the registered solver,
+  permissions, runtime and mounts, execution pool, heartbeat, zero active
+  HZ jobs, reservations, transfers and owners, queue and process checks,
+  storage headroom, reader state and absence of an earlier intent. Confirm
+  the completed cutover and certified evidence contract. Leave sync enabled.
+* The active application symlink must still resolve to the verified R100g
+  release `da79019a412dee0d94ad2c54fc980c1e02f0b7cd`, deployment tree
+  `c37b94c4338e4be13c5c38a4b2447113c0015126bdb2a2dfd850bf4c6c8e98dc`.
+  Match the full running sweeper container ID against the operator's current
+  receipt. Its image must be
+  `sha256:968687f099611aa3176ade383ee92a318d0ac3be6887bd9708730d720f4a49ef`
+  with engine build `hz-fast-pilots-227d643ac93d-20261221`. Verify its
+  Compose image reference is the sweeper tag the build will update.
+* Pin the destination commit and the **deployment manifest** `sourceTreeSha256`
+  independently from the approved offline package. Compare the package and
+  staged bytes with that receipt. Independently record the candidate writer
+  SHA-256 by running the following read-only command from the verified offline
+  source root. The Git tree object ID and a digest reported
+  solely by the stage cannot replace these pins. Stop if anything differs.
+
+```bash
+python3 -IB -c 'import runpy; print(runpy.run_path("scripts/deploy/hz-control-transfer.py")["successor_source"]()[0])'
+```
+
+Use the reviewed, durable single-service channel with its own immutable
+intent, invocation ID and log. Its command payload for this transition is
+shown below. Supply the actual approved values privately. Do not copy these
+variables into the permanent deployment environment or start twice.
+
+```bash
+env STAGING_DIR="${verified_stage:?}/source" APP_DIR=/opt/airfoils-pro/app \
+  DEPLOY_OPENFOAM_SERVICES=0 EXPECTED_SOURCE_REVISION="${reviewed_sha:?}" \
+  HZ_CONTROL_TRANSFER_FROM=da79019a412dee0d94ad2c54fc980c1e02f0b7cd \
+  HZ_CONTROL_TRANSFER_CUTOVER="$reviewed_sha" \
+  HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256="${reviewed_tree_sha256:?}" \
+  HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256="${reviewed_writer_sha256:?}" \
+  HZ_CONTROL_SWEEPER_ID="${original_sweeper_id:?}" \
+  HZ_CONTROL_TRANSFER_TIMEOUT_SECONDS=300 \
+  /bin/bash "$verified_stage/source/scripts/deploy/promote-and-redeploy.sh"
+```
+
+### Verify the transition and recover only a proven state
+
+The original R99 handoff and version 1 intents retain their original
+eight-file checks. R100g and R104 share those eight files.
+The explicit successor path also binds four retention files in the exact
+order in `SUCCESSOR_FILES` in `hz-control-transfer.py`. Each contributes its
+relative path, NUL, raw bytes and NUL to SHA-256. The predecessor has
+`fbd7a0c5c10cb7e754fc901808c65e9f5d787f9037dbf10a4016a68d02add966`.
+The driver verifies the separate destination fingerprint against the
+approved candidate tree at every step. A target file change needs a new review.
+
+Under the common lock, promotion verifies the old tree and writer before
+switching the pointer. The new sweeper image carries the non-secret
+`io.xfoilfoam.hz-control.release` label with the target revision and tree.
+Before pausing, the driver checks the label on the built image and records
+its content ID with the two source identities, exact original container,
+owner, prior pause and PostgreSQL transaction ID in a version 2 intent.
+It repeats the drain and stopped-writer checks, checks the migration journal
+and tag before startup, then confirms the new running container, image,
+label, engine build and actual writer files before restoring transfers.
+
+* A lost reply can follow a committed operation. Inspect the exact service,
+  invocation, log, pointer, application, database, marker and containers.
+  The pointer can advance before the transfer pause. Never replay a start,
+  clear an intent manually, retag an image or change a transfer flag by hand.
+* Pre-migration recovery can restart only the original container and image
+  with the original 0277 journal boundary. A surviving named migrator or
+  earlier unconfirmed database transaction holds rollback. After migration require the
+  verified destination suffix and a different container on the recorded
+  image. An unexpected suffix, unknown transaction or changed writer holds
+  recovery. No database or application downgrade is performed.
+* A surviving marker requires independent review and separate authorization.
+  Preserve the exact bytes of `/opt/airfoils-pro/state/hz-control-transfer.json`.
+  With the same reviewed revision, tree and **original** container ID, use
+  the promoted target's reconciliation mode once. It restores only the
+  recorded prior transfer state. Use the original procedure for v1 markers.
+
+```bash
+cd /opt/airfoils-pro/app
+env DEPLOY_OPENFOAM_SERVICES=0 \
+  HZ_CONTROL_TRANSFER_FROM=da79019a412dee0d94ad2c54fc980c1e02f0b7cd \
+  HZ_CONTROL_TRANSFER_CUTOVER="${reviewed_sha:?}" \
+  HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256="${reviewed_tree_sha256:?}" \
+  HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256="${reviewed_writer_sha256:?}" \
+  HZ_CONTROL_SWEEPER_ID="${original_sweeper_id:?}" \
+  HZ_CONTROL_TRANSFER_RECONCILE="${reviewed_marker_sha256:?}" \
+  /bin/bash scripts/deploy/vps-redeploy.sh --reconcile-hz-transfer
+```
+
+Require a verified service result, absent marker, restored transfer state,
+unchanged protected containers, no new work and fresh paired health and
+custody checks before handback. The release label is evidence of build
+identity only. This adds no new principal, credentials or permissions. The ownership, server-side credentials, access, archive
+verification and fresh restore requirements in
+[security-assumptions.md](../security-assumptions.md) still apply.
+
+### Later R105 engine maintenance for a separately commissioned D
+
+Only after explicit engine-maintenance approval, verify the promoted R105
+revision and tree, the successful control closeout, no pending marker or
+drain, the expected engine application digest and the current 2606 numerics-2
+pool. Repeat the real current idle, research, queue, process, full delivery
+and owner checks. Record exact pre-change pool, transfer and writer states.
+Use a fresh shell and the reviewed unique build ID.
+
+```bash
+cd /opt/airfoils-pro/app
+scripts/deploy/rebuild-remote-solver-engine.sh "${reviewed_engine_build:?}"
+```
+
+The completed-state path quiesces transfers, stops writers, closes pools
+and checks safety before and after the build and again before recreation.
+It installs the engine and Node runtime, verifies the application digest,
+health, stored volume and worker limits, then restores pool, writer and
+transfer state. Preserve existing promise leases. A failure requires
+review under the existing complete-state procedure. Do not use the initial
+2406 cutover, a raw Compose restart, the gateway-only recipe or an old
+rollback receipt. Verify the new worker and gateway build, numerics-2,
+96 slots, nofile 65536/524288, permissions, heartbeat, zero new admissions
+and the exact D capability and proof contract on both sides. Leave HZ
+dispatch off and the campaign paused for the separate owner decision.
 
 ## Drain and cut over
 
@@ -160,12 +303,11 @@ docker inspect hz-solver2-worker-1 \
   --format '{{.HostConfig.NanoCpus}}'
 ```
 
-All three settings must be 64 and `NanoCpus` must be `64000000000` (a 64-CPU
-CFS quota). `nproc` must not be below 64; depending on the host's coreutils and
-cgroup implementation it can report the broader host affinity instead of the
-quota, so it is not the authoritative limit check. A 64-slot worker does not
-mean one promise contains 40 sweeps: the hub decides promise size, while the
-worker may use the slots across independent jobs/cases and MPI ranks.
+For the current 96-slot profile all three settings must be 96 and
+`NanoCpus` must be `96000000000`. `nproc` must be at least 96. It can
+report broader host affinity, so check the quota independently. The hub
+decides promise size. The worker may use the slots across independent
+jobs, cases and MPI ranks.
 Continuous utilization also requires the production hub to expose eligible
 gaps and `remoteSolverEnabled` plus the sweeper to remain running.
 
