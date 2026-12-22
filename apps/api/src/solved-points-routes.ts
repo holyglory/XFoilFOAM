@@ -8,6 +8,7 @@
 import {
   airfoils,
   resultClassifications,
+  requestedOrderEligibleSql,
   results,
   simulationPresetRevisions,
 } from "@aerodb/db";
@@ -90,7 +91,11 @@ export async function registerSolvedPointsRoutes(app: FastifyInstance): Promise<
           simulationPresetRevisions,
           eq(simulationPresetRevisions.id, results.simulationPresetRevisionId),
         )
-        .leftJoin(resultClassifications, eq(resultClassifications.resultId, results.id))
+        .leftJoin(resultClassifications, and(
+          eq(resultClassifications.resultId, results.id),
+          sql`(${results.currentResultAttemptId} IS NULL OR ${resultClassifications.state} NOT IN ('accepted','needs_urans')
+            OR ${requestedOrderEligibleSql(results.currentResultAttemptId)})`,
+        ))
         .where(and(...pageConditions))
         .orderBy(desc(results.solvedAt), desc(results.id))
         // one extra row detects whether another page exists
