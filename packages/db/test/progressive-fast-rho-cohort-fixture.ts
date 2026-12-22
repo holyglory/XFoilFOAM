@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
@@ -436,6 +437,38 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
     WHERE unit_id=ANY(${sql.param(unitIds)}::uuid[])`)).toEqual([]);
 }
 
+// Enrollment has already migrated an empty private DB. Within the fixture's
+// rollback transaction install the exact prior definitions touched by 0283,
+// exercise them for V4/V5, then upgrade those populated rows in place.
+async function installPriorRhoGuards(db:DB) {
+  const prior = await readFile(new URL("../migrations/0276_paused_fast_rho_compact.sql",import.meta.url),"utf8");
+  const check = prior.match(/ADD CONSTRAINT progressive_fast_rho_cohorts_identity CHECK [\s\S]*?;/);
+  if (!check) throw Error("Missing 0276 cohort identity");
+  await db.execute(sql.raw("ALTER TABLE progressive_fast_rho_cohorts DROP CONSTRAINT progressive_fast_rho_cohorts_identity, "+check[0]));
+  const guards = prior.split("--> statement-breakpoint").filter(s=>s.includes("FUNCTION guard_fast_rho_") && s.includes("RETURNS trigger"));
+  expect(guards).toHaveLength(2);
+  for (const statement of guards) await db.execute(sql.raw(statement.replace("CREATE FUNCTION","CREATE OR REPLACE FUNCTION")));
+}
+
+async function upgradePopulatedRhoGuards(db:DB) {
+  const capture = () => db.execute(sql`
+    SELECT to_jsonb(c) AS cohort,to_jsonb(d) AS disabled,to_jsonb(m) AS member,
+      to_jsonb(w) AS window,to_jsonb(a) AS attempt
+    FROM progressive_fast_rho_cohorts c
+    LEFT JOIN progressive_fast_rho_cohort_disables d USING(review_sha256)
+    LEFT JOIN progressive_fast_rho_cohort_members m USING(review_sha256)
+    LEFT JOIN registered_short_work_only_windows w ON w.id=m.window_id
+    LEFT JOIN progressive_cfd_attempts a ON a.token=m.attempt_token ORDER BY c.activated_at,m.position`);
+  const before = await capture();
+  expect(before).toMatchObject([REGISTERED_RHO_COHORT,REGISTERED_RHO_COMPACT].map(policy=>({
+    cohort:{header:{policy}},disabled:{disabled_at:expect.any(String)},member:{attempt_token:expect.any(String)},
+    window:{ended_at:expect.any(String)},attempt:{outcome:"complete"},
+  })));
+  const upgrade = await readFile(new URL("../migrations/0283_paused_fast_finite_d.sql",import.meta.url),"utf8");
+  for (const statement of upgrade.split("--> statement-breakpoint")) await db.execute(sql.raw(statement));
+  expect(await capture()).toEqual(before);
+}
+
 // Start with an authentic, stopped V3 predecessor. Preserve its receipt and
 // close two small real windows before reviewing the independent D experiment.
 export async function verifyFiniteDCohort(db: DB, scope: FastRhoCohortScope, archive: Report[2]) {
@@ -455,6 +488,7 @@ export async function verifyFiniteDCohort(db: DB, scope: FastRhoCohortScope, arc
     });
   };
   await pauseCampaign(db,campaignId);
+  await installPriorRhoGuards(db);
   let prior = scope.pilotWindowId;
   for (const compact of [false,true]) {
     const policy = compact ? REGISTERED_RHO_COMPACT : REGISTERED_RHO_COHORT;
@@ -478,6 +512,8 @@ export async function verifyFiniteDCohort(db: DB, scope: FastRhoCohortScope, arc
     await endRegisteredShortWorkOnly(db,solverId,prior);
     await refreshFastPassTargets(db,epochId);
   }
+
+  await upgradePopulatedRhoGuards(db);
 
   // Two exhausted gaps at other angles must neither confer credit nor
   // block the untouched zero. Let the planner choose its actual replacements.
@@ -518,6 +554,20 @@ export async function verifyFiniteDCohort(db: DB, scope: FastRhoCohortScope, arc
   const {review,reviewSha256} = await previewFastRhoCohort(db,input);
   expect(review.units).toMatchObject([{unitId:id,alpha:0,fastFiniteDVersion:1,speedMps:166,credited:0,quota:2,remainingSeconds:900}]);
   expect(review.units[0]).not.toHaveProperty("fastRhoTailVersion");
+  expect(reviewSha256).toBe(analysisContentHash(review.header));
+  const hashes = review.units.map(unit=>analysisContentHash(unit));
+  const insert = (overrides:Partial<typeof review.header>)=>db.transaction(tx=>{
+    const h = {...review.header,...overrides};
+    return tx.execute(sql`INSERT INTO progressive_fast_rho_cohorts
+      (review_sha256,plan_revision_id,generation_id,solver_id,pilot_window_id,predecessor_review_sha256,header,member_hashes,expires_at)
+      VALUES (${analysisContentHash(h)},${scope.planRevisionId}::uuid,${scope.generationId}::uuid,${solverId}::uuid,
+        ${h.pilotWindowId}::uuid,${h.pilotReviewSha256},${JSON.stringify(h)}::jsonb,${sql.param(hashes)}::text[],${scope.expiresAt}::timestamptz)`);
+  });
+  const invalid = {code:"23514",constraint_name:"progressive_fast_rho_cohorts_identity"};
+  await expect(insert({applicationSha256:"invalid"})).rejects.toMatchObject(invalid);
+  await expect(insert({membersSha256:"0".repeat(64)})).rejects.toMatchObject(invalid);
+  await expect(insert({pilotWindowId:scope.pilotWindowId})).rejects.toThrow("ended V5");
+  await expect(activateFastRhoCohort(db,input,"0".repeat(64))).rejects.toThrow("review changed");
   await expect(activateFastRhoCohort(db,{...input,applicationSha256:"a".repeat(64)},reviewSha256))
     .rejects.toThrow("review changed");
   await activateFastRhoCohort(db,input,reviewSha256);
@@ -525,6 +575,14 @@ export async function verifyFiniteDCohort(db: DB, scope: FastRhoCohortScope, arc
   const reviews = {cohortReviewSha256:reviewSha256};
   const preview = (tx:DB)=>previewRegisteredShortWorkOnly(tx,solverId,until,REGISTERED_FINITE_D,reviews);
   await expect(previewRegisteredShortWorkOnly(db,solverId,until,REGISTERED_RHO_COMPACT,reviews)).rejects.toThrow();
+  await rollback(db,"V5 archive withdrawn before opening D",async tx=>{
+    const removed = await tx.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
+      WHERE result_attempt_id IN (SELECT e.result_attempt_id FROM progressive_cfd_evidence e
+        JOIN progressive_fast_rho_cohort_members m USING(attempt_token) WHERE m.window_id=${prior}::uuid)
+      RETURNING id`);
+    expect(removed).toHaveLength(1);
+    await expect(preview(tx)).rejects.toThrow("terminal retained");
+  });
   await rollback(db,"worker build drift",async tx=>{
     await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,
       '{progressiveExecution,fastFiniteDEngineBuild}','"different"') WHERE id=${solverId}::uuid`);
