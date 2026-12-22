@@ -1,6 +1,7 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { resolveStoredProgressiveReport, withRequiredPreparedRemoteReportReads } from "./progressive-report-reader";
 import { is, sql } from "drizzle-orm";
+import { requestedOrderEligibleSql } from "./steady-scheme";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { SimulationSetupSnapshot } from "./simulation-setup";
 import { precalcCellLockKey } from "./precalc-cell-lock";
@@ -235,7 +236,7 @@ async function reuseCurrentUnit(db: DB, candidate: Candidate): Promise<"reused" 
         AND cell.aoa_deg=raw.aoa_deg AND cell.sim_job_id=raw.sim_job_id AND cell.status='done'
       JOIN result_classifications classification ON classification.result_attempt_id=raw.id AND classification.state='accepted'
       WHERE raw.id=${candidate.result_attempt_id}::uuid AND raw.result_id=${scope.result_id}::uuid
-        AND raw.status='done' AND raw.source='solved' AND raw.valid_for_polar
+        AND raw.status='done' AND raw.source='solved' AND raw.valid_for_polar AND ${requestedOrderEligibleSql(sql`raw.id`)}
         AND ${preciseRegimeSql()} AND ${unreservedCellSql()}
         AND NOT EXISTS(SELECT 1 FROM result_review_verdicts review WHERE review.result_id=cell.id
           AND review."revokedAt" IS NULL AND review.verdict IN ('exclude','defer'))
@@ -325,7 +326,7 @@ export async function reconcileCurrentPreciseEvidenceReuse(
     JOIN result_classifications classification ON classification.result_attempt_id=raw.id AND classification.state='accepted'
     WHERE work.stage=3 AND generation.plan_revision_id=campaign.current_plan_revision_id AND NOT generation.benchmark_only
       AND generation.status IN ('active','complete') AND campaign.status IN ('active','attention','paused','completed')
-      AND raw.status='done' AND raw.source='solved' AND raw.valid_for_polar AND ${preciseRegimeSql()}
+      AND raw.status='done' AND raw.source='solved' AND raw.valid_for_polar AND ${requestedOrderEligibleSql(sql`raw.id`)} AND ${preciseRegimeSql()}
       AND (raw.regime<>'rans' OR (job.request_payload#>>'{engineRequest,solver,flow_solver_family}'=recipe.recipe#>>'{selection,solver}'
         AND coalesce(job.request_payload#>'{engineRequest,solver,force_transient}','false'::jsonb)='false'::jsonb))
       AND raw.sim_job_id=job.id AND raw.engine_job_id=job.id::text AND raw.aoa_deg=unit.aoa_deg

@@ -19,6 +19,7 @@ import { and, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 
+import { requestedOrderEligibleSql, steadySchemeExclusion, steadySchemeStatusSql, type SteadySchemeStatus } from "./steady-scheme";
 import type { DB } from "./client";
 import { attemptEvidenceHasForceHistorySql } from "./attempt-evidence-consumers";
 import {
@@ -220,6 +221,7 @@ function toEvidence(row: {
   finalResidual: number | null;
   iterations: number | null;
   firstOrderFallback: boolean | null;
+  steadySchemeStatus: SteadySchemeStatus | null;
   validForPolar?: boolean | null;
   sourceGeometryCompatible?: boolean;
   ambiguousRansForceGeneration?: boolean | null;
@@ -278,6 +280,7 @@ function toEvidence(row: {
     finalResidual: row.finalResidual,
     iterations: row.iterations,
     firstOrderFallback: row.firstOrderFallback,
+    steadySchemeExclusion: row.steadySchemeStatus ? steadySchemeExclusion(row.steadySchemeStatus) : undefined,
     validForPolar: row.validForPolar,
     sourceGeometryCompatible: row.sourceGeometryCompatible,
     ambiguousRansForceGeneration: row.ambiguousRansForceGeneration ?? false,
@@ -468,6 +471,8 @@ async function loadResultEvidence(
       iterations: sql<
         number | null
       >`CASE WHEN ${results.currentResultAttemptId} IS NOT NULL THEN ${resultAttempts.iterations} ELSE NULL END`,
+      steadySchemeStatus: sql<SteadySchemeStatus | null>`CASE WHEN ${results.currentResultAttemptId} IS NOT NULL
+        THEN ${steadySchemeStatusSql(results.currentResultAttemptId)} END`,
       firstOrderFallback: sql<
         boolean | null
       >`CASE WHEN ${results.currentResultAttemptId} IS NOT NULL THEN ${resultAttempts.firstOrderFallback} ELSE NULL END`,
@@ -706,6 +711,7 @@ async function loadAttemptEvidence(
       finalResidual: resultAttempts.finalResidual,
       iterations: resultAttempts.iterations,
       firstOrderFallback: resultAttempts.firstOrderFallback,
+      steadySchemeStatus: steadySchemeStatusSql(resultAttempts.id),
       validForPolar: resultAttempts.validForPolar,
       ambiguousRansForceGeneration: sql<boolean>`CASE
         WHEN ${resultAttempts.regime} = 'rans'
@@ -1161,6 +1167,7 @@ async function retireInvalidSelectedAttempts(
       AND selected_classification.aoa_deg = selected_attempt.aoa_deg
       AND selected_classification.regime IS NOT DISTINCT FROM selected_attempt.regime
       AND selected_classification.state IN ('accepted', 'needs_urans')
+      AND ${requestedOrderEligibleSql(sql`selected_attempt.id`)}
       AND EXISTS (
         SELECT 1
         FROM solver_evidence_artifacts selected_manifest

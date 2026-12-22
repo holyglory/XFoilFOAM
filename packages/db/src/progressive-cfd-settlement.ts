@@ -8,6 +8,7 @@ import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/f
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
+import { requestedOrderEligibleSql, requestedOrderModelSql } from "./steady-scheme";
 import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
 import {
   classifyPolarEvidence,
@@ -153,7 +154,7 @@ export async function withRepairedProgressiveCfdEvidence(
           generation_scope.revision_id AS scope_revision_id,
           raw.id AS result_attempt_id, raw.result_id, raw.airfoil_id, raw.engine_job_id, raw.engine_case_slug, ${attemptDigestColumns(sql`raw`, true)},
           evidence.evidence_signature AS payload_signature,
-          raw.status AS raw_status, raw.source AS raw_source, raw.valid_for_polar,
+          raw.status AS raw_status, raw.source AS raw_source, raw.valid_for_polar, ${requestedOrderEligibleSql(sql`raw.id`)} AS order_eligible,
           raw.converged, raw.stalled, raw.unsteady, raw.cl, raw.cd, raw.cm,
           classification.state AS classification_state,
           raw.error AS raw_error, raw.first_order_fallback, raw.final_residual, raw.iterations,
@@ -246,7 +247,7 @@ export async function withRepairedProgressiveCfdEvidence(
         !scope.final_recipe ||
         scope.raw_status !== "done" ||
         scope.raw_source !== "solved" ||
-        !scope.valid_for_polar ||
+        !scope.valid_for_polar || scope.order_eligible !== true ||
         (!steady && (scope.fidelity !== "urans_full" || scope.regime !== "urans")) ||
         (steady && (hasAmbiguousRansForceGeneration(scope.evidence_payload) ||
           scope.classification_state !== "accepted" || !scope.converged || scope.stalled === true || scope.unsteady === true ||
@@ -605,7 +606,7 @@ export async function withRepairedProgressiveCfdEvidence(
         JOIN results cell ON cell.id = raw.result_id AND cell.current_result_attempt_id = raw.id
           AND cell.sim_job_id = raw.sim_job_id AND cell.status = 'done'
         JOIN result_classifications classification ON classification.result_attempt_id = raw.id
-          AND classification.state = 'accepted'
+          AND classification.state = 'accepted' AND ${requestedOrderEligibleSql(sql`raw.id`)}
         JOIN result_media_repairs repair ON repair.id = ${input.repairId}::uuid
           AND repair.result_id = cell.id AND repair.result_attempt_id = raw.id
           AND repair.state = 'done' AND repair.evidence_signature = ${input.evidenceSignature}
@@ -977,7 +978,7 @@ export async function settleProgressiveCfdExecution(
         ${historicalEvidence} AS historical_recovery,
         EXISTS (SELECT 1 FROM progressive_cfd_evidence receipt,
           jsonb_array_elements(coalesce(fitted.response->'estimate'->'contributors', '[]'::jsonb)) contributor
-          WHERE receipt.attempt_token = attempt.token AND receipt.result_attempt_id::text = contributor->>'attempt_id'
+          WHERE receipt.attempt_token = attempt.token AND receipt.result_attempt_id::text = contributor->>'attempt_id' AND ${requestedOrderEligibleSql(sql`receipt.result_attempt_id`)}
             AND NOT (receipt.result_attempt_id = ANY(${sql.param(ambiguousAttempts)}::uuid[]))
             ${selectedReceiptScope}) AS informative
       FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
@@ -989,7 +990,7 @@ export async function settleProgressiveCfdExecution(
       LEFT JOIN progressive_fast_rho_rollout_members rollout ON rollout.attempt_token=attempt.token
       LEFT JOIN LATERAL (
         SELECT count(*)::int AS count,
-          coalesce(bool_or(raw.status = 'done' AND raw.valid_for_polar AND classification.state = 'accepted'
+          coalesce(bool_or(raw.status = 'done' AND raw.valid_for_polar AND classification.state = 'accepted' AND ${requestedOrderEligibleSql(sql`raw.id`)}
             ${pilot ? sql`AND raw.id=ANY(${sql.param(proved)}::uuid[])` : sql``}
             AND NOT (raw.id = ANY(${sql.param(ambiguousAttempts)}::uuid[]))
             AND (work.stage = 2 OR raw.regime = 'rans' OR raw.evidence_payload->>'fidelity' = 'urans_full')
@@ -1006,7 +1007,7 @@ export async function settleProgressiveCfdExecution(
         JOIN progressive_polar_fit_work fit ON fit.prediction_id = prediction.id
         LEFT JOIN progressive_polar_geometry_verifications verification ON verification.model_id = fit.model_id
           AND verification.policy_version = ${SOURCE_GEOMETRY_POLICY_VERSION} AND verification.source_geometry_compatible
-        LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND fit.state = 'ready'
+        LEFT JOIN progressive_polar_models model ON model.id = verification.model_id AND fit.state = 'ready' AND ${requestedOrderModelSql()}
         WHERE prediction.target_id = work.target_id AND prediction.epoch_id = generation.epoch_id
         ORDER BY prediction.created_at DESC, prediction.id DESC LIMIT 1
       ) fitted ON true

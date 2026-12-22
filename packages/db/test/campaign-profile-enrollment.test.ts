@@ -98,6 +98,7 @@ import {
   claimProgressivePolarFit,
   failProgressivePolarFit,
   storeProgressivePolarFit,
+  readHistoricalProgressiveFit,
   invalidateProgressiveFitPolicy,
   type ProgressiveFitLease,
 } from "../src/progressive-polar-cache";
@@ -204,6 +205,7 @@ import {
   progressiveArchiveManifestBytes,
   progressiveArchiveManifestSha256,
   progressiveArchiveMembers,
+  archivedMomentumDictionary,
 } from "./progressive-archive-data";
 import { solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "../src/schema";
 import { recordProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
@@ -1865,6 +1867,7 @@ async function cfdEvidenceFixture(
     historicalTransient?: boolean;
     minimumCriticalMach?: number;
     legacyPolicy?: boolean;
+    proveFastPair?: boolean;
   } = {},
 ) {
   const campaignId = prepared?.campaignId ?? await campaign("active", [speed, ...extraSpeeds], angles, physical);
@@ -1878,7 +1881,10 @@ async function cfdEvidenceFixture(
     legacyScope.targets[0].angles = angles;
     delete legacyScope.targets[0].recipes.precise.selectionPolicy;
   }
-  const materialized = legacyScope
+  const reconciled = dispatchFixture.proveFastPair ? await reconcileProgressiveGenerationRequest(db) : undefined;
+  if (dispatchFixture.proveFastPair)
+    expect(reconciled).toMatchObject({ campaignId, generationId: expect.any(String), error: null });
+  const materialized = reconciled ? { id: reconciled.generationId } : legacyScope
     ? await sealProgressiveGeneration(db, legacyScope)
     : await materializeProgressiveCampaignScope(
     db,
@@ -1931,9 +1937,10 @@ async function cfdEvidenceFixture(
     });
     await db.execute(sql`UPDATE progressive_generations SET stage = 2 WHERE id = ${generationId}::uuid`);
     await initializeProgressiveCfdWork(db);
+    if (dispatchFixture.proveFastPair) await proveFastPairBeforePrecise(campaignId);
     await db.execute(sql`UPDATE progressive_work SET state = 'complete', completed_at = clock_timestamp()
       WHERE generation_id = ${generationId}::uuid AND stage = 2`);
-    await db.execute(sql`UPDATE progressive_cfd_units SET state = 'gap', attempts = GREATEST(attempts, 1),
+    if (!dispatchFixture.proveFastPair) await db.execute(sql`UPDATE progressive_cfd_units SET state = 'gap', attempts = GREATEST(attempts, 1),
       lease_token = NULL, lease_owner = NULL, lease_until = NULL
       WHERE work_id IN (SELECT id FROM progressive_work WHERE generation_id = ${generationId}::uuid AND stage = 2)`);
     await db.execute(sql`UPDATE progressive_generations SET stage = 3 WHERE id = ${generationId}::uuid`);
@@ -2166,11 +2173,120 @@ async function cfdEvidenceFixture(
   };
 }
 
+// The same physical fixture is used for settlement, credit, donor and model
+// replay. Bind the full dictionary to this execution through the real broker.
+async function registerSchemeArchive(attemptId: string, generation: string, mismatch = false) {
+  let [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, attemptId));
+  const [job] = await db.select().from(simJobs).where(eq(simJobs.id, raw.simJobId!));
+  const solver = (job.requestPayload as { engineRequest: { solver: Record<string, unknown> } }).engineRequest.solver;
+  const dictionary = archivedMomentumDictionary(solver, mismatch);
+  const { sha256 } = dictionary;
+  if (!raw.solverRuntimeBuildId) {
+    // Finish constructing the raw fixture before recording its first receipt.
+    const [runtime] = await db.execute(sql`INSERT INTO solver_runtime_builds
+      (solver_implementation_id,provenance_key,build_id,application_source_sha256)
+      VALUES (${job.solverImplementationId}::uuid,${analysisContentHash({ attemptId })},
+        'isolated-scheme',${analysisContentHash("isolated-scheme")}) RETURNING id`);
+    [raw] = await db.update(resultAttempts).set({
+      solverImplementationId: job.solverImplementationId, solverRuntimeBuildId: String(runtime.id),
+      engineCaseSlug: raw.engineCaseSlug ?? "isolated-case", methodKey: "openfoam.rans",
+    }).where(eq(resultAttempts.id, attemptId)).returning();
+  }
+  const bytes = Buffer.from(JSON.stringify({ files: [
+    dictionary,
+  ] }));
+  const digest = analysisContentHash({ attemptId, generation, sha256 });
+  const identity = {
+    bucket: "isolated-fast-rans", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
+    storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 8192,
+    crc32c: "ImIEBA==", manifestSha256: createHash("sha256").update(bytes).digest("hex"),
+    manifestByteSize: bytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+  };
+  const owner = {
+    resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
+    engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
+    solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg,
+  };
+  const [bundle] = await db.insert(solverEvidenceArtifacts).values({
+    ...owner, kind: "engine_bundle", storageKey: identity.objectKey, mimeType: "application/zstd",
+    sha256: digest, byteSize: identity.storedByteSize,
+  }).returning();
+  const [existing] = await db.select().from(solverEvidenceArtifacts).where(and(
+    eq(solverEvidenceArtifacts.resultAttemptId, attemptId), eq(solverEvidenceArtifacts.kind, "manifest"),
+  ));
+  const manifest = existing ?? (await db.insert(solverEvidenceArtifacts).values({
+    ...owner, kind: "manifest", storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json",
+    sha256: identity.manifestSha256, byteSize: bytes.byteLength,
+  }).returning())[0];
+  const archive = await registerVerifiedBrokeredEvidenceArchive(db, {
+    resultId: owner.resultId, resultAttemptId: raw.id, sourceArtifactId: bundle.id, manifestArtifactId: manifest.id,
+    evidenceBase: "isolated-case", identity, memberSet: parseEvidenceManifest(bytes).memberSet,
+  });
+  return { archive, raw, manifest };
+}
+
+async function finishCohort(lease: ProgressiveCfdLease, accepted = false, infrastructure = false) {
+  const fixture = await cfdEvidenceFixture(undefined, 2, [], [0], false, { campaignId: lease.campaignId, leases: [lease] });
+  const evidenceId = await fixture.save(25, "rans", lease.alpha, {
+    fixture: "isolated cohort scheduling acceptance",
+    failure_disposition: infrastructure ? "infrastructure" : "hard_solver",
+  });
+  if (accepted) {
+    const coefficients = { cl: lease.alpha * 0.1 + 0.2, cd: 0.02, cm: -0.03 };
+    await db.update(resultAttempts).set({
+      ...coefficients,
+      clCd: coefficients.cl / coefficients.cd,
+      status: "done", source: "solved", regime: "rans", methodKey: "openfoam.rans", validForPolar: true,
+      converged: true, stalled: false, unsteady: false, firstOrderFallback: false, error: null, solvedAt: new Date(),
+      solverImplementationId: fixture.execution.revision.solverImplementationId,
+      evidencePayload: {
+        ...coefficients, solver_active_seconds: 25, fixture: "isolated accepted RANS cohort scheduling",
+        converged: true, stalled: false, unsteady: false, first_order_fallback: false,
+        failure_disposition: "none", error: null, engine: fixture.composed.request.expected_engine,
+      },
+    }).where(eq(resultAttempts.id, evidenceId));
+    const [stored] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, evidenceId));
+    expect(stored).toMatchObject({ ...coefficients, status: "done", source: "solved", converged: true, stalled: false, regime: "rans" });
+    expect(stored.evidencePayload).toMatchObject({ ...coefficients, failure_disposition: "none", error: null, converged: true, stalled: false });
+    await db.execute(sql`INSERT INTO result_classifications(result_attempt_id, airfoil_id, simulation_preset_revision_id, aoa_deg, classifier_version, state)
+      SELECT id, airfoil_id, simulation_preset_revision_id, aoa_deg, 'isolated-cohort-scheduling', 'accepted'::result_classification_state
+      FROM result_attempts WHERE id = ${evidenceId}`);
+  }
+  await db.update(results).set({ status: accepted ? "done" : "failed" }).where(eq(results.simJobId, fixture.composed.jobId));
+  const settledProof = accepted ? await registerSchemeArchive(evidenceId, "settlement") : null;
+  await fixture.record([evidenceId]);
+  await db.execute(sql`UPDATE progressive_polar_fit_work fit SET state = 'gap', error = 'isolated scheduling fixture has no fitted model'
+    FROM neuralfoil_predictions prediction WHERE fit.prediction_id = prediction.id AND prediction.target_id = ${lease.targetId}`);
+  await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: fixture.composed.jobId, proof: executionStopProof(fixture.engineJobId) });
+  await db.update(simJobs).set({ status: "done", ingestedAt: new Date() }).where(eq(simJobs.id, fixture.composed.jobId));
+  const settlement = await settleProgressiveCfdExecution(db, fixture.composed.jobId);
+  // Exercise completed FAST units whose original archive is no longer
+  // current. Credit must stay at zero until its replacement is registered.
+  if (settledProof && lease.stage === 2)
+    await db.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=now()
+      WHERE id=${settledProof.archive.archiveId}::uuid AND state='current'`);
+  return { ...fixture, evidenceId, settlement };
+}
+
+async function proveFastPairBeforePrecise(campaignId: string): Promise<void> {
+  const claimed = [];
+  for (let position = 0; position < 2; position++) {
+    const fast = (await claimCfd())!;
+    expect(fast).toMatchObject({ stage: 2, campaignId });
+    const finished = await finishCohort(fast, true);
+    expect(finished.settlement).toMatchObject({ complete: 1 });
+    await registerSchemeArchive(finished.evidenceId, "historical-fast");
+    claimed.push(fast.alpha);
+  }
+  expect(claimed.sort()).toEqual([0, 2]);
+}
+
 async function fitFixture(
   stage: 2 | 3 = 2,
   extraCondition = false,
   angles = [-2, 0, 2],
   maximumUnits?: number,
+  proveFastPair = false,
 ) {
   const fixture = await cfdEvidenceFixture(
     32.173 + (sequence + 1) / 100,
@@ -2180,7 +2296,7 @@ async function fitFixture(
     false,
     undefined,
     {},
-    maximumUnits,
+    maximumUnits, false, false, 1, { proveFastPair },
   );
   const [prediction] = await db.execute(sql`
     SELECT id FROM neuralfoil_predictions WHERE target_id = ${fixture.leases[0].targetId}
@@ -2195,11 +2311,11 @@ async function fitFixture(
   return { ...fixture, predictionId: String(prediction.id), acquire };
 }
 
-async function ambiguousRansFitFixture(stage: 2 | 3 = 3) {
+async function ambiguousRansFitFixture(stage: 2 | 3 = 3, proveFastPair = false) {
   // The real fitting gateway requires a curve prior with at least two
   // increasing angles. Keep that actual campaign/prediction scope, while
   // bounding the solver execution to the one incident angle under test.
-  const fixture = await fitFixture(stage, false, [0, 2], 1);
+  const fixture = await fitFixture(stage, false, [0, 2], 1, proveFastPair);
   expect(fixture.leases).toHaveLength(1);
   expect(fixture.leases[0]).toMatchObject({ stage, alpha: 0 });
   expect(fixture.composed.request.aoa?.angles).toEqual([0]);
@@ -11511,7 +11627,10 @@ describe("progressive execution stop and settlement", () => {
       }];
       await expect(storeProgressivePolarFit(db, lease, forgedHistory, response)).rejects.toThrow("eligibility");
     }
-    await storeProgressivePolarFit(db, lease, request, response);
+    const safeId = await storeProgressivePolarFit(db, lease, request, response);
+    const replay = await readHistoricalProgressiveFit(db, safeId);
+    expect(replay.request.observations).toEqual(request.observations);
+    expect(replay.response.estimate.contributors).toEqual([]);
 
     if (history) {
       // Reconstruct an immutable model made before this guard. Settlement must
@@ -11529,12 +11648,24 @@ describe("progressive execution stop and settlement", () => {
         VALUES(${id},${lease.source.evidence[0].attemptToken}::uuid,${evidence}::uuid)`);
       await db.execute(sql`UPDATE progressive_polar_fit_work SET state='ready',model_id=${id}
         WHERE prediction_id=${lease.predictionId}`);
+      // A stale model kept this declared first-order attempt as a contributor.
+      await expect(readHistoricalProgressiveFit(db, id)).rejects.toThrow("momentum scheme");
     }
     const continuation = structuredClone(lease);
     (continuation.source.evidence[0].payload.evidence_artifacts as typeof payload.evidence_artifacts).push({
       kind: "force_coefficients", path: "a1/evidence/openfoam/postProcessing/forceCoeffs1/800/coefficient.dat",
     });
-    const continued = buildProgressiveFitRequest(continuation);
+    // A clear new force segment alone cannot repair a first-order solve.
+    const rejected = buildProgressiveFitRequest(continuation);
+    expect(rejected.histories).toEqual([]);
+    expect(rejected.observations[0]).toMatchObject({
+      eligible: false, exclusion_reason: "rans-declared-first-order-fallback",
+    });
+    // Independent requested-order control for the original segment assertion.
+    const control = structuredClone(continuation);
+    delete control.source.evidence[0].steadySchemeExclusion;
+    control.source.evidence[0].payload.first_order_fallback = false;
+    const continued = buildProgressiveFitRequest(control);
     expect(history ? continued.histories[0].observation.eligible : continued.observations[0].eligible).toBe(true);
 
     await acknowledgeProgressiveCfdExecutionStop(db, {
@@ -11548,6 +11679,47 @@ describe("progressive execution stop and settlement", () => {
     expect(await db.execute(sql`SELECT state,error FROM progressive_cfd_units WHERE id=${fixture.leases[0].id}::uuid`))
       .toEqual([{ state: "gap", error: "ambiguous-rans-force-generation" }]);
     expect(await immutable()).toEqual(before);
+  }, 120_000);
+
+  it.each([2, 3] as const)("withholds hidden first-order RANS from settlement and fitted history at stage %s", async stage => {
+    const fixture = await ambiguousRansFitFixture(stage);
+    const id = await fixture.save(45);
+    const payload = {
+      solver_active_seconds: 45, fidelity: "rans", first_order_fallback: false, unsteady: false,
+      converged: true, cl: 0.7, cd: 0.025, cm: -0.03,
+    };
+    await db.update(resultAttempts).set({
+      status: "done", source: "solved", regime: "rans", validForPolar: true, converged: true,
+      cl: payload.cl, cd: payload.cd, cm: payload.cm, evidencePayload: payload,
+    }).where(eq(resultAttempts.id, id));
+    await registerSchemeArchive(id, "hidden", true);
+    await db.execute(sql`INSERT INTO result_classifications(result_attempt_id,airfoil_id,
+        simulation_preset_revision_id,aoa_deg,classifier_version,state,reasons)
+      SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'before-scheme-review','accepted','{}'
+      FROM result_attempts WHERE id=${id}::uuid`);
+    await fixture.record([id]);
+    const lease = (await fixture.acquire())!;
+    const reason = "rans-momentum-scheme-mismatch";
+    expect(lease.source.evidence).toMatchObject([{ resultAttemptId: id, steadySchemeExclusion: reason }]);
+    const request = buildProgressiveFitRequest(lease);
+    expect(request.observations).toMatchObject([{ attempt_id: id, eligible: false, exclusion_reason: reason }]);
+    expect(request.histories).toEqual([]);
+    const response = await fitUsingPython(request);
+    expect(response.estimate.contributors).toEqual([]);
+    await expect(storeProgressivePolarFit(db, lease, fittingRequest(lease), response)).rejects.toThrow(reason);
+    const stored = await storeProgressivePolarFit(db, lease, request, response);
+    expect(await storeProgressivePolarFit(db, lease, request, response)).toBe(stored);
+    expect((await readHistoricalProgressiveFit(db, stored)).request).toEqual(request);
+    await acknowledgeProgressiveCfdExecutionStop(db, {
+      simJobId: fixture.composed.jobId, proof: executionStopProof(fixture.engineJobId),
+    });
+    await db.update(simJobs).set({ status: "done", ingestedAt: new Date() })
+      .where(eq(simJobs.id, fixture.composed.jobId));
+    expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId))
+      .toMatchObject({ complete: 0, gaps: 1, retry: 0, waiting: 0 });
+    expect(await db.execute(sql`SELECT raw.evidence_payload, raw.first_order_fallback, c.state
+      FROM result_attempts raw JOIN result_classifications c ON c.result_attempt_id=raw.id
+      WHERE raw.id=${id}::uuid`)).toEqual([{ evidence_payload: payload, first_order_fallback: false, state: "accepted" }]);
   }, 120_000);
 
   it("settles an informative fast anchor without promoting it to accepted CFD", async () => {
@@ -11565,6 +11737,7 @@ describe("progressive execution stop and settlement", () => {
         },
       })
       .where(eq(resultAttempts.id, evidence));
+    await registerSchemeArchive(evidence, "informative");
     await fixture.record([evidence]);
     await acknowledgeProgressiveCfdExecutionStop(db, {
       simJobId: fixture.composed.jobId,
@@ -15367,6 +15540,7 @@ describe("persistent progressive polar cache", () => {
       steady_history:{iterations:[100,101,102,103,104],cl:[0.2,0.21,0.22,0.21,0.2],
         cd:[0.02,0.021,0.02,0.021,0.02],cm:[-0.03,-0.031,-0.03,-0.031,-0.03],window:{start_iter:100,end_iter:104}},
     });
+    await registerSchemeArchive(evidence, "fit");
     await refined.record([evidence]);
     await db.execute(sql`UPDATE progressive_polar_fit_work SET updated_at=clock_timestamp()-interval '1 day'
       WHERE prediction_id=${preliminary.predictionId}`);
@@ -15448,6 +15622,7 @@ describe("persistent progressive polar cache", () => {
             },
           })
           .where(eq(resultAttempts.id, evidence));
+        await registerSchemeArchive(evidence, "fit");
         await fixture.record([evidence]);
         const lease = (await fixture.acquire())!;
         const request = buildProgressiveFitRequest(lease);
@@ -15609,6 +15784,7 @@ describe("persistent progressive polar cache", () => {
           },
         })
         .where(eq(resultAttempts.id, evidence));
+      await registerSchemeArchive(evidence, "fit");
       await fixture.record([evidence]);
       await db
         .update(sweeperState)
@@ -15835,6 +16011,7 @@ describe("persistent progressive polar cache", () => {
         })
         .where(eq(resultAttempts.id, evidence));
     }
+    await registerSchemeArchive(ids[0], "fit");
     await fixture.record(ids);
     const lease = (await fixture.acquire())!;
     const request = buildProgressiveFitRequest(lease);
@@ -16013,6 +16190,7 @@ describe("persistent progressive polar cache", () => {
         },
       })
       .where(eq(resultAttempts.id, evidence));
+    await registerSchemeArchive(evidence, "fit");
     await fixture.record([evidence]);
     const lease = (await fixture.acquire())!;
     const request = buildProgressiveFitRequest(lease);
@@ -16091,6 +16269,7 @@ describe("persistent progressive polar cache", () => {
   it("invalidates changed classification meaning, not refresh timestamps", async () => {
     const fixture = await fitFixture();
     const evidence = await fixture.save(60);
+    await registerSchemeArchive(evidence, "fit");
     await fixture.record([evidence]);
     const oldLease = (await fixture.acquire())!;
     const [classification] = await db.execute(sql`
@@ -16159,6 +16338,7 @@ describe("persistent progressive polar cache", () => {
         },
       })
       .where(eq(resultAttempts.id, evidence));
+    await registerSchemeArchive(evidence, "fit");
     await fixture.record([evidence]);
     const lease = (await fixture.acquire())!;
     const request = fittingRequest(lease);
@@ -16231,7 +16411,7 @@ describe("persistent progressive polar cache", () => {
       storeProgressivePolarFit(db, oldLease, oldRequest, oldResponse),
     ).rejects.toThrow("Obsolete or expired");
     const lease = (await fixture.acquire())!;
-    const request = fittingRequest(lease);
+    const request = buildProgressiveFitRequest(lease);
     expect(request.observations[0].coefficients).toBeNull();
     const response = await fitUsingPython(request);
     const oldModel = await storeProgressivePolarFit(db, lease, request, response);
@@ -16262,6 +16442,7 @@ describe("persistent progressive polar cache", () => {
     expect(replay.recipes.fast.publication).toBeUndefined();
     const second = fixture.leases[1];
     const added = await fixture.save(40, "rans", second.alpha);
+    await registerSchemeArchive(added, "fit");
     const coefficients = { cl: 0.7, cd: 0.025, cm: -0.035 };
     await db.update(resultAttempts).set({
       ...coefficients, status: "done", source: "solved", methodKey: "openfoam.rans", validForPolar: true,
@@ -16343,7 +16524,7 @@ describe("persistent progressive polar cache", () => {
     const evidence = await fixture.save(20);
     await fixture.record([evidence]);
     const lease = (await fixture.acquire())!;
-    const request = fittingRequest(lease);
+    const request = buildProgressiveFitRequest(lease);
     await storeProgressivePolarFit(
       db,
       lease,
@@ -16408,6 +16589,7 @@ describe("persistent progressive polar cache", () => {
         },
       })
       .where(eq(resultAttempts.id, evidence));
+    await registerSchemeArchive(evidence, "fit");
     await fixture.record([evidence]);
     const original = (await fixture.acquire())!;
     const request = buildProgressiveFitRequest(original);
@@ -16540,7 +16722,7 @@ describe("persistent progressive polar cache", () => {
 
   it.each([false, true])("fits exact stored unsteady samples without duplicating raw histories in the model cache (lineage guard %s)", async (lineageGuard) => {
     const fixture = await fitFixture();
-    const evidence = await fixture.save(60);
+    const evidence = await fixture.save(60, "urans");
     const coordinate = Array.from({ length: 161 }, (_, index) => index / 20);
     const forceHistory = {
       t: coordinate,
@@ -20765,42 +20947,7 @@ describe("subsonic through precise priority", () => {
       WHERE generation.campaign_id = ${campaignId} ORDER BY generation.id, scope.target_id`);
   }
 
-  async function finish(lease: ProgressiveCfdLease, accepted = false, infrastructure = false) {
-    const fixture = await cfdEvidenceFixture(undefined, 2, [], [0], false, { campaignId: lease.campaignId, leases: [lease] });
-    const evidenceId = await fixture.save(25, "rans", lease.alpha, {
-      fixture: "isolated cohort scheduling acceptance",
-      failure_disposition: infrastructure ? "infrastructure" : "hard_solver",
-    });
-    if (accepted) {
-      const coefficients = { cl: lease.alpha * 0.1 + 0.2, cd: 0.02, cm: -0.03 };
-      await db.update(resultAttempts).set({
-        ...coefficients,
-        clCd: coefficients.cl / coefficients.cd,
-        status: "done", source: "solved", regime: "rans", methodKey: "openfoam.rans", validForPolar: true,
-        converged: true, stalled: false, unsteady: false, firstOrderFallback: false, error: null, solvedAt: new Date(),
-        solverImplementationId: fixture.execution.revision.solverImplementationId,
-        evidencePayload: {
-          ...coefficients, solver_active_seconds: 25, fixture: "isolated accepted RANS cohort scheduling",
-          converged: true, stalled: false, unsteady: false, first_order_fallback: false,
-          failure_disposition: "none", error: null, engine: fixture.composed.request.expected_engine,
-        },
-      }).where(eq(resultAttempts.id, evidenceId));
-      const [stored] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, evidenceId));
-      expect(stored).toMatchObject({ ...coefficients, status: "done", source: "solved", converged: true, stalled: false, regime: "rans" });
-      expect(stored.evidencePayload).toMatchObject({ ...coefficients, failure_disposition: "none", error: null, converged: true, stalled: false });
-      await db.execute(sql`INSERT INTO result_classifications(result_attempt_id, airfoil_id, simulation_preset_revision_id, aoa_deg, classifier_version, state)
-        SELECT id, airfoil_id, simulation_preset_revision_id, aoa_deg, 'isolated-cohort-scheduling', 'accepted'::result_classification_state
-        FROM result_attempts WHERE id = ${evidenceId}`);
-    }
-    await db.update(results).set({ status: accepted ? "done" : "failed" }).where(eq(results.simJobId, fixture.composed.jobId));
-    await fixture.record([evidenceId]);
-    await db.execute(sql`UPDATE progressive_polar_fit_work fit SET state = 'gap', error = 'isolated scheduling fixture has no fitted model'
-      FROM neuralfoil_predictions prediction WHERE fit.prediction_id = prediction.id AND prediction.target_id = ${lease.targetId}`);
-    await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: fixture.composed.jobId, proof: executionStopProof(fixture.engineJobId) });
-    await db.update(simJobs).set({ status: "done", ingestedAt: new Date() }).where(eq(simJobs.id, fixture.composed.jobId));
-    const settlement = await settleProgressiveCfdExecution(db, fixture.composed.jobId);
-    return { ...fixture, evidenceId, settlement };
-  }
+  const finish = finishCohort;
 
   async function precise(fixture: Awaited<ReturnType<typeof scope>>) {
     await adoptProgressiveSubsonicPriority(db, fixture.campaignId);
@@ -20816,27 +20963,7 @@ describe("subsonic through precise priority", () => {
   }
 
   async function registerFastArchive(attemptId: string) {
-    const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, attemptId));
-    const digest = analysisContentHash({ attemptId, kind: "fast-pass-closure" });
-    const identity = {
-      bucket: "isolated-pass-closure", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
-      storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
-      crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
-    };
-    const owner = {
-      resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
-      engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
-      solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg,
-    };
-    const [bundle] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "engine_bundle",
-      storageKey: identity.objectKey, mimeType: "application/zstd", sha256: digest, byteSize: identity.storedByteSize }).returning();
-    const [manifest] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "manifest",
-      storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json", sha256: identity.manifestSha256,
-      byteSize: identity.manifestByteSize }).returning();
-    await registerVerifiedBrokeredEvidenceArchive(db, { resultId: raw.resultId!, resultAttemptId: raw.id,
-      sourceArtifactId: bundle.id, manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
-      memberSet: progressiveArchiveMembers });
+    return (await registerSchemeArchive(attemptId, "pass-closure")).archive;
   }
 
   async function policyScope(campaignId: string) {
@@ -20887,7 +21014,7 @@ describe("subsonic through precise priority", () => {
           expect(await claimCfd()).toBeNull();
         }
 
-        await registerFastArchive(evidenceId);
+        if (lease.stage === 2) await registerFastArchive(evidenceId);
         expect(await db.execute(credit)).toEqual([{ credited: lease.stage === 2 }]);
         if (lease.stage === 2) {
           expect(await db.execute(sql`SELECT dirty,cardinality(ready_ids) AS ready FROM progressive_fast_pass_targets
@@ -21148,36 +21275,7 @@ describe("subsonic through precise priority", () => {
   });
 
   describe("steady FAST pass planner", () => {
-    // The legacy settlement fixture above has no archive. Keep that negative
-    // case intact and register the exact attempt only where FAST credit is due.
-    async function archiveFastPoint(evidenceId: string) {
-      const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, evidenceId));
-      const digest = analysisContentHash({ attempt: raw.id, kind: "planner-fast-point" });
-      const identity = {
-        bucket: "isolated-fast-planner", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
-        storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
-        crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
-        manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
-      };
-      const owner = {
-        resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
-        engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
-        solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg,
-      };
-      const [bundle] = await db.insert(solverEvidenceArtifacts).values({
-        ...owner, kind: "engine_bundle", storageKey: identity.objectKey, mimeType: "application/zstd",
-        sha256: digest, byteSize: identity.storedByteSize,
-      }).returning();
-      const [manifest] = await db.insert(solverEvidenceArtifacts).values({
-        ...owner, kind: "manifest", storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json",
-        sha256: identity.manifestSha256, byteSize: identity.manifestByteSize,
-      }).returning();
-      return registerVerifiedBrokeredEvidenceArchive(db, {
-        resultId: owner.resultId, resultAttemptId: raw.id, sourceArtifactId: bundle.id, manifestArtifactId: manifest.id,
-        evidenceBase: "isolated-case", identity, memberSet: progressiveArchiveMembers,
-      });
-    }
-
+    const archiveFastPoint = registerFastArchive;
     async function adoptPasses(fixture: Awaited<ReturnType<typeof scope>>) {
       const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
       await db.execute(sql`INSERT INTO campaign_fast_pass_policies(campaign_id, policy, activated_at)
@@ -23441,23 +23539,7 @@ describe("subsonic through precise priority", () => {
     const finished = await finish(fast, true);
     expect(finished.settlement).toMatchObject({ complete: 1 });
     await check(db, fast.id, false); // accepted, but no current archive
-    const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, finished.evidenceId));
-    const digest = analysisContentHash({ attempt: raw.id, kind: "fast-rans-credit" });
-    const identity = { bucket: "isolated-fast-rans", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
-      storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 1500,
-      crc32c: "ImIEBA==", manifestSha256: progressiveArchiveManifestSha256,
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date() };
-    const owner = { resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
-      engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
-      solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId, aoaDeg: raw.aoaDeg };
-    const [bundle] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "engine_bundle",
-      storageKey: identity.objectKey, mimeType: "application/zstd", sha256: digest, byteSize: 500 }).returning();
-    const [manifest] = await db.insert(solverEvidenceArtifacts).values({ ...owner, kind: "manifest",
-      storageKey: `${identity.objectKey}.manifest`, mimeType: "application/json", sha256: identity.manifestSha256,
-      byteSize: identity.manifestByteSize }).returning();
-    const archive = await registerVerifiedBrokeredEvidenceArchive(db, { resultId: raw.resultId!, resultAttemptId: raw.id,
-      sourceArtifactId: bundle.id, manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
-      memberSet: progressiveArchiveMembers });
+    const { raw, manifest, archive } = await registerSchemeArchive(finished.evidenceId, "credit");
     // The accepted attempt is independently classified. A display pointer is not its owner.
     await check(db, fast.id, true);
     const invalidate = sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=now()
@@ -23470,6 +23552,8 @@ describe("subsonic through precise priority", () => {
     await rejected(fast.id, invalidate);
     await rejected(fast.id, sql`DELETE FROM solver_evidence_artifact_members WHERE archive_id=${archive.archiveId}::uuid
       AND artifact_id=${manifest.id}::uuid`);
+    await rejected(fast.id, sql`DELETE FROM solver_evidence_artifact_members WHERE archive_id=${archive.archiveId}::uuid
+      AND member_path='openfoam/system/fvSchemes'`);
     await rejected(fast.id, sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${raw.simJobId}::uuid`);
     await rejected(fast.id, sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${raw.simJobId}::uuid`);
     await rejected(fast.id, sql`UPDATE sim_jobs SET request_payload=jsonb_set(request_payload,'{progressive,units,0,token}',
@@ -23526,7 +23610,7 @@ describe("subsonic through precise priority", () => {
       const result = progressiveRemoteEvidenceResult(envelope);
       const point = result.polars[0].attempts![0];
       Object.assign(point, raw.evidencePayload);
-      delete point.case_slug;
+      point.case_slug = raw.engineCaseSlug!;
       const report: ProgressiveRemoteReport = { version: 1, solverId, promiseId, executionId: job.id, sequence: 1,
         assignmentSignature: envelope.contentSignature, result, stopProof: null,
         status: { job_id: job.id, state: "running", total_cases: 1, completed_cases: 1 } };
@@ -23662,15 +23746,17 @@ describe("subsonic through precise priority", () => {
     // Both changes must wake a previously refreshed page, including reuse.
     await expect(db.execute(sql`UPDATE solver_evidence_artifact_members SET member_path='other.json'
       WHERE archive_id=${archive.archiveId} AND artifact_id=${manifest.id}`)).rejects.toThrow(/member mappings are immutable/);
-    await completionRollback(async connection => {
-      await connection.execute(sql`DELETE FROM solver_evidence_artifact_members
-        WHERE archive_id=${archive.archiveId} AND artifact_id=${manifest.id}`);
+    for (const path of ["evidence_manifest.json", "openfoam/system/fvSchemes"]) await completionRollback(async connection => {
+      const [removed] = await connection.execute(sql`DELETE FROM solver_evidence_artifact_members
+        WHERE archive_id=${archive.archiveId} AND member_path=${path} RETURNING artifact_id`);
+      expect(removed).toBeDefined();
+      if (path === "evidence_manifest.json") expect(removed.artifact_id).toBe(manifest.id);
       expect(await connection.execute(invalidated)).toEqual(low);
       await check(connection, successorId, false);
       await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=false,checked_at=clock_timestamp()
         WHERE ${campaignRows} AND NOT high`);
       await connection.execute(sql`INSERT INTO solver_evidence_artifact_members(archive_id,artifact_id,member_path)
-        VALUES (${archive.archiveId},${manifest.id},'evidence_manifest.json')`);
+        VALUES (${archive.archiveId},${removed.artifact_id},${path})`);
       expect(await connection.execute(invalidated)).toEqual(low);
       await check(connection, successorId, true);
     });
@@ -25457,8 +25543,8 @@ describe("exact ambiguous RANS maintenance", () => {
   type RansInputVersion = "pre-5b0fb88d" | "current";
 
   async function legacySource(state: LegacyState = "accepted", historyModel = false, attempts: 1 | 2 = 1,
-    includeOriginalManifest = false) {
-    let fixture = await ambiguousRansFitFixture();
+    includeOriginalManifest = false, momentum?: "hidden" | "declared") {
+    let fixture = await ambiguousRansFitFixture(3, momentum === "hidden");
     if (attempts === 2) {
       // Establish the earlier charged failure and its replacement through the
       // existing settlement/requeue/claim/composition paths, keeping their
@@ -25488,13 +25574,16 @@ describe("exact ambiguous RANS maintenance", () => {
     const payload = { aoa_deg: 0, solver_active_seconds: 60, fidelity: "rans", unsteady: false,
       converged: true, cl: 0.7, cd: 0.025, cm: -0.03, iterations: 200,
       rans_hold_certificate: { end_iteration: 1000 }, steady_history: history,
-      evidence_artifacts: [...["coefficient.dat", "coefficient_0.dat"].map(name => ({ kind: "force_coefficients",
+      ...(momentum ? { first_order_fallback: momentum === "declared" } : {}),
+      evidence_artifacts: [...(momentum ? ["coefficient.dat"] : ["coefficient.dat", "coefficient_0.dat"]).map(name => ({ kind: "force_coefficients",
         path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}` })),
         ...(includeOriginalManifest ? [{ kind: "manifest", path: "a1/evidence_manifest.json",
           sha256: progressiveArchiveManifestSha256, byte_size: progressiveArchiveManifestBytes.byteLength }] : [])] };
     await db.update(resultAttempts).set({ status: "done", source: "solved", validForPolar: true,
       converged: true, unsteady: false, error: null, cl: 0.7, cd: 0.025, cm: -0.03, iterations: 200,
+      ...(momentum ? { firstOrderFallback: momentum === "declared" } : {}),
       evidencePayload: payload }).where(eq(resultAttempts.id, id));
+    if (momentum) await registerSchemeArchive(id, "historical-order", true);
     if (state !== "unclassified") await db.execute(sql`INSERT INTO result_classifications
       (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
       SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'rans','historical-before-force-guard',
@@ -25533,8 +25622,10 @@ describe("exact ambiguous RANS maintenance", () => {
       VALUES(${modelId},${lease.predictionId},${lease.source.signature},${JSON.stringify(manifest)}::jsonb,${JSON.stringify(response)}::jsonb)`);
     await db.execute(sql`INSERT INTO progressive_polar_geometry_verifications(model_id,policy_version,source_geometry_compatible)
       VALUES(${modelId},1,true)`);
-    await db.execute(sql`INSERT INTO progressive_polar_model_evidence(model_id,attempt_token,result_attempt_id)
-      VALUES(${modelId},${fixture.leases[0].token}::uuid,${id}::uuid)`);
+    for (const membership of lease.source.evidence) {
+      await db.execute(sql`INSERT INTO progressive_polar_model_evidence(model_id,attempt_token,result_attempt_id)
+        VALUES(${modelId},${membership.attemptToken}::uuid,${membership.resultAttemptId}::uuid)`);
+    }
     await db.execute(sql`UPDATE progressive_polar_fit_work SET state=${state === "needs_urans" ? "pending" : "ready"},
       model_id=${state === "needs_urans" ? null : modelId},policy_refresh_model_id=${state === "needs_urans" ? modelId : null},
       policy_refresh_policy_id=${state === "needs_urans" ? "historical-refresh" : null},lease_token=NULL,lease_owner=NULL,lease_until=NULL
@@ -25549,8 +25640,16 @@ describe("exact ambiguous RANS maintenance", () => {
       WHERE token=${fixture.leases[0].token}::uuid`);
     await db.execute(sql`UPDATE progressive_cfd_units SET state=${state === "needs_urans" ? "gap" : "complete"},error=NULL,
       lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${fixture.leases[0].id}::uuid`);
-    await db.execute(sql`UPDATE progressive_work SET state='complete',completed_at=clock_timestamp()
-      WHERE id=${fixture.leases[0].workId}::uuid`);
+    if (momentum === "hidden") {
+      // The unattempted sibling keeps the precise generation active. A
+      // terminal all-gap generation is correctly ineligible for assessment.
+      expect(await db.execute(sql`SELECT u.aoa_deg FROM progressive_cfd_units u
+        JOIN progressive_work w ON w.id=u.work_id WHERE u.work_id=${fixture.leases[0].workId}::uuid
+          AND w.state='pending' AND u.state='pending' AND u.attempts=0`)).toEqual([{ aoa_deg: 2 }]);
+    } else {
+      await db.execute(sql`UPDATE progressive_work SET state='complete',completed_at=clock_timestamp()
+        WHERE id=${fixture.leases[0].workId}::uuid`);
+    }
     const selection = { scope: "hub" as const, attempts: [{ resultAttemptId: id, resultId: raw.resultId!,
       simJobId: fixture.composed.jobId, evidenceSignature: analysisContentHash(payload) }] };
     return { fixture, id, resultId: raw.resultId!, payload, history, modelId, selection };
@@ -27164,6 +27263,103 @@ describe("exact ambiguous RANS maintenance", () => {
     expect(await retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: preview.manifest,
       engineVerification: source.verification() })).toMatchObject({ applied: true, unchanged: false });
   }, 120_000);
+
+  it.each(["hidden", "declared"] as const)(
+    "withdraws reviewed steady momentum mismatches, preserves custody and refits without retry (%s)", async disclosure => {
+      const { withdrawSteadyMomentum: withdraw, recoverAmbiguousRansForceGenerations: legacy } =
+        await import("../src/recover-ambiguous-rans-force-generations");
+      const { prepareSteadyMomentumReopen: prepare } = await import("../src/progressive-ambiguous-rans-retry");
+      const source = await legacySource("accepted", false, 1, false, disclosure);
+      const { id, fixture, resultId } = source;
+      const projection = await attachCurrentInterpretationProjection(id);
+      const history = await projection.history();
+      const original = fixture.leases[0];
+      const [pin] = await db.execute<MaintenanceRow>(sql`SELECT ar.id,ar.blob_id,m.artifact_id,d.sha256,
+          c.current_plan_revision_id AS plan
+        FROM solver_evidence_archives ar JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id
+        JOIN solver_evidence_artifacts d ON d.id=m.artifact_id JOIN sim_campaigns c ON c.id=${original.campaignId}::uuid
+        WHERE ar.result_attempt_id=${id}::uuid AND ar.state='current' AND m.member_path='openfoam/system/fvSchemes'`);
+      const entry = { ...source.selection.attempts[0], unitId: original.id, archiveId: String(pin.id),
+        blobId: String(pin.blob_id), dictionaryId: String(pin.artifact_id), dictionarySha256: String(pin.sha256) };
+      const scope = { campaignId: original.campaignId, epochId: original.epochId, generationId: original.generationId,
+        planRevisionId: String(pin.plan) };
+      const selection = { ...scope, attempts: [entry] };
+      const immutable = () => db.execute(sql`SELECT to_jsonb(raw) AS original,to_jsonb(a) AS attempt,to_jsonb(e) AS receipt,
+          to_jsonb(ar) AS archive,to_jsonb(m) AS membership,to_jsonb(d) AS dictionary
+        FROM result_attempts raw JOIN progressive_cfd_evidence e ON e.result_attempt_id=raw.id
+        JOIN progressive_cfd_attempts a ON a.token=e.attempt_token JOIN solver_evidence_archives ar ON ar.result_attempt_id=raw.id
+        JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id JOIN solver_evidence_artifacts d ON d.id=m.artifact_id
+        WHERE raw.id=${id}::uuid ORDER BY m.member_path`);
+      const before = await immutable();
+      expect(before).toHaveLength(2);
+      await expect(readHistoricalProgressiveFit(db, source.modelId)).rejects.toThrow("excluded momentum scheme");
+      await expect(legacy(db, source.selection)).rejects.toThrow("no machine-proven ambiguity");
+      await expect(withdraw(db, { ...selection, attempts: Array(17).fill(entry) })).rejects.toThrow("1–16");
+      await expect(withdraw(db, { ...selection, attempts: [entry, entry] })).rejects.toThrow("one exact attempt");
+      for (const changed of [{ dictionaryId: randomUUID() }, { dictionarySha256: "f".repeat(64) },
+        { archiveId: randomUUID() }, { blobId: randomUUID() }, { unitId: randomUUID() }]) {
+        await expect(withdraw(db, { ...selection, attempts: [{ ...entry, ...changed }] })).rejects.toThrow();
+      }
+      const reason = disclosure === "hidden" ? "rans-momentum-scheme-mismatch" : "rans-declared-first-order-fallback";
+      const { manifest, applied } = await withdraw(db, selection);
+      expect(applied).toBe(false);
+      expect(manifest.plan).toMatchObject([{ resultAttemptId: id, gapUnitId: original.id,
+        classificationBefore: "accepted", clearCurrentPointer: true, rejectAttempt: true,
+        scheme: { requested: "linearUpwind", effective: "upwind", declared: disclosure === "declared", reason } }]);
+      const changed = structuredClone(manifest);
+      changed.plan[0].scheme!.reason = "another reason";
+      await expect(withdraw(db, selection, { apply: true, manifest: changed })).rejects.toThrow("manifest changed");
+      expect(await withdraw(db, selection, { apply: true, manifest })).toMatchObject({ applied: true, unchanged: false });
+      const state = () => db.execute(sql`SELECT cell.current_result_attempt_id,cell.current_canonical_selection_id,
+          unit.state,unit.attempts,unit.active_seconds,quality.reasons,quality.state AS quality,
+          EXISTS (SELECT FROM progressive_ambiguous_rans_retry_authorizations auth WHERE auth.unit_id=unit.id) AS granted
+        FROM results cell JOIN result_classifications quality ON quality.result_attempt_id=${id}::uuid
+        JOIN progressive_cfd_units unit ON unit.id=${original.id}::uuid WHERE cell.id=${resultId}::uuid`);
+      const after = await state();
+      expect(after).toEqual([{ current_result_attempt_id: null, current_canonical_selection_id: null, state: "gap",
+        attempts: 1, active_seconds: 60, reasons: [reason], quality: "rejected", granted: false }]);
+      expect(await projection.history()).toEqual(history);
+      const correctedEngines = [
+        { host: "hub-fixture", solverId: null, buildId: "march-hub", applicationSourceSha256: analysisContentHash("march hub") },
+        { host: "worker-fixture", solverId: randomUUID(), buildId: "march-worker", applicationSourceSha256: analysisContentHash("march worker") },
+      ];
+      const request = { ...scope, withdrawal: manifest, correctedEngines,
+        units: [{ unitId: original.id, attemptToken: original.token, resultAttemptId: id }] };
+      const verification = { kind: "operator-verified-corrected-rans-engines-v1" as const,
+        repair: "steady-march-restores-requested-order-v1" as const, operator: "fixture", evidenceRef: "fixture:workers",
+        checkedAt: new Date().toISOString(), evidenceSha256: analysisContentHash(correctedEngines), engines: correctedEngines };
+      await expect(retryWithdrawnAmbiguousRans(db, JSON.parse(JSON.stringify(request)))).rejects.toThrow("hub withdrawal");
+      await expect(prepare(db, request, { ...verification, checkedAt: "2000-01-01T00:00:00Z" })).rejects.toThrow("fresh separate");
+      await expect(prepare(db, request, verification)).rejects.toThrow("FAST passes");
+      const refit = (await fixture.acquire())!;
+      const revised = buildProgressiveFitRequest(refit);
+      expect(revised.observations.filter(row => row.attempt_id === id)).toMatchObject([
+        { attempt_id: id, eligible: false, exclusion_reason: reason }]);
+      expect(revised.histories).toEqual([]);
+      const response = await fitUsingPython(revised);
+      expect(response.estimate.contributors.some(row => row.attempt_id === id)).toBe(false);
+      const stored = await storeProgressivePolarFit(db, refit, revised, response);
+      expect(await withdraw(db, selection, { apply: true, manifest })).toMatchObject({ unchanged: true });
+      expect((await readHistoricalProgressiveFit(db, stored)).request).toEqual(revised);
+      if (disclosure === "hidden") {
+        const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
+        // Count actual stopped, accepted and archived FAST siblings through
+        // the planner. No synthetic projection or attempt budget reset.
+        const identity = { campaignId: original.campaignId, planRevisionId: scope.planRevisionId, epochId: scope.epochId };
+        const preview = await previewFastPassPolicy(db, identity);
+        await activateFastPassPolicy(db, identity, preview.reviewSha256);
+        await expect(prepare(db, request, verification)).rejects.toThrow("FAST passes");
+        await refreshFastPassTargets(db, scope.epochId);
+        await advanceProgressiveCfdStages(db);
+        await refreshFastPassTargets(db, scope.epochId);
+        await advanceProgressiveGenerationCohorts(db, scope.generationId);
+        const assessment = await prepare(db, request, verification);
+        expect(assessment).toMatchObject({ authorizesRetry: false, plan: [{ unitId: original.id,
+          attempts: 1, activeSeconds: 60, remainingActiveSeconds: PROGRESSIVE_COMPUTE_POLICY.preciseInitialActiveSeconds - 60 }] });
+      }
+      expect(await state()).toEqual(after);
+      expect(await immutable()).toEqual(before);
+    }, 120_000);
 
   it.each(["accepted", "needs_urans", "rejected", "unclassified", "superseded_by_urans"] as const)(
     "withdraws ambiguous RANS force generations from exact classifications and live fits (%s)", async state => {

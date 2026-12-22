@@ -43,6 +43,8 @@ it("reuses only a completed stage-2 source with a verified informative contribut
     "divergent",
     "startup-only",
     "incompatible",
+    "declared-fallback",
+    "unverified-order",
   ];
 
   await client.db.transaction(async (transaction) => {
@@ -126,6 +128,9 @@ it("reuses only a completed stage-2 source with a verified informative contribut
       SELECT result_id AS id, result_id, airfoil_id, ${executionRevisionId}::uuid AS simulation_preset_revision_id,
         0.0::double precision AS aoa_deg, job_id AS sim_job_id,
         ('engine-' || variant)::text AS engine_job_id, 'failed'::text AS status,
+        'rans'::text AS regime, false AS unsteady, variant='declared-fallback' AS first_order_fallback,
+        'openfoam.rans'::text AS method_key, 'case'::text AS engine_case_slug, NULL::uuid AS solver_runtime_build_id,
+        NULL::uuid AS solver_implementation_id,
         NULL::uuid AS evidence_archive_id, NULL::uuid AS evidence_storage_event_id,
         CASE
           WHEN variant = 'divergent' THEN jsonb_build_object('converged', false, 'error', 'FOAM FATAL ERROR: solver diverged')
@@ -152,8 +157,11 @@ it("reuses only a completed stage-2 source with a verified informative contribut
       id uuid, result_id uuid, verdict text, "revokedAt" timestamptz, "createdAt" timestamptz
     ) ON COMMIT DROP`);
     await transaction.execute(sql`CREATE TEMP TABLE sim_jobs ON COMMIT DROP AS
-      SELECT job_id AS id, ('engine-' || variant)::text AS engine_job_id,
+      SELECT job_id AS id, airfoil_id, ('engine-' || variant)::text AS engine_job_id,
         'done'::text AS status, clock_timestamp() AS "ingestedAt",
+        CASE WHEN variant='unverified-order' THEN
+          '{"engineRequest":{"solver":{"momentum_scheme":"linearUpwind","flow_solver_family":"rhoSimpleFoam"}}}'::jsonb
+          ELSE NULL END AS request_payload,
         NULL::timestamptz AS ingest_lease_expires_at FROM reuse_fixture`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_cfd_execution_stops ON COMMIT DROP AS
       SELECT job_id AS sim_job_id, ('engine-' || variant)::text AS engine_job_id,
@@ -167,7 +175,7 @@ it("reuses only a completed stage-2 source with a verified informative contribut
         CASE WHEN variant = 'unfitted' THEN 'pending' ELSE 'ready' END AS state
       FROM reuse_fixture`);
     await transaction.execute(sql`CREATE TEMP TABLE progressive_polar_models ON COMMIT DROP AS
-      SELECT model_id AS id, prediction_id,
+      SELECT model_id AS id, prediction_id, NULL::jsonb AS request,
         jsonb_build_object('estimate', jsonb_build_object('contributors',
           CASE WHEN variant IN ('no-contributor', 'divergent', 'startup-only', 'incompatible') THEN '[]'::jsonb
             ELSE jsonb_build_array(jsonb_build_object(

@@ -15,6 +15,7 @@ import { createClient, type DB } from "./client";
 import { acquireProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
+import { inspectArchivedMomentumMismatch, type ReviewedMomentumAttempt } from "./steady-scheme";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 
 const KIND = "withdraw-ambiguous-rans-force-generations-v1";
@@ -57,6 +58,7 @@ export interface AmbiguousRansForceGenerationPlan {
   resultAttemptId: string;
   resultId: string;
   simJobId: string;
+  scheme?: NonNullable<Awaited<ReturnType<typeof inspectArchivedMomentumMismatch>>>;
   classificationBefore: string | null;
   rejectAttempt: boolean;
   currentResultAttemptId: string | null;
@@ -100,6 +102,40 @@ export interface AmbiguousRansForceGenerationManifest {
   signature: string;
 }
 
+// The reviewed list is authoritative. Never discover candidates by result,
+// adjacent angle, solver generation or by the presence of a fallback flag.
+export type SchemeReview = {
+  campaignId: string;
+  epochId: string;
+  generationId: string;
+  planRevisionId: string;
+  attempts: ReviewedMomentumAttempt[];
+};
+export const SCHEME_WITHDRAWAL = "withdraw-verified-steady-momentum-mismatches-v1" as const;
+export type SchemeWithdrawalManifest = Omit<AmbiguousRansForceGenerationManifest, "kind" | "selection"> & {
+  kind: typeof SCHEME_WITHDRAWAL;
+  selection: SchemeReview;
+};
+export function checkedMomentumScope(input: SchemeReview) {
+  requireMatch(input && Object.keys(input).sort().join(",") === "attempts,campaignId,epochId,generationId,planRevisionId" &&
+    [input.campaignId, input.epochId, input.generationId, input.planRevisionId].every(value => typeof value === "string" && UUID.test(value))
+    && Array.isArray(input.attempts) && input.attempts.length > 0 && input.attempts.length <= 16,
+    "Provide 1–16 distinct exact attempts in one reviewed campaign, epoch, generation and plan");
+  for (const entry of input.attempts) {
+    requireMatch(entry && Object.keys(entry).sort().join(",") ===
+      "archiveId,blobId,dictionaryId,dictionarySha256,evidenceSignature,resultAttemptId,resultId,simJobId,unitId" &&
+      [entry.resultAttemptId, entry.resultId, entry.simJobId, entry.unitId, entry.archiveId, entry.blobId, entry.dictionaryId].every(
+        value => typeof value === "string" && UUID.test(value)) &&
+      [entry.dictionarySha256, entry.evidenceSignature].every(value => typeof value === "string" && SHA.test(value)),
+      "Every reviewed attempt requires exact producer, receipt, archive and physical dictionary identities");
+  }
+  for (const key of ["resultAttemptId", "resultId", "unitId"] as const) {
+    requireMatch(new Set(input.attempts.map(row => row[key])).size === input.attempts.length,
+      "Only one exact attempt per result and unit may be reviewed together");
+  }
+  return { ...input, attempts: input.attempts.map(row => ({ ...row })).sort((a, b) => a.resultAttemptId.localeCompare(b.resultAttemptId)) };
+}
+
 function select(input: AmbiguousRansForceGenerationSelection) {
   requireMatch(input && (Object.keys(input).sort().join(",") === "attempts,scope" ||
     Object.keys(input).sort().join(",") === "attempts,recovery,scope" &&
@@ -121,19 +157,19 @@ function select(input: AmbiguousRansForceGenerationSelection) {
     .sort((a, b) => a.resultAttemptId.localeCompare(b.resultAttemptId)) };
 }
 
-function needsRejection(classification: Row | null | undefined) {
-  return classification?.state !== "rejected" || !classification.reasons?.includes(REASON);
+function needsRejection(classification: Row | null | undefined, reason: string) {
+  return classification?.state !== "rejected" || !classification.reasons?.includes(reason);
 }
 
 /** Membership alone is not contribution: a corrected refit retains excluded
  * source membership for replay. Do not repeatedly invalidate that safe model. */
-function usesAmbiguousSource(model: Row, attemptId: string) {
+function usesWithdrawnSource(model: Row, attemptId: string, reason: string) {
   const observations = [
     ...(Array.isArray(model.request?.observations) ? model.request.observations : []),
     ...(Array.isArray(model.request?.histories) ? model.request.histories.map((h: Row) => h.observation) : []),
   ].filter((value): value is Row => Boolean(value && typeof value === "object" && value.attempt_id === attemptId));
   return model.response?.estimate?.contributors?.some((value: Row) => value.attempt_id === attemptId) === true ||
-    observations.length === 0 || observations.some(value => value.eligible !== false || value.exclusion_reason !== REASON);
+    observations.length === 0 || observations.some(value => value.eligible !== false || value.exclusion_reason !== reason);
 }
 
 /** Verify the historical engine-reported RANS input contract independently of
@@ -304,7 +340,7 @@ async function producer(db: DB, chosen: AmbiguousRansForceGenerationSelection, r
 }
 
 async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lock: boolean,
-  reviewed?: AmbiguousRansForceGenerationManifest, pendingCallbackRepairId?: string) {
+  reviewed?: AmbiguousRansForceGenerationManifest, pendingCallbackRepairId?: string, scheme?: SchemeReview) {
   const staleRecovery = chosen.recovery === "stale-selected-rans-v2";
   const plans: AmbiguousRansForceGenerationPlan[] = [];
   const pins: unknown[] = [];
@@ -349,8 +385,16 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       [undefined, null, "rans"].includes(raw.evidence_payload?.fidelity) && raw.evidence_payload?.unsteady !== true &&
       matchesOriginalAttemptDigest(raw, expected.evidenceSignature) && raw.compact_verified === true,
     `${expected.resultAttemptId}: exact steady RANS owner or original evidence changed`);
-    requireMatch(hasAmbiguousRansForceGeneration(raw.evidence_payload),
-      `${raw.id}: newest force segment is valid, resolved, or has no machine-proven ambiguity`);
+    const pin = scheme?.attempts.find(row => row.resultAttemptId === raw.id);
+    const order = pin ? await inspectArchivedMomentumMismatch(db, pin, lock) : null;
+    if (scheme) {
+      requireMatch(order && !hasAmbiguousRansForceGeneration(raw.evidence_payload),
+        `${raw.id}: exact requested-order mismatch is unproved or has independent force ambiguity`);
+    } else {
+      requireMatch(hasAmbiguousRansForceGeneration(raw.evidence_payload),
+        `${raw.id}: newest force segment is valid, resolved, or has no machine-proven ambiguity`);
+    }
+    const reason = order?.reason ?? REASON;
     raw.reviewed_job = expected.simJobId;
     const source = await producer(db, chosen, raw, lock);
     const classifications = await db.execute<Row>(sql`SELECT * FROM result_classifications
@@ -383,7 +427,19 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       receipt.attempt.execution_recipe_id === source.scope.recipeId &&
       source.scope.units.some(unit => unit.unitId === receipt.unit.id && unit.token === receipt.attempt.token)
       : !receipt, `${raw.id}: hub receipt or standalone mirror ownership is missing or inconsistent`);
-    const rejectAttempt = needsRejection(classification);
+    if (scheme) {
+      requireMatch(receipt && receipt.current_epoch && receipt.generation.id === scheme.generationId &&
+        receipt.generation.epoch_id === scheme.epochId && receipt.generation.campaign_id === scheme.campaignId &&
+        receipt.generation.plan_revision_id === scheme.planRevisionId && receipt.campaign.current_plan_revision_id === scheme.planRevisionId &&
+        receipt.generation.benchmark_only === false && receipt.generation.retained_benchmark_campaign_id == null &&
+        ["active", "attention", "complete"].includes(receipt.generation.status) &&
+        ["active", "paused", "attention", "completed"].includes(receipt.campaign.status) &&
+        source.repairSafe && receipt.unit.id === pin?.unitId && receipt.attempt.finished_at !== null &&
+        receipt.attempt.outcome !== "running" &&
+        [receipt.unit, receipt.work].every(row => row.lease_token === null && row.lease_owner === null && row.lease_until === null),
+      `${raw.id}: historical repair requires the reviewed current plan and closed, unleased receipt`);
+    }
+    const rejectAttempt = needsRejection(classification, reason);
     const clearCurrentPointer = raw.cell.current_result_attempt_id === raw.id;
     let currentProjection: Row | undefined;
     // V1 needs the current raw pointer. V2 separately verifies the exact
@@ -510,7 +566,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     const noNewerPointer = raw.cell.current_result_attempt_id === null || clearCurrentPointer;
     const projection = classifications.find(row => row.result_id === raw.result_id);
     const rejectResultProjection = noNewerPointer && projection !== undefined && projection.id !== classification?.id &&
-      (projection.result_attempt_id === raw.id || (clearCurrentPointer || stalePair) && projection.result_attempt_id === null) && needsRejection(projection);
+      (projection.result_attempt_id === raw.id || (clearCurrentPointer || stalePair) && projection.result_attempt_id === null) && needsRejection(projection, reason);
     const fits = await db.execute<Row>(sql`SELECT fit.*,prediction.target_id,prediction.epoch_id,
       coalesce((SELECT jsonb_agg(jsonb_build_object('id',model.id,'request',model.request,'response',model.response) ORDER BY model.id)
         FROM progressive_polar_models model JOIN progressive_polar_model_evidence member ON member.model_id=model.id
@@ -523,7 +579,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       ORDER BY fit.prediction_id LIMIT 513 ${lock ? sql`FOR UPDATE OF fit` : sql``}`);
     requireMatch(fits.length <= 512, `${raw.id}: affected fits exceed the reviewed bound`);
     const affectedFits = fits.filter(fit => rejectAttempt && receipt && fit.target_id === receipt.work.target_id &&
-      fit.epoch_id === receipt.generation.epoch_id || fit.attached.some((model: Row) => usesAmbiguousSource(model, raw.id)));
+      fit.epoch_id === receipt.generation.epoch_id || fit.attached.some((model: Row) => usesWithdrawnSource(model, raw.id, reason)));
     const retireCanonicalCaches = clearCurrentPointer || stalePair || rejectResultProjection;
     const revisionFits = retireCanonicalCaches ? await db.execute<Row>(sql`SELECT id FROM polar_fit_sets
       WHERE airfoil_id=${raw.airfoil_id}::uuid AND simulation_preset_revision_id=${raw.simulation_preset_revision_id}::uuid
@@ -556,6 +612,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     const sourceSignature = analysisContentHash(json({ raw: { ...raw, cell: undefined }, source: origin }));
     plans.push({
       resultAttemptId: raw.id, resultId: raw.result_id, simJobId: expected.simJobId,
+      ...(order ? { scheme: order } : {}),
       classificationBefore: classification?.state ?? null, rejectAttempt,
       currentResultAttemptId: raw.cell.current_result_attempt_id, clearCurrentPointer, rejectResultProjection,
       ...(currentProjection ? { clearCurrentProjection: {
@@ -579,6 +636,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       sourceSignature,
     });
     pins.push(json({ sourceSignature, repairSafe, classifications, receipt: receipt ?? null,
+      ...(order ? { scheme: order } : {}),
       cell: raw.cell, fits, revisionFits, compatibilityFits,
       ...(currentProjection ? { currentProjection } : {}),
       ...(historicalAcceptance ? { historicalAcceptance } : {}) }));
@@ -634,14 +692,35 @@ export async function recoverAmbiguousRansForceGenerations(
   options: { apply?: boolean; manifest?: AmbiguousRansForceGenerationManifest } = {},
 ) {
   const chosen = select(input);
+  return runWithdrawal<AmbiguousRansForceGenerationManifest>(
+    db, chosen, chosen.recovery ? STALE_PAIR_KIND : KIND, options);
+}
+
+/** Separate authority for exact executed dictionary mismatches only. */
+export async function withdrawSteadyMomentum(
+  db: DB,
+  input: SchemeReview,
+  options: { apply?: boolean; manifest?: SchemeWithdrawalManifest } = {},
+) {
+  const scheme = checkedMomentumScope(input);
+  const chosen = select({ scope: "hub", attempts: scheme.attempts.map(
+    ({ resultAttemptId, resultId, simJobId, evidenceSignature }) =>
+      ({ resultAttemptId, resultId, simJobId, evidenceSignature })) });
+  return runWithdrawal<SchemeWithdrawalManifest>(db, chosen, SCHEME_WITHDRAWAL, options, scheme);
+}
+
+async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | SchemeWithdrawalManifest>(
+  db: DB, chosen: AmbiguousRansForceGenerationSelection, kind: T["kind"],
+  options: { apply?: boolean; manifest?: T }, scheme?: SchemeReview,
+) {
   const reviewed = options.manifest;
-  const kind = chosen.recovery ? STALE_PAIR_KIND : KIND;
+  const selection = scheme ?? chosen;
   requireMatch(!options.apply || reviewed, "Apply requires its reviewed dry-run manifest");
   if (reviewed) {
     const { signature, ...unsigned } = reviewed;
     requireMatch(Object.keys(reviewed).sort().join(",") === "kind,plan,selection,signature,stateSignature" &&
       reviewed.kind === kind && SHA.test(reviewed.stateSignature) && SHA.test(signature) &&
-      same(reviewed.selection, chosen) && Array.isArray(reviewed.plan) && analysisContentHash(unsigned) === signature,
+      same(reviewed.selection, selection) && Array.isArray(reviewed.plan) && analysisContentHash(unsigned) === signature,
     "Reviewed withdrawal manifest changed");
   }
   return db.transaction(async rawTx => {
@@ -651,31 +730,32 @@ export async function recoverAmbiguousRansForceGenerations(
     await tx.execute(sql`SET LOCAL statement_timeout='30s'`);
     await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
     if (options.apply) await acquireProgressiveAdmissionLock(tx);
-    const inspected = await inspect(tx, chosen, options.apply === true, reviewed);
-    const unsigned: Omit<AmbiguousRansForceGenerationManifest, "signature"> = {
-      kind, selection: chosen, plan: inspected.plans, stateSignature: inspected.stateSignature,
-    };
-    const manifest: AmbiguousRansForceGenerationManifest = { ...unsigned, signature: analysisContentHash(unsigned) };
+    const inspected = await inspect(tx, chosen, options.apply === true,
+      reviewed?.kind === SCHEME_WITHDRAWAL ? undefined : reviewed, undefined, scheme);
+    const unsigned = { kind, selection, plan: inspected.plans, stateSignature: inspected.stateSignature };
+    const manifest = { ...unsigned, signature: analysisContentHash(unsigned) } as T;
     const unchanged = inspected.plans.every(plan => !hasWrites(plan));
     if (!options.apply) return { applied: false, unchanged, manifest };
     // A replay of this exact operation may see its own completed derived state.
     // Original source/representation/owner pins must still match in that case.
     requireMatch(reviewed!.plan.length === manifest.plan.length && reviewed!.plan.every((plan, index) =>
-      plan.resultAttemptId === manifest.plan[index].resultAttemptId && plan.sourceSignature === manifest.plan[index].sourceSignature),
+      plan.resultAttemptId === manifest.plan[index].resultAttemptId && plan.sourceSignature === manifest.plan[index].sourceSignature &&
+      same(plan.scheme ?? null, manifest.plan[index].scheme ?? null)),
     "Reviewed attempt, evidence representation or producing ownership changed");
     if (unchanged) return { applied: true, unchanged: true, manifest };
     requireMatch(reviewed!.stateSignature === manifest.stateSignature && same(reviewed!.plan, manifest.plan),
       "Reviewed classifications, pointers, units or live fits changed; preview again");
     for (let index = 0; index < manifest.plan.length; index += 1) {
       const plan = manifest.plan[index];
+      const reason = plan.scheme?.reason ?? REASON;
       const { raw } = inspected.sources[index];
       if (plan.rejectAttempt) await tx.execute(sql`INSERT INTO result_classifications
         (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
         VALUES (${raw.id}::uuid,${raw.airfoil_id}::uuid,${raw.simulation_preset_revision_id}::uuid,${raw.aoa_deg},'rans',
-          ${POLAR_CLASSIFIER_VERSION},'rejected',ARRAY[${REASON}]::text[])
+          ${POLAR_CLASSIFIER_VERSION},'rejected',ARRAY[${reason}]::text[])
         ON CONFLICT (result_attempt_id) DO UPDATE SET state='rejected',classifier_version=${POLAR_CLASSIFIER_VERSION},
-          reasons=CASE WHEN ${REASON}=ANY(result_classifications.reasons) THEN result_classifications.reasons
-            ELSE array_append(result_classifications.reasons,${REASON}) END,"updatedAt"=clock_timestamp()`);
+          reasons=CASE WHEN ${reason}=ANY(result_classifications.reasons) THEN result_classifications.reasons
+            ELSE array_append(result_classifications.reasons,${reason}) END,"updatedAt"=clock_timestamp()`);
       // 0113 + 0157 invalidate the original target on a classification change,
       // including policy_refresh_model_id. Explicitly cover unchanged rejected
       // contributors and reused models under OTHER prediction targets too.
@@ -687,7 +767,7 @@ export async function recoverAmbiguousRansForceGenerations(
           AND (model_id IN (${fit.modelId},${fit.fallbackModelId}) OR policy_refresh_model_id IN (${fit.modelId},${fit.fallbackModelId}))`);
       if (plan.rejectResultProjection) await tx.execute(sql`UPDATE result_classifications
         SET state='rejected',classifier_version=${POLAR_CLASSIFIER_VERSION},
-          reasons=CASE WHEN ${REASON}=ANY(reasons) THEN reasons ELSE array_append(reasons,${REASON}) END,
+          reasons=CASE WHEN ${reason}=ANY(reasons) THEN reasons ELSE array_append(reasons,${reason}) END,
           "updatedAt"=clock_timestamp()
         WHERE result_id=${raw.result_id}::uuid AND (result_attempt_id IS NULL OR result_attempt_id=${raw.id}::uuid)`);
       if (plan.retirePolarFitIds.length) await tx.execute(sql`UPDATE polar_fit_sets SET is_current=false
@@ -712,12 +792,12 @@ export async function recoverAmbiguousRansForceGenerations(
       }
       if (plan.gapUnitId) {
         const changed = await tx.execute(sql`UPDATE progressive_cfd_units SET state='gap',
-          error=CASE WHEN coalesce(error,'')='' THEN ${REASON} ELSE error || E'\n' || ${REASON} END
+          error=CASE WHEN coalesce(error,'')='' THEN ${reason} ELSE error || E'\n' || ${reason} END
           WHERE id=${plan.gapUnitId}::uuid AND state='complete' AND lease_token IS NULL AND lease_owner IS NULL
             AND lease_until IS NULL RETURNING id`);
         requireMatch(changed.length === 1, `${raw.id}: closed completion CAS failed`);
         if (plan.gapWorkId) await tx.execute(sql`UPDATE progressive_work SET state='gap',completed_at=NULL,
-          error=CASE WHEN coalesce(error,'')='' THEN ${REASON} ELSE error || E'\n' || ${REASON} END
+          error=CASE WHEN coalesce(error,'')='' THEN ${reason} ELSE error || E'\n' || ${reason} END
           WHERE id=${plan.gapWorkId}::uuid AND state='complete'`);
         // Attention remains unschedulable until the separate normal repair.
         if (plan.attentionGenerationId) await tx.execute(sql`UPDATE progressive_generations SET status='attention',completed_at=NULL

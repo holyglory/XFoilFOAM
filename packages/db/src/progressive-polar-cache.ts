@@ -30,7 +30,10 @@ import {
 } from "./progressive-evidence-geometry";
 import { PROGRESSIVE_BENCHMARK_PUBLICATION } from "./progressive-recipe-policy";
 
+import { requestedOrderModelSql, steadySchemeExclusion, steadySchemeStatusSql, type SteadySchemeStatus } from "./steady-scheme";
+
 export interface ProgressiveFitEvidence {
+  steadySchemeExclusion?: string;
   attemptToken: string;
   resultAttemptId: string;
   resultId: string;
@@ -106,10 +109,12 @@ interface FitAttemptRow extends Record<string, unknown> {
   evidence_signature: string;
   evidence_archive_id: string | null;
   evidence_storage_event_id: string | null;
+  steady_scheme_status: SteadySchemeStatus;
   evidence_payload: Record<string, unknown> | null;
 }
 
 const fitAttemptColumns = sql`receipt.attempt_token, receipt.result_attempt_id, receipt.evidence_signature,
+  ${steadySchemeStatusSql(sql`result_attempt.id`)} AS steady_scheme_status,
   result_attempt.result_id, result_attempt.sim_job_id, result_attempt.evidence_archive_id, result_attempt.evidence_storage_event_id,
   CASE WHEN result_attempt.evidence_archive_id IS NULL THEN result_attempt.evidence_payload END AS evidence_payload`;
 
@@ -263,7 +268,9 @@ async function sourceForPrediction(
   const archivedOriginals = await archivedFitOriginals(db, records, read);
   const evidence = records.map((row): ProgressiveFitEvidence => {
     const payload = originalFitPayload(row, archivedOriginals);
+    const exclusion = steadySchemeExclusion(row.steady_scheme_status);
     return {
+      ...(exclusion ? { steadySchemeExclusion: exclusion } : {}),
       attemptToken: String(row.attempt_token),
       resultAttemptId: String(row.result_attempt_id),
       resultId: String(row.result_id),
@@ -318,9 +325,11 @@ export async function readHistoricalProgressiveFit(
   reader?: AttemptEvidenceArchiveReader,
 ) {
   const [model] =
-    await db.execute(sql`SELECT prediction_id, source_signature, request, response
-    FROM progressive_polar_models WHERE id = ${modelId}`);
+    await db.execute(sql`SELECT prediction_id, source_signature, request, response,
+      ${requestedOrderModelSql()} AS requested_order
+    FROM progressive_polar_models model WHERE id = ${modelId}`);
   if (!model) throw new Error("Stored progressive fit is missing");
+  if (!model.requested_order) throw new Error("Stored progressive fit uses an excluded momentum scheme");
   const { kind, histories, ...manifest } = model.request as FitManifest;
   if (
     kind !== "progressive-fit-replay-manifest-v1" ||
@@ -428,6 +437,7 @@ export async function invalidateProgressiveFitPolicy(
     ? sql`(NULL, NULL)`
     : sql`(SELECT model.id, ${policyId}::text
         WHERE verification.source_geometry_compatible AND model.prediction_id=prediction.id
+          AND ${requestedOrderModelSql()}
           AND ${exactFitMembership(sql`prediction.id`, sql`model.id`)})`;
   const updated = await db.execute(sql`
     UPDATE progressive_polar_fit_work work SET source_version = work.source_version + 1,
@@ -757,6 +767,11 @@ function exactObservation(
     throw new Error(
       "Polar observation differs from its exact physical evidence source",
     );
+  if (row.steadySchemeExclusion &&
+      (observation.eligible !== false || (observation.exclusion_reason !== row.steadySchemeExclusion &&
+        !(observation.exclusion_reason === "ambiguous-rans-force-generation" && hasAmbiguousRansForceGeneration(row.payload))) ||
+        observation.coefficients != null || observation.standard_error != null))
+    throw new Error(`Polar observation overstates its evidence eligibility: ${row.steadySchemeExclusion}`);
   if (
     observation.eligible &&
     row.payload.unsteady !== true &&
@@ -848,6 +863,8 @@ function validateFitInput(
   }> = [];
   for (const history of request.histories) {
     const evidence = exactObservation(source, history.observation);
+    if (evidence.steadySchemeExclusion)
+      throw new Error("Polar history cannot use an excluded momentum scheme");
     if (
       history.correlation_time !== null &&
       (history.correlation_time !== evidence.interpretation?.maxIatSeconds ||
@@ -1072,7 +1089,11 @@ export async function storeProgressivePolarFit(
       SELECT *, lease_until > clock_timestamp() AS lease_live FROM progressive_polar_fit_work WHERE prediction_id = ${lease.predictionId} FOR UPDATE
     `);
     if (work?.state === "ready" && work.model_id === id) {
-      const [proof] = await connection.execute(sql`SELECT ${membership} AS complete`);
+      const [proof] = await connection.execute(sql`SELECT ${membership} AS complete,
+        ${requestedOrderModelSql()} AS requested_order
+        FROM progressive_polar_models model WHERE model.id=${id}`);
+      if (proof?.requested_order !== true)
+        throw new Error("Cannot replay a fitted polar with an excluded momentum scheme");
       if (proof.complete === true) return id;
       // Old writers could omit ordinary FAST rows whose publication flag
       // was absent. Retire only this locked pointer, preserving its history.

@@ -38,6 +38,7 @@ import {
   solverEvidenceArtifacts,
   solverEvidenceBlobs,
   withEvidenceArtifactWriteLocks,
+  requestedOrderEligibleSql,
 } from "@aerodb/db";
 import type { SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
 import {
@@ -5785,6 +5786,7 @@ async function publishStagedPoints(
           .select({
             state: resultClassifications.state,
             reasons: resultClassifications.reasons,
+            requestedOrderEligible: requestedOrderEligibleSql(resultClassifications.resultAttemptId),
           })
           .from(resultClassifications)
           .where(
@@ -5824,7 +5826,10 @@ async function publishStagedPoints(
             .select({ state: resultClassifications.state })
             .from(resultClassifications)
             .where(
-              eq(resultClassifications.resultAttemptId, cell.currentAttemptId),
+              and(
+                eq(resultClassifications.resultAttemptId, cell.currentAttemptId),
+                requestedOrderEligibleSql(resultClassifications.resultAttemptId),
+              ),
             )
             .limit(1);
           currentStateRank = classificationRank(currentClassification?.state);
@@ -5836,7 +5841,8 @@ async function publishStagedPoints(
             ),
           );
         }
-        const eligible = hasManifest && candidateStateRank > 0;
+        const eligible = hasManifest && candidateStateRank > 0 &&
+          candidateClassification?.requestedOrderEligible === true;
         const outranksCurrent = shouldPublishGeneration({
           hasCurrent: Boolean(cell.currentAttemptId),
           candidateState: candidateClassification?.state,
@@ -6288,7 +6294,10 @@ export async function publishRepairedResultAttempt(opts: {
               .select({ state: resultClassifications.state })
               .from(resultClassifications)
               .where(
-                eq(resultClassifications.resultAttemptId, opts.resultAttemptId),
+                and(
+                  eq(resultClassifications.resultAttemptId, opts.resultAttemptId),
+                  requestedOrderEligibleSql(resultClassifications.resultAttemptId),
+                ),
               )
               .limit(1);
             const manifest = await manifestForAttempt(

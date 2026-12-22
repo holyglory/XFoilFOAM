@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { createClient, type DB } from "@aerodb/db";
+import { createClient, requestedOrderEligibleSql, type DB } from "@aerodb/db";
 import { preparePublicationHistories } from "./attempt-publication-history";
 import { advanceGeneration } from "@aerodb/db/progressive-campaigns";
 import { promoteRetainedProgressiveAttempts } from "./progressive-remote-settlement";
@@ -34,7 +34,7 @@ const selectCandidates = sql`
       JOIN result_attempts raw ON raw.id = evidence.result_attempt_id
       JOIN results result ON result.id = raw.result_id
       JOIN result_classifications classification
-        ON classification.result_attempt_id = raw.id AND classification.state = 'accepted'
+        ON classification.result_attempt_id = raw.id AND classification.state = 'accepted' AND ${requestedOrderEligibleSql(sql`raw.id`)}
       JOIN sim_jobs job ON job.id = attempt.sim_job_id
       WHERE generation.campaign_id = ${campaignId}::uuid
         AND generation.status = 'active'
@@ -112,7 +112,7 @@ try {
           JOIN result_attempts raw ON raw.id = evidence.result_attempt_id
           JOIN results result ON result.id = raw.result_id
           JOIN result_classifications classification
-            ON classification.result_attempt_id = raw.id AND classification.state = 'accepted'
+            ON classification.result_attempt_id = raw.id AND classification.state = 'accepted' AND ${requestedOrderEligibleSql(sql`raw.id`)}
           WHERE attempt.unit_id = unit.id AND result.current_result_attempt_id = raw.id
             AND raw.status = 'done' AND raw.valid_for_polar
         )

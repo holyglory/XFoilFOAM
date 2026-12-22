@@ -23,6 +23,7 @@ import {
   results,
   solverEvidenceArchives,
   solverEvidenceBlobs,
+  requestedOrderEligibleSql,
 } from "@aerodb/db";
 import {
   EngineError,
@@ -2005,7 +2006,10 @@ export async function selectEngineInterpretation(opts: {
       resultAttemptId: resultInterpretations.resultAttemptId,
     })
     .from(resultInterpretations)
-    .where(eq(resultInterpretations.id, opts.interpretationId))
+    .where(and(
+      eq(resultInterpretations.id, opts.interpretationId),
+      requestedOrderEligibleSql(resultInterpretations.resultAttemptId),
+    ))
     .limit(1);
   if (
     !interpretation ||

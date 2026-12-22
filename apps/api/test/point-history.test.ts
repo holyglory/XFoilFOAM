@@ -754,6 +754,34 @@ describe("public simulation enqueue evidence fence", () => {
     });
     expect(pointerlessAccepted.statusCode).toBe(409);
 
+    // A previous classifier accepted an explicitly downgraded generation.
+    // Until its historical withdrawal completes neither lookup can promote
+    // it, nor may an ordinary request replace that terminal cell.
+    const [fallback] = await db.execute(sql`INSERT INTO result_attempts
+      (result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,status,source,regime,
+       valid_for_polar,cl,cd,cm,converged,unsteady,first_order_fallback,evidence_payload)
+      SELECT id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,'done','solved','rans',
+        true,cl,cd,cm,true,false,true,'{"fidelity":"rans","first_order_fallback":true}'::jsonb
+      FROM results WHERE id=${resultId}::uuid RETURNING id`);
+    await db.insert(resultClassifications).values({
+      resultAttemptId: String(fallback.id), airfoilId: publicFenceAirfoilId,
+      simulationPresetRevisionId: created.revisionId!, aoaDeg: 97, regime: "rans",
+      classifierVersion: "before-momentum-proof", state: "accepted", reasons: [],
+    });
+    await db.update(results).set({ currentResultAttemptId: String(fallback.id) }).where(eq(results.id, resultId));
+    try {
+      const url = `/api/airfoils/${PREFIX}-public-af`;
+      const held = await app.inject({ method: "POST", url: `${url}/simulate`, payload });
+      expect(held.statusCode).toBe(409);
+      for (const query of [`resultId=${resultId}`, "re=200000&aoa=97"]) {
+        expect((await app.inject({ method: "GET", url: `${url}/sim?${query}` })).statusCode).toBe(404);
+      }
+      expect(await db.select({ pointer: results.currentResultAttemptId, status: results.status }).from(results)
+        .where(eq(results.id, resultId))).toEqual([{ pointer: fallback.id, status: "done" }]);
+    } finally {
+      await db.update(results).set({ currentResultAttemptId: null }).where(eq(results.id, resultId));
+    }
+
     const wrongAttemptId = await createExactResultAttemptFixture(db, resultId, {
       publication: "historical-rejected",
       evidencePayload: { fidelity: "urans_precalc" },

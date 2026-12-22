@@ -42,6 +42,7 @@ import {
   authorizeProgressiveRemoteStart,
   remoteAssetReferences,
   resultAttempts,
+  requestedOrderEligibleSql,
   resultClassifications,
   resultFieldExtents,
   resultMedia,
@@ -5863,6 +5864,7 @@ export async function importPolarPush(
             .where(
               and(
                 eq(resultClassifications.resultAttemptId, committed.attemptId),
+                requestedOrderEligibleSql(resultClassifications.resultAttemptId),
                 inArray(resultClassifications.state, ["accepted", "needs_urans"]),
               ),
             )
@@ -5909,6 +5911,7 @@ export async function importPolarPush(
               .where(
                 and(
                   eq(resultAttempts.id, committed.observedCurrentAttemptId),
+                  requestedOrderEligibleSql(resultAttempts.id),
                   eq(resultAttempts.resultId, committed.resultId),
                 ),
               )

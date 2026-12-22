@@ -22,6 +22,7 @@ import {
   outputProfiles,
   referenceGeometryProfiles,
   remoteAssetReferences,
+  requestedOrderEligibleSql,
   resultAttempts,
   resultMedia,
   resultMediaBlobs,
@@ -1683,6 +1684,7 @@ export async function registerRoutes(app: FastifyInstance, publicPoints?: Public
          AND classification.simulation_preset_revision_id = r.simulation_preset_revision_id
          AND classification.aoa_deg = selected_attempt.aoa_deg
          AND classification.regime IS NOT DISTINCT FROM selected_attempt.regime
+         AND ${requestedOrderEligibleSql(sql`selected_attempt.id`)}
         WHERE r.airfoil_id = ${a.id}
           AND r.simulation_preset_revision_id = ${setup.revision.id}
           AND r.aoa_deg = ${aoaDeg}

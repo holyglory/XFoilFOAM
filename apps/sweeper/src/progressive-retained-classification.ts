@@ -1,9 +1,17 @@
-import { refreshPolarClassificationsForJob, type DB, type Sql } from "@aerodb/db";
+import { refreshPolarClassificationsForJob, steadySchemeStatusSql, type DB, type Sql } from "@aerodb/db";
 import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "@aerodb/db/progressive-fast-wake-hold";
 import { FAST_WAKE_MESHER_V1 } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { runNotificationDrain } from "./notification-drain";
 import { observeSweeperPhase } from "./progressive-phase-diagnostics";
+
+// A stopped report can be classified while the matching archive upload is
+// outstanding. Only revisit that exact hold when the proof becomes decisive.
+const settledClassification = sql`classification.result_attempt_id = attempt.id
+  AND CASE WHEN classification.state='rejected'
+      AND 'rans-unverified-momentum-scheme'=ANY(classification.reasons)
+    THEN ${steadySchemeStatusSql(sql`attempt.id`)}='unverified'
+    ELSE true END`;
 
 export const RETAINED_CLASSIFICATION_CHANNEL = "progressive_retained_classification";
 const CLASSIFICATION_FALLBACK_INTERVAL_MS = 120_000;
@@ -66,7 +74,7 @@ export async function classifyRetainedProgressiveEvidence(
         SELECT 1 FROM result_attempts attempt
         WHERE attempt.id = receipt.result_attempt_id AND attempt.status = 'done' AND attempt.valid_for_polar
           AND NOT EXISTS (SELECT 1 FROM result_classifications classification
-            WHERE classification.result_attempt_id = attempt.id)
+            WHERE ${settledClassification})
       )
     ORDER BY receipt.sim_job_id LIMIT ${limit}
   `);
@@ -141,7 +149,7 @@ export async function classifyRetainedProgressiveEvidence(
         ELSE true END
       AND NOT EXISTS (
         SELECT 1 FROM result_classifications classification
-        WHERE classification.result_attempt_id = attempt.id
+        WHERE ${settledClassification}
       )
     GROUP BY job.id, job.airfoil_id, job.simulation_preset_revision_id
     ORDER BY min(receipt.received_at), job.id

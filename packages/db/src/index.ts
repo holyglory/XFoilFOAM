@@ -3,6 +3,7 @@ export * from "./solver-implementations";
 export * from "./solver-runtime-provenance";
 export * from "./solver-cutover-attestation";
 export * from "./polar-cache";
+export * from "./steady-scheme";
 export * from "./campaigns";
 export * from "./analysis-target";
 export * from "./progressive-campaigns";

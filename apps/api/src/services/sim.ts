@@ -36,6 +36,7 @@ import {
   simUransVerifyQueue,
   solverEvidenceArtifacts,
   activeReviewVerdict,
+  requestedOrderEligibleSql,
 } from "@aerodb/db";
 import type { SimulationSetupSnapshot } from "@aerodb/db/simulation-setup";
 import { and, desc, eq, getTableColumns, inArray, isNull, sql } from "drizzle-orm";
@@ -761,7 +762,11 @@ export async function assembleSim(
       )
       .leftJoin(
         resultClassifications,
-        eq(resultClassifications.resultAttemptId, resultAttempts.id),
+        and(
+          eq(resultClassifications.resultAttemptId, resultAttempts.id),
+          sql`(${resultClassifications.state} NOT IN ('accepted','needs_urans')
+            OR ${requestedOrderEligibleSql(resultAttempts.id)})`,
+        ),
       )
       .where(
         and(
@@ -813,6 +818,7 @@ export async function assembleSim(
           eq(results.airfoilId, a.id),
           eq(resultAttempts.source, "solved"),
           eq(resultAttempts.status, "done"),
+          requestedOrderEligibleSql(resultAttempts.id),
           inArray(resultClassifications.state, ["accepted", "needs_urans"]),
         ),
       )
@@ -887,6 +893,7 @@ export async function assembleSim(
             eq(results.aoaDeg, canonicalAoa(aoa)),
             eq(resultAttempts.source, "solved"),
             eq(resultAttempts.status, "done"),
+            requestedOrderEligibleSql(resultAttempts.id),
             inArray(resultClassifications.state, ["accepted", "needs_urans"]),
           ),
         ));

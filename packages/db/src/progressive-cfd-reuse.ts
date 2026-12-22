@@ -1,5 +1,6 @@
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { sql } from "drizzle-orm";
+import { requestedOrderEligibleSql, requestedOrderModelSql } from "./steady-scheme";
 import type { DB } from "./client";
 import { analysisContentHash } from "./analysis-target";
 import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
@@ -118,7 +119,7 @@ export async function reuseAcceptedProgressiveCfdEvidence(
         AND source_job.status IN ('done', 'failed', 'cancelled')
         AND source_job."ingestedAt" IS NOT NULL
         AND (source_job.ingest_lease_expires_at IS NULL OR source_job.ingest_lease_expires_at <= clock_timestamp())
-        AND raw.status = 'done' AND raw.source = 'solved' AND raw.valid_for_polar
+        AND raw.status = 'done' AND raw.source = 'solved' AND raw.valid_for_polar AND ${requestedOrderEligibleSql(sql`raw.id`)}
         AND COALESCE((SELECT review.verdict FROM result_review_verdicts review
           WHERE review.result_id = raw.result_id AND review."revokedAt" IS NULL
           ORDER BY review."createdAt" DESC, review.id DESC LIMIT 1), 'waive')
@@ -299,7 +300,7 @@ export async function reuseInformativeProgressiveCfdEvidence(
       JOIN progressive_polar_geometry_verifications verification
         ON verification.model_id = model.id
         AND verification.policy_version = ${SOURCE_GEOMETRY_POLICY_VERSION}
-        AND verification.source_geometry_compatible
+        AND verification.source_geometry_compatible AND ${requestedOrderModelSql()}
       JOIN progressive_polar_model_evidence model_evidence
         ON model_evidence.model_id = model.id
         AND model_evidence.attempt_token = source_attempt.token
@@ -315,7 +316,7 @@ export async function reuseInformativeProgressiveCfdEvidence(
         AND source_job.status IN ('done', 'failed', 'cancelled')
         AND source_job."ingestedAt" IS NOT NULL
         AND (source_job.ingest_lease_expires_at IS NULL OR source_job.ingest_lease_expires_at <= clock_timestamp())
-        AND raw.status IN ('done', 'failed')
+        AND raw.status IN ('done', 'failed') AND ${requestedOrderEligibleSql(sql`raw.id`)}
         AND raw.evidence_payload IS NOT NULL
         AND jsonb_typeof(raw.evidence_payload) = 'object'
         AND raw.cl IS NOT NULL AND raw.cl > '-Infinity'::double precision

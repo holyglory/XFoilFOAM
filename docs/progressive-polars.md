@@ -2305,6 +2305,78 @@ archive from being selected. Future retry and claim deadlines use the same
 eligibility checks. This keeps an expanding completed-results catalog from
 dominating every archive-transfer pass without changing evidence acceptance.
 
+### Effective steady momentum order
+
+For a pressure-based steady SIMPLE run the immutable execution request
+(`sim_jobs.request_payload.engineRequest.solver`) names the requested family
+and momentum scheme. A later angle can inherit a dictionary from an earlier
+cold fallback even when its own fallback flag is false. Compare the exact
+attempt’s current verified GCS archive member `openfoam/system/fvSchemes` to
+the witnessed full dictionary length and SHA-256 for that family. The
+`rhoSimpleFoam` witnesses include the energy terms. Neither an initializer
+dictionary nor a different angle, setup revision or selected result can
+substitute. New dictionary variants require independent byte verification.
+
+A deliberate upwind request may match. A declared first-order fallback,
+a different effective scheme or an unverified dictionary cannot supply
+requested-order credit, canonical selection, a donor or a fit observation
+or history. Preserve the raw attempt and its provenance. Retain the excluded
+member in a refit with a reason, null coefficients and no contribution.
+Existing models that used it cannot be replayed as current evidence.
+The decision follows the attempt, so a later valid solve of the same
+angle remains eligible.
+
+Migration 0279 invalidates affected FAST projections when the exact
+dictionary link changes. It performs no historical repair. Before relying
+on previously computed FAST totals, review existing credits against the
+updated witness, resolve missing member links from authenticated archives
+and refresh affected projections. A matching hash on an unlinked artifact
+alone does not prove which dictionary was executed.
+
+#### Reviewing a historical order mismatch
+
+Use the hub DB operator from the repository root. Start with one closed
+campaign, epoch, generation and plan scope. Review a small list manually
+against the original archive receipts. The tool has no discovery or
+batch expansion mode. It never writes a result-wide review verdict.
+
+```sh
+node --import tsx packages/db/src/recover-steady-momentum.ts --preview selection.json
+node --import tsx packages/db/src/recover-steady-momentum.ts --apply reviewed-manifest.json
+node --import tsx packages/db/src/recover-steady-momentum.ts --prepare-reopen preparation.json verified-engines.json
+```
+
+1. Provide `campaignId`, `epochId`, `generationId`, `planRevisionId` and
+   `attempts`. Select 1–16 distinct units and results. Each item must supply
+   `unitId`, `resultAttemptId`, `resultId`, `simJobId`, the original progressive
+   receipt's `evidenceSignature`, the current `archiveId` and `blobId`, and the
+   physical member's `dictionaryId` and `dictionarySha256`. Preview is read-only.
+   It verifies the recorded assignment, stop, owner, current archive and
+   original evidence. It requires a proven linearUpwind request and upwind
+   execution. Missing links, unknown digests and independent force ambiguity
+   require separate investigation. It performs no cloud restore.
+2. Save the exact `manifest` from preview. Review the current selection,
+   affected fits and any precise gap individually. Apply only that document.
+   A serializable transaction checks the original producer and derived state
+   again. It withdraws the exact classification and any selection it still
+   owns, retires affected current caches and queues normal progressive refits.
+   A later valid selection survives. The original source, receipts, completed
+   attempt accounting and historical models are retained. Verify the rebuilt
+   fit excludes the affected member and has no corresponding contributor.
+3. Preparation is a separate **read-only** eligibility assessment. Provide
+   the same four scope IDs, the original `withdrawal` manifest, `units`
+   with exact `unitId`, `attemptToken`, `resultAttemptId`, and both
+   `correctedEngines` as in `MomentumReopenSelection`. Require a fresh
+   independent readback of the actual engines on both hosts, as specified by
+   `MomentumEngineVerification` with
+   `repair` equal to `steady-march-restores-requested-order-v1`. A Node release
+   alone is insufficient. The assessment requires the activated FAST barrier
+   and complete current speed band, a previously accepted precise completion,
+   no intervening work, all stop and archive proofs, and remaining original
+   attempt and time budgets. Its digest grants no authority. The tool never
+   reopens work, grants retries, starts a solver or changes scheduling.
+   Ambiguous force generation approvals cannot be used for this repair.
+
 ### Source-preserving precise execution
 
 The source-preserving adapter uses OpenCFD 2606 numerical revision 2 and the
