@@ -8048,25 +8048,29 @@ async function admitRemoteSolverTickRun(
       const submit = async (jobId: string, batch?: PilotAdmissionBatch) => {
         let submitted = false;
         try {
-          const outcome = await submitProgressiveRemoteJob(db, engine, jobId, fetch, pilotWindowId, batch, ordinary);
-          submitted = outcome.kind === "submitted";
-          if (!submitted) lastOutcome = outcome.kind;
-          if (outcome.kind === "stop_required") {
+          try {
+            const outcome = await submitProgressiveRemoteJob(db, engine, jobId, fetch, pilotWindowId, batch, ordinary);
+            submitted = outcome.kind === "submitted";
+            if (!submitted) lastOutcome = outcome.kind;
+            if (outcome.kind === "stop_required") {
+              await db.update(simJobs).set({
+                status: "cancelled",
+                engineState: "cancel_pending",
+                error: outcome.reason,
+              }).where(eq(simJobs.id, jobId));
+            }
+            outcomes[outcome.kind]++;
+          } catch (error) {
+            outcomes.error++;
             await db.update(simJobs).set({
-              status: "cancelled",
-              engineState: "cancel_pending",
-              error: outcome.reason,
+              error: error instanceof Error ? error.message : String(error),
             }).where(eq(simJobs.id, jobId));
           }
-          outcomes[outcome.kind]++;
-        } catch (error) {
-          outcomes.error++;
-          await db.update(simJobs).set({
-            error: error instanceof Error ? error.message : String(error),
-          }).where(eq(simJobs.id, jobId));
+          await db.update(simJobs).set({ updatedAt: new Date() }).where(eq(simJobs.id, jobId));
+          return submitted;
+        } finally {
+          await batch?.finish(jobId, submitted);
         }
-        await db.update(simJobs).set({ updatedAt: new Date() }).where(eq(simJobs.id, jobId));
-        return submitted;
       };
       const launch = (id: string, slots: number, batch?: PilotAdmissionBatch) => {
         const done = submit(id, batch).then((submitted) => {

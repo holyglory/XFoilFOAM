@@ -9402,9 +9402,32 @@ describe("guarded remote whole-job disk submission", () => {
     const stalledWrite = new Promise<void>(resolve => { release = resolve; });
     const dialect = new PgDialect();
     const skew = () => new Promise(resolve => setTimeout(resolve, 500));
-    let owners = 0, persisted = 0;
+    let owners = 0, persisted = 0, touched = 0;
     const delayed = new Proxy(db, {
       get(target, key) {
+        if (key === "update") return (table: Parameters<DB["update"]>[0]) => {
+          const update = target.update(table);
+          return new Proxy(update, {
+            get(builder, method) {
+              if (method === "set") return (values: Parameters<typeof update.set>[0]) => {
+                const query = builder.set(values);
+                if (Object.keys(values).length !== 1 || !("updatedAt" in values)) return query;
+                return new Proxy(query, {
+                  get(statement, operation) {
+                    if (operation === "where") return async (...args: Parameters<typeof query.where>) => {
+                      // The controller's final write is also part of a start.
+                      // Delay one without changing its real database operation.
+                      if (++touched === 1) await skew();
+                      return statement.where(...args);
+                    };
+                    return Reflect.get(statement, operation);
+                  },
+                });
+              };
+              return Reflect.get(builder, method);
+            },
+          });
+        };
         if (key === "execute") return async (query: SQL) => {
           const text = dialect.sqlToQuery(query).sql;
           if (text.includes("AS intended") && ++owners === 1) await skew();
@@ -9433,6 +9456,7 @@ describe("guarded remote whole-job disk submission", () => {
     expect(await running).toBe(true);
     expect(owners).toBe(9);
     expect(persisted).toBe(9);
+    expect(touched).toBe(9);
     expect(f.probes).toHaveBeenCalledTimes(9);
     expect(f.sample).toHaveBeenCalledTimes(4); // forecast and groups of four, four, one
     const rows = await f.rows();

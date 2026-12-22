@@ -286,10 +286,15 @@ export class PilotAdmissionBatch {
     this.persisting.add(id);
   }
 
-  leave(id: string, submitted: boolean) {
+  leave(id: string) {
     this.ready.leave(id);
     this.intent.leave(id);
     this.submit.leave(id);
+  }
+
+  // The controller calls this after its final job write. Releasing lanes in
+  // the inner submission would let that later write split the next group.
+  finish(id: string, submitted: boolean) {
     if (!this.persisting.delete(id)) return;
     if (!this.persisting.size) {
       this.release?.();
@@ -391,9 +396,8 @@ export async function submitProgressiveRemoteJob(
     outcome = await submitTimedRemoteJob(db, engine, executionId, fetcher, timing, pilotWindowId, batch, ordinary);
     return outcome;
   } finally {
-    const refill = batch?.leave(executionId, outcome?.kind === "submitted");
+    batch?.leave(executionId);
     timing.finish(outcome?.kind ?? "error");
-    if (refill) await refill;
   }
 }
 
