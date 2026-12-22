@@ -1334,7 +1334,8 @@ def test_registered_drivers_scope_scratch_to_real_archive_restores(tmp_path, mon
     # gets the configured ceiling and its own diagnostics, without fake ordering.
     assert custody["requires"] == ["workspace"]
     assert custody["tier"] == "development"
-    assert custody["timeout_seconds"] == 1200
+    # The DB clone used 1144s even before reaching every negative restore.
+    assert custody["timeout_seconds"] == 1500
     assert custody["diagnostic_sources"] == [{"format": "junit", "path": "report.xml"}]
     assert custody["cases"] == [
         {"id": "closed-job-native", "args": ["native"]},
@@ -1721,7 +1722,9 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
             "science-reclamation": (["pg16", "cte", "jsonb"], [
                 ("science-duplicate-reclamation", "isolated-owner")]),
             "report-protocol": (["pg16", "jsonb", "time"], [
-                ("report-protocol", "isolated-retention")]),
+                ("report-protocol", "isolated-retention"),
+                ("terminal-recovery", "physical-stop"),
+                ("terminal-recovery", "recovery")]),
         },
         "stalled-campaign-recovery": {
             "campaign-selection": (["pg16", "cte"], [
@@ -1764,6 +1767,21 @@ def test_registered_postgres_templates_partition_capacity_and_keep_empty_schema(
                                           "test/solver-budget.test.ts", "test/progressive-execution.test.ts"]}
             expected_cases["pilot-client", "routing"] = {
                 "id": "routing", "args": ["@aerodb/sweeper", "test/progressive-remote-admission.test.ts"]}
+            terminal = next(c for c in graph["check"] if c["name"] == "terminal-recovery")
+            assert terminal["after"] == ["worker-replay", "closed-job-custody"]
+            assert terminal["env"] == {"CAMPAIGN_ENROLLMENT_CASE_DB": "1"}
+            assert terminal["case_command"] == [
+                "/bin/bash", "scripts/dev/run-vitest-with-diagnostics.sh", "@aerodb/db",
+                "test/campaign-profile-enrollment.test.ts", "-t",
+            ]
+            stop = " and holds CPU through promise expiry until physical stop"
+            dispatch = "progressive remote dispatch pins one exact request"
+            expected_cases["terminal-recovery", "physical-stop"]["args"] = [dispatch + stop]
+            expected_cases["terminal-recovery", "recovery"]["args"] = [
+                "terminal evidence inventory preserves exact ownership|"
+                "recovers an authenticated mixed RANS promotion from a fresh stage-2 execution|"
+                f"{dispatch}(?!{stop})|progressive remote dispatch composes only after authenticated capabilities"
+            ]
             expected_cases["closed-job-custody", "closed-job-api"]["args"] = ["api"]
             expected_cases["closed-job-custody", "closed-job-native"] = {
                 "id": "closed-job-native", "args": ["native"]}

@@ -4456,11 +4456,13 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
     const scenarios: Array<{
       label: string;
       shape: FailedRenderShape;
+      timeoutMs?: number;
       verify: (fixture: FailedRenderFixture) => Promise<void>;
     }> = [
       { label: "warm GOE29B custody", shape: { mixed: false },
         verify: fixture => verifyFailedRenderJourney(fixture, false) },
-      { label: "cold mixed GOE369 custody", shape: { mixed: true, cold: true },
+      // This full cold read took 589s under concurrent release workloads.
+      { label: "cold mixed GOE369 custody", shape: { mixed: true, cold: true }, timeoutMs: 750_000,
         verify: fixture => verifyFailedRenderJourney(fixture, true) },
       { label: "ordinary warm render receipts with hub-only progressive evidence", shape: { mixed: false, ordinaryReceipt: true },
         verify: fixture => verifyOrdinaryFailedReceiptJourney(fixture, true, false) },
@@ -4513,9 +4515,7 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
       },
     ];
 
-    // Each original scenario gets its own unchanged 600-second test bound.
-    // The governed suite still owns the same 1200-second outer deadline.
-    for (const { label, shape, verify } of scenarios) {
+    for (const { label, shape, verify, timeoutMs = 600_000 } of scenarios) {
       it(label, async () => {
         failedRenderRun = (async () => {
           const failures: Error[] = [];
@@ -4533,7 +4533,7 @@ describe("named rejected-render receipt custody over authenticated PostgreSQL in
         })();
         try { await failedRenderRun; }
         finally { failedRenderRun = undefined; }
-      }, 600_000);
+      }, timeoutMs);
     }
   });
 
