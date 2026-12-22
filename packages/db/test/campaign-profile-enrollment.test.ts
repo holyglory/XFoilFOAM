@@ -2177,7 +2177,7 @@ async function cfdEvidenceFixture(
 
 // The same physical fixture is used for settlement, credit, donor and model
 // replay. Bind the full dictionary to this execution through the real broker.
-async function registerSchemeArchive(attemptId: string, generation: string, mismatch = false) {
+async function registerSchemeArchive(attemptId: string, generation: string, mismatch = false, wall = false) {
   let [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, attemptId));
   const [job] = await db.select().from(simJobs).where(eq(simJobs.id, raw.simJobId!));
   const solver = (job.requestPayload as { engineRequest: { solver: Record<string, unknown> } }).engineRequest.solver;
@@ -2191,18 +2191,22 @@ async function registerSchemeArchive(attemptId: string, generation: string, mism
         'isolated-scheme',${analysisContentHash("isolated-scheme")}) RETURNING id`);
     [raw] = await db.update(resultAttempts).set({
       solverImplementationId: job.solverImplementationId, solverRuntimeBuildId: String(runtime.id),
-      engineCaseSlug: raw.engineCaseSlug ?? "isolated-case", methodKey: "openfoam.rans",
+      engineCaseSlug: raw.engineCaseSlug ?? "isolated-case", methodKey: raw.regime === "urans" ? "openfoam.urans" : "openfoam.rans",
     }).where(eq(resultAttempts.id, attemptId)).returning();
   }
-  const bytes = Buffer.from(JSON.stringify({ files: [
-    dictionary,
-  ] }));
+  const wallFiles = wall ? Object.entries({
+    boundary: "1 ( airfoil { type wall; nFaces 4; startFace 0; } )",
+    points: "8 ((0 0 0)(1 1 0)(0 1 0)(1 0 0)(0 0 1)(1 1 1)(0 1 1)(1 0 1))",
+    faces: "4 (4(0 1 5 4) 4(1 2 6 5) 4(2 3 7 6) 4(3 0 4 7))",
+  }).map(([name, data]) => ({ role: "mesh", path: "openfoam/constant/polyMesh/" + name,
+    sha256: createHash("sha256").update(data).digest("hex"), byteSize: Buffer.byteLength(data) })) : [];
+  const bytes = Buffer.from(JSON.stringify({ files: [dictionary, ...wallFiles] }));
   const digest = analysisContentHash({ attemptId, generation, sha256 });
   const identity = {
     bucket: "isolated-fast-rans", objectKey: `evidence/${digest}.tar.zst`, generation: "1",
     storedSha256: digest, storedByteSize: 500, tarSha256: analysisContentHash({ tar: digest }), tarByteSize: 8192,
     crc32c: "ImIEBA==", manifestSha256: createHash("sha256").update(bytes).digest("hex"),
-    manifestByteSize: bytes.byteLength, zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+    manifestByteSize: bytes.byteLength, zstdLevel: 3, bundledFileCount: 1 + wallFiles.length, verifiedAt: new Date(),
   };
   const owner = {
     resultId: raw.resultId!, resultAttemptId: raw.id, airfoilId: raw.airfoilId, simJobId: raw.simJobId,
@@ -25651,8 +25655,9 @@ describe("exact ambiguous RANS maintenance", () => {
   }
 
   async function legacySource(state: LegacyState = "accepted", historyModel = false, attempts: 1 | 2 = 1,
-    includeOriginalManifest = false, momentum?: "hidden" | "declared" | "stale-fields") {
-    let fixture = await ambiguousRansFitFixture(3, momentum === "hidden");
+    includeOriginalManifest = false, momentum?: "hidden" | "declared" | "stale-fields" | "wall" | "wall-mismatch",
+    wallStage: 2 | 3 = 3, sibling?: "healthy" | "withdraw") {
+    let fixture = await ambiguousRansFitFixture(wallStage, momentum === "hidden");
     if (attempts === 2) {
       // Establish the earlier charged failure and its replacement through the
       // existing settlement/requeue/claim/composition paths, keeping their
@@ -25692,7 +25697,7 @@ describe("exact ambiguous RANS maintenance", () => {
       ...(momentum ? { firstOrderFallback: momentum === "declared" } : {}),
       evidencePayload: payload }).where(eq(resultAttempts.id, id));
     const clocks = momentum === "stale-fields" ? await registerFieldLag(id, fixture) : undefined;
-    if (momentum && !clocks) await registerSchemeArchive(id, "historical-order", true);
+    if (momentum && !clocks) await registerSchemeArchive(id, "historical-order", momentum !== "wall", momentum === "wall" || momentum === "wall-mismatch");
     if (state !== "unclassified") await db.execute(sql`INSERT INTO result_classifications
       (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
       SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'rans','historical-before-force-guard',
@@ -25708,6 +25713,9 @@ describe("exact ambiguous RANS maintenance", () => {
       (result_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
       SELECT result_id,airfoil_id,simulation_preset_revision_id,aoa_deg,'rans','historical-result-projection',
         ${state}::result_classification_state,'{}' FROM result_attempts WHERE id=${id}::uuid`);
+    // Interpretation insertion invalidates an existing fit. Establish the
+    // selected pointer before fitting so the public model actually uses it.
+    const wallProjection = momentum === "wall" && !sibling ? await attachCurrentInterpretationProjection(id) : null;
     const lease = (await fixture.acquire())!;
     const request = fittingRequest(lease);
     if (historyModel) {
@@ -25739,6 +25747,24 @@ describe("exact ambiguous RANS maintenance", () => {
       model_id=${state === "needs_urans" ? null : modelId},policy_refresh_model_id=${state === "needs_urans" ? modelId : null},
       policy_refresh_policy_id=${state === "needs_urans" ? "historical-refresh" : null},lease_token=NULL,lease_owner=NULL,lease_until=NULL
       WHERE prediction_id=${lease.predictionId}`);
+    let siblingId: string | undefined;
+    if (sibling) {
+      // A second real receipt on this unit, with separate immutable archive
+      // membership. Only the healthy variant owns the replacement pointer.
+      siblingId = await fixture.save(60, "urans", 0, { ...periodicPoint(0, 60, true) });
+      if (sibling === "healthy") {
+        await db.update(resultAttempts).set({ status: "done", source: "solved", regime: "urans", validForPolar: true,
+          unsteady: true, converged: true, error: null }).where(eq(resultAttempts.id, siblingId));
+        await db.execute(sql`INSERT INTO result_classifications
+          (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
+          SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'urans','healthy','accepted','{}'
+          FROM result_attempts WHERE id=${siblingId}::uuid`);
+        await db.update(results).set({ currentResultAttemptId: siblingId, regime: "urans" }).where(eq(results.id, raw.resultId!));
+        await db.execute(sql`UPDATE result_classifications SET state='accepted',regime='urans' WHERE result_id=${raw.resultId}::uuid`);
+      }
+      await registerSchemeArchive(siblingId, "sibling", false, sibling === "withdraw");
+      await fixture.record([siblingId]);
+    }
     await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: fixture.composed.jobId,
       proof: executionStopProof(fixture.engineJobId) });
     await db.execute(sql`UPDATE sim_jobs SET status='done',engine_state='completed',"ingestedAt"=clock_timestamp(),
@@ -25761,7 +25787,9 @@ describe("exact ambiguous RANS maintenance", () => {
     }
     const selection = { scope: "hub" as const, attempts: [{ resultAttemptId: id, resultId: raw.resultId!,
       simJobId: fixture.composed.jobId, evidenceSignature: analysisContentHash(payload) }] };
-    return { fixture, id, resultId: raw.resultId!, payload, history, modelId, selection, clocks };
+    if (sibling === "healthy") await db.execute(sql`UPDATE progressive_cfd_units SET state='complete'
+      WHERE id=${fixture.leases[0].id}::uuid`);
+    return { fixture, id, resultId: raw.resultId!, payload, history, modelId, selection, clocks, siblingId, wallProjection };
   }
 
   async function attachCurrentInterpretationProjection(attemptId: string) {
@@ -27371,6 +27399,239 @@ describe("exact ambiguous RANS maintenance", () => {
     // still applies once and only once through the same gate.
     expect(await retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: preview.manifest,
       engineVerification: source.verification() })).toMatchObject({ applied: true, unchanged: false });
+  }, 120_000);
+
+
+  async function wallReviewFixture(source: Awaited<ReturnType<typeof legacySource>>, includeSibling = false, overlap = false) {
+    const { id, fixture } = source;
+    const ids = includeSibling ? [id, source.siblingId!] : [id];
+    const rows = await db.execute<MaintenanceRow>(sql`SELECT a.id AS attempt,a.sim_job_id AS job,a.airfoil_id AS airfoil,
+        a.aoa_deg AS alpha,u.id AS unit,w.target_id AS target,w.stage,ar.id AS archive,b.id AS blob,b.object_key,
+        b.generation,b.sha256,b.byte_size::int,b.crc32c,b.uncompressed_tar_sha256 AS uncompressed_sha256,
+        b.uncompressed_tar_byte_size::int AS uncompressed_size,
+        (SELECT jsonb_object_agg(split_part(link.member_path,'/',4),jsonb_build_array(item.sha256,item.byte_size))
+          FROM solver_evidence_artifact_members link JOIN solver_evidence_artifacts item ON item.id=link.artifact_id
+          WHERE link.archive_id=ar.id AND item.kind='mesh') AS members,
+        (SELECT item.sha256 FROM solver_evidence_artifact_members link JOIN solver_evidence_artifacts item ON item.id=link.artifact_id
+          WHERE link.archive_id=ar.id AND item.kind='manifest') AS manifest
+      FROM result_attempts a JOIN progressive_cfd_evidence ev ON ev.result_attempt_id=a.id
+      JOIN progressive_cfd_attempts attempt ON attempt.token=ev.attempt_token
+      JOIN progressive_cfd_units u ON u.id=attempt.unit_id JOIN progressive_work w ON w.id=u.work_id
+      JOIN solver_evidence_archives ar ON ar.result_attempt_id=a.id AND ar.state='current'
+      JOIN solver_evidence_blobs b ON b.id=ar.blob_id
+      WHERE a.id=ANY(${sql.param(ids)}::uuid[]) ORDER BY a.id`);
+    expect(rows).toHaveLength(ids.length);
+    expect(rows.every(r => r.unit === fixture.leases[0].id)).toBe(true);
+    const seal = await import("../src/wall-audit-seals");
+    const { sha256 } = seal;
+    const root = rows[0], hit = [[0, 2]], geometry = sha256("fixture-wall");
+    const layer = { closed: true, evidence: { crossings: hit } };
+    const roster = Buffer.from(rows.map(row => JSON.stringify(row)).join("\n")+"\n");
+    const triple = sha256(JSON.stringify(["boundary","faces","points"].map(k => [k,...root.members[k]]))+"\n");
+    const group = { group: 1, line: 1, direct_unit: root.unit, generation: root.generation, sha256: root.sha256,
+      status: "crossed", members: root.members, members_sha256: triple, verified: { manifest_sha256: root.manifest },
+      wall: { crossing_both: true, xy_offsets: 0, bottom: layer, top: layer, first_face: 0, wall_faces: 4, wall_sha256: geometry } };
+    const audit = Buffer.from(JSON.stringify({ schema: "walls114-v1", input_sha256: sha256(roster),
+      retrieved_sha256: sha256("verified"), groups: [group], summary: { verified_archives: 1 },
+      units: rows.map((row,i) => ({ ...row, line: i+1, row_sha256: sha256(JSON.stringify(row)), status: "crossed",
+        group: 1, direct_line: 1, basis: i ? "shared" : "direct", unknown: null, members_sha256: triple,
+        wall_sha256: geometry, crossed_faces: { bottom: hit, top: hit } })) }));
+    const { withdrawCrossedWalls: withdraw } = await import("../src/withdraw-crossed-walls");
+    // No production trust override. Only replace the allowlist function for
+    // these exact two synthetic input digests inside the isolated test.
+    const [dictionary] = await db.execute<MaintenanceRow>(sql`SELECT a.id,a.sha256 FROM solver_evidence_artifact_members m
+      JOIN solver_evidence_artifacts a ON a.id=m.artifact_id WHERE archive_id=${root.archive}::uuid
+      AND m.member_path='openfoam/system/fvSchemes'`);
+    const order = Buffer.from(overlap ? JSON.stringify({ ...root, result_id: source.resultId,
+      dictionary_id: dictionary.id, dictionary_sha256: dictionary.sha256, sim_job_id: root.job, unit_id: root.unit,
+      archive_id: root.archive, blob_id: root.blob, target_id: root.target, aoa_deg: root.alpha, reused: false,
+      verdict: "mismatch", first_order_fallback: false, evidence_signature: source.selection.attempts[0].evidenceSignature }) : "");
+    const files = { audits: [{ audit, roster }], order };
+    await expect(withdraw(db, files)).rejects.toThrow("Unreviewed");
+    const pin = { study: "walls114", credited: !source.siblingId, audit: sha256(audit), input: sha256(roster),
+      retrieval: sha256("verified"), units: ids.length, groups: 1, direct: 1, crossings: ids.length, crossedGroups: 1,
+      rows: sha256(JSON.parse(audit.toString()).units.map((r: unknown) => JSON.stringify(r)+"\n").join("")) };
+    const orderHash = sha256(order);
+    const trusted = vi.spyOn(seal, "approvedWallAudit").mockImplementation(({ audits, order }) =>
+      audits.length === 1 && sha256(audits[0].audit) === pin.audit && sha256(audits[0].roster) === pin.input && sha256(order) === orderHash
+        ? { audits: [pin], order: orderHash, overlaps: Number(overlap) } : undefined);
+    const run = (review?: Awaited<ReturnType<typeof withdraw>>) => {
+      if (review && !review.manifest) throw new Error("Missing review manifest");
+      return withdraw(db, files, review ? { manifest: review.manifest!, signature: review.signature } : undefined);
+    };
+    const state = () => db.execute<MaintenanceRow>(sql`SELECT r.current_result_attempt_id,r.current_result_interpretation_id,
+        r.current_canonical_selection_id,q.result_attempt_id,q.state AS quality,q.reasons,u.state,u.attempts,u.active_seconds,
+        (SELECT state FROM result_classifications WHERE result_id=r.id) AS projection,
+        (SELECT count(*)::int FROM result_wall_withdrawals WHERE result_id=r.id) AS withdrawals,
+        (SELECT ${fastRansCreditSql()} FROM progressive_cfd_units unit JOIN progressive_work work ON work.id=unit.work_id
+           JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=u.id) AS credited,
+        EXISTS(SELECT FROM progressive_ambiguous_rans_retry_authorizations auth WHERE auth.unit_id=u.id) AS retry
+      FROM results r JOIN result_classifications q ON q.result_attempt_id=${id}::uuid
+      JOIN progressive_cfd_units u ON u.id=${fixture.leases[0].id}::uuid WHERE r.id=${source.resultId}::uuid`);
+    return { audit, roster, root, run, state, withdraw, trusted, order, dictionary };
+  }
+
+  it.each([2,3] as const)("withdraws crossed wall evidence from selected stage %s with exact CAS, real refit and replay", async stage => {
+    const source = await legacySource("accepted", false, 1, false, "wall", stage);
+    const { id, fixture, modelId, resultId } = source;
+    const projection = source.wallProjection!;
+    const original = fixture.leases[0];
+    const retained = () => db.execute(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(a) AS execution,to_jsonb(e) AS evidence,
+        to_jsonb(ar) AS archive,to_jsonb(m) AS membership,to_jsonb(d) AS artifact
+      FROM result_attempts raw JOIN progressive_cfd_evidence e ON e.result_attempt_id=raw.id
+      JOIN progressive_cfd_attempts a ON a.token=e.attempt_token
+      JOIN solver_evidence_archives ar ON ar.result_attempt_id=raw.id
+      JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id JOIN solver_evidence_artifacts d ON d.id=m.artifact_id
+      WHERE raw.id=${id}::uuid ORDER BY d.id`);
+    const { run, state, root, audit, roster, withdraw, trusted, order } = await wallReviewFixture(source);
+    try {
+      const [airfoil] = await db.select({ slug: airfoils.slug }).from(airfoils).where(eq(airfoils.id, original.physical.airfoilId));
+      const readPoint = () => JSON.parse(execFileSync(process.execPath,
+        ["--import", "tsx", "test-support/historical-cutover-public.mjs", airfoil.slug, resultId, id, "selection"],
+        { cwd: resolve(ROOT, "packages/db"), env: { ...process.env, DATABASE_URL: targetUrl.toString(),
+          NODE_ENV: "test", LOG_LEVEL: "silent" }, timeout: 30_000, encoding: "utf8" }));
+      const publicCurves = () => publicProgressivePolars(db, original.physical.airfoilId, original.revisionId);
+      const current = await state(), history = await projection.history();
+      if (stage === 2) {
+        expect(readPoint()).toMatchObject({ status: 200, selected: 200, observation: "accepted", attemptId: id });
+        expect((await publicCurves()).flatMap(c => c.explanation.contributors ?? []).some(c => c.attemptId === id)).toBe(true);
+      }
+      expect(current).toMatchObject([{ quality: "accepted", current_result_attempt_id: id, withdrawals: 0, state: "complete", credited: stage === 2 }]);
+      await expect(withdraw(db, { audits: [{ audit: Buffer.concat([audit, Buffer.from(" ")]), roster }], order })).rejects.toThrow("Unreviewed");
+      await expect(withdraw(db, { audits: [{ audit, roster: Buffer.concat([roster, Buffer.from(" ")]) }], order })).rejects.toThrow("Unreviewed");
+      await expect(withdraw(db, { audits: [{ audit, roster }], order: Buffer.from(" ") })).rejects.toThrow("Unreviewed");
+      const preview = await run();
+      expect(preview.manifest?.plan).toMatchObject([{ resultAttemptId: id, gapUnit: true, clearSelection: true }]);
+      const changed = structuredClone(preview);
+      changed.manifest!.plan[0].crossedFaces[0][0]++;
+      await expect(run(changed)).rejects.toThrow("manifest changed");
+      const [missing] = await db.execute(sql`DELETE FROM solver_evidence_artifact_members WHERE archive_id=${root.archive}::uuid
+        AND member_path='openfoam/constant/polyMesh/faces' RETURNING artifact_id, "createdAt"::text AS created`);
+      try {
+        await expect(run(preview)).rejects.toThrow("archive");
+      } finally {
+        await db.execute(sql`INSERT INTO solver_evidence_artifact_members(archive_id,artifact_id,member_path,"createdAt")
+          VALUES(${root.archive}::uuid,${missing.artifact_id}::uuid,'openfoam/constant/polyMesh/faces',${missing.created}::timestamptz)`);
+      }
+      await db.execute(sql`UPDATE progressive_polar_fit_work SET source_version=source_version+1
+        WHERE prediction_id=${fixture.predictionId}`);
+      await expect(run(preview)).rejects.toThrow("changed since preview");
+      expect(await state()).toEqual(current);
+      const review = await run(), immutable = await retained();
+      // Force a late failure after the ledger insertion and classification.
+      // Scope the fault to this fixture's original pointer.
+      const trigger = sql.identifier("wall_cas_" + id.replaceAll("-", ""));
+      await db.execute(sql`CREATE TRIGGER ${trigger} BEFORE UPDATE OF current_result_attempt_id ON results
+        FOR EACH ROW WHEN (OLD.current_result_attempt_id=${sql.raw("'" + id + "'")}::uuid)
+        EXECUTE FUNCTION reject_result_interpretation_ledger_mutation()`);
+      try {
+        await expect(run(review)).rejects.toThrow("append-only");
+        expect(await state()).toEqual(current);
+        expect(await retained()).toEqual(immutable);
+      } finally {
+        await db.execute(sql`DROP TRIGGER ${trigger} ON results`);
+      }
+      expect(await run(review)).toMatchObject({ applied: true, unchanged: false });
+      const held = await state();
+      expect(held).toMatchObject([{ current_result_attempt_id: null, current_result_interpretation_id: null,
+        current_canonical_selection_id: null, quality: "rejected", projection: "rejected", reasons: ["crossed-airfoil-wall-v1"],
+        state: "gap", withdrawals: 1, credited: false, attempts: 1, active_seconds: 60, retry: false }]);
+      await expect(db.execute(sql`UPDATE results SET current_result_attempt_id=${id}::uuid WHERE id=${resultId}::uuid`)).rejects.toThrow();
+      await expect(db.execute(sql`UPDATE result_classifications SET state='accepted' WHERE result_attempt_id=${id}::uuid`)).rejects.toThrow();
+      await expect(db.execute(sql`DELETE FROM result_wall_withdrawals WHERE result_attempt_id=${id}::uuid`)).rejects.toThrow();
+      await (await import("../src/polar-cache")).refreshPolarClassificationsForJob(db, original.physical.airfoilId,
+        fixture.execution.revision.id, fixture.composed.jobId);
+      expect(await state()).toEqual(held);
+      await expect(readHistoricalProgressiveFit(db, modelId)).rejects.toThrow("excluded");
+      const fit = (await fixture.acquire())!;
+      const request = buildProgressiveFitRequest(fit);
+      expect(request.observations).toMatchObject([{ attempt_id: id, eligible: false, coefficients: null,
+        exclusion_reason: "crossed-airfoil-wall-v1" }]);
+      expect(request.histories).toEqual([]);
+      const response = await fitUsingPython(request);
+      expect(response.estimate.contributors).toEqual([]);
+      const stored = await storeProgressivePolarFit(db, fit, request, response);
+      expect(await run(review)).toMatchObject({ applied: true, unchanged: true });
+      expect((await readHistoricalProgressiveFit(db, stored)).request).toEqual(request);
+      expect(await state()).toEqual(held);
+      expect(await retained()).toEqual(immutable);
+      expect(await projection.history()).toEqual(history);
+      if (stage === 2) {
+        expect(readPoint()).toMatchObject({ status: 200, selected: 404, observation: "rejected", attemptId: id,
+          cl: 0.7, cd: 0.025 });
+        const curves = await publicCurves();
+        expect(curves.flatMap(c => c.explanation.contributors ?? []).some(c => c.attemptId === id)).toBe(false);
+        expect(curves.flatMap(c => c.curves).some(c => c.method === "neuralfoil")).toBe(true);
+      }
+    } finally { trusted.mockRestore(); }
+  }, 120_000);
+
+  it.each(["healthy","withdraw"] as const)("withdraws crossed wall histories independently of sibling credit (%s)", async sibling => {
+    const source = await legacySource("needs_urans", true, 1, false, "wall", 3, sibling);
+    const healthy = sibling === "healthy";
+    const projection = await attachCurrentInterpretationProjection(healthy ? source.siblingId! : source.id);
+    const { run, state, trusted } = await wallReviewFixture(source, !healthy);
+    try {
+      const [before] = await state();
+      const preview = await run();
+      expect(preview.manifest?.plan).toHaveLength(healthy ? 1 : 2);
+      expect(preview.manifest?.plan.every(p => !p.gapUnit && p.unitId === source.fixture.leases[0].id)).toBe(true);
+      expect(await run(preview)).toMatchObject({ applied: true, unchanged: false });
+      const [after] = await state();
+      expect(after).toMatchObject({ state: before.state, active_seconds: before.active_seconds, attempts: before.attempts,
+        quality: "rejected", retry: false, withdrawals: healthy ? 1 : 2,
+        current_result_attempt_id: healthy ? source.siblingId : null,
+        projection: healthy ? "accepted" : "rejected",
+        current_canonical_selection_id: healthy ? projection.canonicalSelectionId : null });
+      const fit = (await source.fixture.acquire())!;
+      const request = buildProgressiveFitRequest(fit);
+      expect(request.histories.map(h => h.observation.attempt_id)).toEqual(healthy ? [source.siblingId] : []);
+      expect(request.observations.filter(o => o.exclusion_reason === "crossed-airfoil-wall-v1")).toHaveLength(healthy ? 1 : 2);
+      expect(await run(preview)).toMatchObject({ unchanged: true });
+    } finally { trusted.mockRestore(); }
+  }, 120_000);
+
+  it.each(["wall-first", "order-first"] as const)("withdraws crossed wall overlapping requested order only once (%s)", async mode => {
+    const { withdrawSteadyMomentum } = await import("../src/recover-ambiguous-rans-force-generations");
+    const source = await legacySource("accepted", false, 1, false, "wall-mismatch");
+    const { run, state, root, dictionary, trusted } = await wallReviewFixture(source, false, true);
+    try {
+      const fixture = source.fixture, lease = fixture.leases[0];
+      const [scope] = await db.execute(sql`SELECT current_plan_revision_id FROM sim_campaigns WHERE id=${lease.campaignId}::uuid`);
+      const selection = { campaignId: lease.campaignId, epochId: lease.epochId, generationId: lease.generationId,
+        planRevisionId: String(scope.current_plan_revision_id), attempts: [{ ...source.selection.attempts[0],
+          unitId: lease.id, archiveId: root.archive, blobId: root.blob, dictionaryId: dictionary.id, dictionarySha256: dictionary.sha256 }] };
+      const orderReview = await withdrawSteadyMomentum(db, selection);
+      const initial = await run(), reason = "rans-momentum-scheme-mismatch";
+      expect(initial.manifest?.plan[0].order?.reason).toBe(reason);
+      if (mode === "order-first") {
+        await withdrawSteadyMomentum(db, selection, { apply: true, manifest: orderReview.manifest });
+        await expect(run(initial)).rejects.toThrow("changed since preview");
+      } else {
+        await run(initial);
+      }
+      const fit = (await fixture.acquire())!;
+      const request = buildProgressiveFitRequest(fit);
+      const stored = await storeProgressivePolarFit(db, fit, request, await fitUsingPython(request));
+      const queue = () => db.execute(sql`SELECT * FROM progressive_polar_fit_work WHERE prediction_id=${fixture.predictionId}`);
+      const before = await queue();
+      if (mode === "order-first") {
+        const updated = await run();
+        expect(updated.manifest?.plan[0]).toMatchObject({ priorOrderHold: true, gapUnit: false, clearSelection: false });
+        await run(updated);
+      } else {
+        expect((await withdrawSteadyMomentum(db, selection)).unchanged).toBe(true);
+        expect((await withdrawSteadyMomentum(db, selection, { apply: true, manifest: orderReview.manifest })).unchanged).toBe(true);
+      }
+      expect(await state()).toMatchObject([{ quality: "rejected", state: "gap", withdrawals: 1, retry: false,
+        reasons: mode === "order-first" ? [reason] : ["crossed-airfoil-wall-v1", reason] }]);
+      await (await import("../src/polar-cache")).refreshPolarClassificationsForJob(db, lease.physical.airfoilId,
+        fixture.execution.revision.id, fixture.composed.jobId);
+      expect((await state())[0].reasons).toContain(reason);
+      expect(await queue()).toEqual(before);
+      expect((await readHistoricalProgressiveFit(db, stored)).request).toEqual(request);
+      expect((await run()).unchanged).toBe(true);
+    } finally { trusted.mockRestore(); }
   }, 120_000);
 
   it("withdraws only a proved stale RANS field endpoint and prevents reclassification or stale fit replay", async () => {

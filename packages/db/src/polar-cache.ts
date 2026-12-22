@@ -899,10 +899,12 @@ async function upsertClassification(
       .values(values)
       .onConflictDoUpdate({
         target: resultClassifications.resultAttemptId,
-        // A classifier computed before a reviewed field withdrawal must not
+        // A classifier computed before a reviewed endpoint or wall withdrawal must not
         // overwrite that decision when its upsert finally acquires the row.
         setWhere: sql`(${resultClassifications.state}='rejected'
-          AND ${STALE_RANS_FIELDS}=ANY(${resultClassifications.reasons})) IS NOT TRUE`,
+          AND (${STALE_RANS_FIELDS}=ANY(${resultClassifications.reasons})
+            OR EXISTS (SELECT FROM result_wall_withdrawals w
+              WHERE w.result_attempt_id="result_classifications"."result_attempt_id"))) IS NOT TRUE`,
         set: {
           regime: values.regime,
           classifierVersion: values.classifierVersion,
@@ -921,6 +923,10 @@ async function upsertClassification(
     .values(values)
     .onConflictDoUpdate({
       target: resultClassifications.resultId,
+      // Preserve the original reasons only while this withdrawn cell has
+      // no replacement. A new selected generation owns its own projection.
+      setWhere: sql`NOT EXISTS (SELECT FROM result_wall_withdrawals w JOIN results r ON r.id=w.result_id
+        WHERE w.result_id="result_classifications"."result_id" AND r.current_result_attempt_id IS NULL)`,
       set: {
         regime: values.regime,
         classifierVersion: values.classifierVersion,

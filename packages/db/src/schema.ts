@@ -2346,6 +2346,28 @@ export const solverEvidenceArchives = pgTable(
   }),
 );
 
+/** Immutable exclusion receipt. Raw attempts, interpretations and selections remain intact. */
+export const resultWallWithdrawals = pgTable("result_wall_withdrawals", {
+  resultAttemptId: uuid("result_attempt_id").primaryKey(),
+  resultId: uuid("result_id").notNull(),
+  reviewSignature: text("review_signature").notNull(),
+  auditSha256: text("audit_sha256").notNull(),
+  proof: jsonb("proof").$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, t => ({
+  owner: foreignKey({ name: "wall_withdrawal_owner", columns: [t.resultAttemptId, t.resultId],
+    foreignColumns: [resultAttempts.id, resultAttempts.resultId] }).onDelete("cascade"),
+  byResult: index("result_wall_withdrawals_result_idx").on(t.resultId),
+  proofShape: check("wall_withdrawal_proof", sql`COALESCE(
+    ${t.reviewSignature} ~ '^[0-9a-f]{64}$' AND ${t.auditSha256} ~ '^[0-9a-f]{64}$'
+    AND jsonb_typeof(${t.proof})='object' AND octet_length(${t.proof}::text)<=16384
+    AND ${t.proof}->>'resultAttemptId'=${t.resultAttemptId}::text AND ${t.proof}->>'resultId'=${t.resultId}::text
+    AND ${t.proof}->>'auditSha256'=${t.auditSha256}
+    AND ${t.proof}->>'wallSha256' ~ '^[0-9a-f]{64}$' AND ${t.proof}->>'evidenceSignature' ~ '^[0-9a-f]{64}$'
+    AND ${t.proof}->>'sourceSignature' ~ '^[0-9a-f]{64}$'
+    AND jsonb_array_length(${t.proof}->'crossedFaces')>0, false)`),
+}));
+
 /**
  * Maps an existing logical evidence-artifact row to its relative tar member.
  * The migration owner trigger proves that member and archive share the same

@@ -1,3 +1,4 @@
+import { CROSSED_WALL_REASON } from "@aerodb/core/polar-fit";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import {
@@ -169,7 +170,17 @@ function needsRejection(classification: Row | null | undefined, reason: string) 
 
 /** Membership alone is not contribution: a corrected refit retains excluded
  * source membership for replay. Do not repeatedly invalidate that safe model. */
-function usesWithdrawnSource(model: Row, attemptId: string, reason: string) {
+function usesWithdrawnSource(model: Row, attemptId: string, reason: string, jointlyWithdrawn = false) {
+  // A joint wall + order exclusion can already be reflected in the current
+  // fit. It has exactly one empty observation and no history or contribution.
+  if (jointlyWithdrawn) {
+    const direct = model.request?.observations?.filter((item: Row) => item.attempt_id === attemptId);
+    if (direct?.length === 1 && direct[0].exclusion_reason === CROSSED_WALL_REASON &&
+      direct[0].eligible === false && direct[0].coefficients === null && direct[0].standard_error === null &&
+      Array.isArray(model.request?.histories) && !model.request.histories.some((h: Row) => h.observation?.attempt_id === attemptId) &&
+      Array.isArray(model.response?.estimate?.contributors) &&
+      !model.response.estimate.contributors.some((c: Row) => c.attempt_id === attemptId)) return false;
+  }
   const observations = [
     ...(Array.isArray(model.request?.observations) ? model.request.observations : []),
     ...(Array.isArray(model.request?.histories) ? model.request.histories.map((h: Row) => h.observation) : []),
@@ -240,7 +251,12 @@ export async function verifyStaleSelectedRansAcceptance(
     inputEvidenceSignature: inputSignature, lineageSignature: analysisContentHash(json(lineage)) };
 }
 
-async function producer(db: DB, chosen: AmbiguousRansForceGenerationSelection, raw: Row, lock: boolean) {
+/** Production custody for an independently reviewed hub attempt, without granting a retry. */
+export function reviewedHubProducer(db: DB, raw: Row, lock: boolean) {
+  return producer(db, { scope: "hub" }, { ...raw, reviewed_job: raw.sim_job_id }, lock);
+}
+
+async function producer(db: DB, chosen: Pick<AmbiguousRansForceGenerationSelection, "scope">, raw: Row, lock: boolean) {
   const [job] = await db.execute<Row>(sql`SELECT id,engine_job_id,campaign_id,airfoil_id,bc_ids,
     simulation_preset_revision_id,status,engine_state,"ingestedAt",ingest_lease_token,ingest_lease_expires_at,request_payload
     FROM sim_jobs WHERE id=${raw.reviewed_job}::uuid ${lock ? sql`FOR UPDATE` : sql``}`);
@@ -593,8 +609,11 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
           AND member.model_id IN (fit.model_id,fit.policy_refresh_model_id))
       ORDER BY fit.prediction_id LIMIT 513 ${lock ? sql`FOR UPDATE OF fit` : sql``}`);
     requireMatch(fits.length <= 512, `${raw.id}: affected fits exceed the reviewed bound`);
+    const jointlyWithdrawn = order && !rejectAttempt && classification?.reasons?.includes(CROSSED_WALL_REASON) &&
+      (await db.execute(sql`SELECT FROM result_wall_withdrawals WHERE result_attempt_id=${raw.id}::uuid
+        AND proof->'order'->>'reason'=${reason}`)).length === 1;
     const affectedFits = fits.filter(fit => rejectAttempt && receipt && fit.target_id === receipt.work.target_id &&
-      fit.epoch_id === receipt.generation.epoch_id || fit.attached.some((model: Row) => usesWithdrawnSource(model, raw.id, reason)));
+      fit.epoch_id === receipt.generation.epoch_id || fit.attached.some((model: Row) => usesWithdrawnSource(model, raw.id, reason, !!jointlyWithdrawn)));
     const retireCanonicalCaches = clearCurrentPointer || stalePair || rejectResultProjection;
     const revisionFits = retireCanonicalCaches ? await db.execute<Row>(sql`SELECT id FROM polar_fit_sets
       WHERE airfoil_id=${raw.airfoil_id}::uuid AND simulation_preset_revision_id=${raw.simulation_preset_revision_id}::uuid
