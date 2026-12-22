@@ -325,10 +325,14 @@ def test_marched_initializer_caps_cold_and_warm_without_changing_transient(
         def _force_coeffs_dict(self):
             return {}
 
+        def _turbulence(self):
+            return SimpleNamespace(div_schemes={})
+
         def write(self, directory):
             self._case_dir = Path(directory)
             (self._case_dir / "0").mkdir(parents=True, exist_ok=True)
             self._write_control_dict()
+            self._write_fv_schemes(self._turbulence())
 
     class MarchRunner:
         external_paths_visible = True
@@ -555,6 +559,7 @@ def _precalc_march_journey(
             self.commands, self.solves, self.initializers, self.restarts = [], [], [], []
             self.failed_bytes = {}
             self.failed_outer_passes = []
+            self.outer_schemes = []
             self.angle = 0
             self.solve_angles = []
 
@@ -592,6 +597,8 @@ def _precalc_march_journey(
                 self.solves.append((directory.name, app, duration, timeout))
                 self.solve_angles.append(self.angle)
                 if app == "simpleFoam":
+                    if outer:
+                        self.outer_schemes.append((directory / "system/fvSchemes").read_bytes())
                     iterations = int(entry(directory, "endTime"))
                     start_iteration = int(pipeline._latest_time(directory))
                     self.initializers.append((directory.name, iterations))
@@ -804,6 +811,11 @@ def test_precise_march_outer_numerical_failure_reaches_urans_without_repeating_s
         ("polar", 50), ("polar", 50),  # Existing single upwind retry.
         ("polar", 100 if recovered else 50), ("transient_a1", 600),
     ]
+    original, retry, following = journey.inner.outer_schemes
+    assert b"div(phi,U) bounded Gauss linearUpwind grad(U);" in b" ".join(original.split())
+    assert b"div(phi,U) bounded Gauss upwind;" in b" ".join(retry.split())
+    assert following == original
+    assert not result.attempts[1].outcome.first_order_fallback
     assert not any(slug == "transient_a0" and app == "simpleFoam"
                    for slug, app, *_ in journey.inner.solves)
     assert journey.profile.model_dump(mode="json") == journey.original

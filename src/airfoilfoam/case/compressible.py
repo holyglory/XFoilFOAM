@@ -196,7 +196,7 @@ class CompressibleCaseBuilder(CaseBuilder):
             libraries.append(Raw('"/opt/xfoilfoam-thermophysics/lib/libxfoilfoamSteadyConvergence.so"'))
         return {"libs": libraries} if libraries else {}
 
-    def _write_fv_schemes(self, turb) -> None:
+    def _fv_schemes(self, turb) -> dict:
         transient = self.solver_family != "rhoSimpleFoam"
         schemes = {
             "ddtSchemes": {"default": "localEuler" if self.local_steady else "Euler" if transient else "steadyState"},
@@ -226,7 +226,7 @@ class CompressibleCaseBuilder(CaseBuilder):
                 "div(phid,p)": "Gauss upwind", "div((phi|interpolate(rho)),p)": prefix + "Gauss upwind",
                 "div(((rho*nuEff)*dev2(T(grad(U)))))": "Gauss linear", **turb.div_schemes,
             }
-        write_foam_dict(self._p("system", "fvSchemes"), "dictionary", "fvSchemes", schemes)
+        return schemes
 
     def _write_fv_solution(self, turb) -> None:
         transport = {"solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": 1e-8, "relTol": 0.01}

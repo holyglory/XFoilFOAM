@@ -93,6 +93,16 @@ def foam_file_header(class_name: str, object_name: str, location: str | None = N
     )
 
 
+def render_foam_dict(
+    class_name: str,
+    object_name: str,
+    entries: dict[str, Any],
+    location: str | None = None,
+) -> str:
+    body = "\n".join(_render_entries(entries, 0))
+    return foam_file_header(class_name, object_name, location) + "\n" + body + "\n"
+
+
 def write_foam_dict(
     path: Path,
     class_name: str,
@@ -102,9 +112,7 @@ def write_foam_dict(
 ) -> None:
     """Write a complete OpenFOAM dictionary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = "\n".join(_render_entries(entries, 0))
-    text = foam_file_header(class_name, object_name, location) + "\n" + body + "\n"
-    path.write_text(text)
+    path.write_text(render_foam_dict(class_name, object_name, entries, location))
 
 
 def render_field(

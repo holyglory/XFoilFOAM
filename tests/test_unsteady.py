@@ -2772,7 +2772,7 @@ def test_missing_coefficient_evidence_is_infrastructure_and_never_promotes(
     assert all("no coefficient.dat" in item.outcome.error for item in result.attempts)
 
 
-def _rans_contour_finalization_case(tmp_path, monkeypatch):
+def _rans_contour_finalization_case(tmp_path, monkeypatch, *, energy=None):
     """Real case writing/classification/rendering/archival; only CFD execution
     and foamToVTK are recorded test doubles. No shared fixtures are mutated."""
     import meshio
@@ -2796,7 +2796,7 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch):
     controls = SimpleNamespace(
         convergence="none", bad_fields={"p"}, failure=None,
         coefficients=(0.4, 0.02, -0.01), raw={}, solve_calls=0,
-        first_order_fallback=False, solve_schemes=[], failed_pass_raw={},
+        first_order_fallback=False, solve_schemes=[], failed_pass_raw={}, cold_end=3000,
     )
     params = pipeline.SolverParams(
         flow_solver_family="simpleFoam", warm_start=True,
@@ -2818,7 +2818,7 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch):
         controls.solve_schemes.append(solver_params.momentum_scheme)
         assert solver_params.n_iterations == 3000
         failed_pass = controls.first_order_fallback and solver_params.momentum_scheme == "linearUpwind"
-        last_iteration = 1328 if failed_pass else 3000
+        last_iteration = 1328 if failed_pass else controls.cold_end
         coeff = directory / "postProcessing/forceCoeffs1/0/coefficient.dat"
         coeff.parent.mkdir(parents=True, exist_ok=True)
         lines = ["# Time Cd Cl CmPitch"]
@@ -2834,7 +2834,7 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch):
         coeff.write_text("\n".join(lines) + "\n")
         fields = directory / str(last_iteration)
         fields.mkdir(exist_ok=True)
-        for name in ("U", "p", "k", "nut"):
+        for name in ("U", "p", "k", "nut", *(("T",) if energy else ())):
             (fields / name).write_text(
                 f"isolated raw {name} field fixture; "
                 + ("nonfinite\n" if name in controls.bad_fields else "finite\n")
@@ -2849,11 +2849,11 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch):
         log = f"Time = {last_iteration}\nSolving for Ux, Initial residual = 0.1\n"
         if failed_pass:
             controls.failed_pass_raw = raw
-            return RunResult("simpleFoam", 1, log + "Floating point exception\n")
+            return RunResult(solver_params.flow_solver_family, 1, log + "Floating point exception\n")
         controls.raw = raw
         if controls.convergence == "residual":
-            log += "SIMPLE solution converged in 3000 iterations\n"
-        return RunResult("simpleFoam", 0, log)
+            log += f"SIMPLE solution converged in {last_iteration} iterations\n"
+        return RunResult(solver_params.flow_solver_family, 0, log)
 
     class RecordedRunner:
         external_paths_visible = True
@@ -2883,18 +2883,41 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch):
             return RunResult(command, 0, "")
 
     runner = RecordedRunner()
+    if energy is not None:
+        from airfoilfoam.models import PolarRequest
+        from airfoilfoam.openfoam.execution import configure_flow_execution
+        from airfoilfoam.thermodynamics import GasThermodynamics, ThermodynamicState
+
+        gas = GasThermodynamics(
+            gas_constant=287.05, heat_capacity_cp=1005, transport_model="constant",
+            reference_dynamic_viscosity=1.82e-5, reference_temperature_k=298, prandtl=0.71,
+            provenance="isolated marched compressible dictionary regression",
+        )
+        state = ThermodynamicState(temperature_k=298, pressure_pa=100000)
+        fluid = pipeline.FluidProperties(
+            density=gas.density(state), dynamic_viscosity=gas.dynamic_viscosity(298), gas=gas,
+        )
+        params = params.model_copy(update={
+            "flow_solver_family": "rhoSimpleFoam", "turbulent_prandtl": 0.85,
+            "compressible_energy_form": energy[0], "compressible_energy_advection": energy[1],
+            "compressible_startup": "uniform_freestream",
+        })
+        configure_flow_execution(runner, PolarRequest(
+            airfoil={"name": "ag26", "coordinates": source.read_text()}, fluid=fluid, flow_state=state,
+            solver=params, aoa={"angles": [-1, 0, 1]}, chord_lengths=[1.0], speeds=[10.0],
+        ))
     monkeypatch.setattr(pipeline, "solve_cold_steady", recorded_solve)
     monkeypatch.setattr(pipeline, "_publish_steady_seed", lambda *_a, **_k: pytest.fail(
         "rejected attempt must never publish an accepted warm-start seed"
     ))
 
-    def run(marched=False, *, aoas=None, profile=None, cancel_check=None):
+    def run(marched=False, *, aoas=None, profile=None, cancel_check=None, render_images=True):
         profile = profile or params
         if marched:
             return solve_polar_marched(
                 case_dir, mesh_dir, airfoil, 1.0, 10.0, fluid, roughness,
                 pipeline.resolve_mesh_params(mesh_params, spec, fluid), profile, mesher, runner,
-                aoas or [0.0], render_images=True, solver_timeout=7200,
+                aoas or [0.0], render_images=render_images, solver_timeout=7200,
                 media_budget_s=600, cancel_check=cancel_check,
             )
         return pipeline.run_case(
@@ -2908,6 +2931,227 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch):
         airfoil=airfoil, spec=spec, fluid=fluid, roughness=roughness,
         mesh_params=mesh_params, runner=runner, recorded_solve=recorded_solve,
     )
+
+
+@pytest.mark.parametrize("requested,energy", [
+    ("linearUpwind", None),
+    ("upwind", None),
+    ("linearUpwind", ("sensibleInternalEnergy", "momentum")),
+    ("linearUpwind", ("sensibleEnthalpy", "momentum")),
+    ("linearUpwind", ("sensibleEnthalpy", "upwind")),
+])
+def test_march_uses_requested_order_after_accepted_fallback_and_anchor_restore(
+    archive_tmp_path, monkeypatch, requested, energy,
+):
+    """Run the actual march, hold reducer, checkpoint and evidence writer on recorded CFD."""
+    import json
+    from airfoilfoam.evidence_store import extract_verified_evidence_archive
+    from airfoilfoam.jobs import _outcome_to_point
+
+    publish = pipeline._publish_steady_seed
+    case = _rans_contour_finalization_case(archive_tmp_path, monkeypatch, energy=energy)
+    monkeypatch.setattr(pipeline, "_publish_steady_seed", publish)
+    case.params.momentum_scheme = requested
+    case.controls.first_order_fallback = requested == "linearUpwind"
+    case.controls.bad_fields = set()
+    case.controls.convergence = "residual"
+    writes, starts = [], []
+    application = case.runner.application
+
+    def inspect(directory, command, **kwargs):
+        if ".type -value" in command:
+            return RunResult(command, 0, "fixedValue\n")
+        return application(directory, command, **kwargs)
+
+    def cold(directory, *args, **kwargs):
+        writes.append((directory / "system/fvSchemes").read_bytes())
+        return case.recorded_solve(directory, *args, **kwargs)
+
+    def warm(directory, app, n_proc, timeout):
+        assert app == case.params.flow_solver_family and n_proc == 1
+        start = int(pipeline._latest_time(directory))
+        checkpoint = directory / pipeline._STEADY_MARCH_STATE_DIR / "zero"
+        starts.append((start, (checkpoint / "system/fvSchemes").read_bytes()))
+        writes.append((directory / "system/fvSchemes").read_bytes())
+        end = start + 3000
+        (directory / str(end) / "uniform").mkdir(parents=True)
+        (directory / str(end) / "uniform/time").write_text(f"value {end};\n")
+        for field in ("U", "p", "k", "nut", *(("T",) if energy else ())):
+            (directory / str(end) / field).write_bytes((directory / str(start) / field).read_bytes())
+        coeff = directory / f"postProcessing/forceCoeffs1/{start}/coefficient.dat"
+        coeff.parent.mkdir(parents=True)
+        coeff.write_text("# Time Cd Cl CmPitch\n" + "".join(
+            f"{i} 0.02 0.4 -0.01\n" for i in range(start + 1, end + 1)
+        ))
+        return RunResult(app, 0, f"Time = {end}\nSIMPLE solution converged in 3000 iterations\n")
+
+    monkeypatch.setattr(pipeline, "solve_cold_steady", cold)
+    monkeypatch.setattr(case.runner, "application", inspect)
+    monkeypatch.setattr(case.runner, "solver", warm, raising=False)
+    result = case.run(True, aoas=[-1.0, 0.0, 1.0], render_images=False)
+    assert [a.outcome.error for a in result.attempts] == [None] * 3
+    assert [a.outcome.spec.aoa_deg for a in result.attempts] == [0, 1, -1]
+    assert case.controls.solve_schemes == (["linearUpwind", "upwind"] if requested == "linearUpwind" else ["upwind"])
+    assert b"div(phi,U) bounded Gauss upwind;" in b" ".join(writes[-3].split())
+    assert starts == [(3000, writes[-3])] * 2  # both warm branches started at the unmodified anchor
+    assert len(result.points) == 3 and case.params.momentum_scheme == requested
+    for attempt, index, executed in zip(result.attempts, (1, 2, 0), writes[-3:], strict=True):
+        outcome = attempt.outcome
+        assert pipeline._steady_seed_accepted(outcome)
+        assert outcome.first_order_fallback is (index == 1 and requested == "linearUpwind")
+        point = _outcome_to_point("recorded-march", attempt.slug, outcome)
+        assert point.first_order_fallback is outcome.first_order_fallback
+        assert "_steady_schemes_sha256" not in point.model_dump()
+        evidence = case.case_dir / f"a{index}/evidence"
+        manifest = (evidence / "evidence_manifest.json").read_bytes()
+        restored = archive_tmp_path / f"restored-{index}"
+        assert extract_verified_evidence_archive(
+            evidence / "engine_evidence.tar.zst", restored, compression="zstd", expected_manifest=manifest,
+        ) == len(json.loads(manifest)["files"])
+        assert (restored / "openfoam/system/fvSchemes").read_bytes() == executed
+        assert executed == (writes[-3] if outcome.first_order_fallback else writes[0])
+        if energy:
+            variable = "h" if energy[0] == "sensibleEnthalpy" else "e"
+            for name in ("U", variable, "K", "Ekp"):
+                low = outcome.first_order_fallback or (name != "U" and energy[1] == "upwind")
+                scheme = "upwind" if low else "linearUpwind limited"
+                assert f"div(phi,{name}) bounded Gauss {scheme};" in " ".join(executed.decode().split())
+
+
+@pytest.mark.parametrize("gas, fault", [
+    (False, "stale"), (True, "stale"), (True, "no_temperature"),
+    (False, "pressure"), (False, "clock"), (False, "force"), (True, "truncated_log"),
+    (True, "early"), (False, None), (True, None),
+])
+def test_warm_ceiling_archives_exact_fields_before_accepting_a_force_plateau(
+    archive_tmp_path, monkeypatch, gas, fault,
+):
+    """Reproduce the 2366 -> 5366 boundary through the marcher and real archive reader."""
+    import json
+    from airfoilfoam.evidence_store import extract_verified_evidence_archive
+    from airfoilfoam.openfoam.rans_hold import root_entry
+
+    case = _rans_contour_finalization_case(
+        archive_tmp_path, monkeypatch, energy=("sensibleInternalEnergy", "momentum") if gas else None,
+    )
+    case.controls.cold_end = 2366
+    case.controls.convergence = "residual"
+    case.controls.bad_fields = set()
+    published = []
+    monkeypatch.setattr(pipeline, "_publish_steady_seed",
+                        lambda _cache, _case, _foil, _chord, _mesh, spec, *_a, **_kw: published.append(spec.aoa_deg))
+    application = case.runner.application
+
+    def inspect(directory, command, **kwargs):
+        if ".type -value" in command:
+            return RunResult(command, 0, "fixedValue\n")
+        return application(directory, command, **kwargs)
+
+    def warm(directory, app, n_proc, timeout):
+        control = (directory / "system/controlDict").read_text()
+        start = int(pipeline._latest_time(directory))
+        end = int(root_entry(control, "endTime"))
+        interval = int(root_entry(control, "writeInterval"))
+        assert (start, end, interval) == (2366, 5366, 3000)
+        assert root_entry(control, "startFrom") == "latestTime"
+        assert root_entry(control, "deltaT") == "1"
+        assert "writeControl timeStep;" in " ".join(control.split("functions", 1)[1].split())
+        # An absolute cadence writes at 3000, but the elapsed cadence starts
+        # at the accepted field. Simulate lost writes independently of the generator.
+        elapsed = root_entry(control, "writeControl") == "runTime"
+        saved = start + interval if elapsed and fault != "stale" else end // interval * interval
+        if fault == "early":
+            saved = end = start + 473
+        fields = directory / str(saved)
+        (fields / "uniform").mkdir(parents=True)
+        (fields / "uniform/time").write_text(f"value {saved - (fault == 'clock')};\n")
+        for name in ("U", "p", "k", "nut", *(("T",) if gas else ())):
+            if (name, fault) not in (("T", "no_temperature"), ("p", "pressure")):
+                (fields / name).write_text(f"recorded field {name} at {saved}\n")
+        file = directory / f"postProcessing/forceCoeffs1/{start}/coefficient.dat"
+        file.parent.mkdir(parents=True)
+        file.write_text("# Time Cd Cl CmPitch\n" + "".join(
+            f"{i} 0.02 0.4 -0.01\n" for i in range(start + 1, end + 1 - (fault == "force"))
+        ))
+        log = "".join(f"Time = {i}\n" for i in range(start + 1, end + 1 - (fault == "truncated_log")))
+        if fault == "early":
+            log += f"SIMPLE solution converged in {end} iterations\n"
+        return RunResult(app, 0, log + "End\n")
+
+    monkeypatch.setattr(case.runner, "application", inspect)
+    monkeypatch.setattr(case.runner, "solver", warm, raising=False)
+    result = case.run(True, aoas=[0, 1], render_images=False)
+    assert len(result.attempts) == 2 and not result.promoted_to_urans
+    original, attempt = [item.outcome for item in result.attempts]
+    assert pipeline._steady_seed_accepted(original)
+    evidence = case.case_dir / "a1/evidence"
+    manifest = (evidence / "evidence_manifest.json").read_bytes()
+    restored = archive_tmp_path / "warm-readback"
+    assert extract_verified_evidence_archive(
+        evidence / "engine_evidence.tar.zst", restored, compression="zstd", expected_manifest=manifest,
+    ) == len(json.loads(manifest)["files"])
+    assert root_entry((restored / "openfoam/system/controlDict").read_text(), "writeControl") == "runTime"
+    force = restored / "openfoam/postProcessing/forceCoeffs1/2366/coefficient.dat"
+    assert pipeline.analyze_rans_hold(force).certified  # Even every adversarial force record holds.
+    if fault not in (None, "early"):
+        assert attempt.failure_disposition == FailureDisposition.infrastructure
+        assert "Warm RANS" in attempt.error
+        assert not attempt.converged and attempt.rans_hold_certificate is None
+        assert not pipeline._steady_seed_accepted(attempt)
+        assert len(result.points) == 1 and published == [0]
+        if fault == "stale":
+            assert (restored / "time_directories/3000/U").is_file()
+            assert not (restored / "time_directories/5366").exists()
+    else:
+        end = 2839 if fault == "early" else 5366
+        assert attempt.error is None and pipeline._steady_seed_accepted(attempt)
+        assert attempt.rans_hold_certificate.end_iteration == end
+        assert (restored / f"time_directories/{end}/U").read_text() == f"recorded field U at {end}\n"
+        assert len(result.points) == 2 and published == [0, 1]
+
+
+@pytest.mark.parametrize("drift", ["carried", "post-solve"])
+def test_march_refuses_unrecognized_or_changed_steady_schemes(archive_tmp_path, monkeypatch, drift):
+    """A changed dictionary must never be repaired as a fallback or published as executed."""
+    publish = pipeline._publish_steady_seed
+    case = _rans_contour_finalization_case(archive_tmp_path, monkeypatch)
+    monkeypatch.setattr(pipeline, "_publish_steady_seed", publish)
+    case.controls.first_order_fallback = True
+    case.controls.bad_fields = set()
+    case.controls.convergence = "residual"
+    schemes = case.case_dir / "system/fvSchemes"
+    altered = b"unrecognized dictionary fixture\n"
+    anchor = case.case_dir / "a0/evidence/engine_evidence.tar.zst"
+    pinned = []
+    if drift == "carried":
+        snapshot = pipeline._snapshot_steady_march_state
+
+        def change_carried(directory, name):
+            checkpoint = snapshot(directory, name)
+            pinned.append(anchor.read_bytes())
+            schemes.write_bytes(altered)
+            return checkpoint
+
+        monkeypatch.setattr(pipeline, "_snapshot_steady_march_state", change_carried)
+        monkeypatch.setattr(case.runner, "solver", lambda *a, **k: pytest.fail("unverified warm start"), raising=False)
+    else:
+        def change_after_solve(*args, **kwargs):
+            result = case.recorded_solve(*args, **kwargs)
+            if result.ok:
+                schemes.write_bytes(altered)
+            return result
+
+        monkeypatch.setattr(pipeline, "solve_cold_steady", change_after_solve)
+    result = case.run(True, aoas=[0, 1] if drift == "carried" else [0], render_images=False)
+    failed = result.attempts[-1].outcome
+    assert failed.failure_disposition == FailureDisposition.infrastructure
+    assert "fvSchemes" in failed.error and not failed.evidence_artifacts
+    assert schemes.read_bytes() == altered
+    assert not result.promoted_to_urans
+    if drift == "carried":
+        assert result.points == result.attempts[:1] and pinned == [anchor.read_bytes()]
+    else:
+        assert not result.points and not anchor.exists()
 
 
 @pytest.mark.parametrize("marched", [False, True])

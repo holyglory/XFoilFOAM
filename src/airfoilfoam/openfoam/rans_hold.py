@@ -46,16 +46,24 @@ def root_entry(text, name, value=None):
     return re.sub(pattern, lambda _match: f"{name} {value};", text)
 
 
+def restart_control(control: str, end: int, steps: int) -> str:
+    """Write once after this many steady steps, independent of the saved time index."""
+    # timeStep follows the inherited global iteration index. For a fixed
+    # deltaT of 1, runTime counts from this invocation's actual restart time.
+    # Only root controls change. Keep the per-step forceCoeffs clock intact.
+    for name, value in {"startFrom": "latestTime", "stopAt": "endTime", "endTime": end,
+                        "writeControl": "runTime", "writeInterval": steps}.items():
+        control = root_entry(control, name, value)
+    return control
+
+
 def hold_dictionaries(control, solution, end, steps):
     if not re.search(r"\bSIMPLE\s*\{", solution) or re.search(r"\bPIMPLE\s*\{", solution):
         raise InfrastructureError("RANS hold requires a steady SIMPLE dictionary")
     updated_solution, count = re.subn(r"\bresidualControl\s*\{[^{}]*\}", "residualControl {}", solution)
     if count != 1:
         raise InfrastructureError("RANS hold requires one flat generated residual control")
-    updated_control = control
-    for name, value in {"startFrom": "latestTime", "stopAt": "endTime", "endTime": end,
-                        "writeControl": "runTime", "writeInterval": steps, "purgeWrite": 3}.items():
-        updated_control = root_entry(updated_control, name, value)
+    updated_control = root_entry(restart_control(control, end, steps), "purgeWrite", 3)
     return updated_control, updated_solution
 
 
@@ -71,6 +79,39 @@ def latest_iteration(directory):
         if math.isfinite(value) and value >= 0 and value.is_integer() and (child / "U").is_file():
             values.append(int(value))
     return max(values) if values else None
+
+
+def require_warm_terminal(evidence: Path, log_path: Path, start: int, limit: int, compressible: bool) -> None:
+    """Bind the archived warm force endpoint to the solver and its own saved state."""
+    raw = evidence / "openfoam"
+    control = (raw / "system/controlDict").read_text()
+    if any(root_entry(control, k) != v for k, v in {
+        "startFrom": "latestTime", "stopAt": "endTime", "endTime": str(limit), "deltaT": "1",
+        "writeControl": "runTime", "writeInterval": str(limit - start),
+    }.items()):
+        raise InfrastructureError("Warm RANS archive lost the launch clock")
+    log = (raw / "logs" / log_path).read_text()
+    times = re.findall(r"(?m)^Time = ([^\n]+)$", log)
+    if not times or not times[-1].isdigit():
+        raise InfrastructureError("Warm RANS has no final solver iteration")
+    end = int(times[-1])
+    if not start < end <= limit or (end < limit and not parse_convergence(log).converged):
+        raise InfrastructureError("Warm RANS did not reach convergence or its iteration limit")
+    fields = evidence / "time_directories" / str(end)
+    required = ("U", "p", "T") if compressible else ("U", "p")
+    if any(not (fields / k).is_file() or not (fields / k).stat().st_size for k in required):
+        raise InfrastructureError("Warm RANS terminal flow fields do not match the final solver iteration")
+    clock = fields / "uniform/time"
+    if not clock.is_file() or root_entry(clock.read_text(), "value") != str(end):
+        raise InfrastructureError("Warm RANS retained field clock differs from the solver")
+    files = find_force_coefficient_files(raw)
+    if not files or not start <= float(files[-1].parent.name) < end:
+        raise InfrastructureError("Warm RANS has no force history for this angle")
+    rows = (line.split() for line in reversed(files[-1].read_text().splitlines())
+            if line.strip() and not line.lstrip().startswith("#"))
+    last = next(rows, None)
+    if not last or float(last[0]) != end:
+        raise InfrastructureError("Warm RANS force endpoint differs from the solver")
 
 
 def complete_rans_hold(directory, result, runner, parameters, spec, n_proc, timeout, cancel_check=None):
