@@ -6456,7 +6456,7 @@ def retirement_finite_d(tmp_path, monkeypatch, finite_d_request):
                            polar=polar.model_dump(mode="json"), point=point.model_dump(mode="json"))
 
 
-def _finite_retirement_read(volume, job, proof, archive, path):
+def _finite_retirement_read(volume, job, proof, archive, path, producer_point):
     """Round-trip the real file peer and registered signature function without network or a database."""
     import subprocess
     import sys
@@ -6465,7 +6465,15 @@ def _finite_retirement_read(volume, job, proof, archive, path):
         import {RetentionFiles} from './src/retention-files.ts';
         import {readFileSync,createReadStream} from 'node:fs';
         import {Readable} from 'node:stream';
-        const {volume,job,proof,archive,path}=JSON.parse(readFileSync(0,'utf8'));
+        import {strict as assert} from 'node:assert';
+        import {hasFastFiniteDHoldProof} from '../../packages/engine-client/src/fast-wake-hold.ts';
+        const {volume,job,proof,archive,path,producerPoint}=JSON.parse(readFileSync(0,'utf8'));
+        // Check the native hold continuation before the broker fixture alters the archive.
+        assert.equal(hasFastFiniteDHoldProof(producerPoint), true);
+        const guard = producerPoint.fast_finite_d_hold_guard;
+        assert.notEqual(guard.startup_sha256, guard.final_u_sha256);
+        assert.equal(hasFastFiniteDHoldProof({...producerPoint, fast_finite_d_hold_guard:
+          {...guard, startup_sha256: guard.final_u_sha256}}), false);
         const peer=new RetentionFiles(volume);
         await peer.reclaimClosedProgressiveFiles(job,[proof]);
         let finite;
@@ -6473,7 +6481,8 @@ def _finite_retirement_read(volume, job, proof, archive, path):
           AbortSignal.timeout(30000),undefined,value=>{finite=value});
         process.stdout.write(JSON.stringify({verified,finite}));
     """], cwd=Path(__file__).parents[1] / "apps/sweeper",
-        input=json.dumps(dict(volume=str(volume), job=job, proof=proof, archive=archive, path=str(path))),
+        input=json.dumps(dict(volume=str(volume), job=job, proof=proof, archive=archive, path=str(path),
+                              producerPoint=producer_point)),
         env={**os.environ, "AIRFOILFOAM_RETENTION_PYTHON": sys.executable}, text=True, capture_output=True, timeout=60)
     assert run.returncode == 0, run.stderr[-1200:]
     return json.loads(run.stdout)
@@ -6840,7 +6849,7 @@ def worker_retirement_job(tmp_path, monkeypatch, capsys, request):
     _write_json(root / "result.json", {"job_id": job, "state": state,
                 "polars": [{**(finite.polar if finite else {}), "points": attempts, "attempts": polar_attempts}]})
     if finite:
-        read = _finite_retirement_read(tmp_path, job, proof, archive, record.path)
+        read = _finite_retirement_read(tmp_path, job, proof, archive, record.path, finite.polar["attempts"][0])
         assert read["verified"] == reads[0]["restored"]
         # Complete the isolated broker fixture with the actual reported point
         # signature before issuing the ordinary file-removal receipt.

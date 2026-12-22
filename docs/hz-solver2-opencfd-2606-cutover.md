@@ -126,6 +126,12 @@ relative path, NUL, raw bytes and NUL to SHA-256. The predecessor has
 `fbd7a0c5c10cb7e754fc901808c65e9f5d787f9037dbf10a4016a68d02add966`.
 The driver verifies the separate destination fingerprint against the
 approved candidate tree at every step. A target file change needs a new review.
+The R105 journal runs from the original 0277 boundary through
+`0283_paused_fast_finite_d` and `0284_exact_crossed_wall_holds`. Check the
+timestamps and SQL hashes for the complete suffix. The historical staging
+selector and cold preparation helper are covered by the full deployment
+manifest, outside the 12-file writer digest. Re-pin the exact revision and
+manifest after any merge, even when the writer digest is unchanged.
 
 Under the common lock, promotion verifies the old tree and writer before
 switching the pointer. The new sweeper image carries the non-secret
@@ -180,6 +186,17 @@ drain, the expected engine application digest and the current 2606 numerics-2
 pool. Repeat the real current idle, research, queue, process, full delivery
 and owner checks. Record exact pre-change pool, transfer and writer states.
 Use a fresh shell and the reviewed unique build ID.
+
+Finite D defaults to disabled. The control handoff must leave the HZ
+profile intact. For a separately approved D engine installation, include
+the reviewed external HZ Compose override in the maintenance plan and
+verify that the effective environment of **both** `api` and `worker`
+contains `AIRFOILFOAM_ENABLE_FAST_FINITE_D=true`. The base Compose file
+does not forward that setting from `.env.deploy`. Keep HUB unchanged.
+If either service lacks the opt-in, hold commissioning. Require the exact
+reviewed engine build and application digest, the gateway capability and
+a fresh authenticated v1 worker probe before any D window. These checks
+grant no work.
 
 ```bash
 cd /opt/airfoils-pro/app

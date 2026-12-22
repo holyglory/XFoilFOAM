@@ -4785,7 +4785,7 @@ command=["/bin/bash","-c","repo_git=$(git rev-parse --path-format=absolute --git
 image="postgres:16-alpine"
 database="aerodb"
 user="aerodb"
-# Ordered SQL paths and bytes partition cluster capacity.
+# Each template has a separate fixture identity.
 templates={worker-custody={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/locks.sql"]},relation-retention={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql"]},legacy-transport={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/locks.sql"]},science-reclamation={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/cte.sql","scripts/dev/postgres/jsonb.sql"]},report-protocol={init_sql=["scripts/dev/postgres/pg16.sql","scripts/dev/postgres/jsonb.sql","scripts/dev/postgres/time.sql"]}}
 [[test.progressive-report-archive.check]]
 name="workspace"
@@ -4879,7 +4879,7 @@ requires=["seed"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/solver-history-storage.test.ts","test/result-history-storage.test.ts","test/attempt-evidence-gcs.test.ts","test/solver-history-service.test.ts","test/result-history-service.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
-# Legacy fixtures install historical schema in an empty clone without shared-DB setup.
+# Legacy schema needs an empty DB.
 [[test.progressive-report-archive.check]]
 name="legacy-report-storage"
 tier="development"
@@ -4925,8 +4925,7 @@ tier="development"
 requires=["workspace"]
 timeout_seconds=1200
 case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","custody"]
-# Each workload keeps its own deadline and diagnostics; database consumers
-# migrate and seed independent clones without serializing the native proof.
+# DB cases migrate and seed independent clones alongside native proof.
 cases=[
   {id="closed-job-native",args=["native"]},
   {id="closed-job-api",args=["api"],postgres="relation-retention"},
@@ -4938,7 +4937,7 @@ name="closed-job-file-verification"
 tier="development"
 requires=["workspace"]
 timeout_seconds=1800
-# The transaction fence needs visibility across sessions in a private database.
+# Shared fence across sessions in this private DB.
 env={NODE_ENV="test"}
 case_command=["/bin/sh","scripts/dev/check-closed-retention.sh","retirement"]
 cases=[{id="native-0",args=["0"]},{id="native-1",args=["1"]},{id="native-2",args=["2"]}]
@@ -5043,8 +5042,8 @@ name="force-history-api"
 tier="development"
 timeout_seconds=1200
 requires=["seed"]
-# Exclusive global admission waits for every shared hook to finish (even on failure).
-after=["archive-database","worker-replay","solver-history-storage","attempt-history-transition","attempt-history-replay"]
+# Exclusive admission waits for all shared hooks, including failed ones.
+after=["archive-database","worker-replay","solver-history-storage","attempt-history-transition","attempt-history-replay","pilot-client"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/api","test/exact-generation-public.test.ts","test/sync-remote-validation.test.ts"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
@@ -5070,14 +5069,17 @@ name="pilot-native"
 tier="development"
 requires=["workspace"]
 timeout_seconds=1200
-command=["/bin/bash","-ec",'. scripts/dev/retention-python.sh; export PYTHONPATH="$PWD/src"; exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -q tests/test_{deploy_sweeper_state,api,retention,rans_hold_continuation}.py -k "hz_transfer or hz_r100g or finite_d or rho_tail" --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"']
+# Rollback checks DB-wide idleness.
+cases=[{id="handoff",args=[],postgres="worker-custody"}]
+case_command=["/bin/bash","-ec",'. scripts/dev/retention-python.sh; [[ $PGDATABASE == dc2_case_* && -n $DATABASE_URL ]]; export PYTHONPATH="$PWD/src"; exec "$python" scripts/dev/run-test-scratch.py --tmpfs-fallback -- "$python" -m pytest -q tests/test_{deploy_sweeper_state,api,retention,rans_hold_continuation}.py -k "hz_transfer or hz_r100g or finite_d or rho_tail or fast_wake or test_compact_ or selector" --junitxml="$DEVCOORDINATOR_DIAGNOSTICS_DIR/report.xml"']
 diagnostic_sources=[{format="junit",path="report.xml"}]
 [[test.progressive-report-archive.check]]
 name="pilot-client"
 tier="development"
-requires=["workspace"]
+requires=["schema"]
 timeout_seconds=300
-command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/engine-client","test/local-time-step.test.ts","test/solver-budget.test.ts","test/progressive-execution.test.ts"]
+case_command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh"]
+cases=[{id="client",args=["@aerodb/engine-client","test/local-time-step.test.ts","test/solver-budget.test.ts","test/progressive-execution.test.ts"]},{id="routing",args=["@aerodb/sweeper","test/progressive-remote-admission.test.ts"]}]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
 # Disposable 0207/0208 schema with verified objects and installed consumers.
