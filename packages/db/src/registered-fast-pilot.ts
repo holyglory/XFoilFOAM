@@ -10,9 +10,10 @@ import { stablePilotCapabilities, wakeWorkerSha256 } from "./progressive-fast-wa
 import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT } from "./progressive-fast-wake";
 import { gasSelectorRequestVersion, rhoTailRequestVersion, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT } from "./progressive-fast-rho-tail";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
+import { isFastFiniteDRequest } from "../../engine-client/src/fast-rho-tail";
 import { isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
 import { pilotDispatchesClosed } from "./registered-fast-pilot-drain";
-import { cohortRegistration, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, rhoCohortHeader } from "./progressive-fast-rho-cohort";
+import { cohortRegistration, REGISTERED_FINITE_D, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, rhoCohortHeader } from "./progressive-fast-rho-cohort";
 
 export const REGISTERED_FAST_PILOT = "paused-fast-pilot-only-v3";
 export interface FastPilotReviews {
@@ -25,8 +26,8 @@ export interface FastPilotReviews {
 
 // Expiry closes permission to start. Only an explicit end releases exclusivity.
 // Also hold on a partially malformed tag, before interpreting the plan itself.
-export const fastPilotFenceSql = sql`(plan->>'version' IN ('3','4','5') OR
-  plan->>'policy' IN (${REGISTERED_FAST_PILOT},${REGISTERED_RHO_COHORT},${REGISTERED_RHO_COMPACT}))`;
+export const fastPilotFenceSql = sql`(plan->>'version' IN ('3','4','5','6') OR
+  plan->>'policy' IN (${REGISTERED_FAST_PILOT},${REGISTERED_RHO_COHORT},${REGISTERED_RHO_COMPACT},${REGISTERED_FINITE_D}))`;
 
 type PilotKind = "wake" | RhoPilotKind;
 const table = (kind: PilotKind, name: "policies" | "disables" | "claims" | "grants") =>
@@ -106,7 +107,12 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
     selectorDigest,solverId,until,purpose) : null;
   const cohort = cohortDigest ? await rhoCohortHeader(db,cohortDigest,solverId,until,purpose==="observation") : null;
   const compact = cohort?.policy===REGISTERED_RHO_COMPACT;
-  if (cohortDigest && (!cohort || worker.capabilities.fastRhoTailGatewayVersion!==1 ||
+  const finite = cohort?.policy===REGISTERED_FINITE_D;
+  if (cohortDigest && (!cohort || (finite ? worker.capabilities.fastFiniteDGatewayVersion!==1 ||
+      !cohort.engineBuild || cohort.engineBuild!==worker.capabilities.fastFiniteDEngineBuild ||
+      !cohort.applicationSha256 || !/^[0-9a-f]{64}$/.test(cohort.applicationSha256) ||
+      worker.plan.cpuCapacity!==96 || worker.plan.cpuBudget!==96 || !worker.plan.workerBuild
+      : worker.capabilities.fastRhoTailGatewayVersion!==1) ||
       (compact && worker.capabilities.fastRhoTailV2GatewayVersion!==2) ||
       analysisContentHash(cohort.worker)!==analysisContentHash(cohortRegistration(worker.plan)))) return null;
   const scope = cohort ?? gas ?? wake ?? rho;
@@ -119,7 +125,9 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
   const registration = worker.plan;
   const plan = {
     ...(cohort ? {
-      ...(compact ? {version:5 as const,policy:REGISTERED_RHO_COMPACT} : {version:4 as const,policy:REGISTERED_RHO_COHORT}),
+      ...(finite ? {version:6 as const,policy:REGISTERED_FINITE_D,engineBuild:cohort.engineBuild!,
+        applicationSha256:cohort.applicationSha256!} :
+        compact ? {version:5 as const,policy:REGISTERED_RHO_COMPACT} : {version:4 as const,policy:REGISTERED_RHO_COHORT}),
       cohortReviewSha256:cohortDigest!,memberCount:cohort.memberCount}
       : {version:3 as const,policy:REGISTERED_FAST_PILOT}),
     solverId, expiresAt: until.toISOString(),
@@ -132,7 +140,8 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
     // worker readiness above is only emitted after a fresh positive probe.
     workerCapabilitiesSha256: analysisContentHash({...stable, ...(v2Digest ? {fastGasSelectorV2GatewayVersion} : gas ? {fastGasSelectorGatewayVersion} : {}),
       ...(compact ? {fastRhoTailV2GatewayVersion} : {}),
-      ...(gas || rho || cohort ? {requiredGasProjectionVersion:1} : {})}),
+      ...(finite ? {fastFiniteDGatewayVersion:1,engineBuild:cohort.engineBuild} :
+        gas || rho || cohort ? {requiredGasProjectionVersion:1} : {})}),
     campaignId:scope.campaignId,epochId:scope.epochId,generationId:scope.generationId,planRevisionId:scope.planRevisionId,
     wakeReviewSha256:wakeDigest ?? null, wakeUnitIds:wake?.ids ?? [],
     rhoReviewSha256:rhoDigest ?? null, rhoUnitIds:rho?.ids ?? [],
@@ -141,7 +150,7 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
     ...(gas ? {gasUnitIds:gas.ids} : {}),
   } as const;
   if (wake?.previousWorker && (plan.version!==3 || wakeWorkerSha256(plan)!==wake.previousWorker)) return null;
-  return {plan,wakeSuccessor:!!wake?.previousWorker,fastWakeVersion,fastRhoTailVersion,fastRhoTailV2Version,fastGasSelectorVersion,fastGasSelectorV2Version};
+  return {plan,fastFiniteDVersion:worker.capabilities.fastFiniteDVersion,wakeSuccessor:!!wake?.previousWorker,fastWakeVersion,fastRhoTailVersion,fastRhoTailV2Version,fastGasSelectorVersion,fastGasSelectorV2Version};
 }
 
 export type FastPilotBinding = NonNullable<Awaited<ReturnType<typeof fastPilotBinding>>>;
@@ -167,6 +176,7 @@ export async function fastPilotDrainProbes(db: DB, plan: FastPilotBinding["plan"
   return {
     wake: !!plan.wakeReviewSha256 && capabilities.fastWakeGatewayVersion===1,
     rho: (plan.version===4 || !!plan.rhoReviewSha256) && capabilities.fastRhoTailGatewayVersion===1,
+    finiteD: plan.version===6 && capabilities.fastFiniteDGatewayVersion===1 && capabilities.fastFiniteDEngineBuild===plan.engineBuild,
     rhoV2: plan.version===5 && capabilities.fastRhoTailV2GatewayVersion===2,
     gas: !!plan.gasReviewSha256 && capabilities.fastGasSelectorGatewayVersion===1,
     gasV2: !!plan.gasV2ReviewSha256 && capabilities.fastGasSelectorV2GatewayVersion===2,
@@ -199,8 +209,9 @@ export async function ownsFastPilotClaim(
   db: DB, binding: FastPilotBinding, kind: PilotKind, unitId: string, token: string,
 ) {
   const {plan} = binding;
-  if (plan.version===4 || plan.version===5) {
-    if (plan.version===5 ? kind!=="rho_tail_v2" || binding.fastRhoTailV2Version!==2
+  if (plan.version===4 || plan.version===5 || plan.version===6) {
+    if (plan.version===6 ? kind!=="finite_d" || binding.fastFiniteDVersion!==1 :
+        plan.version===5 ? kind!=="rho_tail_v2" || binding.fastRhoTailV2Version!==2
                          : kind!=="rho_tail" || binding.fastRhoTailVersion!==1) return false;
     const [row] = await db.execute(sql`
       SELECT m.receipt,m.receipt_sha256 FROM progressive_fast_rho_cohort_members m
@@ -214,7 +225,7 @@ export async function ownsFastPilotClaim(
         AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)`);
     return !!row && analysisContentHash(row.receipt)===row.receipt_sha256;
   }
-  if (kind==="rho_tail_v2") return false;
+  if (kind==="rho_tail_v2" || kind==="finite_d") return false;
   const wake = kind==="wake";
   const v2 = kind==="gas_selector_v2";
   const gas = v2 || kind==="gas_selector";
@@ -240,6 +251,12 @@ export async function matchesFastPilotDispatch(
   const {plan} = binding;
   if (envelope.solverId!==plan.solverId || scope.generationId!==plan.generationId || scope.epochId!==plan.epochId ||
       scope.stage!==2 || scope.units.length!==1 || scope.continuation || request.continue_from) return false;
+  if (plan.version===6) {
+    const [unit] = scope.units;
+    return !envelope.fastRhoRollout && envelope.fastFiniteD?.engineBuild===plan.engineBuild &&
+      envelope.fastFiniteD.applicationSha256===plan.applicationSha256 && unit.alpha===0 && unit.activeBudgetSeconds===900 &&
+      isFastFiniteDRequest(request) && ownsFastPilotClaim(db,binding,"finite_d",unit.unitId,unit.token);
+  }
   if (plan.gasV2ReviewSha256 || plan.gasReviewSha256) {
     const v2 = !!plan.gasV2ReviewSha256;
     return gasSelectorRequestVersion(request)===(v2 ? 2 : 1) &&

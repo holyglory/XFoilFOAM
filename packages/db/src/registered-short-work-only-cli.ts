@@ -17,7 +17,7 @@ async function main() {
   } });
   const [action] = positionals;
   if (positionals.length !== 1 || !action || !["preview","enable","status","verify-pilot","end"].includes(action) || !values.solver)
-    throw new Error("Usage: registered-short-work-only preview|enable|status|verify-pilot|end --solver UUID (preview/enable: --until UTC; enable/verify-pilot: --expect-sha256 SHA; end/verify-pilot: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA] or --gas-review-sha256 SHA or --gas-v2-review-sha256 SHA; v4/v5: --policy paused-fast-rho-cohort-v4|paused-fast-rho-compact-v5 --cohort-review-sha256 SHA)");
+    throw new Error("Usage: registered-short-work-only preview|enable|status|verify-pilot|end --solver UUID (preview/enable: --until UTC; enable/verify-pilot: --expect-sha256 SHA; end/verify-pilot: --window UUID; preview/enable: --policy subsonic-fast-targeted-only-v1|subsonic-fast-targeted-rho-only-v1|subsonic-steady-maintenance-v2|paused-fast-pilot-only-v3 [--wake-review-sha256 SHA] [--rho-review-sha256 SHA] or --gas-review-sha256 SHA or --gas-v2-review-sha256 SHA; v4/v5/v6: --policy paused-fast-rho-cohort-v4|paused-fast-rho-compact-v5|paused-fast-finite-d-v6 --cohort-review-sha256 SHA)");
   if ((action === "preview" || action === "enable") && (!values.until || !values.until.endsWith("Z")))
     throw new Error("An explicit absolute UTC expiry ending in Z is required");
   const cohortDigest = values["cohort-review-sha256"];

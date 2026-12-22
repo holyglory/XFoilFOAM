@@ -2,7 +2,7 @@ import {
   validateProgressiveExecutionScope,
   type ProgressiveExecutionScope,
 } from "../../engine-client/src/progressive-execution";
-import { isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
+import { isFastFiniteDRequest, usesFastFiniteD, isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 
@@ -27,12 +27,15 @@ function rolloutBinding(value: FastRhoRolloutBinding, request: PolarRequest) {
   return {...value};
 }
 
+export type FastFiniteDRuntime = Pick<FastRhoRolloutBinding, "engineBuild" | "applicationSha256">;
+
 export interface ProgressiveRemoteExecutionEnvelope {
   version: 1;
   solverId: string;
   promiseId: string;
   scope: ProgressiveExecutionScope;
   request: PolarRequest;
+  fastFiniteD?: FastFiniteDRuntime;
   fastRhoRollout?: FastRhoRolloutBinding;
   contentSignature: string;
 }
@@ -54,11 +57,21 @@ export function sealProgressiveRemoteExecution(input: {
   promiseId: string;
   scope: unknown;
   request: PolarRequest;
+  fastFiniteD?: FastFiniteDRuntime;
   fastRhoRollout?: FastRhoRolloutBinding;
 }): ProgressiveRemoteExecutionEnvelope {
   requireUuid(input.solverId);
   requireUuid(input.promiseId);
   const scope = validateProgressiveExecutionScope(input.request, input.scope);
+  const runtime = input.fastFiniteD;
+  if (usesFastFiniteD(input.request) !== (runtime!==undefined) ||
+      (runtime!==undefined && (!runtime || Object.keys(runtime).sort().join()!=="applicationSha256,engineBuild" ||
+        typeof runtime.applicationSha256!=="string" || !/^[0-9a-f]{64}$/.test(runtime.applicationSha256) ||
+        typeof runtime.engineBuild!=="string" || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(runtime.engineBuild))))
+    throw new Error("Missing or incompatible FAST finite D engine identity");
+  if (usesFastFiniteD(input.request) && (scope.stage!==2 || scope.units.length!==1 || scope.continuation ||
+      scope.units[0].activeBudgetSeconds!==900 || scope.units[0].alpha!==0 || !isFastFiniteDRequest(input.request)))
+    throw new Error("Invalid FAST finite D assignment");
   if (usesFastRhoTail(input.request) && (scope.stage!==2 || scope.units.length!==1 || scope.continuation ||
       (!isFastRhoTailRequestV1(input.request) && !isFastRhoTailRequestV2(input.request))))
     throw new Error("Invalid FAST rho tail assignment");
@@ -73,6 +86,7 @@ export function sealProgressiveRemoteExecution(input: {
     promiseId: input.promiseId,
     scope,
     request,
+    ...(runtime ? {fastFiniteD:{...runtime}} : {}),
     ...(input.fastRhoRollout!==undefined ? {fastRhoRollout:rolloutBinding(input.fastRhoRollout,request)} : {}),
   };
   return { ...payload, contentSignature: analysisContentHash(payload) };
@@ -96,6 +110,7 @@ export function verifyProgressiveRemoteExecution(
     "promiseId",
     "scope",
     "request",
+    ...(Object.hasOwn(value,"fastFiniteD") && value.fastFiniteD!==undefined ? ["fastFiniteD"] : []),
     ...(Object.hasOwn(value,"fastRhoRollout") && value.fastRhoRollout!==undefined ? ["fastRhoRollout"] : []),
     "contentSignature",
   ];
@@ -124,6 +139,7 @@ export function verifyProgressiveRemoteExecution(
     promiseId: value.promiseId as string,
     scope: value.scope,
     request: value.request as unknown as PolarRequest,
+    fastFiniteD:value.fastFiniteD as FastFiniteDRuntime | undefined,
     fastRhoRollout:value.fastRhoRollout as FastRhoRolloutBinding | undefined,
   });
   if (

@@ -19,6 +19,7 @@ import {
 } from "@aerodb/db";
 import {
   FAST_WAKE_MESHER_V1,
+  FAST_FINITE_D_RECIPE, usesFastFiniteD, isFastFiniteDRequest,
   usesFastRhoTail,
   usesFastGasSelector,
   isFastWakeMesher,
@@ -102,6 +103,7 @@ export async function composeProgressiveCfdJob(
     solverBudgetVersion?: number | null;
     localTimeStepVersion?: number | null;
     fastWakeVersion?: number | null;
+    fastFiniteDVersion?: number | null;
     fastRhoTailVersion?: number | null;
     fastRhoTailV2Version?: number | null;
     fastRhoRolloutVersion?: number | null;
@@ -127,6 +129,13 @@ export async function composeProgressiveCfdJob(
       input.fastWakeVersion !== 1 || input.meshRecoveryVersion !== 3 ||
       leases.length !== 1 || first.stage !== 2 || continuation))
     throw new FastWakeCapabilityUnavailable("FAST wake requires one eligible registered v1 executor");
+  const finite = first.recipe.recipe_id===FAST_FINITE_D_RECIPE;
+  if (finite && (!first.fastPilot?.finiteD || !input.remoteSolverId || input.fastFiniteDVersion!==1 ||
+      input.meshRecoveryVersion!==3 || input.solverBudgetVersion!==2 || leases.length!==1 ||
+      first.stage!==2 || first.alpha!==0 || first.remainingActiveSeconds!==900 || continuation ||
+      first.recoveryPlanId || first.recoveryParentJobId || first.localStepPolicyId || first.steadyMaintenanceWindowId ||
+      mesher!=="blockmesh-cgrid" || first.fastRhoRollout))
+    throw new FastWakeCapabilityUnavailable("FAST finite D requires one fresh 0° registered pilot attempt");
   const rho = rhoTailRecipeVersion(first.recipe.recipe_id);
   if (first.fastRhoRollout && (first.fastPilot || rho!==2 || input.fastRhoRolloutVersion!==1 ||
       first.owner!==`remote-progressive-${input.remoteSolverId}`))
@@ -143,9 +152,11 @@ export async function composeProgressiveCfdJob(
       input.meshRecoveryVersion!==3 || leases.length!==1 || first.stage!==2 || continuation ||
       first.remainingActiveSeconds!==900 || wake))
     throw new FastWakeCapabilityUnavailable(`FAST gas selector requires a dedicated registered v${gas} executor`);
-  if (first.fastPilot && (!(rho || gas || wake) || first.fastPilot.solverId!==input.remoteSolverId))
+  if (first.fastPilot && (!(finite || rho || gas || wake) || first.fastPilot.solverId!==input.remoteSolverId))
     throw new FastWakeCapabilityUnavailable("Dedicated FAST requires the exact registered pilot");
   function verifyPilotBinding(request: PolarRequest) {
+    if (finite ? !isFastFiniteDRequest(request) : usesFastFiniteD(request))
+      throw new FastWakeCapabilityUnavailable("FAST finite D request differs from the leased execution contract");
     if (gas ? gasSelectorRequestVersion(request)!==gas : usesFastGasSelector(request))
       throw new FastWakeCapabilityUnavailable("FAST gas selector request differs from the leased execution contract");
     if (rho ? rhoTailRequestVersion(request)!==rho : usesFastRhoTail(request))
@@ -294,6 +305,7 @@ export async function composeProgressiveCfdJob(
       },
       setup: execution.snapshot,
       ...(gas ? { fastGasSelectorVersion: gas } : {}),
+      ...(finite ? { fastFiniteDVersion: 1 as const } : {}),
       ...(rho ? { fastRhoTailVersion: rho } : {}),
       aoaList: angles,
       wave: transient ? 2 : 1,
@@ -323,7 +335,9 @@ export async function composeProgressiveCfdJob(
       first.stage,
       transient,
       input.cpuSlots,
-      configuredSolverProcesses,
+      // D is a one-rank cold solve even when the remaining capacity has fallen
+      // below 96. Preserve an explicit request so any incompatible rank fails.
+      finite ? (configuredSolverProcesses ?? 1) : configuredSolverProcesses,
     );
     if (continuation) {
       if (!transient || fidelity !== (first.stage === 2 ? "precalc" : "full"))
@@ -442,6 +456,7 @@ export async function composeProgressiveCfdJob(
         meshRecoveryVersion: input.meshRecoveryVersion,
         engineRequest: request,
         progressive,
+        ...(finite ? {fastFiniteD:first.fastPilot!.finiteD} : {}),
         ...(first.fastPilot ? {fastPilotWindowId:first.fastPilot.windowId} : {}),
         ...(first.fastRhoRollout ? {fastRhoRollout:first.fastRhoRollout} : {}),
       },

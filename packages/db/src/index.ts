@@ -33,7 +33,7 @@ export { previewFastRhoTailPolicy, activateFastRhoTailPolicy, disableFastRhoTail
 export { previewFastRhoRollout, activateFastRhoRollout, disableFastRhoRollout, inspectFastRhoRollout,
   validateFastRhoRollout, type FastRhoRolloutScope } from "./progressive-fast-rho-rollout";
 export { previewFastRhoCohort, activateFastRhoCohort, disableFastRhoCohort, validateFastRhoCohort,
-  REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, type FastRhoCohortScope } from "./progressive-fast-rho-cohort";
+  REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, REGISTERED_FINITE_D, type FastRhoCohortScope } from "./progressive-fast-rho-cohort";
 export { previewFastGasSelectorPolicy, activateFastGasSelectorPolicy, disableFastGasSelectorPolicy,
   previewFastGasSelectorPolicyV2, activateFastGasSelectorPolicyV2, disableFastGasSelectorPolicyV2, type FastGasSelectorScope } from "./progressive-fast-rho-tail-policy";
 export { assertRhoTailExecutionOwner, gasSelectorRecipeVersion, gasSelectorRequestVersion,

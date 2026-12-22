@@ -165,6 +165,9 @@ async function assertIngestEvidenceScope(
       reportSequence: input.remoteProgressiveReportSequence,
     });
   if (input.result.polars.some(polar => [...polar.points, ...(polar.attempts ?? [])]
+    .some(point => Object.hasOwn(point, "fast_finite_d_hold_guard"))))
+    throw new Error("FAST finite D hold guard requires the signed worker report");
+  if (input.result.polars.some(polar => [...polar.points, ...(polar.attempts ?? [])]
     .some(point => Object.hasOwn(point, "fast_rho_tail_hold_guard"))))
     throw new Error("FAST rho tail hold guard requires the signed worker report");
   if (input.result.polars.some(polar => [...polar.points, ...(polar.attempts ?? [])]

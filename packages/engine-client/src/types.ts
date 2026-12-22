@@ -88,6 +88,7 @@ export interface EngineCapabilities {
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
   fast_rho_tail_v2_version?: number | null;
+  fast_finite_d_version?: number | null;
   fast_gas_selector_version?: number | null;
   fast_gas_selector_v2_version?: number | null;
   solver_budget_version?: number;
@@ -183,6 +184,9 @@ export const ALL_IMAGE_FIELDS: ImageFieldName[] = [
 
 export interface SolverParams {
   fast_rho_tail_version?: 1 | 2;
+  fast_finite_d_version?: 1;
+  compressible_startup?: "uniform_freestream";
+  compressible_transonic?: false;
   fast_gas_selector_version?: 1 | 2;
   flow_solver_family?: ProgressiveSolverFamily;
   turbulent_prandtl?: number;
@@ -397,6 +401,12 @@ export interface JobStatus {
 }
 
 /** Only returned by the authenticated, live worker probe. */
+export interface FastFiniteDWorkerReadiness {
+  engine: EngineIdentity;
+  execution_pool: string;
+  fast_finite_d_version: 1;
+}
+
 export interface FastRhoTailV2WorkerReadiness extends FastRhoTailWorkerReadiness {
   fast_rho_tail_v2_version: 2;
 }
@@ -430,6 +440,7 @@ export interface EngineHealth {
   fast_wake_version?: number | null;
   fast_rho_tail_version?: number | null;
   fast_rho_tail_v2_version?: number | null;
+  fast_finite_d_version?: number | null;
   fast_gas_selector_version?: number | null;
   fast_gas_selector_v2_version?: number | null;
   neuralfoil_geometry_fit_version?: number;
@@ -974,6 +985,7 @@ export interface PolarPoint {
   fast_wake_hold_guard?: FastWakeHoldGuard;
   /** Same strict final-window fields, independently validated against the rho log grammar. */
   fast_rho_tail_hold_guard?: FastWakeHoldGuard | FastRhoTailHoldGuardV2;
+  fast_finite_d_hold_guard?: FastFiniteDHoldGuard;
   /** Positive final hold and the immutable startup decision for the same case. */
   fast_gas_selector_hold_guard?: FastGasSelectorHoldGuard | FastGasSelectorHoldGuardV2;
   /** Fidelity ladder echo (pinned contract 1): the tier this point was solved
@@ -1025,6 +1037,11 @@ export interface FastRhoTailHoldGuardV2 extends Omit<FastWakeHoldGuard, "version
   final_p_sha256: string;
   max_local_mach: number;
   sonic_cells: 0;
+}
+
+export interface FastFiniteDHoldGuard extends Omit<FastRhoTailHoldGuardV2, "version"> {
+  version: 1;
+  startup_sha256: string;
 }
 
 export interface FastGasSelectorHoldGuard extends FastWakeHoldGuard {

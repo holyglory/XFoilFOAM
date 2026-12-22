@@ -4,7 +4,7 @@ import { airfoils } from "../src/schema";
 import { buildPolarRequest } from "../../../apps/sweeper/src/build-request";
 import { expect } from "vitest";
 import type { DB } from "../src/client";
-import { claimProgressiveCfdBatch } from "../src/progressive-cfd";
+import { claimProgressiveCfdBatch,initializeProgressiveCfdWork } from "../src/progressive-cfd";
 import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execution";
 import { activateFastPassPolicy,previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
 import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
@@ -15,7 +15,7 @@ const { rollback, compose, bindNext, exerciseFastPilotReport } = pilotFixture;
 type RetainPilotArchive = Parameters<typeof exerciseFastPilotReport>[2];
 
 export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: RetainPilotArchive, selector?: 1 | 2,
-  cohort: boolean | "mixed" = false) {
+  cohort: boolean | "mixed" | "finite" = false) {
   const {previewFastRhoTailPolicy,activateFastRhoTailPolicy,disableFastRhoTailPolicy} =
     await import("../src/progressive-fast-rho-tail-policy");
   const { OPENCFD_2606_NUMERICS2_ENGINE } = await import("../../engine-client/src/engine-identity");
@@ -39,14 +39,16 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
     }
     const adoption = await previewFastPassPolicy(db,campaign);
     await activateFastPassPolicy(db,campaign,adoption.reviewSha256);
+    if (cohort==="finite") await initializeProgressiveCfdWork(db,campaignId);
     await refreshFastPassTargets(db,campaign.epochId);
     if (cohort) for (let page=0;page<4;page++)
       if (!await refreshFastPassTargets(db,campaign.epochId)) break;
     const units = await db.execute(sql`SELECT unit.id,unit.work_id,unit.recipe,target.mach FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id JOIN polar_analysis_targets target ON target.id=work.target_id
       WHERE work.generation_id=${parent.id}::uuid AND work.stage=2
+        ${cohort==="finite" ? sql`AND unit.aoa_deg=-2` : sql``}
       ORDER BY target.mach DESC,(target.physical#>>'{reference,referenceLengthM}')::float8,work.target_id,unit.ordinal`);
-    expect(units).toHaveLength(cohort ? 98 : 2);
+    expect(units).toHaveLength(cohort==="finite" ? 8 : cohort ? 98 : 2);
     const scope = {...campaign,generationId:String(parent.id),solverId,unitIds:units.map(u=>String(u.id)),
       expiresAt:new Date(Date.now()+3600_000).toISOString()};
     const gateway = {version:1,solverBudgetVersion:2,meshRecoveryVersion:3,uransRecoveryVersion:14,
@@ -62,13 +64,15 @@ export async function verifyRhoTailPilot(root: DB,campaignId: string,archive: Re
         solverBudgetVersion:2,fastRhoTailVersion:version,remoteSolverId:solver,preferredWorkId:String(units[0].work_id)});
     expect(await wantsFastRhoTailProbe(db,solverId,gateway)).toBe(false);
     if (cohort) {
-      const {verifyRhoCohort} = await import("./progressive-fast-rho-cohort-fixture");
+      const {verifyFiniteDCohort,verifyRhoCohort} = await import("./progressive-fast-rho-cohort-fixture");
       const one = {...scope,unitIds:[scope.unitIds[0]]};
       const {reviewSha256} = await previewFastRhoTailPolicy(db,one);
       await activateFastRhoTailPolicy(db,one,reviewSha256);
       await pilotFixture.verifyDedicatedFastWindow(db,one,reviewSha256,"rho",async (preceding,pilotWindowId)=>{
         await exerciseFastPilotReport(db,preceding,archive,"accepted");
         await refreshFastPassTargets(db,campaign.epochId);
+        if (cohort==="finite") return verifyFiniteDCohort(db,{...scope,pilotWindowId,
+          scopeSignature:String(parent.scope_signature)},archive);
         await verifyRhoCohort(db,{...scope,pilotWindowId,scopeSignature:String(parent.scope_signature),
           unitIds:scope.unitIds.slice(1,97)},scope.unitIds[97],preceding,archive);
       });

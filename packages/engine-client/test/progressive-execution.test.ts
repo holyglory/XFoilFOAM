@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { wakeFixture } from "../../../apps/sweeper/test/fast-wake-capability-fixture";
 import { sourceAirModel } from "../../core/test/fixtures/source-air-model";
 import { EngineClient } from "../src/client";
-import { isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, isFastRhoTailRequestV1, isFastRhoTailRequestV2 } from "../src/fast-rho-tail";
+import { isFastFiniteDRequest, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, isFastRhoTailRequestV1, isFastRhoTailRequestV2 } from "../src/fast-rho-tail";
+import { ALL_IMAGE_FIELDS } from "../src/types";
 import { assertFastPilotPoint, hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2,
   hasFastRhoTailHoldProof, hasFastRhoTailHoldProofV2 } from "../src/fast-wake-hold";
 import { OPENCFD_2606_ENGINE } from "../src/engine-identity";
@@ -90,6 +91,69 @@ function compactFixture() {
   request.solver!.turbulence = { model:"kOmegaSST", intensity:0.001, viscosity_ratio:10 };
   return setup;
 }
+
+describe("registered finite D FAST pilot", () => {
+  it("authenticates the exact zero-angle worker probe and one sealed POST independently of potential startup", async () => {
+    const { request, health, inventory, workers, engine, pool } = compactFixture();
+    delete request.solver!.fast_rho_tail_version;
+    request.airfoil.format="selig";
+    request.speeds=[166];
+    request.fluid!.gas!.provenance="CoolProp 8.0.0 HEOS::Air; nonreacting ideal-gas fit; source audit " +
+      "92e5e59716e71c02dfe1788f85d7774f87cc6cb01788e4e841fad39ab947a4f5; " +
+      "transport reference 101325 Pa; not an airfoil accuracy certification";
+    Object.assign(request.solver!,{fast_finite_d_version:1,compressible_startup:"uniform_freestream",
+      compressible_transonic:false,transient_cycles:10,transient_max_courant:4,transient_discard_fraction:0.4,
+      image_zoom_chords:2,write_images:[...ALL_IMAGE_FIELDS]});
+    request.resources={...request.resources,policy:"auto",cpu_budget:96};
+    const client = new EngineClient("http://isolated.invalid",{controlPlaneToken:"fixture"});
+    const pin = {expectedFiniteDBuild:"finite-verified"};
+    const posted: unknown[]=[];
+    let missing="";
+    const caps = (surface:string)=>({fast_finite_d_version:missing===surface ? undefined : 1});
+    vi.stubGlobal("fetch",async (url:string,init:RequestInit)=>{
+      if (url.endsWith("/health")) return Response.json({...health,...caps("health"),build_id:pin.expectedFiniteDBuild});
+      if (url.endsWith("/capabilities")) return Response.json({...inventory,...caps("inventory")});
+      expect(init.redirect).toBe("error");
+      expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture");
+      if (url.includes("-workers")) {
+        expect(url).toBe("http://isolated.invalid/capabilities/fast-finite-d-workers?version=1");
+        return Response.json({...workers,...caps("workers")});
+      }
+      expect(url).toBe("http://isolated.invalid/polars");
+      expect(init.method).toBe("POST");
+      posted.push(JSON.parse(String(init.body)));
+      return Response.json({state:"pending",requested_engine:engine,requested_execution_pool:pool});
+    });
+    try {
+      expect(isFastFiniteDRequest(request)).toBe(true);
+      expect(isFastRhoTailRequestV2(request)).toBe(false);
+      await expect(client.submitPolar(request)).rejects.toThrow("registered");
+      expect(isFastFiniteDRequest({...request,resources:{...request.resources,cpu_budget:1,solver_processes:1}})).toBe(true);
+      for (const change of [{speeds:[90]},{aoa:{angles:[7]}},{aoa:{angles:[0,7]}},{chord_lengths:[0.051]},
+        {execution_id:"55555555-5555-1555-8555-555555555555"},
+        {resources:{...request.resources,cpu_budget:95}},{resources:{...request.resources,solver_processes:2}},
+        {airfoil:{...request.airfoil,points:[[1,0],[0.5,0.1],[0,0],[0.5,-0.1],[1,0]]}},
+        {resources:{...request.resources,case_solver_budget_seconds:899}},
+        ...[{fast_rho_tail_version:2},{fast_gas_selector_version:null},{n_iterations:2400},
+          {compressible_transonic:true},{compressible_startup:"potential"},{force_transient:true}]
+          .map(solver=>({solver:{...request.solver,...solver}}))]) {
+        expect(isFastFiniteDRequest({...request,...change} as PolarRequest)).toBe(false);
+      }
+      for (missing of ["health","inventory","workers"])
+        await expect(client.prepareFastFiniteDSubmission(request,pin)).rejects.toThrow("unavailable");
+      missing="";
+      await expect(client.prepareFastFiniteDSubmission(request,{expectedFiniteDBuild:"stale"})).rejects.toThrow("unavailable");
+      await expect(new EngineClient("http://isolated.invalid").prepareFastFiniteDSubmission(request,pin)).rejects.toThrow();
+      expect(posted).toEqual([]);
+      const original=structuredClone(request);
+      const send=await client.prepareFastFiniteDSubmission(request,pin);
+      request.speeds=[90];
+      await send();
+      expect(send).toThrow("expired");
+      expect(posted).toEqual([original]);
+    } finally {vi.unstubAllGlobals();}
+  });
+});
 
 describe("explicit finite-edge compact FAST rho tail v2", () => {
   it("only sends the exact registered cold request to a fully confirmed v2 pool", async () => {

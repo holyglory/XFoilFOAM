@@ -8,7 +8,7 @@ import {
   type DB,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { EngineError, isFastWakeRequestV1, usesFastWake, usesFastRhoTail, usesFastGasSelector, type EngineClient, type JobStatus } from "@aerodb/engine-client";
+import { EngineError, isFastFiniteDRequest, usesFastFiniteD, isFastWakeRequestV1, usesFastWake, usesFastRhoTail, usesFastGasSelector, type EngineClient, type JobStatus } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { persistEngineRuntimeForJob } from "./engine-provenance";
 import { GLOBAL_ADMISSION_WAIT_MS, withGlobalAdmissionPermit, type GlobalAdmissionResult } from "./submit-lifecycle";
@@ -84,7 +84,7 @@ async function locallyReady(db: DB, checks: readonly StartCheck[], remoteSlots =
       ${checks.length > 1 || envelope.fastRhoRollout ? sql`AND job.total_cases = 1 AND job.completed_cases = 0
         AND job.admission_cpu_slots = 1 AND settings.remote_solver_cpu_budget >= ${remoteSlots}` : sql``}
       AND settings.remote_solver_enabled AND settings.remote_solver_registered_id = ${envelope.solverId}::uuid
-      ${usesFastWake(envelope.request) || usesFastRhoTail(envelope.request) || usesFastGasSelector(envelope.request)
+      ${usesFastFiniteD(envelope.request) || usesFastWake(envelope.request) || usesFastRhoTail(envelope.request) || usesFastGasSelector(envelope.request)
         ? sql`AND NOT settings.remote_solver_transfer_paused AND EXISTS (
             SELECT FROM sweeper_state WHERE id=1 AND enabled AND NOT admission_fence_active)`
         : sql``}
@@ -269,12 +269,12 @@ function pilotKey(envelope: ProgressiveRemoteExecutionEnvelope, window: string, 
   const { scope, request } = envelope;
   if (scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
       (request.resources?.solver_processes ?? 1) !== 1) return;
-  const family = usesFastGasSelector(request) ? "selector" :
+  const family = usesFastFiniteD(request) ? "finite_d" : usesFastGasSelector(request) ? "selector" :
     usesFastRhoTail(request) ? "rho" : isFastWakeRequestV1(request) ? "wake" : undefined;
   if (!family) return;
   return canonicalAnalysisJson([upstream, envelope.solverId, window, family,
     request.solver?.fast_gas_selector_version ?? request.solver?.fast_rho_tail_version ?? 1,
-    request.expected_engine, request.expected_execution_pool]);
+    request.expected_engine, request.expected_execution_pool, ...(envelope.fastFiniteD ? [envelope.fastFiniteD] : [])]);
 }
 
 /** Release only the exact reservation which never reached the engine call.
@@ -410,6 +410,9 @@ async function submitTimedRemoteJob(
       reason:
         "The durable submission intent requires exact engine reconciliation",
     };
+  const finite = usesFastFiniteD(envelope.request);
+  if (finite && (pilotWindowId === undefined || !envelope.fastFiniteD || envelope.fastRhoRollout))
+    return { kind: "waiting", reason: "FAST finite D requires a dedicated window and reviewed build" };
   if (usesFastGasSelector(envelope.request) && pilotWindowId === undefined)
     return { kind: "waiting", reason: "FAST gas selector requires a dedicated window" };
   const rollout = envelope.fastRhoRollout;
@@ -420,7 +423,7 @@ async function submitTimedRemoteJob(
       return { kind: "waiting", reason: "Ordinary compact FAST requires its fresh registered fence" };
   } else if (envelope.request.solver?.fast_rho_tail_version === 2 && pilotWindowId === undefined)
     return { kind: "waiting", reason: "Compact FAST rho tail requires a dedicated window" };
-  if (pilotWindowId !== undefined && !usesFastWake(envelope.request) && !usesFastRhoTail(envelope.request) &&
+  if (pilotWindowId !== undefined && !finite && !usesFastWake(envelope.request) && !usesFastRhoTail(envelope.request) &&
       !usesFastGasSelector(envelope.request))
     return { kind: "waiting", reason: "Dedicated FAST window excludes ordinary work" };
   timing.enter("checkpoint");
@@ -464,9 +467,22 @@ async function submitTimedRemoteJob(
     };
   }
   let pilotSubmission: (() => Promise<JobStatus>) | undefined;
-  if (usesFastGasSelector(envelope.request) || usesFastRhoTail(envelope.request) || usesFastWake(envelope.request))
+  if (finite || usesFastGasSelector(envelope.request) || usesFastRhoTail(envelope.request) || usesFastWake(envelope.request))
     timing.enter("capability_preparation");
-  if (usesFastGasSelector(envelope.request)) {
+  if (finite) {
+    if (!isFastFiniteDRequest(envelope.request) || envelope.scope.stage !== 2 ||
+        envelope.scope.units.length !== 1 || envelope.scope.continuation)
+      return { kind: "identity_conflict", reason: "Invalid FAST finite D execution scope" };
+    try {
+      pilotSubmission = await engine.prepareFastFiniteDSubmission(envelope.request, {
+        expectedFiniteDBuild: envelope.fastFiniteD!.engineBuild,
+      });
+      if (typeof pilotSubmission !== "function")
+        return { kind: "waiting", reason: "Selected engine has no FAST finite D preflight" };
+    } catch {
+      return { kind: "waiting", reason: "Selected engine has not confirmed FAST finite D v1" };
+    }
+  } else if (usesFastGasSelector(envelope.request)) {
     if (envelope.scope.stage !== 2 || envelope.scope.units.length !== 1 || envelope.scope.continuation)
       return { kind: "identity_conflict", reason: "Invalid FAST gas selector execution scope" };
     try {
@@ -642,9 +658,11 @@ async function submitTimedRemoteJob(
   if (submitted.kind === "check_failed" ||
       (submitted.kind === "operation_error" && !engineCalled &&
        submitted.error instanceof EngineError && (submitted.error.code === "fast_wake_preflight_expired" ||
+         submitted.error.code === "fast_finite_d_preflight_expired" ||
          submitted.error.code === "fast_gas_selector_preflight_expired" ||
          submitted.error.code === "fast_rho_tail_preflight_expired"))) {
     const reason = submitted.kind === "check_failed" ? submitted.error :
+      finite ? "FAST finite D readiness expired" :
       usesFastGasSelector(envelope.request) ? "FAST gas selector readiness expired" :
       usesFastRhoTail(envelope.request) ? "FAST rho tail readiness expired" : "FAST wake readiness expired";
     try {

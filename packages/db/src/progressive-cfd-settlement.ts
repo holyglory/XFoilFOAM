@@ -3,9 +3,9 @@ import { fastWakeBindingSql } from "./progressive-fast-wake";
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, rhoCohortBindingSql } from "./progressive-fast-rho-tail";
 import { rhoRolloutBindingSql, rhoRolloutRuntimeSql } from "./progressive-fast-rho-rollout-binding";
-import { hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2, hasFastRhoTailHoldProof, hasFastRhoTailHoldProofV2, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
+import { hasFastFiniteDHoldProof, hasFastGasSelectorHoldProof, hasFastGasSelectorHoldProofV2, hasFastRhoTailHoldProof, hasFastRhoTailHoldProofV2, hasFastWakeHoldProof } from "../../engine-client/src/fast-wake-hold";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher } from "../../engine-client/src/fast-wake";
-import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
+import { fastFiniteDArchivedHoldSql, fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { requestedOrderEligibleSql, requestedOrderModelSql } from "./steady-scheme";
@@ -801,8 +801,9 @@ export async function settleProgressiveCfdExecution(
         AND attempt.outcome = 'running' AND unit.state = 'leased'
         AND unit.lease_token = attempt.token AND unit.lease_until <= clock_timestamp()`);
     const [job] = await connection.execute(
-      sql`SELECT status, "ingestedAt", current_setting('jit') AS settlement_jit,
+      sql`SELECT status, engine_state, "ingestedAt", current_setting('jit') AS settlement_jit,
         request_payload#>>'{engineRequest,mesh,mesher}' AS mesher,
+        request_payload#>'{engineRequest,solver,fast_finite_d_version}' AS finite_d,
         request_payload#>'{engineRequest,solver,fast_rho_tail_version}' AS rho_tail,
         request_payload#>'{engineRequest,solver,fast_gas_selector_version}' AS gas_selector
         FROM sim_jobs WHERE id = ${simJobId}`,
@@ -867,14 +868,15 @@ export async function settleProgressiveCfdExecution(
         return { ...counts, waiting: 1 };
     }
     const wake = isFastWakeMesher(job.mesher);
-    const rho = job.rho_tail != null;
+    const finite = job.finite_d != null;
+    const rho = job.rho_tail != null || finite;
     const compact = job.rho_tail === 2;
     const gas = job.gas_selector != null;
     const pilot = wake || rho || gas;
-    const archived = gas ? fastGasSelectorArchivedHoldSql : rho ? fastRhoTailArchivedHoldSql : fastWakeArchivedHoldSql;
+    const archived = finite ? fastFiniteDArchivedHoldSql : gas ? fastGasSelectorArchivedHoldSql : rho ? fastRhoTailArchivedHoldSql : fastWakeArchivedHoldSql;
     const sources = await connection.execute(sql`
       SELECT receipt.result_attempt_id, raw.regime, raw.unsteady,
-        ${compact ? sql`raw.sim_job_id = attempt.sim_job_id AND raw.status = 'failed'
+        ${compact || finite ? sql`raw.sim_job_id = attempt.sim_job_id AND raw.status = 'failed'
           AND NOT raw.valid_for_polar AND NOT raw.converged AS failed_compact,` : sql``}
         ${pilot ? sql`raw.sim_job_id=attempt.sim_job_id AND
           ${archived(sql`raw`)}` : sql`false`} AS archived_hold,
@@ -900,7 +902,7 @@ export async function settleProgressiveCfdExecution(
         source.regime === "rans" && source.unsteady !== true &&
         hasAmbiguousRansForceGeneration(source.evidence_payload))
       .map((source) => String(source.result_attempt_id));
-    const proof = job.gas_selector === 2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof :
+    const proof = finite ? hasFastFiniteDHoldProof : job.gas_selector === 2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof :
       compact ? hasFastRhoTailHoldProofV2 : rho ? hasFastRhoTailHoldProof : hasFastWakeHoldProof;
     const proved = pilot ? sources.filter(source => source.archived_hold === true &&
       proof(source.evidence_payload)).map(source => String(source.result_attempt_id)) : [];
@@ -908,9 +910,9 @@ export async function settleProgressiveCfdExecution(
     // wrong. Such an attempt cannot earn ordinary credit or get another try.
     // Build only applicable proofs: SQL CASE alone still plans both subtrees.
     const solverId = sql`(SELECT solver_id FROM progressive_remote_dispatches WHERE sim_job_id=attempt.sim_job_id)`;
-    const cohortValid = job.rho_tail === 1 || compact
+    const cohortValid = job.rho_tail === 1 || compact || job.finite_d === 1
       ? sql`(cohort.attempt_token IS NULL OR ${rhoCohortBindingSql(sql`attempt.token`, sql`unit`, sql`work`,
-          sql`generation`, sql`attempt.execution_recipe_id`, solverId, compact ? "rho_tail_v2" : "rho_tail")})`
+          sql`generation`, sql`attempt.execution_recipe_id`, solverId, finite ? "finite_d" : compact ? "rho_tail_v2" : "rho_tail")})`
       : sql`false`;
     const rolloutValid = compact
       ? sql`cohort.attempt_token IS NULL AND
@@ -938,6 +940,7 @@ export async function settleProgressiveCfdExecution(
           AND permit.attempt_token=attempt.token) AS gas_claim,
         (rollout.attempt_token IS NOT NULL OR cohort.attempt_token IS NOT NULL OR EXISTS (SELECT FROM progressive_fast_rho_tail_claims permit
           WHERE permit.unit_id=unit.id AND permit.attempt_token=attempt.token)) AS rho_claim,
+        cohort.receipt ? 'fastFiniteDVersion' AS finite_claim,
         (rollout.attempt_token IS NOT NULL OR cohort.receipt->'fastRhoTailVersion'='2'::jsonb) AS compact_claim,
         CASE WHEN rollout.attempt_token IS NOT NULL THEN ${rolloutValid} ELSE ${cohortValid} END AS cohort_valid,
         ${paidWakeSpentSql(sql`unit.id`, sql`attempt.token`)} AS paid_wake,
@@ -1017,14 +1020,17 @@ export async function settleProgressiveCfdExecution(
     for (const unit of units) {
       if (options.recoverStoredEvidence && unit.historical_recovery !== true)
         continue;
-      // An execution marker and the spent V5 token must agree. Neither a
+      // An execution marker and the spent cohort token must agree. Neither a
       // missing marker nor a failed proof can give this unit another try.
       const paidWake = unit.paid_wake===true;
-      const singleUse = compact || unit.compact_claim === true || paidWake;
+      const finiteUse = finite || unit.finite_claim === true;
+      const singleUse = finiteUse || compact || unit.compact_claim === true || paidWake;
       if (paidWake && (units.length!==1 || !unit.bound_wake || unit.attempts!==3 || unit.recorded_attempts!==3 ||
           !unit.latest_attempt || unit.numerical_recovery || unit.rho_claim || unit.gas_claim))
         throw Error("Paid-history wake has inconsistent attempt or recovery ownership");
-      const exactCompact = compact && unit.compact_claim === true && unit.cohort_valid === true &&
+      const exactCompact = (finiteUse ? job.finite_d===1 && job.rho_tail == null &&
+        unit.finite_claim===true && unit.compact_claim!==true : compact && unit.compact_claim===true) &&
+        unit.cohort_valid === true &&
         units.length === 1 && unit.attempts === 1 && unit.recorded_attempts === 1 && unit.count === 1;
       const neverStarted =
         (stop.proof as EngineExecutionStopProof).ownership_basis ===
@@ -1115,12 +1121,15 @@ export async function settleProgressiveCfdExecution(
             unit.gas_claim === true && unit.stage === 2 && unit.accepted === true
           : rho || unit.rho_claim
           ? (singleUse ? exactCompact : job.rho_tail === 1) && job.mesher === "blockmesh-cgrid" && !unit.wake_claim &&
+            (!finiteUse || (job.status==="done" && job.engine_state==="completed" && job.ingestedAt != null &&
+              (stop.proof as EngineExecutionStopProof).fence==="terminal_result" &&
+              !neverStarted && Number(unit.attempt_active_seconds)>0)) &&
             unit.rho_claim === true && unit.cohort_valid === true && unit.stage === 2 && unit.accepted === true
           : wake || unit.wake_claim
           ? job.mesher === FAST_WAKE_MESHER_V1 && unit.wake_claim === true && unit.stage === 2 && unit.accepted === true &&
             (!paidWake || (unit.count===1 && unit.outcome==="running" && !neverStarted && Number(unit.attempt_active_seconds)>0))
           : unit.accepted === true || (unit.stage === 2 && unit.informative === true));
-      // A fit cannot credit a failed, single-use V5 result. Leave the fit
+      // A fit cannot credit a failed single-use cohort result. Leave the fit
       // queued independently when closing this exact stopped attempt.
       const failedCompact = exactCompact && job.mesher === "blockmesh-cgrid" && !gas &&
         !unit.gas_claim && !unit.wake_claim && unit.outcome === "running" && job.ingestedAt != null &&
@@ -1196,6 +1205,8 @@ export async function settleProgressiveCfdExecution(
           ? "ambiguous-rans-force-generation"
         : paidWake
           ? "single-use paid-history FAST wake closed without an accepted hold"
+        : finiteUse
+          ? "single-use finite D FAST attempt closed without an accepted hold"
         : singleUse
           ? "single-use compact FAST attempt closed without an accepted hold"
         : budgetExtensionRetry

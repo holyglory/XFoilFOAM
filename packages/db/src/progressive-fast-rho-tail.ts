@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { GasThermodynamicModel } from "@aerodb/core";
 import {
+  FAST_FINITE_D_RECIPE, isFastFiniteDRequest, usesFastFiniteD,
   FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2, isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail,
   FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector,
 } from "../../engine-client/src/fast-rho-tail";
@@ -10,19 +11,24 @@ import type { PolarRequest } from "../../engine-client/src/types";
 import type { DB } from "./client";
 import { rhoRolloutBindingSql } from "./progressive-fast-rho-rollout-binding";
 
-export { FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2, FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 };
+export { FAST_FINITE_D_RECIPE, FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2, FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2 };
 
 // These families share the stock gas controls but have disjoint authority,
 // recipes, worker probes and physical eligibility. Table names are fixed here,
 // never derived from operator arguments or a submitted request.
 export const REGISTERED_RHO_COHORT = "paused-fast-rho-cohort-v4";
 export const REGISTERED_RHO_COMPACT = "paused-fast-rho-compact-v5";
-export type RhoCohortPolicy = typeof REGISTERED_RHO_COHORT | typeof REGISTERED_RHO_COMPACT;
+export const REGISTERED_FINITE_D = "paused-fast-finite-d-v6";
+export type RhoCohortPolicy = typeof REGISTERED_FINITE_D | typeof REGISTERED_RHO_COHORT | typeof REGISTERED_RHO_COMPACT;
 export function isRhoCohortPolicy(value: unknown): value is RhoCohortPolicy {
-  return value===REGISTERED_RHO_COHORT || value===REGISTERED_RHO_COMPACT;
+  return value===REGISTERED_FINITE_D || value===REGISTERED_RHO_COHORT || value===REGISTERED_RHO_COMPACT;
 }
-export type RhoTailKind = "rho_tail" | "rho_tail_v2";
+export type RhoTailKind = "finite_d" | "rho_tail" | "rho_tail_v2";
 export type RhoPilotKind = RhoTailKind | "gas_selector" | "gas_selector_v2";
+
+export function cohortKind(policy: RhoCohortPolicy): RhoTailKind {
+  return policy===REGISTERED_FINITE_D ? "finite_d" : policy===REGISTERED_RHO_COMPACT ? "rho_tail_v2" : "rho_tail";
+}
 
 export function rhoTailRecipeVersion(recipeId: unknown): 1 | 2 | undefined {
   return recipeId === FAST_RHO_TAIL_RECIPE_V2 ? 2 : recipeId === FAST_RHO_TAIL_RECIPE ? 1 : undefined;
@@ -49,9 +55,9 @@ export function rhoPilot(kind: RhoPilotKind) {
     policies: sql.identifier(prefix + "_policies"), grants: sql.identifier(prefix + "_grants"),
     disables: sql.identifier(prefix + "_disables"), claims: sql.identifier(prefix + "_claims"),
     version: v2 ? 2 as const : 1 as const,
-    recipe: selector ? (v2 ? FAST_GAS_SELECTOR_RECIPE_V2 : FAST_GAS_SELECTOR_RECIPE)
+    recipe: kind==="finite_d" ? FAST_FINITE_D_RECIPE : selector ? (v2 ? FAST_GAS_SELECTOR_RECIPE_V2 : FAST_GAS_SELECTOR_RECIPE)
       : (v2 ? FAST_RHO_TAIL_RECIPE_V2 : FAST_RHO_TAIL_RECIPE),
-    capability: selector ? (v2 ? "fastGasSelectorV2Version" as const : "fastGasSelectorVersion" as const)
+    capability: kind==="finite_d" ? "fastFiniteDVersion" as const : selector ? (v2 ? "fastGasSelectorV2Version" as const : "fastGasSelectorVersion" as const)
       : (v2 ? "fastRhoTailV2Version" as const : "fastRhoTailVersion" as const),
     selector,
   };
@@ -95,7 +101,7 @@ export function rhoTailRecipeSql(original: SQL, kind: RhoPilotKind = "rho_tail")
 // ordinary admission of unspent units without touching already leased work.
 export function rhoTailOffersSql(solverId?: string, kind: RhoPilotKind = "rho_tail") {
   // Neither V5 nor ordinary rollout authority is a v3 offer or a preferred head.
-  if (kind==="rho_tail_v2") return sql`SELECT NULL::uuid AS unit_id WHERE false`;
+  if (kind==="rho_tail_v2" || kind==="finite_d") return sql`SELECT NULL::uuid AS unit_id WHERE false`;
   const pilot = rhoPilot(kind);
   return sql`SELECT permit.unit_id FROM ${pilot.policies} policy
     JOIN ${pilot.grants} permit USING(review_sha256)
@@ -110,13 +116,13 @@ export function rhoTailOffersSql(solverId?: string, kind: RhoPilotKind = "rho_ta
 // settle a real execution. The job exists only after the first recipe bind.
 export function rhoCohortBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: SQLWrapper,
                                      recipeId?: SQL, solverId?: SQL, kind: RhoTailKind = "rho_tail") {
-  const compact = kind==="rho_tail_v2";
+  const finite = kind==="finite_d", compact = finite || kind==="rho_tail_v2";
   return sql`EXISTS (SELECT FROM progressive_fast_rho_cohort_members rc
     JOIN progressive_fast_rho_cohorts rc_policy USING(review_sha256)
     JOIN registered_short_work_only_windows rc_window ON rc_window.id=rc.window_id
       AND rc_window.solver_id=rc_policy.solver_id AND rc_window.plan->>'cohortReviewSha256'=rc.review_sha256
-      AND rc_window.plan->>'policy'=${compact ? REGISTERED_RHO_COMPACT : REGISTERED_RHO_COHORT}
-      AND rc_window.plan->'version'=to_jsonb(${compact ? 5 : 4}::int)
+      AND rc_window.plan->>'policy'=${finite ? REGISTERED_FINITE_D : compact ? REGISTERED_RHO_COMPACT : REGISTERED_RHO_COHORT}
+      AND rc_window.plan->'version'=to_jsonb(${finite ? 6 : compact ? 5 : 4}::int)
       AND rc_policy.header->>'policy'=rc_window.plan->>'policy' AND rc_policy.header->>'recipe'=${rhoPilot(kind).recipe}
       AND rc_policy.member_hashes[rc.position+1]=rc.receipt_sha256
     JOIN progressive_cfd_attempts rc_attempt ON rc_attempt.token=rc.attempt_token AND rc_attempt.unit_id=rc.unit_id
@@ -127,7 +133,12 @@ export function rhoCohortBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g:
       AND rc_policy.header->>'epochId'=${g}.epoch_id::text AND rc_policy.header->>'campaignId'=${g}.campaign_id::text
       AND rc.receipt @> jsonb_build_object('unitId',${u}.id,'workId',${w}.id,'targetId',${w}.target_id,
         'alpha',${u}.aoa_deg,'remainingSeconds',900)
-      ${compact ? sql`AND rc.receipt @> '{"fastRhoTailVersion":2,"speedMps":90,"targetYPlus":40,
+      ${compact ? sql`AND ${finite ? sql`rc.receipt @> '{"fastFiniteDVersion":1,"speedMps":166,"alpha":0,"quota":2}'::jsonb
+          AND rc_policy.header->>'engineBuild'=rc_window.plan->>'engineBuild'
+          AND rc_policy.header->>'applicationSha256'=rc_window.plan->>'applicationSha256'
+          AND (rc_attempt.sim_job_id IS NULL OR rc_job.request_payload->'fastFiniteD'=jsonb_build_object(
+            'engineBuild',rc_policy.header->>'engineBuild','applicationSha256',rc_policy.header->>'applicationSha256'))` : sql`rc.receipt @> '{"fastRhoTailVersion":2,"speedMps":90}'::jsonb`}
+        AND rc.receipt @> '{"targetYPlus":40,
           "actualMesher":"blockmesh-cgrid-finite-compact-v1","meshCacheVersion":"finite-edge-compact-v1"}'::jsonb
         AND rc_window.plan->>'generationId'=${g}.id::text AND rc_window.plan->>'planRevisionId'=${g}.plan_revision_id::text
         AND rc_window.plan->>'epochId'=${g}.epoch_id::text AND rc_window.plan->>'campaignId'=${g}.campaign_id::text
@@ -141,6 +152,7 @@ export function rhoCohortBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g:
 export function rhoTailBindingSql(token: SQL, u: SQLWrapper, w: SQLWrapper, g: SQLWrapper,
                                   recipeId?: SQL, solverId?: SQL, kind: RhoPilotKind = "rho_tail") {
   const pilot = rhoPilot(kind);
+  if (kind==="finite_d") return rhoCohortBindingSql(token,u,w,g,recipeId,solverId,kind);
   if (kind==="rho_tail_v2") return sql`(${rhoCohortBindingSql(token,u,w,g,recipeId,solverId,kind)}
     OR ${rhoRolloutBindingSql(token,u,w,g,recipeId,solverId)})`;
   const singleList = sql`EXISTS (SELECT FROM ${pilot.claims} spent
@@ -167,10 +179,11 @@ export async function assertRhoTailExecutionOwner(
 ) {
   const request = input.request;
   const selector = usesFastGasSelector(request);
-  if (!selector && !usesFastRhoTail(request)) return;
-  const version = selector ? gasSelectorRequestVersion(request) : rhoTailRequestVersion(request);
-  const kind = selector ? (version===2 ? "gas_selector_v2" : "gas_selector") : (version===2 ? "rho_tail_v2" : "rho_tail");
-  const label = selector ? "FAST gas selector" : "FAST rho tail";
+  const finite = usesFastFiniteD(request);
+  if (!selector && !finite && !usesFastRhoTail(request)) return;
+  const version = finite ? (isFastFiniteDRequest(request) ? 1 : undefined) : selector ? gasSelectorRequestVersion(request) : rhoTailRequestVersion(request);
+  const kind = finite ? "finite_d" : selector ? (version===2 ? "gas_selector_v2" : "gas_selector") : (version===2 ? "rho_tail_v2" : "rho_tail");
+  const label = finite ? "FAST finite D" : selector ? "FAST gas selector" : "FAST rho tail";
   const scope = validateProgressiveExecutionScope(request,input.scope);
   if (!input.remoteSolverId || !version || (selector && usesFastRhoTail(request)) || !reviewedRhoAir(request.fluid?.gas) ||
       scope.stage!==2 || scope.units.length!==1 || scope.continuation || scope.units[0].activeBudgetSeconds!==900)
@@ -201,12 +214,14 @@ export async function assertRhoTailExecutionOwner(
         'viscosityRatio',${request.solver?.turbulence?.viscosity_ratio ?? null}::float8)
       AND executed.id=${scope.recipeId} AND executed.source_revision_id=sealed.revision_id
       AND executed.recipe=${rhoTailRecipeSql(sql`unit.recipe`,kind)}
-      AND ${selector ? sql`revision.snapshot#>'{solver,fastGasSelectorVersion}'=to_jsonb(${version ?? null}::int)
+      AND ${finite ? sql`revision.snapshot#>'{solver,fastFiniteDVersion}'='1'::jsonb
+        AND NOT (revision.snapshot->'solver' ?| ARRAY['fastGasSelectorVersion','fastRhoTailVersion'])
+        AND unit.aoa_deg=0` : selector ? sql`revision.snapshot#>'{solver,fastGasSelectorVersion}'=to_jsonb(${version ?? null}::int)
         AND NOT (revision.snapshot->'solver' ? 'fastRhoTailVersion')
         AND ${closedFastGasTipSql(sql`target.physical->'geometry'`)}`
         : sql`revision.snapshot#>'{solver,fastRhoTailVersion}'=to_jsonb(${version}::int)
         AND NOT (revision.snapshot->'solver' ? 'fastGasSelectorVersion')`}
-      ${kind==="rho_tail_v2" ? sql`AND target.physical#>'{flow,speedMps}'='90'::jsonb
+      ${finite || kind==="rho_tail_v2" ? sql`AND target.physical#>'{flow,speedMps}'=to_jsonb(${finite ? 166 : 90}::int)
         AND revision.snapshot#>'{mesh,targetYPlus}'='40'::jsonb
         AND revision.snapshot#>>'{mesh,mesher}'='blockmesh-cgrid'
         AND polar_geometry_requires_preservation(target.physical->'geometry')` : sql``}

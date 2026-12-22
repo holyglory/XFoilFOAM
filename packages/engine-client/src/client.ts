@@ -12,7 +12,7 @@ import type {
   EngineExecutionStopProof,
   EngineCacheStats,
   EngineHealth,
-  FastWakeWorkerReadiness,
+  FastWakeWorkerReadiness, FastFiniteDWorkerReadiness,
   FastRhoTailWorkerReadiness, FastRhoTailV2WorkerReadiness,
   FastGasSelectorWorkerReadiness,
   FastGasSelectorV2WorkerReadiness,
@@ -45,6 +45,7 @@ import { parseArchiveCleanCycleRecoveryProgress } from "./types";
 import { fastGasSelectorGatewayReady, fastGasSelectorWorkersReady, isFastGasSelectorRequestV1, usesFastGasSelector,
   fastGasSelectorV2GatewayReady, fastGasSelectorV2WorkersReady, isFastGasSelectorRequestV2,
   fastRhoTailGatewayReady, fastRhoTailWorkersReady, fastRhoTailV2GatewayReady, fastRhoTailV2WorkersReady,
+  fastFiniteDGatewayReady, fastFiniteDWorkersReady, isFastFiniteDRequest, usesFastFiniteD,
   isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail } from "./fast-rho-tail";
 import { fastWakeGatewayReady, fastWakeWorkersReady, isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import {
@@ -511,6 +512,11 @@ export class EngineClient {
     return fastWakeWorkersReady(proof) ? proof : null;
   }
 
+  async fastFiniteDWorkers(opts?: EngineCallOptions): Promise<FastFiniteDWorkerReadiness | null> {
+    const proof = await this.pilotWorkers("fast-finite-d", opts);
+    return fastFiniteDWorkersReady(proof) ? proof : null;
+  }
+
   async fastRhoTailV2Workers(opts?: EngineCallOptions): Promise<FastRhoTailV2WorkerReadiness | null> {
     const proof = await this.pilotWorkers("fast-rho-tail", opts, 2);
     return fastRhoTailV2WorkersReady(proof) ? proof : null;
@@ -531,10 +537,10 @@ export class EngineClient {
     return fastGasSelectorV2WorkersReady(proof) ? proof : null;
   }
 
-  private async pilotWorkers(name: "fast-wake" | "fast-rho-tail" | "fast-gas-selector", opts?: EngineCallOptions, version: 1 | 2 = 1) {
+  private async pilotWorkers(name: "fast-wake" | "fast-finite-d" | "fast-rho-tail" | "fast-gas-selector", opts?: EngineCallOptions, version: 1 | 2 = 1) {
     if (!this.controlPlaneToken) return null;
     return this.json<unknown>(
-      `/capabilities/${name}-workers${version === 2 ? "?version=2" : ""}`, Math.min(opts?.timeoutMs ?? 5000, 5000), {
+      `/capabilities/${name}-workers${version === 2 ? "?version=2" : name === "fast-finite-d" ? "?version=1" : ""}`, Math.min(opts?.timeoutMs ?? 5000, 5000), {
         headers: {
           authorization: `Bearer ${this.controlPlaneToken}`,
           "cache-control": "no-store, no-cache",
@@ -556,6 +562,13 @@ export class EngineClient {
     return this.preparePilotSubmission(pinned, "wake", opts);
   }
 
+  async prepareFastFiniteDSubmission(request: PolarRequest, opts: EngineCallOptions & {expectedFiniteDBuild: string}) {
+    const pinned = structuredClone(request);
+    if (!isFastFiniteDRequest(pinned))
+      throw new EngineError("Invalid FAST finite D contract", undefined, "fast_finite_d_version_mismatch");
+    return this.preparePilotSubmission(pinned, "finite_d", opts, opts.expectedFiniteDBuild);
+  }
+
   async prepareFastRhoTailSubmission(request: PolarRequest, opts?: EngineCallOptions & {expectedRolloutEngineBuild?: string}) {
     const pinned = structuredClone(request);
     if (!isFastRhoTailRequestV1(pinned) && !isFastRhoTailRequestV2(pinned))
@@ -571,7 +584,7 @@ export class EngineClient {
   }
 
   private async preparePilotSubmission(
-    pinned: PolarRequest, pilot: "wake" | "rho_tail" | "gas_selector", opts?: EngineCallOptions,
+    pinned: PolarRequest, pilot: "wake" | "finite_d" | "rho_tail" | "gas_selector", opts?: EngineCallOptions,
     expectedRolloutEngineBuild?: string,
   ) {
     const probe = {
@@ -584,14 +597,18 @@ export class EngineClient {
     const [health, inventory, workers] = await Promise.all([
       this.healthDetails(probe),
       this.capabilities(probe),
+      pilot === "finite_d" ? this.fastFiniteDWorkers(probe) :
       gasV2 ? this.fastGasSelectorV2Workers(probe) : pilot === "gas_selector" ? this.fastGasSelectorWorkers(probe) :
         rhoV2 ? this.fastRhoTailV2Workers(probe) : pilot === "rho_tail" ? this.fastRhoTailWorkers(probe) : this.fastWakeWorkers(probe),
     ]);
+    if (pilot === "finite_d" && (!expectedRolloutEngineBuild || health.build_id !== expectedRolloutEngineBuild ||
+        !this.controlPlaneToken || !fastFiniteDGatewayReady(health, inventory) || !fastFiniteDWorkersReady(workers)))
+      throw new EngineError("FAST finite D gateway or pool unavailable", undefined, "fast_finite_d_version_mismatch");
     if (gasV2 && (!fastGasSelectorV2GatewayReady(health, inventory) || !fastGasSelectorV2WorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v2", undefined, "fast_gas_selector_version_mismatch");
     if (pilot === "gas_selector" && !gasV2 && (!fastGasSelectorGatewayReady(health, inventory) || !fastGasSelectorWorkersReady(workers)))
       throw new EngineError("Gateway or worker pool has not confirmed FAST gas selector v1", undefined, "fast_gas_selector_version_mismatch");
-    if (expectedRolloutEngineBuild !== undefined && (!rhoV2 || !expectedRolloutEngineBuild ||
+    if (pilot !== "finite_d" && expectedRolloutEngineBuild !== undefined && (!rhoV2 || !expectedRolloutEngineBuild ||
         expectedRolloutEngineBuild !== health.build_id))
       throw new EngineError("Compact FAST gateway build differs from the reviewed build", undefined, "fast_rho_tail_version_mismatch");
     if (rhoV2 && (!fastRhoTailV2GatewayReady(health, inventory) || !fastRhoTailV2WorkersReady(workers)))
@@ -617,6 +634,8 @@ export class EngineClient {
     // A PolarRequest alone cannot prove stage, campaign, grant or paused
     // window. Only the registered progressive worker may spend a selector
     // preflight after the hub authorized that exact assignment.
+    if (usesFastFiniteD(request))
+      throw new EngineError("FAST finite D requires a registered pilot start", undefined, "fast_finite_d_version_mismatch");
     if (usesFastGasSelector(request))
       throw new EngineError("FAST gas selector requires the registered start authorization", undefined,
         "fast_gas_selector_version_mismatch");
@@ -665,6 +684,9 @@ export class EngineClient {
       opts?.timeoutMs ?? ENGINE_SUBMIT_TIMEOUT_MS,
       {
         method: "POST",
+        ...(usesFastFiniteD(requestWithExpectedEngine) ? {
+          headers: {authorization: `Bearer ${this.controlPlaneToken}`}, redirect: "error" as const,
+        } : {}),
         body: JSON.stringify(requestWithExpectedEngine),
       },
     ).then((status) => {

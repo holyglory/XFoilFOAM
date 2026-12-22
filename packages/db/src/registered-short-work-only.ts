@@ -1,7 +1,7 @@
 import { usesFastWake } from "../../engine-client/src/fast-wake";
 import { assertPaidWakeOpening, paidWakePolicySql, paidWakeSpentSql, PAID_WAKE_SUCCESSOR, PAID_WAKE_SUCCESSOR_LIMIT } from "./progressive-fast-wake-history";
 import { randomUUID } from "node:crypto";
-import { usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
+import { usesFastFiniteD, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { eq, sql, type SQL } from "drizzle-orm";
 import { PROGRESSIVE_COMPUTE_POLICY } from "@aerodb/core";
 import type { DB } from "./client";
@@ -12,7 +12,7 @@ import {
   REGISTERED_FAST_PILOT, fastPilotBinding, fastPilotDrained, fastPilotDrainProbes, fastPilotFenceSql, matchesFastPilotDispatch,
   type FastPilotReviews, type FastPilotBinding,
 } from "./registered-fast-pilot";
-import { checkUnopenedRhoCohort, isRhoCohortPolicy, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT } from "./progressive-fast-rho-cohort";
+import { checkUnopenedRhoCohort, isRhoCohortPolicy, REGISTERED_FINITE_D, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT } from "./progressive-fast-rho-cohort";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import { registeredRemoteSolvers } from "./schema";
 import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
@@ -88,6 +88,7 @@ export async function previewRegisteredShortWorkOnly(
     const binding = reviews && await fastPilotBinding(db,solverId,until,reviews);
     if (!binding || binding.plan.policy!==selectedPolicy ||
         (binding.plan.version===4 && binding.fastRhoTailVersion!==1) ||
+        (binding.plan.version===6 && binding.fastFiniteDVersion!==1) ||
         (binding.plan.version===5 && binding.fastRhoTailV2Version!==2) ||
         (binding.plan.wakeReviewSha256 && binding.fastWakeVersion!==1) ||
         (binding.plan.rhoReviewSha256 && binding.fastRhoTailVersion!==1) ||
@@ -168,6 +169,7 @@ export async function verifyRegisteredFastPilot(
       !row.current || !row.pilot_hold || row.plan_sha256 !== digest ||
       analysisContentHash(active.pilot.plan) !== digest ||
       (active.pilot.plan.version===4 && active.pilot.fastRhoTailVersion !== 1) ||
+      (active.pilot.plan.version===6 && active.pilot.fastFiniteDVersion !== 1) ||
       (active.pilot.plan.version===5 && active.pilot.fastRhoTailV2Version !== 2) ||
       (active.pilot.plan.wakeReviewSha256 && active.pilot.fastWakeVersion !== 1) ||
       (active.pilot.plan.rhoReviewSha256 && active.pilot.fastRhoTailVersion !== 1) ||
@@ -306,11 +308,11 @@ export async function endRegisteredShortWorkOnly(db: DB, solverId: string, windo
     }
     const [cohort] = await tx.execute(sql`
       SELECT id FROM registered_short_work_only_windows WHERE id=${windowId}::uuid AND solver_id=${solverId}::uuid
-        AND ended_at IS NULL AND (plan->>'version' IN ('4','5')
-          OR plan->>'policy' IN (${REGISTERED_RHO_COHORT},${REGISTERED_RHO_COMPACT})) FOR UPDATE`);
+        AND ended_at IS NULL AND (plan->>'version' IN ('4','5','6')
+          OR plan->>'policy' IN (${REGISTERED_RHO_COHORT},${REGISTERED_RHO_COMPACT},${REGISTERED_FINITE_D})) FOR UPDATE`);
     if (cohort) {
       const active = await activeRegisteredShortWorkOnly(tx,solverId,true);
-      if (active?.id!==windowId || (active.plan.version!==4 && active.plan.version!==5)) throw Error("Invalid dedicated cohort");
+      if (active?.id!==windowId || (active.plan.version!==4 && active.plan.version!==5 && active.plan.version!==6)) throw Error("Invalid dedicated cohort");
       const [worker] = await tx.select().from(registeredRemoteSolvers).where(eq(registeredRemoteSolvers.id,solverId));
       const [closed] = await tx.execute(sql`
         SELECT 1 FROM progressive_fast_rho_cohort_disables disabled
@@ -323,7 +325,8 @@ export async function endRegisteredShortWorkOnly(db: DB, solverId: string, windo
             WHERE m.review_sha256=disabled.review_sha256 AND (a.outcome='running' OR a.finished_at IS NULL))`);
       const caps = worker && observedProgressiveRemoteCapabilities(worker.metadata,new Date());
       const probes = closed && caps && await fastPilotDrainProbes(tx,active.plan,worker,worker.metadata);
-      const drained = active.plan.version===5 ? caps?.fastRhoTailV2Version===2 && probes?.rhoV2
+      const drained = active.plan.version===6 ? caps?.fastFiniteDVersion===1 && probes?.finiteD
+        : active.plan.version===5 ? caps?.fastRhoTailV2Version===2 && probes?.rhoV2
         : caps?.fastRhoTailVersion===1 && probes?.rho;
       if (!drained || !await fastPilotDrained(tx,solverId))
         throw Error("Disable the cohort and verify a fresh disabled worker drain before ending the window");
@@ -351,9 +354,9 @@ export async function activeRegisteredShortWorkOnly(db: DB, solverId: string, pi
       AND (${fastPilotFenceSql} ${pilotOnly ? sql`` : sql`OR expires_at>clock_timestamp()`})
   `);
   if (!row) return null;
-  if ([3,4,5].includes((row.plan as { version: number })?.version)) {
+  if ([3,4,5,6].includes((row.plan as { version: number })?.version)) {
     const plan = row.plan as FastPilotBinding["plan"];
-    const policy = plan.version===5 ? REGISTERED_RHO_COMPACT : plan.version===4 ? REGISTERED_RHO_COHORT : REGISTERED_FAST_PILOT;
+    const policy = plan.version===6 ? REGISTERED_FINITE_D : plan.version===5 ? REGISTERED_RHO_COMPACT : plan.version===4 ? REGISTERED_RHO_COHORT : REGISTERED_FAST_PILOT;
     if (!row.maintenance_deadline || plan.policy!==policy ||
         plan.solverId!==solverId ||
         plan.expiresAt!==new Date(row.expires_at as Date | string).toISOString() || analysisContentHash(plan)!==row.plan_sha256)
@@ -389,7 +392,7 @@ export async function registeredWindowForNewClaim(db: DB, solverId: string, pilo
 > {
   const active = await activeRegisteredShortWorkOnly(db, solverId, pilotOnly);
   if (!active) return null;
-  if (active.plan.version===3 || active.plan.version===4 || active.plan.version===5) {
+  if (active.plan.version===3 || active.plan.version===4 || active.plan.version===5 || active.plan.version===6) {
     const pilot = await fastPilotBinding(db,solverId,new Date(active.plan.expiresAt),active.plan);
     if (!pilot || analysisContentHash(pilot.plan)!==analysisContentHash(active.plan))
       throw new RegisteredShortWorkOnlyWait("Dedicated FAST paused or unavailable. Ordinary work remains fenced");
@@ -528,7 +531,7 @@ export async function assertRegisteredShortWorkOnlyDispatch(
     const [claimed] = await db.execute(sql`SELECT 1 WHERE ${paidWakeSpentSql(sql`${envelope.scope.units[0].unitId}::uuid`)}`);
     if (claimed) throw new RegisteredShortWorkOnlyWait("Paid-history FAST requires its dedicated V3 window");
   }
-  if (pilotWindowId!==undefined || usesFastGasSelector(envelope.request) ||
+  if (pilotWindowId!==undefined || usesFastFiniteD(envelope.request) || usesFastGasSelector(envelope.request) ||
       envelope.request.solver?.fast_rho_tail_version===2)
     throw new RegisteredShortWorkOnlyWait("Dedicated FAST window is no longer open");
   if (steadyMaintenanceWindowId !== undefined && (active?.id !== steadyMaintenanceWindowId || active.plan.version !== 2))

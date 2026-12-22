@@ -4,6 +4,9 @@ import type { EngineIdentity } from "../../engine-client/src/types";
 
 export interface ProgressiveRemoteCapabilities {
   /** Installed gateway support is only a reason to request a live probe. */
+  fastFiniteDGatewayVersion?: 1;
+  fastFiniteDVersion?: 1;
+  fastFiniteDEngineBuild?: string;
   fastRhoTailGatewayVersion?: 1;
   fastRhoTailVersion?: 1;
   fastRhoTailV2GatewayVersion?: 2;
@@ -61,6 +64,11 @@ export function parseProgressiveRemoteCapabilities(
   return {
     version: 1,
     solverBudgetVersion: 2,
+    ...(raw.fastFiniteDGatewayVersion===1 && raw.meshRecoveryVersion===3 &&
+        isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL) &&
+        typeof raw.fastFiniteDEngineBuild==="string" && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(raw.fastFiniteDEngineBuild)
+      ? {fastFiniteDGatewayVersion:1 as const,fastFiniteDEngineBuild:raw.fastFiniteDEngineBuild,
+          ...(raw.fastFiniteDVersion===1 ? {fastFiniteDVersion:1 as const} : {})} : {}),
     ...(raw.fastRhoTailGatewayVersion === 1 && raw.meshRecoveryVersion === 3 &&
         isFastWakeEngine(raw.engine) && raw.executionPools.includes(FAST_WAKE_POOL)
       ? {

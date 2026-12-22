@@ -6,7 +6,7 @@ import { progressiveSolverOwnerLock } from "./progressive-solver-lock";
 import { canonicalAnalysisJson } from "./analysis-target";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import { assertRhoTailExecutionOwner, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
-import { usesFastRhoTail, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
+import { usesFastFiniteD, usesFastRhoTail, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { assertProgressiveCheckpointExecutionOwner } from "./progressive-checkpoint-authority";
 import { FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import { assertRegisteredShortWorkOnlyDispatch } from "./registered-short-work-only";
@@ -246,6 +246,7 @@ export async function bindProgressiveRemoteDispatch(
       engineRequest: PolarRequest;
       progressive: unknown;
       fastPilotWindowId?: unknown;
+      fastFiniteD?: ProgressiveRemoteExecutionEnvelope["fastFiniteD"];
       fastRhoRollout?: ProgressiveRemoteExecutionEnvelope["fastRhoRollout"];
     };
     const envelope = sealProgressiveRemoteExecution({
@@ -253,6 +254,7 @@ export async function bindProgressiveRemoteDispatch(
       promiseId: input.promiseId,
       request: payload.engineRequest,
       scope: payload.progressive,
+      fastFiniteD: payload.fastFiniteD,
       fastRhoRollout: payload.fastRhoRollout,
     });
     if (envelope.scope.executionId !== input.simJobId)
@@ -260,13 +262,14 @@ export async function bindProgressiveRemoteDispatch(
         "Remote dispatch cannot replace the hub execution identity",
       );
     const selector = usesFastGasSelector(envelope.request);
-    if (selector || usesFastRhoTail(envelope.request)) {
+    const finite = usesFastFiniteD(envelope.request);
+    if (finite || selector || usesFastRhoTail(envelope.request)) {
       const { rhoTailWorkerReady } = await import("./progressive-fast-rho-tail-policy");
       const compact = envelope.request.solver?.fast_rho_tail_version===2;
-      if (compact && (job.admission_cpu_slots!==1 || (envelope.fastRhoRollout
+      if ((finite || compact) && (job.admission_cpu_slots!==1 || (envelope.fastRhoRollout
           ? payload.fastPilotWindowId!==undefined : typeof payload.fastPilotWindowId!=="string")))
         throw new RhoTailAuthorityError("Compact FAST rho tail requires one exact authority and one slot");
-      if (!await rhoTailWorkerReady(connection,input.solverId,selector
+      if (!await rhoTailWorkerReady(connection,input.solverId,finite ? "finite_d" : selector
         ? envelope.request.solver?.fast_gas_selector_version===2 ? "gas_selector_v2" : "gas_selector"
         : compact ? "rho_tail_v2" : "rho_tail"))
         throw new RhoTailAuthorityError("Selected solver has no current FAST gas pilot readiness");
@@ -352,7 +355,7 @@ export async function bindProgressiveRemoteDispatch(
         AND generation.id = ${envelope.scope.generationId}::uuid AND epoch.id = ${envelope.scope.epochId}::uuid
         AND generation.status = 'active' AND ${effectiveProgressiveStageSql()} = work.stage AND work.stage = ${envelope.scope.stage}
         AND ${progressiveFastBindingSql(sql`${steady} AND unit.recipe#>>'{selection,solver}' = ${solverRequest?.flow_solver_family ?? null}`)}
-        AND (${usesFastRhoTail(envelope.request)} OR NOT EXISTS (
+        AND (${finite || usesFastRhoTail(envelope.request)} OR NOT EXISTS (
           SELECT FROM progressive_fast_rho_tail_claims tail WHERE tail.attempt_token=attempt.token
           UNION ALL SELECT FROM progressive_fast_rho_cohort_members cohort WHERE cohort.attempt_token=attempt.token
           UNION ALL SELECT FROM progressive_fast_rho_rollout_members rollout WHERE rollout.attempt_token=attempt.token))

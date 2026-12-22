@@ -15,7 +15,7 @@ import { materializeProgressiveCfdExecution } from "../src/progressive-cfd-execu
 import { acknowledgeProgressiveCfdExecutionStop, settleProgressiveCfdExecution } from "../src/progressive-cfd-settlement";
 import {
   activateFastRhoCohort, disableFastRhoCohort, previewFastRhoCohort,
-  REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, type FastRhoCohortScope,
+  REGISTERED_FINITE_D, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, type FastRhoCohortScope,
 } from "../src/progressive-fast-rho-cohort";
 import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
 import { refreshFastPassTargets } from "../src/progressive-fast-pass-planner";
@@ -434,6 +434,134 @@ export async function verifyRhoCohort(db: DB, scope: FastRhoCohortScope, outside
   expect(await db.execute(sql`SELECT token FROM progressive_cfd_attempts WHERE unit_id=${outside}::uuid`)).toEqual([]);
   expect(await db.execute(sql`SELECT unit_id FROM progressive_fast_rho_tail_claims
     WHERE unit_id=ANY(${sql.param(unitIds)}::uuid[])`)).toEqual([]);
+}
+
+// Start with an authentic, stopped V3 predecessor. Preserve its receipt and
+// close two small real windows before reviewing the independent D experiment.
+export async function verifyFiniteDCohort(db: DB, scope: FastRhoCohortScope, archive: Report[2]) {
+  const {campaignId,solverId,unitIds,epochId} = scope;
+  const until = new Date(Date.now()+600_000);
+  const token = credential(solverId);
+  const observe = async (tx:DB,family:"rho"|"rho-v2"|"finite",disabled:boolean,window="ordinary",demand=true)=>{
+    const samples = await pilotWorkerObservation(tx,solverId,token,family,{});
+    await withProgressiveSyncApi(tx,async app=>{
+      const response = await app.inject({method:"POST",url:`/api/sync/v1/solvers/${solverId}/heartbeat`,
+        headers:{"x-xfoilfoam-solver-token":token,"x-xfoilfoam-fast-pilot-fence":"3"},payload:samples[disabled ? 1 : 0]});
+      expect(response.statusCode,response.body).toBe(200);
+      expect(response.headers["x-xfoilfoam-fast-pilot-fence"]).toBe(window);
+      expect(response.headers["x-xfoilfoam-fast-finite-d-probe"]).toBe(demand && family==="finite" ? "1" : undefined);
+      if (family==="finite") for (const other of ["rho-tail","rho-tail-v2","gas-selector","gas-selector-v2","wake"])
+        expect(response.headers[`x-xfoilfoam-fast-${other}-probe`]).toBeUndefined();
+    });
+  };
+  await pauseCampaign(db,campaignId);
+  let prior = scope.pilotWindowId;
+  for (const compact of [false,true]) {
+    const policy = compact ? REGISTERED_RHO_COMPACT : REGISTERED_RHO_COHORT;
+    const family = compact ? "rho-v2" : "rho";
+    await observe(db,family,true,"ordinary",false);
+    const predecessor = {...scope,pilotWindowId:prior,unitIds:[unitIds[compact ? 4 : 1]],...(compact ? {policy} : {})};
+    const {reviewSha256} = await previewFastRhoCohort(db,predecessor);
+    await activateFastRhoCohort(db,predecessor,reviewSha256);
+    await observe(db,family,true);
+    const reviews = {cohortReviewSha256:reviewSha256};
+    const plan = await previewRegisteredShortWorkOnly(db,solverId,until,policy,reviews);
+    const opened = await enableRegisteredShortWorkOnly(db,solverId,until,plan.planSha256,policy,reviews);
+    prior = String(opened!.id);
+    await observe(db,family,false,prior);
+    const dispatch = await prepareProgressiveRemoteDispatch(db,solverId);
+    if (dispatch.kind!=="prepared") throw Error(dispatch.reason);
+    await startThroughApi(db,dispatch.envelope,prior);
+    await exerciseFastPilotReport(db,dispatch.envelope,archive,"accepted-history");
+    await disableFastRhoCohort(db,predecessor,reviewSha256);
+    await observe(db,family,true,prior);
+    await endRegisteredShortWorkOnly(db,solverId,prior);
+    await refreshFastPassTargets(db,epochId);
+  }
+
+  // Two exhausted gaps at other angles must neither confer credit nor
+  // block the untouched zero. Let the planner choose its actual replacements.
+  const [work] = await db.execute(sql`SELECT work_id FROM progressive_cfd_units WHERE id=${unitIds[2]}::uuid`);
+  const workId = String(work.work_id);
+  const gaps = await db.execute(sql`UPDATE progressive_cfd_units SET state='gap',attempts=2,active_seconds=2
+    WHERE work_id=${workId}::uuid AND state='pending' AND attempts=0 RETURNING aoa_deg`);
+  expect(gaps.map(g=>Number(g.aoa_deg)).sort((a,b)=>a-b)).toEqual([-2,6]);
+  await db.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,active_seconds,finished_at)
+    SELECT gen_random_uuid(),id,'earlier',clock_timestamp(),'failed',1,clock_timestamp()
+    FROM progressive_cfd_units CROSS JOIN generate_series(1,2) WHERE work_id=${workId}::uuid`);
+  await refreshFastPassTargets(db,epochId);
+  const nominees = await db.execute(sql`SELECT unit.id,unit.aoa_deg,unit.ordinal FROM progressive_cfd_units unit
+    JOIN progressive_fast_pass_targets page USING(work_id)
+    WHERE unit.work_id=${workId}::uuid AND page.credited=0 AND NOT page.dirty AND unit.id=ANY(page.ready_ids)
+    ORDER BY ordinal`);
+  expect(nominees).toMatchObject([{aoa_deg:0,ordinal:2},{aoa_deg:8,ordinal:3}]);
+  const id = String(nominees[0].id);
+  const input = {...scope,policy:REGISTERED_FINITE_D,pilotWindowId:prior,unitIds:[id],applicationSha256:"d".repeat(64)} as const;
+  const args = ["preview","--campaign-id",campaignId,"--solver-id",solverId,"--generation-id",scope.generationId,
+    "--plan-revision-id",scope.planRevisionId,"--epoch-id",epochId,"--expires-at",scope.expiresAt,
+    "--scope-signature",scope.scopeSignature,"--pilot-window-id",prior,"--unit-id",id];
+  const digest = ["--application-sha256",input.applicationSha256];
+  expect(()=>parseFastRhoCohortCli([...args,...digest])).toThrow();
+  expect(()=>parseFastRhoCohortCli([...args,"--policy",REGISTERED_FINITE_D])).toThrow();
+  expect(parseFastRhoCohortCli([...args,"--policy",REGISTERED_FINITE_D,...digest])).toEqual({action:"preview",scope:input});
+  await expect(previewFastRhoCohort(db,{...input,applicationSha256:""})).rejects.toThrow("application digest");
+  await expect(previewFastRhoCohort(db,input)).rejects.toThrow("gateway");
+  await observe(db,"finite",true,"ordinary",false);
+  await expect(previewFastRhoCohort(db,{...input,unitIds:[String(nominees[1].id)]})).rejects.toThrow("fresh exact");
+  await expect(previewFastRhoCohort(db,{...input,pilotWindowId:scope.pilotWindowId})).rejects.toThrow("ended V5");
+  await rollback(db,"paid zero despite stale counters",async tx=>{
+    await tx.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,active_seconds,finished_at)
+      VALUES(gen_random_uuid(),${id}::uuid,'earlier',clock_timestamp(),'failed',1,clock_timestamp())`);
+    await refreshFastPassTargets(tx,epochId);
+    await expect(previewFastRhoCohort(tx,input)).rejects.toThrow("fresh exact");
+  });
+  const {review,reviewSha256} = await previewFastRhoCohort(db,input);
+  expect(review.units).toMatchObject([{unitId:id,alpha:0,fastFiniteDVersion:1,speedMps:166,credited:0,quota:2,remainingSeconds:900}]);
+  expect(review.units[0]).not.toHaveProperty("fastRhoTailVersion");
+  await expect(activateFastRhoCohort(db,{...input,applicationSha256:"a".repeat(64)},reviewSha256))
+    .rejects.toThrow("review changed");
+  await activateFastRhoCohort(db,input,reviewSha256);
+  await observe(db,"finite",true);
+  const reviews = {cohortReviewSha256:reviewSha256};
+  const preview = (tx:DB)=>previewRegisteredShortWorkOnly(tx,solverId,until,REGISTERED_FINITE_D,reviews);
+  await expect(previewRegisteredShortWorkOnly(db,solverId,until,REGISTERED_RHO_COMPACT,reviews)).rejects.toThrow();
+  await rollback(db,"worker build drift",async tx=>{
+    await tx.execute(sql`UPDATE registered_remote_solvers SET metadata=jsonb_set(metadata,
+      '{progressiveExecution,fastFiniteDEngineBuild}','"different"') WHERE id=${solverId}::uuid`);
+    await expect(preview(tx)).rejects.toThrow();
+  });
+  const plan = await preview(db);
+  expect(plan.plan).toMatchObject({version:6,engineBuild:"isolated-reported-evidence",memberCount:1,
+    maxCases:1,maxActiveSeconds:900,cpuCapacity:96,cpuBudget:96});
+  const window = await enableRegisteredShortWorkOnly(db,solverId,until,plan.planSha256,REGISTERED_FINITE_D,reviews);
+  const windowId = String(window!.id);
+  await observe(db,"finite",false,windowId);
+  expect(await claimProgressiveCfdBatch(db,{owner:`remote-progressive-${solverId}`,remoteSolverId:solverId,
+    maximumUnits:96,leaseSeconds:120,requireSweeperEnabled:true,solverBudgetVersion:2,fastRhoTailV2Version:2})).toEqual([]);
+  const ready = await prepareProgressiveRemoteDispatch(db,solverId);
+  if (ready.kind!=="prepared") throw Error(ready.reason);
+  const {envelope} = ready;
+  expect(envelope).toMatchObject({fastFiniteD:{engineBuild:"isolated-reported-evidence",applicationSha256:input.applicationSha256},
+    request:{speeds:[166],aoa:{angles:[0]},solver:{fast_finite_d_version:1,n_iterations:2300,
+      compressible_startup:"uniform_freestream",compressible_transonic:false},
+      resources:{case_concurrency:1,cpu_budget:1,solver_processes:1,case_solver_budget_seconds:900}},
+    scope:{stage:2,units:[{alpha:0,unitId:id,activeBudgetSeconds:900}]}});
+  expect(envelope.request.solver).not.toHaveProperty("fast_rho_tail_version");
+  expect(envelope.fastRhoRollout).toBeUndefined();
+  const start = await startThroughApi(db,envelope,windowId);
+  await pilotFixture.verifyPilotResume(db,envelope,token,windowId,start);
+  for (const outcome of ["changed-startup","changed-final","pressure-stop"] as const)
+    await rollback(db,outcome,async tx=>{
+      await exerciseFastPilotReport(tx,envelope,archive,outcome);
+      expect(await prepareProgressiveRemoteDispatch(tx,solverId)).toMatchObject({kind:"waiting"});
+    });
+  await exerciseFastPilotReport(db,envelope,archive,"accepted");
+  expect(await prepareProgressiveRemoteDispatch(db,solverId)).toMatchObject({kind:"waiting"});
+  await disableFastRhoCohort(db,input,reviewSha256);
+  await observe(db,"finite",true,windowId);
+  await endRegisteredShortWorkOnly(db,solverId,windowId);
+  await observe(db,"finite",true,"ordinary",false);
+  expect(await db.execute(sql`SELECT status FROM sim_campaigns WHERE id=${campaignId}::uuid`)).toEqual([{status:"paused"}]);
 }
 
 async function verifyCompactCohort(db:DB,scope:FastRhoCohortScope,archive:Report[2],

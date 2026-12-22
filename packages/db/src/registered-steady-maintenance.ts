@@ -37,7 +37,8 @@ export async function steadyMaintenanceBinding(db: DB, solverId: string, until: 
   if (!capabilities) return null;
   // Ordinary compact protocol advertisements must never change a previously
   // reviewed maintenance digest or act as a grant within such a window.
-  const {fastRhoRolloutVersion:_ordinaryProtocol,fastRhoRolloutEngineBuild:_ordinaryGateway,...maintenance} = capabilities;
+  const {fastFiniteDGatewayVersion:_dGateway,fastFiniteDVersion:_dWorkers,fastFiniteDEngineBuild:_dBuild,
+    fastRhoRolloutVersion:_ordinaryProtocol,fastRhoRolloutEngineBuild:_ordinaryGateway,...maintenance} = capabilities;
   const plan = {
     version: 2, policy: REGISTERED_STEADY_MAINTENANCE, solverId,
     workerInstanceId: String(solver.instance_id), workerName: String(solver.instance_name),

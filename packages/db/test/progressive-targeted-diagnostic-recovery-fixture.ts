@@ -28,6 +28,7 @@ import { settleProgressiveRemoteJob } from "../../../apps/sweeper/src/progressiv
 import { classifyRetainedProgressiveEvidence } from "../../../apps/sweeper/src/progressive-retained-classification";
 import { REQUIRED_PRECALC_EVIDENCE_RECOVERY_VERSION } from "../../../apps/sweeper/src/build-request";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
+import { FINITE_D_DICTIONARIES, FINITE_D_STARTUP } from "../../engine-client/src/fast-wake-hold";
 import { archivedMomentumDictionary } from "./progressive-archive-data";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
 import { activateFastPassPolicy, previewFastPassPolicy } from "../src/progressive-fast-pass-policy";
@@ -347,9 +348,26 @@ function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullab
   const initial = coefficients(0, end - 200);
   const final = coefficients(end - 200, end);
   // Keep the log first and the final force segment last on the wake path.
+  const finite = solver.fast_finite_d_version===1;
   const dictionary = archivedMomentumDictionary(solver, wrongOrder);
   const files = clipped ? [log, dictionary] : [log, dictionary, initial, final];
-  if (rho) files.push(file("openfoam/constant/numericalExecution.json", "dictionary",
+  if (finite) {
+    // The test broker consumes member descriptors. Fixed native digests come
+    // from the reviewed D input contract, as with archivedMomentumDictionary.
+    for (const [name,sha256] of Object.entries(FINITE_D_DICTIONARIES)) {
+      if (name==="system/fvSchemes") continue;
+      const member = file("openfoam/"+name,"dictionary","fixture "+name);
+      files.push(sha256 ? {...member,sha256} : member);
+    }
+    files.push(file("openfoam/"+FINITE_D_STARTUP,"quality_evidence",JSON.stringify({
+      version:1, execution_id:slug, startup_files:files.filter(f=>f.path.startsWith("openfoam/fast_finite_d/")),
+    })));
+    files.push(file("openfoam/constant/numericalExecution.json","dictionary",JSON.stringify({fast_finite_d:{
+      version:1,recipe_id:"openfoam-fast-finite-d-v1",maximum_iterations:2300,maximum_solver_seconds:900,
+      mesher:"blockmesh-cgrid-finite-compact-v1",cache_version:"finite-edge-compact-v1",
+      pressure_relaxation:0.3,velocity_relaxation:0.45,initialization:"cold_streamfunction",inner_chords:0.55,outer_chords:8,
+    }})));
+  } else if (rho) files.push(file("openfoam/constant/numericalExecution.json", "dictionary",
     JSON.stringify({ [selected ? "fast_gas_selector" : "fast_rho_tail"]: { version: trigger || compact ? 2 : 1, maximum_iterations: end,
       ...(compact ? {recipe_id:"openfoam-fast-rho-tail-v2",mesher:"blockmesh-cgrid-finite-compact-v1",
         cache_version:"finite-edge-compact-v1",initialization:"cold_potential",maximum_solver_seconds:900} : {}) } })));
@@ -358,7 +376,7 @@ function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullab
   let stockDecision: ReturnType<typeof file> | undefined;
   let selectedGate: ReturnType<typeof file> | undefined;
   const projectionAttempt = history?.job.replaceAll("-","") ?? "1".repeat(32);
-  if (rho) {
+  if (rho && !finite) {
     const root = `openfoam/pressure_initialization/${slug}/attempt-${projectionAttempt}/`;
     const speed = history?.speed ?? (compact ? 90 : 166);
     const fields = {
@@ -417,12 +435,12 @@ function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullab
       files.push(file(mesh+name,"mesh_evidence",name));
     for (const name of ["boundary","faces.gz","neighbour","owner","points"])
       files.push(file("openfoam/constant/polyMesh/"+name,"mesh",name));
-    files.push(file("openfoam/constant/thermophysicalProperties","dictionary","thermo janaf;"),
+    if (!finite) files.push(file("openfoam/constant/thermophysicalProperties","dictionary","thermo janaf;"),
       file(`openfoam/logs/${slug}/pressure-initialization.json`,"quality_evidence",JSON.stringify({ version:3,applied:true })));
     if (!clipped) {
       files.push(file("openfoam/postProcessing/yPlus/0/yPlus.dat","y_plus",`${end} airfoil 30 55 42`),
         file(`VTK/${slug}_${end}/internal.vtu`,"vtk_window","<VTKFile/>"));
-      for (const [field,content] of [["U","(90 0 0)"],["T","288.15"],["p","101325"]])
+      for (const [field,content] of [["U",finite ? "(166 0 0)" : "(90 0 0)"],["T","288.15"],["p","101325"]])
         files.push(file(`time_directories/${end}/${field}`,"time_directory",`internalField uniform ${content};`));
     }
   }
@@ -437,7 +455,7 @@ function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullab
 }
 
 async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: RetainWakeArchive,
-  scenario: "rejected" | "wrong-order" | "pressure-stop" | "changed-log" | "changed-mesh" | "changed-final" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted" | "accepted-history") {
+  scenario: "rejected" | "wrong-order" | "pressure-stop" | "changed-log" | "changed-mesh" | "changed-final" | "changed-startup" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted" | "accepted-history") {
   const mismatch = scenario.startsWith("changed-");
   const clipped = scenario === "pressure-stop";
   const hold = !clipped && scenario !== "rejected";
@@ -450,14 +468,15 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   const point = polar.attempts![0];
   const gas = envelope.request.solver?.fast_gas_selector_version;
   const v2 = gas===2;
-  const compact = envelope.request.solver?.fast_rho_tail_version === 2;
+  const finite = envelope.request.solver?.fast_finite_d_version===1;
+  const compact = finite || envelope.request.solver?.fast_rho_tail_version === 2;
   const rho = !!gas || compact || envelope.request.solver?.fast_rho_tail_version === 1;
   const selected = scenario === "accepted-stock" ? "stock" : "segmented";
   const trigger = selected==="stock" ? "none" : clipped || scenario==="accepted-sonic" || scenario==="changed-stock" ? "stock_sonic" : "enthalpy";
   const projectionDecision = v2 ? `/${selected}-subsonic-v2.json` : !gas ? "/rho-tail-subsonic-v1.json" : selected === "stock"
     ? "/stock-subsonic-v1.json" : "/fast_gas_selector/stock/pressure-initialization.json";
-  const guard = gas ? "fast_gas_selector_hold_guard" : rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
-  const guardError = gas ? /FAST gas selector hold guard/ : rho ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
+  const guard = finite ? "fast_finite_d_hold_guard" : gas ? "fast_gas_selector_hold_guard" : rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
+  const guardError = finite ? /FAST finite D hold guard/ : gas ? /FAST gas selector hold guard/ : rho ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
   const end = rho ? 2300 : 1000;
   const history = scenario==="accepted-history" ? {job:executionId,speed:polar.speed} : undefined;
   if (rho) {
@@ -492,6 +511,12 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       stock_decision_sha256:fixture.stockDecision!.sha256,selected_gate_sha256:fixture.selectedGate!.sha256,
     };
     else if (gas) point.fast_gas_selector_hold_guard = {...counters,selected,selection_sha256:fixture.selection!.sha256};
+    else if (finite) point.fast_finite_d_hold_guard = {
+      ...counters, max_local_mach:0.72, sonic_cells:0, startup_sha256:pin("openfoam/"+FINITE_D_STARTUP).sha256,
+      mesh_manifest_sha256:pin(compactPins.mesh_manifest_sha256).sha256,
+      final_u_sha256:pin(compactPins.final_u_sha256).sha256, final_t_sha256:pin(compactPins.final_t_sha256).sha256,
+      final_p_sha256:pin(compactPins.final_p_sha256).sha256,
+    };
     else if (compact) point.fast_rho_tail_hold_guard = {
       ...counters, version:2, max_local_mach:0.2645, sonic_cells:0,
       mesh_manifest_sha256:pin(compactPins.mesh_manifest_sha256).sha256,
@@ -505,8 +530,10 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     // archive but no force window, signed hold, or publishable polar point.
     const lineHash = createHash("sha256").update(clippedLine).digest("hex");
     Object.assign(point,{cl:null,cd:null,cm:null,iterations:null,rans_hold_certificate:null,
-      quality_warnings:[`FAST ${gas ? "gas selector" : "rho tail"} guard v${gas ?? envelope.request.solver?.fast_rho_tail_version ?? 1} rejected: pressure_limited`],
-      error:`HardSolverError: pressure_limited at rhoSimpleFoam startup step 3, ${clippedLine.trim()} Pa, line_sha256=${lineHash}, exit=-15`});
+      quality_warnings:finite ? ["FAST finite D pressure intervention"] :
+        [`FAST ${gas ? "gas selector" : "rho tail"} guard v${gas ?? envelope.request.solver?.fast_rho_tail_version ?? 1} rejected: pressure_limited`],
+      error:finite ? "HardSolverError: FAST finite D pressure intervention" :
+        `HardSolverError: pressure_limited at rhoSimpleFoam startup step 3, ${clippedLine.trim()} Pa, line_sha256=${lineHash}, exit=-15`});
   } else {
     point.rans_hold_certificate = null;
     point.quality_warnings = [gas ? "FAST gas selector refused" : rho ? `FAST rho tail guard v${envelope.request.solver?.fast_rho_tail_version} rejected: initialization_fallback`
@@ -523,7 +550,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       namespace_verified:true,remaining:[],observed_at:new Date().toISOString(),error:null,
       fence:"terminal_result",ownership_basis:"recorded_execution_namespace" },
   };
-  if (envelope.fastRhoRollout) {
+  if (finite || envelope.fastRhoRollout) {
     const {validateProgressiveRemoteReport} = await import("../src/progressive-remote-report");
     for (const field of ["build_id","application_source_sha256"] as const) {
       const bad = structuredClone(report);
@@ -532,11 +559,13 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     }
   }
   let refused: ProgressiveRemoteReport | undefined;
-  if (scenario==="changed-mesh" || scenario==="changed-final") {
+  if (scenario==="changed-startup") {
+    point.fast_finite_d_hold_guard!.startup_sha256 = pin("openfoam/"+FINITE_D_STARTUP).sha256 = "b".repeat(64);
+  } else if (scenario==="changed-mesh" || scenario==="changed-final") {
     // The signed report and guard agree. Only independent archive custody
     // can detect this substitution, including when replaying the receipt.
-    const signed = point.fast_rho_tail_hold_guard!;
-    if (signed.version!==2) throw Error("compact fixture required");
+    const signed = point.fast_finite_d_hold_guard ?? point.fast_rho_tail_hold_guard!;
+    if (!("mesh_manifest_sha256" in signed)) throw Error("compact fixture required");
     const key = scenario==="changed-mesh" ? "mesh_manifest_sha256" : "final_p_sha256";
     signed[key] = pin(compactPins[key]).sha256 = "b".repeat(64);
   } else if (scenario==="changed-stock" || scenario==="changed-gate") {
@@ -560,11 +589,12 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     expect(() => progressiveRemotePointProjection({ ...source, report: refused!, envelope })).toThrow(guardError);
     const proof = point[guard]!;
     if (rho) {
-      const required = [projectionDecision,"/log.potentialFoam","/U.applied","/U.potential","/U.freestream","/original/0/T"];
+      const required = finite ? ["/"+FINITE_D_STARTUP, ...Object.keys(FINITE_D_DICTIONARIES).map(name=>"/"+name)] :
+        [projectionDecision,"/log.potentialFoam","/U.applied","/U.potential","/U.freestream","/original/0/T"];
       if (compact) required.push(...Object.values(compactPins).map(path=>"/"+path),
         "/yPlus.dat","/internal.vtu","/log.checkMesh","/log.blockMesh","/system/blockMeshDict",
-        "/constant/polyMesh/faces.gz", "/openfoam/constant/thermophysicalProperties",
-        `/logs/${point.case_slug}/pressure-initialization.json`);
+        "/constant/polyMesh/faces.gz", ...(finite ? [] : ["/openfoam/constant/thermophysicalProperties",
+        `/logs/${point.case_slug}/pressure-initialization.json`]));
       if (v2 && selected==="segmented") required.push("/"+fixture.stockDecision!.path,"/stock/0/U",
         "/stock/constant/polyMesh/faces.gz","/stock/mesh_evidence/manifest.json","/stock/pressure-initialization.json");
       for (const suffix of required) {
@@ -587,7 +617,8 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
         { stock_decision_sha256:"b".repeat(64) }, { selected_gate_sha256:null }] : []),
       ...(compact ? [{max_local_mach:1},{max_local_mach:1-1e-13},{max_local_mach:0},{max_local_mach:"0.3"},
         {sonic_cells:1},...Object.keys(compactPins).map(key=>({[key]:"f".repeat(64)}))] : []),
-      { version:v2 || compact ? 1 : 2 }, { k_bound_iterations: 1 }, { omega_bound_iterations: 1 }, { pressure_limited_iterations: 1 },
+      ...(finite ? [{startup_sha256:"a".repeat(64)}] : []),
+      { version:v2 || (compact && !finite) ? 1 : 2 }, { k_bound_iterations: 1 }, { omega_bound_iterations: 1 }, { pressure_limited_iterations: 1 },
       { sample_count: 199 }, { sample_count: "200" }, { start_iteration: 802, end_iteration: 1001 },
       { end_iteration: 1000.5 }, { end_iteration: Number.MAX_SAFE_INTEGER + 1 }, { extra: false },
       { log_sha256: "x".repeat(64) }, { log_sha256: proof.log_sha256.toUpperCase() },
@@ -600,13 +631,17 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     }
     const misplaced = fixture.artifacts.map(a => a.path.endsWith(`/attempt-${fixture.projectionAttempt}/U.applied`)
       ? {...a,path:a.path.replace(fixture.projectionAttempt,"2".repeat(32))} : a);
-    if (rho) expect(misplaced.filter((a,i)=>a.path!==fixture.artifacts[i].path)).toHaveLength(1);
+    if (rho && !finite) expect(misplaced.filter((a,i)=>a.path!==fixture.artifacts[i].path)).toHaveLength(1);
     for (const change of [{ iterations: 999 }, { first_order_fallback: true }, { rans_hold_certificate: null },
       { cm: 0.01 }, { case_slug: "other-case" },
       { evidence_artifacts: fixture.artifacts.slice(1) }, { evidence_artifacts: fixture.artifacts.slice(0, -1) },
       ...(rho ? [{ solver_active_seconds: 900 }, { solver_budget: null },
         { evidence_artifacts: fixture.artifacts.filter(a => a.role !== "force_coefficients") }] : []),
-      ...(rho ? [
+      ...(finite ? [
+        {fast_rho_tail_hold_guard:proof},
+        {evidence_artifacts:fixture.artifacts.map(a=>a.path.endsWith("/fvSolution") ? {...a,sha256:"c".repeat(64)} : a)},
+        {evidence_artifacts:[...fixture.artifacts,{...fixture.log,path:"a0/evidence/openfoam/logs/x/log.potentialFoam"}]},
+      ] : rho ? [
         { evidence_artifacts:misplaced },
         { evidence_artifacts:fixture.artifacts.map(a => a.path.endsWith(projectionDecision)
           ? {...a,path:a.path.replace(projectionDecision,gas ? "/rho-tail-subsonic-v1.json" : "/stock-subsonic-v1.json")} : a) },
@@ -623,6 +658,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     }
     const ordinary = { ...envelope.request, mesh: { ...envelope.request.mesh!, mesher: "blockmesh-cgrid" },
       solver: { ...envelope.request.solver }, urans_mesh: undefined, urans_precalc_mesh: undefined };
+    delete ordinary.solver.fast_finite_d_version;
     delete ordinary.solver.fast_rho_tail_version;
     delete ordinary.solver.fast_gas_selector_version;
     if (gas) {
@@ -736,7 +772,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
           WHERE prediction.target_id=${envelope.scope.targetId} AND prediction.epoch_id=${envelope.scope.epochId}::uuid
           ORDER BY prediction.created_at DESC,prediction.id DESC LIMIT 1`)).toEqual([{state:"pending"}]);
       }
-      if (envelope.request.solver?.fast_rho_tail_version)
+      if (finite || envelope.request.solver?.fast_rho_tail_version)
         await verifyStoppedTail(db,envelope);
       expect(await db.execute(sql`SELECT raw.cl,raw.cd,raw.cm,raw.error,
         raw.evidence_payload->'quality_warnings' AS warnings,
@@ -804,7 +840,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
       if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,
         ARRAY[${guard}::text,'pressure_limited_iterations'],'1')`)).toBe(false);
       if (rho) {
-        for (const suffix of ["/U.potential","/U.applied","/original/0/T","/log.potentialFoam",projectionDecision]) {
+        for (const suffix of finite ? ["/"+FINITE_D_STARTUP,"/fast_finite_d/0/U","/fast_finite_d/0/phi","/fvSolution"] : ["/U.potential","/U.applied","/original/0/T","/log.potentialFoam",projectionDecision]) {
           const index = fixture.artifacts.findIndex(a => a.path.endsWith(suffix));
           expect(index).toBeGreaterThan(0);
           expect(await credit(sql`r.evidence_payload #- ARRAY['evidence_artifacts',${String(index)}::text]`)).toBe(false);
@@ -820,9 +856,9 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
             to_jsonb(repeat('3',64))),ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],to_jsonb(repeat('3',64)))`))
             .toBe(false);
         }
-        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,max_local_mach}','1')`)).toBe(false);
-        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,sonic_cells}','1')`)).toBe(false);
-        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,version}','1')`)).toBe(false);
+        for (const key of ["max_local_mach","sonic_cells","version"])
+          expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY[${guard}::text,${key}::text],
+            to_jsonb(${finite && key==="version" ? 2 : 1}::int))`)).toBe(false);
       }
       if (v2) {
         for (const member of [fixture.stockDecision!,fixture.selectedGate!]) {
@@ -921,7 +957,7 @@ async function verifyStoppedTail(db: DB, envelope: Envelope) {
   const {fastPassAllowsUnitSql,fastPassFrontierSql} = await import("../src/progressive-fast-pass-admission");
   const {progressiveFastBindingSql} = await import("../src/progressive-execution-policy");
   const {scope} = envelope;
-  const compact = envelope.request.solver?.fast_rho_tail_version === 2;
+  const compact = envelope.request.solver?.fast_finite_d_version === 1 || envelope.request.solver?.fast_rho_tail_version === 2;
   // The actual ordinary selector must also refuse this work when asked
   // specifically for physical-time recovery.
   expect(await claim(db,envelope,true,false)).toEqual([]);
@@ -943,18 +979,19 @@ async function verifyStoppedTail(db: DB, envelope: Envelope) {
 }
 
 async function pilotWorkerObservation(db: DB, solverId: string, token: string,
-  family: "wake" | "rho" | "rho-v2" | "gas" | "gas-v2" | "mixed", fleet?: {staging?:Envelope}) {
+  family: "wake" | "rho" | "rho-v2" | "finite" | "gas" | "gas-v2" | "mixed", fleet?: {staging?:Envelope}) {
   const {wakeFixture} = await import("../../../apps/sweeper/test/fast-wake-capability-fixture");
   const {refreshProgressiveWorkerCapabilities,recordFastWakeProbeRequest,recordFastRhoTailProbeRequest,
-    recordFastRhoTailV2ProbeRequest,recordFastGasSelectorProbeRequest,recordFastGasSelectorV2ProbeRequest} =
+    recordFastFiniteDProbeRequest,recordFastRhoTailV2ProbeRequest,recordFastGasSelectorProbeRequest,recordFastGasSelectorV2ProbeRequest} =
     await import("../../../apps/sweeper/src/progressive-worker-capabilities");
   const {sendRemoteSolverFleetHeartbeat} = await import("../../../apps/sweeper/src/remote-solver");
   const {health,inventory,workers} = wakeFixture();
+  const finite = family==="finite";
   const compact = family==="rho-v2";
   const v2 = family==="gas-v2";
   const selector = family==="gas" || v2;
   const gateway = {
-    fast_gas_projection_version:1,
+    ...(finite ? {fast_finite_d_version:1} : {fast_gas_projection_version:1}),
     ...(compact ? {fast_rho_tail_v2_version:2} : {}),
     ...(fleet || !selector ? {fast_rho_tail_version:1} : {}),
     ...(fleet || selector ? {fast_gas_selector_version:1} : {}),
@@ -962,10 +999,11 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   };
   const engine = {
     healthDetails: async () => ({...health,urans_recovery_version:14,...gateway,
-      ...(compact ? {build_id:"isolated-reported-evidence"} : {})}),
+      ...(compact || finite ? {build_id:"isolated-reported-evidence"} : {})}),
     capabilities: async () => ({...inventory,...gateway}),
     fastWakeWorkers: async () => workers,
     fastRhoTailWorkers: async () => ({...workers,fast_rho_tail_version:1,fast_gas_projection_version:1}),
+    fastFiniteDWorkers: async () => ({...workers,...gateway}),
     fastRhoTailV2Workers: async () => ({...workers,...gateway}),
     fastGasSelectorV2Workers: async () => ({...workers,...gateway}),
     fastGasSelectorWorkers: async () => ({...workers,fast_gas_selector_version:1,fast_gas_projection_version:1}),
@@ -975,6 +1013,7 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   await pilotWorker(db,solverId,token,async tx => {
     // pilotWorker restores the environment after this isolated heartbeat.
     // The control process and the numerical gateway have different builds.
+    if (finite) process.env.AIRFOILFOAM_BUILD_ID="isolated-d-controller";
     if (compact) process.env.AIRFOILFOAM_BUILD_ID="isolated-compact-controller";
     await tx.execute(sql`CREATE TEMP TABLE sim_jobs (LIKE public.sim_jobs) ON COMMIT DROP;
       CREATE TEMP TABLE sync_sweep_promises (LIKE public.sync_sweep_promises) ON COMMIT DROP`);
@@ -982,9 +1021,9 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
       await tx.execute(sql`UPDATE sync_api_settings SET remote_solver_cpu_budget=96 WHERE id=1`);
       await tx.execute(sql`UPDATE sweeper_state SET cpu_slots=96,max_concurrent_jobs=96 WHERE id=1`);
     }
-    const probe = compact ? recordFastRhoTailV2ProbeRequest : v2 ? recordFastGasSelectorV2ProbeRequest : selector ? recordFastGasSelectorProbeRequest
+    const probe = finite ? recordFastFiniteDProbeRequest : compact ? recordFastRhoTailV2ProbeRequest : v2 ? recordFastGasSelectorV2ProbeRequest : selector ? recordFastGasSelectorProbeRequest
       : family==="wake" ? recordFastWakeProbeRequest : recordFastRhoTailProbeRequest;
-    const header = compact ? "x-xfoilfoam-fast-rho-tail-v2-probe" : v2 ? "x-xfoilfoam-fast-gas-selector-v2-probe" : selector ? "x-xfoilfoam-fast-gas-selector-probe"
+    const header = finite ? "x-xfoilfoam-fast-finite-d-probe" : compact ? "x-xfoilfoam-fast-rho-tail-v2-probe" : v2 ? "x-xfoilfoam-fast-gas-selector-v2-probe" : selector ? "x-xfoilfoam-fast-gas-selector-probe"
       : family==="wake" ? "x-xfoilfoam-fast-wake-probe" : "x-xfoilfoam-fast-rho-tail-probe";
     probe(tx,solverId,true);
     if (family==="mixed") recordFastWakeProbeRequest(tx,solverId,true);
@@ -1013,6 +1052,14 @@ async function pilotWorkerObservation(db: DB, solverId: string, token: string,
   });
   expect(samples).toHaveLength(fleet?.staging ? 4 : 3);
   expect(samples.at(-1)!.metadata).not.toHaveProperty("fastPilotDrainedAt");
+  if (finite) {
+    expect(samples.at(-1)!.metadata.progressiveExecution).not.toHaveProperty("fastFiniteDVersion");
+    for (const {metadata} of samples.slice(0,-1)) {
+      expect(metadata.progressiveExecution).toMatchObject({fastFiniteDGatewayVersion:1,
+        fastFiniteDVersion:1,fastFiniteDEngineBuild:"isolated-reported-evidence"});
+      expect(metadata.progressiveExecution).not.toHaveProperty("fastGasProjectionVersion");
+    }
+  }
   if (compact) {
     expect(samples.at(-1)!.metadata.progressiveExecution).not.toHaveProperty("fastRhoTailV2Version");
     for (const {metadata} of samples.slice(0,-1)) {
@@ -1175,7 +1222,7 @@ async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:s
     const prepare = vi.fn(async () => native);
     const gas = envelope.request.solver?.fast_gas_selector_version!=null;
     const engine = {
-      ...(gas ? {prepareFastGasSelectorSubmission:prepare} : isFastWakeRequestV1(envelope.request)
+      ...(envelope.fastFiniteD ? {prepareFastFiniteDSubmission:prepare} : gas ? {prepareFastGasSelectorSubmission:prepare} : isFastWakeRequestV1(envelope.request)
         ? {prepareFastWakeSubmission:prepare} : {prepareFastRhoTailSubmission:prepare}),
       maintenanceDisk: async () => ({total_bytes:2**40,free_bytes:2**39,used_pct:50}),
     } as unknown as import("../../engine-client/src").EngineClient;
@@ -1190,7 +1237,7 @@ async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:s
     expect(await submit()).toMatchObject({kind:"waiting"});
     expect(grant).not.toHaveBeenCalled();
     await tx.execute(sql`UPDATE sweeper_state SET enabled=true WHERE id=1`);
-    if (gas || envelope.request.solver?.fast_rho_tail_version===2) {
+    if (envelope.fastFiniteD || gas || envelope.request.solver?.fast_rho_tail_version===2) {
       expect(await submitProgressiveRemoteJob(tx,engine,id,grant)).toMatchObject({kind:"waiting"});
       expect(prepare).not.toHaveBeenCalled();
       expect(grant).not.toHaveBeenCalled();
@@ -1198,6 +1245,7 @@ async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:s
     pauseDuringAuthorization=true;
     await submit();
     expect(grant).toHaveBeenCalledOnce();
+    if (envelope.fastFiniteD) expect(prepare).toHaveBeenCalledWith(envelope.request,{expectedFiniteDBuild:envelope.fastFiniteD.engineBuild});
     expect(native).not.toHaveBeenCalled();
     expect(await tx.execute(sql`SELECT FROM progressive_worker_submission_intents WHERE sim_job_id=${id}::uuid`)).toHaveLength(0);
     pauseDuringAuthorization=false;
