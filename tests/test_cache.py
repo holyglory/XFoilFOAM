@@ -1667,6 +1667,8 @@ def test_parking_recovers_admission_with_real_prefork_worker(parking_case, tmp_p
     request.addfinalizer(client_app.close)
     monkeypatch.setattr(service, "app", client_app)
     assert client_app.conf.broker_transport_options["data_folder_in"] == str(broker / "queue")
+    with client_app.connection_for_write() as connection:
+        assert connection.get_transport_cls() is service.ParkingTransport
     worker_env = {**os.environ, "PYTHONPATH": str(fixture) + os.pathsep + str(Path(__file__).parents[1] / "src")}
     node = "celery@" + socket.gethostname()
     proc = subprocess.Popen([sys.executable, "-m", "celery", "-A", "hz_cache_celery_app:app", "worker", "-n", node,
