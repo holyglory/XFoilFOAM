@@ -1,4 +1,5 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import type { DB } from "./client";
 
 export type SteadySchemeStatus =
   | "matched"
@@ -36,13 +37,18 @@ const dictionaries = sql`(VALUES
  * use an initializer's nested fvSchemes. One current archive and one member
  * at this path are enforced by the archive and member unique indexes. */
 export function steadySchemeStatusSql(resultAttemptId: string | SQLWrapper): SQL<SteadySchemeStatus> {
+  return effectiveSchemeSql(resultAttemptId, true);
+}
+
+function effectiveSchemeSql(resultAttemptId: string | SQLWrapper, honorDisclosure: boolean): SQL<SteadySchemeStatus> {
   const solver = sql`scheme_job.solver`;
   return sql<SteadySchemeStatus>`COALESCE((
     SELECT CASE
       WHEN scheme_raw.regime IS DISTINCT FROM 'rans' OR scheme_raw.unsteady
         OR scheme_raw.evidence_payload->>'fidelity' IN ('urans_precalc','urans_full')
         THEN 'not_applicable'
-      WHEN scheme_raw.first_order_fallback OR scheme_raw.evidence_payload->'first_order_fallback'='true'::jsonb
+      WHEN ${honorDisclosure ? sql`scheme_raw.first_order_fallback OR scheme_raw.evidence_payload->'first_order_fallback'='true'::jsonb`
+        : sql`false`}
         THEN 'declared_fallback'
       -- Pre-contract evidence has no requested momentum order. Density-based
       -- reconstruction and transient schemes have separate physical gates.
@@ -85,6 +91,66 @@ export function steadySchemeStatusSql(resultAttemptId: string | SQLWrapper): SQL
     ) scheme_job ON true
     WHERE scheme_raw.id=${resultAttemptId}::uuid
   ),'unverified')`;
+}
+
+export type ReviewedMomentumAttempt = {
+  resultAttemptId: string;
+  resultId: string;
+  simJobId: string;
+  evidenceSignature: string;
+  unitId: string;
+  archiveId: string;
+  blobId: string;
+  dictionaryId: string;
+  dictionarySha256: string;
+};
+
+
+// Negative authority is stricter than a hold. Access is by exact archive,
+// blob and artifact keys, never by role, parent job or matching bytes alone.
+// Reprove the order independently of whether the fallback was disclosed.
+export async function inspectArchivedMomentumMismatch(
+  db: DB, entry: ReviewedMomentumAttempt, lock: boolean,
+) {
+  const [proof] = await db.execute(sql`SELECT
+      j.request_payload#>>'{engineRequest,solver,flow_solver_family}' AS family,
+      a.first_order_fallback AS declared, b.sha256 AS archive_sha256,
+      b.generation, b.byte_size AS archive_bytes, b.crc32c,
+      build.build_id, build.application_source_sha256,
+      m.sha256 AS manifest_sha256, m.byte_size AS manifest_bytes
+    FROM result_attempts a
+    JOIN sim_jobs j ON j.id=a.sim_job_id
+    JOIN solver_runtime_builds build ON build.id=a.solver_runtime_build_id
+    JOIN solver_evidence_archives ar ON ar.result_attempt_id=a.id AND ar.result_id=a.result_id
+      AND ar.id=${entry.archiveId}::uuid AND ar.state='current'
+    JOIN solver_evidence_blobs b ON b.id=ar.blob_id AND b.id=${entry.blobId}::uuid
+    JOIN solver_evidence_artifacts bundle ON bundle.id=ar.source_artifact_id
+      AND bundle.result_attempt_id=a.id AND bundle.result_id=a.result_id AND bundle.kind='engine_bundle'
+      AND bundle.engine_job_id=a.engine_job_id AND bundle.engine_case_slug=a.engine_case_slug
+      AND bundle.sim_job_id=a.sim_job_id AND bundle.sha256=b.sha256 AND bundle.byte_size=b.byte_size
+    JOIN solver_evidence_artifact_members member ON member.archive_id=ar.id
+      AND member.member_path='openfoam/system/fvSchemes' AND member.artifact_id=${entry.dictionaryId}::uuid
+    JOIN solver_evidence_artifacts d ON d.id=member.artifact_id AND d.sha256=${entry.dictionarySha256}
+    JOIN solver_evidence_artifact_members manifest ON manifest.archive_id=ar.id AND manifest.member_path='evidence_manifest.json'
+    JOIN solver_evidence_artifacts m ON m.id=manifest.artifact_id AND m.result_attempt_id=a.id
+      AND m.result_id=a.result_id AND m.sim_job_id=a.sim_job_id AND m.engine_case_slug=a.engine_case_slug
+      AND m.engine_job_id=a.engine_job_id AND m.kind='manifest' AND m.byte_size>0 AND m.sha256 ~ '^[0-9a-f]{64}$'
+    WHERE a.id=${entry.resultAttemptId}::uuid AND a.result_id=${entry.resultId}::uuid
+      AND j.id=${entry.simJobId}::uuid AND j.request_payload#>>'{engineRequest,solver,momentum_scheme}'='linearUpwind'
+      AND b.crc32c ~ '^[A-Za-z0-9+/]{6}==$'
+      AND ${effectiveSchemeSql(sql`a.id`, false)}='mismatch'
+      AND (a.evidence_payload->'first_order_fallback' IS NULL OR
+        a.evidence_payload->'first_order_fallback'=to_jsonb(a.first_order_fallback))
+    ${lock ? sql`FOR SHARE OF build,ar,b,bundle,member,d,manifest,m` : sql``}`);
+  if (!proof) return null;
+  return {
+    family: String(proof.family), requested: "linearUpwind" as const, effective: "upwind" as const,
+    declared: proof.declared === true, archiveSha256: String(proof.archive_sha256),
+    archiveBytes: Number(proof.archive_bytes), generation: String(proof.generation), crc32c: String(proof.crc32c),
+    manifestSha256: String(proof.manifest_sha256), manifestBytes: Number(proof.manifest_bytes),
+    buildId: String(proof.build_id), applicationSourceSha256: proof.application_source_sha256 == null ? null : String(proof.application_source_sha256),
+    reason: steadySchemeExclusion(proof.declared ? "declared_fallback" : "mismatch")!,
+  };
 }
 
 export function requestedOrderEligibleSql(resultAttemptId: string | SQLWrapper): SQL<boolean> {

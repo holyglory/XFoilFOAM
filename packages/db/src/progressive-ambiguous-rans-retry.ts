@@ -17,10 +17,14 @@ import { progressiveCfdUnitRecipeSql } from "./progressive-cfd";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import { effectiveProgressiveStageSql, progressiveCfdAdmissionSql,
-  progressiveFastTargetSettledSql } from "./progressive-execution-policy";
+  progressiveFastTargetSettledSql, progressiveFastPassCompleteSql, progressiveFastPassPolicySql } from "./progressive-execution-policy";
+import { inspectArchivedMomentumMismatch } from "./steady-scheme";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 import {
   verifyStaleSelectedRansAcceptance,
+  SCHEME_WITHDRAWAL,
+  checkedMomentumScope,
+  type SchemeWithdrawalManifest,
   AmbiguousRansForceGenerationRecoveryRefused,
   type AmbiguousRansForceGenerationManifest,
 } from "./recover-ambiguous-rans-force-generations";
@@ -103,7 +107,15 @@ function engineBuilds(value: CorrectedRansEngineBuild[]) {
   return value.map(build => ({ ...build })).sort((a, b) => a.host.localeCompare(b.host));
 }
 
+export type MomentumReopenSelection = Omit<AmbiguousRansRetrySelection, "withdrawal"> & { withdrawal: SchemeWithdrawalManifest };
+type Selection = AmbiguousRansRetrySelection | MomentumReopenSelection;
+
 function selection(input: AmbiguousRansRetrySelection): AmbiguousRansRetrySelection {
+  // Never allow momentum containment to authorize a force-generation retry.
+  return checkedSelection(input, false);
+}
+
+function checkedSelection<T extends Selection>(input: T, momentum: boolean): T {
   requireRetry(input && Object.keys(input).sort().join(",") ===
     "campaignId,correctedEngines,epochId,generationId,planRevisionId,units,withdrawal" &&
     [input.campaignId, input.epochId, input.generationId, input.planRevisionId]
@@ -115,10 +127,18 @@ function selection(input: AmbiguousRansRetrySelection): AmbiguousRansRetrySelect
       new Set(input.units.map(unit => unit[key as keyof typeof unit])).size === input.units.length),
   "Select 1–128 unique exact unit, attempt and result-attempt IDs in one current campaign generation");
   const withdrawal = input.withdrawal;
-  requireRetry(withdrawal && Object.keys(withdrawal).sort().join(",") === "kind,plan,selection,signature,stateSignature" &&
-    (withdrawal.kind === "withdraw-ambiguous-rans-force-generations-v1" && withdrawal.selection?.recovery === undefined ||
-      withdrawal.kind === "withdraw-stale-selected-ambiguous-rans-v2" && withdrawal.selection?.recovery === "stale-selected-rans-v2") &&
-    withdrawal.selection?.scope === "hub" &&
+  if (momentum) {
+    requireRetry(withdrawal?.kind === SCHEME_WITHDRAWAL, "Require a reviewed momentum withdrawal");
+    const scope = checkedMomentumScope(withdrawal.selection);
+    requireRetry(scope.campaignId === input.campaignId && scope.generationId === input.generationId &&
+      scope.planRevisionId === input.planRevisionId && scope.epochId === input.epochId, "Momentum withdrawal scope changed");
+  } else {
+    requireRetry(withdrawal && (withdrawal.kind === "withdraw-ambiguous-rans-force-generations-v1" &&
+      withdrawal.selection?.recovery === undefined || withdrawal.kind === "withdraw-stale-selected-ambiguous-rans-v2" &&
+      withdrawal.selection?.recovery === "stale-selected-rans-v2") && withdrawal.selection?.scope === "hub",
+    "Original reviewed hub withdrawal manifest is required");
+  }
+  requireRetry(Object.keys(withdrawal).sort().join(",") === "kind,plan,selection,signature,stateSignature" &&
     Array.isArray(withdrawal.selection.attempts) && Array.isArray(withdrawal.plan) &&
     withdrawal.plan.length > 0 && withdrawal.plan.length <= 128 && withdrawal.plan.length === withdrawal.selection.attempts.length &&
     SHA.test(withdrawal.signature) && SHA.test(withdrawal.stateSignature), "Original reviewed hub withdrawal manifest is required");
@@ -128,7 +148,7 @@ function selection(input: AmbiguousRansRetrySelection): AmbiguousRansRetrySelect
     const plans = withdrawal.plan.filter(plan => plan.resultAttemptId === unit.resultAttemptId);
     const sources = withdrawal.selection.attempts.filter(source => source.resultAttemptId === unit.resultAttemptId);
     const plan = plans[0], acceptance = plan?.historicalAcceptance;
-    const authority = withdrawal.kind === "withdraw-ambiguous-rans-force-generations-v1"
+    const authority = momentum || withdrawal.kind === "withdraw-ambiguous-rans-force-generations-v1"
       ? plan?.classificationBefore === "accepted" && plan.rejectAttempt && plan.clearCurrentPointer &&
         plan.currentResultAttemptId === unit.resultAttemptId && acceptance === undefined
       : plan?.classificationBefore === "rejected" && !plan.rejectAttempt && !plan.clearCurrentPointer &&
@@ -146,7 +166,7 @@ function selection(input: AmbiguousRansRetrySelection): AmbiguousRansRetrySelect
     units: input.units.map(unit => ({ ...unit })).sort((a, b) => a.unitId.localeCompare(b.unitId)) };
 }
 
-function verifyEngines(chosen: AmbiguousRansRetrySelection, proof: CorrectedRansEngineVerification | undefined) {
+function verifyEngines(chosen: Selection, proof: CorrectedRansEngineVerification | undefined) {
   const checkedAt = Date.parse(proof?.checkedAt ?? "");
   requireRetry(proof && proof.kind === "operator-verified-corrected-rans-engines-v1" &&
     typeof proof.operator === "string" && proof.operator.trim().length > 0 && proof.operator.length <= 128 &&
@@ -156,7 +176,37 @@ function verifyEngines(chosen: AmbiguousRansRetrySelection, proof: CorrectedRans
   "Apply requires a fresh separate operator verification of these exact corrected engine builds on BOTH hosts");
 }
 
-async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolean, replay: boolean) {
+export type MomentumEngineVerification = CorrectedRansEngineVerification & {
+  repair: "steady-march-restores-requested-order-v1";
+};
+
+/** Read-only, advisory preparation. No token, retry row, new attempt,
+ * publication, or release of an existing budget. Always re-evaluate before
+ * a future independently authorized recovery. */
+export async function prepareSteadyMomentumReopen(
+  db: DB, input: MomentumReopenSelection, verification: MomentumEngineVerification,
+) {
+  const chosen = checkedSelection(input, true);
+  requireRetry(verification?.repair === "steady-march-restores-requested-order-v1",
+    "Require separate verification of the corrected steady momentum engine on both hosts");
+  verifyEngines(chosen, verification);
+  return db.transaction(async rawTx => {
+    const tx = rawTx as unknown as DB;
+    await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
+    await tx.execute(sql`SET LOCAL statement_timeout='30s'`);
+    await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
+    const { plan, pins } = await inspect(tx, chosen, false, false);
+    verifyEngines(chosen, verification);
+    const summary = { kind: "steady-momentum-reopen-assessment-v1", authorizesRetry: false,
+      withdrawalSignature: chosen.withdrawal.signature, engineVerificationSignature: analysisContentHash(verification),
+      plan, stateSignature: analysisContentHash(pins) };
+    return { ...summary, signature: analysisContentHash(summary) };
+  });
+}
+
+async function inspect(db: DB, chosen: Selection, lock: boolean, replay: boolean) {
+  const scheme = chosen.withdrawal.kind === SCHEME_WITHDRAWAL ? chosen.withdrawal : null;
+  requireRetry(!scheme || !lock && !replay, "Momentum reopen preparation is read-only");
   const [epoch] = await db.execute<Row>(sql`SELECT id FROM calculation_epochs WHERE current ${lock ? sql`FOR SHARE` : sql``}`);
   const [campaign] = await db.execute<Row>(sql`SELECT id,status,current_plan_revision_id FROM sim_campaigns
     WHERE id=${chosen.campaignId}::uuid ${lock ? sql`FOR UPDATE` : sql``}`);
@@ -166,7 +216,20 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
   const plan: AmbiguousRansRetryPlan[] = [];
   for (const selected of chosen.units) {
     const original = chosen.withdrawal.selection.attempts.find(source => source.resultAttemptId === selected.resultAttemptId)!;
+    let reason: string = REASON;
+    if (scheme) {
+      const pin = scheme.selection.attempts.find(row => row.resultAttemptId === selected.resultAttemptId);
+      const reviewed = scheme.plan.find(row => row.resultAttemptId === selected.resultAttemptId);
+      requireRetry(pin?.unitId === selected.unitId && reviewed?.scheme, "Momentum withdrawal unit or archive pin changed");
+      const proof = await inspectArchivedMomentumMismatch(db, pin, false);
+      requireRetry(proof && same(proof, reviewed.scheme), "Current dictionary or engine identity changed");
+      requireRetry(proof.applicationSourceSha256 && chosen.correctedEngines.every(engine =>
+        engine.applicationSourceSha256 !== proof.applicationSourceSha256 && engine.buildId !== proof.buildId),
+      "Both corrected engine identities must differ from the original producer");
+      reason = proof.reason;
+    }
     const [context] = await db.execute<Row>(sql`SELECT to_jsonb(unit) AS unit,to_jsonb(work) AS work,
+      ${scheme ? sql`(${progressiveFastPassPolicySql()} AND ${progressiveFastPassCompleteSql()}) AS approved_fast_band,` : sql``}
       generation.id,generation.epoch_id,generation.plan_revision_id,generation.status,generation.benchmark_only,
       scope.revision_id,scope.angles,target.airfoil_id,target.physical,
       ${effectiveProgressiveStageSql()} AS effective_stage,${progressiveCfdAdmissionSql()} AS band_allowed,
@@ -177,13 +240,14 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
       JOIN polar_analysis_targets target ON target.id=work.target_id
       WHERE unit.id=${selected.unitId}::uuid AND generation.campaign_id=${chosen.campaignId}::uuid
       ${lock ? sql`FOR UPDATE OF generation,work,unit` : sql``}`);
+    requireRetry(!scheme || context?.approved_fast_band === true, "Current FAST passes are not proven complete");
     requireRetry(context && context.id === chosen.generationId && context.epoch_id === chosen.epochId &&
       context.plan_revision_id === chosen.planRevisionId && context.status === "active" && context.benchmark_only === false &&
       context.effective_stage === 3 && context.band_allowed === true && context.fast_settled === true,
     "Unit is outside the active current precise campaign band");
     const { unit, work } = context;
     requireRetry(work.stage === 3 && ["gap", "pending"].includes(work.state) && unit.purpose === "precise" &&
-      (unit.state === "gap" && unit.error === REASON || replay && unit.state === "pending" && unit.error === RETRY_REASON) &&
+      (unit.state === "gap" && unit.error === reason || replay && unit.state === "pending" && unit.error === RETRY_REASON) &&
       [unit, work].every(row => row.lease_token === null && row.lease_owner === null && row.lease_until === null) &&
       unit.retry_after === null && [1, 2].includes(unit.attempts) &&
       unit.policy_version === PROGRESSIVE_COMPUTE_POLICY.version &&
@@ -219,14 +283,15 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
       raw.converged === true && raw.stalled === false && raw.valid_for_polar === true &&
       [undefined, null, "rans"].includes(raw.evidence_payload?.fidelity) &&
       matchesOriginalAttemptDigest(raw, original.evidenceSignature) && raw.compact_verified === true &&
-      hasAmbiguousRansForceGeneration(raw.evidence_payload) &&
+      hasAmbiguousRansForceGeneration(raw.evidence_payload) === !scheme &&
       cell?.current_result_attempt_id === null && cell.current_result_interpretation_id === null &&
       cell.current_canonical_selection_id === null && cell.sim_job_id === original.simJobId &&
       cell.status === "done" && cell.airfoil_id === raw.airfoil_id && cell.aoa_deg === raw.aoa_deg &&
       cell.simulation_preset_revision_id === raw.simulation_preset_revision_id &&
       quality?.state === "rejected" && quality.classifier_version === POLAR_CLASSIFIER_VERSION &&
-      same(quality.reasons, [REASON]) && classifications.every(row => row.state === "rejected" && same(row.reasons, [REASON])),
-    "Original ambiguous evidence, exact withdrawal rejection or empty canonical pointer changed");
+      same(quality.reasons, [reason]) && classifications.every(row => row.state === "rejected" && same(row.reasons, [reason])),
+    scheme ? "Original steady evidence, exact withdrawal rejection or empty canonical pointer changed"
+      : "Original ambiguous evidence, exact withdrawal rejection or empty canonical pointer changed");
     const receipts = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_evidence WHERE attempt_token=${latest.token}::uuid
       ORDER BY result_attempt_id ${lock ? sql`FOR SHARE` : sql``}`);
     requireRetry(receipts.length === 1 && receipts[0].result_attempt_id === raw.id &&
@@ -323,7 +388,7 @@ async function inspect(db: DB, chosen: AmbiguousRansRetrySelection, lock: boolea
       NOT EXISTS(SELECT FROM progressive_cfd_attempts old JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=old.token
         JOIN result_classifications quality ON quality.result_attempt_id=evidence.result_attempt_id
         WHERE old.unit_id=unit.id AND old.token<>${latest.token}::uuid AND old.outcome='complete'
-          AND quality.state='rejected' AND ${REASON}=ANY(quality.reasons)) AND
+          AND quality.state='rejected' AND ${reason}=ANY(quality.reasons)) AND
       NOT EXISTS(SELECT FROM result_attempts newer WHERE newer.result_id=${raw.result_id}::uuid
         AND (newer."createdAt",newer.id)>(${raw.createdAt}::timestamptz,${raw.id}::uuid)) AND
       NOT EXISTS(SELECT FROM result_attempts other LEFT JOIN result_classifications quality ON quality.result_attempt_id=other.id
