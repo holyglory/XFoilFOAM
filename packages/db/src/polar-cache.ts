@@ -19,7 +19,7 @@ import { and, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 
-import { requestedOrderEligibleSql, steadySchemeExclusion, steadySchemeStatusSql, type SteadySchemeStatus } from "./steady-scheme";
+import { requestedOrderEligibleSql, STALE_RANS_FIELDS, steadySchemeExclusion, steadySchemeStatusSql, type SteadySchemeStatus } from "./steady-scheme";
 import type { DB } from "./client";
 import { attemptEvidenceHasForceHistorySql } from "./attempt-evidence-consumers";
 import {
@@ -899,6 +899,10 @@ async function upsertClassification(
       .values(values)
       .onConflictDoUpdate({
         target: resultClassifications.resultAttemptId,
+        // A classifier computed before a reviewed field withdrawal must not
+        // overwrite that decision when its upsert finally acquires the row.
+        setWhere: sql`(${resultClassifications.state}='rejected'
+          AND ${STALE_RANS_FIELDS}=ANY(${resultClassifications.reasons})) IS NOT TRUE`,
         set: {
           regime: values.regime,
           classifierVersion: values.classifierVersion,

@@ -2340,6 +2340,50 @@ updated witness, resolve missing member links from authenticated archives
 and refresh affected projections. A matching hash on an unlinked artifact
 alone does not prove which dictionary was executed.
 
+#### Reviewing a stale steady field endpoint
+
+A matching momentum order says nothing about when the fields were written.
+For a closed stage-3 steady march with a matched linearUpwind dictionary,
+review one to four exact hub attempts using the same selection keys as the
+order review below. This operation has its own manifest and cannot authorize
+a retry. Missing clocks, incomplete ownership and ambiguous final generations
+stop the review without changing the historical classification.
+
+Prepare a private UTF-8 JSON object keyed by each selected `resultAttemptId`.
+Each value has five strings containing exact original file contents including
+all line endings. Recover these from the authenticated current archive. Never
+store them in release logs or paste the logs into a review manifest.
+
+| Key | Original archive member |
+| --- | --- |
+| `manifest` | `evidence_manifest.json` |
+| `control` | `openfoam/system/controlDict` |
+| `clock` | `time_directories/<saved>/uniform/time` |
+| `force` | `openfoam/postProcessing/forceCoeffs1/<latest-start>/coefficient.dat` |
+| `log` | `openfoam/logs/<case>/log.a<index>` using the zero-based index in the executed request's angle list |
+
+The operator reads up to 32 MiB of member input, with up to 8 MiB per file
+and 1 MiB per manifest. It verifies the current archive, member links, bytes,
+job, case, angle, runtime and physical owner on both invocations. It requires
+one saved field time strictly inside the latest segment, a unit timestep,
+a completed solver log and continuous force rows through the control end.
+Earlier numbered generations are distinct from the final segment.
+
+```sh
+node --import tsx packages/db/src/recover-steady-momentum.ts --preview-fields selection.json members.json
+node --import tsx packages/db/src/recover-steady-momentum.ts --apply-fields reviewed-manifest.json members.json
+```
+
+Preview is read-only. Review the saved and final iterations, affected unit,
+pointers and fits. Save only its `manifest` for a separately authorized apply.
+The correction records `rans-stale-terminal-fields` on that attempt, retires
+its current projections and invalidates affected fits for normal refitting.
+It retains the original force data, fields, interpretations, media and paid
+time. Before apply the scheme reader has no such finding. After apply even
+classification refresh, model replay and donor selection must respect it.
+Keep any resulting gap closed pending separate corrected-engine, FAST
+coverage and remaining-budget review.
+
 #### Reviewing a historical order mismatch
 
 Use the hub DB operator from the repository root. Start with one closed

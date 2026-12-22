@@ -16,6 +16,7 @@ import { acquireProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import { inspectArchivedMomentumMismatch, type ReviewedMomentumAttempt } from "./steady-scheme";
+import { inspectArchivedFieldLag, readFieldClocks, type FieldClockMembers } from "./steady-field-endpoint";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
 
 const KIND = "withdraw-ambiguous-rans-force-generations-v1";
@@ -59,6 +60,7 @@ export interface AmbiguousRansForceGenerationPlan {
   resultId: string;
   simJobId: string;
   scheme?: NonNullable<Awaited<ReturnType<typeof inspectArchivedMomentumMismatch>>>;
+  endpoint?: Awaited<ReturnType<typeof inspectArchivedFieldLag>>;
   classificationBefore: string | null;
   rejectAttempt: boolean;
   currentResultAttemptId: string | null;
@@ -116,6 +118,10 @@ export type SchemeWithdrawalManifest = Omit<AmbiguousRansForceGenerationManifest
   kind: typeof SCHEME_WITHDRAWAL;
   selection: SchemeReview;
 };
+const FIELD_WITHDRAWAL = "withdraw-verified-steady-field-lags-v1" as const;
+type FieldWithdrawalManifest = Omit<SchemeWithdrawalManifest, "kind"> & { kind: typeof FIELD_WITHDRAWAL };
+type FieldClocks = Map<string, ReturnType<typeof readFieldClocks>>;
+
 export function checkedMomentumScope(input: SchemeReview) {
   requireMatch(input && Object.keys(input).sort().join(",") === "attempts,campaignId,epochId,generationId,planRevisionId" &&
     [input.campaignId, input.epochId, input.generationId, input.planRevisionId].every(value => typeof value === "string" && UUID.test(value))
@@ -340,7 +346,8 @@ async function producer(db: DB, chosen: AmbiguousRansForceGenerationSelection, r
 }
 
 async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lock: boolean,
-  reviewed?: AmbiguousRansForceGenerationManifest, pendingCallbackRepairId?: string, scheme?: SchemeReview) {
+  reviewed?: AmbiguousRansForceGenerationManifest, pendingCallbackRepairId?: string, scheme?: SchemeReview,
+  clocks?: FieldClocks) {
   const staleRecovery = chosen.recovery === "stale-selected-rans-v2";
   const plans: AmbiguousRansForceGenerationPlan[] = [];
   const pins: unknown[] = [];
@@ -386,17 +393,22 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       matchesOriginalAttemptDigest(raw, expected.evidenceSignature) && raw.compact_verified === true,
     `${expected.resultAttemptId}: exact steady RANS owner or original evidence changed`);
     const pin = scheme?.attempts.find(row => row.resultAttemptId === raw.id);
-    const order = pin ? await inspectArchivedMomentumMismatch(db, pin, lock) : null;
-    if (scheme) {
+    const order = pin && !clocks ? await inspectArchivedMomentumMismatch(db, pin, lock) : null;
+    if (clocks) {
+      requireMatch(pin && clocks.has(raw.id) && !hasAmbiguousRansForceGeneration(raw.evidence_payload),
+        `${raw.id}: field witness missing or independent force ambiguity`);
+    } else if (scheme) {
       requireMatch(order && !hasAmbiguousRansForceGeneration(raw.evidence_payload),
         `${raw.id}: exact requested-order mismatch is unproved or has independent force ambiguity`);
     } else {
       requireMatch(hasAmbiguousRansForceGeneration(raw.evidence_payload),
         `${raw.id}: newest force segment is valid, resolved, or has no machine-proven ambiguity`);
     }
-    const reason = order?.reason ?? REASON;
     raw.reviewed_job = expected.simJobId;
     const source = await producer(db, chosen, raw, lock);
+    const endpoint = clocks && pin ? await inspectArchivedFieldLag(db, pin, raw,
+      source.job.request_payload.engineRequest, clocks.get(raw.id)!, lock) : null;
+    const reason = endpoint?.reason ?? order?.reason ?? REASON;
     const classifications = await db.execute<Row>(sql`SELECT * FROM result_classifications
       WHERE result_attempt_id=${raw.id}::uuid OR result_id=${raw.result_id}::uuid ORDER BY id
       ${lock ? sql`FOR UPDATE` : sql``}`);
@@ -439,6 +451,9 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
         [receipt.unit, receipt.work].every(row => row.lease_token === null && row.lease_owner === null && row.lease_until === null),
       `${raw.id}: historical repair requires the reviewed current plan and closed, unleased receipt`);
     }
+    if (endpoint) requireMatch(receipt?.work.stage === 3 && receipt.unit.purpose === "precise" &&
+      (classification?.state === "accepted" || !needsRejection(classification, reason)),
+    `${raw.id}: field repair requires an accepted or already withdrawn precise receipt`);
     const rejectAttempt = needsRejection(classification, reason);
     const clearCurrentPointer = raw.cell.current_result_attempt_id === raw.id;
     let currentProjection: Row | undefined;
@@ -613,6 +628,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     plans.push({
       resultAttemptId: raw.id, resultId: raw.result_id, simJobId: expected.simJobId,
       ...(order ? { scheme: order } : {}),
+      ...(endpoint ? { endpoint } : {}),
       classificationBefore: classification?.state ?? null, rejectAttempt,
       currentResultAttemptId: raw.cell.current_result_attempt_id, clearCurrentPointer, rejectResultProjection,
       ...(currentProjection ? { clearCurrentProjection: {
@@ -637,6 +653,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     });
     pins.push(json({ sourceSignature, repairSafe, classifications, receipt: receipt ?? null,
       ...(order ? { scheme: order } : {}),
+      ...(endpoint ? { endpoint } : {}),
       cell: raw.cell, fits, revisionFits, compatibilityFits,
       ...(currentProjection ? { currentProjection } : {}),
       ...(historicalAcceptance ? { historicalAcceptance } : {}) }));
@@ -709,9 +726,25 @@ export async function withdrawSteadyMomentum(
   return runWithdrawal<SchemeWithdrawalManifest>(db, chosen, SCHEME_WITHDRAWAL, options, scheme);
 }
 
-async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | SchemeWithdrawalManifest>(
+/** Independent review. A field lag is neither an order mismatch nor a retry grant. */
+export async function withdrawStaleRansFields(
+  db: DB, input: SchemeReview, members: Record<string, FieldClockMembers>,
+  options: { apply?: boolean; manifest?: FieldWithdrawalManifest } = {},
+) {
+  const scheme = checkedMomentumScope(input);
+  requireMatch(scheme.attempts.length <= 4 && members && same(Object.keys(members).sort(),
+    scheme.attempts.map(entry => entry.resultAttemptId)), "Supply 1–4 exact field witness sets");
+  const clocks = new Map(scheme.attempts.map(({ resultAttemptId }) =>
+    [resultAttemptId, readFieldClocks(members[resultAttemptId])] as const));
+  const chosen = select({ scope: "hub", attempts: scheme.attempts.map(
+    ({ resultAttemptId, resultId, simJobId, evidenceSignature }) =>
+      ({ resultAttemptId, resultId, simJobId, evidenceSignature })) });
+  return runWithdrawal<FieldWithdrawalManifest>(db, chosen, FIELD_WITHDRAWAL, options, scheme, clocks);
+}
+
+async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | SchemeWithdrawalManifest | FieldWithdrawalManifest>(
   db: DB, chosen: AmbiguousRansForceGenerationSelection, kind: T["kind"],
-  options: { apply?: boolean; manifest?: T }, scheme?: SchemeReview,
+  options: { apply?: boolean; manifest?: T }, scheme?: SchemeReview, clocks?: FieldClocks,
 ) {
   const reviewed = options.manifest;
   const selection = scheme ?? chosen;
@@ -731,7 +764,8 @@ async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | Sc
     await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
     if (options.apply) await acquireProgressiveAdmissionLock(tx);
     const inspected = await inspect(tx, chosen, options.apply === true,
-      reviewed?.kind === SCHEME_WITHDRAWAL ? undefined : reviewed, undefined, scheme);
+      reviewed?.kind === SCHEME_WITHDRAWAL || reviewed?.kind === FIELD_WITHDRAWAL ? undefined : reviewed,
+      undefined, scheme, clocks);
     const unsigned = { kind, selection, plan: inspected.plans, stateSignature: inspected.stateSignature };
     const manifest = { ...unsigned, signature: analysisContentHash(unsigned) } as T;
     const unchanged = inspected.plans.every(plan => !hasWrites(plan));
@@ -740,14 +774,15 @@ async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | Sc
     // Original source/representation/owner pins must still match in that case.
     requireMatch(reviewed!.plan.length === manifest.plan.length && reviewed!.plan.every((plan, index) =>
       plan.resultAttemptId === manifest.plan[index].resultAttemptId && plan.sourceSignature === manifest.plan[index].sourceSignature &&
-      same(plan.scheme ?? null, manifest.plan[index].scheme ?? null)),
+      same(plan.scheme ?? null, manifest.plan[index].scheme ?? null) &&
+      same(plan.endpoint ?? null, manifest.plan[index].endpoint ?? null)),
     "Reviewed attempt, evidence representation or producing ownership changed");
     if (unchanged) return { applied: true, unchanged: true, manifest };
     requireMatch(reviewed!.stateSignature === manifest.stateSignature && same(reviewed!.plan, manifest.plan),
       "Reviewed classifications, pointers, units or live fits changed; preview again");
     for (let index = 0; index < manifest.plan.length; index += 1) {
       const plan = manifest.plan[index];
-      const reason = plan.scheme?.reason ?? REASON;
+      const reason = plan.endpoint?.reason ?? plan.scheme?.reason ?? REASON;
       const { raw } = inspected.sources[index];
       if (plan.rejectAttempt) await tx.execute(sql`INSERT INTO result_classifications
         (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)

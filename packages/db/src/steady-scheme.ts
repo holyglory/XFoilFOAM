@@ -1,7 +1,10 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { DB } from "./client";
 
+export const STALE_RANS_FIELDS = "rans-stale-terminal-fields" as const;
+
 export type SteadySchemeStatus =
+  | "stale_fields"
   | "matched"
   | "declared_fallback"
   | "mismatch"
@@ -13,6 +16,8 @@ export function steadySchemeExclusion(status: SteadySchemeStatus): string | unde
     case "matched":
     case "not_applicable":
       return undefined;
+    case "stale_fields":
+      return STALE_RANS_FIELDS;
     case "declared_fallback":
       return "rans-declared-first-order-fallback";
     case "mismatch":
@@ -47,6 +52,13 @@ function effectiveSchemeSql(resultAttemptId: string | SQLWrapper, honorDisclosur
       WHEN scheme_raw.regime IS DISTINCT FROM 'rans' OR scheme_raw.unsteady
         OR scheme_raw.evidence_payload->>'fidelity' IN ('urans_precalc','urans_full')
         THEN 'not_applicable'
+      -- Only the separately proved, attempt-specific endpoint withdrawal is
+      -- durable here. A missing historical clock is never a negative finding.
+      ${honorDisclosure ? sql`WHEN EXISTS (
+        SELECT FROM result_classifications field_review
+        WHERE field_review.result_attempt_id=scheme_raw.id AND field_review.state='rejected'
+          AND ${STALE_RANS_FIELDS}=ANY(field_review.reasons)
+      ) THEN 'stale_fields'` : sql``}
       WHEN ${honorDisclosure ? sql`scheme_raw.first_order_fallback OR scheme_raw.evidence_payload->'first_order_fallback'='true'::jsonb`
         : sql`false`}
         THEN 'declared_fallback'
@@ -109,14 +121,14 @@ export type ReviewedMomentumAttempt = {
 // Negative authority is stricter than a hold. Access is by exact archive,
 // blob and artifact keys, never by role, parent job or matching bytes alone.
 // Reprove the order independently of whether the fallback was disclosed.
-export async function inspectArchivedMomentumMismatch(
-  db: DB, entry: ReviewedMomentumAttempt, lock: boolean,
+export async function readReviewedSteadyArchive(
+  db: DB, entry: ReviewedMomentumAttempt, lock: boolean, expected: "matched" | "mismatch",
 ) {
   const [proof] = await db.execute(sql`SELECT
       j.request_payload#>>'{engineRequest,solver,flow_solver_family}' AS family,
       a.first_order_fallback AS declared, b.sha256 AS archive_sha256,
       b.generation, b.byte_size AS archive_bytes, b.crc32c,
-      build.build_id, build.application_source_sha256,
+      build.build_id, build.application_source_sha256, build.source_revision,
       m.sha256 AS manifest_sha256, m.byte_size AS manifest_bytes
     FROM result_attempts a
     JOIN sim_jobs j ON j.id=a.sim_job_id
@@ -138,10 +150,17 @@ export async function inspectArchivedMomentumMismatch(
     WHERE a.id=${entry.resultAttemptId}::uuid AND a.result_id=${entry.resultId}::uuid
       AND j.id=${entry.simJobId}::uuid AND j.request_payload#>>'{engineRequest,solver,momentum_scheme}'='linearUpwind'
       AND b.crc32c ~ '^[A-Za-z0-9+/]{6}==$'
-      AND ${effectiveSchemeSql(sql`a.id`, false)}='mismatch'
+      AND ${effectiveSchemeSql(sql`a.id`, false)}=${expected}
       AND (a.evidence_payload->'first_order_fallback' IS NULL OR
         a.evidence_payload->'first_order_fallback'=to_jsonb(a.first_order_fallback))
     ${lock ? sql`FOR SHARE OF build,ar,b,bundle,member,d,manifest,m` : sql``}`);
+  return proof ?? null;
+}
+
+export async function inspectArchivedMomentumMismatch(
+  db: DB, entry: ReviewedMomentumAttempt, lock: boolean,
+) {
+  const proof = await readReviewedSteadyArchive(db, entry, lock, "mismatch");
   if (!proof) return null;
   return {
     family: String(proof.family), requested: "linearUpwind" as const, effective: "upwind" as const,
@@ -174,7 +193,8 @@ export function requestedOrderModelSql(alias = "model"): SQL<boolean> {
         (SELECT count(*)=1 AND bool_and(observation->'eligible'='false'::jsonb
             AND observation->'coefficients'='null'::jsonb AND observation->'standard_error'='null'::jsonb
             AND observation->>'exclusion_reason' IN ('rans-declared-first-order-fallback',
-              'rans-momentum-scheme-mismatch','rans-unverified-momentum-scheme','ambiguous-rans-force-generation'))
+              'rans-momentum-scheme-mismatch','rans-unverified-momentum-scheme','ambiguous-rans-force-generation',
+              ${STALE_RANS_FIELDS}))
           FROM jsonb_array_elements(${model}.request->'observations') observation
           WHERE observation->>'attempt_id'=scheme_input.result_attempt_id::text) IS NOT TRUE
         OR EXISTS (SELECT FROM jsonb_array_elements(${model}.request->'histories') history

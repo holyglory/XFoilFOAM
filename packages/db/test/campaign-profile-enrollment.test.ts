@@ -25542,8 +25542,62 @@ describe("exact ambiguous RANS maintenance", () => {
   type LegacyState = "accepted" | "needs_urans" | "rejected" | "unclassified" | "superseded_by_urans";
   type RansInputVersion = "pre-5b0fb88d" | "current";
 
+  // Bind the same absolute clocks as a restarted, multi-angle warm solve.
+  // Local iteration count is 200, independent of both stored and final time.
+  async function registerFieldLag(id: string, fixture: Awaited<ReturnType<typeof ambiguousRansFitFixture>>) {
+    const { resolveEngineRuntimeBuild } = await import("../../../apps/api/src/engine-provenance");
+    const { request, jobId } = fixture.composed;
+    const engine = { ...request.expected_engine!, build_id: "isolated-field-clock",
+      application_source_sha256: analysisContentHash("isolated-field-clock") };
+    const runtime = await resolveEngineRuntimeBuild(db, engine);
+    if (!runtime) throw new Error("Missing field fixture runtime");
+    const [raw] = await db.update(resultAttempts).set({
+      ...runtime, engineCaseSlug: "isolated-case", methodKey: "openfoam.rans",
+    }).where(eq(resultAttempts.id, id)).returning();
+    const owner = { resultId: raw.resultId!, resultAttemptId: id, airfoilId: raw.airfoilId, simJobId: jobId,
+      engineJobId: raw.engineJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
+      ...runtime, aoaDeg: raw.aoaDeg };
+    const steps = Array.from({ length: 200 }, (_, i) => 801 + i);
+    const clock = "value 900;\nindex 900;\n";
+    const control = `application ${request.solver!.flow_solver_family};\nstartFrom latestTime;\ndeltaT 1;\nendTime 1000;\n`;
+    const log = steps.map(time => `Time = ${time}\n`).join("") + "End\n";
+    const force = steps.map(time => `${time} 0.025 0 0 0.7 0 0 0 0 0 -0.03 0 0\n`).join("");
+    const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+    const file = (path: string, role: string, body: string) =>
+      ({ path, role, sha256: sha(body), byteSize: Buffer.byteLength(body) });
+    const files = [
+      archivedMomentumDictionary(request.solver!),
+      file("openfoam/system/controlDict", "dictionary", control),
+      file("openfoam/logs/isolated-case/log.a0", "log", log),
+      file("openfoam/postProcessing/forceCoeffs1/800/coefficient.dat", "force_coefficients", force),
+      file("time_directories/900/uniform/time", "time_directory", clock),
+      ...["U", "p", "k", "omega", ...(request.solver!.flow_solver_family === "rhoSimpleFoam" ? ["T"] : [])]
+        .map(field => file(`time_directories/900/${field}`, "time_directory", field)),
+    ];
+    const casePath = `/data/airfoilfoam/jobs/${jobId}/cases/isolated-case`;
+    const manifest = JSON.stringify({ schemaVersion: 2, engine, casePath, postPath: casePath, unsteady: false,
+      methodKey: "openfoam.rans", aoaDeg: raw.aoaDeg, speedMps: request.speeds![0], chordM: request.chord_lengths![0], files });
+    const identity = {
+      bucket: "isolated-field-clock", objectKey: `evidence/${id}.tar.zst`, generation: "1",
+      storedSha256: sha(id), storedByteSize: 1024, tarSha256: sha("tar:" + id), tarByteSize: 32768,
+      crc32c: "ImIEBA==", manifestSha256: sha(manifest), manifestByteSize: Buffer.byteLength(manifest),
+      zstdLevel: 3, bundledFileCount: files.length, verifiedAt: new Date(),
+    };
+    const [bundle, inventory] = await db.insert(solverEvidenceArtifacts).values([
+      { ...owner, kind: "engine_bundle", storageKey: identity.objectKey, mimeType: "application/zstd",
+        sha256: identity.storedSha256, byteSize: identity.storedByteSize },
+      { ...owner, kind: "manifest", storageKey: identity.objectKey + ".manifest", mimeType: "application/json",
+        sha256: identity.manifestSha256, byteSize: identity.manifestByteSize },
+    ]).returning();
+    await registerVerifiedBrokeredEvidenceArchive(db, {
+      resultId: owner.resultId, resultAttemptId: id, sourceArtifactId: bundle.id, manifestArtifactId: inventory.id,
+      evidenceBase: "isolated-case", identity, memberSet: parseEvidenceManifest(Buffer.from(manifest)).memberSet,
+    });
+    return { manifest, clock, control, log, force };
+  }
+
   async function legacySource(state: LegacyState = "accepted", historyModel = false, attempts: 1 | 2 = 1,
-    includeOriginalManifest = false, momentum?: "hidden" | "declared") {
+    includeOriginalManifest = false, momentum?: "hidden" | "declared" | "stale-fields") {
     let fixture = await ambiguousRansFitFixture(3, momentum === "hidden");
     if (attempts === 2) {
       // Establish the earlier charged failure and its replacement through the
@@ -25576,14 +25630,15 @@ describe("exact ambiguous RANS maintenance", () => {
       rans_hold_certificate: { end_iteration: 1000 }, steady_history: history,
       ...(momentum ? { first_order_fallback: momentum === "declared" } : {}),
       evidence_artifacts: [...(momentum ? ["coefficient.dat"] : ["coefficient.dat", "coefficient_0.dat"]).map(name => ({ kind: "force_coefficients",
-        path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/0/${name}` })),
+        path: `a1/evidence/openfoam/postProcessing/forceCoeffs1/${momentum === "stale-fields" ? 800 : 0}/${name}` })),
         ...(includeOriginalManifest ? [{ kind: "manifest", path: "a1/evidence_manifest.json",
           sha256: progressiveArchiveManifestSha256, byte_size: progressiveArchiveManifestBytes.byteLength }] : [])] };
     await db.update(resultAttempts).set({ status: "done", source: "solved", validForPolar: true,
       converged: true, unsteady: false, error: null, cl: 0.7, cd: 0.025, cm: -0.03, iterations: 200,
       ...(momentum ? { firstOrderFallback: momentum === "declared" } : {}),
       evidencePayload: payload }).where(eq(resultAttempts.id, id));
-    if (momentum) await registerSchemeArchive(id, "historical-order", true);
+    const clocks = momentum === "stale-fields" ? await registerFieldLag(id, fixture) : undefined;
+    if (momentum && !clocks) await registerSchemeArchive(id, "historical-order", true);
     if (state !== "unclassified") await db.execute(sql`INSERT INTO result_classifications
       (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,regime,classifier_version,state,reasons)
       SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'rans','historical-before-force-guard',
@@ -25652,7 +25707,7 @@ describe("exact ambiguous RANS maintenance", () => {
     }
     const selection = { scope: "hub" as const, attempts: [{ resultAttemptId: id, resultId: raw.resultId!,
       simJobId: fixture.composed.jobId, evidenceSignature: analysisContentHash(payload) }] };
-    return { fixture, id, resultId: raw.resultId!, payload, history, modelId, selection };
+    return { fixture, id, resultId: raw.resultId!, payload, history, modelId, selection, clocks };
   }
 
   async function attachCurrentInterpretationProjection(attemptId: string) {
@@ -27262,6 +27317,95 @@ describe("exact ambiguous RANS maintenance", () => {
     // still applies once and only once through the same gate.
     expect(await retryWithdrawnAmbiguousRans(db, selection, { apply: true, manifest: preview.manifest,
       engineVerification: source.verification() })).toMatchObject({ applied: true, unchanged: false });
+  }, 120_000);
+
+  it("withdraws only a proved stale RANS field endpoint and prevents reclassification or stale fit replay", async () => {
+    const { withdrawStaleRansFields: withdraw, withdrawSteadyMomentum } =
+      await import("../src/recover-ambiguous-rans-force-generations");
+    const { refreshPolarClassificationsForJob } = await import("../src/polar-cache");
+    const { steadySchemeStatusSql, requestedOrderEligibleSql } = await import("../src/steady-scheme");
+    const source = await legacySource("accepted", false, 1, false, "stale-fields");
+    const { id, fixture, resultId, modelId } = source;
+    const clocks = source.clocks!;
+    const original = fixture.leases[0];
+    const projection = await attachCurrentInterpretationProjection(id);
+    const history = await projection.history();
+    const [pin] = await db.execute<MaintenanceRow>(sql`SELECT ar.id,ar.blob_id,m.artifact_id,d.sha256,
+        c.current_plan_revision_id AS plan
+      FROM solver_evidence_archives ar JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id
+      JOIN solver_evidence_artifacts d ON d.id=m.artifact_id JOIN sim_campaigns c ON c.id=${original.campaignId}::uuid
+      WHERE ar.result_attempt_id=${id}::uuid AND ar.state='current' AND m.member_path='openfoam/system/fvSchemes'`);
+    const entry = { ...source.selection.attempts[0], unitId: original.id, archiveId: String(pin.id),
+      blobId: String(pin.blob_id), dictionaryId: String(pin.artifact_id), dictionarySha256: String(pin.sha256) };
+    const selection = { campaignId: original.campaignId, epochId: original.epochId, generationId: original.generationId,
+      planRevisionId: String(pin.plan), attempts: [entry] };
+    const members = { [id]: clocks };
+    const immutable = () => db.execute(sql`SELECT to_jsonb(raw) AS original,to_jsonb(a) AS attempt,to_jsonb(e) AS receipt,
+        to_jsonb(ar) AS archive,to_jsonb(m) AS membership,to_jsonb(d) AS artifact
+      FROM result_attempts raw JOIN progressive_cfd_evidence e ON e.result_attempt_id=raw.id
+      JOIN progressive_cfd_attempts a ON a.token=e.attempt_token JOIN solver_evidence_archives ar ON ar.result_attempt_id=raw.id
+      JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id JOIN solver_evidence_artifacts d ON d.id=m.artifact_id
+      WHERE raw.id=${id}::uuid ORDER BY m.member_path`);
+    const state = () => db.execute(sql`SELECT cell.current_result_attempt_id,cell.current_canonical_selection_id,
+        unit.state,unit.attempts,unit.active_seconds,quality.reasons,quality.state AS quality,
+        ${steadySchemeStatusSql(id)} AS status,${requestedOrderEligibleSql(id)} AS eligible,
+        EXISTS (SELECT FROM progressive_ambiguous_rans_retry_authorizations auth WHERE auth.unit_id=unit.id) AS granted
+      FROM results cell JOIN result_classifications quality ON quality.result_attempt_id=${id}::uuid
+      JOIN progressive_cfd_units unit ON unit.id=${original.id}::uuid WHERE cell.id=${resultId}::uuid`);
+    const before = await immutable();
+    const accepted = await state();
+    expect(accepted).toMatchObject([{ quality: "accepted", state: "complete", status: "matched", eligible: true }]);
+    await expect(withdrawSteadyMomentum(db, selection)).rejects.toThrow("mismatch");
+    for (const change of [{ clock: "" }, { force: clocks.force + "1001 0\n" }, { log: clocks.log + "Time = 1001\n" },
+      { log: clocks.log.replace("End", "") }, { control: clocks.control.replace("1000", "900") }]) {
+      await expect(withdraw(db, selection, { [id]: { ...clocks, ...change } })).rejects.toThrow("Unproved");
+    }
+    const missingField = JSON.parse(clocks.manifest);
+    missingField.files = missingField.files.filter((item: { path: string }) => item.path !== "time_directories/900/U");
+    await expect(withdraw(db, selection, { [id]: { ...clocks, manifest: JSON.stringify(missingField) } })).rejects.toThrow("Unproved");
+    const wrongOwner = JSON.parse(clocks.manifest);
+    wrongOwner.aoaDeg = 2;
+    await expect(withdraw(db, selection, { [id]: { ...clocks, manifest: JSON.stringify(wrongOwner) } }))
+      .rejects.toThrow("execution owner");
+    const { manifest } = await withdraw(db, selection, members);
+    expect(manifest.plan).toMatchObject([{ resultAttemptId: id, gapUnitId: original.id, clearCurrentPointer: true,
+      endpoint: { savedIteration: 900, finalIteration: 1000, lag: 100, reason: "rans-stale-terminal-fields" } }]);
+    const changed = structuredClone(manifest);
+    changed.plan[0].endpoint!.savedIteration++;
+    await expect(withdraw(db, selection, members, { apply: true, manifest: changed })).rejects.toThrow("manifest changed");
+    await expect(withdrawSteadyMomentum(db, selection, { apply: true, manifest: JSON.parse(JSON.stringify(manifest)) }))
+      .rejects.toThrow("manifest changed");
+    const [missing] = await db.execute(sql`DELETE FROM solver_evidence_artifact_members
+      WHERE archive_id=${pin.id}::uuid AND member_path='time_directories/900/uniform/time'
+      RETURNING artifact_id, "createdAt"::text AS created`);
+    try {
+      await expect(withdraw(db, selection, members, { apply: true, manifest })).rejects.toThrow("inventory");
+    } finally {
+      await db.execute(sql`INSERT INTO solver_evidence_artifact_members(archive_id,artifact_id,member_path,"createdAt")
+        VALUES(${pin.id}::uuid,${missing.artifact_id}::uuid,'time_directories/900/uniform/time',${missing.created}::timestamptz)`);
+    }
+    expect(await state()).toEqual(accepted);
+    expect(await withdraw(db, selection, members, { apply: true, manifest })).toMatchObject({ applied: true, unchanged: false });
+    const after = await state();
+    expect(after).toEqual([{ current_result_attempt_id: null, current_canonical_selection_id: null,
+      state: "gap", attempts: 1, active_seconds: 60, reasons: ["rans-stale-terminal-fields"],
+      quality: "rejected", status: "stale_fields", eligible: false, granted: false }]);
+    await expect(readHistoricalProgressiveFit(db, modelId)).rejects.toThrow("excluded");
+    await refreshPolarClassificationsForJob(db, original.physical.airfoilId, fixture.execution.revision.id, fixture.composed.jobId);
+    expect(await state()).toEqual(after);
+    const refit = (await fixture.acquire())!;
+    const request = buildProgressiveFitRequest(refit);
+    expect(request.observations.filter(row => row.attempt_id === id)).toMatchObject([
+      { attempt_id: id, eligible: false, exclusion_reason: "rans-stale-terminal-fields" }]);
+    expect(request.histories).toEqual([]);
+    const response = await fitUsingPython(request);
+    expect(response.estimate.contributors.some(row => row.attempt_id === id)).toBe(false);
+    const stored = await storeProgressivePolarFit(db, refit, request, response);
+    expect((await readHistoricalProgressiveFit(db, stored)).request).toEqual(request);
+    expect(await withdraw(db, selection, members, { apply: true, manifest })).toMatchObject({ unchanged: true });
+    expect(await immutable()).toEqual(before);
+    expect(await projection.history()).toEqual(history);
+    expect(await state()).toEqual(after);
   }, 120_000);
 
   it.each(["hidden", "declared"] as const)(
