@@ -1,7 +1,8 @@
 import { analysisContentHash, type DB } from "@aerodb/db";
+import { unmeasuredRetention, type MeasureRetention } from "./worker-retirement-diagnostics";
 import type { OriginalMediaCustodyReceipt, OriginalMediaSource } from "@aerodb/core/original-media-custody";
 import {
-  workerOriginalMediaSource, putWorkerOriginalMediaCustody, verifyWorkerOriginalMediaCustody,
+  workerOriginalMediaSources, putWorkerOriginalMediaCustody, verifyWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
 import {
   assertNativeOriginalBinding, nativeOriginalSource, putNativeOriginalMediaCustody,
@@ -46,6 +47,7 @@ export async function prepareWorkerRetirementDualMedia(
     selectedPrior?: OriginalMediaCustodyReceipt[];
     transfer?: { mediaRoot: string };
     signal: AbortSignal;
+    measure?: MeasureRetention;
   },
 ) {
   const { rows, files, points, aggregate, legacyNativeAuthority, prior, selectedPrior, transfer, signal } = input;
@@ -65,9 +67,11 @@ export async function prepareWorkerRetirementDualMedia(
   const originals = new Map<string, { row: WorkerRetirementMediaRow; source: OriginalMediaSource }>();
   const selectedIds = new Set<string>();
   const entries: WorkerRetirementMediaSource[] = [];
-  for (const row of rows) {
+  const measure = input.measure ?? unmeasuredRetention;
+  const sources = await measure("inventory", () => workerOriginalMediaSources(db, job, rows.map(row => row.id), signal));
+  for (const [index, row] of rows.entries()) {
     signal.throwIfAborted();
-    const source = await workerOriginalMediaSource(db, job, row.id);
+    const source = sources[index]!;
     const path = relative(job, row.storage_key);
     const point = points?.find(point => point.attemptId === row.result_attempt_id);
     const file = fileMap.get(path);
@@ -124,7 +128,7 @@ export async function prepareWorkerRetirementDualMedia(
   }
   const nativeEntries = entries.filter(entry => entry.kind === "native");
   const proofs = await prepareWorkerRetirementMediaSources(db, entries, {
-    prior: prior && [...prior, ...selectedPrior!], transfer: Boolean(transfer), signal,
+    prior: prior && [...prior, ...selectedPrior!], transfer: Boolean(transfer), signal, measure,
     allowSelectedSmallPngWaves: Boolean(legacyNativeAuthority && input.allowSmallPngWaves === true),
     allowSmallPngWaves: input.allowSmallPngWaves ?? Boolean(
       transfer && !prior && !selectedPrior && nativeEntries.length &&

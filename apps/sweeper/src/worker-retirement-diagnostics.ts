@@ -1,5 +1,28 @@
 /** Diagnostic metadata only: no authority, retry decision or durable state.
  * Preserve original errors/instanceof and never expose their messages/causes. */
+type RetentionStep = "selectRead" | "selectReverify" | "selectRetire" | "ownership" | "releaseCheck"
+  | "archiveReplay" | "media" | "inventory" | "lookup" | "upload" | "challenge" | "preview" | "authorize" | "remove";
+export type MeasureRetention = <T>(step: RetentionStep, work: () => Promise<T>) => Promise<T>;
+export const unmeasuredRetention: MeasureRetention = (_, work) => work();
+
+/** One automatic turn, including failures. Calls are inclusive (media contains
+ * inventory and transfers, small challenges can overlap). Only elapsedMs is
+ * wall time. Neither evidence nor identifiers enter these counters. */
+export function workerRetentionTiming() {
+  const start = performance.now();
+  const steps: Partial<Record<RetentionStep, { calls: number; sumMs: number }>> = {};
+  const measure: MeasureRetention = async (step, work) => {
+    const began = performance.now();
+    try { return await work(); }
+    finally {
+      const sample = steps[step] ??= { calls: 0, sumMs: 0 };
+      sample.calls++;
+      sample.sumMs += Math.round(performance.now() - began);
+    }
+  };
+  return { measure, snapshot: () => ({ elapsedMs: Math.round(performance.now() - start), steps }) };
+}
+
 export type RetirementPhase = "retirement" | "local-ownership" | "checkpoint" | "source" | "receipt"
   | "upload" | "fresh-verification" | "archive-replay" | "native-preview" | "native-release"
   | "authorization" | "frame-images";

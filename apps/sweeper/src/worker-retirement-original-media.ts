@@ -9,7 +9,7 @@ import {
 } from "@aerodb/core/original-media-custody";
 import { isAbsolute } from "node:path";
 import {
-  workerOriginalMediaSource,
+  workerOriginalMediaSources,
   readWorkerOriginalMediaCustody,
   readWorkerOriginalMediaCustodies,
   exactReceipt,
@@ -17,6 +17,7 @@ import {
   verifyWorkerOriginalMediaCustody,
 } from "./original-media-custody-client";
 import type { LegacyNativeOriginalAuthority } from "./native-original-media-custody-client";
+import { unmeasuredRetention, type MeasureRetention } from "./worker-retirement-diagnostics";
 
 export type WorkerRetirementMediaRow = {
   id: string;
@@ -145,6 +146,7 @@ export async function prepareWorkerRetirementOriginalMedia(
     allowSmallPngWaves?: boolean;
     legacyNativeAuthority?: LegacyNativeOriginalAuthority;
     signal: AbortSignal;
+    measure?: MeasureRetention;
   },
 ): Promise<WorkerRetirementOriginalMedia[]> {
   const { rows, files, points, prior, transfer, allowSmallPngWaves, signal } = input;
@@ -176,10 +178,11 @@ export async function prepareWorkerRetirementOriginalMedia(
     throw Error("Original media inventory differs from retirement authority");
   // Validate the entire inventory before transferring any member, including a
   // bad late row. Do not spend cloud IO on a partially authenticated roster.
-  const sources = [];
-  for (const row of rows) {
+  const measure = input.measure ?? unmeasuredRetention;
+  const sources = await measure("inventory", () => workerOriginalMediaSources(db, job, rows.map(row => row.id), signal));
+  for (const [index, row] of rows.entries()) {
     signal.throwIfAborted();
-    const source = await workerOriginalMediaSource(db, job, row.id);
+    const source = sources[index]!;
     const path = source.path.slice(`jobs/${job}/`.length);
     const file = originals?.find((f) => f.path === path);
     const point = points?.find((p) => p.attemptId === row.result_attempt_id);
@@ -206,7 +209,6 @@ export async function prepareWorkerRetirementOriginalMedia(
       throw Error(
         "Original media differs from its acknowledged scientific source",
       );
-    sources.push(source);
   }
   return prepareWorkerRetirementMediaSources(db, sources.map(source => ({
     source,
@@ -214,7 +216,7 @@ export async function prepareWorkerRetirementOriginalMedia(
     verify: (receipt: OriginalMediaCustodyReceipt, requestSignal: AbortSignal) =>
       verifyWorkerOriginalMediaCustody(db, receipt, requestSignal),
   })), {
-    prior, transfer: Boolean(transfer), allowSmallPngWaves, signal,
+    prior, transfer: Boolean(transfer), allowSmallPngWaves, signal, measure,
     // The non-dual branch carries the same explicit legacy prepare authority.
     // Ordinary registered originals retain their existing eight-file boundary.
     allowSelectedSmallPngWaves: Boolean(input.legacyNativeAuthority && allowSmallPngWaves === true),
@@ -235,12 +237,13 @@ export type WorkerRetirementMediaSource = {
 export async function prepareWorkerRetirementMediaSources(
   db: DB,
   entries: WorkerRetirementMediaSource[],
-  { prior, transfer, signal, allowSmallPngWaves, allowSelectedSmallPngWaves }: {
+  { prior, transfer, signal, allowSmallPngWaves, allowSelectedSmallPngWaves, measure = unmeasuredRetention }: {
     prior?: OriginalMediaCustodyReceipt[];
     transfer: boolean;
     signal: AbortSignal;
     allowSmallPngWaves?: boolean;
     allowSelectedSmallPngWaves?: boolean;
+    measure?: MeasureRetention;
   },
 ): Promise<WorkerRetirementOriginalMedia[]> {
   if (!entries.length || entries.length > 512 ||
@@ -270,7 +273,7 @@ export async function prepareWorkerRetirementMediaSources(
   };
   const read = async (entry: WorkerRetirementMediaSource, requestSignal: AbortSignal) => {
     try {
-      return await readWorkerOriginalMediaCustody(db, entry.source, requestSignal);
+      return await measure("lookup", () => readWorkerOriginalMediaCustody(db, entry.source, requestSignal));
     } catch (error) {
       requestSignal.throwIfAborted();
       // A 409 may also be an authority refusal. Only the existing create-only
@@ -310,7 +313,7 @@ export async function prepareWorkerRetirementMediaSources(
       }
       const batch = discovery.slice(index, index + count);
       if (count > 1) {
-        const values = await readWorkerOriginalMediaCustodies(db, batch.map(e => e.source), signal);
+        const values = await measure("lookup", () => readWorkerOriginalMediaCustodies(db, batch.map(e => e.source), signal));
         if (values === null) {
           // A single absent collection route selects the old bounded contract
           // for the remaining turn, without retrying any other failure.
@@ -403,7 +406,7 @@ export async function prepareWorkerRetirementMediaSources(
         // cleanup even on abort. Reserve before dispatch, including failed PUTs.
         reservedFiles++;
         reservedBytes += source.byteSize;
-        receipt = await entry.put();
+        receipt = await measure("upload", () => entry.put());
         successfulFiles++;
         successfulBytes += source.byteSize;
         if (smallPngFastPath) {
@@ -432,7 +435,7 @@ export async function prepareWorkerRetirementMediaSources(
     ({ receipt }) => receipt.source,
     signal,
     async ({ receipt, entry }, requestSignal): Promise<WorkerRetirementOriginalMedia> => {
-      const readback = await entry.verify(receipt, requestSignal);
+      const readback = await measure("challenge", () => entry.verify(receipt, requestSignal));
       return { receipt, challengeId: readback.challengeId, readback };
     },
   )) {

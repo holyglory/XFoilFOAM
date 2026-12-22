@@ -35,7 +35,26 @@ export async function workerOriginalMediaSource(
 /** One source check and its authenticated transport owner, used only for that
  * operation's request. The post-I/O source check still loads current state. */
 export async function workerOriginalMediaContext(db: DB, executionId: string, mediaId: string) {
+  const { owner, sources } = await loadMediaSources(db, executionId, [mediaId]);
+  return { owner, source: sources[0]! };
+}
+
+/** Initial inventory only. Never carry the transport owner across an upload
+ * or a challenge. Each request and post-I/O check still loads current state. */
+export async function workerOriginalMediaSources(
+  db: DB, executionId: string, mediaIds: readonly string[], signal: AbortSignal,
+): Promise<OriginalMediaSource[]> {
+  return (await loadMediaSources(db, executionId, mediaIds, signal)).sources;
+}
+
+async function loadMediaSources(db: DB, executionId: string, mediaIds: readonly string[], signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (!mediaIds.length || mediaIds.length > 256 || new Set(mediaIds).size !== mediaIds.length)
+    throw retirementFailure("source", "source-changed", "Invalid worker media inventory");
   const owner = await registeredWorkerArchiveOwner(db, executionId);
+  signal?.throwIfAborted();
+  const selector = mediaIds.length === 1 ? sql`media.id=${mediaIds[0]}::uuid` :
+    sql`media.id IN (${sql.join(mediaIds.map(id => sql`${id}::uuid`), sql`,`)})`;
   const rows =
     await db.execute(sql`SELECT media.id,media.result_id,media.result_attempt_id,media.storage_key,
     media.sha256,media.byte_size,media.mime_type,attempt.aoa_deg,attempt.engine_case_slug,
@@ -51,11 +70,28 @@ export async function workerOriginalMediaContext(db: DB, executionId: string, me
     JOIN progressive_worker_hub_receipts retained ON retained.sim_job_id=association.sim_job_id
       AND retained.sequence=association.sequence AND retained.result_attempt_id=association.result_attempt_id
       AND retained.point_content_signature=association.point_content_signature
-    WHERE media.id=${mediaId}::uuid AND job.id=${executionId}::uuid`);
-  if (rows.length !== 1) throw retirementFailure("source", "source-changed", "No exact closed worker media source");
-  const r = rows[0]!,
-    receipt = r.receipt as Record<string, unknown>;
+    WHERE ${selector} AND job.id=${executionId}::uuid LIMIT ${mediaIds.length + 1}`);
+  signal?.throwIfAborted();
+  // A duplicate association could mask a missing member even at the exact
+  // requested count. Bind by ID and restore the caller's transfer order.
+  const byId = new Map(rows.map(row => [String(row.id), row]));
+  if (rows.length !== mediaIds.length || byId.size !== mediaIds.length)
+    throw retirementFailure("source", "source-changed", "No exact closed worker media source");
+  const sources = mediaIds.map(id => {
+    const row = byId.get(id.toLowerCase());
+    if (!row) throw retirementFailure("source", "source-changed", "No exact closed worker media source");
+    return checkedMediaSource(owner, executionId, row);
+  });
+  return { owner, sources };
+}
+
+function checkedMediaSource(
+  owner: Awaited<ReturnType<typeof registeredWorkerArchiveOwner>>,
+  executionId: string, r: Record<string, unknown>,
+) {
+  const receipt = r.receipt as Record<string, unknown>;
   if (
+    !receipt ||
     receipt.version !== 1 ||
     receipt.kind !== "retained-progressive-attempt" ||
     receipt.executionId !== executionId ||
@@ -65,7 +101,7 @@ export async function workerOriginalMediaContext(db: DB, executionId: string, me
     receipt.remoteResultAttemptId !== r.result_attempt_id
   )
     throw retirementFailure("source", "source-changed", "Original worker media differs from its retained hub receipt");
-  return { owner, source: originalMediaSource({
+  return originalMediaSource({
     version: 1,
     solverId: owner.envelope.solverId,
     sourceInstanceId: owner.workerInstance,
@@ -84,7 +120,7 @@ export async function workerOriginalMediaContext(db: DB, executionId: string, me
     sha256: r.sha256,
     byteSize: Number(r.byte_size),
     mimeType: r.mime_type,
-  }) };
+  });
 }
 function custodyUrl(base: string, s: OriginalMediaSource) {
   return `${base}/progressive-executions/${s.executionId}/original-media/${s.mediaId}`;
