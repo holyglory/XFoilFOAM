@@ -41,6 +41,12 @@ const dictionaries = sql`(VALUES
   ('rhoSimpleFoam','upwind',1610,'9e0f41ea07301e17a2d3b29473a31acacda9dd764aa01bb93b36362d8cd59256')
 ) AS witness(family, momentum, bytes, digest)`;
 
+/** Negative-only identity gate for diagnostic reads that do not require a
+ * particular RANS momentum scheme. Never follow a result-level sibling. */
+export function crossedWallSql(attempt: string | SQLWrapper): SQL<boolean> {
+  return sql<boolean>`EXISTS (SELECT FROM result_wall_holds held WHERE held.id=${attempt}::uuid)`;
+}
+
 /** Exact executed attempt. The setup revision may represent another order
  * (e.g. an explicit numerical recovery). Never follow results.current_* or
  * use an initializer's nested fvSchemes. One current archive and one member
@@ -55,8 +61,8 @@ function effectiveSchemeSql(resultAttemptId: string | SQLWrapper, honorDisclosur
     SELECT CASE
       -- The forensic dictionary reader proves its own reason even when
       -- the same attempt has an independent permanent publication hold.
-      ${honorDisclosure ? sql`WHEN EXISTS (SELECT FROM result_wall_withdrawals wall
-        WHERE wall.result_attempt_id=scheme_raw.id) THEN 'crossed_wall'` : sql``}
+      ${honorDisclosure ? sql`WHEN EXISTS (SELECT FROM result_wall_holds wall
+        WHERE wall.id=scheme_raw.id) THEN 'crossed_wall'` : sql``}
       WHEN scheme_raw.regime IS DISTINCT FROM 'rans' OR scheme_raw.unsteady
         OR scheme_raw.evidence_payload->>'fidelity' IN ('urans_precalc','urans_full')
         THEN 'not_applicable'

@@ -16,6 +16,7 @@ export * from "./progressive-recipe-adoption";
 export { reuseInformativeProgressiveCfdEvidence } from "./progressive-cfd-reuse";
 export * from "./progressive-numerics-transition";
 export * from "./progressive-publication-recovery";
+export { reviewPublicationPage, verifyWallRefit } from "./progressive-publication-review";
 export * from "./progressive-storage-evidence-recovery";
 export * from "./retained-solver-reports";
 export * from "./retained-attempt-contours";

@@ -1982,6 +1982,13 @@
       "when": 1797897600000,
       "tag": "0282_progressive_model_publication",
       "breakpoints": true
+    },
+    {
+      "idx": 284,
+      "version": "7",
+      "when": 1797904800000,
+      "tag": "0284_exact_crossed_wall_holds",
+      "breakpoints": true
     }
   ]
 }

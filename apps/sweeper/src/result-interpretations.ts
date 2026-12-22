@@ -23,6 +23,7 @@ import {
   results,
   solverEvidenceArchives,
   solverEvidenceBlobs,
+  crossedWallSql,
   requestedOrderEligibleSql,
 } from "@aerodb/db";
 import {
@@ -1611,6 +1612,7 @@ export async function selectAcceptedArchiveInterpretation(
     JOIN result_interpretations i ON i.id=${opts.interpretationId}::uuid AND i.result_id=r.id
       AND i.result_attempt_id=a.id AND i.source='archive_backfill' AND i.state='accepted' AND i.source_archive_id=${opts.sourceArchiveId}::uuid
     WHERE a.id=${opts.resultAttemptId}::uuid AND r.id=${opts.resultId}::uuid
+      AND NOT ${crossedWallSql(sql`a.id`)}
       AND r.status='failed' AND r.current_result_attempt_id IS NULL AND r.current_result_interpretation_id IS NULL
       AND r.current_canonical_selection_id IS NULL AND r.sim_job_id IS NOT DISTINCT FROM a.sim_job_id`);
   let originalText: string | null = null;
@@ -1670,7 +1672,10 @@ async function commitArchiveInterpretationSelection(
       resultAttemptId: resultInterpretations.resultAttemptId,
     })
     .from(resultInterpretations)
-    .where(eq(resultInterpretations.id, interpretationId))
+    .where(and(
+      eq(resultInterpretations.id, interpretationId),
+      sql`NOT ${crossedWallSql(resultInterpretations.resultAttemptId)}`,
+    ))
     .limit(1);
   if (
     !interpretation ||

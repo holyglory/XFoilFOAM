@@ -19,7 +19,9 @@ import {
   URANS_CONTINUATION_REQUIRED_MARKER,
   isDeterministicMeshBlockerError,
 } from "@aerodb/core";
+import { CROSSED_WALL_REASON } from "@aerodb/core/polar-fit";
 import { sql } from "drizzle-orm";
+import { crossedWallSql } from "./steady-scheme";
 
 import {
   CampaignError,
@@ -120,7 +122,7 @@ const UNPUBLISHED_RESULT_SQL = sql`(
  * open; the conservative legacy fallback also excludes obvious machine,
  * storage, archive and mesh failures. */
 const RANS_FAST_HANDOFF_SQL = sql`(
-  r.status IN ('done', 'failed')
+  wall.id IS NULL AND r.status IN ('done', 'failed')
   AND (
     r.fidelity = 'rans'
     OR (r.fidelity IS NULL AND r.regime IS DISTINCT FROM 'urans')
@@ -177,6 +179,7 @@ const RANS_FAST_HANDOFF_SQL = sql`(
  *    unclassified / stale) fall into 'other' — they appear under "all" only,
  *    never silently inflate a chip. */
 const BUCKET_SQL = sql`CASE
+  WHEN r.status = 'done' AND wall.id IS NOT NULL THEN 'rejected'
   WHEN ${RANS_FAST_HANDOFF_SQL} THEN 'rejected'
   WHEN r.status = 'failed' THEN 'failed'
   WHEN r.status IN ('pending', 'queued', 'running') THEN 'solving'
@@ -209,6 +212,7 @@ export const CONTINUABLE_SQL = sql`(
     JOIN simulation_preset_revisions continuation_revision
       ON continuation_revision.id = continuation_attempt.simulation_preset_revision_id
     WHERE continuation_attempt.id = r.current_result_attempt_id
+      AND NOT ${crossedWallSql(sql`continuation_attempt.id`)}
       AND continuation_attempt.result_id = r.id
       AND continuation_attempt.airfoil_id = r.airfoil_id
       AND continuation_attempt.bc_id = r.bc_id
@@ -576,7 +580,7 @@ export async function pointHistoryPage(
         r.regime,
         'derived' AS status,
         'derived' AS bucket,
-        rc.state::text AS classification_state,
+        CASE WHEN wall.id IS NOT NULL THEN 'rejected' ELSE rc.state::text END AS classification_state,
         NULL AS error_class,
         NULL AS error,
         p.revision_id AS revision_id,
@@ -592,6 +596,7 @@ export async function pointHistoryPage(
       JOIN results r ON r.id = p.result_id
       JOIN airfoils af ON af.id = p.airfoil_id
       LEFT JOIN result_classifications rc ON rc.result_id = r.id
+      LEFT JOIN result_wall_holds wall ON wall.id = r.current_result_attempt_id
       WHERE ${derivedArmFilters(filters)}
         ${cursorSql(sql`p."updatedAt"`, derivedKey)}
       ORDER BY p."updatedAt" DESC, row_key DESC
@@ -613,7 +618,7 @@ export async function pointHistoryPage(
         r.regime,
         r.status::text AS status,
         ${BUCKET_SQL} AS bucket,
-        rc.state::text AS classification_state,
+        CASE WHEN wall.id IS NOT NULL THEN 'rejected' ELSE rc.state::text END AS classification_state,
         CASE WHEN r.status = 'failed' THEN ${ERROR_CLASS_SQL} ELSE NULL END AS error_class,
         left(r.error, 300) AS error,
         r.simulation_preset_revision_id AS revision_id,
@@ -627,6 +632,7 @@ export async function pointHistoryPage(
       FROM results r
       JOIN airfoils af ON af.id = r.airfoil_id
       LEFT JOIN result_classifications rc ON rc.result_id = r.id
+      LEFT JOIN result_wall_holds wall ON wall.id = r.current_result_attempt_id
       WHERE ${resultArmFilters(filters, { includeBucket: true })}
         ${cursorSql(sql`r."updatedAt"`, resultKey)}
       ORDER BY r."updatedAt" DESC, row_key DESC
@@ -732,6 +738,7 @@ export async function pointHistoryPage(
       FROM results r
       JOIN airfoils af ON af.id = r.airfoil_id
       LEFT JOIN result_classifications rc ON rc.result_id = r.id
+      LEFT JOIN result_wall_holds wall ON wall.id = r.current_result_attempt_id
       WHERE ${resultArmFilters(filters, { includeBucket: false })}
     ) b
   `)) as unknown as Array<{
@@ -1048,6 +1055,7 @@ export async function pointStory(
           AND view_attempt.cl IS NOT NULL
           AND view_attempt.cd IS NOT NULL
           AND view_attempt.cd > 0
+          AND NOT ${crossedWallSql(sql`view_attempt.id`)}
         ORDER BY
           (view_attempt.id = r.current_result_attempt_id) DESC,
           view_attempt."createdAt" DESC,
@@ -1060,7 +1068,10 @@ export async function pointStory(
         THEN r.current_result_attempt_id ELSE NULL
       END AS continuation_result_attempt_id,
       ${WORK_DISPOSITION_SQL} AS work_disposition,
-      rc.state::text AS cls_state, rc.reasons AS cls_reasons, rc.confidence AS cls_confidence,
+      CASE WHEN wall.id IS NOT NULL THEN 'rejected' ELSE rc.state::text END AS cls_state,
+      CASE WHEN wall.id IS NOT NULL THEN array_prepend(${CROSSED_WALL_REASON}::text,
+        array_remove(coalesce(rc.reasons,'{}'),${CROSSED_WALL_REASON})) ELSE rc.reasons END AS cls_reasons,
+      rc.confidence AS cls_confidence,
       rc.classifier_version AS cls_version,
       cp.campaign_id, cp.condition_id, sc.name AS campaign_name,
       vq.verify_state, vq.verify_delta_cl, vq.verify_delta_cd, vq.verify_delta_cm,
@@ -1068,6 +1079,7 @@ export async function pointStory(
     FROM results r
     JOIN airfoils af ON af.id = r.airfoil_id
     LEFT JOIN result_classifications rc ON rc.result_id = r.id
+    LEFT JOIN result_wall_holds wall ON wall.id = r.current_result_attempt_id
     LEFT JOIN LATERAL (
       SELECT x.campaign_id, x.condition_id FROM (
         SELECT p.campaign_id, p.condition_id FROM sim_campaign_points p
@@ -1230,12 +1242,16 @@ export async function pointStory(
       ra."createdAt" AS created_at, ra."solvedAt" AS solved_at,
       j.id AS job_id, j.wave AS job_wave, j.job_kind, j.status AS job_status,
       j.campaign_id AS job_campaign_id, j.engine_job_id AS job_engine_id,
-      rca.state::text AS cls_state, rca.reasons AS cls_reasons, rca.confidence AS cls_confidence
+      CASE WHEN blocked.id IS NOT NULL THEN 'rejected' ELSE rca.state::text END AS cls_state,
+      CASE WHEN blocked.id IS NOT NULL THEN array_prepend(${CROSSED_WALL_REASON}::text,
+        array_remove(coalesce(rca.reasons,'{}'),${CROSSED_WALL_REASON})) ELSE rca.reasons END AS cls_reasons,
+      rca.confidence AS cls_confidence
     FROM result_attempts ra
     LEFT JOIN sim_jobs j ON j.id = ra.sim_job_id
     LEFT JOIN simulation_preset_revisions attempt_revision
       ON attempt_revision.id = ra.simulation_preset_revision_id
     LEFT JOIN result_classifications rca ON rca.result_attempt_id = ra.id
+    LEFT JOIN result_wall_holds blocked ON blocked.id = ra.id
     WHERE ra.result_id = ${resultId}
     ORDER BY ra."createdAt" ASC
     LIMIT 50

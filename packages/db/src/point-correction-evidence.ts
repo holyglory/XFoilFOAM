@@ -77,6 +77,7 @@ export function pointCorrectionProjectionSql(sourceScope: SQL): SQL {
                AND corrected_result.fidelity = 'urans_' || lineage.fidelity
                AND corrected_attempt.evidence_payload ->> 'fidelity' = 'urans_' || lineage.fidelity
                AND classification.state = 'accepted'
+               AND NOT EXISTS (SELECT FROM result_wall_holds WHERE id=corrected_attempt.id)
                AND ${exactValidSolverManifestSql(sql`corrected_result.id`, sql`corrected_attempt.id`)}
                AND NOT EXISTS (
                  SELECT 1 FROM result_review_verdicts exclusion

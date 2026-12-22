@@ -442,7 +442,7 @@ async function reviewedReuse(db: DB, selection: ReusedSchemeReview, raw: Row, re
       AND NOT EXISTS (SELECT FROM registered_short_work_only_windows WHERE ended_at IS NULL)
       AND NOT EXISTS (SELECT FROM progressive_generation_cohort_targets t JOIN progressive_generation_cohorts c
         USING(generation_id,cohort) WHERE t.generation_id=scope.generation_id AND t.target_id=scope.target_id AND c.status<>'active')
-      AND NOT EXISTS (SELECT FROM result_wall_withdrawals WHERE result_attempt_id=${raw.id}::uuid)
+      AND NOT EXISTS (SELECT FROM result_wall_holds WHERE id=${raw.id}::uuid)
     ${lock ? sql`FOR SHARE OF scope,target,recipe,revision` : sql``}`);
   requireMatch(binding, "Reused credit has a stale scope, outstanding pilot or conflicting hold");
   requireMatch(analysisContentHash(binding.physical) === work.target_id && same(binding.recipe, unit.recipe) &&
