@@ -1,3 +1,4 @@
+import { readProgressiveAssignment } from "./progressive-assignment-read";
 import type { DB } from "@aerodb/db/client";
 import { analysisContentHash, canonicalAnalysisJson } from "@aerodb/db/analysis-target";
 import { assertAttemptSourcePins, loadAttemptSourcePins, prepareAttemptSources } from "@aerodb/db/attempt-receipt-source";
@@ -329,11 +330,14 @@ type LocalInspection = Awaited<ReturnType<typeof inspectLocal>>;
 
 async function readHubInspection(db: DB, input: ProgressiveWorkerLateStopRecoveryInput, local: LocalInspection, fetcher: typeof fetch, signal: AbortSignal) {
   const sequences = [...new Set(input.points.map(point => point.failedReport.sequence))].sort((a,b) => a-b);
-  const response = await cancellable(signal,() => fetcher(`${local.owner.upstream_base_url}/progressive-executions/${input.executionId}?lateStopStorageSequences=${sequences.join(",")}`,{
-    headers:{"x-xfoilfoam-solver-token":String(local.owner.remote_solver_auth_token)},redirect:"error",signal,
-  }));
-  if (!response.ok) refuse("Authenticated hub late-stop inspection refused or is unavailable");
-  const body: unknown = await cancellable(signal,() => response.json());
+  const body: unknown = await cancellable(signal, () => readProgressiveAssignment(
+    db, String(local.owner.upstream_base_url), signal,
+    () => fetcher(`${local.owner.upstream_base_url}/progressive-executions/${input.executionId}?lateStopStorageSequences=${sequences.join(",")}`, {
+      headers: { "x-xfoilfoam-solver-token": String(local.owner.remote_solver_auth_token) }, redirect: "error", signal,
+    }), async (response) => {
+      if (!response.ok) refuse("Authenticated hub late-stop inspection refused or is unavailable");
+      return response.json();
+    }, "background"));
   signal.throwIfAborted();
   const hub = record(body) ? body.lateStopStorage : undefined;
   if (!record(hub) || hub.version !== 1 || hub.closedOwner !== true || hub.executionId !== input.executionId ||

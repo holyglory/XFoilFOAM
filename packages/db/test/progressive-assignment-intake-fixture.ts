@@ -1,3 +1,10 @@
+import { performance } from "node:perf_hooks";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { assignmentAdmissionFixture } from "../../../apps/api/test/progressive-assignment-admission-fixture";
+import { readProgressiveAssignment } from "../../../apps/sweeper/src/progressive-assignment-read";
+import { fetchProgressiveRemote } from "../../../apps/sweeper/src/progressive-remote-http";
+import { runWithConcurrency } from "../../../apps/sweeper/src/reconcile";
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
@@ -45,7 +52,7 @@ export async function verifyProgressiveAssignmentIntake(
   const fullReads: string[] = [];
   const importedExecutionId = randomUUID();
   const importedPromiseId = randomUUID();
-  const fetcher: typeof fetch = async (input, options) => {
+  const sourceFetcher: typeof fetch = async (input, options) => {
     const url = new URL(String(input));
     expect(options?.redirect).toBe("error");
     expect(options?.headers).toHaveProperty("x-xfoilfoam-solver-token");
@@ -106,6 +113,8 @@ export async function verifyProgressiveAssignmentIntake(
       },
     });
   };
+  const gate = await assignmentAdmissionFixture(sourceFetcher);
+  const fetcher = gate.fetcher;
   const receive = vi.fn(
     async (document: { envelope: ProgressiveRemoteExecutionEnvelope }) => {
       await mirrorProgressiveRemoteJob(db, {
@@ -130,6 +139,53 @@ export async function verifyProgressiveAssignmentIntake(
       await db.execute(sql`DELETE FROM sim_jobs WHERE id = ${executionId}::uuid
       AND NOT EXISTS (SELECT 1 FROM progressive_worker_submission_intents WHERE sim_job_id = ${executionId}::uuid) RETURNING id`);
     expect(removed).toHaveLength(1);
+    // Compare the old 32-way burst with the shared reader using the same real
+    // hub gate, immutable physical assignments, retries and eventual outcomes.
+    const benchmarkGate = await assignmentAdmissionFixture(sourceFetcher, 500);
+    const measurements: Array<Record<string, unknown>> = [];
+    try {
+      for (const limited of [false, true]) {
+        const before = benchmarkGate.stats();
+        const started = performance.now();
+        const found = new Map<string, string>();
+        let errors = 0, rounds = 0;
+        while (found.size < assignments.length && rounds++ < 12) {
+          await runWithConcurrency(assignments.filter(item => !found.has(item.scope.executionId)), 32, async (item) => {
+            const signal = AbortSignal.timeout(30_000);
+            const request = () => fetchProgressiveRemote(benchmarkGate.fetcher,
+              `https://assignment-fixture.invalid/api/sync/v1/progressive-executions/${item.scope.executionId}`, {
+                redirect: "error", signal, headers: { "x-xfoilfoam-solver-token": "isolated-fixture" },
+              });
+            const consume = async (response: Response) => {
+              const body = await response.json();
+              if (!response.ok) { errors++; return; }
+              expect(body.assignment.envelope).toEqual(item);
+              found.set(item.scope.executionId, body.assignment.envelope.contentSignature);
+            };
+            if (limited) await readProgressiveAssignment(db,
+              "https://assignment-fixture.invalid/api/sync/v1", signal, request, consume);
+            else await consume(await request());
+          });
+        }
+        expect(found.size).toBe(assignments.length);
+        expect([...found.entries()].sort()).toEqual(assignments.map(item =>
+          [item.scope.executionId, item.contentSignature]).sort());
+        const after = benchmarkGate.stats();
+        measurements.push({ limited, elapsedMs: Math.round(performance.now()-started),
+          admitted: after.admitted-before.admitted, refused: after.refused-before.refused,
+          maxActive: after.maxActive, errors, rounds, outcomes: found.size, handlerDelayMs: 500, dispatchConcurrency: 32 });
+        if (limited) {
+          expect(after.refused-before.refused).toBe(0);
+          expect(errors).toBe(0);
+        } else expect(after.refused-before.refused).toBeGreaterThan(0);
+      }
+      expect(benchmarkGate.stats().maxActive).toBe(1);
+      console.log("assignment-backpressure-paired", JSON.stringify(measurements));
+      if (process.env.DEVCOORDINATOR_OUTPUT_DIR)
+        await writeFile(join(process.env.DEVCOORDINATOR_OUTPUT_DIR, "assignment-backpressure.json"),
+          JSON.stringify({ fixture: "52 exact physical assignments; 51 stopped, one mirror", measurements }, null, 2));
+    } finally { await benchmarkGate.close(); }
+    fullReads.length = 0;
     for (const expectedSeen of [50, 2]) {
       const receipt = await receiveProgressiveAssignmentPage(
         db,
@@ -358,6 +414,7 @@ export async function verifyProgressiveAssignmentIntake(
     );
     expect(kept.after_execution_id).toBe(futureCursor);
   } finally {
+    await gate.close();
     await db.execute(
       sql`DELETE FROM progressive_worker_reports WHERE sim_job_id = ${importedExecutionId}::uuid`,
     );

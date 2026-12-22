@@ -24,8 +24,10 @@ import {
   solverImplementationIdForSetup,
 } from "./build-request";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
+import { readProgressiveAssignment } from "./progressive-assignment-read";
 
 async function expiredLegacyStopOnly(
+  db: DB,
   setup: SimulationSetupSnapshot,
   sourceSignature: string,
   envelope: ReturnType<typeof verifyProgressiveRemoteExecution>,
@@ -61,13 +63,15 @@ async function expiredLegacyStopOnly(
       throw new Error("Expired legacy stop-only request changes its original numerical setup");
   // Re-read the exact assignment over the authenticated upstream channel.
   // Local expiry or a caller-supplied absence flag is never a fence proof.
-  const response = await fetchProgressiveRemote(fetcher,
+  const signal = AbortSignal.timeout(10_000);
+  const body = await readProgressiveAssignment(db, baseUrl, signal, () => fetchProgressiveRemote(fetcher,
     `${baseUrl}/progressive-executions/${envelope.scope.executionId}`, {
       headers: { "x-xfoilfoam-solver-token": authToken }, redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-    });
-  if (!response.ok) throw new Error("Expired legacy stop-only assignment could not be freshly verified");
-  const body = await response.json() as {
+      signal,
+    }), async (response) => {
+      if (!response.ok) throw new Error("Expired legacy stop-only assignment could not be freshly verified");
+      return response.json();
+    }, "background") as {
     assignment?: {
       envelope?: unknown;
       promise?: { id?: string; status?: string; expired?: boolean; expiresAt?: string;
@@ -307,7 +311,7 @@ export async function mirrorProgressiveRemoteJob(
     if (!family)
       throw new Error("The local setup has no solver family");
     const stopOnly = family !== envelope.request.solver?.flow_solver_family
-      ? await expiredLegacyStopOnly(setup, revision.signatureHash, envelope, promise,
+      ? await expiredLegacyStopOnly(db, setup, revision.signatureHash, envelope, promise,
           settings.remoteSolverAuthToken, baseUrl, input.fetcher ?? fetch)
       : undefined;
     const executionFamily = stopOnly

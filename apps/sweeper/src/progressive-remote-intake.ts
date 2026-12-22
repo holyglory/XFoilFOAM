@@ -7,6 +7,7 @@ import {
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
+import { readProgressiveAssignment } from "./progressive-assignment-read";
 
 export interface ProgressiveAssignmentDocument extends Record<string, unknown> {
   envelope: ProgressiveRemoteExecutionEnvelope;
@@ -152,20 +153,22 @@ async function receiveAssignmentPage(
       ? String(cursor.after_execution_id)
       : null;
   const request = async (path: string) => {
-    const response = await fetchProgressiveRemote(
+    const signal = AbortSignal.timeout(PROGRESSIVE_ASSIGNMENT_INTAKE_TIMEOUT_MS);
+    return readProgressiveAssignment(db, baseUrl, signal, () => fetchProgressiveRemote(
       fetcher,
       `${baseUrl}${path}`,
       {
         headers: { "x-xfoilfoam-solver-token": String(settings.auth_token) },
         redirect: "error",
-        signal: AbortSignal.timeout(PROGRESSIVE_ASSIGNMENT_INTAKE_TIMEOUT_MS),
+        signal,
       },
-    );
-    if (!response.ok)
+    ), async (response) => {
+      if (!response.ok)
       throw new Error(
         `Progressive assignment intake failed (${response.status})`,
       );
-    return response.json() as Promise<unknown>;
+      return response.json() as Promise<unknown>;
+    }, options.expiredPending ? "background" : "live");
   };
   const pageLimit = options.expiredPending ? 4 : 50;
   const page = await request(

@@ -1,3 +1,4 @@
+import { readProgressiveAssignment } from "./progressive-assignment-read";
 import {
   ArchiveAdmissionBusy,
   assertOrdinaryRegisteredCustody,
@@ -827,10 +828,11 @@ async function registeredTerminalPromise(
       !Number.isSafeInteger(sequence) || sequence < 1)
     throw Error("Job has active ownership or lacks an exact acknowledged stop");
   const { readRegisteredArchive } = await import("@aerodb/core/registered-archive-read");
-  const r = await readRegisteredArchive(
+  const assignmentSignal = signal ?? AbortSignal.timeout(30_000);
+  const observed = await readProgressiveAssignment(db, baseUrl, assignmentSignal, () => readRegisteredArchive(
     `${baseUrl}/progressive-executions/${id}${cancelledPartial ? "?cancelledPartial=1" : ""}`,
     authToken,
-    signal ?? AbortSignal.timeout(30_000), "application/json");
+    assignmentSignal, "application/json"), async (r) => {
   if (r.status !== 200 || !r.body || r.headers.get("content-type")?.split(";")[0] !== "application/json") {
     await r.body?.cancel();
     throw Error(`Registered assignment read refused (HTTP ${r.status})`);
@@ -848,7 +850,8 @@ async function registeredTerminalPromise(
     bytes.push(Buffer.from(chunk));
   }
   if (declared !== null && Number(declared) !== length) throw Error("Incomplete registered assignment");
-  const observed = JSON.parse(Buffer.concat(bytes).toString("utf8")) as {
+  return JSON.parse(Buffer.concat(bytes).toString("utf8"));
+  }, "background") as {
     assignment?: { envelope?: unknown; executionStopped?: boolean; receivedSequence?: number;
       terminalReceipt?: { reportSignature?: string; stopProofSignature?: string };
       promise?: { id?: string; status?: string }; job?: { status?: string; engineState?: string } };

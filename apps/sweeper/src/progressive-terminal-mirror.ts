@@ -15,6 +15,7 @@ import {
 import { sql } from "drizzle-orm";
 import { configuredDeploymentRole } from "./config";
 import { fetchProgressiveRemote } from "./progressive-remote-http";
+import { readProgressiveAssignment } from "./progressive-assignment-read";
 import {
   provenTerminalDiagnostic,
   readCompleteTerminalDiagnostics,
@@ -204,22 +205,24 @@ async function candidate(db: DB, promiseId?: string): Promise<Mirror | null> {
 }
 
 async function cancelledAtHub(
+  db: DB,
   m: Mirror,
   fetcher: typeof fetch,
   diagnosticReceiptSetSignature?: string | null,
   failedRenderSetSignature?: string | null,
   failedContinuationSetSignature?: string | null,
 ) {
-  const reply = await fetchProgressiveRemote(
+  const signal = AbortSignal.timeout(10_000);
+  return readProgressiveAssignment(db, m.url, signal, () => fetchProgressiveRemote(
     fetcher,
     `${m.url}/progressive-executions/${m.execution}${failedContinuationSetSignature != null
       ? "?failedContinuationReceipts=1" : failedRenderSetSignature != null ? "?failedRenderReceipts=1" : ""}`,
     {
       headers: { "x-xfoilfoam-solver-token": m.token },
       redirect: "error",
-      signal: AbortSignal.timeout(10_000),
+      signal,
     },
-  );
+  ), async (reply) => {
   if (!reply.ok) {
     const hint = reply.headers.get("retry-after");
     const seconds = hint === null ? 0 : Number(hint);
@@ -267,6 +270,7 @@ async function cancelledAtHub(
     return { confirmed: false, httpStatus: reply.status };
   }
   return { confirmed: true, httpStatus: reply.status };
+  }, "background");
 }
 
 // Compare exact PG result text, including numeric precision. A repeated
@@ -568,7 +572,7 @@ async function reconcileTerminalMirror(
       return { ...identity, outcome: "recently-inspected" } as const;
     recent.set(m.id, now + 60_000);
     nextInspection.set(db, recent);
-    const remote = await cancelledAtHub(m, fetcher);
+    const remote = await cancelledAtHub(db, m, fetcher);
     if (!remote.confirmed)
       return {
         ...identity,
@@ -689,7 +693,7 @@ async function reconcileTerminalMirror(
   }
   const renderSignature = options.failedRenderReceipts ? renders?.signature : undefined;
   const continuationSignature = options.failedContinuationReceipts ? renders?.signature : undefined;
-  let remote = await cancelledAtHub(m, fetcher, diagnostics.signature, renderSignature, continuationSignature);
+  let remote = await cancelledAtHub(db, m, fetcher, diagnostics.signature, renderSignature, continuationSignature);
   // Under hub admission pressure, retain the in-memory proof during a
   // bounded named operation. Re-read the hub and rebind every local row
   // before writing. Normal transfer passes keep their short polling budget.
@@ -705,7 +709,7 @@ async function reconcileTerminalMirror(
     const wait = Math.max(10_000, remote.retryMs ?? 0);
     if (wait > 30_000) break;
     await delay(wait);
-    remote = await cancelledAtHub(m, fetcher, diagnostics.signature, renderSignature, continuationSignature);
+    remote = await cancelledAtHub(db, m, fetcher, diagnostics.signature, renderSignature, continuationSignature);
   }
   if (!remote.confirmed)
     return {
