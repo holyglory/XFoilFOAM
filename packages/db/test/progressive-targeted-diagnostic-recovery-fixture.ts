@@ -330,7 +330,7 @@ const clippedLine = "pressureControl: p max 2.10123e+05\n";
 
 function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullable<Envelope["request"]["solver"]>, selected?: "stock" | "segmented",
   trigger?: "none" | "enthalpy" | "stock_sonic", clipped = false, history?: {job:string; speed:number},
-  compact = false) {
+  compact = false, wrongOrder = false) {
   const file = (path: string, role: string, bytes: string) => ({
     path, role, byteSize: Buffer.byteLength(bytes), sha256: createHash("sha256").update(bytes).digest("hex"),
   });
@@ -347,7 +347,7 @@ function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullab
   const initial = coefficients(0, end - 200);
   const final = coefficients(end - 200, end);
   // Keep the log first and the final force segment last on the wake path.
-  const dictionary = archivedMomentumDictionary(solver);
+  const dictionary = archivedMomentumDictionary(solver, wrongOrder);
   const files = clipped ? [log, dictionary] : [log, dictionary, initial, final];
   if (rho) files.push(file("openfoam/constant/numericalExecution.json", "dictionary",
     JSON.stringify({ [selected ? "fast_gas_selector" : "fast_rho_tail"]: { version: trigger || compact ? 2 : 1, maximum_iterations: end,
@@ -437,7 +437,7 @@ function pilotArchive(slug: string, rho: boolean, end: number, solver: NonNullab
 }
 
 async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: RetainWakeArchive,
-  scenario: "rejected" | "pressure-stop" | "changed-log" | "changed-mesh" | "changed-final" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted" | "accepted-history") {
+  scenario: "rejected" | "wrong-order" | "pressure-stop" | "changed-log" | "changed-mesh" | "changed-final" | "changed-selection" | "changed-stock" | "changed-gate" | "accepted-sonic" | "accepted-stock" | "accepted" | "accepted-history") {
   const mismatch = scenario.startsWith("changed-");
   const clipped = scenario === "pressure-stop";
   const hold = !clipped && scenario !== "rejected";
@@ -464,7 +464,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     point.case_slug = history || compact ? `c${String(polar.chord).replace(".","p")}_u${polar.speed}` : "c0p05_u166";
     point.solver_budget = { version: 1, scope: "physical_case_v1", limit_seconds: 900, exhausted: false };
   }
-  const fixture = pilotArchive(point.case_slug!,rho,end,envelope.request.solver!,gas ? selected : undefined,v2 ? trigger : undefined,clipped,history,compact);
+  const fixture = pilotArchive(point.case_slug!,rho,end,envelope.request.solver!,gas ? selected : undefined,v2 ? trigger : undefined,clipped,history,compact,scenario === "wrong-order");
   const pin = (path:string) => fixture.artifacts.find(a => a.path==="a0/evidence/"+path)!;
   const compactPins = {mesh_manifest_sha256:"openfoam/mesh_evidence/manifest.json",
     final_u_sha256:`time_directories/${end}/U`,final_t_sha256:`time_directories/${end}/T`,
@@ -701,7 +701,13 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     expect(await db.execute(sql`
       SELECT classification.state FROM result_classifications classification
       WHERE classification.result_attempt_id=${receipt.resultAttemptId}::uuid AND classification.state='accepted'
-    `)).toEqual(hold && !mismatch ? [{ state:"accepted" }] : []);
+    `)).toEqual(hold && !mismatch && scenario !== "wrong-order" ? [{ state:"accepted" }] : []);
+    if (scenario === "wrong-order") {
+      expect(await db.execute(sql`SELECT state, reasons FROM result_classifications
+        WHERE result_attempt_id=${receipt.resultAttemptId}::uuid`)).toMatchObject([
+          {state:"rejected", reasons:expect.arrayContaining(["rans-momentum-scheme-mismatch"])},
+        ]);
+    }
   });
   if (mismatch) {
     await expect(settleProgressiveRemoteJob(db,executionId)).rejects.toThrow("differs from the verified archive members");
@@ -710,6 +716,17 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     return;
   }
   const settled = await settleProgressiveRemoteJob(db,executionId);
+  if (scenario === "wrong-order") {
+    expect(settled).toMatchObject({kind:"settled",counts:{complete:0,retry:0,gaps:1,cancelled:0,waiting:0}});
+    expect(await db.execute(sql`SELECT raw.converged,raw.valid_for_polar,attempt.active_seconds,
+        cell.current_result_attempt_id IS NOT DISTINCT FROM raw.id AS published
+      FROM progressive_cfd_attempts attempt JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=attempt.token
+      JOIN result_attempts raw ON raw.id=evidence.result_attempt_id JOIN results cell ON cell.id=raw.result_id
+      WHERE attempt.token=${unit.token}::uuid`)).toEqual([
+        {converged:true,valid_for_polar:true,active_seconds:1,published:false},
+      ]);
+    return;
+  }
   if (!hold) {
     if (clipped) {
       if (compact) {
@@ -1689,6 +1706,11 @@ export async function verifyPaidHistoryWakePilot(root: DB, initial: Envelope, ar
     await rollback(db,"rejected wake retains its plan and evidence",async tx=>{
       await exerciseFastPilotReport(tx,next,archive,"rejected");
       expect(await state(tx)).toMatchObject({state:"gap",attempts:3,credited:false});
+      await held(tx);
+    });
+    await rollback(db,"verified but wrong momentum scheme cannot authorize completion or a fourth attempt",async tx=>{
+      await exerciseFastPilotReport(tx,next,archive,"wrong-order");
+      expect(await state(tx)).toMatchObject({state:"gap",attempts:3,active_seconds:15,credited:false});
       await held(tx);
     });
     await rollback(db,"no charged fourth attempt after never-start",async tx=>{

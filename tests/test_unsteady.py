@@ -2944,6 +2944,7 @@ def test_march_uses_requested_order_after_accepted_fallback_and_anchor_restore(
     archive_tmp_path, monkeypatch, requested, energy,
 ):
     """Run the actual march, hold reducer, checkpoint and evidence writer on recorded CFD."""
+    import hashlib
     import json
     from airfoilfoam.evidence_store import extract_verified_evidence_archive
     from airfoilfoam.jobs import _outcome_to_point
@@ -3010,6 +3011,19 @@ def test_march_uses_requested_order_after_accepted_fallback_and_anchor_restore(
         ) == len(json.loads(manifest)["files"])
         assert (restored / "openfoam/system/fvSchemes").read_bytes() == executed
         assert executed == (writes[-3] if outcome.first_order_fallback else writes[0])
+        # These four production dictionaries are the complete member witnesses
+        # used by steady-scheme.ts. A generator change must not silently leave
+        # an entire campaign without verifiable archives. Diagnostic enthalpy
+        # variants below have their own distinct bytes and are not nominated.
+        if energy is None or energy == ("sensibleInternalEnergy", "momentum"):
+            first = outcome.first_order_fallback or requested == "upwind"
+            witness = {
+                (False, False): (1386, "134ada53a61513d991946f7e548e1de8c8bf82e8ec3a14bea0367d39737b145e"),
+                (False, True): (1372, "2f372f6296f60f1ad91e242fac0402af1f5d8ef36b7c235588a262b6d9763cde"),
+                (True, False): (1666, "167be2b16c6ae8830a357a20a0f4e760b6192f94e516f1fdb99cc23f40fd552c"),
+                (True, True): (1610, "9e0f41ea07301e17a2d3b29473a31acacda9dd764aa01bb93b36362d8cd59256"),
+            }[energy is not None, first]
+            assert (len(executed), hashlib.sha256(executed).hexdigest()) == witness
         if energy:
             variable = "h" if energy[0] == "sensibleEnthalpy" else "e"
             for name in ("U", variable, "K", "Ekp"):

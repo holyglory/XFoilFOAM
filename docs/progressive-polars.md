@@ -2326,6 +2326,13 @@ Existing models that used it cannot be replayed as current evidence.
 The decision follows the attempt, so a later valid solve of the same
 angle remains eligible.
 
+Check the warm endpoint independently. The final solver iteration, last
+force row, saved field directory and its `uniform/time` value must agree.
+Require `U` and `p`, plus `T` for compressible flow. A force plateau and
+a matching scheme cannot validate stale fields. Keep such an archive for
+diagnosis and withhold the attempt as a seed. Historical dictionary review
+does not check field bytes or certify an endpoint.
+
 Migration 0279 invalidates affected FAST projections when the exact
 dictionary link changes. It performs no historical repair. Before relying
 on previously computed FAST totals, review existing credits against the
@@ -2339,6 +2346,20 @@ Use the hub DB operator from the repository root. Start with one closed
 campaign, epoch, generation and plan scope. Review a small list manually
 against the original archive receipts. The tool has no discovery or
 batch expansion mode. It never writes a result-wide review verdict.
+
+Before promotion, the candidate's `--preview` can run against the R101
+schema with a read-only connection. Migration 0279 adds invalidation triggers
+only. Keep the campaign paused and the selected work unleased. Review each
+attempt in a separate batch if a unit occurs more than once. A proposed
+`gapUnitId` identifies a withdrawal consequence. It grants no allocation
+and does not establish eligibility to reopen. Recheck the manifest against
+current state before any separately authorized repair.
+
+The [two-paid FAST wake review](../apps/sweeper/fast-wake-policy.md)
+authenticates two stopped cold failures. Those receipts do not provide
+FAST credit. The resulting third attempt must independently satisfy the
+requested order and every existing acceptance check. Its rejection leaves
+the allocation spent.
 
 ```sh
 node --import tsx packages/db/src/recover-steady-momentum.ts --preview selection.json
