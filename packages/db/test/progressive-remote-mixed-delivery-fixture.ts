@@ -7,7 +7,10 @@ import { analysisContentHash } from "../src/analysis-target";
 import { progressiveCfdAttempts, progressiveRemoteDispatches, resultAttempts, simJobs, solverEvidenceArtifacts, syncBrokeredEvidenceUploads, syncSweepPromises } from "../src/schema";
 import { registerVerifiedBrokeredEvidenceArchive } from "../src/brokered-evidence-archive";
 import { readProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
-import { progressiveArchiveManifestBytes, progressiveArchiveManifestSha256, progressiveArchiveMembers } from "./progressive-archive-data";
+import { archivedMomentumDictionary, progressiveArchiveManifestBytes } from "./progressive-archive-data";
+import { parseEvidenceManifest } from "../src/evidence-archive-manifest";
+import { steadySchemeStatusSql } from "../src/steady-scheme";
+import { resolveEngineRuntimeBuild } from "../../../apps/api/src/engine-provenance";
 import { assertProgressiveCfdEvidenceJob } from "../src/progressive-cfd-evidence";
 import { sealProgressiveRemoteExecution, type ProgressiveRemoteExecutionEnvelope } from "../src/progressive-remote-execution";
 import { progressiveReportedPointSources, type ProgressiveRemoteReport } from "../src/progressive-remote-report";
@@ -334,8 +337,21 @@ async function exerciseMixedProgressiveRemoteDelivery(
       WHERE job.id=${executionId}::uuid`);
     result.polars[0].reynolds = Number(physicalSetup.reynolds);
     const polar = result.polars[0];
+    // Keep the reported manifest, brokered upload and executed final dictionary
+    // identical. Storage-only failures retain their original inventory.
+    const manifestBytes = closedStorage ? progressiveArchiveManifestBytes : Buffer.from(JSON.stringify({ files: [
+      ...parseEvidenceManifest(progressiveArchiveManifestBytes).bundled,
+      archivedMomentumDictionary(envelope.request.solver!),
+    ] }));
+    const manifestSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+    const archive = parseEvidenceManifest(manifestBytes);
     const physical = {
       ...polar.attempts![0], converged: !closedStorage, stalled: false,
+      ...(!closedStorage && {
+        method_key: "openfoam.rans", fidelity: "rans" as const,
+        evidence_artifacts: polar.attempts![0].evidence_artifacts!.map(artifact =>
+          artifact.kind === "manifest" ? { ...artifact, sha256: manifestSha256, byte_size: manifestBytes.byteLength } : artifact),
+      }),
       error: closedStorage ? "Retained failed physical source" : null, cm: 0,
     };
     if (!closedStorage) delete physical.failure_disposition;
@@ -539,12 +555,16 @@ async function exerciseMixedProgressiveRemoteDelivery(
     }
     const entry = prepared.get(physical.aoa_deg)!;
     const projection = progressiveRemotePointProjection(entry.source);
+    const runtime = await resolveEngineRuntimeBuild(connection, projection.engine);
+    if (!runtime) throw new Error("Missing signed mixed-delivery engine runtime");
     const [job] = await connection.execute(sql`SELECT airfoil_id,bc_ids,simulation_preset_revision_id,campaign_id
       FROM sim_jobs WHERE id=${executionId}::uuid`);
     const [cell] = await connection.execute(sql`SELECT id FROM results
       WHERE airfoil_id=${job.airfoil_id}::uuid AND simulation_preset_revision_id=${job.simulation_preset_revision_id}::uuid
         AND aoa_deg=${physical.aoa_deg}`);
     const values: typeof resultAttempts.$inferInsert = {
+      solverImplementationId: runtime.solverImplementationId,
+      solverRuntimeBuildId: runtime.solverRuntimeBuildId,
       resultId: String(cell.id),
       airfoilId: String(job.airfoil_id),
       bcId: (job.bc_ids as string[])[0],
@@ -648,9 +668,8 @@ async function exerciseMixedProgressiveRemoteDelivery(
       generation: "9007199254740993123", crc32c: "ImIEBA==",
       storedSha256: "c".repeat(64), storedByteSize: 500,
       tarSha256: "d".repeat(64), tarByteSize: 1500,
-      manifestSha256: progressiveArchiveManifestSha256,
-      manifestByteSize: progressiveArchiveManifestBytes.byteLength,
-      zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+      manifestSha256, manifestByteSize: manifestBytes.byteLength,
+      zstdLevel: 3, bundledFileCount: archive.bundled.length, verifiedAt: new Date(),
     };
     await connection.execute(sql`UPDATE sync_sweep_promises SET source_instance_id=${solver.instance_id},
       request_payload=coalesce(request_payload,'{}'::jsonb)||${JSON.stringify({ solverId: envelope.solverId })}::jsonb
@@ -686,7 +705,7 @@ async function exerciseMixedProgressiveRemoteDelivery(
     await registerVerifiedBrokeredEvidenceArchive(connection, {
       resultId: raw.resultId, resultAttemptId: raw.id, sourceArtifactId: bundle.id,
       manifestArtifactId: manifest.id, evidenceBase: "isolated-case", identity,
-      memberSet: progressiveArchiveMembers,
+      memberSet: archive.memberSet,
     });
     await readProgressiveEvidenceCustodyReceipt(connection, delivery, uploadId);
     expect(await readProgressiveRemoteRetention(connection, executionId)).toMatchObject({
@@ -800,6 +819,8 @@ async function exerciseMixedProgressiveRemoteDelivery(
       expect(await readProgressiveRemoteRetention(connection, executionId)).toMatchObject({ kind: "retained", sources: [{ archived: true, storageOnly: true }] });
       throw rollback;
     }
+    expect(await connection.execute(sql`SELECT ${steadySchemeStatusSql(raw.id)} AS status`))
+      .toEqual([{ status: "matched" }]);
     await refreshPolarClassificationsForJob(connection, String(job.airfoil_id), String(job.simulation_preset_revision_id), executionId);
     const [beforePublication] = await connection.execute(sql`SELECT result.current_result_attempt_id,classification.state
       FROM result_attempts attempt JOIN results result ON result.id=attempt.result_id
