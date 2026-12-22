@@ -3,7 +3,10 @@ import { is, sql } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import { FAST_WAKE_POOL, isFastWakeEngine } from "../../engine-client/src/fast-wake";
 import { progressiveUnsteadyRecipe } from "./progressive-cfd-numerical-recovery";
-import { PAID_WAKE_HISTORY } from "./progressive-fast-wake-history";
+import {
+  isPaidWake, paidWakeCapacity, PAID_WAKE_HISTORY, PAID_WAKE_SUCCESSOR, PAID_WAKE_SUCCESSOR_LIMIT,
+} from "./progressive-fast-wake-history";
+import { verifyWakePredecessor, type WakePredecessor } from "./progressive-fast-wake-predecessor";
 import { analysisContentHash } from "./analysis-target";
 import type { DB } from "./client";
 import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT, FastWakeAuthorityError } from "./progressive-fast-wake";
@@ -25,7 +28,9 @@ export interface FastWakePolicyScope {
   solverId: string;
   unitIds: readonly string[];
   expiresAt: string;
-  history?: typeof PAID_WAKE_HISTORY;
+  history?: typeof PAID_WAKE_HISTORY | typeof PAID_WAKE_SUCCESSOR;
+  predecessorWindowId?: string;
+  scopeSignature?: string;
 }
 
 function requireWake(condition: unknown, message: string): asserts condition {
@@ -34,14 +39,22 @@ function requireWake(condition: unknown, message: string): asserts condition {
 
 function validateScope(scope: FastWakePolicyScope) {
   const keys = ["campaignId","epochId","expiresAt","generationId","planRevisionId","solverId","unitIds"];
-  if (scope.history===PAID_WAKE_HISTORY) keys.push("history");
+  const successor = scope.history===PAID_WAKE_SUCCESSOR;
+  if (isPaidWake(scope.history)) keys.push("history");
+  if (successor) {
+    keys.push("predecessorWindowId","scopeSignature");
+    requireWake(typeof scope.predecessorWindowId==="string" && TARGETED_DIAGNOSTIC_UUID.test(scope.predecessorWindowId)
+      && typeof scope.scopeSignature==="string" && TARGETED_DIAGNOSTIC_SHA.test(scope.scopeSignature),
+    "successor requires exact predecessor window and scope signature");
+  }
   requireWake(Object.keys(scope).sort().join() === keys.sort().join() &&
-    Array.isArray(scope.unitIds) && scope.unitIds.length >= 1 && scope.unitIds.length <= FAST_WAKE_REVIEW_LIMIT &&
+    Array.isArray(scope.unitIds) && scope.unitIds.length >= 1 && scope.unitIds.length <= (successor ? PAID_WAKE_SUCCESSOR_LIMIT : FAST_WAKE_REVIEW_LIMIT) &&
     new Set(scope.unitIds).size === scope.unitIds.length &&
     [scope.campaignId, scope.generationId, scope.planRevisionId, scope.epochId, scope.solverId, ...scope.unitIds]
       .every(id => typeof id === "string" && TARGETED_DIAGNOSTIC_UUID.test(id)) &&
     typeof scope.expiresAt === "string" && Number.isFinite(Date.parse(scope.expiresAt)) &&
-    new Date(scope.expiresAt).toISOString() === scope.expiresAt, "exact scope, 1–8 distinct units and UTC expiry required");
+    new Date(scope.expiresAt).toISOString() === scope.expiresAt,
+    successor ? "exact scope, 1–16 distinct units and UTC expiry required" : "exact scope, 1–8 distinct units and UTC expiry required");
   return { ...scope, unitIds: [...scope.unitIds] };
 }
 
@@ -63,6 +76,7 @@ async function inspectUnit(db: DB, scope: FastWakePolicyScope, state: TargetedDi
   const mach = target.physical.derived.mach;
   requireWake(generation.id === scope.generationId && generation.campaign_id === scope.campaignId &&
     generation.plan_revision_id === scope.planRevisionId && generation.epoch_id === scope.epochId &&
+    (scope.history!==PAID_WAKE_SUCCESSOR || generation.scope_signature===scope.scopeSignature) &&
     (generation.status === "active" || (generation.status === "paused" && state.campaign.status === "paused")) &&
     !generation.benchmark_only && generation.retained_benchmark_campaign_id === null &&
     work.stage === 2 && generation.stage >= 2 && context.effective_stage === 2 && work.state === "pending" &&
@@ -73,7 +87,7 @@ async function inspectUnit(db: DB, scope: FastWakePolicyScope, state: TargetedDi
     sealed.angles.includes(unit.aoa_deg), "requires the current subsonic stage-two target");
   const recipe = unit.recipe;
   const history = state.attempts.filter(entry => entry.unit_id === unitId);
-  const paired = scope.history===PAID_WAKE_HISTORY;
+  const paired = isPaidWake(scope.history);
   const parent = history[paired ? 1 : 0];
   const first = history[0];
   const plans = state.plans.filter(plan => plan.unit_id===unitId);
@@ -205,6 +219,13 @@ async function inspectUnit(db: DB, scope: FastWakePolicyScope, state: TargetedDi
       firstAssignment:prior.executed.envelope.contentSignature, secondAssignment:executed.envelope.contentSignature,
     }} : {}),
     historySha256: analysisContentHash({
+      // The signed sweep requires *both* original angles. Keep the second
+      // angle's proof in the locked comparison even when only one is selected.
+      ...(scope.history===PAID_WAKE_SUCCESSOR ? {
+        originalMembers:state.units.map(r=>[r.unit,r.parent_attempt_token,r.physical_receipt,r.raw_attempt,
+          r.artifact,r.competing_owner,r.canonical_owner,r.reserved,r.extension,r.publication_recovery]),
+        originalAttempts:state.attempts,originalPlans:state.plans,
+      } : {}),
       ...(prior ? {first,plan,diagnostics:state.diagnostics,
         headers:state.reports.map(r=>[r.sim_job_id,r.sequence,r.content_signature,r.sources_sha256,
           r.inventory.inventory_signature,r.applied.content_signature])} : {}),
@@ -218,22 +239,24 @@ async function inspectUnit(db: DB, scope: FastWakePolicyScope, state: TargetedDi
 }
 
 type ReviewUnit = Awaited<ReturnType<typeof inspectUnit>>["unitReview"];
-interface Review { scope: FastWakePolicyScope; mesher: string; units: ReviewUnit[] }
+export interface WakeReview { scope: FastWakePolicyScope; mesher: string; units: ReviewUnit[]; predecessor?: WakePredecessor }
 
 async function prepare(db: DB, scope: FastWakePolicyScope) {
   requireWake(!is(db,PgTransaction), "signed report preparation requires an unlocked root DB");
-  const paired = scope.history===PAID_WAKE_HISTORY;
+  const paired = isPaidWake(scope.history);
+  const predecessor = scope.history===PAID_WAKE_SUCCESSOR
+    ? await targetedDiagnosticTransaction(db,tx=>verifyWakePredecessor(tx,scope)) : undefined;
   const rows = await db.execute(sql`
     SELECT unit.id, parent.sim_job_id FROM progressive_cfd_units unit
     JOIN progressive_cfd_attempts parent ON parent.unit_id=unit.id AND parent.outcome='failed'
     ${paired ? sql`JOIN progressive_cfd_recovery_plans p ON p.unit_id=unit.id AND p.parent_attempt_token=parent.token
-      AND p.ordinal=1 AND NOT EXISTS (SELECT FROM progressive_fast_wake_policies used
-        WHERE used.review#>>'{scope,history}'=${PAID_WAKE_HISTORY})
+      AND p.ordinal=1 ${predecessor ? sql`` : sql`AND NOT EXISTS (SELECT FROM progressive_fast_wake_policies used
+        WHERE used.review#>>'{scope,history}'=${PAID_WAKE_HISTORY})`}
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_grants old WHERE old.unit_id=unit.id)` : sql``}
     WHERE unit.id=ANY(${sql.param(scope.unitIds)}::uuid[]) AND unit.attempts=${paired ? 2 : 1}
       AND ${scope.expiresAt}::timestamptz>clock_timestamp()
       AND ${scope.expiresAt}::timestamptz<=clock_timestamp()+interval '24 hours'
-    LIMIT ${FAST_WAKE_REVIEW_LIMIT + 1}`);
+    LIMIT ${scope.unitIds.length + 1}`);
   requireWake(rows.length === scope.unitIds.length && rows.every(row => row.sim_job_id),
     "missing failed parent, expired scope or expiry beyond 24 hours");
   const jobs = [...new Set(rows.map(row => String(row.sim_job_id)))].sort();
@@ -266,9 +289,10 @@ async function prepare(db: DB, scope: FastWakePolicyScope) {
     }
     units.push(...inspected.map(entry => entry.unitReview));
   }
-  requireWake(units.length===scope.unitIds.length && (!paired || new Set(units.map(u=>u.workId)).size===units.length),
+  requireWake(units.length===scope.unitIds.length && (!paired || (new Set(units.map(u=>u.workId)).size===units.length &&
+    new Set(units.map(u=>u.targetId)).size===units.length)),
     "incomplete unit list or repeated paid-history polar");
-  const review: Review = { scope, mesher: FAST_WAKE_MESHER, units: scope.unitIds.map(id => units.find(unit => unit.unitId===id)!) };
+  const review: WakeReview = { scope, mesher: FAST_WAKE_MESHER, ...(predecessor ? {predecessor} : {}), units: scope.unitIds.map(id => units.find(unit => unit.unitId===id)!) };
   return { review, reviewSha256: analysisContentHash(review) };
 }
 
@@ -278,7 +302,7 @@ async function current(db: DB, scope: FastWakePolicyScope, digest: string) {
     FROM progressive_fast_wake_policies policy LEFT JOIN progressive_fast_wake_disables closed USING(review_sha256)
     WHERE policy.review_sha256=${digest}`);
   if (!row) return null;
-  const review = row.review as unknown as Review;
+  const review = row.review as unknown as WakeReview;
   requireWake(analysisContentHash(review)===digest && same(review.scope,scope) && review.mesher===FAST_WAKE_MESHER,
     "reviewed scope changed");
   return { review, reviewSha256: digest, activated: false, enabled: row.enabled === true };
@@ -288,7 +312,7 @@ export async function previewFastWakePolicy(db: DB, input: FastWakePolicyScope) 
   return prepare(db,validateScope(input));
 }
 
-async function invalidate(db: DB, review: Review) {
+async function invalidate(db: DB, review: WakeReview) {
   await db.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}'
     WHERE work_id=ANY(${sql.param(review.units.map(unit => unit.workId))}::uuid[])`);
   await db.execute(sql`SELECT pg_notify('progressive_work_changed','')`);
@@ -311,6 +335,7 @@ export async function activateFastWakePolicy(db: DB, input: FastWakePolicyScope,
         requireWake(same(unitReview,unit), "signed history or ownership changed during approval");
       }
     }
+    if (scope.history===PAID_WAKE_SUCCESSOR) await verifyWakePredecessor(tx,scope,review.predecessor);
     await tx.execute(sql`INSERT INTO progressive_fast_wake_policies
       (review_sha256,generation_id,solver_id,review,expires_at)
       VALUES (${reviewSha256},${scope.generationId}::uuid,${scope.solverId}::uuid,${JSON.stringify(review)}::jsonb,${scope.expiresAt}::timestamptz)`);
@@ -356,9 +381,10 @@ async function lockFastWakeGrant(db: DB, unitId: string, workId: string, solverI
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_claims spent WHERE spent.unit_id=permit.unit_id)
     FOR SHARE OF permit,policy FOR UPDATE OF page SKIP LOCKED`);
   if (!row) return null;
-  const review = row.review as unknown as Review;
+  const review = row.review as unknown as WakeReview;
   const unit = review.units.find(entry => entry.unitId===unitId);
-  const paired = review.scope.history===PAID_WAKE_HISTORY;
+  const paired = isPaidWake(review.scope.history);
+  if (review.scope.history===PAID_WAKE_SUCCESSOR && !await paidWakeCapacity(db,String(row.review_sha256),true)) return null;
   requireWake(paired ? selected.attempts===2 && unit?.deferred && selected.recovery_plan_id===unit.deferred.planId &&
       selected.recovery_parent_job_id===unit.executionId && selected.remaining_active_seconds===unit.remainingSeconds
     : selected.attempts===1 && !selected.recovery_plan_id && !selected.recovery_parent_job_id,

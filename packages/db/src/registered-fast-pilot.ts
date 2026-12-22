@@ -5,7 +5,8 @@ import type { DB } from "./client";
 import { steadyMaintenanceBinding, type SteadyMaintenanceBinding } from "./registered-steady-maintenance";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import type { registeredRemoteSolvers } from "./schema";
-import { PAID_WAKE_HISTORY } from "./progressive-fast-wake-history";
+import { isPaidWake, paidWakeCapacity, PAID_WAKE_SUCCESSOR, PAID_WAKE_SUCCESSOR_LIMIT } from "./progressive-fast-wake-history";
+import { stablePilotCapabilities, wakeWorkerSha256 } from "./progressive-fast-wake-predecessor";
 import { FAST_WAKE_MESHER, FAST_WAKE_REVIEW_LIMIT } from "./progressive-fast-wake";
 import { gasSelectorRequestVersion, rhoTailRequestVersion, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT } from "./progressive-fast-rho-tail";
 import type { ProgressiveRemoteExecutionEnvelope } from "./progressive-remote-execution";
@@ -35,10 +36,10 @@ type Purpose = "admission" | "observation";
 async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: string, until: Date, purpose: Purpose) {
   if (!/^[0-9a-f]{64}$/.test(digest)) return null;
   const [row] = await db.execute(sql`
-    SELECT policy.review, campaign.id AS campaign_id, generation.id AS generation_id,
+    SELECT policy.review, generation.scope_signature, campaign.id AS campaign_id, generation.id AS generation_id,
       epoch.id AS epoch_id, generation.plan_revision_id,
       to_jsonb(ARRAY(SELECT permit.unit_id FROM ${table(kind,"grants")} permit
-        WHERE permit.review_sha256=policy.review_sha256 ORDER BY permit.unit_id LIMIT 9)) AS ids
+        WHERE permit.review_sha256=policy.review_sha256 ORDER BY permit.unit_id LIMIT ${kind==="wake" ? PAID_WAKE_SUCCESSOR_LIMIT+1 : 9})) AS ids
     FROM ${table(kind,"policies")} policy
     JOIN progressive_generations generation ON generation.id=policy.generation_id
     JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id ${purpose==="observation" ? sql`` : sql`AND epoch.current`}
@@ -55,18 +56,22 @@ async function reviewedList(db: DB, kind: PilotKind, digest: string, solverId: s
           AND (pending.requested_version>pending.processed_version OR pending.error IS NOT NULL))`}
   `);
   if (!row) return null;
-  const review = row.review as {scope?: Record<string, unknown>; units?: {unitId:string}[]; mesher?:string; recipe?:string};
+  const review = row.review as {scope?: Record<string, unknown>; predecessor?: {workerSha256:string}; units?: {unitId:string}[]; mesher?:string; recipe?:string};
   const ids = review.scope?.unitIds;
+  const successor = kind==="wake" && review.scope?.history===PAID_WAKE_SUCCESSOR;
+  if (successor && (!review.predecessor?.workerSha256 ||
+      (purpose==="admission" && review.scope?.scopeSignature!==row.scope_signature))) return null;
   if (analysisContentHash(review)!==digest || review.scope?.solverId!==solverId ||
       review.scope.campaignId!==row.campaign_id || review.scope.generationId!==row.generation_id ||
       review.scope.planRevisionId!==row.plan_revision_id || review.scope.epochId!==row.epoch_id ||
       (kind==="wake" ? review.mesher!==FAST_WAKE_MESHER : review.recipe!==rhoPilot(kind).recipe) ||
-      !Array.isArray(ids) || !ids.length || ids.length>(kind==="wake" ? FAST_WAKE_REVIEW_LIMIT : RHO_TAIL_LIMIT) ||
+      !Array.isArray(ids) || !ids.length || ids.length>(successor ? PAID_WAKE_SUCCESSOR_LIMIT : kind==="wake" ? FAST_WAKE_REVIEW_LIMIT : RHO_TAIL_LIMIT) ||
       !Array.isArray(review.units) || review.units.length!==ids.length ||
       !review.units.every((entry,index) => entry.unitId===ids[index]) ||
       analysisContentHash([...ids].sort())!==analysisContentHash(row.ids)) return null;
-  if (kind==="wake" && "history" in review.scope && review.scope.history!==PAID_WAKE_HISTORY) return null;
-  return { paidWake:kind==="wake" && review.scope.history===PAID_WAKE_HISTORY,
+  if (kind==="wake" && "history" in review.scope && !isPaidWake(review.scope.history)) return null;
+  return { paidWake:kind==="wake" && isPaidWake(review.scope.history),
+    previousWorker:successor ? review.predecessor!.workerSha256 : undefined,
     campaignId: String(row.campaign_id), generationId: String(row.generation_id),
     epochId: String(row.epoch_id), planRevisionId: String(row.plan_revision_id), ids: ids as string[] };
 }
@@ -107,10 +112,9 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
   const scope = cohort ?? gas ?? wake ?? rho;
   if (!scope || (wake?.paidWake && rhoDigest) || (wakeDigest && !wake) || (rhoDigest && !rho) ||
       (wake && rho && (wake.generationId!==rho.generationId || wake.ids.some(id=>rho.ids.includes(id))))) return null;
-  const {fastWakeVersion, fastRhoTailVersion, fastRhoTailV2Version, fastRhoTailV2GatewayVersion,
-    fastRhoRolloutVersion:_ordinaryProtocol,fastRhoRolloutEngineBuild:_ordinaryGateway,
-    fastGasSelectorVersion, fastGasSelectorGatewayVersion,
-    fastGasSelectorV2Version, fastGasSelectorV2GatewayVersion, fastGasProjectionVersion: _liveProjection, ...stable} = worker.capabilities;
+  const {stable,fastWakeVersion,fastRhoTailVersion,fastRhoTailV2Version,fastRhoTailV2GatewayVersion,
+    fastGasSelectorVersion,fastGasSelectorGatewayVersion,fastGasSelectorV2Version,fastGasSelectorV2GatewayVersion} =
+    stablePilotCapabilities(worker.capabilities);
   if (gas && (v2Digest ? fastGasSelectorV2GatewayVersion!==2 : fastGasSelectorGatewayVersion!==1)) return null;
   const registration = worker.plan;
   const plan = {
@@ -136,7 +140,8 @@ async function buildPilotBinding(db: DB, solverId: string, until: Date, reviews:
     ...(v2Digest ? {gasV2ReviewSha256:v2Digest} : {}),
     ...(gas ? {gasUnitIds:gas.ids} : {}),
   } as const;
-  return {plan,fastWakeVersion,fastRhoTailVersion,fastRhoTailV2Version,fastGasSelectorVersion,fastGasSelectorV2Version};
+  if (wake?.previousWorker && (plan.version!==3 || wakeWorkerSha256(plan)!==wake.previousWorker)) return null;
+  return {plan,wakeSuccessor:!!wake?.previousWorker,fastWakeVersion,fastRhoTailVersion,fastRhoTailV2Version,fastGasSelectorVersion,fastGasSelectorV2Version};
 }
 
 export type FastPilotBinding = NonNullable<Awaited<ReturnType<typeof fastPilotBinding>>>;
@@ -217,6 +222,7 @@ export async function ownsFastPilotClaim(
   const ids = gas ? plan.gasUnitIds : wake ? plan.wakeUnitIds : plan.rhoUnitIds;
   const version = wake ? binding.fastWakeVersion : binding[rhoPilot(kind).capability];
   if (!digest || version!==(v2 ? 2 : 1) || !ids?.includes(unitId)) return false;
+  if (wake && binding.wakeSuccessor && !await paidWakeCapacity(db,digest,false)) return false;
   const [owner] = await db.execute(sql`
     SELECT FROM ${table(kind,"claims")} spent JOIN ${table(kind,"grants")} permit USING(unit_id)
     WHERE spent.unit_id=${unitId}::uuid AND spent.attempt_token=${token}::uuid AND permit.review_sha256=${digest}

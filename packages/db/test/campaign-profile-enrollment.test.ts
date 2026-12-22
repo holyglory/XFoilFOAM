@@ -12771,6 +12771,35 @@ describe("bounded progressive numerical recovery", () => {
     await withFastWakeFixture(envelope=>verifyPaidHistoryWakePilot(db,envelope,retainStorageRecoveryArchive),"paid-history");
   },240_000);
 
+  it("progressive remote dispatch pins one exact request at a time for bounded completion retry eligibility after a closed eight-member paid wake pilot", async () => {
+    const {verifyPaidWakeSuccessor} = await import("./progressive-fast-wake-successor-fixture");
+    const [profile] = await db.select({implementation:solverProfiles.solverImplementationId})
+      .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
+    const finite = points.map((point,index)=>({...point,
+      y:index===0 ? 0.005 : index===points.length-1 ? -0.005 : point.y}));
+    try {
+      await db.update(solverProfiles).set({solverImplementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      const profiles:string[]=[];
+      // R103 exercises both complete pages. All 24 histories come from
+      // separate polars and each admission still owns just one physical case.
+      while (profiles.length<24) profiles.push(await newProfile({points:finite}));
+      const grid=Array.from({length:26},(_,i)=>i<13 ? i-16 : i-4);
+      const id=await campaign("active",[30],grid,{chordM:1.19402},profiles);
+      await reconcileProgressiveGenerationRequest(db);
+      for (let i=0;i<profiles.length;i++) {
+        const baseline=(await claim([1]))!;
+        await storeNeuralFoilPrediction(db,baseline,{...predictionFixture(baseline),
+          compressibility_diagnostics:{critical_mach:baseline.angles.map(()=>0.8)}});
+      }
+      await initializeProgressiveCfdWork(db);
+      await verifyPaidWakeSuccessor(db,id,retainStorageRecoveryArchive);
+    } finally {
+      await db.update(solverProfiles).set({solverImplementationId:profile.implementation})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+    }
+  },420_000);
+
   it("progressive remote dispatch pins one exact request for a reviewed cold FAST wake retry under subsonic through precise priority", async () => {
     const { verifyFastWakePilot } = await import("./progressive-targeted-diagnostic-recovery-fixture");
     await withFastWakeFixture(envelope => verifyFastWakePilot(db,envelope,retainStorageRecoveryArchive));

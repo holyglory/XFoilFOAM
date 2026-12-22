@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { gasSelectorRecipeVersion, rhoTailRecipeVersion, rhoPilot, type RhoPilotKind, RHO_TAIL_LIMIT, rhoTailOffersSql } from "./progressive-fast-rho-tail";
-import { paidWakeOfferSql, paidWakeSpentSql } from "./progressive-fast-wake-history";
+import { paidWakeHasRoom, paidWakeOfferSql, paidWakePolicySql, paidWakeSpentSql } from "./progressive-fast-wake-history";
 import { fastWakeCandidateSql, fastWakeHeadsSql, fastWakeRecipeSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
 import {
   effectiveProgressiveStageSql,
@@ -391,6 +391,8 @@ export async function claimProgressiveCfdUnit(
     const paidWake = wakeSolver && pilot?.plan.version===3 && pilot.plan.wakeReviewSha256 &&
         !pilot.plan.rhoReviewSha256 && !pilot.plan.gasReviewSha256 && !pilot.plan.gasV2ReviewSha256
       ? paidWakeOfferSql(pilot.plan.wakeReviewSha256,wakeSolver) : undefined;
+    if (pilot?.wakeSuccessor && (!paidWake || !pilot.plan.wakeReviewSha256 ||
+        !await paidWakeHasRoom(connection,pilot.plan.wakeReviewSha256,true))) return null;
     const passGuard = fastPassAllowsUnitSql(false,paidWake);
     // A selector claim requires its own exclusive paused window.
     const rhoKind: RhoPilotKind = pilot?.plan.version===5 ? "rho_tail_v2" :
@@ -1275,7 +1277,7 @@ export async function claimProgressiveCfdUnit(
         SELECT permit.unit_id,${token}::uuid FROM progressive_fast_wake_grants permit
         JOIN progressive_fast_wake_policies policy USING(review_sha256)
         WHERE permit.unit_id=${unit.id}::uuid AND policy.solver_id=${wakeSolver}::uuid
-          AND ${unit.attempts===2 && paidWake ? sql`policy.review#>>'{scope,history}'='two-paid-hard-v1'`
+          AND ${unit.attempts===2 && paidWake ? paidWakePolicySql(sql`policy`)
             : sql`NOT (policy.review->'scope' ? 'history')`}
           ${pilot ? sql`AND policy.review_sha256=${pilot.plan.wakeReviewSha256} AND clock_timestamp()<${pilot.plan.expiresAt}::timestamptz` : sql``}
           AND policy.expires_at>clock_timestamp() AND NOT EXISTS (
