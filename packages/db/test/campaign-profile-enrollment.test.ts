@@ -206,6 +206,7 @@ import {
   progressiveArchiveManifestSha256,
   progressiveArchiveMembers,
   archivedMomentumDictionary,
+  bindSteadyArchive,
 } from "./progressive-archive-data";
 import { solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "../src/schema";
 import { recordProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
@@ -6974,7 +6975,12 @@ describe("progressive CPU admission", () => {
           }),
         ).rejects.toThrow("publication order");
         const reportedResult = progressiveRemoteEvidenceResult(bound.envelope);
-        reportedResult.polars[0].attempts![0].force_history = {
+        // Both the accepted replay and the original diagnostic carry the
+        // physical scheme before any signature or archive receipt is made.
+        const reportedPoint = reportedResult.polars[0].attempts![0];
+        reportedPoint.fidelity = "rans";
+        const archive = bindSteadyArchive(reportedPoint, bound.envelope.request.solver!);
+        reportedPoint.force_history = {
           t: [0, 0.1, 0.2], cl: [0.32, 0.46, 0.4],
           cd: [0.032, 0.029, 0.03], cm: [0.001, 0.002, 0.001], samples: 3,
         };
@@ -7011,6 +7017,7 @@ describe("progressive CPU admission", () => {
           bound.envelope,
           running,
           client.sql,
+          archive,
         );
         await storeProgressiveRemoteReport(db, { ...sender, report: running });
         await verifyProgressiveRemoteEvidenceSource(
@@ -7018,6 +7025,7 @@ describe("progressive CPU admission", () => {
           bound.envelope,
           running,
           client.sql,
+          archive,
         );
         milestone("remote evidence");
         const terminal = {

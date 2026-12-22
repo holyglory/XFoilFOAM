@@ -769,70 +769,85 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
     SELECT ${fastRansCreditSql()} AS credited FROM progressive_cfd_units unit
       JOIN progressive_work work ON work.id=unit.work_id
       JOIN progressive_generations generation ON generation.id=work.generation_id WHERE unit.id=${unit.unitId}::uuid`;
-  const credit = async (change: ReturnType<typeof sql>, drift = false) => (await db.execute(sql`
+  const witness = (change: ReturnType<typeof sql>, drift = false) => sql`
     WITH ${history ? sql`` : sql`result_attempts AS MATERIALIZED (
-      SELECT (jsonb_populate_record(r, jsonb_build_object('evidence_payload',${change}))).*
-      FROM public.result_attempts r WHERE r.sim_job_id=${executionId}::uuid
+      SELECT shadow.* FROM public.result_attempts r
+      CROSS JOIN LATERAL jsonb_populate_record(r, jsonb_build_object('evidence_payload',${change})) shadow
+      WHERE r.sim_job_id=${executionId}::uuid
     ),`} sync_brokered_evidence_uploads AS MATERIALIZED (
-      SELECT (jsonb_populate_record(u, jsonb_build_object('generation',CASE WHEN ${drift}
-        THEN '9007199254740993124' ELSE u.generation END))).*
-      FROM public.sync_brokered_evidence_uploads u WHERE u.engine_job_id=${executionId}
+      SELECT shadow.* FROM public.sync_brokered_evidence_uploads u
+      CROSS JOIN LATERAL jsonb_populate_record(u, jsonb_build_object('generation',CASE WHEN ${drift}
+        THEN '9007199254740993124' ELSE u.generation END)) shadow
+      WHERE u.engine_job_id=${executionId}
     )
     ${lookup}
-  `))[0].credited;
-  // Historical receipts are checked against the real, unshadowed operator tables.
-  expect(history ? (await db.execute(lookup))[0].credited : await credit(sql`r.evidence_payload`)).toBe(true);
-  expect(await credit(sql`r.evidence_payload`, true)).toBe(false);
-  // Every history receipt must earn credit and reject a different generation.
-  // Run the full corruption matrix in the individual family and V4 journeys.
-  if (!history) {
-    expect(await credit(sql`r.evidence_payload-${guard}::text`)).toBe(false);
-    expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'k_bound_iterations'],'1')`)).toBe(false);
-    if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,
-      ARRAY[${guard}::text,'pressure_limited_iterations'],'1')`)).toBe(false);
-    if (rho) {
-      for (const suffix of ["/U.potential","/U.applied","/original/0/T","/log.potentialFoam",projectionDecision]) {
-        const index = fixture.artifacts.findIndex(a => a.path.endsWith(suffix));
-        expect(index).toBeGreaterThan(0);
-        expect(await credit(sql`r.evidence_payload #- ARRAY['evidence_artifacts',${String(index)}::text]`)).toBe(false);
-        expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],
-          to_jsonb(repeat('2',64)))`)).toBe(false);
+  `;
+  // The repeated one-row corruptions use the production FAST witness planner
+  // settings. The savepoint restores all settings before any further work.
+  // Expanding (jsonb_populate_record(...)).* would also rebuild the entire
+  // signed payload once per column instead of once per affected record.
+  const witnessStart = performance.now();
+  await rollback(db, "restore pilot corruption planner settings", async tx => {
+    await tx.execute(sql`SET LOCAL jit=off`);
+    await tx.execute(sql`SET LOCAL join_collapse_limit=1`);
+    await tx.execute(sql`SET LOCAL from_collapse_limit=1`);
+    const credit = async (change: ReturnType<typeof sql>, drift = false) =>
+      (await tx.execute(witness(change, drift)))[0].credited;
+    // Historical receipts are checked against the real, unshadowed operator tables.
+    expect(history ? (await tx.execute(lookup))[0].credited : await credit(sql`r.evidence_payload`)).toBe(true);
+    expect(await credit(sql`r.evidence_payload`, true)).toBe(false);
+    // Every history receipt must earn credit and reject a different generation.
+    // Run the full corruption matrix in the individual family and V4 journeys.
+    if (!history) {
+      expect(await credit(sql`r.evidence_payload-${guard}::text`)).toBe(false);
+      expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'k_bound_iterations'],'1')`)).toBe(false);
+      if (rho) expect(await credit(sql`jsonb_set(r.evidence_payload,
+        ARRAY[${guard}::text,'pressure_limited_iterations'],'1')`)).toBe(false);
+      if (rho) {
+        for (const suffix of ["/U.potential","/U.applied","/original/0/T","/log.potentialFoam",projectionDecision]) {
+          const index = fixture.artifacts.findIndex(a => a.path.endsWith(suffix));
+          expect(index).toBeGreaterThan(0);
+          expect(await credit(sql`r.evidence_payload #- ARRAY['evidence_artifacts',${String(index)}::text]`)).toBe(false);
+          expect(await credit(sql`jsonb_set(r.evidence_payload,ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],
+            to_jsonb(repeat('2',64)))`)).toBe(false);
+        }
       }
-    }
-    if (compact) {
-      for (const [field,path] of Object.entries(compactPins)) {
-        const index = fixture.artifacts.indexOf(pin(path));
-        expect(index).toBeGreaterThan(0);
-        expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,${field}::text],
-          to_jsonb(repeat('3',64))),ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],to_jsonb(repeat('3',64)))`))
+      if (compact) {
+        for (const [field,path] of Object.entries(compactPins)) {
+          const index = fixture.artifacts.indexOf(pin(path));
+          expect(index).toBeGreaterThan(0);
+          expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,${field}::text],
+            to_jsonb(repeat('3',64))),ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],to_jsonb(repeat('3',64)))`))
+            .toBe(false);
+        }
+        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,max_local_mach}','1')`)).toBe(false);
+        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,sonic_cells}','1')`)).toBe(false);
+        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,version}','1')`)).toBe(false);
+      }
+      if (v2) {
+        for (const member of [fixture.stockDecision!,fixture.selectedGate!]) {
+          const field = member===fixture.stockDecision ? "stock_decision_sha256" : "selected_gate_sha256";
+          const index = fixture.artifacts.findIndex(a=>a.path==="a0/evidence/"+member.path);
+          expect(index).toBeGreaterThan(0);
+          expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,${field}::text],
+            to_jsonb(repeat('3',64))),ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],to_jsonb(repeat('3',64)))`))
+            .toBe(false);
+        }
+        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,version}','1')`)).toBe(false);
+        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,trigger}',to_jsonb('bad'::text))`)).toBe(false);
+      }
+      if (gas) {
+        expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selected}',to_jsonb('other'::text))`))
           .toBe(false);
+        expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selection_sha256}',
+          to_jsonb(repeat('1',64))),'{evidence_artifacts,-1,sha256}',to_jsonb(repeat('1',64)))`)).toBe(false);
       }
-      expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,max_local_mach}','1')`)).toBe(false);
-      expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,sonic_cells}','1')`)).toBe(false);
-      expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_rho_tail_hold_guard,version}','1')`)).toBe(false);
+      expect(await credit(sql`jsonb_set(r.evidence_payload,'{rans_hold_certificate,start_iteration}','800')`)).toBe(false);
+      expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'log_sha256'],to_jsonb(repeat('1',64))),
+        '{evidence_artifacts,1,sha256}',to_jsonb(repeat('1',64)))`)).toBe(false);
     }
-    if (v2) {
-      for (const member of [fixture.stockDecision!,fixture.selectedGate!]) {
-        const field = member===fixture.stockDecision ? "stock_decision_sha256" : "selected_gate_sha256";
-        const index = fixture.artifacts.findIndex(a=>a.path==="a0/evidence/"+member.path);
-        expect(index).toBeGreaterThan(0);
-        expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,${field}::text],
-          to_jsonb(repeat('3',64))),ARRAY['evidence_artifacts',${String(index)}::text,'sha256'],to_jsonb(repeat('3',64)))`))
-          .toBe(false);
-      }
-      expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,version}','1')`)).toBe(false);
-      expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,trigger}',to_jsonb('bad'::text))`)).toBe(false);
-    }
-    if (gas) {
-      expect(await credit(sql`jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selected}',to_jsonb('other'::text))`))
-        .toBe(false);
-      expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,'{fast_gas_selector_hold_guard,selection_sha256}',
-        to_jsonb(repeat('1',64))),'{evidence_artifacts,-1,sha256}',to_jsonb(repeat('1',64)))`)).toBe(false);
-    }
-    expect(await credit(sql`jsonb_set(r.evidence_payload,'{rans_hold_certificate,start_iteration}','800')`)).toBe(false);
-    expect(await credit(sql`jsonb_set(jsonb_set(r.evidence_payload,ARRAY[${guard}::text,'log_sha256'],to_jsonb(repeat('1',64))),
-      '{evidence_artifacts,1,sha256}',to_jsonb(repeat('1',64)))`)).toBe(false);
-  }
+  });
+  if (compact) console.info("Compact FAST credit checks", { elapsedMs: Math.round(performance.now()-witnessStart) });
   expect(await db.execute(sql`
     SELECT raw.method_key, raw.valid_for_polar, classification.state, receipt.storage_only,
       raw.solver_implementation_id=job.solver_implementation_id AS implementation,

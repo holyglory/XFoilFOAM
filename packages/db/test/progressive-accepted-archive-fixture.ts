@@ -7,15 +7,17 @@ import {
 } from "../src/progressive-remote-report";
 import { storeProgressiveRemoteReport } from "../src/progressive-remote-reports";
 import { verifyProgressivePolarImport } from "../../../apps/api/test/progressive-polar-import-fixture";
+import type { SteadyArchive } from "./progressive-archive-data";
 
 export async function verifyProgressiveAcceptedArchiveReplay(
   db: DB,
   envelope: ProgressiveRemoteExecutionEnvelope,
   reported: ProgressiveRemoteReport,
   advisorySql: Sql,
+  archive: SteadyArchive,
 ) {
   for (const samples of [undefined, 32_722, 72_633]) {
-    await replay(db, envelope, reported, advisorySql, samples);
+    await replay(db, envelope, reported, advisorySql, archive, samples);
   }
 }
 
@@ -24,6 +26,7 @@ async function replay(
   envelope: ProgressiveRemoteExecutionEnvelope,
   reported: ProgressiveRemoteReport,
   advisorySql: Sql,
+  archive: SteadyArchive,
   samples?: number,
 ) {
   const rollback = new Error(
@@ -86,6 +89,7 @@ async function replay(
           },
         },
         advisorySql,
+        archive,
         samples,
       );
       throw rollback;

@@ -4,11 +4,7 @@ import { expect } from "vitest";
 import { expireBrokeredEvidenceUploads } from "../../../apps/api/src/remote-evidence-broker";
 import type { DB } from "../src/client";
 import { registerVerifiedBrokeredEvidenceArchive } from "../src/brokered-evidence-archive";
-import {
-  progressiveArchiveManifestBytes,
-  progressiveArchiveManifestSha256,
-  progressiveArchiveMembers,
-} from "./progressive-archive-data";
+import type { SteadyArchive } from "./progressive-archive-data";
 import {
   readProgressiveEvidenceCustodyReceipt,
   signProgressiveEvidenceCustodyReceipt,
@@ -31,6 +27,7 @@ export async function verifyProgressiveArchiveCustody(
   db: DB,
   source: ProgressiveRemoteEvidenceDelivery,
   resultAttemptId: string,
+  archive: SteadyArchive,
 ) {
   const rollback = new Error("Rollback isolated archive custody fixture");
   for (const status of [
@@ -45,6 +42,7 @@ export async function verifyProgressiveArchiveCustody(
           transaction as unknown as DB,
           source,
           resultAttemptId,
+          archive,
           status,
         );
         throw rollback;
@@ -59,6 +57,7 @@ async function exerciseProgressiveArchiveCustody(
   db: DB,
   source: ProgressiveRemoteEvidenceDelivery,
   resultAttemptId: string,
+  archive: SteadyArchive,
   status: "active" | "expired" | "cancelled" | "fulfilled",
 ) {
   expect(await readProgressiveRemoteRetention(db, source.engineJobId)).toEqual({
@@ -190,11 +189,11 @@ async function exerciseProgressiveArchiveCustody(
     storedSha256: "c".repeat(64),
     storedByteSize: 500,
     tarSha256: "d".repeat(64),
-    tarByteSize: 1500,
-    manifestSha256: progressiveArchiveManifestSha256,
-    manifestByteSize: progressiveArchiveManifestBytes.byteLength,
+    tarByteSize: 8192,
+    manifestSha256: archive.manifestSha256,
+    manifestByteSize: archive.manifestBytes.byteLength,
     zstdLevel: 3,
-    bundledFileCount: 1,
+    bundledFileCount: 2,
     verifiedAt: new Date(),
   };
   const owner = {
@@ -330,7 +329,7 @@ async function exerciseProgressiveArchiveCustody(
       manifestArtifactId: manifest.id,
       evidenceBase: "isolated-case",
       identity,
-      memberSet: progressiveArchiveMembers,
+      memberSet: archive.memberSet,
     };
     const registered = await registerVerifiedBrokeredEvidenceArchive(
       db,

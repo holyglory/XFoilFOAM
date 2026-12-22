@@ -25,13 +25,14 @@ import { acknowledgeProgressiveWorkerReport, enqueueProgressiveWorkerReport } fr
 import { resultAttempts, resultMedia, solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "../src/schema";
 import { releaseResultClaimsForJob } from "../src/result-claim-lifecycle";
 import { refreshPolarClassificationsForJob } from "../src/polar-cache";
+import { steadySchemeStatusSql } from "../src/steady-scheme";
 import { readStoppedAcceptedProgressivePublication } from "../src/progressive-stopped-publication";
 import { registerRoutes } from "../../../apps/api/src/routes";
 import { registerVerifiedBrokeredEvidenceArchive } from "../src/brokered-evidence-archive";
 import { readProgressiveEvidenceCustodyReceipt, signProgressiveEvidenceCustodyReceipt } from "../src/progressive-evidence-custody";
 import type { ProgressiveRemoteEvidenceDelivery } from "../src/progressive-remote-evidence-receipts";
 import { progressiveRemoteEvidenceResult } from "./progressive-remote-evidence-fixture";
-import { progressiveArchiveManifestBytes, progressiveArchiveManifestSha256, progressiveArchiveMembers } from "./progressive-archive-data";
+import { bindSteadyArchive, progressiveArchiveManifestBytes, progressiveArchiveManifestSha256, progressiveArchiveMembers, type SteadyArchive } from "./progressive-archive-data";
 import { verifyDiagnosticWorkerDrain } from "./progressive-diagnostic-worker-drain-fixture";
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
 import { verifyConvergedUransLateStopStorage } from "../../../apps/api/test/progressive-late-stop-storage-fixture";
@@ -96,7 +97,7 @@ async function retainStoppedArchive(
   delivery: ProgressiveRemoteEvidenceDelivery,
   resultAttemptId: string,
   evidenceBase?: string,
-  sourceManifest?: ReturnType<typeof retainedAttemptContourSourceFixture>,
+  sourceManifest?: ReturnType<typeof retainedAttemptContourSourceFixture> | SteadyArchive,
   revokedRetry = false,
 ) {
   const [raw] = await db.select().from(resultAttempts).where(eq(resultAttempts.id, resultAttemptId));
@@ -110,7 +111,7 @@ async function retainStoppedArchive(
     tarSha256: "d".repeat(64), tarByteSize: sourceManifest ? Math.ceil(sourceManifest.manifestBytes.byteLength / 512) * 512 + 4096 : 1500,
     manifestSha256: sourceManifest?.manifestSha256 ?? progressiveArchiveManifestSha256,
     manifestByteSize: (sourceManifest?.manifestBytes ?? progressiveArchiveManifestBytes).byteLength,
-    zstdLevel: 3, bundledFileCount: 1, verifiedAt: new Date(),
+    zstdLevel: 3, bundledFileCount: (sourceManifest?.memberSet ?? progressiveArchiveMembers).length - 1, verifiedAt: new Date(),
   };
   await db.execute(sql`UPDATE sync_sweep_promises SET request_payload=coalesce(request_payload,'{}'::jsonb)||
     ${JSON.stringify({ solverId: delivery.solverId })}::jsonb WHERE id=${delivery.promiseId}::uuid`);
@@ -148,7 +149,7 @@ async function retainStoppedArchive(
     ...owner, kind: "manifest",
     // Both sides of the integration journey use one database. When the
     // receipt preserves the attempt ID, the worker and hub own the same row.
-    storageKey: sourceManifest?.originalPaths && owner.resultAttemptId === delivery.remoteResultAttemptId
+    storageKey: sourceManifest && "originalPaths" in sourceManifest && sourceManifest.originalPaths && owner.resultAttemptId === delivery.remoteResultAttemptId
       ? sourceManifest.originalPath : `${identity.objectKey}.manifest`,
     mimeType: "application/json",
     sha256: identity.manifestSha256, byteSize: identity.manifestByteSize,
@@ -338,6 +339,7 @@ export async function verifyDiagnosticMixedPromotionRecovery(
     const accepted = { ...polar.attempts![0], aoa_deg: 0, case_slug: "promotion-accepted-sibling",
       converged: true, stalled: false, cm: 0, error: null, fidelity: "rans" as const };
     delete accepted.failure_disposition;
+    const steadyArchive = bindSteadyArchive(accepted, envelope.request.solver!);
     const trigger = { ...accepted, aoa_deg: 1, case_slug: "promotion-missing-trigger",
       cl: null, cd: null, cm: null, converged: false, evidence_artifacts: [],
       failure_disposition: "hard_solver" as const, error: "Exact reported RANS trigger without physical custody" };
@@ -393,7 +395,9 @@ export async function verifyDiagnosticMixedPromotionRecovery(
       expect(response.statusCode, response.body).toBe(200);
       const receipt = response.json().progressiveEvidenceReceipts[0];
       expect(receipt.storageOnly).toBe(false);
-      await retainStoppedArchive(connection, delivery, String(receipt.resultAttemptId));
+      await retainStoppedArchive(connection, delivery, String(receipt.resultAttemptId), undefined, steadyArchive);
+      expect(await connection.execute(sql`SELECT ${steadySchemeStatusSql(String(receipt.resultAttemptId))} AS scheme`))
+        .toEqual([{ scheme: "matched" }]);
     });
     const promotionRetention = await readProgressiveRemoteRetention(connection, executionId);
     expect(promotionRetention).toMatchObject({

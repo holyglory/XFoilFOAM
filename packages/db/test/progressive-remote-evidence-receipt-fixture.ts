@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { SteadyArchive } from "./progressive-archive-data";
 import { verifyProgressiveArchiveCustody } from "./progressive-evidence-custody-fixture";
 import { eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
@@ -15,6 +16,7 @@ import {
 export async function verifyProgressiveRemoteEvidenceReceipt(
   db: DB,
   delivery: ProgressiveRemoteEvidenceDelivery,
+  archive: SteadyArchive,
 ) {
   const source = await resolveProgressiveRemoteEvidence(db, delivery);
   if (!source) throw new Error("Missing isolated receipt source");
@@ -117,7 +119,7 @@ export async function verifyProgressiveRemoteEvidenceReceipt(
       resultAttemptId: attemptId,
       pointContentSignature: delivery.progressiveEvidence.pointContentSignature,
     });
-    await verifyProgressiveArchiveCustody(db, delivery, attemptId);
+    await verifyProgressiveArchiveCustody(db, delivery, attemptId, archive);
     await expect(
       readProgressiveRemoteEvidenceReceipt(db, {
         ...delivery,

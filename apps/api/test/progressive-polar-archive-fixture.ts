@@ -15,10 +15,8 @@ import {
   type DB,
   type ProgressiveRemoteEvidenceDelivery,
 } from "@aerodb/db";
-import {
-  progressiveArchiveManifestBytes,
-  progressiveArchiveManifestSha256,
-} from "../../../packages/db/test/progressive-archive-data";
+import type { SteadyArchive } from "../../../packages/db/test/progressive-archive-data";
+import { verifyAdoptedEvidenceAccess } from "./progressive-adopted-evidence-fixture";
 import type { importPolarPush } from "../src/sync-routes";
 import { env } from "../src/env";
 import { applyProgressiveRemoteProgress } from "../../sweeper/src/progressive-remote-progress";
@@ -41,7 +39,9 @@ export async function verifyProgressivePolarArchiveImport(input: {
   setConnection: (connection: DB) => void;
   storageOnly?: boolean;
   historySamples?: number;
+  steadyArchive: SteadyArchive;
 }) {
+  const { manifestBytes, manifestSha256 } = input.steadyArchive;
   const originalMediaDir = env.mediaDir;
   const mediaDir = await mkdtemp(join(tmpdir(), "progressive-archive-http-"));
   env.mediaDir = mediaDir;
@@ -76,11 +76,11 @@ export async function verifyProgressivePolarArchiveImport(input: {
             storedSha256: "c".repeat(64),
             storedByteSize: 500,
             tarSha256: "d".repeat(64),
-            tarByteSize: 1500,
-            manifestSha256: progressiveArchiveManifestSha256,
-            manifestByteSize: progressiveArchiveManifestBytes.byteLength,
+            tarByteSize: 8192,
+            manifestSha256,
+            manifestByteSize: manifestBytes.byteLength,
             zstdLevel: 3,
-            bundledFileCount: 1,
+            bundledFileCount: 2,
           };
           const uploadId = randomUUID();
           await connection.insert(syncBrokeredEvidenceUploads).values({
@@ -110,8 +110,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
                     mimeType: "application/json",
                     sha256: identity.manifestSha256,
                     byteSize: identity.manifestByteSize,
-                    contentBase64:
-                      progressiveArchiveManifestBytes.toString("base64"),
+                    contentBase64: manifestBytes.toString("base64"),
                   },
                   {
                     kind: "engine_bundle",
@@ -155,12 +154,10 @@ export async function verifyProgressivePolarArchiveImport(input: {
           );
           expect(missing.count).toBe(0);
           verifier.mockImplementation(async (request) => {
-            expect(request.manifestBase64).toBe(
-              progressiveArchiveManifestBytes.toString("base64"),
-            );
+            expect(request.manifestBase64).toBe(manifestBytes.toString("base64"));
             expect(request.remote.generation).toBe(identity.generation);
             expect(request.manifestSha256).toBe(identity.manifestSha256);
-            expect(request.manifestMemberCount).toBe(2);
+            expect(request.manifestMemberCount).toBe(3);
             return { ...request, state: "verified" as const };
           });
           const samples = input.historySamples;
@@ -205,6 +202,16 @@ export async function verifyProgressivePolarArchiveImport(input: {
               refresh.mockRestore();
             }
           }
+          // Exercise adoption before rolling back the verified archive. The
+          // model contributor must retain its physical dictionary throughout.
+          const checkAdoption = async () => {
+            const [profile] = await connection.execute(sql`SELECT a.slug FROM result_attempts raw
+              JOIN airfoils a ON a.id=raw.airfoil_id WHERE raw.id=${input.retained.resultAttemptId}::uuid`);
+            await verifyAdoptedEvidenceAccess(connection, {
+              executionId: input.delivery.engineJobId, slug: String(profile.slug),
+              resultId: input.retained.resultId, attemptId: input.retained.resultAttemptId,
+            }, input.setConnection);
+          };
           const publish = Boolean(reported.converged) && !closed;
           if (publish) {
             const custodyOnly = await input.app.inject({
@@ -228,6 +235,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
               sql`SELECT current_result_attempt_id FROM results WHERE id = ${input.retained.resultId}::uuid`,
             );
             expect(unselected.current_result_attempt_id).toBeNull();
+            await checkAdoption();
             const [latest] =
               await connection.execute(sql`SELECT report FROM progressive_remote_reports
               WHERE sim_job_id = ${input.delivery.engineJobId}::uuid ORDER BY sequence DESC LIMIT 1`);
@@ -278,6 +286,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
               connection,
               input.delivery.engineJobId,
               input.retained.resultAttemptId,
+              input.steadyArchive,
             );
             const [beforePromotion] = await connection.execute(sql`SELECT current_result_attempt_id,
               airfoil_id,simulation_preset_revision_id
@@ -292,7 +301,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
               }),
             ).toBe(true);
             await verifyOriginalPointReceiptReturn(connection, input.app, input.token, input.payload.sourceInstanceId!,
-              input.delivery, input.setConnection, { brokeredUploadId: uploadId, remote: identity });
+              input.delivery, input.setConnection, { brokeredUploadId: uploadId, remote: identity }, manifestBytes);
             await verifyHistoryDrift(connection, input.retained.resultAttemptId, input.setConnection, post);
           }
           const accepted = await post();
@@ -313,6 +322,7 @@ export async function verifyProgressivePolarArchiveImport(input: {
             },
           );
           expect(receipt.canonical).toMatchObject(input.retained);
+          if (!closed && !publish) await checkAdoption();
           if (closed && !input.storageOnly) {
             // The registered worker's evidence lane sends only these identities
             // when it is missing the original hub receipt, even after raw binding.
