@@ -172,7 +172,9 @@ from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fas
 from .openfoam.fast_gas_selector import (
     GasSelection, RhoTailProjection, prepare_gas_startup, prepare_rho_tail_projection,
 )
-from .openfoam.rans_hold import HOLD_MARKER, atomic_dictionary, complete_rans_hold
+from .openfoam.rans_hold import (
+    HOLD_MARKER, atomic_dictionary, complete_rans_hold, require_warm_terminal, restart_control, root_entry,
+)
 from .postprocess.unsteady import (
     CLEAN_CYCLE_CERTIFICATION_VERSION,
     DRIFT_ABS_FLOOR,
@@ -349,6 +351,7 @@ class CaseOutcome:
     # Internal launch pin only. The existing authenticated dictionary member
     # and first_order_fallback flag carry this evidence across the wire.
     _steady_schemes_sha256: Optional[str] = field(default=None, init=False, repr=False)
+    _warm_clock: Optional[tuple[int, int, bool]] = field(default=None, init=False, repr=False)
 
 
 def _rans_hold_certificate_from_raw(
@@ -8704,6 +8707,11 @@ def _archive_case_evidence(
         )
     outcome.evidence_artifacts = artifacts
     complete_steady_retry_transfer(case_dir, evidence_dir, publication, manifest_bytes, retry_transfers)
+    if outcome._warm_clock is not None and outcome.converged:
+        # Check the immutable angle copy before any remote-only cleanup.
+        # A plateau with a stale field remains a diagnostic attempt and
+        # must never seed a later angle or trigger numerical escalation.
+        require_warm_terminal(evidence_dir, Path(case_dir.name) / f"log.{image_subdir}", *outcome._warm_clock)
     if publication.remote and settings.evidence_remote_only:
         bundle_artifact = next(
             artifact for artifact in artifacts if artifact.kind == "engine_bundle"
@@ -10980,18 +10988,35 @@ def _solve_warm(
     lt_dir = _latest_time_dir(polar_dir)
     lt = lt_dir.name
     lt_v = int(float(lt))
+    steady = outcome.method_key == "openfoam.rans"
+    control_path = polar_dir / "system/controlDict"
+    if steady and (lt_v <= 0 or float(lt) != lt_v or lt_dir.is_symlink()
+                   or control_path.is_symlink() or not control_path.is_file()):
+        raise InfrastructureError("Invalid warm RANS restart clock")
     _rewrite_carried_inlet_velocity(polar_dir, spec, lt, runner, cancel_check=cancel_check)
     ld = f'"({fv.lift_dir[0]:.10g} {fv.lift_dir[1]:.10g} 0)"'
     dd = f'"({fv.drag_dir[0]:.10g} {fv.drag_dir[1]:.10g} 0)"'
-    for cmd in (
+    end = lt_v + solver_params.n_iterations
+    commands = (
         f"foamDictionary -entry functions.forceCoeffs1.liftDir -set {ld} system/controlDict",
         f"foamDictionary -entry functions.forceCoeffs1.dragDir -set {dd} system/controlDict",
-        f"foamDictionary -entry endTime -set {lt_v + solver_params.n_iterations} system/controlDict",
-        "foamDictionary -entry startFrom -set latestTime system/controlDict",
-    ):
+    )
+    if not steady:
+        # The outer initializer for explicitly requested URANS is unchanged.
+        commands += (
+            f"foamDictionary -entry endTime -set {end} system/controlDict",
+            "foamDictionary -entry startFrom -set latestTime system/controlDict",
+        )
+    for cmd in commands:
         _check_cancel(cancel_check)
         runner.application(polar_dir, cmd).check()
     _check_cancel(cancel_check)
+    if steady:
+        control = control_path.read_text()
+        if root_entry(control, "deltaT") != "1":
+            raise InfrastructureError("Warm RANS requires a unit iteration clock")
+        atomic_dictionary(control_path, restart_control(control, end, solver_params.n_iterations))
+        outcome._warm_clock = (lt_v, end, is_compressible(runner))
     _pin_march_schemes(polar_dir, outcome, requested)
     res = runner.solver(
         polar_dir,
@@ -11579,7 +11604,7 @@ def solve_polar_marched(
                 raise
             except (OpenFOAMError, Exception) as exc:  # noqa: BLE001
                 _record_outcome_failure(outcome, exc)
-                if (selector or resolved.mesher == FAST_WAKE_MESHER
+                if (outcome._warm_clock is not None or selector or resolved.mesher == FAST_WAKE_MESHER
                         or getattr(rans_solver, "fast_rho_tail_version", None) is not None):
                     outcome.converged = False
                     outcome.rans_hold_certificate = None

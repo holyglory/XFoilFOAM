@@ -2796,7 +2796,7 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch, *, energy=None):
     controls = SimpleNamespace(
         convergence="none", bad_fields={"p"}, failure=None,
         coefficients=(0.4, 0.02, -0.01), raw={}, solve_calls=0,
-        first_order_fallback=False, solve_schemes=[], failed_pass_raw={},
+        first_order_fallback=False, solve_schemes=[], failed_pass_raw={}, cold_end=3000,
     )
     params = pipeline.SolverParams(
         flow_solver_family="simpleFoam", warm_start=True,
@@ -2818,7 +2818,7 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch, *, energy=None):
         controls.solve_schemes.append(solver_params.momentum_scheme)
         assert solver_params.n_iterations == 3000
         failed_pass = controls.first_order_fallback and solver_params.momentum_scheme == "linearUpwind"
-        last_iteration = 1328 if failed_pass else 3000
+        last_iteration = 1328 if failed_pass else controls.cold_end
         coeff = directory / "postProcessing/forceCoeffs1/0/coefficient.dat"
         coeff.parent.mkdir(parents=True, exist_ok=True)
         lines = ["# Time Cd Cl CmPitch"]
@@ -2834,7 +2834,7 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch, *, energy=None):
         coeff.write_text("\n".join(lines) + "\n")
         fields = directory / str(last_iteration)
         fields.mkdir(exist_ok=True)
-        for name in ("U", "p", "k", "nut"):
+        for name in ("U", "p", "k", "nut", *(("T",) if energy else ())):
             (fields / name).write_text(
                 f"isolated raw {name} field fixture; "
                 + ("nonfinite\n" if name in controls.bad_fields else "finite\n")
@@ -2852,7 +2852,7 @@ def _rans_contour_finalization_case(tmp_path, monkeypatch, *, energy=None):
             return RunResult(solver_params.flow_solver_family, 1, log + "Floating point exception\n")
         controls.raw = raw
         if controls.convergence == "residual":
-            log += "SIMPLE solution converged in 3000 iterations\n"
+            log += f"SIMPLE solution converged in {last_iteration} iterations\n"
         return RunResult(solver_params.flow_solver_family, 0, log)
 
     class RecordedRunner:
@@ -2974,8 +2974,9 @@ def test_march_uses_requested_order_after_accepted_fallback_and_anchor_restore(
         starts.append((start, (checkpoint / "system/fvSchemes").read_bytes()))
         writes.append((directory / "system/fvSchemes").read_bytes())
         end = start + 3000
-        (directory / str(end)).mkdir()
-        for field in ("U", "p", "k", "nut"):
+        (directory / str(end) / "uniform").mkdir(parents=True)
+        (directory / str(end) / "uniform/time").write_text(f"value {end};\n")
+        for field in ("U", "p", "k", "nut", *(("T",) if energy else ())):
             (directory / str(end) / field).write_bytes((directory / str(start) / field).read_bytes())
         coeff = directory / f"postProcessing/forceCoeffs1/{start}/coefficient.dat"
         coeff.parent.mkdir(parents=True)
@@ -3015,6 +3016,98 @@ def test_march_uses_requested_order_after_accepted_fallback_and_anchor_restore(
                 low = outcome.first_order_fallback or (name != "U" and energy[1] == "upwind")
                 scheme = "upwind" if low else "linearUpwind limited"
                 assert f"div(phi,{name}) bounded Gauss {scheme};" in " ".join(executed.decode().split())
+
+
+@pytest.mark.parametrize("gas, fault", [
+    (False, "stale"), (True, "stale"), (True, "no_temperature"),
+    (False, "pressure"), (False, "clock"), (False, "force"), (True, "truncated_log"),
+    (True, "early"), (False, None), (True, None),
+])
+def test_warm_ceiling_archives_exact_fields_before_accepting_a_force_plateau(
+    archive_tmp_path, monkeypatch, gas, fault,
+):
+    """Reproduce the 2366 -> 5366 boundary through the marcher and real archive reader."""
+    import json
+    from airfoilfoam.evidence_store import extract_verified_evidence_archive
+    from airfoilfoam.openfoam.rans_hold import root_entry
+
+    case = _rans_contour_finalization_case(
+        archive_tmp_path, monkeypatch, energy=("sensibleInternalEnergy", "momentum") if gas else None,
+    )
+    case.controls.cold_end = 2366
+    case.controls.convergence = "residual"
+    case.controls.bad_fields = set()
+    published = []
+    monkeypatch.setattr(pipeline, "_publish_steady_seed",
+                        lambda _cache, _case, _foil, _chord, _mesh, spec, *_a, **_kw: published.append(spec.aoa_deg))
+    application = case.runner.application
+
+    def inspect(directory, command, **kwargs):
+        if ".type -value" in command:
+            return RunResult(command, 0, "fixedValue\n")
+        return application(directory, command, **kwargs)
+
+    def warm(directory, app, n_proc, timeout):
+        control = (directory / "system/controlDict").read_text()
+        start = int(pipeline._latest_time(directory))
+        end = int(root_entry(control, "endTime"))
+        interval = int(root_entry(control, "writeInterval"))
+        assert (start, end, interval) == (2366, 5366, 3000)
+        assert root_entry(control, "startFrom") == "latestTime"
+        assert root_entry(control, "deltaT") == "1"
+        assert "writeControl timeStep;" in " ".join(control.split("functions", 1)[1].split())
+        # An absolute cadence writes at 3000, but the elapsed cadence starts
+        # at the accepted field. Simulate lost writes independently of the generator.
+        elapsed = root_entry(control, "writeControl") == "runTime"
+        saved = start + interval if elapsed and fault != "stale" else end // interval * interval
+        if fault == "early":
+            saved = end = start + 473
+        fields = directory / str(saved)
+        (fields / "uniform").mkdir(parents=True)
+        (fields / "uniform/time").write_text(f"value {saved - (fault == 'clock')};\n")
+        for name in ("U", "p", "k", "nut", *(("T",) if gas else ())):
+            if (name, fault) not in (("T", "no_temperature"), ("p", "pressure")):
+                (fields / name).write_text(f"recorded field {name} at {saved}\n")
+        file = directory / f"postProcessing/forceCoeffs1/{start}/coefficient.dat"
+        file.parent.mkdir(parents=True)
+        file.write_text("# Time Cd Cl CmPitch\n" + "".join(
+            f"{i} 0.02 0.4 -0.01\n" for i in range(start + 1, end + 1 - (fault == "force"))
+        ))
+        log = "".join(f"Time = {i}\n" for i in range(start + 1, end + 1 - (fault == "truncated_log")))
+        if fault == "early":
+            log += f"SIMPLE solution converged in {end} iterations\n"
+        return RunResult(app, 0, log + "End\n")
+
+    monkeypatch.setattr(case.runner, "application", inspect)
+    monkeypatch.setattr(case.runner, "solver", warm, raising=False)
+    result = case.run(True, aoas=[0, 1], render_images=False)
+    assert len(result.attempts) == 2 and not result.promoted_to_urans
+    original, attempt = [item.outcome for item in result.attempts]
+    assert pipeline._steady_seed_accepted(original)
+    evidence = case.case_dir / "a1/evidence"
+    manifest = (evidence / "evidence_manifest.json").read_bytes()
+    restored = archive_tmp_path / "warm-readback"
+    assert extract_verified_evidence_archive(
+        evidence / "engine_evidence.tar.zst", restored, compression="zstd", expected_manifest=manifest,
+    ) == len(json.loads(manifest)["files"])
+    assert root_entry((restored / "openfoam/system/controlDict").read_text(), "writeControl") == "runTime"
+    force = restored / "openfoam/postProcessing/forceCoeffs1/2366/coefficient.dat"
+    assert pipeline.analyze_rans_hold(force).certified  # Even every adversarial force record holds.
+    if fault not in (None, "early"):
+        assert attempt.failure_disposition == FailureDisposition.infrastructure
+        assert "Warm RANS" in attempt.error
+        assert not attempt.converged and attempt.rans_hold_certificate is None
+        assert not pipeline._steady_seed_accepted(attempt)
+        assert len(result.points) == 1 and published == [0]
+        if fault == "stale":
+            assert (restored / "time_directories/3000/U").is_file()
+            assert not (restored / "time_directories/5366").exists()
+    else:
+        end = 2839 if fault == "early" else 5366
+        assert attempt.error is None and pipeline._steady_seed_accepted(attempt)
+        assert attempt.rans_hold_certificate.end_iteration == end
+        assert (restored / f"time_directories/{end}/U").read_text() == f"recorded field U at {end}\n"
+        assert len(result.points) == 2 and published == [0, 1]
 
 
 @pytest.mark.parametrize("drift", ["carried", "post-solve"])
