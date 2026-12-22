@@ -2410,3 +2410,276 @@ def _check_v2_selection_archive(directory, data, selected, peaks, point, artifac
         assert hashlib.sha256(decision).hexdigest() == artifacts[path].sha256 == start["decision_sha256"]
         assert json.loads(decision)["projection"] == start["projection"]
         assert json.loads(decision)["gate"] == start["replacement_gate" if i else "stock_gate"]
+
+
+@pytest.fixture
+def finite_d_request(rho_tail_request):
+    """First116 f000 geometry, with no campaign identifiers or stored coefficients."""
+    import hashlib
+    from airfoilfoam.models import ALL_IMAGE_FIELDS
+
+    data = (Path(__file__).parent / "fixtures/finite-d-ames02.dat").read_bytes()
+    assert hashlib.sha256(data).hexdigest() == "3cfd292d61974c4b62ba5061a339bbcce32b7ca42c3a98f02848562136d6353f"
+    name, *rows = data.decode().splitlines()
+    payload = rho_tail_request
+    payload["airfoil"] = dict(name=name, format="selig", points=[list(map(float, s.split())) for s in rows])
+    payload.update(chord_lengths=[.1], aoa={"angles": [0]},
+                   roughness=dict(sand_grain_height=0, roughness_constant=.5))
+    del payload["solver"]["fast_rho_tail_version"]
+    payload["solver"].update(fast_finite_d_version=1, compressible_startup="uniform_freestream",
+                             compressible_transonic=False, write_images=[f.value for f in ALL_IMAGE_FIELDS],
+                             transient_cycles=10, transient_discard_fraction=.4, transient_max_courant=4)
+    payload["resources"]["cpu_budget"] = 1
+    # The aerodynamic reference embeds the production audit provenance verbatim.
+    payload["fluid"]["gas"]["provenance"] = (
+        "CoolProp 8.0.0 HEOS::Air; nonreacting ideal-gas fit; source audit "
+        "92e5e59716e71c02dfe1788f85d7774f87cc6cb01788e4e841fad39ab947a4f5; "
+        "transport reference 101325 Pa; not an airfoil accuracy certification"
+    )
+    return payload
+
+
+def test_finite_d_requires_authenticated_explicit_exact_scope(finite_d_request, tmp_path, monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from airfoilfoam import tasks
+    from airfoilfoam.api import main as gateway
+    from airfoilfoam.config import Settings
+    from test_worker_control import install_control
+
+    token = "controller-fixture-" * 3
+    settings = Settings(data_dir=tmp_path, control_plane_token=token, openfoam_runner="local")
+    monkeypatch.setattr(gateway, "get_settings", lambda: settings)
+    client = TestClient(gateway.create_app())
+    payload = finite_d_request
+    job = payload["execution_id"]
+    store = JobStore(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    path = "/capabilities/fast-finite-d-workers"
+    key = "fast_finite_d_version"
+    pool = OPENCFD_2606.queue_name
+    proof = dict(engine=OPENCFD_2606.identity.model_dump(mode="json"), execution_pool=pool, fast_finite_d_version=1)
+    replies = [{"one": proof}, {"two": proof}]
+    calls = install_control(monkeypatch, replies, bindings={"one": [{"name": pool}], "two": [{"name": pool}]})
+    enqueued = []
+
+    def enqueue(**kwargs):
+        assert kwargs["task_id"] == job
+        enqueued.append(PolarRequest.model_validate_json(kwargs["args"][1]))
+        return SimpleNamespace(id=job)
+
+    monkeypatch.setattr(tasks.run_polar, "apply_async", enqueue)
+    assert client.get(path).status_code == client.post("/polars", json=payload).status_code == 401
+    assert client.get(path, headers=headers).status_code == 503
+    assert client.get("/health").json()[key] is None
+    assert client.post("/polars", json=payload, headers=headers).status_code == 409
+    assert not calls and not store.exists(job)
+    settings.enable_fast_finite_d = True
+    assert client.get("/capabilities").json()[key] == 1
+    changed = deepcopy(payload["airfoil"]["points"])
+    changed[-1] = changed[0]
+    for slot, update in [
+        ("airfoil", {"points": changed}), ("airfoil", {"coordinates": "duplicate"}),
+        ("airfoil", {"role": "sharp"}), ("aoa", {"angles": [False]}),
+        ("solver", {"n_iterations": "2300"}), (None, {"chord_lengths": [True]}),
+        ("solver", {key: None}), ("solver", {key: True}), ("solver", {key: 2}),
+        ("solver", {"fast_rho_tail_version": 1}), ("solver", {"fast_gas_selector_version": 1}),
+        ("solver", {"flow_solver_family": "simpleFoam"}), ("solver", {"compressible_startup": "potential"}),
+        ("solver", {"compressible_transonic": True}), ("solver", {"n_iterations": 2301}),
+        ("solver", {"momentum_scheme": "upwind"}), ("solver", {"transient_fallback": True}),
+        ("solver", {"compressible_energy_relaxation": .6}), ("solver", {"write_images": []}),
+        ("mesh", {"target_y_plus": 1}), ("mesh", {"mesher": "blockmesh-cgrid-finite-compact-v1"}),
+        ("resources", {"case_solver_budget_seconds": 901}), ("resources", {"solver_processes": 2}),
+        ("flow_state", {"pressure_pa": 101326}), ("roughness", {"sand_grain_height": .001}),
+        ("aoa", {"angles": [7]}), ("aoa", {"angles": [0, 0]}),
+        (None, {"speeds": [90]}), (None, {"execution_id": None}), (None, {"chord_lengths": [.2]}),
+    ]:
+        other = deepcopy(payload)
+        (other[slot] if slot else other).update(update)
+        refused = client.post("/polars", json=other, headers=headers)
+        assert refused.status_code == 422, (slot, update, refused.json())
+    assert not calls and not store.exists(job)
+    for v in (None, "1", True, 2):
+        replies[1] = {"two": {**proof, "fast_rho_tail_v2_version": 2, key: v}}
+        assert client.get(path, headers=headers).status_code == 503
+        assert client.post("/polars", json=payload, headers=headers).status_code == 409
+    assert not enqueued and not store.exists(job)
+    replies[1] = {"two": proof}
+    assert client.get(path, headers=headers).json() == proof
+    assert client.get(path + "?version=2", headers=headers).status_code == 422
+    for _ in range(2):
+        assert client.post("/polars", json=payload, headers=headers).status_code == 202
+    assert enqueued == [store.read_request(job)] == [PolarRequest.model_validate(payload)]
+
+
+@pytest.mark.parametrize("fault", [
+    None, "continued", "unregistered", "crossing", "scheme", "relaxation", "exit", "header_only",
+    "unsafe_primary", "pressure_log", "pressure", "material", "turbulence", "sonic", "patch_sonic",
+    "archive_drift", "flux_drift", "endpoint", "wrong_patch", "budget", "hold_drift", "hold_material",
+    "auto96", "control", "changed_owner",
+    "cap_proved", "cap_converged", "cap_short", "cap_timeout", "cap_unread", "cap_truncated", "cap_gap",
+    "cap_partial", "cap_criteria", "cap_duplicate", "cap_wrong_stop", "cap_missing_force", "cap_limited",
+    "cap_clock", "cap_bundle", "cap_endpoint",
+])
+def test_finite_d_registered_single_trajectory(archive_tmp_path, monkeypatch, finite_d_request, fault):
+    import hashlib
+    from airfoilfoam import pipeline
+    from airfoilfoam.config import Settings
+    from airfoilfoam.evidence_store import verify_local_archive_manifest_members
+    from airfoilfoam.openfoam.runner import InfrastructureError, DeterministicMeshError
+    from airfoilfoam.submission import register_stable_submission
+    from finite_d_fixture import applications
+
+    root = archive_tmp_path
+    if fault == "auto96":
+        finite_d_request["resources"] = dict(cpu_budget=96, policy="auto", case_concurrency=1,
+                                             case_solver_budget_seconds=900)
+    capacity = finite_d_request["resources"]["cpu_budget"]
+    settings = Settings(data_dir=root/"jobs", cache_dir=root/"cache", cpu_token_state_path=root/"tokens.json",
+                        worker_cpu_budget=capacity, case_concurrency=1, solver_processes=1, openfoam_runner="local",
+                        enable_fast_finite_d=True)
+    source = PolarRequest.model_validate(finite_d_request)
+    job = str(source.execution_id)
+    store = JobStore(settings)
+    history = applications(monkeypatch, settings, root, fault)
+    if fault == "unregistered":
+        store.create(job, source)
+        with pytest.raises(InfrastructureError, match="dispatch"):
+            jobs.execute_job(job, source, settings=settings, store=store)
+        assert not history.invocations
+        return
+    register_stable_submission(store, source, lambda identity, _: identity)
+    if fault == "changed_owner":
+        path = store.submission_dir(job) / ".submission-dispatching.json"
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), "request_sha256": "0"*64}))
+        with pytest.raises(InfrastructureError, match="registered execution"):
+            jobs.execute_job(job, source, settings=settings, store=store)
+        assert not history.invocations
+        return
+    if fault == "crossing":
+        with pytest.raises(DeterministicMeshError):
+            jobs.execute_job(job, source, settings=settings, store=store)
+        assert not history.invocations
+        return
+    if fault in ("archive_drift", "flux_drift", "endpoint", "hold_drift", "cap_clock", "cap_bundle", "cap_endpoint"):
+        archive = pipeline._archive_case_evidence
+
+        def changed(case, post, outcome, **kwargs):
+            if fault == "hold_drift":
+                # Even a self-consistent archive must match the measured command.
+                path, = (case/"system/ransHold").glob("*/fvSolution")
+                path.write_text(path.read_text().replace("0.45;", "0.3;"))
+                return archive(case, post, outcome, **kwargs)
+            archive(case, post, outcome, **kwargs)
+            if fault == "cap_clock":
+                outcome.finite_d_run.calls[0]["after"] -= 0.001
+            elif fault == "cap_bundle":
+                path = case / "a0/evidence/engine_evidence.tar.zst"
+                path.write_bytes(path.read_bytes()[:-1])
+            elif fault == "cap_endpoint":
+                (case / "2300").rename(case / "2299")
+            elif fault == "archive_drift":
+                receipt, = [a for a in outcome.evidence_artifacts if a.path.endswith("fast_finite_d/startup.json")]
+                receipt.sha256 = "f"*64
+            elif fault == "flux_drift":
+                (case / "0/phi").write_bytes(b"changed")
+            else:
+                (case / "260").rename(case / "259")
+
+        monkeypatch.setattr(pipeline, "_archive_case_evidence", changed)
+
+    result = jobs.execute_job(job, source, settings=settings, store=store)
+    assert store.read_result(job) == result and store.read_request(job) == source
+    polar, = result.polars
+    point, = polar.attempts
+    detail = point.error or point.quality_warnings
+    assert len(history.invocations) == (0 if fault in ("scheme", "relaxation", "control") else
+                                        2 if fault in ("continued", "hold_drift", "hold_material") else 1), detail
+    assert result.scheduling.mesh_build_count == result.scheduling.solver_processes == 1
+    assert result.scheduling.worker_cpu_budget == result.scheduling.resolved_cpu_budget == capacity
+    assert result.scheduling.resolved_case_concurrency == 1
+    assert not point.first_order_fallback and point.solver_budget.limit_seconds == 900
+    assert point.fast_rho_tail_hold_guard is point.fast_gas_selector_hold_guard is point.fast_wake_hold_guard is None
+    if (fault or "").startswith("cap_"):
+        assert 0 < point.solver_active_seconds < 900 and not point.solver_budget.exhausted
+        assert history.invocations == [(0, 2299 if fault == "cap_short" else 2300)]
+        assert not point.unsteady and not source.solver.transient_fallback
+        assert source.solver.rans_failure_policy == "continue"
+        if fault == "cap_converged":
+            assert result.state == "completed" and polar.points == [point] and point.converged
+            assert point.fast_finite_d_hold_guard.end_iteration == point.iterations == 2300
+            assert point.rans_hold_certificate.certified
+            return
+        # A measured rejection belongs to the attempt, not a job-level launch failure.
+        assert result.state == "failed" and result.failure_disposition is None, detail
+        if fault == "cap_proved":
+            assert point.iterations == 2300 and point.failure_disposition == "hard_solver", detail
+            assert "2300-iteration cap without native SIMPLE convergence" in point.error
+            base = store.job_dir(job) / "cases" / point.case_slug / "a0/evidence"
+            record, count = verify_local_archive_manifest_members(
+                base/"engine_evidence.tar.zst", expected_manifest=(base/"evidence_manifest.json").read_bytes(),
+            )
+            bundle, = [a for a in point.evidence_artifacts if a.kind == "engine_bundle"]
+            assert count > 20 and record.stored_sha256 == bundle.sha256
+            call, = json.loads((base/"openfoam/fast_finite_d/startup.json").read_bytes())["calls"]
+            assert call["exit"] == 0 and not call["timed_out"] and not call["restart"]
+            assert call["before"] == 0 and call["after"] == point.solver_active_seconds
+        else:
+            assert point.failure_disposition == "infrastructure", detail
+    if fault not in (None, "continued", "auto96"):
+        assert not polar.points and not point.converged and point.rans_hold_certificate is None, detail
+        assert "fast_finite_d_hold_guard" not in point.model_dump()
+        if fault in ("pressure_log", "pressure", "turbulence", "sonic", "patch_sonic", "unsafe_primary"):
+            assert point.failure_disposition == "hard_solver", detail
+        if fault in ("material", "hold_material"):
+            assert point.failure_disposition == "material_domain", detail
+        if fault == "hold_material":
+            assert any("/log.ransHold." in a.path and a.role == "log" for a in point.evidence_artifacts)
+        if fault == "budget":
+            assert point.solver_active_seconds == 900 and point.solver_budget.exhausted, detail
+        if fault in ("exit", "header_only", "pressure_log", "material", "turbulence", "unsafe_primary", "hold_material"):
+            assert any(a.kind == "engine_bundle" for a in point.evidence_artifacts), detail
+        return
+    assert result.state == "completed" and polar.points == [point] and point.converged, detail
+    assert point.rans_hold_certificate.certified and 0 < point.solver_active_seconds < 900
+    guard = point.fast_finite_d_hold_guard
+    assert guard.start_iteration == 61 and guard.end_iteration == point.iterations == 260
+    assert guard.sample_count == 200 and guard.sonic_cells == 0 and 0 < guard.max_local_mach < 1
+    case = store.job_dir(job) / "cases" / point.case_slug
+    base = case/"a0/evidence"
+    record, count = verify_local_archive_manifest_members(
+        base/"engine_evidence.tar.zst", expected_manifest=(base/"evidence_manifest.json").read_bytes(),
+    )
+    bundle, = [a for a in point.evidence_artifacts if a.kind == "engine_bundle"]
+    assert count > 20 and record.stored_sha256 == bundle.sha256
+    artifacts = {m.path.removeprefix("a0/evidence/"): m for m in point.evidence_artifacts}
+    receipt = "openfoam/fast_finite_d/startup.json"
+    raw = (base/receipt).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == artifacts[receipt].sha256 == guard.startup_sha256
+    data = json.loads(raw)
+    assert data["request_sha256"] == hashlib.sha256(source.model_dump_json().encode()).hexdigest()
+    assert data["execution_id"] == job and data["recipe"]["recipe_id"] == "openfoam-fast-finite-d-v1"
+    assert data["recipe"]["velocity_relaxation"] == .45 and data["recipe"]["pressure_relaxation"] == .30
+    assert data["recipe"]["outer_chords"] == 8 and data["recipe"]["inner_chords"] == .55
+    assert data["calls"][0]["solution_sha256"] == "e15dc83c4da1e7321e83c66d9b71ace6741ce6a7229293a8e403418c8b729163"
+    assert data["calls"][-1]["after"] == point.solver_active_seconds
+    assert set(data["fields"]) == ({"0", "60", "260"} if fault == "continued" else {"0", "260"})
+    assert data["startup"]["envelope_peak"] == pytest.approx(223.23719891517825, abs=1e-11)
+    assert data["startup"]["envelope_peak_radius"] == pytest.approx(3.1501509580168556, abs=1e-13)
+    assert data["startup"]["balance"]["max_over_reference"] < 1e-12
+    assert data["startup"]["stagnant"] > 0
+    assert data["startup"]["expanded_sha256"].keys() == {"U", "phi"}
+    assert data["startup_files"].keys() == {"U", "phi", "flux105/U.patches", "flux105/phi.patches"}
+    for key, pin in data["startup_files"].items():
+        assert pin == artifacts["openfoam/fast_finite_d/0/" + key].sha256
+    for name in ("U", "T", "p"):
+        assert getattr(guard, "final_" + name.lower() + "_sha256") == artifacts["time_directories/260/"+name].sha256
+    for change in ({"version": True}, {"extra": 0}, {"startup_sha256": "A"*64}, {"sonic_cells": 1},
+                   {"max_local_mach": 1.}, {"start_iteration": 62}, {"sample_count": "200"}):
+        with pytest.raises(ValueError):
+            type(point).model_validate({**point.model_dump(), "fast_finite_d_hold_guard":
+                                        {**guard.model_dump(), **change}})
+    with pytest.raises(ValueError):
+        guard.startup_sha256 = "0"*64
+    with pytest.raises(InfrastructureError, match="fresh"):
+        jobs.execute_job(job, source, settings=settings, store=store)

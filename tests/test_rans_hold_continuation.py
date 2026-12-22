@@ -433,7 +433,7 @@ class RhoTailRunner:
                "    energy sensibleInternalEnergy;\npressureControl\n    pMax 202650\n    pMin 10132.5\n"
                "Selecting RAS turbulence model kOmegaSST\nStarting time loop\n"]
         for i in range(origin+1, end+1):
-            cm = -0.03 if restart or self.initial == 260 else -0.03 + 0.01 * math.sin(i)
+            cm = -0.03 if restart or self.initial == 260 or self.fault == "stable_primary" else -0.03 + 0.01 * math.sin(i)
             rows.append(f"{i} 0.02 0 0 0.5 0 0 {cm} 0 0 0 0 0")
             log.append(f"\nTime = {i}\n\n")
             for name in ("Ux", "Uy", "e", "p", "p", "omega", "k"):

@@ -116,12 +116,19 @@ def _startup(directory, outcome) -> bool:
     return True
 
 
+class _MissingSimpleConvergence(_Unproven):
+    """Absence alone proves neither convergence nor a numerical failure."""
+
+
 def _steps(directory, outcome, stdout, end):
     # Consume exactly the separator added by complete_rans_hold, preserving
     # every byte of the original stdout of each continued invocation.
     parts = re.split(rf"\n{HOLD_MARKER} ([^\n]*)\n", stdout)
     _require(len(parts) // 2 == stdout.count(HOLD_MARKER) <= (_CAP - 1) // _SIZE, "hold_chain")
-    _require(stdout.count("SIMPLE solution converged in ") == 1, "native_convergence")
+    markers = stdout.count("SIMPLE solution converged in ")
+    if not markers:
+        raise _MissingSimpleConvergence("native_convergence")
+    _require(markers == 1, "native_convergence")
     holds = {}
     for path in directory.glob("log.ransHold.*"):
         identifier = path.name.removeprefix("log.ransHold.")
@@ -205,6 +212,11 @@ def _final_y_plus(directory, outcome, end):
 
 
 def _prove(directory, outcome, stdout, coefficient):
+    return prove_rho_hold(directory, outcome, stdout, coefficient, _startup)
+
+
+def prove_rho_hold(directory, outcome, stdout, coefficient, verify_startup):
+    """The registered recipe must prove its own cold start before it can earn this hold."""
     cert = outcome.rans_hold_certificate
     _require(cert.reducer_version == RANS_HOLD_CERTIFICATE_VERSION and cert.certified
              and cert.required_sample_count == cert.sample_count == _SIZE
@@ -217,7 +229,7 @@ def _prove(directory, outcome, stdout, coefficient):
     _require(log == stdout.encode(), "solver_log")
     if _PRESSURE.search(stdout):
         return None, "pressure_limited"
-    if not _startup(directory, outcome):
+    if not verify_startup(directory, outcome):
         return None, "initialization_fallback"
     origins, counts = _steps(directory, outcome, stdout, cert.end_iteration)
     digest = _forces(directory, outcome, coefficient, origins, cert)
@@ -235,9 +247,7 @@ def _prove(directory, outcome, stdout, coefficient):
 
 def compact_hold_proof(directory, outcome, proof, mesh_pin, peak):
     """Bind the final cell calculation to the exact validated members of this attempt."""
-    from ..capabilities import FAST_RHO_COMPACT_CACHE, FAST_RHO_COMPACT_MESHER
     from ..fast_rho_tail_admission import rho_tail_stamp
-    from ..meshing.fast_wake import verify_rho_compact_boundary
     from .fast_gas_fields import _member as archived
 
     stamp = json.loads(archived(directory, outcome, "constant/numericalExecution.json",
@@ -246,13 +256,24 @@ def compact_hold_proof(directory, outcome, proof, mesh_pin, peak):
              and stamp["solver_family"] == "rhoSimpleFoam" and stamp["physical_time_history"] is False
              and stamp["compressible_startup"] == "potential"
              and stamp["compressible_farfield_boundary"] == "static_freestream", "compact_stamp")
+    _require(outcome.spec.speed == 90, "compact_grid")
+    return FastRhoTailHoldGuardV2(
+        **dict(proof.model_dump(), version=2), mesh_manifest_sha256=mesh_pin,
+        max_local_mach=peak, sonic_cells=0, **compact_members(directory, outcome, proof),
+    )
+
+
+def compact_members(directory, outcome, proof):
+    from ..capabilities import FAST_RHO_COMPACT_CACHE, FAST_RHO_COMPACT_MESHER
+    from ..meshing.fast_wake import verify_rho_compact_boundary
+    from .fast_gas_fields import _member as archived
+
     manifest = json.loads(archived(directory, outcome, "mesh-evidence/manifest.json",
                                    "openfoam/mesh_evidence/manifest.json", "mesh_evidence"))
     _require(manifest["actualMesh"]["mesher"] == {"name": FAST_RHO_COMPACT_MESHER,
                                                   "cacheVersion": FAST_RHO_COMPACT_CACHE}
              and manifest["actualMesh"]["params"]["target_y_plus"] == 40
-             and len(manifest["attempts"]) == 1 and manifest["source"]["cacheHit"] is False
-             and outcome.spec.speed == 90, "compact_grid")
+             and len(manifest["attempts"]) == 1 and manifest["source"]["cacheHit"] is False, "compact_grid")
     verify_rho_compact_boundary(directory, outcome.n_cells)
     for record in manifest["artifacts"].values():
         if record:
@@ -270,8 +291,7 @@ def compact_hold_proof(directory, outcome, proof, mesh_pin, peak):
         path = f"a0/evidence/time_directories/{proof.end_iteration}/{field}"
         member, = [a for a in outcome.evidence_artifacts if a.path == path]
         hashes[f"final_{field.lower()}_sha256"] = member.sha256
-    return FastRhoTailHoldGuardV2(**dict(proof.model_dump(), version=2), mesh_manifest_sha256=mesh_pin,
-                                  max_local_mach=peak, sonic_cells=0, **hashes)
+    return hashes
 
 
 def guard_fast_rho_tail_hold(directory: Path, outcome, stdout: str | None, coefficient: Path | None,

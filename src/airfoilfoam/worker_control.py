@@ -4,6 +4,7 @@ import json
 
 from celery.worker.control import control_command
 
+from .fast_finite_d_admission import FAST_FINITE_D_VERSION, finite_d_available
 from .fast_rho_tail_admission import (
     FAST_GAS_PROJECTION_VERSION, FAST_RHO_TAIL_VERSION, FAST_RHO_TAIL_V2_VERSION,
     rho_tail_available, rho_tail_v2_available,
@@ -55,6 +56,9 @@ def register_worker_controls() -> None:
         identity = settings.engine_identity()
         return {"engine": identity.model_dump(mode="json"),
                 "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if identity == OPENCFD_2606_IDENTITY else None,
+                "fast_finite_d_version": FAST_FINITE_D_VERSION if (
+                    identity == OPENCFD_2606_IDENTITY and settings.openfoam_runner == "local"
+                    and finite_d_available(settings)) else None,
                 "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if identity == OPENCFD_2606_IDENTITY and rho_tail_available() else None,
                 "fast_rho_tail_v2_version": FAST_RHO_TAIL_V2_VERSION if (
                     identity == OPENCFD_2606_IDENTITY and settings.openfoam_runner == "local"
@@ -133,6 +137,11 @@ def require_fast_rho_tail_workers(execution_pool: str, expected_engine: EngineId
         raise RuntimeError("Unknown FAST rho tail version")
     key = "fast_rho_tail_v2_version" if version == 2 else "fast_rho_tail_version"
     _require_numerical_workers(execution_pool, expected_engine, key, version, "FAST rho tail")
+
+
+def require_fast_finite_d_workers(execution_pool: str, expected_engine: EngineIdentity) -> None:
+    _require_numerical_workers(execution_pool, expected_engine, "fast_finite_d_version",
+                               FAST_FINITE_D_VERSION, "FAST finite D")
 
 
 def require_fast_wake_workers(execution_pool: str, expected_engine: EngineIdentity) -> None:

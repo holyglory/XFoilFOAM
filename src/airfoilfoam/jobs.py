@@ -16,6 +16,7 @@ from .capabilities import FAST_RHO_COMPACT_MESHER, LOCAL_TIME_STEP_VERSION, MESH
 from .config import Settings, get_settings
 from .evidence_runtime import staged_continuation_input
 from .evidence_store import EvidenceIntegrityError
+from .fast_finite_d_admission import finite_d_available, validate_finite_d_request
 from .fast_rho_tail_admission import validate_fast_rho_tail_request
 from .fast_gas_selector_admission import validate_fast_gas_selector_request
 from .fast_wake_admission import validate_fast_wake_request
@@ -141,6 +142,7 @@ def _outcome_to_point(job_id: str, slug: str, outcome: CaseOutcome) -> PolarPoin
         fast_wake_hold_guard=outcome.fast_wake_hold_guard,
         fast_rho_tail_hold_guard=outcome.fast_rho_tail_hold_guard,
         fast_gas_selector_hold_guard=outcome.fast_gas_selector_hold_guard,
+        fast_finite_d_hold_guard=outcome.fast_finite_d_hold_guard,
         fidelity=outcome.fidelity,
         steady_history=outcome.steady_history,
         quality_warnings=outcome.quality_warnings,
@@ -244,19 +246,24 @@ def execute_job(
     )
     fast_wake = validate_fast_wake_request(request, airfoil)
     rho_tail = validate_fast_rho_tail_request(request, airfoil)
-    compact = rho_tail and request.solver.fast_rho_tail_version == 2
+    finite_d = validate_finite_d_request(request, airfoil)
+    if finite_d and (not finite_d_available(settings) or settings.openfoam_runner != "local"):
+        raise InfrastructureError("FAST finite D is unavailable on this worker")
+    compact = finite_d or (rho_tail and request.solver.fast_rho_tail_version == 2)
     gas_selector = validate_fast_gas_selector_request(request, airfoil)
     if compact and (job_id != str(request.execution_id) or store.read_request(job_id) != request):
         raise InfrastructureError("Compact FAST gas requires the original registered execution")
     if gas_selector and (job_id != str(request.execution_id)
                          or store.read_request(job_id) != request):
         raise InfrastructureError("FAST gas selection requires the original registered execution")
-    if fast_wake or rho_tail or gas_selector:
+    if fast_wake or rho_tail or gas_selector or finite_d:
         # A broker redelivery can find a nonterminal job with prior fields.
         # Never clear or resume its local work. Verified cross-job mesh cache
         # entries remain eligible through the normal prepare_mesh path.
         root = store.job_dir(job_id)
         if any(path.is_symlink() or path.exists() for path in (root / "cases", root / "meshes", root / "result.json")):
+            if finite_d:
+                raise InfrastructureError("FAST finite D requires a fresh job without previous work")
             if gas_selector:
                 raise InfrastructureError("FAST gas selection requires a fresh job without previous work")
             if rho_tail:
@@ -269,8 +276,12 @@ def execute_job(
     from .openfoam.execution import configure_flow_execution
     configure_flow_execution(runner, request)
     if request.resources.case_solver_budget_seconds is not None or request.resources.case_solver_allocations is not None:
-        runner = BudgetedRunner(runner, request.resources.case_solver_budget_seconds,
-                                case_allocations=request.resources.case_solver_allocations)
+        if finite_d:
+            from .openfoam.fast_finite_d import FiniteDRunner
+            runner = FiniteDRunner(runner, request, store)
+        else:
+            runner = BudgetedRunner(runner, request.resources.case_solver_budget_seconds,
+                                    case_allocations=request.resources.case_solver_allocations)
         if budget_started is not None:
             budget_started(runner)
     if isinstance(runner, BudgetedRunner):
@@ -288,6 +299,8 @@ def execute_job(
     plan = resolve_resources(request.resources, settings, executable_units)
     if gas_selector and plan.solver_processes != 1:
         raise ValueError("FAST gas selection requires a single resolved solver process")
+    if finite_d and (plan.solver_processes != 1 or plan.resolved_case_concurrency != 1):
+        raise ValueError("FAST finite D requires a single resolved serial process")
     if rho_tail and plan.solver_processes != 1:
         raise ValueError("FAST rho tail requires a single resolved solver process")
     if fast_wake and plan.solver_processes != 1:
@@ -529,6 +542,8 @@ def execute_job(
                                 plan.solver_processes,
                                 mesh_quality_warnings,
                             )
+                            if finite_d and not verified:
+                                raise InfrastructureError("FAST finite D requires verified checkMesh")
                             if rho_tail and not verified:
                                 raise InfrastructureError("FAST rho tail requires a verified shared checkMesh result")
                             if gas_selector and not verified:
@@ -881,14 +896,18 @@ def execute_job(
                     ),
                 ),
             ) as held_cpu_tokens:
-                # Only the reviewed tail and selector reject clipping
-                # in *any* step, even after an otherwise successful continued hold.
+                # Only the reviewed tail and selector use the early pressure
+                # monitor. D checks every step in its own command history.
                 screen_pressure = ((rho_tail and request.solver.fast_rho_tail_version in (1, 2))
                                    or (gas_selector and request.solver.fast_gas_selector_version in (1, 2)))
                 if (screen_pressure and isinstance(runner, BudgetedRunner)
                         and isinstance(runner.inner, LocalRunner) and held_cpu_tokens == 1
                         and job_id == str(request.execution_id) and store.read_request(job_id) == request):
                     runner.inner.fast_rho_startup_case = polar_dir
+                elif finite_d:
+                    # D measures its own entire command history. No potential-based early-stop path.
+                    if held_cpu_tokens != 1 or store.read_request(job_id) != request:
+                        raise InfrastructureError("FAST finite D lost registered serial ownership")
                 elif compact:
                     raise InfrastructureError("Compact FAST gas lost its registered serial pressure monitor")
                 march = solve_polar_marched(
@@ -911,7 +930,7 @@ def execute_job(
                         )
                     ),
                     cancel_check=ensure_not_cancelled,
-                    cache=None if gas_selector else cache,
+                    cache=None if gas_selector or finite_d else cache,
                     **({"gas_request": request} if gas_selector else {}),
                     media_budget_s=settings.media_budget_seconds(),
                     mesh_quality_warnings=mesh_quality_warnings,

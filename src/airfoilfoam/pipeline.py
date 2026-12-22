@@ -79,6 +79,7 @@ from .models import (
     NoSheddingCertificate,
     RansFailurePolicy,
     FastWakeHoldGuard,
+    FastFiniteDHoldGuard,
     FastRhoTailHoldGuard,
     FastRhoTailHoldGuardV2,
     FastGasSelectorHoldGuard,
@@ -169,6 +170,7 @@ from .postprocess.aperiodic import reduce_aperiodic_mean
 from .postprocess.residuals import parse_convergence, parse_local_steady_convergence
 from .openfoam.local_startup import solve_cold_steady
 from .openfoam.fast_wake_hold import guard_fast_wake_hold
+from .openfoam.fast_finite_d import FiniteDRun, FiniteDRunner, guard_finite_d_hold
 from .openfoam.fast_rho_tail_hold import guard_fast_gas_selector_hold, guard_fast_rho_tail_hold, reject_startup_pressure
 from .openfoam.fast_gas_selector import (
     GasSelection, RhoTailProjection, prepare_gas_startup, prepare_rho_tail_projection,
@@ -337,6 +339,8 @@ class CaseOutcome:
     fast_wake_hold_guard: Optional[FastWakeHoldGuard] = None
     fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuardV2 | FastRhoTailHoldGuard] = None
     fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuard] = None
+    fast_finite_d_hold_guard: Optional[FastFiniteDHoldGuard] = None
+    finite_d_run: Optional[FiniteDRun] = None
     gas_selection: Optional[GasSelection] = None
     rho_tail_projection: Optional[RhoTailProjection] = None
     #: Solve tier that produced the reported values (contract echo):
@@ -8344,6 +8348,8 @@ def _archive_case_evidence(
     entries.extend(retry_entries)
     if getattr(outcome, "gas_selection", None) is not None:
         outcome.gas_selection.stage(evidence_dir, entries)
+    if getattr(outcome, "finite_d_run", None) is not None:
+        outcome.finite_d_run.stage(evidence_dir, entries)
     _copy_tree_files(case_dir / "system", raw_dir / "system", entries, "dictionary", manifest_base=evidence_dir)
     if outcome._steady_schemes_sha256 is not None:
         schemes = [entry["sha256"] for entry in entries
@@ -9360,7 +9366,8 @@ def _finalize_outcome(
     )
     expected_artifacts = 0
     rans_media_rejection: Optional[HardSolverError] = None
-    if (getattr(solver_params, "fast_rho_tail_version", None) == 2
+    if ((getattr(solver_params, "fast_rho_tail_version", None) == 2
+         or getattr(solver_params, "fast_finite_d_version", None) is not None)
             and not (render_images and solver_params.write_images)):
         # A compact hold needs an independent final field export even when
         # the caller requested no PNGs. The ordinary render path exports once.
@@ -9615,7 +9622,12 @@ def _finalize_outcome(
         raise rans_media_rejection
     tail_version = getattr(solver_params, "fast_rho_tail_version", None)
     selector_version = getattr(solver_params, "fast_gas_selector_version", None)
-    if selector_version is not None:
+    if getattr(solver_params, "fast_finite_d_version", None) is not None:
+        if (tail_version is not None or selector_version is not None or resolved.mesher != FAST_RHO_COMPACT_MESHER
+                or y_plus_result.returncode != 0 or y_plus_result.timed_out):
+            raise InfrastructureError("Invalid FAST finite D scope or yPlus")
+        guard_finite_d_hold(case_dir, outcome, fast_rho_tail_stdout, steady_coeff, runner)
+    elif selector_version is not None:
         if (not _gas_selector_scope_valid(solver_params, resolved, outcome, runner, spec)
                 or y_plus_result.returncode != 0 or y_plus_result.timed_out):
             raise InfrastructureError("Invalid FAST gas selector hold scope, budget or yPlus")
@@ -9672,6 +9684,8 @@ def run_case(
     (see ``stage_continuation_case``): meshing and the steady stage are
     skipped entirely and the URANS transient restarts from latestTime with
     ``urans_budget_s`` (when given) replacing the tier wall budget."""
+    if getattr(solver_params, "fast_finite_d_version", None) is not None:
+        raise InfrastructureError("FAST finite D requires the registered singleton march")
     if getattr(solver_params, "fast_gas_selector_version", None) is not None:
         raise InfrastructureError("FAST gas selection requires the registered singleton march")
     spec = _spec_with_airfoil_geometry(spec, airfoil)
@@ -10352,7 +10366,10 @@ def validate_shared_mesh(
             spec,
             fluid,
             roughness,
-            solver_params,
+            # Method D changes the physical solve only. Preserve the stock
+            # temporary checkMesh case used in both matched studies.
+            (solver_params.model_copy(update={"fast_finite_d_version": None})
+             if getattr(solver_params, "fast_finite_d_version", None) is not None else solver_params),
             n_proc=n_proc,
             dialect=dialect_for_runner(runner),
         ).write(qa_dir)
@@ -10895,9 +10912,16 @@ def _solve_cold_marched(
         builder.write(polar_dir)
         _link_mesh(polar_dir, mesh_dir, runner)
         # keep only a few time dirs (warm-starts need just the latest as a seed)
+        finite_d = sp.fast_finite_d_version is not None
+        if finite_d:
+            generated = (polar_dir / "system/controlDict").read_bytes()
         purge = runner.application(polar_dir, "foamDictionary -entry purgeWrite -set 3 system/controlDict")
-        if sp.fast_rho_tail_version == 2 and (not purge.ok or purge.timed_out):
+        if (sp.fast_rho_tail_version == 2 or finite_d) and (not purge.ok or purge.timed_out):
             raise InfrastructureError("Compact FAST gas requires verified purgeWrite setup")
+        if finite_d:
+            outcome.finite_d_run = FiniteDRun.prepare(
+                runner, polar_dir, mesh_dir, airfoil, resolved, outcome, sp, generated,
+            )
         return builder
 
     def solve_once(sp):
@@ -10950,7 +10974,7 @@ def _solve_cold_marched(
     res = solve_once(solver_params)
     # A second cold start at zero would spend the iteration ceiling twice.
     # Return the original result to the normal guarded failure/archive path.
-    if solver_params.fast_rho_tail_version is not None:
+    if solver_params.fast_rho_tail_version is not None or solver_params.fast_finite_d_version is not None:
         return res
     if not res.ok and solver_params.momentum_scheme != "upwind":
         if solver_params.force_transient and dialect.steady_solver_command == "simpleFoam":
@@ -11331,6 +11355,15 @@ def solve_polar_marched(
     patches = mesher.patches(resolved)
     sorted_aoas = sorted(aoas)
     selector = getattr(solver_params, "fast_gas_selector_version", None) is not None
+    finite_d = getattr(solver_params, "fast_finite_d_version", None) is not None
+    if finite_d or isinstance(runner, FiniteDRunner):
+        if (not finite_d or not isinstance(runner, FiniteDRunner) or selector or gas_request is not None
+                or runner.request.solver != solver_params or runner.request.fluid != fluid
+                or runner.request.roughness != roughness or runner.request.chord_lengths != [chord]
+                or sorted_aoas != [0.] or speed != 166 or resolved.mesher != FAST_RHO_COMPACT_MESHER
+                or cache is not None or n_proc != 1 or cpu_tokens_held != 1
+                or polar_dir.is_symlink() or any(polar_dir.iterdir())):
+            raise InfrastructureError("FAST finite D requires one fresh registered cold case")
     if selector or gas_request is not None:
         if (not selector or gas_request is None or gas_request.solver != solver_params
                 or gas_request.fluid != fluid or gas_request.roughness != roughness
@@ -11602,20 +11635,22 @@ def solve_polar_marched(
                     **({"freestream_fallback": True} if freestream_fallback else {}),
                     **({"fast_wake_stdout": log} if resolved.mesher == FAST_WAKE_MESHER else {}),
                     **({"fast_rho_tail_stdout": log}
-                       if selector or getattr(rans_solver, "fast_rho_tail_version", None) is not None else {}),
+                       if finite_d or selector or getattr(rans_solver, "fast_rho_tail_version", None) is not None else {}),
                 )
             except JobCancelled:
                 raise
             except (OpenFOAMError, Exception) as exc:  # noqa: BLE001
                 _record_outcome_failure(outcome, exc)
-                if (outcome._warm_clock is not None or selector or resolved.mesher == FAST_WAKE_MESHER
+                if (outcome._warm_clock is not None or finite_d or selector or resolved.mesher == FAST_WAKE_MESHER
                         or getattr(rans_solver, "fast_rho_tail_version", None) is not None):
                     outcome.converged = False
                     outcome.rans_hold_certificate = None
                     outcome.fast_wake_hold_guard = None
                     outcome.fast_rho_tail_hold_guard = None
                     outcome.fast_gas_selector_hold_guard = None
-                if not finalizing and ((selector and outcome.gas_selection is not None) or
+                    outcome.fast_finite_d_hold_guard = None
+                if not finalizing and ((finite_d and outcome.finite_d_run is not None) or
+                        (selector and outcome.gas_selection is not None) or
                         (rans_solver.fast_rho_tail_version is not None
                          and (polar_dir / "pressure-initialization.json").is_file())):
                     # Preserve a refused startup or failed primary without

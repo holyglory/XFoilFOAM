@@ -66,6 +66,7 @@ from ..evidence_upload_broker import (
     settle_brokered_upload_session_intent,
     verify_brokered_upload,
 )
+from ..fast_finite_d_admission import FAST_FINITE_D_VERSION, finite_d_available, validate_finite_d_request
 from ..fast_rho_tail_admission import (
     FAST_GAS_PROJECTION_VERSION, FAST_RHO_TAIL_VERSION, FAST_RHO_TAIL_V2_VERSION,
     rho_tail_available, rho_tail_v2_available, validate_fast_rho_tail_request,
@@ -976,6 +977,7 @@ def create_app() -> FastAPI:
             "mesh_recovery_version": MESH_RECOVERY_VERSION,
             "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in enabled else None,
             "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if OPENCFD_2606 in enabled else None,
+            "fast_finite_d_version": FAST_FINITE_D_VERSION if OPENCFD_2606 in enabled and finite_d_available(settings) else None,
             "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in enabled and rho_tail_available() else None,
             "fast_rho_tail_v2_version": FAST_RHO_TAIL_V2_VERSION if OPENCFD_2606 in enabled and rho_tail_v2_available() else None,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION if OPENCFD_2606 in enabled and gas_selector_available() else None,
@@ -1028,6 +1030,7 @@ def create_app() -> FastAPI:
             "meshers": list_meshers(),
             "fast_wake_version": FAST_WAKE_VERSION if OPENCFD_2606 in dialects else None,
             "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION if OPENCFD_2606 in dialects else None,
+            "fast_finite_d_version": FAST_FINITE_D_VERSION if OPENCFD_2606 in dialects and finite_d_available(settings) else None,
             "fast_rho_tail_version": FAST_RHO_TAIL_VERSION if OPENCFD_2606 in dialects and rho_tail_available() else None,
             "fast_rho_tail_v2_version": FAST_RHO_TAIL_V2_VERSION if OPENCFD_2606 in dialects and rho_tail_v2_available() else None,
             "fast_gas_selector_version": FAST_GAS_SELECTOR_VERSION if OPENCFD_2606 in dialects and gas_selector_available() else None,
@@ -1094,6 +1097,28 @@ def create_app() -> FastAPI:
             "fast_gas_projection_version": FAST_GAS_PROJECTION_VERSION,
         }
 
+    @app.get("/capabilities/fast-finite-d-workers", include_in_schema=False)
+    def fast_finite_d_workers(response: Response, authorization: str | None = Header(default=None),
+                              version: Literal["1"] = "1") -> dict:
+        _require_control_plane_bearer(settings.control_plane_token, authorization)
+        response.headers["Cache-Control"] = "no-store"
+        from ..worker_control import require_fast_finite_d_workers
+
+        try:
+            if OPENCFD_2606 not in enabled_dialects() or not finite_d_available(settings):
+                raise RuntimeError("FAST finite D unavailable")
+            require_fast_finite_d_workers(OPENCFD_2606.queue_name, OPENCFD_2606.identity)
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail={"code": "fast_finite_d_version_mismatch"},
+                headers={"Cache-Control": "no-store"},
+            ) from error
+        return {
+            "engine": OPENCFD_2606.identity.model_dump(mode="json"),
+            "execution_pool": OPENCFD_2606.queue_name,
+            "fast_finite_d_version": FAST_FINITE_D_VERSION,
+        }
+
     @app.get("/capabilities/fast-gas-selector-workers", include_in_schema=False)
     def fast_gas_selector_workers(response: Response, authorization: str | None = Header(default=None),
                                   version: Literal["1", "2"] = "1") -> dict:
@@ -1140,7 +1165,9 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/polars", response_model=JobStatus, status_code=202)
-    def submit_polar(request: PolarRequest) -> JobStatus:
+    def submit_polar(request: PolarRequest, http: Request) -> JobStatus:
+        if request.solver.fast_finite_d_version is not None:
+            _require_control_plane_bearer(settings.control_plane_token, http.headers.get("authorization"))
         requested_engine = request.expected_engine or OPENCFD_2606_IDENTITY
         try:
             dialect = get_openfoam_dialect(requested_engine)
@@ -1264,7 +1291,21 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail={"code": "invalid_fast_gas_selector_request", "message": str(exc)}) from exc
 
+        try:
+            finite_d = validate_finite_d_request(request, airfoil)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail={"code": "invalid_fast_finite_d_request", "message": str(exc)}) from exc
+
         def worker_preflight() -> None:
+            if finite_d:
+                from ..worker_control import require_fast_finite_d_workers
+                try:
+                    if not finite_d_available(settings):
+                        raise RuntimeError("FAST finite D unavailable")
+                    require_fast_finite_d_workers(dialect.queue_name, requested_engine)
+                except Exception as error:
+                    raise SubmissionError("fast_finite_d_version_mismatch",
+                                          "FAST finite D requires a confirmed gateway and serving pool") from error
             if gas_selector:
                 from ..worker_control import require_fast_gas_selector_workers
                 try:

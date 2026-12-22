@@ -463,6 +463,10 @@ class SolverParams(BaseModel):
     )
     turbulence: TurbulenceParams = Field(default_factory=TurbulenceParams)
     n_iterations: int = Field(default=3000, ge=50, le=20000, description="Max SIMPLE iterations.")
+    fast_finite_d_version: Optional[int] = Field(
+        default=None, strict=True, ge=1, le=1, exclude_if=lambda value: value is None,
+        description="One authorized cold 166 m/s finite-edge FAST trajectory with prescribed mass flux.",
+    )
     fast_rho_tail_version: Optional[int] = Field(
         default=None, strict=True, ge=1, le=2, exclude_if=lambda value: value is None,
         description="Explicit cold FAST rhoSimpleFoam pilot. Only v2 selects the compact finite-edge wake.",
@@ -871,6 +875,16 @@ class PolarRequest(BaseModel):
         description="Controller-required execution-pool routing key. The gateway and worker "
         "both reject a mismatch so a stale pool selection cannot silently run elsewhere.",
     )
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _preserve_finite_d_identity(cls, value, handler):
+        result = handler(value)
+        if result.solver.fast_finite_d_version is not None and isinstance(value, dict):
+            from .fast_finite_d_admission import validate_finite_d_wire
+
+            validate_finite_d_wire(value, result.model_dump(mode="json"))
+        return result
 
     @model_validator(mode="after")
     def _validate(self) -> "PolarRequest":
@@ -1669,6 +1683,13 @@ class FastRhoTailHoldGuardV2(FastRhoTailHoldGuard):
     sonic_cells: int = Field(ge=0, le=0)
 
 
+class FastFiniteDHoldGuard(FastRhoTailHoldGuardV2, frozen=True):
+    """Independent D contract. No potential projection or tail grant."""
+
+    version: int = Field(ge=1, le=1)
+    startup_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class FastGasSelectorHoldGuard(FastRhoTailHoldGuard):
     """Same final window, with a separate binding to the measured startup decision."""
 
@@ -1772,6 +1793,9 @@ class PolarPoint(BaseModel):
         default=None, exclude_if=lambda value: value is None,
     )
     fast_rho_tail_hold_guard: Optional[FastRhoTailHoldGuardV2 | FastRhoTailHoldGuard] = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    fast_finite_d_hold_guard: Optional[FastFiniteDHoldGuard] = Field(
         default=None, exclude_if=lambda value: value is None,
     )
     fast_gas_selector_hold_guard: Optional[FastGasSelectorHoldGuardV2 | FastGasSelectorHoldGuard] = Field(
