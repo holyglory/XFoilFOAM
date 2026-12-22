@@ -1180,6 +1180,102 @@ it.each([8, 48])(
   30_000,
 );
 
+// Exercise the real automatic SQL after a no-progress review. The projected
+// schema supplies headers only. The signed, transactional delivery journey
+// separately verifies when a process is allowed to remember a wait.
+async function cancelledHistorySnapshots(db: DB, [mixed, orphan]: string[]) {
+  const restore = new Error("Restore cancelled wait snapshots");
+  await db.transaction(async tx => {
+    await tx.execute(sql.raw(`
+      ALTER TABLE results ADD sim_job_id uuid, ADD status text DEFAULT 'pending', ADD source text DEFAULT 'queued';
+      ALTER TABLE result_attempts ADD regime text DEFAULT 'rans', ADD unsteady boolean DEFAULT false;
+    `));
+    await tx.execute(sql`UPDATE sim_jobs SET campaign_id=CASE WHEN id=${orphan}::uuid THEN NULL ELSE campaign_id END,
+      request_payload=jsonb_set(request_payload,'{progressive,stage}', '3'::jsonb)
+      WHERE id IN (${mixed}::uuid,${orphan}::uuid)`);
+    await tx.execute(sql`UPDATE progressive_remote_dispatches dispatch SET
+      envelope=jsonb_set(envelope,'{scope}',job.request_payload->'progressive')
+      FROM sim_jobs job WHERE dispatch.sim_job_id=job.id AND job.id IN (${mixed}::uuid,${orphan}::uuid)`);
+    await tx.execute(sql`UPDATE progressive_cfd_units SET state='gap' WHERE id=${mixed}::uuid`);
+    await tx.execute(sql`DELETE FROM progressive_cfd_attempts WHERE sim_job_id=${orphan}::uuid`);
+    await tx.execute(sql`UPDATE result_attempts SET status='done' WHERE id=${orphan}::uuid`);
+    await tx.execute(sql`INSERT INTO result_attempts(id,result_id,sim_job_id,status,valid_for_polar,"createdAt",regime)
+      SELECT md5('old-'||i)::uuid,md5('old-'||i)::uuid,${mixed}::uuid,'done',i<=2,timestamptz '2000-01-01','urans'
+      FROM generate_series(1,6) i`);
+    await tx.execute(sql`INSERT INTO results(id,"updatedAt")
+      SELECT id,timestamptz '2000-01-01' FROM result_attempts WHERE sim_job_id IN (${orphan}::uuid,${mixed}::uuid)`);
+    await tx.execute(sql`INSERT INTO result_classifications
+      SELECT id,CASE WHEN valid_for_polar THEN 'accepted' ELSE 'rejected' END,timestamptz '2000-01-01'
+      FROM result_attempts WHERE sim_job_id=${mixed}::uuid AND status='done'`);
+    await tx.execute(sql`INSERT INTO progressive_remote_report_sources
+      SELECT sim_job_id,1,repeat(md5(id::text),2),row_number() OVER (), 'closed-case'
+      FROM result_attempts WHERE sim_job_id=${mixed}::uuid AND status='done'`);
+    await tx.execute(sql`INSERT INTO progressive_remote_evidence_receipts
+      SELECT sim_job_id,false,repeat(md5(id::text),2),id,timestamptz '2000-01-01'
+      FROM result_attempts WHERE sim_job_id=${mixed}::uuid AND status='done'`);
+    await tx.execute(sql`INSERT INTO solver_evidence_archives
+      SELECT id,'current',timestamptz '2000-01-01',NULL
+      FROM result_attempts WHERE sim_job_id=${mixed}::uuid AND status='done'`);
+    await tx.execute(sql`UPDATE results SET airfoil_id=id,simulation_preset_revision_id=id,aoa_deg=-2
+      WHERE id=md5('old-1')::uuid`);
+    await tx.execute(sql`INSERT INTO sync_sweep_promises(id,status,"expiresAt")
+      VALUES(md5('foreign')::uuid,'active',statement_timestamp()+interval '1 hour')`);
+    const first = await tx.execute(progressiveSettlementJobsSql(undefined, { automatic: true }));
+    const pins = ([mixed,orphan] as const).map(id => {
+      const row = first.find(job => job.sim_job_id===id)!;
+      expect(row).toMatchObject({ historical_only: false, review_key: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      return { id, startedAt: String(row.review_started_at), key: String(row.review_key),
+        reason: id===mixed ? "accepted_point_publication" as const : "campaign_lock" as const };
+    });
+    const read = async (reviews=pins, ids?:string[], connection=tx) => (await connection.execute(progressiveSettlementJobsSql(ids,
+      { automatic: true, cancelledReviews: reviews }))).filter(row => [mixed,orphan].includes(String(row.sim_job_id)));
+    await tx.execute(sql`UPDATE sim_jobs SET "polledAt"=${pins[0].startedAt}::timestamptz
+      WHERE id IN (${mixed}::uuid,${orphan}::uuid)`);
+    expect(await read()).toEqual([]);
+    expect(await read([])).toHaveLength(2);
+    expect(await read(pins, [mixed,orphan])).toHaveLength(2);
+    for (const [id, event] of [
+      [orphan,sql`UPDATE sim_jobs SET campaign_id=md5('r38-active')::uuid WHERE id=${orphan}::uuid`],
+      [orphan,sql`INSERT INTO result_classifications VALUES(${orphan}::uuid,'accepted',clock_timestamp())`],
+      [mixed,sql`UPDATE result_classifications SET state='rejected' WHERE result_attempt_id=md5('old-1')::uuid`],
+      [mixed,sql`UPDATE results SET current_result_attempt_id=id WHERE id=md5('old-1')::uuid`],
+      [mixed,sql`INSERT INTO progressive_cfd_evidence VALUES(md5('old-1')::uuid)`],
+      [mixed,sql`INSERT INTO sync_sweep_promise_points
+        SELECT md5('foreign')::uuid,airfoil_id,simulation_preset_revision_id,aoa_deg,'active' FROM results WHERE id=md5('old-1')::uuid`],
+      [mixed,sql`UPDATE sim_campaigns SET current_plan_revision_id=md5('new-plan')::uuid WHERE id=md5('r38-inactive')::uuid`],
+      [mixed,sql`UPDATE progressive_cfd_units SET state='pending' WHERE id=${mixed}::uuid`],
+      [mixed,sql`UPDATE progressive_cfd_attempts SET outcome='running' WHERE sim_job_id=${mixed}::uuid`],
+      [mixed,sql`UPDATE progressive_remote_evidence_receipts SET received_at=clock_timestamp()
+        WHERE sim_job_id=${mixed}::uuid`],
+      [mixed,sql`INSERT INTO solver_evidence_artifacts VALUES(md5('old-1')::uuid,clock_timestamp())`],
+    ] as const) {
+      await tx.transaction(async nested => {
+        await nested.execute(event);
+        expect(await read(pins, undefined, nested)).toMatchObject([{ sim_job_id:id, historical_only:false }]);
+        throw restore;
+      }).catch(error => { if (error!==restore) throw error; });
+    }
+    // An active promise leaves the closed reserve. With 150 higher-priority
+    // jobs ahead it must follow ordinary ordering, then appear immediately
+    // when the ordinary lane has room, even with its former wait still pinned.
+    await tx.transaction(async nested => {
+      await nested.execute(sql`UPDATE sync_sweep_promises SET status='active' WHERE id=${mixed}::uuid`);
+      const active = async (reviews = pins) =>
+        (await read(reviews, undefined, nested)).filter(job => job.sim_job_id === mixed).map(job => job.historical_only);
+      expect(await active()).toEqual(await active([]));
+      await nested.execute(sql`UPDATE sim_jobs SET status='running' WHERE id IN
+        (SELECT id FROM automatic_jobs WHERE kind='urgent' AND ordinal>100)`);
+      expect(await active([])).toEqual([false]);
+      expect(await active()).toEqual([false]);
+      throw restore;
+    }).catch(error => { if (error!==restore) throw error; });
+    const [old] = await tx.execute(sql`UPDATE sim_jobs SET "polledAt"=statement_timestamp()-interval '5 minutes'
+      WHERE id IN (${mixed}::uuid,${orphan}::uuid) RETURNING "polledAt"::text AS started`);
+    expect(await read(pins.map(pin=>({...pin,startedAt:String(old.started)})))).toHaveLength(2);
+    throw restore;
+  }).catch(error => { if (error!==restore) throw error; });
+}
+
 it.each([false, true])("paces only unchanged historical settlement at six hours, rotates all 48 jobs and preserves live overlap (pressure=%s)", async (pressured) => {
   // Parse/plan against the migrated production types before shadowing any
   // tables. The narrow projections below must not hide a SQL contract error.
@@ -1197,7 +1293,7 @@ it.each([false, true])("paces only unchanged historical settlement at six hours,
     // Project the real scalar keys/timestamps; the signed-envelope verifier is
     // deliberately left real and rejects these selection-only fixture rows.
     await transaction.execute(sql.raw(`
-      CREATE TABLE sim_campaigns(id uuid PRIMARY KEY,status text);
+      CREATE TABLE sim_campaigns(id uuid PRIMARY KEY,status text,current_plan_revision_id uuid);
       CREATE TABLE sim_jobs(id uuid PRIMARY KEY,campaign_id uuid,engine_job_id text,status text,engine_state text,
         "ingestedAt" timestamptz,"finishedAt" timestamptz,"updatedAt" timestamptz,"polledAt" timestamptz,
         ingest_lease_token text,ingest_lease_expires_at timestamptz,request_payload jsonb);
@@ -1228,7 +1324,11 @@ it.each([false, true])("paces only unchanged historical settlement at six hours,
         PRIMARY KEY(generation_id,target_id));
       CREATE TABLE result_attempts(id uuid PRIMARY KEY,result_id uuid,sim_job_id uuid,status text,valid_for_polar boolean,"createdAt" timestamptz);
       CREATE INDEX ON result_attempts(sim_job_id);
-      CREATE TABLE results(id uuid PRIMARY KEY,current_result_attempt_id uuid,"updatedAt" timestamptz);
+      CREATE TABLE results(id uuid PRIMARY KEY,current_result_attempt_id uuid,"updatedAt" timestamptz,
+        airfoil_id uuid,simulation_preset_revision_id uuid,aoa_deg double precision);
+      CREATE TABLE progressive_cfd_evidence(result_attempt_id uuid PRIMARY KEY);
+      CREATE TABLE sync_sweep_promise_points(promise_id uuid,airfoil_id uuid,simulation_preset_revision_id uuid,
+        aoa_deg double precision,status text);
       CREATE TABLE result_classifications(result_attempt_id uuid PRIMARY KEY,state text,"updatedAt" timestamptz);
       CREATE TABLE result_review_verdicts(id uuid,result_id uuid,verdict text,"revokedAt" timestamptz,"createdAt" timestamptz);
       CREATE TABLE solver_evidence_archives(result_attempt_id uuid,state text,"createdAt" timestamptz,"supersededAt" timestamptz);
@@ -1239,7 +1339,7 @@ it.each([false, true])("paces only unchanged historical settlement at six hours,
       CREATE TABLE progressive_historical_raw_archives
         (LIKE public.progressive_historical_raw_archives INCLUDING ALL);
       CREATE TABLE registered_remote_solvers(id uuid PRIMARY KEY,instance_id text,revoked_at timestamptz);
-      ALTER TABLE sync_sweep_promises ADD source_instance_id text,ADD request_payload jsonb;
+      ALTER TABLE sync_sweep_promises ADD source_instance_id text,ADD request_payload jsonb,ADD "expiresAt" timestamptz;
       ALTER TABLE progressive_remote_reports ADD content_signature text DEFAULT repeat('d',64),ADD report jsonb;
       ALTER TABLE progressive_remote_report_inventories ADD report_content_signature text DEFAULT repeat('d',64);
       ALTER TABLE progressive_remote_progress_receipts ADD content_signature text DEFAULT repeat('d',64);
@@ -1370,6 +1470,7 @@ it.each([false, true])("paces only unchanged historical settlement at six hours,
     expect(first.terminalJobs.slice(4,6).map((row) => String(row.sim_job_id)).sort()).toEqual(closedIds);
     expect(first.terminalJobs.slice(6,8).map((row) => row.sim_job_id)).toEqual(historyIds.slice(0,2));
     expect(new Set(first.terminalJobs.map((row) => row.sim_job_id)).size).toBe(128);
+    await cancelledHistorySnapshots(transaction as unknown as DB, closedIds);
     const closedOverlap = new Error("Restore retained-ready publication overlap");
     await expect(transaction.transaction(async (nested) => {
       await nested.execute(sql`UPDATE result_attempts SET status='done',valid_for_polar=true

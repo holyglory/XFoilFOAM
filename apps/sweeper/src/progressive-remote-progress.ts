@@ -26,6 +26,8 @@ import {
   progressiveReportJobsSql,
   progressiveReportPressureSql,
   progressiveSettlementJobsSql,
+  CANCELLED_REVIEW_MS,
+  type CancelledReview,
 } from "./progressive-progress-selection";
 
 const MAX_PROGRESSIVE_REPORTS_PER_EXECUTION = 16;
@@ -809,11 +811,25 @@ async function settleProgressiveRemoteJobWithLiveReportLane(
   }
 }
 
+// A timestamp alone also rotates on errors and explicit operator reviews.
+// Only remember the exact automatic snapshot that actually made no progress.
+// A restart, eviction or failed check simply makes the next read immediate.
+const cancelledReviews = new WeakMap<DB, Map<string, CancelledReview & { until: number }>>();
+
+function rememberCancelledReview(db: DB, review: CancelledReview) {
+  let recent = cancelledReviews.get(db);
+  if (!recent) cancelledReviews.set(db, recent = new Map());
+  recent.delete(review.id);
+  recent.set(review.id, { ...review, until: performance.now() + CANCELLED_REVIEW_MS });
+  if (recent.size > 128) recent.delete(recent.keys().next().value!);
+}
+
 type ProgressiveProgressJob = {
   sim_job_id: string;
   campaign_id: string;
   historical_only?: boolean;
   review_started_at?: string;
+  review_key?: string | null;
 };
 
 type ProgressiveProgressReceipt = {
@@ -848,6 +864,8 @@ async function reconcileProgressiveRemoteCampaign(
     const executionId = String(job.sim_job_id);
     if (progressiveReportFlights.has(executionId) || isolatedLiveReportReservations.has(executionId)) continue;
     progressiveReportFlights.add(executionId);
+    cancelledReviews.get(db)?.delete(executionId);
+    let review: CancelledReview | undefined;
     try {
       // One span for the job's bounded drain, including preparation and exact
       // fallback. Reports and individual angles do not start their own spans.
@@ -878,6 +896,22 @@ async function reconcileProgressiveRemoteCampaign(
             !terminal.counts.complete && !terminal.counts.retry && !terminal.counts.gaps && !terminal.counts.cancelled)
             receipt.historicalSettled = (receipt.historicalSettled ?? 0) + 1;
         } else receipt.waiting += 1;
+        if (automatic && job.review_key && job.review_started_at && !signal?.aborted &&
+            !batch.applied && !batch.indexed && !batch.stopped) {
+          const pin = { id: executionId, key: job.review_key, startedAt: job.review_started_at };
+          if (terminal.kind === "settled") {
+            if ("evidencePending" in terminal && terminal.evidencePending && !terminal.counts.complete &&
+                !terminal.counts.retry && !terminal.counts.gaps && !terminal.counts.cancelled)
+              review = { ...pin, reason: "incomplete" };
+          } else if (terminal.reason === "campaign_lock" && job.campaign_id == null) {
+            review = { ...pin, reason: "campaign_lock" };
+          } else if (terminal.reason === "accepted_point_publication" &&
+              "cancelledPublicationBlocked" in terminal && terminal.cancelledPublicationBlocked) {
+            review = { ...pin, reason: "accepted_point_publication" };
+          } else if (["final_report", "source_inventory", "raw_evidence", "archives"].includes(terminal.reason)) {
+            review = { ...pin, reason: "incomplete" };
+          }
+        }
       }
     } catch (error) {
       receipt.errors.push({
@@ -894,6 +928,7 @@ async function reconcileProgressiveRemoteCampaign(
         await db.execute(sql`UPDATE sim_jobs SET "polledAt" = ${job.review_started_at
           ? sql`${job.review_started_at}::timestamptz`
           : sql`clock_timestamp()`} WHERE id = ${executionId}::uuid`);
+        if (review) rememberCancelledReview(db, review);
       } catch (error) {
         receipt.errors.push({ executionId, reason: error instanceof Error ? error.message : String(error) });
       }
@@ -917,7 +952,12 @@ export async function selectProgressiveRemoteProgressJobs(
       const [settings] = await transaction.execute(sql`SHOW jit`);
       await transaction.execute(sql`SET LOCAL jit = off`);
       const selected = await transaction.execute(
-        progressiveSettlementJobsSql(jobIds, options),
+        progressiveSettlementJobsSql(jobIds, {
+          ...options,
+          cancelledReviews: options.automatic && !jobIds
+            ? [...(cancelledReviews.get(db)?.values() ?? [])].filter(review => review.until > performance.now())
+            : undefined,
+        }),
       );
       await transaction.execute(
         sql`SELECT set_config('jit', ${String(settings.jit)}, true)`,
