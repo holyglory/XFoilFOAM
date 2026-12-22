@@ -56,6 +56,26 @@ flock -n 9 || {
   exit 9
 }
 
+# Verify the R100g predecessor under the lock before the application
+# pointer changes. Never accept its observed tree from the invoking shell.
+unset HZ_CONTROL_ORIGIN_TREE
+if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" || -n "${HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256:-}" ||
+      -n "${HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256:-}" ]]; then
+  if [[ "${HZ_CONTROL_TRANSFER_FROM:-}" != da79019a412dee0d94ad2c54fc980c1e02f0b7cd ||
+        ! "${HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256:-}" =~ ^[0-9a-f]{64}$ ||
+        "${HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256:-}" != "$source_tree_sha256" ||
+        "${HZ_CONTROL_TRANSFER_CUTOVER:-}" != "$source_revision" ||
+        "$EXPECTED_SOURCE_REVISION" != "$source_revision" ||
+        "$source_revision" == "${HZ_CONTROL_TRANSFER_FROM:-}" || ! -L "$APP_DIR" ]]; then
+    echo "Expected the reviewed R100g predecessor and exact HZ destination." >&2
+    exit 12
+  fi
+  prior_fields="$(python3 "$manifest_tool" --verify --root "$APP_DIR" --manifest "$APP_DIR/.deployment-source.json")"
+  IFS=$'\t' read -r prior_revision HZ_CONTROL_ORIGIN_TREE _ <<<"$prior_fields"
+  [[ "$prior_revision" == "$HZ_CONTROL_TRANSFER_FROM" ]] || exit 12
+  export HZ_CONTROL_ORIGIN_TREE
+fi
+
 validate_regular_private_env() {
   local path="$1"
   if [[ ! -f "$path" || -L "$path" ]]; then

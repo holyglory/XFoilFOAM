@@ -22,6 +22,7 @@ DEPLOY_SWEEPER_RESTORED=0
 DEPLOY_MIGRATION_COMPLETED=0
 DEPLOY_MEDIA_WAS_RUNNING=0
 HZ_HANDOFF_ARMED=0
+HZ_REPLACEMENT_ATTEMPTED=0
 HZ_HANDOFF_FILE="$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json"
 
 cd "$APP_DIR"
@@ -208,6 +209,10 @@ restore_sweeper_state() {
   local initial_state="$1"
   if [[ "$initial_state" == "running" ]]; then
     echo "Restoring the previously running sweeper..."
+    if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" ]]; then
+      HZ_REPLACEMENT_ATTEMPTED=1
+      hz_transfer replacement || return 12
+    fi
     compose up -d --no-deps sweeper
   else
     echo "Preserving the intentionally stopped sweeper..."
@@ -224,13 +229,23 @@ restore_sweeper_on_error() {
     echo "Deployment failed after writer quiescence; restoring sweeper state..." >&2
     if (( !DEPLOY_MIGRATION_COMPLETED )); then
       if [[ "$DEPLOY_SWEEPER_INITIAL_STATE" == "running" ]]; then
+        # A failed client can have committed migrations. Never start the
+        # predecessor against an uncertain schema or a different container.
+        if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" ]]; then
+          hz_transfer rollback || exit 12
+        fi
         compose start sweeper || exit_code=1
       fi
       if ((DEPLOY_MEDIA_WAS_RUNNING)); then
         compose start media-repair || exit_code=1
       fi
+    elif ((HZ_REPLACEMENT_ATTEMPTED)); then
+      # A failed proof or lost response from Compose is a hold. Never
+      # reissue the replacement from the EXIT trap or unpause it here.
+      exit 12
     elif ! restore_sweeper_state "$DEPLOY_SWEEPER_INITIAL_STATE"; then
       echo "Could not restore the sweeper's pre-deploy state." >&2
+      if ((HZ_REPLACEMENT_ATTEMPTED)); then exit 12; fi
       exit_code=1
     fi
   fi
@@ -363,6 +378,8 @@ main() {
   validate_certified_evidence_contract || exit $?
 
   if [[ -n "${HZ_CONTROL_TRANSFER_CUTOVER:-}" || -n "${HZ_CONTROL_SWEEPER_ID:-}" ||
+        -n "${HZ_CONTROL_TRANSFER_FROM:-}" || -n "${HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256:-}" ||
+        -n "${HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256:-}" ||
         -n "${HZ_CONTROL_TRANSFER_RECONCILE:-}" || "${1:-}" == --*hz-transfer* ]]; then
     check_hz_request || exit $?
     if [[ "${1:-}" == --reconcile-hz-transfer && "$#" == 1 && "${HZ_CONTROL_TRANSFER_RECONCILE:-}" =~ ^[a-f0-9]{64}$ ]]; then
@@ -370,6 +387,10 @@ main() {
       return
     fi
     [[ -z "${HZ_CONTROL_TRANSFER_RECONCILE:-}" ]] || exit 12
+    if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" && "$DEPLOY_LOCK_HELD" != 1 ]]; then
+      echo "R100g transfer requires guarded source promotion." >&2
+      exit 12
+    fi
     hz_transfer preflight
     ensure_postgres_shared_memory
     if [[ "${1:-}" == --preflight-hz-transfer && "$#" == 1 ]]; then return; fi
@@ -420,7 +441,11 @@ main() {
   compose config >/dev/null
 
   echo "Building control-plane images..."
-  compose build node-api web sweeper media-repair
+  local -a release_args=()
+  if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" ]]; then
+    release_args=(--build-arg "HZ_CONTROL_RELEASE=$DEPLOY_SOURCE_REVISION:$DEPLOY_SOURCE_TREE_SHA256")
+  fi
+  compose build "${release_args[@]}" node-api web sweeper media-repair
   if [[ -n "${HZ_CONTROL_TRANSFER_CUTOVER:-}" ]]; then
     [[ "$DEPLOY_SWEEPER_INITIAL_STATE" == running ]] || exit 12
     HZ_HANDOFF_ARMED=1
@@ -458,7 +483,11 @@ main() {
   compose up --no-deps storage-init
 
   echo "Applying database migrations before replacing the serving API..."
-  compose run --rm --no-deps node-api node --import tsx packages/db/src/migrate.ts
+  local -a migration_args=()
+  if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" ]]; then
+    migration_args=(--name "hz-solver2-migrate-$DEPLOY_SOURCE_REVISION")
+  fi
+  compose run --rm --no-deps "${migration_args[@]}" node-api node --import tsx packages/db/src/migrate.ts
   DEPLOY_MIGRATION_COMPLETED=1
 
   echo "Restarting node-api only..."

@@ -4104,7 +4104,10 @@ case "$*" in
       [[ "$FAKE_HZ_FAULT" != lost-ack ]] || exit 32
     else
       sql=$(printf '%s\n%s\n' "$line" "$first"; cat)
-      if [[ "$FAKE_HZ_FAULT" == restore-failed && "$sql" == *"SET remote_solver_transfer_paused=false"* ]]; then exit 33; fi
+      # Use only the per-test search path, even when the real migrator's
+      # journal exists elsewhere in this disposable database.
+      sql=${sql//drizzle.__drizzle_migrations/__drizzle_migrations}
+      if [[ "$FAKE_HZ_FAULT" == *restore-failed && "$sql" == *"SET remote_solver_transfer_paused=false"* ]]; then exit 33; fi
       db -c "$sql"
       if [[ "$FAKE_HZ_FAULT" == drain && "$sql" == *"brokered_reclaims"* && ! -f "$CALL_LOG.drained" ]]; then
         db -c "UPDATE sync_remote_result_deliveries SET state='delivered';
@@ -4118,8 +4121,66 @@ case "$*" in
     fi
     exit 0 ;;
   "inspect --format {{.HostConfig.ShmSize}} hz-solver2-postgres-1") echo 1073741824; exit 0 ;;
+  "inspect --format {{.Config.Image}} "*)
+    [[ "$4" == "$HZ_CONTROL_SWEEPER_ID" ]]
+    echo hz-solver2-sweeper; exit 0 ;;
+  "image inspect --format {{.Id}} hz-solver2-sweeper")
+    [[ -s "$CALL_LOG.label" ]]
+    if [[ "$FAKE_HZ_FAULT" == retagged && -f "$CALL_LOG.stopped" ]]; then
+      echo "sha256:$HZ_CONTROL_SWEEPER_ID"
+    else
+      echo "sha256:$FAKE_NEW_ID"
+    fi
+    exit 0 ;;
+  "inspect --format {{.Image}} "*)
+    if [[ "$4" == "$HZ_CONTROL_SWEEPER_ID" && "$FAKE_HZ_FAULT" != wrong-image ]]; then
+      echo sha256:968687f099611aa3176ade383ee92a318d0ac3be6887bd9708730d720f4a49ef
+    else
+      echo "sha256:$FAKE_NEW_ID"
+    fi
+    exit 0 ;;
+  'image inspect --format {{index .Config.Labels "io.xfoilfoam.hz-control.release"}} '*)
+    [[ "$5" == "sha256:$FAKE_NEW_ID" || "$FAKE_HZ_FAULT" == retagged ]]
+    if [[ "$FAKE_HZ_FAULT" == wrong-build || ( "$FAKE_HZ_FAULT" == wrong-release && -f "$CALL_LOG.new" ) ]]; then
+      echo "other"
+    else
+      cat "$CALL_LOG.label"
+    fi
+    exit 0 ;;
+  *" build --build-arg HZ_CONTROL_RELEASE="*" node-api web sweeper media-repair")
+    for arg in "$@"; do
+      if [[ "$arg" == HZ_CONTROL_RELEASE=* ]]; then printf '%s\n' "${arg#*=}" >"$CALL_LOG.label"; fi
+    done
+    : >"$CALL_LOG.built" ;;
+  *" run --rm --no-deps --name hz-solver2-migrate-$EXPECTED_SOURCE_REVISION node-api node --import tsx packages/db/src/migrate.ts")
+    printf '%s\n' "$*" >>"$CALL_LOG"
+    if [[ "$FAKE_MIGRATION_FAIL" == 0 || "$FAKE_HZ_FAULT" == committed-lost-ack ]]; then
+      db -c "INSERT INTO __drizzle_migrations VALUES $FAKE_HZ_MIGRATIONS"
+    fi
+    [[ "$FAKE_MIGRATION_FAIL" == 0 ]] || exit 43
+    exit 0 ;;
+  "ps -aq --filter name=^/hz-solver2-migrate-$EXPECTED_SOURCE_REVISION$")
+    if [[ "$FAKE_HZ_FAULT" == migrator-live ]]; then echo "migration"; fi
+    exit 0 ;;
+  *" ps --all -q sweeper")
+    [[ -s "$intent" && -f "$CALL_LOG.stopped" ]]
+    if [[ "$FAKE_HZ_FAULT" == stopped-drift ]]; then echo "$FAKE_NEW_ID"; else echo "$HZ_CONTROL_SWEEPER_ID"; fi
+    exit 0 ;;
   "exec "*" node -e "*)
     [[ "$FAKE_HZ_FAULT" != bad-proof ]] || exit 89
+    if [[ -n "${FAKE_HZ_SOURCE:-}" ]]; then
+      # Execute the real Node fingerprint probe against the image's source.
+      root="$APP_DIR"
+      if [[ "$2" == "$HZ_CONTROL_SWEEPER_ID" ]]; then
+        root="$FAKE_HZ_SOURCE"
+        if [[ "$FAKE_HZ_FAULT" == source-drift ]]; then root="$STAGING_DIR"; fi
+      elif [[ "$FAKE_HZ_FAULT" == target-drift ]]; then
+        root="$FAKE_HZ_SOURCE"
+      fi
+      cd "$root"
+      export AIRFOILFOAM_BUILD_ID="$FAKE_HZ_BUILD"
+      exec node -e "${5//\/app\//.\/}" "${@:6}"
+    fi
     # Independent eight-file fingerprints of R99 and R100e. Both containers
     # must keep the original engine build, including on migration rollback.
     original=3afbe6017e6410120dddeddf01f6e65cb4cb85bb25d652ca7321502d511e96d5
@@ -4151,7 +4212,11 @@ case "$*" in
       db -c "INSERT INTO progressive_worker_archive_deliveries VALUES (now()+interval '30 minutes')"
     fi ;;
   *" start sweeper") rm -f "$CALL_LOG.stopped" ;;
-  *" up -d --no-deps sweeper") rm -f "$CALL_LOG.stopped"; : >"$CALL_LOG.new" ;;
+  *" up -d --no-deps sweeper")
+    rm -f "$CALL_LOG.stopped"; : >"$CALL_LOG.new"
+    if [[ "$FAKE_HZ_FAULT" == startup-lost-ack ]]; then
+      printf '%s\n' "$*" >>"$CALL_LOG"; exit 46
+    fi ;;
 esac
 exec "$(dirname "$0")/base-docker" "$@"
 """)
@@ -4268,3 +4333,179 @@ def test_control_plane_deploy_hz_transfer_handoff(hz_control_handoff, fault):
         assert Path(env["CALL_LOG"]).read_text().count(" build ") == 1
     assert not marker.exists() and query(snapshot) == before
     assert Path(env["ENV_FILE"]).read_bytes() == settings
+
+
+_R100G = "da79019a412dee0d94ad2c54fc980c1e02f0b7cd"
+
+
+@pytest.fixture(scope="module")
+def hz_r100g_release(tmp_path_factory):
+    """Recreate the actual predecessor once, outside the mutable staging area."""
+    folder = tmp_path_factory.mktemp("hz-r100g")
+    root = folder / "release"
+    root.mkdir()
+    archive = folder / "source.tar"
+    subprocess.run(["git", "archive", "-o", archive, _R100G], check=True, cwd=ROOT,
+                   env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"})
+    subprocess.run(["tar", "-xf", archive, "-C", root], check=True)
+    subprocess.run([sys.executable, ROOT / "scripts/deploy/deployment-source-manifest.py", "--create",
+                    "--root", root, "--manifest", root / ".deployment-source.json", "--revision", _R100G],
+                   check=True, capture_output=True)
+    return root
+
+
+@pytest.fixture
+def hz_r100g_handoff(hz_control_handoff, hz_r100g_release, request):
+    import hashlib
+
+    env, query = hz_control_handoff
+    app, stage, settings = (Path(env[k]) for k in ("APP_DIR", "STAGING_DIR", "ENV_FILE"))
+    app.rename(app.with_name("unused-initial-app"))
+    app.symlink_to(hz_r100g_release, target_is_directory=True)
+    build = "hz-fast-pilots-227d643ac93d-20261221"
+    settings.write_text(settings.read_text().replace("old-build", build))
+    for folder in ("apps/sweeper/src", "packages/db/migrations"):
+        shutil.copytree(ROOT / folder, stage / folder)
+    if getattr(request, "param", None) == "changed-admission":
+        # Also prove a separately reviewed release can change admission bytes.
+        with (stage / "apps/sweeper/src/remote-solver.ts").open("a") as source:
+            source.write("\n// Reviewed candidate only in the isolated deployment fixture.\n")
+    writer = hashlib.sha256()
+    for stem in ("archive-reclaim-service", "index", "progressive-archive-reclaim",
+                 "progressive-archive-service", "progressive-delivery-selection",
+                 "progressive-publication-selection", "progressive-worker-archive-delivery", "remote-solver",
+                 "retention-service", "worker-retirement", "worker-retirement-original-media", "original-media-custody-client"):
+        relative = f"apps/sweeper/src/{stem}.ts"
+        writer.update(relative.encode() + b"\0" + (stage / relative).read_bytes() + b"\0")
+    journal = stage / "packages/db/migrations"
+    entries = json.loads((journal / "meta/_journal.json").read_bytes())["entries"][277:]
+    rows = []
+    for entry in entries:
+        digest = hashlib.sha256((journal / (entry["tag"] + ".sql")).read_bytes()).hexdigest()
+        rows.append(f"({entry['when']},'{digest}')")
+    query("CREATE TABLE __drizzle_migrations (created_at bigint,hash text);"
+          f"INSERT INTO __drizzle_migrations VALUES {rows[0]}")
+    manifest = stage / ".deployment-source.json"
+    subprocess.run([sys.executable, stage / "scripts/deploy/deployment-source-manifest.py", "--create",
+                    "--root", stage, "--manifest", manifest, "--revision", env["EXPECTED_SOURCE_REVISION"]],
+                   check=True, capture_output=True)
+    env.update(HZ_CONTROL_TRANSFER_FROM=_R100G,
+               HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256=writer.hexdigest(),
+               HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256=json.loads(manifest.read_bytes())["sourceTreeSha256"],
+               FAKE_HZ_SOURCE=str(hz_r100g_release), FAKE_HZ_BUILD=build, FAKE_HZ_MIGRATIONS=",".join(rows[1:]))
+    return env, query
+
+
+@pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="requires governed PostgreSQL")
+def test_control_plane_deploy_hz_r100g_rejects_unbound_before_switch(hz_r100g_handoff):
+    env, query = hz_r100g_handoff
+    promote = Path(env["STAGING_DIR"]) / "scripts/deploy/promote-and-redeploy.sh"
+    app = Path(env["APP_DIR"])
+    snapshot = "SELECT row_to_json(s),xmin FROM sync_api_settings s"
+    before = query(snapshot)
+    for overrides in (
+        {"HZ_CONTROL_TRANSFER_FROM": "1"*40},
+        {"HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256": ""},
+        {"HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256": "0"*64},
+        {"HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256": ""},
+        {"HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256": "fbd7a0c5c10cb7e754fc901808c65e9f5d787f9037dbf10a4016a68d02add966"},
+        {"HZ_CONTROL_TRANSFER_CUTOVER": "0"*40},
+        {"FAKE_HZ_FAULT": "wrong-image"},
+        {"FAKE_HZ_FAULT": "source-drift"},
+        {"HZ_CONTROL_TRANSFER_FROM": "", "HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256": "",
+         "HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256": ""},
+    ):
+        result = subprocess.run([promote], env={**env, **overrides}, capture_output=True, timeout=60)
+        assert result.returncode == 12, (overrides, result.stderr)
+        assert app.resolve() == Path(env["FAKE_HZ_SOURCE"])
+        assert not Path(env["CALL_LOG"]+".built").exists()
+        assert not (Path(env["AIRFOILS_PRO_STATE_DIR"]) / "hz-control-transfer.json").exists()
+        assert query(snapshot) == before
+
+
+@pytest.mark.skipif(not os.environ.get("DATABASE_URL"), reason="requires governed PostgreSQL")
+@pytest.mark.parametrize(("fault", "hz_r100g_handoff"), [
+    (fault, "candidate") for fault in (
+        "wrong-build", "migration", "migrator-live", "stopped-drift", "committed-lost-ack", "retagged",
+        "target-drift", "wrong-release", "startup-lost-ack", "rollback-restore-failed", "restore-failed", "drain",
+    )
+] + [("drain", "changed-admission")], indirect=["hz_r100g_handoff"])
+def test_control_plane_deploy_hz_r100g_successor(hz_r100g_handoff, fault):
+    import hashlib
+
+    env, query = hz_r100g_handoff
+    env["FAKE_HZ_FAULT"] = fault
+    env["FAKE_MIGRATION_FAIL"] = "1" if fault in (
+        "migration", "stopped-drift", "committed-lost-ack", "migrator-live", "rollback-restore-failed",
+    ) else "0"
+    app = Path(env["APP_DIR"])
+    settings = Path(env["ENV_FILE"]).read_bytes()
+    marker = Path(env["AIRFOILS_PRO_STATE_DIR"]) / "hz-control-transfer.json"
+    promote = Path(env["STAGING_DIR"]) / "scripts/deploy/promote-and-redeploy.sh"
+    snapshot = "SELECT row_to_json(s) FROM sync_api_settings s"
+    before = query(snapshot)
+    if fault == "drain":
+        query("INSERT INTO progressive_worker_archive_deliveries VALUES(now()+interval '1 minute')")
+    result = subprocess.run([promote], env=env, text=True, capture_output=True, timeout=60)
+    log = result.stdout + result.stderr
+    assert (result.returncode == 0) == (fault == "drain"), log
+    assert "test-only" not in log and "control-plane-token" not in log
+    assert Path(env["ENV_FILE"]).read_bytes() == settings
+    assert app.resolve() != Path(env["FAKE_HZ_SOURCE"]), log
+    calls = Path(env["CALL_LOG"]).read_text()
+    assert not any(action in calls for action in ("recreate postgres", " api worker", " exec -T worker", " exec -T api "))
+    stamp = env["EXPECTED_SOURCE_REVISION"] + ":" + env["HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256"]
+    assert Path(env["CALL_LOG"]+".label").read_text().strip() == stamp
+    if fault == "wrong-build":
+        assert "HZ image release differs" in log
+        assert " stop sweeper" not in calls and " run --rm --no-deps " not in calls
+        assert not marker.exists() and query(snapshot) == before
+        return
+    assert f" run --rm --no-deps --name hz-solver2-migrate-{env['EXPECTED_SOURCE_REVISION']} node-api" in calls, log
+    assert (" start sweeper" in calls) == (fault in ("migration", "rollback-restore-failed"))
+    if fault == "drain":
+        assert "'progressive_archive_claims': 1" in log and Path(env["CALL_LOG"]+".new").exists()
+    elif fault == "migration":
+        assert query("SELECT count(*) FROM __drizzle_migrations") == "1"
+    else:
+        assert marker.stat().st_mode & 0o777 == 0o600
+        raw = marker.read_bytes()
+        intent = json.loads(raw)
+        assert intent["version"] == 2 and intent["source"] == _R100G
+        assert intent["tree"] == env["HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256"]
+        assert intent["original"] != intent["replacement"] == env["HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256"]
+        assert intent["image"] == "sha256:" + env["FAKE_NEW_ID"]
+        assert query("SELECT remote_solver_transfer_paused FROM sync_api_settings") == "t"
+        blocked = {"stopped-drift": "missing original HZ container", "migrator-live": "HZ migrator still present",
+                   "committed-lost-ack": "HZ writer schema differs", "retagged": "retagged HZ replacement"}
+        if fault in blocked:
+            assert Path(env["CALL_LOG"]+".stopped").exists()
+            assert blocked[fault] in log
+            assert not Path(env["CALL_LOG"]+".new").exists()
+            return
+        recover = [app / "scripts/deploy/vps-redeploy.sh", "--reconcile-hz-transfer"]
+        env["HZ_CONTROL_TRANSFER_RECONCILE"] = hashlib.sha256(raw).hexdigest()
+        # Reconciliation must bind the exact release and the writer role
+        # selected by the real journal, even after a lost response.
+        wrong_writer = "not-replaced"
+        if fault == "rollback-restore-failed":
+            assert query("SELECT count(*) FROM __drizzle_migrations") == "1"
+            assert not Path(env["CALL_LOG"]+".new").exists()
+            wrong_writer = "source-drift"
+        if fault == "startup-lost-ack":
+            assert calls.count(" up -d --no-deps sweeper") == 1
+            # A matching writer is running despite the client's failure.
+            env["FAKE_HZ_FAULT"] = "target-drift"
+        for overrides in ({"HZ_CONTROL_TRANSFER_FROM": "", "HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256": "",
+                           "HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256": ""},
+                          {"HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256": "0"*64},
+                          {"HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256": "0"*64},
+                          {"FAKE_HZ_FAULT": wrong_writer}, {}):
+            held = subprocess.run(recover, env={**env, **overrides}, capture_output=True, timeout=30)
+            assert held.returncode == 12 and marker.read_bytes() == raw
+            assert query("SELECT remote_solver_transfer_paused FROM sync_api_settings") == "t"
+        env["FAKE_HZ_FAULT"] = "none"
+        restored = subprocess.run(recover, env=env, capture_output=True, timeout=30)
+        assert restored.returncode == 0, restored.stderr
+        assert Path(env["CALL_LOG"]).read_text().count(" build ") == 1
+    assert not marker.exists() and query(snapshot) == before
