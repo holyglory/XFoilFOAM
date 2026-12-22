@@ -1,9 +1,11 @@
+import { CROSSED_WALL_REASON } from "@aerodb/core/polar-fit";
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { DB } from "./client";
 
 export const STALE_RANS_FIELDS = "rans-stale-terminal-fields" as const;
 
 export type SteadySchemeStatus =
+  | "crossed_wall"
   | "stale_fields"
   | "matched"
   | "declared_fallback"
@@ -16,6 +18,8 @@ export function steadySchemeExclusion(status: SteadySchemeStatus): string | unde
     case "matched":
     case "not_applicable":
       return undefined;
+    case "crossed_wall":
+      return CROSSED_WALL_REASON;
     case "stale_fields":
       return STALE_RANS_FIELDS;
     case "declared_fallback":
@@ -49,6 +53,10 @@ function effectiveSchemeSql(resultAttemptId: string | SQLWrapper, honorDisclosur
   const solver = sql`scheme_job.solver`;
   return sql<SteadySchemeStatus>`COALESCE((
     SELECT CASE
+      -- The forensic dictionary reader proves its own reason even when
+      -- the same attempt has an independent permanent publication hold.
+      ${honorDisclosure ? sql`WHEN EXISTS (SELECT FROM result_wall_withdrawals wall
+        WHERE wall.result_attempt_id=scheme_raw.id) THEN 'crossed_wall'` : sql``}
       WHEN scheme_raw.regime IS DISTINCT FROM 'rans' OR scheme_raw.unsteady
         OR scheme_raw.evidence_payload->>'fidelity' IN ('urans_precalc','urans_full')
         THEN 'not_applicable'
@@ -194,7 +202,7 @@ export function requestedOrderModelSql(alias = "model"): SQL<boolean> {
             AND observation->'coefficients'='null'::jsonb AND observation->'standard_error'='null'::jsonb
             AND observation->>'exclusion_reason' IN ('rans-declared-first-order-fallback',
               'rans-momentum-scheme-mismatch','rans-unverified-momentum-scheme','ambiguous-rans-force-generation',
-              ${STALE_RANS_FIELDS}))
+              ${STALE_RANS_FIELDS},${CROSSED_WALL_REASON}))
           FROM jsonb_array_elements(${model}.request->'observations') observation
           WHERE observation->>'attempt_id'=scheme_input.result_attempt_id::text) IS NOT TRUE
         OR EXISTS (SELECT FROM jsonb_array_elements(${model}.request->'histories') history

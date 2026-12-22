@@ -84,6 +84,9 @@ export function hasIncompleteUransIntegrationWarning(
   );
 }
 
+/** Physical wall defects apply to either fidelity, including an archived interpretation. */
+export const CROSSED_WALL_REASON = "crossed-airfoil-wall-v1" as const;
+
 /** Stable rejection reason for a steady-RANS point whose newest force-output
  * segment contains competing classic and numbered generations. */
 export const AMBIGUOUS_RANS_FORCE_GENERATION_REASON =
@@ -561,7 +564,9 @@ export function baseRejectionReasons(p: PolarEvidencePoint): string[] {
   const reasons: string[] = [];
   if (p.sourceGeometryCompatible === false)
     reasons.push("unverified-source-geometry");
-  if (isSteadyRansEvidence(p)) {
+  if (p.steadySchemeExclusion === CROSSED_WALL_REASON)
+    reasons.push(CROSSED_WALL_REASON);
+  else if (isSteadyRansEvidence(p)) {
     if (p.steadySchemeExclusion) reasons.push(p.steadySchemeExclusion);
     else if (p.firstOrderFallback) reasons.push("rans-declared-first-order-fallback");
   }
