@@ -9,8 +9,9 @@ const HELP = `HUB only. Review a bounded steady simpleFoam FAST retry using bloc
 node --import tsx src/fast-wake-policy-cli.ts preview|activate|disable
   --campaign-id UUID --epoch-id UUID --generation-id UUID --plan-revision-id UUID
   --solver-id UUID --expires-at YYYY-MM-DDTHH:mm:ss.sssZ --unit-id UUID [--unit-id UUID ...]
-  [--history two-paid-hard-v1] [--review-sha256 SHA256]
-Supply 1–8 distinct failed units in review order. Both mutations require the preview digest.
+  [--history two-paid-hard-v1 | --history two-paid-hard-v2 --predecessor-window-id UUID --scope-signature SHA256]
+  [--review-sha256 SHA256]
+Supply 1–8 distinct failed units in review order, or up to 16 for a verified V2 successor. Both mutations require the preview digest.
 This command never resumes a campaign or starts a job.`;
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -37,7 +38,7 @@ export function parseFastWakePolicyCli([action, ...args]: string[]): Command {
     options: {
       "campaign-id": option, "epoch-id": option, "generation-id": option,
       "plan-revision-id": option, "solver-id": option, "expires-at": option,
-      history: option, "unit-id": option, "review-sha256": option,
+      history: option, "predecessor-window-id": option, "scope-signature": option, "unit-id": option, "review-sha256": option,
     },
   });
   function one(entries?: string[]) {
@@ -51,14 +52,19 @@ export function parseFastWakePolicyCli([action, ...args]: string[]): Command {
   const solverId = one(values["solver-id"]);
   const expiresAt = one(values["expires-at"]);
   const unitIds = values["unit-id"] ?? [];
-  if (unitIds.length < 1 || unitIds.length > 8 || new Set(unitIds).size !== unitIds.length ||
+  const history = values.history && one(values.history);
+  const successor = history==="two-paid-hard-v2";
+  if (history!==undefined && history!=="two-paid-hard-v1" && !successor) throw new InvalidCommand();
+  const prior = values["predecessor-window-id"] && one(values["predecessor-window-id"]);
+  const signature = values["scope-signature"] && one(values["scope-signature"]);
+  if (successor ? !prior || !uuid.test(prior) || !signature || !/^[a-f0-9]{64}$/.test(signature)
+      : prior!==undefined || signature!==undefined) throw new InvalidCommand();
+  if (unitIds.length < 1 || unitIds.length > (successor ? 16 : 8) || new Set(unitIds).size !== unitIds.length ||
       ![campaignId, epochId, generationId, planRevisionId, solverId, ...unitIds].every(id => uuid.test(id)) ||
       !Number.isFinite(Date.parse(expiresAt)) || new Date(expiresAt).toISOString() !== expiresAt)
     throw new InvalidCommand();
-  const history = values.history && one(values.history);
-  if (history!==undefined && history!=="two-paid-hard-v1") throw new InvalidCommand();
   const scope: FastWakePolicyScope = { campaignId, epochId, generationId, planRevisionId, solverId, expiresAt,
-    unitIds, ...(history ? {history} : {}) };
+    unitIds, ...(history ? {history} : {}), ...(successor ? {predecessorWindowId:prior,scopeSignature:signature} : {}) };
   if (action === "preview" && !values["review-sha256"]) return { action, scope };
   const reviewSha256 = one(values["review-sha256"]);
   if ((action !== "activate" && action !== "disable") || !/^[a-f0-9]{64}$/.test(reviewSha256))
