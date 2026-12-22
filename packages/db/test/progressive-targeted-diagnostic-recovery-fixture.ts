@@ -3499,4 +3499,5 @@ export async function verifyAutomaticNeverStartedProof(db: DB,envelope: Envelope
 
 // The pilots share only fixture plumbing and the ordinary ingestion journey.
 export const pilotFixture = { rollback,compose,bindNext,exerciseFastPilotReport,verifyDedicatedFastWindow,
-  pilotWorkerObservation,verifyPilotWithdrawal,verifyPilotResume,verifyOrdinaryCompactResume,diagnosticParent,outerOperation };
+  pilotWorkerObservation,verifyPilotWithdrawal,verifyPilotResume,verifyOrdinaryCompactResume,diagnosticParent,outerOperation,
+  pending,shadow,cancelNeverStarted };

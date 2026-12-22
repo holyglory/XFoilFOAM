@@ -293,3 +293,134 @@ or custody remains unresolved. Count only the new certified current archive
 through normal FAST credit. Check the original two attempts and plan remain
 unchanged, exactly one wake claim exists for each spent unit and no
 recovery claim exists. A gap requires independent review.
+
+## R103 successor cohorts for paid 30 m/s failures
+
+Migration `0280_paid_wake_successors` enables a separately reviewed HUB
+operator path after R102 migration `0279_fast_pass_momentum_dictionary`.
+It creates no grants. Keep the campaign paused. Neither an
+untried angle nor a private study can enter this path. Fresh angles need
+their own matched accuracy and risk study and a separate authorization.
+The ordinary 90 m/s policy, 166 m/s work and precise work remain separate.
+
+The first predecessor must be the single R101 `two-paid-hard-v1` review
+with all eight positions successful. A subsequent predecessor must be the
+previous `two-paid-hard-v2` cohort. Each can sponsor at most one list.
+An expired, disabled or partially spent successor never frees that earlier
+approval. A partial cohort cannot sponsor a new one. Twelve successes on a
+reviewed list of twelve can sponsor up to sixteen. Twelve on a list of
+sixteen cannot sponsor a new group, even after expiry or withdrawal. An activation consumes
+the link even if no jobs eventually run. Review any interruption separately.
+
+### Counting remaining paid candidates
+
+The maximum of sixteen is a ceiling. Never pad a list with fresh angles or
+a second unit on the same polar. One review spends its predecessor even if
+the window later closes short. After a successful list of twelve, use that
+new window as the predecessor for a separately reviewed list of at most
+sixteen eligible units. Continue only on full current credit for the prior
+list. No paid successor can be inferred from a private trial.
+
+For a bounded read-only shortlist, use the exact paused generation, epoch,
+plan, campaign, scope signature and registered solver. In psql start with
+`after_target` set to the empty string. Page by the returned target cursor.
+The six other psql variables are `generation`, `campaign`, `epoch`, `plan`,
+`signature` and `solver`. Stop on an unexpected scope, changed ownership,
+or a timeout. Page results describe individual observations. A page may
+contain zero candidates. Only a short grid page ends the scan.
+
+Run [the read-only screen](../../docs/paid-wake-candidates.sql) in
+psql with those seven variables. Require `scope_current=true`. Keep the
+returned work and unit UUID pairs private. The cursor advances through
+up to 128 targets per page, including other speeds.
+
+`possible_polars` is an upper bound for pending unspent paid-history work on this page.
+Only the official preview authenticates both signed sweeps, including the
+sibling, and the unclaimed plan against the new scope. Keep one selected
+unit per polar. Existing nominations, current quota, worker readiness and
+the independent window checks still decide whether any job can start.
+
+### Preview on the HUB
+
+1. Keep the worker disabled and check the previous operator receipts, including
+   the authenticated post-disable drain and explicit window end. Retain the
+   window UUID, plan and review digests. Recheck all previous credits under
+   R102, including R101 trials. Each requires the physical, attempt-specific
+   `openfoam/system/fvSchemes` member from the current verified archive.
+   Its ID, size and digest enter the predecessor proof. A missing or
+   mismatched member or declared fallback holds the entire next list.
+   Check the same worker, registration,
+   capability contract, current epoch, plan, generation and scope. No other
+   window may be open.
+2. Use the bounded read-only parent extract above in groups of at most eight.
+   Review the exact eligible list in order, one unit per distinct target.
+   Verify dirty pages at zero credit, room for each nomination and the
+   current global low-speed quota before activation. A paused refresh
+   **preview** can check the grid. Applying it before activation may fill
+   the quota. Preserve all existing fresh nominations.
+3. Supply 1–16 new unit UUIDs in `UNIT_IDS`, at most twice the size of the
+   successful predecessor. Do not fill spare places with substitutions.
+   Set a fresh absolute UTC expiry with milliseconds within 24 hours.
+   From `apps/sweeper` run the read-only operator preview.
+
+```bash
+wake=(node --import tsx src/fast-wake-policy-cli.ts)
+scope=(--campaign-id "${CAMPAIGN_ID:?}" --epoch-id "${EPOCH_ID:?}"
+       --generation-id "${GENERATION_ID:?}" --plan-revision-id "${PLAN_REVISION_ID:?}"
+       --solver-id "${SOLVER_ID:?}" --expires-at "${WAKE_UNTIL:?}"
+       --history two-paid-hard-v2 --scope-signature "${SCOPE_SIGNATURE:?}"
+       --predecessor-window-id "${PREDECESSOR_WINDOW_ID:?}")
+for id in "${UNIT_IDS[@]}"; do scope+=(--unit-id "$id"); done
+"${wake[@]}" preview "${scope[@]}"
+```
+
+Check every `review.units` position as for R101. Verify
+`review.predecessor.reviewSha256`, `verifiedMembers`, `workerSha256`,
+`proofSha256` and `maxInFlight=4`. The proof binds the disabled, ended
+window to the signed single-angle executions, exact tokens and allocations,
+physical stops, evidence receipts, current verified archive generations and
+the campaign's actual FAST credit predicate. Each must have an exact start
+authorization and terminal stop, with a matching build and application
+digest across all preceding members. No borrowed credit or later reclassification
+can stand in for the issued attempt. Both paid parent failures must
+still have full, unambiguous original sweep coverage. A physical receipt,
+raw attempt or artifact on the other original angle holds that candidate.
+The targeted unclaimed recovery remains intact.
+
+### Activation and closure
+
+Only after a distinct operator review, use the new preview digest once.
+Keep this exact scope array for disable.
+
+```bash
+"${wake[@]}" activate "${scope[@]}" --review-sha256 "${REVIEW_SHA256:?}"
+```
+
+Apply separately reviewed [paused refreshes](paused-fast-pass-refresh.md)
+in pages of at most eight work IDs. Recheck all positions before the
+independent V3 window procedure above. Hold on any missing or changed
+nomination. The HUB reconstructs the predecessor at activation and opening.
+Use the same worker, only this wake review, one cold steady angle per job
+and the existing worker fence. The remaining budget is 900 seconds less
+both original charges. Never start the unclaimed URANS plan through this
+window.
+
+Four outstanding attempts include claimed jobs awaiting a start. The
+first failed, expired or cancelled attempt disables further admission,
+including a never-start. Already running jobs retain their stop, report
+and settlement obligations. On any adverse result stop HZ admission and
+investigate. Keep automatic retries and alternate windows off.
+
+Stop HZ admission at completion or withdrawal. Confirm disable even if the
+first adverse settlement has already disabled the list.
+
+```bash
+"${wake[@]}" disable "${scope[@]}" --review-sha256 "${REVIEW_SHA256:?}"
+```
+
+Require all claims settled, an authenticated disabled worker drain sampled
+after disable, the exact wake probe and zero unfinished deliveries or starts.
+End the V3 window explicitly. Check current credit through
+`fastRansCreditSql` for every selected unit and preserve all eight earlier
+credits and their underlying evidence. A successful close does not activate
+a new list, ordinary scheduling or another solver family.

@@ -1,5 +1,5 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
-import { paidWakeBindingSql } from "./progressive-fast-wake-history";
+import { paidWakeBindingSql, paidWakePolicySql, PAID_WAKE_SUCCESSOR_LIMIT } from "./progressive-fast-wake-history";
 import type { DB } from "./client";
 import { validateProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import type { PolarRequest } from "../../engine-client/src/types";
@@ -23,7 +23,7 @@ export function fastWakeHeadsSql(campaignId: string, planRevisionId: string, epo
           AND epoch_id=${epochId}::uuid AND status='active' AND NOT benchmark_only)
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_disables closed WHERE closed.review_sha256=policy.review_sha256)
       AND NOT EXISTS (SELECT FROM progressive_fast_wake_claims spent WHERE spent.unit_id=permit.unit_id)
-    ORDER BY policy.expires_at,permit.unit_id LIMIT ${FAST_WAKE_REVIEW_LIMIT}`;
+    ORDER BY policy.expires_at,permit.unit_id LIMIT ${reviewSha256 ? PAID_WAKE_SUCCESSOR_LIMIT : FAST_WAKE_REVIEW_LIMIT}`;
 }
 
 export function fastWakeRecipeSql(recipe: SQL) {
@@ -67,7 +67,7 @@ export function fastWakeBindingSql(
     JOIN progressive_cfd_execution_recipes original ON original.id=parent.execution_recipe_id
     WHERE spent.unit_id=${unit}.id AND spent.attempt_token=${token}
       AND (NOT (policy.review->'scope' ? 'history') OR
-        (policy.review#>>'{scope,history}'='two-paid-hard-v1' AND ${paidWakeBindingSql()}))
+        (${paidWakePolicySql(sql`policy`)} AND ${paidWakeBindingSql()}))
       AND parent.outcome='failed' AND parent.finished_at IS NOT NULL AND original.recipe=${unit}.recipe
       AND ${work}.stage=2 AND ${unit}.work_id=${work}.id AND ${work}.generation_id=${generation}.id
       AND policy.generation_id=${generation}.id

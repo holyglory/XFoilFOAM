@@ -1,5 +1,5 @@
 import { usesFastWake } from "../../engine-client/src/fast-wake";
-import { assertPaidWakeOpening, paidWakeSpentSql } from "./progressive-fast-wake-history";
+import { assertPaidWakeOpening, paidWakePolicySql, paidWakeSpentSql, PAID_WAKE_SUCCESSOR, PAID_WAKE_SUCCESSOR_LIMIT } from "./progressive-fast-wake-history";
 import { randomUUID } from "node:crypto";
 import { usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { eq, sql, type SQL } from "drizzle-orm";
@@ -235,8 +235,8 @@ export async function enableRegisteredShortWorkOnly(
         JOIN progressive_cfd_units u ON u.id=g.unit_id
         JOIN progressive_work w ON w.id=u.work_id
         JOIN progressive_fast_pass_targets page ON page.work_id=w.id
-        WHERE p.review_sha256=${reviews.wakeReviewSha256} AND p.review#>>'{scope,history}'='two-paid-hard-v1'
-        ORDER BY u.id LIMIT 8 FOR UPDATE OF campaign,gen,w,u,page NOWAIT`);
+        WHERE p.review_sha256=${reviews.wakeReviewSha256} AND ${paidWakePolicySql(sql`p`)}
+        ORDER BY u.id LIMIT ${PAID_WAKE_SUCCESSOR_LIMIT} FOR UPDATE OF campaign,gen,w,u,page NOWAIT`);
     }
     if (cohortPolicy) {
       const locks = await tx.execute(sql`
@@ -272,6 +272,38 @@ export async function endRegisteredShortWorkOnly(db: DB, solverId: string, windo
     await tx.execute(sql`SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='15s'`);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('short-work:' || ${solverId}::text,0))`);
     await tx.execute(sql`SELECT id FROM registered_remote_solvers WHERE id=${solverId}::uuid ${progressiveSolverOwnerLock}`);
+    const [successor] = await tx.execute(sql`
+      SELECT p.review_sha256 FROM registered_short_work_only_windows w
+      JOIN progressive_fast_wake_policies p ON p.review_sha256=w.plan->>'wakeReviewSha256'
+      WHERE w.id=${windowId}::uuid AND w.solver_id=${solverId}::uuid AND w.ended_at IS NULL
+        AND p.review#>>'{scope,history}'=${PAID_WAKE_SUCCESSOR} FOR UPDATE OF w`);
+    if (successor) {
+      // Observation must remain possible after automatic withdrawal or expiry.
+      // Never use the observation binding as a substitute for admission.
+      const active = await activeRegisteredShortWorkOnly(tx,solverId,true);
+      if (active?.id!==windowId || active.plan.version!==3 || active.plan.wakeReviewSha256!==successor.review_sha256)
+        throw Error("Invalid paid wake successor window");
+      const [worker] = await tx.select().from(registeredRemoteSolvers).where(eq(registeredRemoteSolvers.id,solverId));
+      const [closed] = await tx.execute(sql`
+        SELECT FROM progressive_fast_wake_disables d JOIN registered_remote_solvers s ON s.id=${solverId}::uuid
+        WHERE d.review_sha256=${successor.review_sha256} AND s.last_heartbeat_at>=d.disabled_at
+          AND (s.metadata->>'fastPilotDrainedAt')::timestamptz>=d.disabled_at
+          AND NOT EXISTS (SELECT FROM progressive_fast_wake_grants g JOIN progressive_fast_wake_claims c USING(unit_id)
+            JOIN progressive_cfd_attempts a ON a.token=c.attempt_token
+            WHERE g.review_sha256=d.review_sha256 AND (a.outcome='running' OR a.finished_at IS NULL))`);
+      const probes = closed && worker && await fastPilotDrainProbes(tx,active.plan,worker,worker.metadata);
+      if (!probes?.wake || observedProgressiveRemoteCapabilities(worker.metadata,new Date())?.fastWakeVersion!==1 ||
+          !await fastPilotDrained(tx,solverId))
+        throw Error("Disable the wake successor and verify a fresh disabled worker drain before ending the window");
+      // An adverse settlement disables admission atomically. Retire any
+      // unspent stale nominations on close without locking other works in
+      // the settlement transaction or disturbing later planner refreshes.
+      await tx.execute(sql`UPDATE progressive_fast_pass_targets page SET dirty=true,ready_ids='{}'
+        FROM progressive_fast_wake_grants gr JOIN progressive_cfd_units u ON u.id=gr.unit_id
+        WHERE gr.review_sha256=${successor.review_sha256} AND page.work_id=u.work_id
+          AND u.id=ANY(page.ready_ids)
+          AND NOT EXISTS (SELECT FROM progressive_fast_wake_claims c WHERE c.unit_id=u.id)`);
+    }
     const [cohort] = await tx.execute(sql`
       SELECT id FROM registered_short_work_only_windows WHERE id=${windowId}::uuid AND solver_id=${solverId}::uuid
         AND ended_at IS NULL AND (plan->>'version' IN ('4','5')
