@@ -12,6 +12,13 @@ DEPLOY_ROOT="${DEPLOY_ROOT:-$(dirname "$APP_DIR")}"
 RELEASES_DIR="${RELEASES_DIR:-$DEPLOY_ROOT/releases}"
 AIRFOILS_PRO_STATE_DIR="${AIRFOILS_PRO_STATE_DIR:-$DEPLOY_ROOT/state}"
 SHARED_ENV_FILE="${SHARED_ENV_FILE:-$AIRFOILS_PRO_STATE_DIR/.env.deploy}"
+R105=795ee7f105d2ee84be540fddd40f7cab8ca56f66
+if [[ "${HZ_CONTROL_TRANSFER_FROM:-}" == "$R105" ]]; then
+  # Reject a redirected lock before opening any deployment file for writing.
+  [[ "$DEPLOY_ROOT" == */opt/airfoils-pro && "$DEPLOY_ROOT" == "$(realpath "$DEPLOY_ROOT")" &&
+     "$LOCK_FILE" == "${DEPLOY_ROOT%/opt/airfoils-pro}/tmp/airfoils-pro-deploy.lock" &&
+     ! -L "$LOCK_FILE" && "$STAGING_DIR" == "$DEPLOY_ROOT"/hz-r106-*/source ]] || exit 12
+fi
 
 if [[ ! -d "$STAGING_DIR" || -L "$STAGING_DIR" ]]; then
   echo "Deployment staging directory is missing or is a symbolic link: $STAGING_DIR" >&2
@@ -50,29 +57,52 @@ if [[ -n "$EXPECTED_SOURCE_REVISION" && "$source_revision" != "$EXPECTED_SOURCE_
   exit 2
 fi
 
-exec 9>"$LOCK_FILE"
+exec 9>>"$LOCK_FILE"
 flock -n 9 || {
   echo "Another Airfoils.Pro deploy is already running." >&2
   exit 9
 }
 
-# Verify the R100g predecessor under the lock before the application
+# Verify the reviewed predecessor under the lock before the application
 # pointer changes. Never accept its observed tree from the invoking shell.
 unset HZ_CONTROL_ORIGIN_TREE
+if [[ -n "${HZ_CONTROL_ENV_SHA256:-}" || -n "${HZ_CONTROL_OVERRIDE_SHA256:-}" ]]; then
+  [[ "${HZ_CONTROL_TRANSFER_FROM:-}" == "$R105" ]] || exit 12
+fi
 if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" || -n "${HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256:-}" ||
       -n "${HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256:-}" ]]; then
-  if [[ "${HZ_CONTROL_TRANSFER_FROM:-}" != da79019a412dee0d94ad2c54fc980c1e02f0b7cd ||
+  if [[ ( "${HZ_CONTROL_TRANSFER_FROM:-}" != da79019a412dee0d94ad2c54fc980c1e02f0b7cd &&
+          "${HZ_CONTROL_TRANSFER_FROM:-}" != "$R105" ) ||
         ! "${HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256:-}" =~ ^[0-9a-f]{64}$ ||
         "${HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256:-}" != "$source_tree_sha256" ||
         "${HZ_CONTROL_TRANSFER_CUTOVER:-}" != "$source_revision" ||
         "$EXPECTED_SOURCE_REVISION" != "$source_revision" ||
         "$source_revision" == "${HZ_CONTROL_TRANSFER_FROM:-}" || ! -L "$APP_DIR" ]]; then
-    echo "Expected the reviewed R100g predecessor and exact HZ destination." >&2
+    echo "Expected a reviewed HZ predecessor and exact destination." >&2
     exit 12
   fi
   prior_fields="$(python3 "$manifest_tool" --verify --root "$APP_DIR" --manifest "$APP_DIR/.deployment-source.json")"
   IFS=$'\t' read -r prior_revision HZ_CONTROL_ORIGIN_TREE _ <<<"$prior_fields"
   [[ "$prior_revision" == "$HZ_CONTROL_TRANSFER_FROM" ]] || exit 12
+  if [[ "$prior_revision" == "$R105" ]]; then
+    # Do not let a wrong role bootstrap a hub env, or a relocated state,
+    # foreign Compose file or lock sidestep this private handoff.
+    [[ "$HZ_CONTROL_ORIGIN_TREE" == 4766b4db147fa058a5c66d69c3824c86dc0161a53d5ef8695417719d6cafaf1c &&
+       "$APP_DIR" == "$DEPLOY_ROOT/app" && "$RELEASES_DIR" == "$DEPLOY_ROOT/releases" &&
+       "$app_real" == "$RELEASES_DIR/$prior_revision-${HZ_CONTROL_ORIGIN_TREE:0:16}" &&
+       "$AIRFOILS_PRO_STATE_DIR" == "$DEPLOY_ROOT/state" &&
+       "$SHARED_ENV_FILE" == "$AIRFOILS_PRO_STATE_DIR/.env.deploy" &&
+       -f "$SHARED_ENV_FILE" && ! -L "$SHARED_ENV_FILE" &&
+       ! -e "$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json" &&
+       ! -L "$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json" &&
+       "${HZ_CONTROL_SWEEPER_ID:-}" == 88649592c6d9e9db4da4287cd216a97592890dad878a6cfae71e709101696237 &&
+       "${DEPLOY_OPENFOAM_SERVICES:-0}" == 0 &&
+       "${HZ_CONTROL_ENV_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
+       "${HZ_CONTROL_OVERRIDE_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
+       -z "${COMPOSE_FILE:-}" && -z "${DEPLOYMENT_MANIFEST_FILE:-}" &&
+       -z "${HZ_CONTROL_TRANSFER_RECONCILE:-}" ]] || exit 12
+    [[ "$(awk -F= '$1=="AIRFOILFOAM_DEPLOYMENT_ROLE"{print $2}' "$SHARED_ENV_FILE")" == remote-solver ]] || exit 12
+  fi
   export HZ_CONTROL_ORIGIN_TREE
 fi
 
@@ -100,7 +130,9 @@ if [[ "$(realpath -m "$SHARED_ENV_FILE")" != "$(realpath -m "$AIRFOILS_PRO_STATE
   echo "SHARED_ENV_FILE must be the authoritative .env.deploy inside AIRFOILS_PRO_STATE_DIR." >&2
   exit 2
 fi
-install -d -m 700 "$AIRFOILS_PRO_STATE_DIR"
+if [[ "${HZ_CONTROL_TRANSFER_FROM:-}" != "$R105" ]]; then
+  install -d -m 700 "$AIRFOILS_PRO_STATE_DIR"
+fi
 
 # The shared state file is authoritative once it exists. Never resurrect a
 # stale recovery tuple from a prior release. During the one-time migration from
@@ -194,10 +226,17 @@ else
     >/dev/null || exit $?
 fi
 
-install -d -m 755 "$RELEASES_DIR"
+if [[ "${HZ_CONTROL_TRANSFER_FROM:-}" != "$R105" ]]; then
+  install -d -m 755 "$RELEASES_DIR"
+fi
 
 release_id="${source_revision}-${source_tree_sha256:0:16}"
 release_dir="$RELEASES_DIR/$release_id"
+if [[ "${HZ_CONTROL_TRANSFER_FROM:-}" == "$R105" &&
+      ( -e "$release_dir" || -L "$release_dir" ) ]]; then
+  echo "HZ successor release already exists. Inspect the original operation." >&2
+  exit 12
+fi
 if [[ -e "$release_dir" || -L "$release_dir" ]]; then
   if [[ ! -d "$release_dir" || -L "$release_dir" ]]; then
     echo "Versioned release path has an unsafe type: $release_dir" >&2

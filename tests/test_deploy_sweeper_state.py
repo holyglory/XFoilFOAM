@@ -4024,9 +4024,7 @@ def test_control_plane_deploy_hz_transfer_refuses_hub(tmp_path: Path) -> None:
     assert Path(env["CALL_LOG"]).read_text().splitlines() == ["compose version"]
 
 
-@pytest.fixture
-def hz_control_handoff(tmp_path: Path):
-    """Run the canonical promotion and real psql. Only Compose and host services are fake."""
+def _hz_control_env(tmp_path: Path):
     import hashlib
     from uuid import uuid4
 
@@ -4083,6 +4081,13 @@ def hz_control_handoff(tmp_path: Path):
                HZ_CONTROL_TRANSFER_CUTOVER=revision, HZ_CONTROL_SWEEPER_ID="b" * 64,
                PGOPTIONS=f"-c search_path={schema}", FAKE_HZ_FAULT="none",
                FAKE_NEW_ID="c" * 64, HZ_CONTROL_TRANSFER_TIMEOUT_SECONDS="20")
+    return env, schema
+
+
+@pytest.fixture
+def hz_control_handoff(tmp_path: Path):
+    """Run the canonical promotion and real psql. Only Compose and host services are fake."""
+    env, schema = _hz_control_env(tmp_path)
     docker = tmp_path / "bin/docker"
     docker.rename(docker.with_name("base-docker"))
     _write_executable(docker, r"""#!/usr/bin/env bash

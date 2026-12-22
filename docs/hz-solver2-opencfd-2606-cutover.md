@@ -215,6 +215,136 @@ rollback receipt. Verify the new worker and gateway build, numerics-2,
 and the exact D capability and proof contract on both sides. Leave HZ
 dispatch off and the campaign paused for the separate owner decision.
 
+## Post-engine R105 to a reviewed sweeper successor
+
+This HZ-only operation replaces the sweeper and applies migration 0285. The
+R105 gateway, worker, Node API, web, media repair, storage and database
+containers stay in place. Leave all leases, grants, dispatch, solver pools,
+credentials, external Compose, engine build and case directories alone.
+R99 and R100g still use their own v1 and v2 procedures.
+
+### Prepare a new release and a single operator window
+
+* Require completed integration, independent source and operator receipts,
+  the matching healthy HUB rollout, a current custody record and explicit
+  activation for the exact final commit. HUB observation is read-only.
+  The original 965bdabbd228 package lacks this entry point. Regenerate
+  the package, stage and guards after **every** merge. Pin the full SHA,
+  deployment manifest `sourceTreeSha256` and ordered 12-file SHA-256
+  independently, using the offline command in **Confirm the exact pair**.
+  Only the reviewed destination can change. Keep the 0284 prefix, the
+  migration runner and the exact 0285 migration unchanged.
+* The predecessor is `795ee7f105d2ee84be540fddd40f7cab8ca56f66`,
+  tree `4766b4db147fa058a5c66d69c3824c86dc0161a53d5ef8695417719d6cafaf1c`,
+  writer `b8113b9b6e8500d4ea941474a3dd417190155c813bf6de591b9284daf8634bab`.
+  Check the **post-maintenance** sweeper ID below and image
+  `sha256:1c1faec825d276ea22442ba3d02e68592dc1f0919cc1ae0ded907327cb13d0d3`,
+  generated tag `hz-solver2-sweeper` and the eight protected services.
+  Keep build `hz-fast-finite-d-795ee7f105d2-20261222`, finite D enabled
+  on both engine services, complete 2606 numerics-2 and 96 slots.
+  Compare the authoritative env and external override with the private
+  reviewed file digests and verify their ownership, mode and immutable
+  rollback backup. Do not derive expected pins from the installation.
+* Obtain exclusive use of all slots after every trial has returned. Keep the
+  campaign paused, HZ dispatch off, all authorities closed and the protected
+  HUB work intact. Reconcile all 19 historical mirrors, their cancelled HUB
+  counterparts, zero actual reservations and every one of the 83 D136
+  execution IDs against custody receipts. The prior 79 directories present
+  and four absent only identify a baseline. Observe directory metadata
+  read-only. Verify no owners, jobs, solver children, repairs, transfers,
+  competing deployment, unresolved drain or intent. Confirm space, volumes,
+  auth, permissions and fresh engine and worker capability checks.
+* Use a new verified root-only stage
+  `/opt/airfoils-pro/hz-r106-<first 12 SHA characters>.<suffix>/source`
+  with a six to twelve character alphanumeric, underscore or hyphen suffix.
+  Check that the release path is unused. Take two complete fresh paired
+  HUB/HZ reads immediately before acting, within the owner's time window.
+  Any busy or incomplete snapshot holds the operation.
+
+### Invoke once through the reviewed service
+
+Use the approved private channel with a clean shell and manager environment.
+Check that `airfoils-hz-r106-<first 12 SHA characters>-<suffix>.service`
+is unused, with no invocation, PID or timestamps. Create exactly one
+exclusive root-owned mode 0600 `intent.json` and `promotion.log` inside
+`$verified_stage`, alongside `source/`. Fsync both files and their parent. Record the
+actual invocation ID. Use `Type=exec`, `RemainAfterExit=yes`,
+`RuntimeMaxSec=1800`, `TimeoutStopSec=180` and append output to that log.
+The approved operator supplies the following command as the unit payload.
+The deployment scripts neither submit a service nor grant authorization.
+
+```bash
+env STAGING_DIR="${verified_stage:?}/source" APP_DIR=/opt/airfoils-pro/app \
+  DEPLOY_OPENFOAM_SERVICES=0 EXPECTED_SOURCE_REVISION="${reviewed_sha:?}" \
+  HZ_CONTROL_TRANSFER_FROM=795ee7f105d2ee84be540fddd40f7cab8ca56f66 \
+  HZ_CONTROL_TRANSFER_CUTOVER="$reviewed_sha" \
+  HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256="${reviewed_tree_sha256:?}" \
+  HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256="${reviewed_writer_sha256:?}" \
+  HZ_CONTROL_SWEEPER_ID=88649592c6d9e9db4da4287cd216a97592890dad878a6cfae71e709101696237 \
+  HZ_CONTROL_ENV_SHA256="${reviewed_env_sha256:?}" \
+  HZ_CONTROL_OVERRIDE_SHA256="${reviewed_override_sha256:?}" \
+  HZ_CONTROL_TRANSFER_TIMEOUT_SECONDS=300 \
+  /bin/bash "$verified_stage/source/scripts/deploy/promote-and-redeploy.sh"
+```
+
+Under the standard deployment lock, the driver verifies both source trees
+and compares the merged Compose profiles in memory. It builds only the
+sweeper, verifies the immutable image, release label and installed source
+files, then writes a private v3 transfer marker before committing the pause.
+Two consecutive clear transfer observations are required before stopping
+the exact original writer. Active media repairs block migration. A
+PostgreSQL share lock on `result_media_repairs` fences new claims while
+`hz-solver2-migrate-<full SHA>` runs the candidate sweeper's
+`node --import tsx packages/db/src/migrate.ts` without dependencies or seed.
+It uses the original eight stamp/hash pairs through 0284 and checks all
+nine through 0285 before starting the replacement. The 16 online indexes,
+both report columns, new constraints, valid index, function bodies and
+enabled triggers must match. Only a stable, healthy replacement with a
+completed tick can restore transfers on 0285.
+
+### Interruption and handback
+
+Do not resubmit, retag, recreate, edit a marker, change a pause manually or
+downgrade the database. A lost reply can follow a commit. Inspect the same
+invocation, private log and intent, stage, pointer, v3 marker, database
+transaction, journal and container identities. Before a confirmed migration
+the error path can restart only the original container after proving the old
+schema, no named migration client and no uncertain transaction. An unknown
+or changed state requires review. A failed preflight can leave a new
+release directory with the original pointer. A later failure can leave
+the pointer on the new release while the writer is still R105.
+
+After separate authorization for a surviving marker and an already running
+verified writer, use the same `env` arguments above, including the original
+stage, original sweeper ID and every pin. Replace only the final command
+line with the following lines. Reconciliation checks the exact marker bytes
+and restores only the prior transfer state. It cannot start a service or
+run a migration.
+
+```bash
+  HZ_CONTROL_TRANSFER_RECONCILE="${reviewed_marker_sha256:?}" \
+  /bin/bash /opt/airfoils-pro/app/scripts/deploy/vps-redeploy.sh --reconcile-hz-transfer
+```
+
+Require the original service exit and log receipt, absent transfer marker,
+restored pause, unchanged settings and protected services, fresh completed
+tick and registered HUB heartbeat. Repeat the paired observations, direct
+authenticated HZ engine and finite-D worker v1 checks, HUB capability and
+zero-reservation checks, plus D136 and mirror custody. Stop on any drift.
+Keep the campaign paused and return ownership before any new work.
+
+### Rechecking the guard offline
+
+Run each parameter of `tests/test_hz_sweeper_successor.py` in its own empty
+Coordinator PostgreSQL 16 case database with `HZ_SWEEPER_DISPOSABLE_DB=1`
+and an offline workspace install. Stagger the initial R105 schema loads
+on a shared PostgreSQL server to avoid exhausting the server's lock table.
+The tests execute the actual promotion scripts, source probes and both
+release migrators. Host fixtures supply Docker, Compose and HTTP responses.
+Keep the earlier `control_plane_deploy_hz` cases in
+`tests/test_deploy_sweeper_state.py` for v1 and v2 coverage.
+These checks do not qualify a production image or a live operator window.
+
 ## Drain and cut over
 
 Let the remote solver continue claiming, solving, and delivering work until a

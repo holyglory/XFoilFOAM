@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import stat
 import subprocess
@@ -36,6 +37,7 @@ R100G_BUILD = "hz-fast-pilots-227d643ac93d-20261221"
 R100G_IMAGE = "sha256:968687f099611aa3176ade383ee92a318d0ac3be6887bd9708730d720f4a49ef"
 R100G_WRITER = "fbd7a0c5c10cb7e754fc901808c65e9f5d787f9037dbf10a4016a68d02add966"
 R100G_TIP = ["1797879600000", "c96c1f49faf94aec1e150ed348a54a7fd137bbf630f315255cc86b2e937a644b"]
+R105 = "795ee7f105d2ee84be540fddd40f7cab8ca56f66"
 SUCCESSOR_FILES = [*WRITER_FILES, "retention-service", "worker-retirement",
                    "worker-retirement-original-media", "original-media-custody-client"]
 WRITER_PROBE = r"""
@@ -120,10 +122,26 @@ class Handoff:
         self.path = state / "hz-control-transfer.json"
         self.binding = dict(version=1, revision=revision, tree=tree, writer=writer, build=build)
         self.journal = None
+        self.original_journal = [R100G_TIP]
+        self.scope = SCOPE
+        self.sweeper = None
+        self.intent_limit = 1024
+        self.compose = compose
         source = os.environ.get("HZ_CONTROL_TRANSFER_FROM")
         destination = os.environ.get("HZ_CONTROL_TRANSFER_TARGET_TREE_SHA256")
         candidate = os.environ.get("HZ_CONTROL_TRANSFER_TARGET_WRITER_SHA256")
-        if source or destination or candidate:
+        if source == R105:
+            require(destination == tree and os.environ.get("HZ_CONTROL_TRANSFER_CUTOVER") == revision
+                    and revision != source, "unreviewed HZ sweeper transition")
+            target, self.journal = successor_source()
+            require(candidate == target, "HZ target writer differs from review")
+            # Only the independently reviewed successor ships the v3 guard.
+            guard = runpy.run_path(str(Path(__file__).with_name("hz_r105_sweeper.py")))
+            self.sweeper = guard["SweeperTransfer"](self, source, target, action)
+            self.original_journal = self.journal[:-1]
+            self.scope += self.sweeper.scope
+            self.intent_limit = 2048
+        elif source or destination or candidate:
             require(source == R100G and build == R100G_BUILD and
                     (action == "reconcile" or os.environ.get("HZ_CONTROL_ORIGIN_TREE") == R100G_TREE) and
                     revision != source and tree != R100G_TREE and destination == tree and
@@ -132,7 +150,6 @@ class Handoff:
             require(candidate == target, "HZ target writer differs from review")
             self.binding.update(version=2, source=source, sourceTree=R100G_TREE,
                                 original=R100G_WRITER, replacement=target, originalImage=R100G_IMAGE)
-        self.compose = compose
         self.psql = [*compose, "exec", "-T", "postgres", "psql", "-X", "-qAt", "-v",
                      "ON_ERROR_STOP=1", "-U", "aerodb", "-d", "aerodb"]
         self.activity = maintenance_query()
@@ -143,22 +160,28 @@ class Handoff:
     def verify_schema(self, original):
         # A failed migration client may have lost the COMMIT reply. Check
         # the complete suffix before allowing either writer to resume.
+        if self.sweeper:
+            # One read-only snapshot for the suffix and its schema objects.
+            self.sweeper.schema(original)
+            return
         journal = self.query(f"""SELECT json_agg(json_build_array(created_at::text, hash) ORDER BY created_at)
             FROM (SELECT created_at, hash FROM drizzle.__drizzle_migrations
                   WHERE created_at >= {R100G_TIP[0]} ORDER BY created_at LIMIT {len(self.journal)+1}) m;""")
-        require(journal == ([R100G_TIP] if original else self.journal), "HZ writer schema differs")
+        require(journal == (self.original_journal if original else self.journal), "HZ writer schema differs")
 
     def candidate_image(self):
         # Compose builds the tag of the original service. Pin its immutable
         # result before pausing, then recheck the tag before starting it.
         tag = run(["docker", "inspect", "--format", "{{.Config.Image}}", self.binding["writer"]])
         require(tag and not tag.startswith("-"), "missing HZ sweeper image reference")
+        if self.sweeper:
+            self.sweeper.verify_tag(tag)
         image = run(["docker", "image", "inspect", "--format", "{{.Id}}", tag])
         self.verify_target_image(image)
         return image
 
     def verify_target_image(self, image):
-        require(re.fullmatch("sha256:[0-9a-f]{64}", image) and image != R100G_IMAGE,
+        require(re.fullmatch("sha256:[0-9a-f]{64}", image) and image != self.binding["originalImage"],
                 "missing HZ replacement image")
         label = run(["docker", "image", "inspect", "--format",
                      '{{index .Config.Labels "io.xfoilfoam.hz-control.release"}}', image])
@@ -167,7 +190,7 @@ class Handoff:
     def verify_image(self, current, original):
         image = run(["docker", "inspect", "--format", "{{.Image}}", current])
         if original:
-            require(image == R100G_IMAGE, "original HZ image changed")
+            require(image == self.binding["originalImage"], "original HZ image changed")
         else:
             require(image == self.binding["image"], "replacement HZ image changed")
             self.verify_target_image(image)
@@ -179,6 +202,20 @@ class Handoff:
         name = "hz-solver2-migrate-" + self.binding["revision"]
         require(not run(["docker", "ps", "-aq", "--filter", f"name=^/{name}$"]),
                 "HZ migrator still present")
+        if self.sweeper:
+            # A client already absent cannot start another transaction.
+            # Drain the transactions predating that observation, without
+            # waiting for unrelated work started by later health polls.
+            cutoff = self.query("SELECT (extract(epoch FROM clock_timestamp())*1000000)::bigint;")
+            require(type(cutoff) is int, "invalid HZ server time")
+            end = time.monotonic() + 15
+            while self.query(f"""SELECT to_json(NOT EXISTS (SELECT FROM pg_prepared_xacts
+                    WHERE database=current_database()) AND NOT EXISTS (SELECT FROM pg_stat_activity
+                    WHERE datname=current_database() AND backend_type='client backend'
+                    AND pid<>pg_backend_pid() AND xact_start<=to_timestamp({cutoff}/1000000.0)));""") is not True:
+                require(time.monotonic() < end, "HZ migration transaction unconfirmed")
+                time.sleep(1)
+            return
         require(self.query("""SELECT to_json(NOT EXISTS (SELECT FROM pg_stat_activity
             WHERE datname=current_database() AND backend_type='client backend'
               AND pid<>pg_backend_pid() AND xact_start<=statement_timestamp()));""") is True,
@@ -189,8 +226,11 @@ class Handoff:
         stopped = run([*self.compose, "ps", "--all", "-q", "sweeper"])
         require(stopped == self.binding["writer"], "missing original HZ container")
         self.verify_image(stopped, True)
-        if original:
+        if original or self.sweeper:
             self.migration_finished()
+        if self.sweeper:
+            self.sweeper.stopped(row)
+            require(not self.counts(row, 0), "late HZ claim before restart")
         self.verify_schema(original)
         if not original:
             require(self.candidate_image() == row["image"], "retagged HZ replacement")
@@ -213,22 +253,29 @@ class Handoff:
             files, digest = SUCCESSOR_FILES, self.binding[role]
         proof = run(["docker", "exec", current, "node", "-e", WRITER_PROBE, *files])
         require(json.loads(proof) == [self.binding["build"], digest], "unreviewed HZ transfer writer")
+        if self.sweeper:
+            self.sweeper.installed(current, original)
 
     def preflight(self):
         require(not os.path.lexists(self.path), "pending HZ handoff needs reconciliation")
         self.writer()
-        validate_owner(self.query(f"SELECT {IDENTITY} {SCOPE};"))
+        if self.sweeper:
+            self.sweeper.preflight()
+        else:
+            validate_owner(self.query(f"SELECT {IDENTITY} {self.scope};"))
 
     def arm(self):
         self.preflight()
         if self.journal:
             self.binding["image"] = self.candidate_image()
+            if self.sweeper:
+                self.sweeper.candidate(self.binding["image"])
         # The old writer can update heartbeat columns concurrently. Lock just
         # the one settings row until the intent has reached durable storage.
         begin = f"""{TIMEOUTS}
 BEGIN;
 SELECT json_build_object('owner',{IDENTITY},'prior',s.remote_solver_transfer_paused,
-  'xid',pg_current_xact_id()::text) {SCOPE} FOR UPDATE OF s;
+  'xid',pg_current_xact_id()::text) {self.scope} FOR UPDATE OF s;
 """
         with subprocess.Popen(self.psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as client:
@@ -238,10 +285,12 @@ SELECT json_build_object('owner',{IDENTITY},'prior',s.remote_solver_transfer_pau
                 require(select.select([client.stdout], [], [], 12)[0], "pause transaction unavailable")
                 row = json.loads(client.stdout.readline())
                 validate_owner(row["owner"])
+                if self.sweeper:
+                    require(row["prior"] is False, "R105 transfer state changed")
                 require(type(row["prior"]) is bool and re.fullmatch(r"[1-9][0-9]{0,19}", row["xid"]),
                         "invalid transfer state")
                 raw = json.dumps({**self.binding, **row}, sort_keys=True).encode() + b"\n"
-                require(len(raw) < 1024, "oversized HZ transfer intent")
+                require(len(raw) < self.intent_limit, "oversized HZ transfer intent")
                 # Directory ACLs may supersede umask. Disallow access at creation.
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 with os.fdopen(fd, "wb") as stream:
@@ -263,26 +312,28 @@ SELECT json_build_object('owner',{IDENTITY},'prior',s.remote_solver_transfer_pau
     def read_intent(self, pin):
         info = self.path.lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and
-                stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and info.st_size < 1024,
+                stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and info.st_size < self.intent_limit,
                 "unsafe transfer intent")
         raw = self.path.read_bytes()
         if pin:
             require(hashlib.sha256(raw).hexdigest() == pin, "transfer intent pin differs")
         row = json.loads(raw)
         if self.journal:
-            require(re.fullmatch("sha256:[0-9a-f]{64}", row["image"]) and row["image"] != R100G_IMAGE,
+            require(re.fullmatch("sha256:[0-9a-f]{64}", row["image"]) and row["image"] != self.binding["originalImage"],
                     "invalid HZ replacement image")
             self.binding["image"] = row["image"]
         require(set(row) == {*self.binding, "owner", "prior", "xid"} and
                 all(row[k] == v for k, v in self.binding.items()) and type(row["prior"]) is bool and
                 re.fullmatch(r"[1-9][0-9]{0,19}", row["xid"]), "transfer intent differs")
         validate_owner(row["owner"])
+        if self.sweeper:
+            require(row["prior"] is False, "R105 prior pause differs")
         return row
 
     def inspect(self, row):
         result = self.query(f"""SELECT json_build_array({IDENTITY},s.remote_solver_transfer_paused,
             pg_xact_status('{row["xid"]}'::xid8), (extract(epoch from clock_timestamp())*1000000)::bigint)
-            {SCOPE};""")
+            {self.scope};""")
         owner, paused, outcome, observed = result
         require(owner == row["owner"] and type(paused) is bool and type(observed) is int and
                 outcome in ("committed", "aborted"), "unconfirmed pause ownership or transaction")
@@ -301,7 +352,7 @@ SELECT json_build_array({IDENTITY}, s.remote_solver_transfer_paused,
     'prior_transactions',(SELECT count(*) FROM pg_stat_activity
       WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid()
         AND xact_start <= to_timestamp({cutoff} / 1000000.0))))
-{SCOPE};""")
+{self.scope};""")
         owner, paused, counts = result
         require(owner == row["owner"] and paused is True and set(counts) == COUNTERS and
                 all(type(n) is int and n >= 0 for n in counts.values()), "unknown transfer activity")
@@ -317,6 +368,10 @@ SELECT json_build_array({IDENTITY}, s.remote_solver_transfer_paused,
             require(time.monotonic() < end, "transfer quiescence timed out")
             if not busy and previous == {}:
                 self.writer()
+                if self.sweeper:
+                    require(self.candidate_image() == self.binding["image"] and
+                            self.inspect(row)[:2] == (True, "committed") and not self.counts(row, 0),
+                            "late change before sweeper stop")
                 return
             if busy and busy != previous:
                 print("Waiting for HZ transfers", busy, flush=True)
@@ -326,14 +381,18 @@ SELECT json_build_array({IDENTITY}, s.remote_solver_transfer_paused,
     def restore(self, row, expected):
         self.writer(expected)
         paused, outcome, _ = self.inspect(row)
+        if self.sweeper:
+            self.sweeper.before_restore(row, paused, outcome)
         if paused != row["prior"]:
             require(paused and outcome == "committed", "cannot attribute changed pause")
             instance, solver, budget = row["owner"]
             try:
+                extra = f"AND EXISTS (SELECT 1 {self.scope})" if self.sweeper else ""
                 changed = self.query(f"""UPDATE sync_api_settings s SET remote_solver_transfer_paused=false
                     WHERE id=1 AND remote_solver_transfer_paused AND instance_id='{instance}'::uuid
                     AND remote_solver_registered_id='{solver}'::uuid AND remote_solver_cpu_budget={budget}
                     AND EXISTS (SELECT FROM sweeper_state WHERE id=1 AND NOT enabled AND cpu_slots=96)
+                    {extra}
                     RETURNING to_json(remote_solver_transfer_paused);""")
                 require(changed is False, "transfer restoration refused")
             except (subprocess.SubprocessError, json.JSONDecodeError):
@@ -353,6 +412,8 @@ def main():
     require(re.fullmatch("[0-9a-f]{40}", revision) and re.fullmatch("[0-9a-f]{64}", tree)
             and re.fullmatch("[0-9a-f]{64}", writer) and build, "missing handoff binding")
     handoff = Handoff(Path(state), revision, tree, writer, build, compose, action)
+    if handoff.sweeper:
+        handoff.sweeper.check_lock(Path(lock))
     if action == "preflight":
         handoff.preflight()
     elif action == "arm":
@@ -364,6 +425,9 @@ def main():
         require(not run([*compose, "ps", "--status", "running", "-q", "sweeper"]),
                 "old sweeper still running")
         require(not handoff.counts(row, 0), "late HZ claim after writer stop")
+    elif action == "migrate":
+        require(handoff.sweeper, "named sweeper migration requires R105")
+        handoff.sweeper.migrate(handoff.read_intent(None))
     elif action in ("rollback", "replacement"):
         handoff.before_restart(handoff.read_intent(None), action == "rollback")
     elif action in ("restore-original", "restore-replacement", "reconcile"):

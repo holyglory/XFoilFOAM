@@ -1,0 +1,264 @@
+{
+  "api": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 67108864,
+      "Ulimits": null
+    },
+    "id": "2f366a4b24b4a5500592064c16eba68549c243a6add3a9962442f432257a3e0e",
+    "imageId": "sha256:626babbbecd36b15c6a758e80ef7da25e2ee4653cb0a543b40ea9879a0ffa8d5",
+    "mounts": [
+      {
+        "Destination": "/data/airfoilfoam",
+        "Name": "hz-solver2_results",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_results/_data"
+      }
+    ],
+    "nonSecretEnv": {
+      "AIRFOILFOAM_BUILD_ID": "hz-fast-finite-d-795ee7f105d2-20261222",
+      "AIRFOILFOAM_ENABLE_FAST_FINITE_D": "true"
+    },
+    "restartCount": 0,
+    "startedAt": "2026-12-22T20:53:36.58426579Z",
+    "status": "running"
+  },
+  "media-repair": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 67108864,
+      "Ulimits": null
+    },
+    "id": "7f68736c60ca159bd86541b6c0569b6df7541e66d557afa02a25ea62bd2d01cf",
+    "imageId": "sha256:a18c20cd0d2f9b3c4c3acaf2fa737d310a7a0dfcf73d22450b4437851b0684eb",
+    "mounts": [
+      {
+        "Destination": "/data/airfoilfoam",
+        "Name": "hz-solver2_results",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_results/_data"
+      },
+      {
+        "Destination": "/data/airfoilfoam/sync-imports",
+        "Name": "hz-solver2_sync_imports",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_sync_imports/_data"
+      }
+    ],
+    "nonSecretEnv": {
+      "AIRFOILFOAM_BUILD_ID": "hz-fast-finite-d-795ee7f105d2-20261222"
+    },
+    "restartCount": 0,
+    "startedAt": "2026-12-22T20:53:53.148015728Z",
+    "status": "running"
+  },
+  "node-api": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 67108864,
+      "Ulimits": null
+    },
+    "id": "6e39e58ac8e278a65a3ed554e0bfbbacd3be7c5cd817f087cde0efa47b3f2970",
+    "imageId": "sha256:2a9bd822679e78d3bcc7974b2f564480d3f351edc2b2b1d7026399fc47e0803d",
+    "mounts": [
+      {
+        "Destination": "/data/airfoilfoam",
+        "Name": "hz-solver2_results",
+        "RW": false,
+        "Source": "/var/lib/docker/volumes/hz-solver2_results/_data"
+      },
+      {
+        "Destination": "/data/airfoilfoam/sync-imports",
+        "Name": "hz-solver2_sync_imports",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_sync_imports/_data"
+      }
+    ],
+    "nonSecretEnv": {
+      "AIRFOILFOAM_DEPLOYMENT_ROLE": "remote-solver",
+      "ENGINE_EXPECTED_BUILD_ID": "hz-fast-finite-d-795ee7f105d2-20261222"
+    },
+    "restartCount": 0,
+    "startedAt": "2026-12-22T20:53:36.585976822Z",
+    "status": "running"
+  },
+  "postgres": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 1073741824,
+      "Ulimits": null
+    },
+    "id": "abc58867a59f037e4e4b5703f5681defb8ee46280fee9d895adeded3dc2720e6",
+    "imageId": "sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777",
+    "mounts": [
+      {
+        "Destination": "/var/lib/postgresql/data",
+        "Name": "hz-solver2_pgdata",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_pgdata/_data"
+      }
+    ],
+    "nonSecretEnv": {},
+    "restartCount": 0,
+    "startedAt": "2026-10-14T21:54:01.275278681Z",
+    "status": "running"
+  },
+  "redis": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 67108864,
+      "Ulimits": null
+    },
+    "id": "90157b0b8e35c0e78b84b00d067f4d7a693e1748e373f41b418a840e61149cf5",
+    "imageId": "sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99",
+    "mounts": [
+      {
+        "Destination": "/data",
+        "Name": "93f421c8310cb3077b46adb52c3345f87e306781a50d29ea5a0a6f2683672a76",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/93f421c8310cb3077b46adb52c3345f87e306781a50d29ea5a0a6f2683672a76/_data"
+      }
+    ],
+    "nonSecretEnv": {},
+    "restartCount": 0,
+    "startedAt": "2026-08-11T11:39:32.229112899Z",
+    "status": "running"
+  },
+  "storage-init": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 67108864,
+      "Ulimits": null
+    },
+    "id": "6b9948d5d78598f660d047bd678d3998c9e31b19ed4edbedfacfff80ee137157",
+    "imageId": "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc",
+    "mounts": [
+      {
+        "Destination": "/data/airfoilfoam",
+        "Name": "hz-solver2_results",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_results/_data"
+      }
+    ],
+    "nonSecretEnv": {},
+    "restartCount": 0,
+    "startedAt": "2026-12-22T20:38:32.603207719Z",
+    "status": "exited"
+  },
+  "sweeper": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 67108864,
+      "Ulimits": null
+    },
+    "id": "88649592c6d9e9db4da4287cd216a97592890dad878a6cfae71e709101696237",
+    "imageId": "sha256:1c1faec825d276ea22442ba3d02e68592dc1f0919cc1ae0ded907327cb13d0d3",
+    "mounts": [
+      {
+        "Destination": "/data/airfoilfoam/sync-imports",
+        "Name": "hz-solver2_sync_imports",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_sync_imports/_data"
+      },
+      {
+        "Destination": "/data/airfoilfoam",
+        "Name": "hz-solver2_results",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_results/_data"
+      }
+    ],
+    "nonSecretEnv": {
+      "AIRFOILFOAM_BUILD_ID": "hz-fast-finite-d-795ee7f105d2-20261222",
+      "AIRFOILFOAM_DEPLOYMENT_ROLE": "remote-solver",
+      "AIRFOILFOAM_WORKER_CPU_BUDGET": "96"
+    },
+    "restartCount": 0,
+    "startedAt": "2026-12-22T20:53:52.450663154Z",
+    "status": "running"
+  },
+  "web": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 0,
+      "ShmSize": 67108864,
+      "Ulimits": null
+    },
+    "id": "0586d51747174206b0cdf61a8b45f2759b604df0dbc27e6afef72525fe944ede",
+    "imageId": "sha256:c82185577c4078630b1d2b0c537e3d36d0904d812e11a6177037fbcd809d2006",
+    "mounts": [],
+    "nonSecretEnv": {},
+    "restartCount": 0,
+    "startedAt": "2026-12-22T20:38:59.050848562Z",
+    "status": "running"
+  },
+  "worker": {
+    "host": {
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpusetCpus": "",
+      "NanoCpus": 96000000000,
+      "ShmSize": 67108864,
+      "Ulimits": [
+        {
+          "Hard": 524288,
+          "Name": "nofile",
+          "Soft": 65536
+        },
+        {
+          "Hard": -1,
+          "Name": "core",
+          "Soft": 0
+        }
+      ]
+    },
+    "id": "9bea31880dca4a1b554efa33663e7c4e97ad3364b499982d676e6d8b80bd2a02",
+    "imageId": "sha256:e1082f78e3d7d6aaeab178204d2fff10289bdd74da46bb58cf7b1cfa455e36f8",
+    "mounts": [
+      {
+        "Destination": "/data/airfoilfoam",
+        "Name": "hz-solver2_results",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_results/_data"
+      },
+      {
+        "Destination": "/data/airfoilfoam-runtime",
+        "Name": "hz-solver2_engine_runtime",
+        "RW": true,
+        "Source": "/var/lib/docker/volumes/hz-solver2_engine_runtime/_data"
+      }
+    ],
+    "nonSecretEnv": {
+      "AIRFOILFOAM_BUILD_ID": "hz-fast-finite-d-795ee7f105d2-20261222",
+      "AIRFOILFOAM_CASE_CONCURRENCY": "96",
+      "AIRFOILFOAM_CELERY_CONCURRENCY": "96",
+      "AIRFOILFOAM_ENABLE_FAST_FINITE_D": "true",
+      "AIRFOILFOAM_WORKER_CPU_BUDGET": "96"
+    },
+    "restartCount": 0,
+    "startedAt": "2026-12-22T20:53:36.584835118Z",
+    "status": "running"
+  }
+}

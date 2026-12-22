@@ -23,6 +23,16 @@ DEPLOY_MIGRATION_COMPLETED=0
 DEPLOY_MEDIA_WAS_RUNNING=0
 HZ_HANDOFF_ARMED=0
 HZ_REPLACEMENT_ATTEMPTED=0
+HZ_SWEEPER_ONLY=0
+if [[ "${HZ_CONTROL_TRANSFER_FROM:-}" == 795ee7f105d2ee84be540fddd40f7cab8ca56f66 ]]; then
+  HZ_SWEEPER_ONLY=1
+  [[ "$AIRFOILS_PRO_STATE_DIR" == */opt/airfoils-pro/state &&
+     "$LOCK_FILE" == "${AIRFOILS_PRO_STATE_DIR%/opt/airfoils-pro/state}/tmp/airfoils-pro-deploy.lock" &&
+     ! -L "$LOCK_FILE" ]] || exit 12
+elif [[ -n "${HZ_CONTROL_ENV_SHA256:-}" || -n "${HZ_CONTROL_OVERRIDE_SHA256:-}" ]]; then
+  echo "The R105 file pins require the exact HZ sweeper-only predecessor." >&2
+  exit 12
+fi
 HZ_HANDOFF_FILE="$AIRFOILS_PRO_STATE_DIR/hz-control-transfer.json"
 
 cd "$APP_DIR"
@@ -67,7 +77,7 @@ acquire_deploy_lock() {
     echo "DEPLOY_LOCK_HELD must be either 0 or the promotion-only value 1." >&2
     return 9
   fi
-  exec 9>"$LOCK_FILE"
+  exec 9>>"$LOCK_FILE"
   flock -n 9 || {
     echo "Another Airfoils.Pro deploy is already running." >&2
     return 9
@@ -213,7 +223,11 @@ restore_sweeper_state() {
       HZ_REPLACEMENT_ATTEMPTED=1
       hz_transfer replacement || return 12
     fi
-    compose up -d --no-deps sweeper
+    if ((HZ_SWEEPER_ONLY)); then
+      compose up -d --no-deps --no-build --pull never sweeper
+    else
+      compose up -d --no-deps sweeper
+    fi
   else
     echo "Preserving the intentionally stopped sweeper..."
     # Recreate the stopped container so its image/config are current without
@@ -225,6 +239,11 @@ restore_sweeper_state() {
 restore_sweeper_on_error() {
   local exit_code=$?
   trap - EXIT
+  if ((HZ_SWEEPER_ONLY && (DEPLOY_MIGRATION_COMPLETED || HZ_REPLACEMENT_ATTEMPTED))); then
+    # Once replacement starts, a lost reply, failed health check or restore
+    # is a hold for the same invocation, never an implicit retry or unpause.
+    exit "${exit_code}"
+  fi
   if ((DEPLOY_SWEEPER_QUIESCED && !DEPLOY_SWEEPER_RESTORED)); then
     echo "Deployment failed after writer quiescence; restoring sweeper state..." >&2
     if (( !DEPLOY_MIGRATION_COMPLETED )); then
@@ -234,7 +253,11 @@ restore_sweeper_on_error() {
         if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" ]]; then
           hz_transfer rollback || exit 12
         fi
-        compose start sweeper || exit_code=1
+        if ((HZ_SWEEPER_ONLY)); then
+          docker start "$HZ_CONTROL_SWEEPER_ID" >/dev/null || exit 12
+        else
+          compose start sweeper || exit_code=1
+        fi
       fi
       if ((DEPLOY_MEDIA_WAS_RUNNING)); then
         compose start media-repair || exit_code=1
@@ -336,6 +359,7 @@ wait_for_stable_background_service() {
       stable_checks=0
     fi
     if ((stable_checks >= required_stable_checks)); then
+      if ((HZ_SWEEPER_ONLY)); then export HZ_STABLE_SWEEPER_ID="$running_ids"; fi
       echo "$label remained running after deployment."
       return 0
     fi
@@ -368,6 +392,28 @@ install_storage_cleanup_timer() {
   echo "Deployment-host storage cleanup timer is installed and active."
 }
 
+deploy_hz_sweeper_only() {
+  [[ "$DEPLOY_SWEEPER_INITIAL_STATE" == running ]] || exit 12
+  compose build --build-arg "HZ_CONTROL_RELEASE=$DEPLOY_SOURCE_REVISION:$DEPLOY_SOURCE_TREE_SHA256" sweeper
+  HZ_HANDOFF_ARMED=1
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+  hz_transfer arm
+  DEPLOY_SWEEPER_QUIESCED=1
+  compose stop sweeper
+  hz_transfer stopped
+  # 0285 is additive. Fence repair claims in PostgreSQL for this migration
+  # instead of stopping the unrelated long-running media service.
+  hz_transfer migrate
+  DEPLOY_MIGRATION_COMPLETED=1
+  restore_sweeper_state running
+  DEPLOY_SWEEPER_RESTORED=1
+  wait_for_stable_background_service sweeper "sweeper"
+  restore_hz_transfer
+  echo "HZ sweeper-only transfer verified. Engine and other services left in place."
+}
+
 main() {
   acquire_deploy_lock || exit $?
   verify_deployment_source || exit $?
@@ -383,12 +429,13 @@ main() {
         -n "${HZ_CONTROL_TRANSFER_RECONCILE:-}" || "${1:-}" == --*hz-transfer* ]]; then
     check_hz_request || exit $?
     if [[ "${1:-}" == --reconcile-hz-transfer && "$#" == 1 && "${HZ_CONTROL_TRANSFER_RECONCILE:-}" =~ ^[a-f0-9]{64}$ ]]; then
+      if ((HZ_SWEEPER_ONLY)); then wait_for_stable_background_service sweeper "sweeper"; fi
       hz_transfer reconcile
       return
     fi
     [[ -z "${HZ_CONTROL_TRANSFER_RECONCILE:-}" ]] || exit 12
     if [[ -n "${HZ_CONTROL_TRANSFER_FROM:-}" && "$DEPLOY_LOCK_HELD" != 1 ]]; then
-      echo "R100g transfer requires guarded source promotion." >&2
+      echo "HZ successor transfer requires guarded source promotion." >&2
       exit 12
     fi
     hz_transfer preflight
@@ -408,6 +455,11 @@ main() {
   fi
 
   DEPLOY_SWEEPER_INITIAL_STATE="$(capture_sweeper_state)"
+  if ((HZ_SWEEPER_ONLY)); then
+    trap restore_sweeper_on_error EXIT
+    deploy_hz_sweeper_only
+    return
+  fi
   if compose config --services | grep -Fxq media-repair; then
     media_running_ids="$(compose ps --status running -q media-repair)"
     if [[ -n "$media_running_ids" ]]; then DEPLOY_MEDIA_WAS_RUNNING=1; fi
