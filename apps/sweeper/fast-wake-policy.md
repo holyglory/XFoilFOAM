@@ -81,6 +81,12 @@ one to eight distinct polars in total**. It requires migration
 not renew that opportunity. Omit the option for the original one-parent
 policy. The new list cannot share a window with another recipe.
 
+Only stage-two 30 m/s cold steady `simpleFoam` failures on the sealed
+`openfoam-fast-wall-v2` stock mesh qualify. The target must have a finite
+trailing edge and its angle must lie outside the inclusive 0° to 5°
+promotion interval. Both original two-case jobs must have completed and
+failed with exact stops. Check the charged times without rounding.
+
 ### Read-only parent review
 
 Keep the campaign paused. Use the same current deployment, registered solver,
@@ -131,6 +137,111 @@ Expect exactly two paid, stopped, failed assignments of the same stock recipe
 per distinct work ID. The sole unclaimed targeted `hard_solver` plan must
 point to the second job and token. Stop for missing, extra or conflicting
 rows. This extract cannot establish authenticity or authorize a claim.
+
+### Signed parent screen before R101
+
+With the preceding R100f controller, inspect one candidate at a time
+from the configured HUB `apps/sweeper` directory. Use the existing HUB
+database, evidence bucket and readers. Supply the selected unit UUID,
+the two job UUIDs in chronological order from the extract and the
+registered solver UUID. Use a fresh process for each pair. The standard
+HUB role check briefly takes a shared settings lock. The process ends
+the read-only metadata transaction before reading any archive.
+
+```bash
+node --import tsx --input-type=module - "$UNIT_ID" "$FIRST_JOB" "$SECOND_JOB" "$SOLVER_ID" <<'JS'
+import {createClient} from '@aerodb/db'
+import {assertProgressiveStorageEvidenceRecoveryRole as role,
+  assertProgressiveStorageEvidenceRecoveryHost as host} from '@aerodb/db/progressive-storage-recovery-scope'
+import {readTargetedDiagnosticState as read} from '@aerodb/db/progressive-targeted-diagnostic-state'
+import {diagnosticExecution as execution,
+  prepareTargetedDiagnosticSources as sources} from '@aerodb/db/progressive-targeted-diagnostic-source'
+import {installProgressiveRetentionReader as attempts} from '@aerodb/db/progressive-remote-retention'
+import {installProgressiveReportArchiveReader as reports} from '@aerodb/db/progressive-report-reader'
+import {ProgressiveReportArchiveStore} from './src/progressive-report-archive-store.ts'
+import {sweeperAttemptArchiveReader} from './src/attempt-evidence-consumer-reader.ts'
+const args = process.argv.slice(2), [unit, first, second, solver] = args
+const check = ok => { if (!ok) throw Error() }
+let client, phase = 'scope'
+try {
+  role()
+  const bucket = process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim()
+  check(bucket && process.env.DATABASE_URL?.trim() && args.length === 4 &&
+    new Set(args).size === 4 && args.every(x => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x)))
+  client = createClient({max:1,connection:{application_name:'paid-history-screen',
+    statement_timeout:'20s',lock_timeout:'3s'}})
+  const {db} = client
+  await host(db)
+  const store = new ProgressiveReportArchiveStore(bucket)
+  attempts(sweeperAttemptArchiveReader())
+  reports({
+    read(id) {
+      check(id.sourceKind === 'remote' && id.bucket === bucket)
+      return store.read(id)
+    },
+    visitRemoteJsonl:store.visitRemoteJsonl.bind(store),
+    visitRemoteSharedResult:store.visitRemoteSharedResult.bind(store)
+  })
+  phase = 'history'
+  const state = await db.transaction(tx => read(tx,second,false),
+    {isolationLevel:'repeatable read',accessMode:'read only'})
+  const rows = state.attempts.filter(a => a.unit_id === unit)
+  const plans = state.plans.filter(p => p.unit_id === unit)
+  const plan = plans[0], row = state.units.find(r => r.unit.id === unit)
+  check(state.campaign.status === 'paused' && rows.length === 2 &&
+    rows[0].sim_job_id === first && rows[1].sim_job_id === second &&
+    rows[0].execution_recipe_id === rows[1].execution_recipe_id && row.retry_available &&
+    row.unit.active_seconds === rows[0].active_seconds + rows[1].active_seconds &&
+    row.unit.active_budget_seconds === 900 && row.unit.active_seconds < 900 &&
+    !state.claims.length && plans.length === 1 && plan.ordinal === 1 && plan.scope === 'targeted' &&
+    plan.reason === 'hard_solver' && plan.parent_attempt_token === rows[1].token &&
+    plan.parent_job_id === second && plan.recipe.selection.solver === 'pimpleFoam')
+  const proofs = []
+  for (const [i,a] of rows.entries()) {
+    const id = a.sim_job_id
+    phase = id + '/owner'
+    const e = execution(state,id)
+    check(a.active_seconds > 0 && e.job.status === 'failed' && e.job.engine_state === 'failed' &&
+      e.job.total_cases === 2 && e.job.completed_cases === 2 && e.dispatch.solver_id === solver &&
+      e.envelope.request.speeds[0] === 30 && e.envelope.request.solver.flow_solver_family === 'simpleFoam' &&
+      e.envelope.request.mesh.mesher === 'blockmesh-cgrid' &&
+      e.stop.proof.ownership_basis === 'recorded_execution_namespace' &&
+      e.envelope.scope.units.find(u => u.token === a.token)?.activeBudgetSeconds ===
+        (i === 0 ? 900 : 900 - rows[0].active_seconds))
+    phase = id + '/signed-source'
+    let mesh
+    const [proof] = await sources(db,state,id,[a],(p,v) => {
+      phase = id + '/cold-fallback'
+      check(p.first_order_fallback === true && p.failure_disposition === 'hard_solver' &&
+        p.converged === false && p.unsteady === false && p.fidelity === 'rans' &&
+        p.method_key === 'openfoam.rans' && p.solver_active_seconds > 0 && Number.isInteger(v) && v >= 3)
+      mesh = v
+    })
+    phase = id + '/signature'
+    check(mesh && proof.failureKind === 'hard_solver' && (i === 0 ||
+      (proof.signature === plan.diagnostic_signature &&
+       proof.pointContentSignature === plan.diagnostic_point_content_signature)))
+    proofs.push({id,mesh,seconds:a.active_seconds,assignment:e.envelope.contentSignature,
+      stop:e.stop.proof_signature,point:proof.pointContentSignature,diagnostic:proof.signature})
+  }
+  console.log(JSON.stringify({unit,solver,plan:plan.id,remaining:900-row.unit.active_seconds,proofs}))
+} catch {
+  console.error(JSON.stringify({screen:'refused',phase}))
+  process.exitCode = 1
+} finally {
+  if (client) await client.sql.end({timeout:5})
+}
+JS
+```
+
+A refusal, missing source or missing output holds that candidate. Retain
+only the private summary and compare the IDs, charges and hashes to the
+extract. Both proofs are necessary. The R101 preview must also check
+siblings, intermediate reports, promotion exclusions, the exact new
+mesh, current scope and competing authorities. The screen creates no
+review digest, nomination or permission to run.
+
+### Signed grant review on R101
 
 From `apps/sweeper`, use the `scope` array above with the exact selected
 UUIDs and a fresh expiry. Run the signed preflight before authorizing any
