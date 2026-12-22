@@ -13,9 +13,12 @@ import type { PolarRequest } from "../../engine-client/src/types";
 import { analysisContentHash, canonicalAnalysisJson } from "./analysis-target";
 import { attemptDigestColumns, matchesOriginalAttemptDigest } from "./attempt-evidence-digest";
 import { createClient, type DB } from "./client";
+import { POLAR_COMPATIBILITY_VERSION, resolveRevisionMethodCompatibilityHash } from "./polar-compatibility-cache";
+import { precalcCellLockKey } from "./precalc-cell-lock";
 import { acquireProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { validateProgressiveExecutionStopProof } from "./progressive-cfd-settlement";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
+import { precisePointMatchesSignedSolver } from "./progressive-remote-point-projection";
 import { inspectArchivedMomentumMismatch, type ReviewedMomentumAttempt } from "./steady-scheme";
 import { inspectArchivedFieldLag, readFieldClocks, type FieldClockMembers } from "./steady-field-endpoint";
 import { verifyProgressiveRemoteExecution } from "./progressive-remote-execution";
@@ -118,6 +121,25 @@ export const SCHEME_WITHDRAWAL = "withdraw-verified-steady-momentum-mismatches-v
 export type SchemeWithdrawalManifest = Omit<AmbiguousRansForceGenerationManifest, "kind" | "selection"> & {
   kind: typeof SCHEME_WITHDRAWAL;
   selection: SchemeReview;
+};
+const REUSED_SCHEME_WITHDRAWAL = "withdraw-verified-reused-steady-momentum-v1";
+export type ReusedSchemeReview = SchemeReview & {
+  reuse: {
+    successorUnitId: string;
+    sourceAttemptToken: string;
+    sourceGenerationId: string;
+    sourceExecutionRecipeId: string;
+    targetId: string;
+    aoaDeg: number;
+    archiveSha256: string;
+    archiveBytes: number;
+    generation: string;
+    crc32c: string;
+  };
+};
+type ReusedSchemeManifest = Omit<SchemeWithdrawalManifest, "kind" | "selection"> & {
+  kind: typeof REUSED_SCHEME_WITHDRAWAL;
+  selection: ReusedSchemeReview;
 };
 const FIELD_WITHDRAWAL = "withdraw-verified-steady-field-lags-v1" as const;
 type FieldWithdrawalManifest = Omit<SchemeWithdrawalManifest, "kind"> & { kind: typeof FIELD_WITHDRAWAL };
@@ -361,9 +383,79 @@ async function producer(db: DB, chosen: Pick<AmbiguousRansForceGenerationSelecti
   return { job, owner, stop, scope, repairSafe: safety?.safe === true };
 }
 
+// A publisher can already have computed a fit before we clear the selected
+// cell. Take the same locks as precise reuse, before any result row locks.
+async function fenceReusedCell(tx: DB, selection: ReusedSchemeReview) {
+  const { resultId } = selection.attempts[0];
+  const [cell] = await tx.execute<{ airfoil: string; revision: string }>(sql`SELECT airfoil_id AS airfoil,
+    simulation_preset_revision_id AS revision FROM results WHERE id=${resultId}::uuid AND aoa_deg=${selection.reuse.aoaDeg}`);
+  const method = cell && await resolveRevisionMethodCompatibilityHash(tx, cell.revision);
+  requireMatch(method, "Reused result or numerical method changed");
+  for (const key of [precalcCellLockKey({ airfoilId: cell.airfoil, revisionId: cell.revision, aoaDeg: selection.reuse.aoaDeg }),
+    `polar-compatibility:${POLAR_COMPATIBILITY_VERSION}:${cell.airfoil}:${method}`,
+    `polar-revision:${cell.airfoil}:${cell.revision}`, `result-evidence:${resultId}`, `result-review-verdict:${resultId}`]) {
+    const [held] = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${key},0)) AS ok`);
+    requireMatch(held?.ok === true, "Reused result, review or fit is busy");
+  }
+}
+
+// Do not look for a replacement by angle or by campaign. Validate the one
+// existing edge in both directions, including the recipe and physical target.
+async function reviewedReuse(db: DB, selection: ReusedSchemeReview, raw: Row, receipt: Row,
+  source: Awaited<ReturnType<typeof producer>>, order: NonNullable<AmbiguousRansForceGenerationPlan["scheme"]>,
+  lock: boolean) {
+  const { reuse } = selection;
+  const { unit, work, attempt, generation, campaign, evidence } = receipt;
+  requireMatch(campaign.status === "paused" && generation.status === "active",
+    "A current active generation of a paused campaign is required");
+  requireMatch(generation.id === reuse.sourceGenerationId && unit.id === reuse.successorUnitId &&
+    work.target_id === reuse.targetId && work.stage === 3 && unit.purpose === "precise" &&
+    unit.aoa_deg === reuse.aoaDeg && unit.retry_after === null && attempt.token === reuse.sourceAttemptToken &&
+    attempt.execution_recipe_id === reuse.sourceExecutionRecipeId && receipt.only_accepted_receipt &&
+    source.scope.units.some(u => u.unitId === unit.id && u.token === attempt.token && u.alpha === reuse.aoaDeg) &&
+    source.stop.proof.ownership_basis !== "never_started_cancellation_fence",
+  "Reused completion has a different precise scope or execution owner");
+  requireMatch(raw.status === "done" && raw.source === "solved" && raw.valid_for_polar === true &&
+    raw.converged === true && raw.stalled === false && raw.error === null &&
+    raw.first_order_fallback === false && !order.declared && order.family === "simpleFoam",
+  "Require a solved simpleFoam point with an undisclosed order mismatch");
+  requireMatch(order.archiveSha256 === reuse.archiveSha256 && order.archiveBytes === reuse.archiveBytes &&
+    order.generation === reuse.generation && order.crc32c === reuse.crc32c,
+  "Reused archive generation or content changed");
+  const edges = await db.execute<Row>(sql`SELECT * FROM progressive_cfd_evidence_reuses
+    WHERE successor_unit_id=${unit.id}::uuid OR source_attempt_token=${attempt.token}::uuid
+      OR source_result_attempt_id=${raw.id}::uuid LIMIT 2 ${lock ? sql`FOR SHARE` : sql``}`);
+  const [edge] = edges;
+  requireMatch(edges.length === 1 && edge.successor_unit_id === unit.id && edge.source_attempt_token === attempt.token &&
+    edge.source_result_attempt_id === raw.id && edge.source_evidence_signature === evidence.evidence_signature &&
+    edge.source_generation_id === generation.id && edge.source_execution_recipe_id === attempt.execution_recipe_id,
+  "Missing, conflicting or shared reuse receipt");
+  const [binding] = await db.execute<Row>(sql`SELECT target.physical, recipe.source_revision_id, recipe.recipe, revision.snapshot
+    FROM progressive_generation_targets scope
+    JOIN polar_analysis_targets target ON target.id=scope.target_id AND target.airfoil_id=${raw.airfoil_id}::uuid
+    JOIN progressive_cfd_execution_recipes recipe ON recipe.id=${attempt.execution_recipe_id}
+      AND recipe.source_revision_id=scope.revision_id AND recipe.execution_revision_id=${raw.simulation_preset_revision_id}::uuid
+    JOIN simulation_preset_revisions revision ON revision.id=recipe.execution_revision_id
+    WHERE scope.generation_id=${generation.id}::uuid AND scope.target_id=${work.target_id} AND ${unit.aoa_deg}=ANY(scope.angles)
+      AND EXISTS (SELECT FROM progressive_scope_requests request WHERE request.campaign_id=${campaign.id}::uuid
+        AND request.error IS NULL AND request.requested_version=request.processed_version AND request.generation_id=scope.generation_id)
+      AND NOT EXISTS (SELECT FROM registered_short_work_only_windows WHERE ended_at IS NULL)
+      AND NOT EXISTS (SELECT FROM progressive_generation_cohort_targets t JOIN progressive_generation_cohorts c
+        USING(generation_id,cohort) WHERE t.generation_id=scope.generation_id AND t.target_id=scope.target_id AND c.status<>'active')
+      AND NOT EXISTS (SELECT FROM result_wall_withdrawals WHERE result_attempt_id=${raw.id}::uuid)
+    ${lock ? sql`FOR SHARE OF scope,target,recipe,revision` : sql``}`);
+  requireMatch(binding, "Reused credit has a stale scope, outstanding pilot or conflicting hold");
+  requireMatch(analysisContentHash(binding.physical) === work.target_id && same(binding.recipe, unit.recipe) &&
+    analysisContentHash({ sourceRevisionId: binding.source_revision_id, recipe: unit.recipe }) === edge.source_execution_recipe_id &&
+    precisePointMatchesSignedSolver("rans", binding.snapshot, unit.recipe, source.job.request_payload.engineRequest),
+  "Physical target or precise execution recipe changed");
+  return edge;
+}
+
 async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lock: boolean,
-  reviewed?: AmbiguousRansForceGenerationManifest, pendingCallbackRepairId?: string, scheme?: SchemeReview,
+  reviewed?: AmbiguousRansForceGenerationManifest, pendingCallbackRepairId?: string, scheme?: SchemeReview | ReusedSchemeReview,
   clocks?: FieldClocks) {
+  const reused = scheme && "reuse" in scheme ? scheme : undefined;
   const staleRecovery = chosen.recovery === "stale-selected-rans-v2";
   const plans: AmbiguousRansForceGenerationPlan[] = [];
   const pins: unknown[] = [];
@@ -447,7 +539,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       JOIN progressive_generations generation ON generation.id=work.generation_id
       JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id
       WHERE evidence.result_attempt_id=${raw.id}::uuid
-      ${lock ? sql`FOR UPDATE OF attempt,unit,work,generation,campaign` : sql``}`);
+      ${lock ? sql`FOR UPDATE OF attempt,unit,work,generation,campaign ${reused ? sql`FOR SHARE OF evidence` : sql``}` : sql``}`);
     requireMatch(chosen.scope === "hub" ? receipt && receipt.evidence.evidence_signature === expected.evidenceSignature &&
       receipt.attempt.sim_job_id === expected.simJobId && receipt.unit.aoa_deg === raw.aoa_deg && receipt.work.stage === source.scope.stage &&
       receipt.generation.id === source.scope.generationId && receipt.generation.epoch_id === source.scope.epochId &&
@@ -470,6 +562,13 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
     if (endpoint) requireMatch(receipt?.work.stage === 3 && receipt.unit.purpose === "precise" &&
       (classification?.state === "accepted" || !needsRejection(classification, reason)),
     `${raw.id}: field repair requires an accepted or already withdrawn precise receipt`);
+    const edge = reused && await reviewedReuse(db, reused, raw, receipt!, source, order!, lock);
+    if (scheme && !clocks && !reused) {
+      const conflict = await db.execute(sql`SELECT FROM progressive_cfd_evidence_reuses
+        WHERE successor_unit_id=${receipt!.unit.id}::uuid OR source_attempt_token=${receipt!.attempt.token}::uuid
+           OR source_result_attempt_id=${raw.id}::uuid LIMIT 1`);
+      requireMatch(!conflict.length, "A reuse receipt requires independent review");
+    }
     const rejectAttempt = needsRejection(classification, reason);
     const clearCurrentPointer = raw.cell.current_result_attempt_id === raw.id;
     let currentProjection: Row | undefined;
@@ -512,6 +611,9 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       `${raw.id}: stale completion has no ordinary retry allocation remaining`);
       historicalAcceptance = await verifyStaleSelectedRansAcceptance(db, raw, pair, lock);
       if (previous) requireMatch(same(previous, historicalAcceptance), `${raw.id}: reviewed historical acceptance changed`);
+    }
+    if (staleRecovery || reused) {
+      requireMatch(receipt, "Missing precise receipt");
       history = await db.execute<Row>(sql`SELECT attempt.*,to_jsonb(job) AS job,to_jsonb(stop) AS stop
         FROM progressive_cfd_attempts attempt JOIN sim_jobs job ON job.id=attempt.sim_job_id
         JOIN progressive_cfd_execution_stops stop ON stop.sim_job_id=job.id AND stop.engine_job_id=job.engine_job_id
@@ -549,7 +651,9 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
         NOT EXISTS (SELECT FROM progressive_cfd_recovery_plans recovery WHERE recovery.unit_id=${receipt.unit.id}::uuid) AND
         NOT EXISTS (SELECT FROM progressive_cfd_budget_extensions extension WHERE extension.unit_id=${receipt.unit.id}::uuid) AND
         NOT EXISTS (SELECT FROM progressive_publication_recoveries recovery WHERE recovery.unit_id=${receipt.unit.id}::uuid) AND
-        NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses reuse WHERE reuse.successor_unit_id=${receipt.unit.id}::uuid) AND
+        ${reused ? sql`NOT EXISTS (SELECT FROM progressive_ambiguous_rans_retry_authorizations auth
+          WHERE auth.unit_id=${receipt.unit.id}::uuid)` :
+          sql`NOT EXISTS (SELECT FROM progressive_cfd_evidence_reuses reuse WHERE reuse.successor_unit_id=${receipt.unit.id}::uuid)`} AND
         NOT EXISTS (SELECT FROM progressive_cfd_attempts old JOIN progressive_cfd_evidence evidence ON evidence.attempt_token=old.token
           JOIN result_classifications quality ON quality.result_attempt_id=evidence.result_attempt_id
           WHERE old.unit_id=${receipt.unit.id}::uuid AND old.token<>${receipt.attempt.token}::uuid
@@ -574,8 +678,12 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
           WHERE history.unit_id=${receipt?.unit.id}::uuid AND (
             EXISTS (SELECT FROM progressive_remote_dispatches dispatch JOIN sync_sweep_promises promise ON promise.id=dispatch.promise_id
               WHERE dispatch.sim_job_id=parent.id AND promise.status='active') OR
-            EXISTS (SELECT FROM sim_jobs child WHERE child.parent_job_id=parent.id OR
-              child.request_payload#>>'{engineRequest,continue_from,engine_job_id}'=parent.id::text) OR
+            EXISTS (SELECT FROM sim_jobs child WHERE child.parent_job_id=parent.id) OR
+            -- 0261 indexes the bounded continuation ID. A UUID text match
+            -- necessarily has 36 bytes, including for a historical parent.
+            EXISTS (SELECT FROM sim_jobs child WHERE
+              CASE WHEN octet_length(child.request_payload#>>'{engineRequest,continue_from,engine_job_id}')<=36
+                THEN child.request_payload#>>'{engineRequest,continue_from,engine_job_id}' END=parent.id::text) OR
             EXISTS (SELECT FROM progressive_worker_evidence_delivery_claims claim WHERE claim.sim_job_id=parent.id) OR
             EXISTS (SELECT FROM sync_remote_result_deliveries delivery WHERE delivery.sim_job_id=parent.id
               AND delivery.state NOT IN ('delivered','superseded')) OR
@@ -589,7 +697,8 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
             EXISTS (SELECT FROM progressive_worker_report_conflicts q WHERE q.sim_job_id=parent.id) OR
             EXISTS (SELECT FROM progressive_report_archive_members q WHERE q.sim_job_id=parent.id AND q.member_kind='conflict')))
         AS safe`);
-      requireMatch(closed?.safe === true && source.repairSafe && receipt?.latest && receipt.attempt.outcome === "complete" &&
+      requireMatch(closed?.safe === true && source.repairSafe && receipt.latest &&
+        (reused ? ["failed", "complete"].includes(receipt.attempt.outcome) : receipt.attempt.outcome === "complete") &&
         receipt.evidence.budget_guard_exhausted === false && receipt.attempt.finished_at !== null &&
         raw.cell.sim_job_id === expected.simJobId && raw.cell.status === "done",
       `${raw.id}: stale completion has newer evidence, unsettled delivery or conflicting execution ownership`);
@@ -643,7 +752,18 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       receipt.work.lease_token === null && receipt.work.lease_owner === null && receipt.work.lease_until === null,
     `${raw.id}: stale pair is not an unleased current closed precise completion`);
     const { repairSafe, ...origin } = source;
-    const sourceSignature = analysisContentHash(json({ raw: { ...raw, cell: undefined }, source: origin }));
+    if (reused) {
+      const replay = receipt?.unit.state === "gap" && receipt.unit.error === reason &&
+        classification?.state === "rejected" && !rejectAttempt && raw.cell.current_result_attempt_id === null &&
+        projectionRepairAllowed && (!projection || !needsRejection(projection, reason));
+      requireMatch(classification && !classification.superseded_by_result_id &&
+        (!projection || !projection.superseded_by_result_id && (!projection.result_attempt_id || projection.result_attempt_id === raw.id)) &&
+        (replay || gap && !receipt?.unit.error && clearCurrentPointer && classification.state === "accepted" &&
+          (!projection || projection.state === "accepted")),
+      "Reused completion has conflicting classification, selection or accounting");
+    }
+    const sourceSignature = analysisContentHash(json({ raw: { ...raw, cell: undefined }, source: origin,
+      ...(edge ? { edge, history, evidence: receipt!.evidence } : {}) }));
     plans.push({
       resultAttemptId: raw.id, resultId: raw.result_id, simJobId: expected.simJobId,
       ...(order ? { scheme: order } : {}),
@@ -665,6 +785,7 @@ async function inspect(db: DB, chosen: AmbiguousRansForceGenerationSelection, lo
       attentionGenerationId: gap && receipt!.generation.status === "complete" ? receipt!.generation.id : null,
       attentionCampaignId: gap && receipt!.campaign.status === "completed" ? receipt!.campaign.id : null,
       unitRepair: chosen.scope === "hz" ? "standalone mirror; canonical repair belongs to hub"
+        : gap && reused ? "withdraw only this precise completion; retain the reuse receipt and all accounting, no retry"
         : gap ? "closed current precise receipt becomes a gap; separate corrected-engine recovery required"
           : !source.repairSafe ? "unit retained; dependent execution or delivery owns separate work"
             : "unit retained; not a current closed completion receipt",
@@ -745,6 +866,27 @@ export async function withdrawSteadyMomentum(
   return runWithdrawal<SchemeWithdrawalManifest>(db, chosen, SCHEME_WITHDRAWAL, options, scheme);
 }
 
+/** A reviewed reuse edge is a separate authority, never a retry approval. */
+export async function withdrawReusedSteadyMomentum(
+  db: DB, input: ReusedSchemeReview,
+  options: { apply?: boolean; manifest?: ReusedSchemeManifest } = {},
+) {
+  requireMatch(input?.reuse, "Supply one exact reviewed reuse");
+  const { reuse, ...scope } = input;
+  const scheme = checkedMomentumScope(scope);
+  requireMatch(scheme.attempts.length === 1 && Object.keys(reuse).sort().join(",") ===
+    "aoaDeg,archiveBytes,archiveSha256,crc32c,generation,sourceAttemptToken,sourceExecutionRecipeId,sourceGenerationId,successorUnitId,targetId" &&
+    [reuse.successorUnitId, reuse.sourceAttemptToken, reuse.sourceGenerationId].every(v => typeof v === "string" && UUID.test(v)) &&
+    [reuse.sourceExecutionRecipeId, reuse.targetId, reuse.archiveSha256].every(v => typeof v === "string" && SHA.test(v)) &&
+    Number.isFinite(reuse.aoaDeg) && Number.isSafeInteger(reuse.archiveBytes) && reuse.archiveBytes > 0 &&
+    typeof reuse.generation === "string" && /^[1-9][0-9]{0,19}$/.test(reuse.generation) &&
+    typeof reuse.crc32c === "string" && /^[A-Za-z0-9+/]{6}==$/.test(reuse.crc32c),
+  "Supply one exact reuse, angle, recipe and generation-pinned archive");
+  const { resultAttemptId, resultId, simJobId, evidenceSignature } = scheme.attempts[0];
+  const chosen = select({ scope: "hub", attempts: [{ resultAttemptId, resultId, simJobId, evidenceSignature }] });
+  return runWithdrawal<ReusedSchemeManifest>(db, chosen, REUSED_SCHEME_WITHDRAWAL, options, { ...scheme, reuse: { ...reuse } });
+}
+
 /** Independent review. A field lag is neither an order mismatch nor a retry grant. */
 export async function withdrawStaleRansFields(
   db: DB, input: SchemeReview, members: Record<string, FieldClockMembers>,
@@ -761,9 +903,9 @@ export async function withdrawStaleRansFields(
   return runWithdrawal<FieldWithdrawalManifest>(db, chosen, FIELD_WITHDRAWAL, options, scheme, clocks);
 }
 
-async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | SchemeWithdrawalManifest | FieldWithdrawalManifest>(
+async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | SchemeWithdrawalManifest | ReusedSchemeManifest | FieldWithdrawalManifest>(
   db: DB, chosen: AmbiguousRansForceGenerationSelection, kind: T["kind"],
-  options: { apply?: boolean; manifest?: T }, scheme?: SchemeReview, clocks?: FieldClocks,
+  options: { apply?: boolean; manifest?: T }, scheme?: SchemeReview | ReusedSchemeReview, clocks?: FieldClocks,
 ) {
   const reviewed = options.manifest;
   const selection = scheme ?? chosen;
@@ -781,9 +923,17 @@ async function runWithdrawal<T extends AmbiguousRansForceGenerationManifest | Sc
       : sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`);
     await tx.execute(sql`SET LOCAL statement_timeout='30s'`);
     await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
-    if (options.apply) await acquireProgressiveAdmissionLock(tx);
+    if (options.apply && scheme && "reuse" in scheme) {
+      // Protect the absence of even an expired but unended pilot before
+      // taking a snapshot. Never wait behind a window open or close.
+      await tx.execute(sql`LOCK TABLE registered_short_work_only_windows IN SHARE MODE NOWAIT`);
+      await tx.execute(sql`SELECT id FROM calculation_epochs WHERE current FOR SHARE`);
+      await acquireProgressiveAdmissionLock(tx);
+      await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${scheme.campaignId}::uuid FOR UPDATE NOWAIT`);
+      await fenceReusedCell(tx, scheme);
+    } else if (options.apply) await acquireProgressiveAdmissionLock(tx);
     const inspected = await inspect(tx, chosen, options.apply === true,
-      reviewed?.kind === SCHEME_WITHDRAWAL || reviewed?.kind === FIELD_WITHDRAWAL ? undefined : reviewed,
+      reviewed?.kind === STALE_PAIR_KIND || reviewed?.kind === KIND ? reviewed : undefined,
       undefined, scheme, clocks);
     const unsigned = { kind, selection, plan: inspected.plans, stateSignature: inspected.stateSignature };
     const manifest = { ...unsigned, signature: analysisContentHash(unsigned) } as T;

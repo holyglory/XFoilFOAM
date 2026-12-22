@@ -2295,6 +2295,7 @@ async function fitFixture(
   angles = [-2, 0, 2],
   maximumUnits?: number,
   proveFastPair = false,
+  minimumCriticalMach?: number,
 ) {
   const fixture = await cfdEvidenceFixture(
     32.173 + (sequence + 1) / 100,
@@ -2304,7 +2305,7 @@ async function fitFixture(
     false,
     undefined,
     {},
-    maximumUnits, false, false, 1, { proveFastPair },
+    maximumUnits, false, false, 1, { proveFastPair, minimumCriticalMach },
   );
   const [prediction] = await db.execute(sql`
     SELECT id FROM neuralfoil_predictions WHERE target_id = ${fixture.leases[0].targetId}
@@ -2319,11 +2320,11 @@ async function fitFixture(
   return { ...fixture, predictionId: String(prediction.id), acquire };
 }
 
-async function ambiguousRansFitFixture(stage: 2 | 3 = 3, proveFastPair = false) {
+async function ambiguousRansFitFixture(stage: 2 | 3 = 3, proveFastPair = false, minimumCriticalMach?: number) {
   // The real fitting gateway requires a curve prior with at least two
   // increasing angles. Keep that actual campaign/prediction scope, while
   // bounding the solver execution to the one incident angle under test.
-  const fixture = await fitFixture(stage, false, [0, 2], 1, proveFastPair);
+  const fixture = await fitFixture(stage, false, [0, 2], 1, proveFastPair, minimumCriticalMach);
   expect(fixture.leases).toHaveLength(1);
   expect(fixture.leases[0]).toMatchObject({ stage, alpha: 0 });
   expect(fixture.composed.request.aoa?.angles).toEqual([0]);
@@ -25679,9 +25680,10 @@ describe("exact ambiguous RANS maintenance", () => {
   }
 
   async function legacySource(state: LegacyState = "accepted", historyModel = false, attempts: 1 | 2 = 1,
-    includeOriginalManifest = false, momentum?: "hidden" | "declared" | "stale-fields" | "wall" | "wall-mismatch",
+    includeOriginalManifest = false, momentum?: "hidden" | "reused" | "declared" | "stale-fields" | "wall" | "wall-mismatch",
     wallStage: 2 | 3 = 3, sibling?: "healthy" | "withdraw") {
-    let fixture = await ambiguousRansFitFixture(wallStage, momentum === "hidden");
+    const reused = momentum === "reused";
+    let fixture = await ambiguousRansFitFixture(wallStage, momentum === "hidden" || reused, reused ? 0.8 : undefined);
     if (attempts === 2) {
       // Establish the earlier charged failure and its replacement through the
       // existing settlement/requeue/claim/composition paths, keeping their
@@ -25795,11 +25797,11 @@ describe("exact ambiguous RANS maintenance", () => {
       ingest_lease_token=NULL,ingest_lease_expires_at=NULL WHERE id=${fixture.composed.jobId}::uuid`);
     // Preserve the historical completion as incident input; invoking the new
     // settlement gate here would already diagnose the ambiguity.
-    await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome='complete',finished_at=clock_timestamp()
+    await db.execute(sql`UPDATE progressive_cfd_attempts SET outcome=${reused ? "failed" : "complete"},finished_at=clock_timestamp()
       WHERE token=${fixture.leases[0].token}::uuid`);
     await db.execute(sql`UPDATE progressive_cfd_units SET state=${state === "needs_urans" ? "gap" : "complete"},error=NULL,
       lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${fixture.leases[0].id}::uuid`);
-    if (momentum === "hidden") {
+    if (momentum === "hidden" || reused) {
       // The unattempted sibling keeps the precise generation active. A
       // terminal all-gap generation is correctly ineligible for assessment.
       expect(await db.execute(sql`SELECT u.aoa_deg FROM progressive_cfd_units u
@@ -27747,6 +27749,138 @@ describe("exact ambiguous RANS maintenance", () => {
     expect(await state()).toEqual(after);
   }, 120_000);
 
+  async function momentumReview(source: Awaited<ReturnType<typeof legacySource>>) {
+    const { id } = source;
+    const original = source.fixture.leases[0];
+    const [pin] = await db.execute<MaintenanceRow>(sql`SELECT ar.id,ar.blob_id,m.artifact_id,d.sha256,
+        b.generation,b.sha256 AS archive_sha,b.byte_size,b.crc32c,a.execution_recipe_id,
+        c.current_plan_revision_id AS plan
+      FROM solver_evidence_archives ar JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id
+      JOIN solver_evidence_blobs b ON b.id=ar.blob_id
+      JOIN progressive_cfd_attempts a ON a.token=${original.token}::uuid
+      JOIN solver_evidence_artifacts d ON d.id=m.artifact_id JOIN sim_campaigns c ON c.id=${original.campaignId}::uuid
+      WHERE ar.result_attempt_id=${id}::uuid AND ar.state='current' AND m.member_path='openfoam/system/fvSchemes'`);
+    const entry = { ...source.selection.attempts[0], unitId: original.id, archiveId: String(pin.id),
+      blobId: String(pin.blob_id), dictionaryId: String(pin.artifact_id), dictionarySha256: String(pin.sha256) };
+    const scope = { campaignId: original.campaignId, epochId: original.epochId, generationId: original.generationId,
+      planRevisionId: String(pin.plan) };
+    const selection = { ...scope, attempts: [entry] };
+    const immutable = () => db.execute(sql`SELECT to_jsonb(raw) AS original,to_jsonb(a) AS attempt,to_jsonb(e) AS receipt,
+        to_jsonb(reuse) AS reuse,to_jsonb(ar) AS archive,to_jsonb(m) AS membership,to_jsonb(d) AS dictionary
+      FROM result_attempts raw JOIN progressive_cfd_evidence e ON e.result_attempt_id=raw.id
+      JOIN progressive_cfd_attempts a ON a.token=e.attempt_token JOIN solver_evidence_archives ar ON ar.result_attempt_id=raw.id
+      JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id JOIN solver_evidence_artifacts d ON d.id=m.artifact_id
+      LEFT JOIN progressive_cfd_evidence_reuses reuse ON reuse.source_result_attempt_id=raw.id
+      WHERE raw.id=${id}::uuid ORDER BY m.member_path`);
+    return { entry, scope, selection, immutable, reuse: {
+      sourceAttemptToken: original.token, successorUnitId: original.id, sourceGenerationId: original.generationId,
+      sourceExecutionRecipeId: String(pin.execution_recipe_id), targetId: original.targetId, aoaDeg: original.alpha,
+      generation: String(pin.generation), archiveBytes: Number(pin.byte_size), archiveSha256: String(pin.archive_sha), crc32c: String(pin.crc32c),
+    } };
+  }
+
+  it("withdraws reviewed steady momentum mismatches from one paused reused precise credit only", async () => {
+    const { withdrawReusedSteadyMomentum: withdraw, withdrawSteadyMomentum } =
+      await import("../src/recover-ambiguous-rans-force-generations");
+    const { writeFile, rm } = await import("node:fs/promises");
+    const source = await legacySource("accepted", false, 1, false, "reused");
+    const { fixture, id, resultId } = source;
+    const { selection, scope, reuse, immutable } = await momentumReview(source);
+    expect(fixture.composed.request.solver?.flow_solver_family).toBe("simpleFoam");
+    const reviewed = { ...selection, reuse };
+    const unit = fixture.leases[0];
+    const pause = () => db.execute(sql`UPDATE sim_campaigns SET status='paused' WHERE id=${scope.campaignId}::uuid`);
+    await expect(withdraw(db, reviewed)).rejects.toThrow("paused");
+    await pause();
+    await expect(withdraw(db, reviewed)).rejects.toThrow("reuse receipt");
+    // Historical completion was awarded through a reuse, independently of
+    // the original attempt outcome. Keep that receipt and its charged time.
+    await db.execute(sql`INSERT INTO progressive_cfd_evidence_reuses (successor_unit_id,source_attempt_token,
+        source_result_attempt_id,source_evidence_signature,source_generation_id,source_execution_recipe_id)
+      SELECT a.unit_id,a.token,e.result_attempt_id,e.evidence_signature,${scope.generationId}::uuid,a.execution_recipe_id
+      FROM progressive_cfd_attempts a JOIN progressive_cfd_evidence e ON e.attempt_token=a.token WHERE a.token=${unit.token}::uuid`);
+    const before = await immutable();
+    expect(before).toMatchObject([{ reuse: { source_result_attempt_id: id } }, { reuse: { source_attempt_token: unit.token } }]);
+    const state = () => db.execute(sql`SELECT u.state,u.active_seconds,u.attempts,u.lease_token,w.state AS work,
+        g.status AS generation,g.stage,c.status AS campaign,q.state AS quality,q.reasons,cell.current_result_attempt_id,
+        EXISTS(SELECT FROM progressive_ambiguous_rans_retry_authorizations a WHERE a.unit_id=u.id) AS granted
+      FROM progressive_cfd_units u JOIN progressive_work w ON w.id=u.work_id
+      JOIN progressive_generations g ON g.id=w.generation_id JOIN sim_campaigns c ON c.id=g.campaign_id
+      JOIN results cell ON cell.id=${resultId}::uuid JOIN result_classifications q ON q.result_attempt_id=${id}::uuid
+      WHERE u.id=${unit.id}::uuid`);
+    const [initial] = await state();
+    expect(initial).toMatchObject({ state: "complete", active_seconds: 60, attempts: 1, campaign: "paused",
+      generation: "active", work: "pending", quality: "accepted", current_result_attempt_id: id, granted: false });
+    await expect(withdrawSteadyMomentum(db, selection)).rejects.toThrow("independent review");
+    await expect(withdraw(db, { ...reviewed, campaignId: randomUUID() })).rejects.toThrow();
+    await expect(withdraw(db, { ...reviewed, attempts: [...selection.attempts, ...selection.attempts] })).rejects.toThrow();
+    for (const change of [{ aoaDeg: 2 }, { targetId: "e".repeat(64) }, { generation: "999" }, { archiveBytes: 1 },
+      { sourceAttemptToken: randomUUID() }, { sourceGenerationId: randomUUID() }, { successorUnitId: randomUUID() },
+      { sourceExecutionRecipeId: "d".repeat(64) }, { archiveSha256: "a".repeat(64) }, { crc32c: "AAAAAA==" }]) {
+      await expect(withdraw(db, { ...reviewed, reuse: { ...reuse, ...change } })).rejects.toThrow();
+    }
+    const path = resolve(workerMedia.directory, `review-${id}.json`);
+    const cli = async (mode: string, input: unknown) => {
+      await writeFile(path, JSON.stringify(input));
+      return JSON.parse(execFileSync(process.execPath, ["--import", "tsx", "src/recover-steady-momentum.ts", mode, path],
+        { cwd: resolve(ROOT, "packages/db"), env: { ...process.env, DATABASE_URL: targetUrl.toString() },
+          timeout: 45_000, encoding: "utf8" }));
+    };
+    const reason = "rans-momentum-scheme-mismatch";
+    try {
+      const { manifest } = await cli("--preview-reuse", reviewed);
+      expect(manifest).toMatchObject({ kind: "withdraw-verified-reused-steady-momentum-v1", selection: reviewed,
+        plan: [{ resultAttemptId: id, gapUnitId: unit.id, gapWorkId: null, classificationBefore: "accepted",
+          clearCurrentPointer: true, rejectAttempt: true, scheme: { requested: "linearUpwind", effective: "upwind", reason } }] });
+      await expect(withdrawSteadyMomentum(db, selection, { apply: true, manifest })).rejects.toThrow("manifest changed");
+      await expect(withdraw(db, reviewed, { apply: true, manifest: { ...manifest, plan: [] } })).rejects.toThrow("manifest changed");
+      await db.transaction(async tx => {
+        await tx.execute(sql`LOCK TABLE registered_short_work_only_windows IN ROW EXCLUSIVE MODE`);
+        await expect(withdraw(db, reviewed, { apply: true, manifest })).rejects.toMatchObject({ code: "55P03" });
+      });
+      const solverId = randomUUID();
+      const pilot = { version: 5, ...scope, solverId };
+      await db.execute(sql`INSERT INTO registered_remote_solvers
+        (id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises)
+        VALUES (${solverId}::uuid,${randomUUID()},'isolated reuse fence',1,1,1)`);
+      try {
+        await db.execute(sql`INSERT INTO registered_short_work_only_windows
+          (id,solver_id,plan,plan_sha256,opened_at,expires_at)
+          VALUES (${randomUUID()}::uuid,${solverId}::uuid,${JSON.stringify(pilot)}::jsonb,${analysisContentHash(pilot)},
+            now()-interval '2 hours',now()-interval '1 hour')`);
+        await expect(withdraw(db, reviewed, { apply: true, manifest })).rejects.toThrow("outstanding pilot");
+      } finally {
+        await db.execute(sql`DELETE FROM registered_remote_solvers WHERE id=${solverId}::uuid`);
+      }
+      await db.transaction(async tx => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`result-review-verdict:${resultId}`},0))`);
+        await expect(withdraw(db, reviewed, { apply: true, manifest })).rejects.toThrow("busy");
+      });
+      await db.execute(sql`UPDATE sim_campaigns SET status='active' WHERE id=${scope.campaignId}::uuid`);
+      await expect(withdraw(db, reviewed, { apply: true, manifest })).rejects.toThrow("paused");
+      await pause();
+      expect(await state()).toEqual([initial]);
+      expect(await immutable()).toEqual(before);
+      const refreshed = await withdraw(db, reviewed);
+      expect(await cli("--apply-reuse", refreshed.manifest)).toMatchObject({ applied: true, unchanged: false });
+      const after = [{ ...initial, state: "gap", quality: "rejected", current_result_attempt_id: null, reasons: [reason] }];
+      expect(await state()).toEqual(after);
+      await expect(readHistoricalProgressiveFit(db, source.modelId)).rejects.toThrow("excluded");
+      const refit = (await fixture.acquire())!;
+      const request = buildProgressiveFitRequest(refit);
+      expect(request.observations.filter(o => o.attempt_id === id)).toMatchObject([
+        { eligible: false, coefficients: null, exclusion_reason: reason }]);
+      expect(request.histories).toEqual([]);
+      const response = await fitUsingPython(request);
+      expect(response.estimate.contributors.some(row => row.attempt_id === id)).toBe(false);
+      const stored = await storeProgressivePolarFit(db, refit, request, response);
+      expect(await withdraw(db, reviewed, { apply: true, manifest: refreshed.manifest })).toMatchObject({ unchanged: true });
+      expect((await readHistoricalProgressiveFit(db, stored)).request).toEqual(request);
+      expect(await immutable()).toEqual(before);
+      expect(await state()).toEqual(after);
+    } finally { await rm(path, { force: true }); }
+  }, 120_000);
+
   it.each(["hidden", "declared"] as const)(
     "withdraws reviewed steady momentum mismatches, preserves custody and refits without retry (%s)", async disclosure => {
       const { withdrawSteadyMomentum: withdraw, recoverAmbiguousRansForceGenerations: legacy } =
@@ -27757,22 +27891,7 @@ describe("exact ambiguous RANS maintenance", () => {
       const projection = await attachCurrentInterpretationProjection(id);
       const history = await projection.history();
       const original = fixture.leases[0];
-      const [pin] = await db.execute<MaintenanceRow>(sql`SELECT ar.id,ar.blob_id,m.artifact_id,d.sha256,
-          c.current_plan_revision_id AS plan
-        FROM solver_evidence_archives ar JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id
-        JOIN solver_evidence_artifacts d ON d.id=m.artifact_id JOIN sim_campaigns c ON c.id=${original.campaignId}::uuid
-        WHERE ar.result_attempt_id=${id}::uuid AND ar.state='current' AND m.member_path='openfoam/system/fvSchemes'`);
-      const entry = { ...source.selection.attempts[0], unitId: original.id, archiveId: String(pin.id),
-        blobId: String(pin.blob_id), dictionaryId: String(pin.artifact_id), dictionarySha256: String(pin.sha256) };
-      const scope = { campaignId: original.campaignId, epochId: original.epochId, generationId: original.generationId,
-        planRevisionId: String(pin.plan) };
-      const selection = { ...scope, attempts: [entry] };
-      const immutable = () => db.execute(sql`SELECT to_jsonb(raw) AS original,to_jsonb(a) AS attempt,to_jsonb(e) AS receipt,
-          to_jsonb(ar) AS archive,to_jsonb(m) AS membership,to_jsonb(d) AS dictionary
-        FROM result_attempts raw JOIN progressive_cfd_evidence e ON e.result_attempt_id=raw.id
-        JOIN progressive_cfd_attempts a ON a.token=e.attempt_token JOIN solver_evidence_archives ar ON ar.result_attempt_id=raw.id
-        JOIN solver_evidence_artifact_members m ON m.archive_id=ar.id JOIN solver_evidence_artifacts d ON d.id=m.artifact_id
-        WHERE raw.id=${id}::uuid ORDER BY m.member_path`);
+      const { selection, scope, entry, immutable } = await momentumReview(source);
       const before = await immutable();
       expect(before).toHaveLength(2);
       await expect(readHistoricalProgressiveFit(db, source.modelId)).rejects.toThrow("excluded momentum scheme");
