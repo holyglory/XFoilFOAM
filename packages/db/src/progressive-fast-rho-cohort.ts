@@ -5,21 +5,22 @@ import { tryProgressiveAdmissionLock } from "./progressive-admission-lock";
 import { SUBSONIC_THROUGH_PRECISE_POLICY } from "./progressive-execution-policy";
 import { fastRansCreditSql } from "./progressive-fast-rans-credit";
 import {
-  FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT,
+  FAST_RHO_TAIL_RECIPE, cohortKind, rhoPilot, REGISTERED_FINITE_D, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT,
   RHO_TAIL_LIMIT, RhoTailAuthorityError, isRhoCohortPolicy, type RhoCohortPolicy,
 } from "./progressive-fast-rho-tail";
-import { previousRhoCohort } from "./progressive-fast-rho-predecessor";
+import { previousCompactCohort, previousRhoCohort } from "./progressive-fast-rho-predecessor";
 import { inspectRhoCohort, type FastRhoTailScope } from "./progressive-fast-rho-tail-policy";
 import { assertProgressiveStorageEvidenceRecoveryHost } from "./progressive-storage-recovery-scope";
 import { targetedDiagnosticTransaction, TARGETED_DIAGNOSTIC_SHA, TARGETED_DIAGNOSTIC_UUID } from "./progressive-targeted-diagnostic-state";
 import { steadyMaintenanceBinding } from "./registered-steady-maintenance";
 
-export { REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, isRhoCohortPolicy };
+export { REGISTERED_FINITE_D, REGISTERED_RHO_COHORT, REGISTERED_RHO_COMPACT, isRhoCohortPolicy };
 export interface FastRhoCohortScope extends FastRhoTailScope {
   scopeSignature: string;
   pilotWindowId: string;
   // Omission preserves the original V4 operator input and digest.
   policy?: RhoCohortPolicy;
+  applicationSha256?: string;
 }
 type Registration = {
   workerInstanceId: string; workerName: string; credentialVersion: number; workerBuild: string | null;
@@ -34,7 +35,10 @@ function requireCohort(value: unknown, reason: string): asserts value {
 }
 
 export function validateFastRhoCohort(input: FastRhoCohortScope): FastRhoCohortScope {
-  const {policy,...scope} = input;
+  const {policy,applicationSha256,...scope} = input;
+  requireCohort(policy===REGISTERED_FINITE_D
+    ? typeof applicationSha256==="string" && TARGETED_DIAGNOSTIC_SHA.test(applicationSha256)
+    : !Object.hasOwn(input,"applicationSha256"),"only finite D requires an exact reviewed application digest");
   requireCohort((Object.hasOwn(input,"policy") ? isRhoCohortPolicy(policy) : policy===undefined) &&
     Object.keys(scope).sort().join() ===
       "campaignId,epochId,expiresAt,generationId,pilotWindowId,planRevisionId,scopeSignature,solverId,unitIds" &&
@@ -46,7 +50,8 @@ export function validateFastRhoCohort(input: FastRhoCohortScope): FastRhoCohortS
     typeof input.expiresAt==="string" && Number.isFinite(Date.parse(input.expiresAt)) &&
     new Date(input.expiresAt).toISOString()===input.expiresAt,
     "exact pilot, paused scope, UTC expiry and 1–96 distinct unit IDs required");
-  return {...scope,...(policy===REGISTERED_RHO_COMPACT ? {policy} : {}),unitIds:[...scope.unitIds]};
+  return {...scope,...(policy && policy!==REGISTERED_RHO_COHORT ? {policy} : {}),
+    ...(policy===REGISTERED_FINITE_D ? {applicationSha256} : {}),unitIds:[...scope.unitIds]};
 }
 
 // A completed window is not scientific proof. Require the exact v3 list, every
@@ -98,6 +103,7 @@ async function previousPilot(db: DB, s: FastRhoCohortScope) {
 
 async function prepare(db: DB, scope: FastRhoCohortScope, lock: boolean) {
   const {unitIds,policy=REGISTERED_RHO_COHORT,...identity} = scope;
+  const finite = policy===REGISTERED_FINITE_D;
   const compact = policy===REGISTERED_RHO_COMPACT;
   const [epoch] = await db.execute(sql`SELECT id FROM calculation_epochs WHERE current AND id=${scope.epochId}::uuid FOR SHARE`);
   requireCohort(epoch && await tryProgressiveAdmissionLock(db),"obsolete epoch or admission busy");
@@ -115,15 +121,18 @@ async function prepare(db: DB, scope: FastRhoCohortScope, lock: boolean) {
     FOR UPDATE OF c,g NOWAIT FOR SHARE OF passes,ordering NOWAIT`);
   requireCohort(current,"current paused subsonic FAST plan required");
   const worker = await steadyMaintenanceBinding(db,scope.solverId,new Date(scope.expiresAt));
-  requireCohort(worker && worker.capabilities.fastRhoTailGatewayVersion===1 &&
+  requireCohort(worker && (finite ? worker.capabilities.fastFiniteDGatewayVersion===1 &&
+    !!worker.capabilities.fastFiniteDEngineBuild && !!worker.plan.workerBuild &&
+    worker.plan.cpuCapacity===96 && worker.plan.cpuBudget===96 : worker.capabilities.fastRhoTailGatewayVersion===1) &&
     (!compact || worker.capabilities.fastRhoTailV2GatewayVersion===2) &&
     worker.plan.maxActivePolarPromises>0 && worker.plan.cpuCapacity>0,"registered rho gateway or capacity unavailable");
-  const pilot = await (compact ? previousRhoCohort : previousPilot)(db,scope);
-  const members = await inspectRhoCohort(db,scope,lock,compact ? "rho_tail_v2" : "rho_tail");
+  const pilot = await (finite ? previousCompactCohort : compact ? previousRhoCohort : previousPilot)(db,scope);
+  const members = await inspectRhoCohort(db,scope,lock,cohortKind(policy));
   const units = members.map(m=>m.receipt);
   requireCohort(new Set(units.map(u=>u.targetId)).size===units.length,"one unit per target required");
   const memberHashes = units.map(receipt=>analysisContentHash(receipt));
-  const header = {...identity,policy,recipe:compact ? FAST_RHO_TAIL_RECIPE_V2 : FAST_RHO_TAIL_RECIPE,...pilot,
+  const header = {...identity,policy,recipe:rhoPilot(cohortKind(policy)).recipe,...pilot,
+    ...(finite ? {engineBuild:worker.capabilities.fastFiniteDEngineBuild!} : {}),
     worker:cohortRegistration(worker.plan),memberCount:units.length,membersSha256:analysisContentHash(memberHashes)};
   return {review:{header,units},reviewSha256:analysisContentHash(header),memberHashes};
 }
@@ -154,7 +163,7 @@ export async function rhoCohortHeader(db: DB, digest: string, solverId: string, 
         AND NOT EXISTS (SELECT FROM progressive_fast_rho_cohort_disables d WHERE d.review_sha256=c.review_sha256)`}`);
   const h = row?.header as RhoCohortHeader | undefined;
   return h && isRhoCohortPolicy(h.policy) && analysisContentHash(h)===digest &&
-    h.recipe===(h.policy===REGISTERED_RHO_COMPACT ? FAST_RHO_TAIL_RECIPE_V2 : FAST_RHO_TAIL_RECIPE) ? h : null;
+    h.recipe===rhoPilot(cohortKind(h.policy)).recipe ? h : null;
 }
 
 // Operator window preview/open only. Require a fully intact approval with no
@@ -172,11 +181,12 @@ export async function checkUnopenedRhoCohort(db: DB, digest: string, solverId: s
   requireCohort(rows.length===h.memberCount && rows.every((r,i)=>r.position===i && hashes[i]===r.receipt_sha256) &&
     analysisContentHash(hashes)===h.membersSha256,"incomplete or previously spent cohort");
   const scope = {...h,unitIds:rows.map(r=>String(r.unit_id))};
+  const finite = h.policy===REGISTERED_FINITE_D;
   const compact = h.policy===REGISTERED_RHO_COMPACT;
-  const pilot = await (compact ? previousRhoCohort : previousPilot)(db,scope);
+  const pilot = await (finite ? previousCompactCohort : compact ? previousRhoCohort : previousPilot)(db,scope);
   requireCohort(pilot.pilotReviewSha256===h.pilotReviewSha256 &&
     pilot.pilotProofSha256===h.pilotProofSha256,"previous pilot evidence changed");
-  const members = await inspectRhoCohort(db,scope,false,compact ? "rho_tail_v2" : "rho_tail");
+  const members = await inspectRhoCohort(db,scope,false,cohortKind(h.policy));
   requireCohort(members.every((m,i)=>analysisContentHash(m.receipt)===hashes[i]),"approved nominations changed");
 }
 
@@ -200,7 +210,8 @@ async function stored(db: DB, scope: FastRhoCohortScope, digest: string) {
   if (!row) return null;
   const h = row.header as RhoCohortHeader;
   requireCohort(row.review_sha256===digest && analysisContentHash(h)===digest &&
-    analysisContentHash(scope)===analysisContentHash({...(h.policy===REGISTERED_RHO_COMPACT ? {policy:h.policy} : {}),
+    analysisContentHash(scope)===analysisContentHash({...(h.policy!==REGISTERED_RHO_COHORT ? {policy:h.policy} : {}),
+      ...(h.policy===REGISTERED_FINITE_D ? {applicationSha256:h.applicationSha256} : {}),
       campaignId:h.campaignId,epochId:h.epochId,
       generationId:h.generationId,planRevisionId:h.planRevisionId,solverId:h.solverId,pilotWindowId:h.pilotWindowId,
       scopeSignature:h.scopeSignature,expiresAt:h.expiresAt,unitIds:row.ids}),"different cohort or unit order");
@@ -219,8 +230,8 @@ export function activateFastRhoCohort(db: DB, input: FastRhoCohortScope, digest:
       (review_sha256,plan_revision_id,generation_id,solver_id,pilot_window_id,pilot_review_sha256,
        predecessor_review_sha256,header,member_hashes,expires_at)
       VALUES (${digest},${s.planRevisionId}::uuid,${s.generationId}::uuid,${s.solverId}::uuid,${s.pilotWindowId}::uuid,
-        ${s.policy===REGISTERED_RHO_COMPACT ? null : review.header.pilotReviewSha256},
-        ${s.policy===REGISTERED_RHO_COMPACT ? review.header.pilotReviewSha256 : null},
+        ${s.policy && s.policy!==REGISTERED_RHO_COHORT ? null : review.header.pilotReviewSha256},
+        ${s.policy && s.policy!==REGISTERED_RHO_COHORT ? review.header.pilotReviewSha256 : null},
         ${JSON.stringify(review.header)}::jsonb,${sql.param(memberHashes)}::text[],${s.expiresAt}::timestamptz)`);
     const grants = await tx.execute(sql`INSERT INTO progressive_fast_rho_cohort_members
       (unit_id,review_sha256,position,work_id,target_id,receipt,receipt_sha256)

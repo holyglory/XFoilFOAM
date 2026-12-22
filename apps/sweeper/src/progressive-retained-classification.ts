@@ -1,5 +1,5 @@
 import { refreshPolarClassificationsForJob, steadySchemeStatusSql, type DB, type Sql } from "@aerodb/db";
-import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "@aerodb/db/progressive-fast-wake-hold";
+import { fastFiniteDArchivedHoldSql, fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "@aerodb/db/progressive-fast-wake-hold";
 import { FAST_WAKE_MESHER_V1 } from "@aerodb/engine-client";
 import { sql } from "drizzle-orm";
 import { runNotificationDrain } from "./notification-drain";
@@ -134,6 +134,10 @@ export async function classifyRetainedProgressiveEvidence(
       -- A stop notification can beat archive delivery. Do not let this
       -- independent lane classify a pilot on the point receipt alone.
       AND CASE
+        WHEN job.request_payload#>'{engineRequest,solver}' ? 'fast_finite_d_version'
+          OR dispatch.envelope#>'{request,solver}' ? 'fast_finite_d_version'
+        THEN attempt.sim_job_id=job.id AND dispatch.envelope->'request'=job.request_payload->'engineRequest'
+          AND ${fastFiniteDArchivedHoldSql(sql`attempt`)}
         WHEN job.request_payload#>'{engineRequest,solver}' ? 'fast_rho_tail_version'
           OR dispatch.envelope#>'{request,solver}' ? 'fast_rho_tail_version'
         THEN attempt.sim_job_id=job.id AND dispatch.envelope->'request'=job.request_payload->'engineRequest'

@@ -94,6 +94,7 @@ import { mirrorProgressiveRemoteJob } from "./progressive-remote-jobs";
 import { PilotAdmissionBatch, submitProgressiveRemoteJob, type OrdinaryCompactFence } from "./progressive-remote-submission";
 import {
   progressiveWorkerCapabilityMetadata,
+  recordFastFiniteDProbeRequest,
   recordFastRhoTailProbeRequest,
   recordFastRhoTailV2ProbeRequest,
   recordFastGasSelectorProbeRequest,
@@ -1138,7 +1139,7 @@ async function heartbeat(
   // authorize work locally even after its upstream promise stopped. Never
   // infer a drained worker from the hub inventory or free slots alone.
   const capabilities = progressiveMetadata?.progressiveExecution;
-  const pilotProbe = capabilities?.fastRhoTailVersion === 1 || capabilities?.fastRhoTailV2Version === 2 ||
+  const pilotProbe = capabilities?.fastFiniteDVersion === 1 || capabilities?.fastRhoTailVersion === 1 || capabilities?.fastRhoTailV2Version === 2 ||
     capabilities?.fastWakeVersion === 1 ||
     capabilities?.fastGasSelectorVersion === 1 || capabilities?.fastGasSelectorV2Version === 2;
   const idlePilot = pilotProbe && configuredDeploymentRole() === "remote-solver" &&
@@ -1210,6 +1211,7 @@ async function heartbeat(
   }
   if (response.ok && capabilityDb) {
     recordFastWakeProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-wake-probe") === "1");
+    recordFastFiniteDProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-finite-d-probe") === "1");
     recordFastRhoTailProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-rho-tail-probe") === "1");
     recordFastRhoTailV2ProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-rho-tail-v2-probe") === "2");
     recordFastGasSelectorProbeRequest(capabilityDb, solverId, response.headers?.get?.("x-xfoilfoam-fast-gas-selector-probe") === "1");

@@ -1982,6 +1982,13 @@
       "when": 1797897600000,
       "tag": "0282_progressive_model_publication",
       "breakpoints": true
+    },
+    {
+      "idx": 283,
+      "version": "7",
+      "when": 1797901200000,
+      "tag": "0283_paused_fast_finite_d",
+      "breakpoints": true
     }
   ]
 }

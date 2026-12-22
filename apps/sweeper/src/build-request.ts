@@ -71,6 +71,7 @@ export function buildPolarRequest(opts: {
   airfoil: Airfoil;
   setup: SimulationSetupSnapshot;
   /** Only the reviewed progressive composer can use a pilot execution snapshot. */
+  fastFiniteDVersion?: 1;
   fastRhoTailVersion?: 1 | 2;
   fastGasSelectorVersion?: 1 | 2;
   aoaList: number[];
@@ -107,6 +108,14 @@ export function buildPolarRequest(opts: {
   const solverFamily = setup.solver.flowSolverFamily;
   const selector = setup.solver.fastGasSelectorVersion;
   const tail = setup.solver.fastRhoTailVersion;
+  const finite = setup.solver.fastFiniteDVersion;
+  if (finite !== opts.fastFiniteDVersion || (finite !== undefined &&
+      (finite !== 1 || selector !== undefined || tail !== undefined || wave !== 1 ||
+       solverFamily !== "rhoSimpleFoam" || setup.solver.nIterations !== 2300 ||
+       setup.flowState.speedMps !== 166 || setup.mesh.mesher !== "blockmesh-cgrid" ||
+       setup.mesh.targetYPlus !== 40 || setup.solver.timeCoordinate !== undefined ||
+       aoaList.length !== 1 || aoaList[0] !== 0 || speeds !== undefined)))
+    throw new Error("FAST finite D snapshot requires its exact zero-angle progressive assignment");
   if (selector !== opts.fastGasSelectorVersion || (selector !== undefined &&
       ((selector !== 1 && selector !== 2) || tail !== undefined || wave !== 1 || solverFamily !== "rhoSimpleFoam" ||
        setup.solver.nIterations !== 2300 || aoaList.length !== 1 || speeds !== undefined)))
@@ -209,6 +218,8 @@ export function buildPolarRequest(opts: {
       ? { urans_precalc_mesh: meshBlock(setup.uransPrecalcMesh) }
       : {}),
     solver: {
+      ...(finite !== undefined ? { fast_finite_d_version: finite, compressible_startup: "uniform_freestream" as const,
+        compressible_transonic: false as const } : {}),
       ...(tail !== undefined ? { fast_rho_tail_version: tail } : {}),
       ...(selector !== undefined ? { fast_gas_selector_version: selector } : {}),
       ...(solverFamily

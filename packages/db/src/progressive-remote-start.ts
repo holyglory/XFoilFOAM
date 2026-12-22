@@ -7,7 +7,7 @@ import { isFastWakeRequestV1, usesFastWake } from "../../engine-client/src/fast-
 import { assertRegisteredShortWorkOnlyDispatch, RegisteredShortWorkOnlyWait } from "./registered-short-work-only";
 import { observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 import { assertRhoTailExecutionOwner, gasSelectorRequestVersion, rhoTailRequestVersion, RhoTailAuthorityError } from "./progressive-fast-rho-tail";
-import { usesFastRhoTail, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
+import { usesFastFiniteD, usesFastRhoTail, usesFastGasSelector } from "../../engine-client/src/fast-rho-tail";
 import { assertProgressiveCheckpointExecutionOwner, ProgressiveCheckpointAuthorityError } from "./progressive-checkpoint-authority";
 
 export const PROGRESSIVE_REMOTE_START_LEASE_SECONDS = 900;
@@ -80,13 +80,14 @@ export async function authorizeProgressiveRemoteStart(
         kind: "stop",
         reason: "The campaign no longer owns this execution stage",
       };
+    const finite = usesFastFiniteD(initialEnvelope.request);
     const rho = usesFastRhoTail(initialEnvelope.request);
     const compact = initialEnvelope.request.solver?.fast_rho_tail_version === 2;
     const gas = usesFastGasSelector(initialEnvelope.request);
     const wake = usesFastWake(initialEnvelope.request);
     const [solver] = await connection.execute(sql`
       SELECT id, last_heartbeat_at > clock_timestamp() - interval '2 minutes' AS recent
-        ${wake || rho || gas ? sql`, metadata, auth_token_hash IS NOT NULL AND credential_version > 0 AS authenticated` : sql``}
+        ${finite || wake || rho || gas ? sql`, metadata, auth_token_hash IS NOT NULL AND credential_version > 0 AS authenticated` : sql``}
       FROM registered_remote_solvers WHERE id = ${input.solverId}::uuid AND revoked_at IS NULL FOR SHARE
     `);
     const [lockedDispatch] = await connection.execute(sql`
@@ -180,6 +181,9 @@ export async function authorizeProgressiveRemoteStart(
       settings.remote_solver_enabled ||
       !solver.recent ||
       input.pilotWindowId !== pilotWindowId ||
+      (finite && pilotWindowId===undefined) ||
+      canonicalAnalysisJson((job.request_payload as Record<string,unknown>).fastFiniteD ?? null)!==
+        canonicalAnalysisJson(envelope.fastFiniteD ?? null) ||
       (compact && (envelope.fastRhoRollout ? pilotWindowId!==undefined : typeof pilotWindowId!=="string")) ||
       (generation.campaign_status === "paused") !== (pilotWindowId !== undefined)
     )
@@ -236,6 +240,12 @@ export async function authorizeProgressiveRemoteStart(
       sql`SELECT clock_timestamp() AS now`,
     );
     const now = new Date(clock.now as string | Date);
+    if (finite) {
+      const worker = observedProgressiveRemoteCapabilities(solver.metadata, now);
+      if (!solver.authenticated || pilotDeadline===undefined || worker?.fastFiniteDVersion!==1 ||
+          worker.fastFiniteDEngineBuild!==envelope.fastFiniteD?.engineBuild)
+        return {kind:"wait",reason:"Selected worker has not confirmed the reviewed FAST finite D engine"};
+    }
     if (rho) {
       const worker = observedProgressiveRemoteCapabilities(solver.metadata, now);
       if (!solver.authenticated || rhoTailRequestVersion(envelope.request)!==(compact ? 2 : 1) ||

@@ -1,4 +1,4 @@
-import { isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector,
+import { isFastFiniteDRequest, usesFastFiniteD, isFastGasSelectorRequestV1, isFastGasSelectorRequestV2, usesFastGasSelector,
   isFastRhoTailRequestV1, isFastRhoTailRequestV2, usesFastRhoTail } from "./fast-rho-tail";
 import { isFastWakeRequestV1, usesFastWake } from "./fast-wake";
 import type { ProgressiveExecutionScope } from "./progressive-execution";
@@ -121,7 +121,7 @@ function gasArchiveMembers(point: PolarPoint) {
         !one(prefix + decision, "quality_evidence", hash) || !grid(base)) return null;
     return { prefix, attempt };
   }
-  return { members, one, same, projection };
+  return { members, one, same, projection, grid };
 }
 
 // V2 retains the finite-edge V1 startup decision. There is only one grid
@@ -129,9 +129,39 @@ function gasArchiveMembers(point: PolarPoint) {
 // Bind its signed pins here and again to the broker's independent manifest.
 export function hasFastRhoTailHoldProofV2(value: unknown): boolean {
   if (!hasGasHold(value, "rho", 2)) return false;
-  const point = value as PolarPoint;
-  const guard = point.fast_rho_tail_hold_guard!;
-  if (guard.version !== 2 || guard.sonic_cells !== 0 ||
+  return compactFields(value as PolarPoint, false);
+}
+
+// Native D-v1 paths relative to openfoam/. A null pin requires the exact
+// signed and brokered member (geometry or chord dependent).
+export const FINITE_D_DICTIONARIES = {
+  "fast_finite_d/0/T": "5d423d08bfbcbbb3a41df56f82121747feeb3a56337a69624b0c7eadf1bcabb4",
+  "fast_finite_d/0/alphat": "8ee668dad8bb7fc68f87353a06d52b39498c265f200f4049066df2a558f7dd88",
+  "fast_finite_d/0/k": "017f2b4fd891920697d97637287e97cb4535c4060044bc58f24864d86dc1e5ae",
+  "fast_finite_d/0/nut": "573034f74252789a60f52398c1d7916cd878928417ce6036d6b7710b397bf6f6",
+  "fast_finite_d/0/omega": "65536430610a861a9d2335119542e6389e684b30d0be00c9fdbb0b9e106bbfa5",
+  "fast_finite_d/0/p": "24edecbb534674d9808997dc5b9f7df9ab4266a5d9243ae4d331d2ddbbffa8bf",
+  "constant/aerodynamicReference.json": "7c9ea4f34affe690175ea38f97ae0a2e5a3ba614f10944f8bf3d053fb3e2816f",
+  "constant/thermophysicalProperties": "9b9014d3014e0447ac9da38e76c4dce2fef9bc7ce505c722f8b93f7d842ac017",
+  "constant/turbulenceProperties": "715e0eeca9b86f0a29f14fd80c71ace3acd9b18558d004f8b995c6adb29d319d",
+  "fast_finite_d/U.freestream": "1ddd5c7126a7dbe1db5bb83b3fd82c71d7e5413ef27e06d2295757070eb3e53f",
+  "system/fvSchemes": "167be2b16c6ae8830a357a20a0f4e760b6192f94e516f1fdb99cc23f40fd552c",
+  "system/fvSolution": "e15dc83c4da1e7321e83c66d9b71ace6741ce6a7229293a8e403418c8b729163",
+  "system/controlDict": null,
+  "fast_finite_d/0/U": null,
+  "fast_finite_d/0/phi": null,
+  "fast_finite_d/0/flux105/U.patches": null,
+  "fast_finite_d/0/flux105/phi.patches": null
+} as const;
+export const FINITE_D_STARTUP = "fast_finite_d/startup.json";
+
+export function hasFastFiniteDHoldProof(value: unknown): boolean {
+  return hasGasHold(value, "finite") && (value as PolarPoint).aoa_deg === 0 && compactFields(value as PolarPoint, true);
+}
+
+function compactFields(point: PolarPoint, finite: boolean) {
+  const guard = finite ? point.fast_finite_d_hold_guard! : point.fast_rho_tail_hold_guard!;
+  if (!("sonic_cells" in guard) || guard.sonic_cells !== 0 ||
       !Number.isFinite(guard.max_local_mach) || !(guard.max_local_mach > 0 && 1 - guard.max_local_mach > 1e-12) ||
       ![guard.mesh_manifest_sha256, guard.final_u_sha256, guard.final_t_sha256, guard.final_p_sha256].every(digest) ||
       !Number.isSafeInteger(point.n_cells) || !(point.n_cells! > 0)) return false;
@@ -139,8 +169,6 @@ export function hasFastRhoTailHoldProofV2(value: unknown): boolean {
   if (!lookup) return false;
   const { members, one, same, projection } = lookup;
   const root = "a0/evidence/openfoam/";
-  const selected = projection(root, point.case_slug + "/", GAS_TAIL_PASS);
-  if (!selected) return false;
   const paths = [...members.keys()];
   const yPlus = paths.filter(path => path.startsWith(root + "postProcessing/yPlus/") && path.endsWith("/yPlus.dat"));
   const step = yPlus[0]?.slice((root + "postProcessing/yPlus/").length).split("/")[0];
@@ -148,12 +176,25 @@ export function hasFastRhoTailHoldProofV2(value: unknown): boolean {
   const vtk = `a0/evidence/VTK/${point.case_slug}_${guard.end_iteration}/internal.vtu`;
   const init = root + "logs/" + point.case_slug + "/pressure-initialization.json";
   const thermo = root + "constant/thermophysicalProperties";
+  if (finite) {
+    const startup = point.fast_finite_d_hold_guard!.startup_sha256;
+    const dictionaries = Object.entries(FINITE_D_DICTIONARIES);
+    const expected = new Set([root + FINITE_D_STARTUP, ...dictionaries.map(([name]) => root + name)]);
+    if (!digest(startup) || !one(root + FINITE_D_STARTUP, "quality_evidence", startup) || !lookup.grid(root) ||
+        !dictionaries.every(([name,pin]) => one(root + name, "dictionary", pin ?? undefined)) ||
+        same(root + "fast_finite_d/U.freestream", root + "fast_finite_d/0/U") ||
+        paths.some(path => (path.startsWith(root + "fast_finite_d/") && !expected.has(path)) ||
+          path.startsWith(root + "pressure_initialization/") || path.endsWith("/pressure-initialization.json") ||
+          path.endsWith("/log.potentialFoam"))) return false;
+  } else {
+    const selected = projection(root, point.case_slug + "/", GAS_TAIL_PASS);
+    if (!selected || !one(init, "quality_evidence") || !same(init, selected.prefix + "pressure-initialization.json") ||
+        !one(thermo, "dictionary") || !same(thermo, selected.prefix + "original/constant/thermophysicalProperties") ||
+        same(selected.prefix + "U.freestream", selected.prefix + "U.applied")) return false;
+  }
   return !paths.some(path => path.startsWith(root + "fast_gas_selector/") ||
       (path.endsWith("/internal.vtu") && path !== vtk) ||
       (path.startsWith("a0/evidence/time_directories/") && !path.startsWith(final))) &&
-    one(init, "quality_evidence") && same(init, selected.prefix + "pressure-initialization.json") &&
-    one(thermo, "dictionary") && same(thermo, selected.prefix + "original/constant/thermophysicalProperties") &&
-    !same(selected.prefix + "U.freestream", selected.prefix + "U.applied") &&
     one(root + "mesh_evidence/manifest.json", "mesh_evidence", guard.mesh_manifest_sha256) &&
     one(root + "mesh_evidence/system/blockMeshDict", "mesh_evidence") &&
     one(root + "mesh_evidence/logs/log.blockMesh", "mesh_evidence") &&
@@ -200,7 +241,7 @@ export function hasFastGasSelectorHoldProofV2(value: unknown): boolean {
       .every(name => same(original.prefix + name, selected.prefix + name));
 }
 
-function hasGasHold(value: unknown, pilot: "rho" | "gas", version: 1 | 2 = 1) {
+function hasGasHold(value: unknown, pilot: "rho" | "gas" | "finite", version: 1 | 2 = 1) {
   if (!hasHoldProof(value, pilot, version)) return false;
   const point = value as PolarPoint;
   const budget = point.solver_budget;
@@ -213,7 +254,7 @@ function hasGasHold(value: unknown, pilot: "rho" | "gas", version: 1 | 2 = 1) {
 }
 
 const guards = {
-  wake: "fast_wake_hold_guard", rho: "fast_rho_tail_hold_guard", gas: "fast_gas_selector_hold_guard",
+  finite: "fast_finite_d_hold_guard", wake: "fast_wake_hold_guard", rho: "fast_rho_tail_hold_guard", gas: "fast_gas_selector_hold_guard",
 } as const;
 
 // Only a single matching family may attest to a final window.
@@ -224,7 +265,7 @@ function hasHoldProof(value: unknown, pilot: keyof typeof guards, version: 1 | 2
   const guard = point[guards[pilot]];
   const keys = pilot === "gas" ? [...guardKeys, "selected", "selection_sha256",
     ...(version === 2 ? ["trigger", "stock_decision_sha256", "selected_gate_sha256"] : [])] :
-    pilot === "rho" && version === 2 ? [...guardKeys, "mesh_manifest_sha256", "final_u_sha256",
+    pilot === "finite" || (pilot === "rho" && version === 2) ? [...guardKeys, ...(pilot === "finite" ? ["startup_sha256"] : []), "mesh_manifest_sha256", "final_u_sha256",
       "final_t_sha256", "final_p_sha256", "max_local_mach", "sonic_cells"] : guardKeys;
   if (!guard || typeof guard !== "object" || Array.isArray(guard) ||
       Object.keys(guard).length !== keys.length || !keys.every(key => Object.hasOwn(guard, key)) ||
@@ -282,29 +323,35 @@ export function assertFastPilotPoint(
   request: PolarRequest, scope: ProgressiveExecutionScope, point: unknown, meshVersion: unknown,
 ) {
   assertFastWakePoint(request, scope, point, meshVersion);
+  const finite = usesFastFiniteD(request);
+  const finiteGuard = point != null && typeof point === "object" && Object.hasOwn(point,guards.finite);
   const gas = usesFastGasSelector(request);
   const selectorGuard = point != null && typeof point === "object" && Object.hasOwn(point,guards.gas);
   const tailGuard = point != null && typeof point === "object" && Object.hasOwn(point,guards.rho);
+  if (finite ? gas || usesFastRhoTail(request) || selectorGuard || tailGuard : finiteGuard)
+    throw new Error("FAST finite D hold guard outside its assigned recipe");
   if (gas ? tailGuard : selectorGuard) throw new Error("FAST gas pilot hold guard outside its assigned recipe");
-  const supplied = gas ? selectorGuard : tailGuard;
-  if (!gas && !usesFastRhoTail(request)) {
+  const supplied = finite ? finiteGuard : gas ? selectorGuard : tailGuard;
+  if (!finite && !gas && !usesFastRhoTail(request)) {
     if (supplied) throw new Error("FAST rho tail hold guard outside its assigned recipe");
     return;
   }
   const p = point as PolarPoint;
   const v2 = gas && request.solver?.fast_gas_selector_version === 2;
   const compact = !gas && request.solver?.fast_rho_tail_version === 2;
-  const valid = v2 ? isFastGasSelectorRequestV2(request) : gas ? isFastGasSelectorRequestV1(request) :
+  const valid = finite ? isFastFiniteDRequest(request) && request.execution_id === scope.executionId && p?.aoa_deg === 0 :
+    v2 ? isFastGasSelectorRequestV2(request) : gas ? isFastGasSelectorRequestV1(request) :
     compact ? isFastRhoTailRequestV2(request) && request.execution_id === scope.executionId &&
       request.aoa.angles?.[0] === p?.aoa_deg : isFastRhoTailRequestV1(request);
-  const proof = v2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof :
+  const proof = finite ? hasFastFiniteDHoldProof : v2 ? hasFastGasSelectorHoldProofV2 : gas ? hasFastGasSelectorHoldProof :
     compact ? hasFastRhoTailHoldProofV2 : hasFastRhoTailHoldProof;
   if (!valid || !p || scope.stage !== 2 || scope.units.length !== 1 || scope.continuation ||
       scope.units[0].activeBudgetSeconds !== 900 || scope.units[0].alpha !== p.aoa_deg ||
       p.unsteady !== false || (p.fidelity != null && p.fidelity !== "rans") ||
       (p.converged === false && p.steady_history?.mean_stable && p.rans_hold_certificate !== null) ||
       (p.converged !== false || supplied) && (meshVersion !== 3 || !proof(p)))
-    throw new Error(gas ? "FAST gas selector hold guard differs from the signed execution or selection evidence"
+    throw new Error(finite ? "FAST finite D hold guard differs from the signed execution or its evidence"
+      : gas ? "FAST gas selector hold guard differs from the signed execution or selection evidence"
       : "FAST rho tail hold guard differs from the signed steady execution or its evidence");
 }
 

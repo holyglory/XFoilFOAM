@@ -429,6 +429,10 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
         !sameEngineIdentity(item.engine, expectedEngine))
     )
       throw new Error("Remote report lacks matching real runtime provenance");
+    if (envelope.fastFiniteD && item.engine!=null && (!isEngineRuntimeIdentity(item.engine) ||
+        item.engine.build_id!==envelope.fastFiniteD.engineBuild ||
+        item.engine.application_source_sha256!==envelope.fastFiniteD.applicationSha256))
+      throw new Error("Remote finite D FAST report changed the reviewed worker runtime");
     const pinned = envelope.fastRhoRollout;
     if (pinned && item.engine!=null && (!isEngineRuntimeIdentity(item.engine) ||
         item.engine.build_id!==pinned.engineBuild || item.engine.application_source_sha256!==pinned.applicationSha256))
@@ -536,6 +540,7 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
       )
         throw new Error("Remote result changes the assigned polar scope");
       let selectorProof: string | undefined;
+      let finiteProof: string | undefined;
       for (const point of [
         ...polar.points,
         ...((polar.attempts as unknown[]) ?? []),
@@ -563,6 +568,12 @@ function assertReportFields(value: unknown, assignment: ProgressiveRemoteExecuti
         assertFastPilotPoint(envelope.request, envelope.scope, point, result.mesh_recovery_version);
         // A single trajectory may be reported in points and attempts. A
         // partial report can carry only one, but two proofs must agree.
+        if (envelope.request.solver?.fast_finite_d_version === 1) {
+          const proof = canonicalAnalysisJson(point.fast_finite_d_hold_guard ?? null);
+          if (finiteProof !== undefined && finiteProof !== proof)
+            throw new Error("FAST finite D hold guard disagrees between point and attempt");
+          finiteProof = proof;
+        }
         if (point.fast_gas_selector_hold_guard != null) {
           const proof = canonicalAnalysisJson(point.fast_gas_selector_hold_guard);
           if (selectorProof !== undefined && selectorProof !== proof)

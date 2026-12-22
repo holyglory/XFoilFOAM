@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EngineClient } from "../src/client";
-import { OPENCFD_2606_ENGINE } from "../src/engine-identity";
+import { ENGINE_IDENTITY_MISMATCH_CODE, EngineClient } from "../src/client";
+import { OPENCFD_2606_ENGINE, OPENCFD_2606_NUMERICS2_ENGINE } from "../src/engine-identity";
 import type { PolarRequest } from "../src/types";
 
 const request: PolarRequest = {
@@ -23,8 +23,8 @@ const request: PolarRequest = {
 
 afterEach(() => vi.unstubAllGlobals());
 
-function transport(version: unknown) {
-  const fetch = vi.fn(async (url: string) =>
+function transport(version: unknown, ack = OPENCFD_2606_NUMERICS2_ENGINE) {
+  const fetch = vi.fn(async (url: string, _init?: RequestInit) =>
     Response.json(
       url.endsWith("/health")
         ? {
@@ -36,7 +36,7 @@ function transport(version: unknown) {
         : {
             job_id: "isolated-transport",
             state: "pending",
-            requested_engine: OPENCFD_2606_ENGINE,
+            requested_engine: ack,
           },
     ),
   );
@@ -64,10 +64,18 @@ describe("explicit local time-step submission", () => {
       "http://isolated.invalid/health",
       "http://isolated.invalid/polars",
     ]);
-    const options = (
-      fetch.mock.calls as unknown as [string, RequestInit][]
-    )[1][1];
-    expect(JSON.parse(String(options.body))).toMatchObject(request);
+    expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toMatchObject({
+      ...request,
+      expected_engine: OPENCFD_2606_NUMERICS2_ENGINE,
+    });
+  });
+
+  it("refuses a revision 1 acknowledgement for the revision 2 request", async () => {
+    const fetch = transport(1, OPENCFD_2606_ENGINE);
+    await expect(
+      new EngineClient("http://isolated.invalid").submitPolar(request),
+    ).rejects.toMatchObject({ code: ENGINE_IDENTITY_MISMATCH_CODE });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("does not add a network preflight or new fields to old requests", async () => {
@@ -80,6 +88,10 @@ describe("explicit local time-step submission", () => {
     await new EngineClient("http://isolated.invalid").submitPolar(legacy);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch.mock.calls[0][0]).toBe("http://isolated.invalid/polars");
+    const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+    expect(body.expected_engine).toEqual(OPENCFD_2606_NUMERICS2_ENGINE);
+    expect(body).not.toHaveProperty("expected_local_time_step_version");
+    expect(body.solver).not.toHaveProperty("local_time_step_smoothing");
   });
 
   it.each([true, "0.2", NaN, Infinity, -1, 1.01])(

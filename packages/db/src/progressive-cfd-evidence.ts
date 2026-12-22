@@ -7,7 +7,7 @@ import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-exten
 import type { EngineExecutionStopProof, JobStatus, PolarRequest } from "../../engine-client/src/types";
 import type { ProgressiveExecutionScope } from "../../engine-client/src/progressive-execution";
 import { FAST_WAKE_MESHER_V1, isFastWakeMesher, usesFastWake } from "../../engine-client/src/fast-wake";
-import { usesFastGasSelector, usesFastRhoTail } from "../../engine-client/src/fast-rho-tail";
+import { usesFastFiniteD, usesFastGasSelector, usesFastRhoTail } from "../../engine-client/src/fast-rho-tail";
 import { assertFastPilotPoint } from "../../engine-client/src/fast-wake-hold";
 import {
   resolveSolverCaseAllocations,
@@ -64,7 +64,7 @@ interface BoundUnit {
   requested_budget_seconds?: number;
   snapshot: {
     mesh?: { mesher?: string; targetYPlus?: number };
-    solver?: { fastRhoTailVersion?: number; fastGasSelectorVersion?: number };
+    solver?: { fastFiniteDVersion?: number; fastRhoTailVersion?: number; fastGasSelectorVersion?: number };
     flowState: { speedMps: number };
     referenceGeometry: { referenceLengthM: number };
     derived?: { mach?: number | null };
@@ -553,6 +553,9 @@ export async function assertProgressiveCfdEvidenceJob(
       engineJobId,
       { evidenceAoas: cases?.length ? cases.map((item) => item.alpha) : undefined },
     );
+    if (origin === "unsigned-local" && scope && (usesFastFiniteD(scope.issued.engineRequest) ||
+        scope.units.some(unit => unit.snapshot.solver?.fastFiniteDVersion !== undefined)))
+      throw new ProgressiveRemoteEvidenceConflict("FAST finite D evidence requires the signed worker report");
     if (origin === "unsigned-local" && scope && (usesFastRhoTail(scope.issued.engineRequest) ||
         scope.units.some(unit => unit.snapshot.solver?.fastRhoTailVersion !== undefined)))
       throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence requires the signed worker report");
@@ -949,7 +952,18 @@ export async function recordProgressiveCfdEvidence(
       const mesher = unit.snapshot.mesh?.mesher;
       const tail = unit.snapshot.solver?.fastRhoTailVersion;
       const selector = unit.snapshot.solver?.fastGasSelectorVersion;
-      if (usesFastGasSelector(engineRequest) || selector !== undefined) {
+      const finite = unit.snapshot.solver?.fastFiniteDVersion;
+      if (usesFastFiniteD(engineRequest) || finite !== undefined) {
+        if (!payload || finite !== 1 || engineRequest.solver?.fast_finite_d_version !== 1 ||
+            selector !== undefined || tail !== undefined || unit.snapshot.mesh?.targetYPlus !== 40 ||
+            unit.snapshot.flowState.speedMps !== 166 || Number(row.aoa_deg) !== 0 ||
+            mesher !== "blockmesh-cgrid" || payload.converged !== row.converged ||
+            (row.valid_for_polar && payload.converged !== true))
+          throw new ProgressiveRemoteEvidenceConflict("FAST finite D evidence differs from its immutable execution");
+        assertFastPilotPoint(engineRequest, progressive, payload, payload.mesh_recovery_version);
+      } else if (payload && Object.hasOwn(payload,"fast_finite_d_hold_guard")) {
+        throw new ProgressiveRemoteEvidenceConflict("FAST finite D hold guard outside its assigned recipe");
+      } else if (usesFastGasSelector(engineRequest) || selector !== undefined) {
         if (!payload || (selector !== 1 && selector !== 2) || engineRequest.solver?.fast_gas_selector_version !== selector ||
             tail !== undefined || mesher !== "blockmesh-cgrid" || payload.converged !== row.converged ||
             (row.valid_for_polar && payload.converged !== true))

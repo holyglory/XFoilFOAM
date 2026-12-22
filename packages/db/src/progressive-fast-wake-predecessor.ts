@@ -22,7 +22,8 @@ export type WakePredecessor = {
 // Same advertised contract as V3, including the wake gateway. The
 // on-demand live probe is separately required at dispatch and drain.
 export function stablePilotCapabilities(capabilities:SteadyMaintenanceBinding["capabilities"]) {
-  const {fastWakeVersion, fastRhoTailVersion, fastRhoTailV2Version, fastRhoTailV2GatewayVersion,
+  const {fastFiniteDGatewayVersion:_dGateway, fastFiniteDVersion:_dWorkers, fastFiniteDEngineBuild:_dBuild,
+    fastWakeVersion, fastRhoTailVersion, fastRhoTailV2Version, fastRhoTailV2GatewayVersion,
     fastRhoRolloutVersion:_ordinaryProtocol,fastRhoRolloutEngineBuild:_ordinaryGateway,
     fastGasSelectorVersion, fastGasSelectorGatewayVersion,
     fastGasSelectorV2Version, fastGasSelectorV2GatewayVersion, fastGasProjectionVersion: _liveProjection, ...stable} = capabilities;

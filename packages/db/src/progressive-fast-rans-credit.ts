@@ -5,10 +5,10 @@ import { archivedAttemptApplicationSha256Sql } from "./attempt-receipt-source";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
 import { PROGRESSIVE_BENCHMARK_PUBLICATION } from "./progressive-recipe-policy";
 import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2, FAST_RHO_TAIL_RECIPE, type RhoPilotKind, closedFastGasTipSql, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
-import { FAST_RHO_TAIL_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
+import { FAST_FINITE_D_RECIPE, FAST_RHO_TAIL_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
 import { rhoRolloutRuntimeSql } from "./progressive-fast-rho-rollout-binding";
 import { fastWakeBindingSql, fastWakeRecipeSql, FAST_WAKE_MESHER } from "./progressive-fast-wake";
-import { fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
+import { fastFiniteDArchivedHoldSql, fastGasSelectorArchivedHoldSql, fastRhoTailArchivedHoldSql, fastWakeArchivedHoldSql } from "./progressive-fast-wake-hold";
 
 // Same newest-segment rule as hasAmbiguousRansForceGeneration in polar-fit.
 // Retained paths survive history shortening. Bound both mantissa and exponent
@@ -172,7 +172,12 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
       AND coalesce(fr_stop.proof->>'ownership_basis','recorded_execution_namespace')='recorded_execution_namespace'
       AND ${u}.recipe - 'selection' - 'turbulentPrandtl'=fr_scope.recipes->'fast'
       AND ${u}.recipe->>'publication' IS DISTINCT FROM ${PROGRESSIVE_BENCHMARK_PUBLICATION}
-      AND CASE WHEN fr_recipe.recipe->>'recipe_id' IN (${FAST_GAS_SELECTOR_RECIPE},${FAST_GAS_SELECTOR_RECIPE_V2}) THEN ${rhoTailCreditSql(u,w,g,"gas_selector")}
+      AND CASE WHEN fr_recipe.recipe->>'recipe_id'=${FAST_FINITE_D_RECIPE} THEN ${rhoTailCreditSql(u,w,g,"finite_d")}
+        WHEN fr_raw.evidence_payload ? 'fast_finite_d_hold_guard'
+          OR issued."engineRequest"->'solver' ? 'fast_finite_d_version'
+          OR fr_dispatch.envelope ? 'fastFiniteD' OR fr_job.request_payload ? 'fastFiniteD'
+          OR fr_rev.snapshot->'solver' ? 'fastFiniteDVersion' THEN false
+        WHEN fr_recipe.recipe->>'recipe_id' IN (${FAST_GAS_SELECTOR_RECIPE},${FAST_GAS_SELECTOR_RECIPE_V2}) THEN ${rhoTailCreditSql(u,w,g,"gas_selector")}
         WHEN fr_raw.evidence_payload ? 'fast_gas_selector_hold_guard'
           OR issued."engineRequest"->'solver' ? 'fast_gas_selector_version'
           OR fr_rev.snapshot->'solver' ? 'fastGasSelectorVersion' THEN false
@@ -212,7 +217,7 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
       AND issued."engineRequest"#>'{airfoil,points}'=fr_target.physical->'geometry'
       AND coalesce(issued."engineRequest"#>'{solver,force_transient}','false'::jsonb)='false'::jsonb
       AND ((fr_recipe.recipe#>>'{selection,solver}' IN ('simpleFoam','rhoSimpleFoam')
-        AND fr_recipe.recipe->>'recipe_id' IN ('openfoam-fast-v1','openfoam-fast-wall-v2',${FAST_RHO_TAIL_RECIPE},${FAST_RHO_TAIL_RECIPE_V2},${FAST_GAS_SELECTOR_RECIPE},${FAST_GAS_SELECTOR_RECIPE_V2})
+        AND fr_recipe.recipe->>'recipe_id' IN ('openfoam-fast-v1','openfoam-fast-wall-v2',${FAST_FINITE_D_RECIPE},${FAST_RHO_TAIL_RECIPE},${FAST_RHO_TAIL_RECIPE_V2},${FAST_GAS_SELECTOR_RECIPE},${FAST_GAS_SELECTOR_RECIPE_V2})
         AND fr_recipe.recipe->>'timeCoordinate' IS NULL AND fr_rev.snapshot#>>'{solver,timeCoordinate}' IS NULL)
         OR (fr_recipe.recipe#>>'{selection,solver}'='rhoCentralFoam'
           AND fr_recipe.recipe->>'recipe_id' IN ('openfoam-fast-density-local-v1','openfoam-fast-density-local-v2')
@@ -241,15 +246,27 @@ export function fastRansCreditSql(unit = "unit", work = "work", generation = "ge
 
 // A fresh rho pilot needs its own recipe, direct claim and current archive.
 // A historical reuse, attempt-level approval or bare certificate is insufficient.
-function rhoTailCreditSql(u: SQLWrapper,w: SQLWrapper,g: SQLWrapper,kind: "rho_tail" | "gas_selector") {
+function rhoTailCreditSql(u: SQLWrapper,w: SQLWrapper,g: SQLWrapper,kind: "rho_tail" | "gas_selector" | "finite_d") {
+  const finite = kind==="finite_d";
   const selector = kind==="gas_selector";
   const version = sql`CASE WHEN fr_recipe.recipe->>'recipe_id'=${selector ? FAST_GAS_SELECTOR_RECIPE_V2 : FAST_RHO_TAIL_RECIPE_V2}
     THEN '2'::jsonb ELSE '1'::jsonb END`;
   const binding = (family: RhoPilotKind) => sql`(fr_recipe.recipe=${rhoTailRecipeSql(sql`fr_owner.source_recipe`,family)}
     AND ${rhoTailBindingSql(sql`fr_owner.token`,u,w,g,sql`fr_recipe.id`,sql`fr_dispatch.solver_id`,family)})`;
-  const archive = selector ? fastGasSelectorArchivedHoldSql : fastRhoTailArchivedHoldSql;
+  const archive = finite ? fastFiniteDArchivedHoldSql : selector ? fastGasSelectorArchivedHoldSql : fastRhoTailArchivedHoldSql;
   return sql`(fr_owner.pinned_result IS NULL AND fr_owner.unit_id=${u}.id AND fr_step.policy_id IS NULL
-          AND ${selector ? sql`CASE WHEN ${version}='2'::jsonb THEN ${binding("gas_selector_v2")}
+          AND ${finite ? sql`${binding("finite_d")}
+            AND ${u}.aoa_deg=0 AND ${u}.attempts=1 AND ${u}.active_budget_seconds=900
+            AND fr_job.status='done' AND fr_job.engine_state='completed' AND fr_stop.proof->>'fence'='terminal_result'
+            AND fr_target.physical#>'{flow,speedMps}'='166'::jsonb
+            AND fr_rev.snapshot#>'{flowState,speedMps}'='166'::jsonb
+            AND fr_rev.snapshot#>'{mesh,targetYPlus}'='40'::jsonb
+            AND issued."engineRequest"->'speeds'='[166]'::jsonb
+            AND issued."engineRequest"#>'{aoa,angles}'='[0]'::jsonb
+            AND issued."engineRequest"#>'{mesh,target_y_plus}'='40'::jsonb
+            AND NOT EXISTS (SELECT FROM progressive_cfd_attempts other
+              WHERE other.unit_id=${u}.id AND other.token<>fr_owner.token)`
+            : selector ? sql`CASE WHEN ${version}='2'::jsonb THEN ${binding("gas_selector_v2")}
             ELSE ${binding("gas_selector")} END` : sql`CASE WHEN ${version}='2'::jsonb THEN
             ${binding("rho_tail_v2")}
             AND CASE WHEN fr_job.request_payload ? 'fastRhoRollout'
@@ -265,7 +282,10 @@ function rhoTailCreditSql(u: SQLWrapper,w: SQLWrapper,g: SQLWrapper,kind: "rho_t
               WHERE other.unit_id=${u}.id AND other.token<>fr_owner.token)
             ELSE ${binding("rho_tail")} END`}
           AND fr_recipe.recipe#>>'{selection,solver}'='rhoSimpleFoam'
-          AND ${selector ? sql`fr_rev.snapshot#>'{solver,fastGasSelectorVersion}'=${version}
+          AND ${finite ? sql`fr_rev.snapshot#>'{solver,fastFiniteDVersion}'='1'::jsonb
+            AND NOT (fr_rev.snapshot->'solver' ?| ARRAY['fastRhoTailVersion','fastGasSelectorVersion'])
+            AND issued."engineRequest"#>'{solver,fast_finite_d_version}'='1'::jsonb`
+            : selector ? sql`fr_rev.snapshot#>'{solver,fastGasSelectorVersion}'=${version}
             AND NOT (fr_rev.snapshot->'solver' ? 'fastRhoTailVersion')
             AND issued."engineRequest"#>'{solver,fast_gas_selector_version}'=${version}
             AND NOT (issued."engineRequest"->'solver' ? 'fast_rho_tail_version')

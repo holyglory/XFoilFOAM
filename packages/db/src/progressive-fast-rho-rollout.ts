@@ -63,7 +63,7 @@ async function currentWorker(db:DB,s:FastRhoRolloutScope,live:boolean) {
       AND NOT EXISTS (SELECT FROM progressive_scope_requests r WHERE r.campaign_id=c.id
         AND (r.requested_version<>r.processed_version OR r.error IS NOT NULL))
       AND NOT EXISTS (SELECT FROM registered_short_work_only_windows other WHERE other.solver_id=worker.id
-        AND other.ended_at IS NULL AND (other.expires_at>clock_timestamp() OR other.plan->>'version' IN ('3','4','5')))
+        AND other.ended_at IS NULL AND (other.expires_at>clock_timestamp() OR other.plan->>'version' IN ('3','4','5','6')))
       AND EXISTS (SELECT FROM sync_api_permissions WHERE data_type='sweeps' AND can_fetch)
       AND EXISTS (SELECT FROM sync_api_permissions WHERE data_type='polars' AND can_push)
     FOR SHARE OF c,g,passes,ordering,worker SKIP LOCKED`);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { evaluateGasState } from "@aerodb/core";
 import { FAST_WAKE_POOL, fastPilotRouteReady, isFastWakeEngine, usesFastWake } from "./fast-wake";
+import { ALL_IMAGE_FIELDS, type FastFiniteDWorkerReadiness } from "./types";
 import type { EngineCapabilities, EngineHealth, FastRhoTailWorkerReadiness, FastRhoTailV2WorkerReadiness, FastGasSelectorWorkerReadiness,
   FastGasSelectorV2WorkerReadiness, PolarRequest } from "./types";
 
@@ -79,7 +80,7 @@ export function isFastRhoTailRequestV1(request: PolarRequest): boolean {
 
 // Airfoil.from_contour normalizes by the chord from the first minimum-x
 // vertex to the midpoint of the two ends. A repeated tip is never finite.
-function finiteRhoGeometry(points: PolarRequest["airfoil"]["points"]) {
+export function finiteRhoGeometry(points: PolarRequest["airfoil"]["points"]) {
   if (!Array.isArray(points) || points.length < 5) return false;
   let nose = points[0];
   for (const point of points) {
@@ -95,14 +96,14 @@ function finiteRhoGeometry(points: PolarRequest["airfoil"]["points"]) {
 
 // Same 37 network-order doubles as the native admission check. The fluid
 // fields must also agree with this model at the pinned ambient conditions.
-function compactAir(fluid: PolarRequest["fluid"]) {
+function compactAir(fluid: PolarRequest["fluid"], speed = 90) {
   const gas = fluid?.gas;
   if (!fluid || gas?.heat_capacity_model !== "nasa7" || gas.transport_model !== "polynomial" ||
       gas.reference_temperature_k !== 288.15 || fluid.dynamic_viscosity != null) return false;
   try {
     const state = evaluateGasState(gas, 288.15, 101325);
     if (fluid.density !== state.density || fluid.kinematic_viscosity !== state.kinematicViscosity ||
-        gas.reference_dynamic_viscosity !== state.dynamicViscosity || !(90 / state.speedOfSound < 0.5)) return false;
+        gas.reference_dynamic_viscosity !== state.dynamicViscosity || !(speed / state.speedOfSound < 0.5)) return false;
     const c = gas.nasa7, t = gas.polynomial_transport;
     const values = [gas.gas_constant, c.minimum_temperature_k, c.common_temperature_k,
       c.maximum_temperature_k, c.entropy_reference_pressure_pa, ...c.low_coefficients, ...c.high_coefficients,
@@ -127,6 +128,54 @@ export function isFastRhoTailRequestV2(request: PolarRequest): boolean {
     request.roughness.roughness_constant === 0.5 && request.solver?.turbulence?.intensity === 0.001 &&
     request.solver.turbulence.viscosity_ratio === 10 && request.airfoil?.coordinates == null &&
     finiteRhoGeometry(request.airfoil?.points) && compactAir(request.fluid);
+}
+
+// D uses the compact grid but has a different cold start and an independent
+// worker probe. A tail or projection capability can never attest to D.
+export const FAST_FINITE_D_RECIPE = "openfoam-fast-finite-d-v1";
+
+export function fastFiniteDGatewayReady(health: EngineHealth, inventory: EngineCapabilities) {
+  return health.fast_finite_d_version === 1 && inventory.fast_finite_d_version === 1 &&
+    fastPilotRouteReady(health, inventory);
+}
+
+export function fastFiniteDWorkersReady(value: unknown): value is FastFiniteDWorkerReadiness {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proof = value as Partial<FastFiniteDWorkerReadiness>;
+  return proof.fast_finite_d_version === 1 && proof.execution_pool === FAST_WAKE_POOL &&
+    isFastWakeEngine(proof.engine);
+}
+
+export function usesFastFiniteD(request: PolarRequest) {
+  return request.solver != null && Object.hasOwn(request.solver, "fast_finite_d_version");
+}
+
+export function finiteDAirProvenance(value: unknown) {
+  return typeof value === "string" && createHash("sha256").update(value).digest("hex") ===
+    "a6008a1c73973c7ee7fd4202a9d100ae404c0f12fb24edf5def21b20b430e6e3";
+}
+
+export function isFastFiniteDRequest(request: PolarRequest): boolean {
+  const { solver, resources } = request;
+  return !!solver && !!resources && typeof request.execution_id === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(request.execution_id) &&
+    Array.isArray(request.aoa?.angles) && request.aoa.angles[0] === 0 &&
+    Array.isArray(request.speeds) && request.speeds[0] === 166 &&
+    Array.isArray(request.chord_lengths) && [0.05, 0.1, 0.5, 1].includes(request.chord_lengths[0]) &&
+    request.airfoil?.format === "selig" && request.airfoil.coordinates == null &&
+    finiteRhoGeometry(request.airfoil.points) && compactAir(request.fluid, 166) &&
+    finiteDAirProvenance(request.fluid?.gas?.provenance) &&
+    request.mesh?.target_y_plus === 40 && !!request.urans_mesh && !!request.urans_precalc_mesh &&
+    request.roughness?.sand_grain_height === 0 && request.roughness.roughness_constant === 0.5 &&
+    solver.turbulence?.intensity === 0.001 && solver.turbulence.viscosity_ratio === 10 &&
+    solver.compressible_startup === "uniform_freestream" && solver.compressible_transonic === false &&
+    solver.transient_cycles === 10 && solver.transient_discard_fraction === 0.4 && solver.transient_max_courant === 4 &&
+    solver.image_zoom_chords === 2 && Array.isArray(solver.write_images) &&
+    solver.write_images.length === ALL_IMAGE_FIELDS.length && solver.write_images.every((name,i) => name === ALL_IMAGE_FIELDS[i]) &&
+    resources.policy === "auto" && resources.queue_pressure == null &&
+    ((resources.cpu_budget === 96 && resources.solver_processes == null) ||
+      (resources.cpu_budget === 1 && resources.solver_processes === 1)) &&
+    steadyGasRequest(request, "fast_finite_d_version");
 }
 
 export function usesFastGasSelector(request: PolarRequest) {
@@ -157,7 +206,7 @@ export function isFastGasSelectorRequestV2(request: PolarRequest): boolean {
     steadyGasRequest(request, "fast_gas_selector_version", 2);
 }
 
-function steadyGasRequest(request: PolarRequest, marker: "fast_rho_tail_version" | "fast_gas_selector_version", version: 1 | 2 = 1) {
+function steadyGasRequest(request: PolarRequest, marker: "fast_rho_tail_version" | "fast_gas_selector_version" | "fast_finite_d_version", version: 1 | 2 = 1) {
   const { solver, mesh, resources, flow_state: state } = request;
   const gas = request.fluid?.gas;
   const aliases = [request.urans_mesh, request.urans_precalc_mesh];
@@ -179,7 +228,8 @@ function steadyGasRequest(request: PolarRequest, marker: "fast_rho_tail_version"
     mesh.farfield_radius_chords === 15 && mesh.wake_length_chords === 12 &&
     aliases.every(alias => alias == null || (Object.keys(alias).length === Object.keys(mesh).length &&
       (Object.keys(mesh) as (keyof typeof mesh)[]).every(k => Object.hasOwn(alias,k) && alias[k] === mesh[k]))) &&
-    solver?.[marker] === version && Object.keys(solver).every(key => key === marker || solverKeys.has(key)) &&
+    solver?.[marker] === version && Object.keys(solver).every(key => key === marker || solverKeys.has(key) ||
+      (marker === "fast_finite_d_version" && (key === "compressible_startup" || key === "compressible_transonic"))) &&
     solver.flow_solver_family === "rhoSimpleFoam" &&
     solver.n_iterations === 2300 && solver.momentum_scheme === "linearUpwind" &&
     solver.turbulent_prandtl === 0.85 && solver.turbulence?.model === "kOmegaSST" &&

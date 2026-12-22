@@ -7,6 +7,7 @@ import type { EngineClient } from "@aerodb/engine-client";
 import {
   ENGINE_IDENTITY_MISMATCH_CODE,
   EngineError,
+  fastFiniteDGatewayReady, fastFiniteDWorkersReady,
   fastRhoTailGatewayReady,
   fastRhoTailWorkersReady,
   fastRhoTailV2GatewayReady,
@@ -27,6 +28,7 @@ import {
 
 interface Observation {
   wakeSolverId?: string;
+  finiteDSolverId?: string;
   rhoSolverId?: string;
   rhoV2SolverId?: string;
   gasSolverId?: string;
@@ -41,6 +43,7 @@ const observations = new WeakMap<DB, Observation>();
 const pending = new WeakMap<DB, Promise<void>>();
 type ProbeRequests = WeakMap<DB, { solverId: string; requestedAt: number }>;
 const wakeRequests: ProbeRequests = new WeakMap();
+const finiteDRequests: ProbeRequests = new WeakMap();
 const rhoRequests: ProbeRequests = new WeakMap();
 const rhoV2Requests: ProbeRequests = new WeakMap();
 const gasRequests: ProbeRequests = new WeakMap();
@@ -65,6 +68,15 @@ export function recordFastWakeProbeRequest(db: DB, solverId: string, requested: 
     wakeRequests.delete(db);
     const observation = observations.get(db);
     if (observation) delete observation.wakeSolverId;
+  }
+}
+
+export function recordFastFiniteDProbeRequest(db: DB, solverId: string, requested: boolean) {
+  if (requested) finiteDRequests.set(db, { solverId, requestedAt: performance.now() });
+  else {
+    finiteDRequests.delete(db);
+    const observation = observations.get(db);
+    if (observation) delete observation.finiteDSolverId;
   }
 }
 
@@ -126,6 +138,11 @@ export function progressiveWorkerCapabilityMetadata(
     progressiveExecution = { ...progressiveExecution };
     delete progressiveExecution.fastWakeVersion;
   }
+  if (progressiveExecution?.fastFiniteDVersion &&
+      (observation?.finiteDSolverId !== solverId || !requested(finiteDRequests, db, solverId, now))) {
+    progressiveExecution = { ...progressiveExecution };
+    delete progressiveExecution.fastFiniteDVersion;
+  }
   if (progressiveExecution?.fastRhoTailVersion &&
       (observation?.rhoSolverId !== solverId || !requested(rhoRequests, db, solverId, now))) {
     progressiveExecution = { ...progressiveExecution };
@@ -182,14 +199,16 @@ export async function refreshProgressiveWorkerCapabilities(
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const probe = requested(wakeRequests, db, solverId, checkedAt);
+      const finiteDProbe = requested(finiteDRequests, db, solverId, checkedAt);
       const rhoProbe = requested(rhoRequests, db, solverId, checkedAt);
       const rhoV2Probe = requested(rhoV2Requests, db, solverId, checkedAt);
       const gasProbe = requested(gasRequests, db, solverId, checkedAt);
       const gasV2Probe = requested(gasV2Requests, db, solverId, checkedAt);
-      const [health, inventory, rhoWorkers, rhoV2Workers, gasWorkers, gasV2Workers, workers] = await Promise.race([
+      const [health, inventory, finiteDWorkers, rhoWorkers, rhoV2Workers, gasWorkers, gasV2Workers, workers] = await Promise.race([
         Promise.all([
           engine.healthDetails({ timeoutMs: 5000 }),
           engine.capabilities({ timeoutMs: 5000 }),
+          finiteDProbe ? engine.fastFiniteDWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
           rhoProbe ? engine.fastRhoTailWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
           rhoV2Probe ? engine.fastRhoTailV2Workers({ timeoutMs: 4500 }).catch(() => null) : null,
           gasProbe ? engine.fastGasSelectorWorkers({ timeoutMs: 4500 }).catch(() => null) : null,
@@ -228,6 +247,10 @@ export async function refreshProgressiveWorkerCapabilities(
         capabilities = parseProgressiveRemoteCapabilities({
           version: 1,
           solverBudgetVersion: 2,
+          ...(fastFiniteDGatewayReady(health, inventory) ? {
+            fastFiniteDGatewayVersion: 1, fastFiniteDEngineBuild: health.build_id,
+            ...(finiteDProbe && fastFiniteDWorkersReady(finiteDWorkers) ? {fastFiniteDVersion: 1} : {}),
+          } : {}),
           ...(fastRhoTailGatewayReady(health, inventory) ? {
             fastRhoTailGatewayVersion: 1,
             ...(rhoProbe && fastRhoTailWorkersReady(rhoWorkers)
@@ -279,6 +302,7 @@ export async function refreshProgressiveWorkerCapabilities(
         checkedAt,
         sampledAt,
         capabilities,
+        finiteDSolverId: solverId ?? undefined,
         rhoSolverId: solverId ?? undefined,
         rhoV2SolverId: solverId ?? undefined,
         gasSolverId: solverId ?? undefined,
@@ -290,6 +314,9 @@ export async function refreshProgressiveWorkerCapabilities(
       // Retain ordinary heartbeat grace, but withdraw experimental readiness
       // immediately if any probe failed.
       const retained = { ...previous.capabilities };
+      delete retained.fastFiniteDVersion;
+      delete retained.fastFiniteDGatewayVersion;
+      delete retained.fastFiniteDEngineBuild;
       delete retained.fastRhoTailVersion;
       delete retained.fastRhoTailV2Version;
       delete retained.fastRhoRolloutVersion;
@@ -326,6 +353,7 @@ export async function runProgressiveWorkerCapabilityService(
       else {
         observations.delete(db);
         wakeRequests.delete(db);
+        finiteDRequests.delete(db);
         rhoRequests.delete(db);
         rhoV2Requests.delete(db);
         gasRequests.delete(db);

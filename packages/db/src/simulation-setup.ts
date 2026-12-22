@@ -108,6 +108,7 @@ export interface SimulationSetupSnapshot {
   > & {
     uransInitializationIterations?: number | null;
     localTimeStepSmoothing?: number | null;
+    fastFiniteDVersion?: 1;
     fastRhoTailVersion?: 1 | 2;
     fastGasSelectorVersion?: 1 | 2;
     flowSolverFamily?: ProgressiveSolverFamily;

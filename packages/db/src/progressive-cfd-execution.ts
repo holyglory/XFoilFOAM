@@ -13,7 +13,7 @@ import { legacyBoundaryValuesFromSnapshot } from "./campaigns";
 import type { DB } from "./client";
 import { effectiveProgressiveStageSql, progressiveFastBindingSql } from "./progressive-execution-policy";
 import { localStepRecipeSql } from "./campaign-local-step-policy";
-import { gasSelectorRecipeVersion, rhoTailRecipeVersion, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
+import { FAST_FINITE_D_RECIPE, gasSelectorRecipeVersion, rhoTailRecipeVersion, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
 import { paidWakeSpentSql } from "./progressive-fast-wake-history";
 import { fastWakeBindingSql, fastWakeRecipeSql } from "./progressive-fast-wake";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
@@ -79,7 +79,8 @@ export async function lockProgressiveCfdExecution(
   const selectorKind = selectorVersion===2 ? "gas_selector_v2" : "gas_selector";
   const tail = rhoTailRecipeVersion(lease.recipe.recipe_id);
   const compact = tail===2;
-  const tailKind = compact ? "rho_tail_v2" : "rho_tail";
+  const finite = lease.recipe.recipe_id===FAST_FINITE_D_RECIPE;
+  const tailKind = finite ? "finite_d" : compact ? "rho_tail_v2" : "rho_tail";
   const rollout = lease.fastRhoRollout;
   if (rollout && (!compact || lease.fastPilot || lease.steadyMaintenanceWindowId || lease.budgetExtension ||
       lease.stage!==2 || rollout.version!==1))
@@ -90,11 +91,13 @@ export async function lockProgressiveCfdExecution(
     if (!window || !("pilot" in window) || window.id!==windowId || campaign?.status!=="paused" ||
         lease.owner!==`remote-progressive-${solverId}` || lease.stage!==2 || lease.budgetExtension ||
         window.pilot.plan.generationId!==lease.generationId || window.pilot.plan.campaignId!==lease.campaignId ||
-        (window.pilot.plan.version===5)!==compact ||
-        !await ownsFastPilotClaim(db,window.pilot,selector ? selectorKind : tail ? tailKind : "wake",
+        (window.pilot.plan.version===5)!==compact || (window.pilot.plan.version===6)!==finite ||
+        (window.pilot.plan.version===6 && (window.pilot.plan.engineBuild!==lease.fastPilot.finiteD?.engineBuild ||
+          window.pilot.plan.applicationSha256!==lease.fastPilot.finiteD.applicationSha256)) ||
+        !await ownsFastPilotClaim(db,window.pilot,selector ? selectorKind : tail || finite ? tailKind : "wake",
           lease.id,lease.token))
       throw new RegisteredShortWorkOnlyWait("Dedicated FAST lease no longer matches the paused study");
-  } else if (selector || (compact && !rollout) || !campaign || !["active", "attention"].includes(String(campaign.status)))
+  } else if (selector || finite || (compact && !rollout) || !campaign || !["active", "attention"].includes(String(campaign.status)))
     throw new Error("Campaign does not admit new CFD execution");
   const [unit] = await db.execute(sql`
     SELECT coalesce(${normalizeProgressiveMaterialDomainRecoveryRecipeSql(sql`recovery.recipe`)}, CASE WHEN local_policy.id IS NOT NULL
@@ -149,7 +152,7 @@ export async function lockProgressiveCfdExecution(
           AND rp.header->>'applicationSha256'=${rollout.applicationSha256}
           AND (attempt.sim_job_id IS NOT NULL OR (rp.expires_at>clock_timestamp() AND NOT EXISTS (
             SELECT FROM progressive_fast_rho_rollout_disables d WHERE d.review_sha256=rp.review_sha256))))` : sql``}
-      ${compact ? sql`AND (cohort.attempt_token IS NOT NULL OR rollout.attempt_token IS NOT NULL) AND unit.attempts=1
+      ${compact || finite ? sql`AND (cohort.attempt_token IS NOT NULL OR rollout.attempt_token IS NOT NULL) AND unit.attempts=1
         AND unit.active_seconds=0 AND unit.active_budget_seconds=900 AND attempt.active_seconds=0
         AND NOT EXISTS (SELECT FROM progressive_cfd_attempts prior WHERE prior.unit_id=unit.id AND prior.token<>attempt.token)` : sql``}
       AND (selector.attempt_token IS NULL OR (tail.attempt_token IS NULL AND wake.attempt_token IS NULL
@@ -448,6 +451,7 @@ export async function materializeProgressiveCfdExecution(
         name: solverRow.name,
         flowSolverFamily: family,
         ...(selectorVersion ? { fastGasSelectorVersion: selectorVersion } : {}),
+        ...(recipe.recipe_id===FAST_FINITE_D_RECIPE ? { fastFiniteDVersion: 1 as const } : {}),
         ...(tailVersion ? { fastRhoTailVersion: tailVersion } : {}),
         ...(timeCoordinate ? { timeCoordinate } : {}),
         ...(family.startsWith("rho")

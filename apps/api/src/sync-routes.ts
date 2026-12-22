@@ -4646,6 +4646,9 @@ export async function importPolarPush(
     : [];
   const snapshot = jsonObject(revision?.snapshot);
   const snapshotPreset = jsonObject(snapshot.preset);
+  if (!progressive.size && (Object.hasOwn(jsonObject(snapshot.solver), "fastFiniteDVersion") ||
+      payload.results.some(point => Object.hasOwn(point.evidencePayload ?? {}, "fast_finite_d_hold_guard"))))
+    throw new ProgressiveRemoteEvidenceConflict("FAST finite D evidence requires its original signed delivery");
   if (!progressive.size && (Object.hasOwn(jsonObject(snapshot.solver), "fastRhoTailVersion") ||
       payload.results.some(point => Object.hasOwn(point.evidencePayload ?? {}, "fast_rho_tail_hold_guard"))))
     throw new ProgressiveRemoteEvidenceConflict("FAST rho tail evidence requires its original signed delivery");
@@ -7815,7 +7818,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       : undefined;
     const sameRegistration = solver.credentialVersion === authenticated.credentialVersion &&
       solver.instanceId === authenticated.instanceId && solver.authTokenHash === authenticated.authTokenHash && !solver.revokedAt;
-    const dedicated = active && (active.plan.version === 3 || active.plan.version === 4 || active.plan.version === 5)
+    const dedicated = active && (active.plan.version === 3 || active.plan.version === 4 || active.plan.version === 5 || active.plan.version === 6)
       ? {id:active.id,plan:active.plan} : null;
     const probes = sameRegistration && dedicated
       ? await fastPilotDrainProbes(db, dedicated.plan, solver, body.metadata).catch(() => null)
@@ -7825,7 +7828,9 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       reply.header("x-xfoilfoam-fast-wake-probe", "1");
     const rhoProbe = ordinary
       ? await requestedRhoTailProbeVersion(db, solver.id, advertised).catch(() => null)
-      : probes?.rhoV2 ? 2 : probes?.rho ? 1 : null;
+      : probes?.finiteD ? "finite_d" : probes?.rhoV2 ? 2 : probes?.rho ? 1 : null;
+    if (rhoProbe === "finite_d")
+      reply.header("x-xfoilfoam-fast-finite-d-probe", "1");
     if (rhoProbe === 1)
       reply.header("x-xfoilfoam-fast-rho-tail-probe", "1");
     if (rhoProbe === 2)

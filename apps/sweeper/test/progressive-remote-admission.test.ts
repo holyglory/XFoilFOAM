@@ -15,6 +15,7 @@ import {
   progressiveWorkerCapabilityMetadata,
   ordinaryCompactProtocol,
   recordFastWakeProbeRequest,
+  recordFastFiniteDProbeRequest,
   recordFastRhoTailProbeRequest,
   recordFastRhoTailV2ProbeRequest,
   recordFastGasSelectorProbeRequest,
@@ -79,6 +80,7 @@ function serviceFixture() {
     ],
   });
   const fastWakeWorkers = vi.fn().mockResolvedValue(wakeFixture().workers);
+  const fastFiniteDWorkers = vi.fn();
   const fastRhoTailWorkers = vi.fn();
   const fastRhoTailV2Workers = vi.fn();
   const fastGasSelectorWorkers = vi.fn();
@@ -89,6 +91,7 @@ function serviceFixture() {
     healthDetails,
     inventory,
     fastWakeWorkers,
+    fastFiniteDWorkers,
     fastRhoTailWorkers,
     fastRhoTailV2Workers,
     fastGasSelectorWorkers,
@@ -97,6 +100,7 @@ function serviceFixture() {
       healthDetails,
       capabilities: inventory,
       fastWakeWorkers,
+      fastFiniteDWorkers,
       fastRhoTailWorkers,
       fastRhoTailV2Workers,
       fastGasSelectorWorkers,
@@ -216,6 +220,38 @@ describe("registered FAST wake capability", () => {
     probe(f.db,selected,false);
     expect(read(f.db).progressiveExecution?.[worker]).toBeUndefined();
     expect(read(f.db).progressiveExecution?.fastGasProjectionVersion).toBeUndefined();
+  });
+
+  it("requires a fresh, separate finite D worker proof tied to the registration and gateway", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(performance,"now").mockImplementation(()=>Date.now());
+    const f = serviceFixture();
+    const {health,inventory,workers} = wakeFixture();
+    const gateway = {fast_finite_d_version:1, build_id:"reviewed-finite-d"};
+    f.healthDetails.mockResolvedValue({...health,...gateway});
+    f.inventory.mockResolvedValue({...inventory,...gateway});
+    await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
+    expect(f.fastFiniteDWorkers).not.toHaveBeenCalled();
+    const capabilities = () => read(f.db).progressiveExecution;
+    expect(capabilities()).toMatchObject({fastFiniteDGatewayVersion:1,fastFiniteDEngineBuild:gateway.build_id});
+    expect(capabilities()?.fastFiniteDVersion).toBeUndefined();
+    for (const version of [undefined, true, "1", 2, 1]) {
+      await vi.advanceTimersByTimeAsync(30_001);
+      recordFastFiniteDProbeRequest(f.db,selected,true);
+      f.fastFiniteDWorkers.mockResolvedValue({...workers,fast_finite_d_version:version});
+      await refreshProgressiveWorkerCapabilities(f.db,f.engine,selected);
+      expect(capabilities()?.fastFiniteDVersion).toBe(version===1 ? 1 : undefined);
+      expect(capabilities()?.fastGasProjectionVersion).toBeUndefined();
+      expect(progressiveWorkerCapabilityMetadata(f.db,performance.now(),"other")
+        .progressiveExecution?.fastFiniteDVersion).toBeUndefined();
+    }
+    for (const change of [{fastFiniteDEngineBuild:""}, {fastFiniteDGatewayVersion:undefined},
+      {engine:OPENCFD_2606_ENGINE}, {meshRecoveryVersion:4}, {executionPools:["other"]}])
+      expect(parseProgressiveRemoteCapabilities({...capabilities(),...change})?.fastFiniteDVersion).toBeUndefined();
+    recordFastFiniteDProbeRequest(f.db,selected,false);
+    expect(capabilities()?.fastFiniteDVersion).toBeUndefined();
+    expect(f.fastRhoTailV2Workers).not.toHaveBeenCalled();
+    expect(f.fastGasSelectorV2Workers).not.toHaveBeenCalled();
   });
 
   it("uses only the ordinary two HTTP reads until this registration receives the pilot hint", async () => {

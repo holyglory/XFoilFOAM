@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2,
+import { FAST_FINITE_D_RECIPE, FAST_GAS_SELECTOR_RECIPE, FAST_GAS_SELECTOR_RECIPE_V2,
   FAST_RHO_TAIL_RECIPE, FAST_RHO_TAIL_RECIPE_V2 } from "../../engine-client/src/fast-rho-tail";
 import type { DB } from "./client";
 import { parseProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
@@ -18,10 +18,10 @@ export async function wantsFastRhoTailProbe(db: DB, solverId: string, advertised
 
 // Before opening a window, ask for a fresh observation only for the reviewed
 // recipe. Keep the existing single cohort lookup per authenticated heartbeat.
-export async function requestedRhoTailProbeVersion(db: DB, solverId: string, advertised: unknown): Promise<1 | 2 | null> {
+export async function requestedRhoTailProbeVersion(db: DB, solverId: string, advertised: unknown): Promise<1 | 2 | "finite_d" | null> {
   const capabilities = parseProgressiveRemoteCapabilities(advertised);
-  if (capabilities?.fastRhoTailGatewayVersion !== 1) return null;
-  if (await wantsPilotProbe(db, solverId, "progressive_fast_rho_tail")) return 1;
+  if (capabilities?.fastRhoTailGatewayVersion !== 1 && capabilities?.fastFiniteDGatewayVersion!==1) return null;
+  if (capabilities.fastRhoTailGatewayVersion===1 && await wantsPilotProbe(db, solverId, "progressive_fast_rho_tail")) return 1;
   const [schema] = await db.execute(sql`SELECT to_regclass('progressive_fast_rho_cohorts') IS NOT NULL AS installed,
     to_regclass('progressive_fast_rho_rollouts') IS NOT NULL AS rollout`);
   if (!schema?.installed) return null;
@@ -48,6 +48,8 @@ export async function requestedRhoTailProbeVersion(db: DB, solverId: string, adv
         )` : sql``}
     LIMIT 2`);
   if (demand.length!==1) return null;
+  if (demand[0].recipe===FAST_FINITE_D_RECIPE && capabilities.fastFiniteDGatewayVersion===1) return "finite_d";
+  if (capabilities.fastRhoTailGatewayVersion!==1) return null;
   if (demand[0].recipe===FAST_RHO_TAIL_RECIPE) return 1;
   return demand[0].recipe===FAST_RHO_TAIL_RECIPE_V2 && capabilities.fastRhoTailV2GatewayVersion===2 ? 2 : null;
 }

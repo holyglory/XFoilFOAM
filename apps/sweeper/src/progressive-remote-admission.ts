@@ -26,7 +26,7 @@ import {
   type ProgressiveCfdLease,
   type ProgressiveRemoteExecutionEnvelope,
 } from "@aerodb/db";
-import { usesFastGasSelector, usesFastRhoTail, isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
+import { isFastFiniteDRequest, usesFastFiniteD, usesFastGasSelector, usesFastRhoTail, isFastWakeRequestV1, usesFastWake } from "@aerodb/engine-client";
 import { FastWakeCapabilityUnavailable, observedProgressiveRemoteCapabilities } from "./progressive-remote-capabilities";
 export {
   parseProgressiveRemoteCapabilities,
@@ -298,6 +298,7 @@ async function prepareRemoteDispatch(
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
         fastWakeVersion: capabilities.fastWakeVersion,
+        fastFiniteDVersion: capabilities.fastFiniteDVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
         fastRhoTailV2Version: capabilities.fastRhoTailV2Version,
         fastRhoRolloutVersion: capabilities.fastRhoRolloutVersion,
@@ -350,6 +351,7 @@ async function prepareRemoteDispatch(
         solverBudgetVersion: 2,
         localTimeStepVersion: capabilities.localTimeStepVersion,
         fastWakeVersion: capabilities.fastWakeVersion,
+        fastFiniteDVersion: capabilities.fastFiniteDVersion,
         fastRhoTailVersion: capabilities.fastRhoTailVersion,
         fastRhoTailV2Version: capabilities.fastRhoTailV2Version,
         fastRhoRolloutVersion: capabilities.fastRhoRolloutVersion,
@@ -361,6 +363,8 @@ async function prepareRemoteDispatch(
       const gasCapability = gasVersion === 2 ? "fastGasSelectorV2Version" : "fastGasSelectorVersion";
       if (gas && (!gasVersion || capabilities[gasCapability] !== gasVersion))
         throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST gas selector request");
+      if (usesFastFiniteD(composed.request) && (capabilities.fastFiniteDVersion!==1 || !isFastFiniteDRequest(composed.request)))
+        throw new RemoteProgressiveAdmissionWait("Selected worker does not support this FAST finite D request");
       const rho = usesFastRhoTail(composed.request);
       const rhoVersion = rho && rhoTailRequestVersion(composed.request);
       const rhoCapability = rhoVersion === 2 ? "fastRhoTailV2Version" : "fastRhoTailVersion";
