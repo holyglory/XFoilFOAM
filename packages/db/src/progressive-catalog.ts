@@ -1,6 +1,6 @@
 import type { PolarMetricCondition } from "@aerodb/core";
 import { sql } from "drizzle-orm";
-import { requestedOrderModelSql } from "./steady-scheme";
+import { publishedModelSql } from "./progressive-model-policy";
 import { analysisContentHash, type AnalysisPhysical } from "./analysis-target";
 import type { DB } from "./client";
 import { SOURCE_GEOMETRY_POLICY_VERSION } from "./progressive-evidence-geometry";
@@ -53,7 +53,7 @@ const verifiedModel = sql`
   LEFT JOIN progressive_polar_models model ON model.id = CASE WHEN fit.state = 'ready' THEN fit.model_id ELSE fit.policy_refresh_model_id END
     AND model.catalog_composite_present AND model.catalog_primary_method <> 'neuralfoil'
   LEFT JOIN progressive_polar_geometry_verifications verification ON verification.model_id = model.id
-    AND verification.policy_version = ${SOURCE_GEOMETRY_POLICY_VERSION} AND verification.source_geometry_compatible AND ${requestedOrderModelSql()}`;
+    AND verification.policy_version = ${SOURCE_GEOMETRY_POLICY_VERSION} AND verification.source_geometry_compatible AND ${publishedModelSql()}`;
 const inAirScope = sql`EXISTS (
   SELECT 1 FROM progressive_generation_targets scope
   JOIN progressive_generations generation ON generation.id = scope.generation_id AND generation.epoch_id = prediction.epoch_id

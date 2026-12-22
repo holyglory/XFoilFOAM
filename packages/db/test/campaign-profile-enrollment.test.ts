@@ -209,6 +209,7 @@ import {
 } from "./progressive-archive-data";
 import { resolveEngineRuntimeBuild } from "../../../apps/api/src/engine-provenance";
 import { steadySchemeStatusSql } from "../src/steady-scheme";
+import { assertPublicationReview, measurePublication } from "./progressive-publication-fixture";
 import { solverEvidenceArtifacts, syncBrokeredEvidenceUploads } from "../src/schema";
 import { recordProgressiveRemoteEvidenceReceipt } from "../src/progressive-remote-evidence-receipts";
 import { progressiveRemotePointProjection } from "../src/progressive-remote-point-projection";
@@ -15561,6 +15562,19 @@ describe("bounded progressive numerical recovery", () => {
 });
 
 describe("persistent progressive polar cache", () => {
+  it("measures publication policy with five archived inputs per immutable model", async () => {
+    const fixture = await fitFixture(3, false, [-2,-1,0,1,2], 5);
+    expect(fixture.leases).toHaveLength(5);
+    const ids = [];
+    for (const lease of fixture.leases) {
+      const id = await fixture.save(40, "rans", lease.alpha);
+      await registerSchemeArchive(id, "publication");
+      ids.push(id);
+    }
+    await fixture.record(ids);
+    await measurePublication(db, fixture.predictionId, ids);
+  }, 120_000);
+
   it("publishes recent CFD histories before old empty fits without starving oldest-first work", async () => {
     const preliminary = await fitFixture();
     const superseded = await fitFixture();
@@ -16431,6 +16445,8 @@ describe("persistent progressive polar cache", () => {
         sql`UPDATE progressive_polar_models SET source_signature = ${"0".repeat(64)} WHERE id = ${id}`,
       ),
     ).rejects.toThrow("immutable");
+    await assertPublicationReview(db, id, evidence, fixture.composed.jobId, fixture.predictionId,
+      lease.source.epochId, originalId, fixture.leases[0].revisionId);
     await fixture.record([evidence]);
     expect(await fixture.acquire()).toBeNull();
   }, 120_000);

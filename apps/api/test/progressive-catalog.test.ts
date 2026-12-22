@@ -10,6 +10,8 @@ import {
   publicProgressiveConditions,
 } from "@aerodb/db/progressive-catalog";
 import { publicProgressivePolars } from "@aerodb/db/progressive-public";
+import { MODEL_PUBLICATION_POLICY } from "@aerodb/db/progressive-model-policy";
+import { reviewPublicationPage } from "@aerodb/db/progressive-publication-review";
 import {
   claimProgressivePolarFit,
   failProgressivePolarFit,
@@ -880,6 +882,37 @@ async function verifyPublicCatalog(fullScale: boolean) {
         const firstCondition = catalog.conditions.find(
           (condition) => condition.speedMps === 30,
         )!;
+        // A newly migrated or invalidated fit cannot populate a public
+        // ranking until its independent policy proof exists. Both reads
+        // must agree and neither is allowed to issue a proof on demand.
+        if (!fullScale) {
+          const route = Fastify();
+          await registerRoutes(route);
+          const winner = async () => {
+            const result = await route.inject({
+              url: `/api/airfoils?q=${prefix}A&sort=ldmax&metricConditionKey=${firstCondition.key}&limit=1`,
+            });
+            expect(result.statusCode).toBe(200);
+            return result.json().items[0];
+          };
+          try {
+            const [proof] = await connection.execute(sql`
+              SELECT allowed,policy_sha256 FROM progressive_model_publications WHERE model_id=${modelId}`);
+            expect(proof).toEqual({ allowed:true, policy_sha256:MODEL_PUBLICATION_POLICY });
+            expect(await winner()).toMatchObject({ldmax:20, metricsSource:"estimate", metricModelId:modelId});
+            await connection.execute(sql`DELETE FROM progressive_model_publications WHERE model_id=${modelId}`);
+            expect(await winner()).toMatchObject({ldmax:100, metricsSource:"prediction", metricModelId:first.predictionId});
+            expect((await publicProgressivePolars(connection, profiles[0])).find(p => p.targetId === first.targetId))
+              .toMatchObject({kind:"prediction", modelId:first.predictionId, primaryMethod:"neuralfoil"});
+            expect(await connection.execute(sql`SELECT 1 FROM progressive_model_publications WHERE model_id=${modelId}`)).toEqual([]);
+            const page = {epoch:String(epoch.id), limit:1, action:"warm" as const};
+            expect(await reviewPublicationPage(connection,page)).toMatchObject({count:1,checked:1,allowed:1,requeued:0});
+            expect(await reviewPublicationPage(connection,page)).toMatchObject({checked:0});
+            expect(await winner()).toMatchObject({ldmax:20, metricsSource:"estimate", metricModelId:modelId});
+          } finally {
+            await route.close();
+          }
+        }
         expect(
           (
             await publicProgressiveCatalog(
@@ -1259,6 +1292,17 @@ async function verifyPublicCatalog(fullScale: boolean) {
         `);
         expect(Number(modelSize.model_count)).toBe(32000);
         expect(Number(modelSize.stored_bytes)).toBeGreaterThan(2048);
+        // The large ranking must actually have all its policy proofs. An
+        // empty certificate table would only time the prediction fallback.
+        const [certificates] = await connection.execute(sql`
+          SELECT count(*)::int AS n FROM progressive_model_publications c
+          JOIN progressive_polar_models m ON m.id=c.model_id
+          JOIN neuralfoil_predictions p ON p.id=m.prediction_id
+          JOIN polar_analysis_targets t ON t.id=p.target_id
+          JOIN airfoils a ON a.id=t.airfoil_id
+          WHERE a.slug LIKE ${scalePrefix + "%"} AND c.allowed AND c.policy_sha256=${MODEL_PUBLICATION_POLICY}
+        `);
+        expect(certificates.n).toBe(32000);
         const [storageSample] = await connection.execute(sql`
           WITH sample AS MATERIALIZED (
             SELECT model.response FROM progressive_polar_models model
@@ -1284,7 +1328,7 @@ async function verifyPublicCatalog(fullScale: boolean) {
         ).map((row) => String(row.id));
         phase("analyze:start");
         await connection.execute(
-          sql`ANALYZE neuralfoil_predictions, polar_analysis_targets, progressive_generation_targets, simulation_preset_revisions, airfoils, progressive_polar_models, progressive_polar_geometry_verifications, progressive_polar_fit_work`,
+          sql`ANALYZE neuralfoil_predictions, polar_analysis_targets, progressive_generation_targets, simulation_preset_revisions, airfoils, progressive_polar_models, progressive_polar_geometry_verifications, progressive_model_publications, progressive_polar_fit_work`,
         );
         phase("analyze:done");
         const setupElapsed = performance.now() - journeyStarted;
