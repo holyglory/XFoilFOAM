@@ -5050,6 +5050,25 @@ after=["worker-replay"]
 command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","terminal evidence inventory preserves exact ownership|recovers an authenticated mixed RANS promotion from a fresh stage-2 execution|progressive remote dispatch pins one exact request|progressive remote dispatch composes only after authenticated capabilities"]
 diagnostic_sources=[{format="junit",path="report.xml"}]
 
+# Exact paid FAST report -> receipt -> archive -> classification -> settlement
+# and rollback-preview/apply proof. Reuse the full existing pilot fixture;
+# never invoke a solver or its production operator during verification.
+[[test.progressive-report-archive.check]]
+name="paid-fast-classification"
+tier="development"
+timeout_seconds=600
+requires=["workspace"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/db","test/campaign-profile-enrollment.test.ts","-t","bounded completion retry eligibility after two paid FAST failures"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
+[[test.progressive-report-archive.check]]
+name="classification-settlement-contracts"
+tier="development"
+timeout_seconds=180
+requires=["workspace"]
+command=["/bin/bash","scripts/dev/run-vitest-with-diagnostics.sh","@aerodb/sweeper","test/progressive-service.test.ts","test/progressive-remote-progress-lock.test.ts"]
+diagnostic_sources=[{format="junit",path="report.xml"}]
+
 # Disposable 0207/0208 schema with verified objects and installed consumers.
 [test.attempt-history-settlement]
 timeout_seconds = 1200

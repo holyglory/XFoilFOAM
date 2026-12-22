@@ -29,7 +29,8 @@ const mocks = vi.hoisted(() => ({
   stages: vi.fn(),
 }));
 
-vi.mock("@aerodb/db", () => ({
+vi.mock("@aerodb/db", async () => ({
+  steadySchemeStatusSql: (await import("@aerodb/db/steady-scheme")).steadySchemeStatusSql,
   createClient: mocks.client,
   previewFastWakePolicy: mocks.previewWake,
   activateFastWakePolicy: mocks.activateWake,
