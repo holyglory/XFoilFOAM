@@ -185,6 +185,12 @@ async function bindNext(db: DB, previous: Pick<Envelope,"solverId">, leases: Pro
   })).envelope;
 }
 
+function pilotGuardError({request:{solver}}:Envelope) {
+  return solver?.fast_finite_d_version != null ? /FAST finite D hold guard/ :
+    solver?.fast_gas_selector_version != null ? /FAST gas selector hold guard/ :
+    solver?.fast_rho_tail_version != null ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
+}
+
 async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteReport[], refused?: ProgressiveRemoteReport) {
   // Independent parents remain registered together. Each credential must
   // authenticate exactly its own solver, including later deliveries.
@@ -199,9 +205,7 @@ async function deliver(db: DB, envelope: Envelope, reports: ProgressiveRemoteRep
         url: `/api/sync/v1/progressive-executions/${envelope.scope.executionId}/reports`,
         headers: { "x-xfoilfoam-solver-token": token }, payload: { promiseId: envelope.promiseId, report: refused } });
       expect(response.statusCode, response.body).toBe(409);
-      expect(response.json().error).toMatch(envelope.request.solver?.fast_gas_selector_version != null
-        ? /FAST gas selector hold guard/ : envelope.request.solver?.fast_rho_tail_version != null
-        ? /FAST rho tail hold guard/ : /FAST wake hold guard/);
+      expect(response.json().error).toMatch(pilotGuardError(envelope));
       expect(await db.execute(sql`SELECT 1 FROM progressive_remote_reports
         WHERE sim_job_id=${envelope.scope.executionId}::uuid`)).toEqual([]);
     }
@@ -476,7 +480,7 @@ async function exerciseFastPilotReport(db: DB, envelope: Envelope, archive: Reta
   const projectionDecision = v2 ? `/${selected}-subsonic-v2.json` : !gas ? "/rho-tail-subsonic-v1.json" : selected === "stock"
     ? "/stock-subsonic-v1.json" : "/fast_gas_selector/stock/pressure-initialization.json";
   const guard = finite ? "fast_finite_d_hold_guard" : gas ? "fast_gas_selector_hold_guard" : rho ? "fast_rho_tail_hold_guard" : "fast_wake_hold_guard";
-  const guardError = finite ? /FAST finite D hold guard/ : gas ? /FAST gas selector hold guard/ : rho ? /FAST rho tail hold guard/ : /FAST wake hold guard/;
+  const guardError = pilotGuardError(envelope);
   const end = rho ? 2300 : 1000;
   const history = scenario==="accepted-history" ? {job:executionId,speed:polar.speed} : undefined;
   if (rho) {
@@ -1261,7 +1265,9 @@ async function verifyPilotResume(db:DB,envelope:Envelope,token:string,windowId:s
       expect(http).toHaveBeenCalledTimes(1);
     } finally { http.mockRestore(); }
     expect(await submit()).toMatchObject({kind:"observe"});
-    expect(prepare).toHaveBeenLastCalledWith(envelope.request);
+    if (envelope.fastFiniteD) expect(prepare).toHaveBeenLastCalledWith(envelope.request,
+      {expectedFiniteDBuild:envelope.fastFiniteD.engineBuild});
+    else expect(prepare).toHaveBeenLastCalledWith(envelope.request);
     expect(native).toHaveBeenCalledOnce();
   });
 }
