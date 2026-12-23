@@ -2382,6 +2382,39 @@ async function retainFirstWakeFit(fixture: Awaited<ReturnType<typeof createRetai
   return {prediction,model};
 }
 
+async function publishFirstWakeExclusion(
+  fixture: Awaited<ReturnType<typeof createRetainedFailedFastFixture>>,
+  fault?: "observation"|"history"|"contributor"|"reason"|"wrong-result"|"malformed-exclusions",
+) {
+  const prediction=await ownRetainedFailedFit(fixture);
+  const model=analysisContentHash({prediction,kind:"retained-exclusion",fault:fault??null});
+  const [basis]=await db.execute(querySql`SELECT target_id,epoch_id FROM neuralfoil_predictions WHERE id=${prediction}`);
+  const reason="rans-unverified-momentum-scheme";
+  const observation={
+    observation_id:"attempt-"+fixture.resultAttemptId, attempt_id:fixture.resultAttemptId,
+    result_id:fault==="wrong-result"?randomUUID():fixture.resultId, target_signature:basis.target_id,
+    eligible:false, coefficients:null, standard_error:null, exclusion_reason:reason,
+    method:"openfoam_fast",alpha:0,numerical_convergence:"unconverged",
+  };
+  const request={epoch_id:basis.epoch_id,observations:fault==="observation"?[observation,observation]:[observation],
+    histories:fault==="history"?[{observation}]:[]};
+  const response={estimate:{prior_prediction_id:prediction,target_signature:basis.target_id,best_method:"neuralfoil",
+    excluded:fault==="malformed-exclusions"?{}:[{observation_id:observation.observation_id,reason:fault==="reason"?"different":reason}],
+    contributors:fault==="contributor"?[observation]:[]}};
+  await db.execute(querySql`INSERT INTO progressive_polar_models(id,prediction_id,source_signature,request,response)
+    VALUES(${model},${prediction},${analysisContentHash({prediction})},${JSON.stringify(request)}::jsonb,${JSON.stringify(response)}::jsonb)`);
+  await db.execute(querySql`INSERT INTO progressive_polar_model_evidence(model_id,attempt_token,result_attempt_id)
+    VALUES(${model},${fixture.token}::uuid,${fixture.resultAttemptId}::uuid)`);
+  await db.execute(querySql`UPDATE progressive_polar_fit_work SET state='ready',model_id=${model},
+    lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE prediction_id=${prediction}`);
+  await db.execute(querySql`INSERT INTO progressive_model_publications(model_id) VALUES(${model}) ON CONFLICT DO NOTHING`);
+  const [proof]=await db.execute(querySql`SELECT ${fixture.resultAttemptId}::uuid=ANY(dependencies) AS bound,allowed
+    FROM progressive_model_publications WHERE model_id=${model}`);
+  expect(proof?.bound).toBe(true);
+  if(!fault)expect(proof?.allowed).toBe(true);
+  return {prediction,model};
+}
+
 async function retainedFirstWakeProtectedState(fixture: Awaited<ReturnType<typeof createRetainedFailedFastFixture>>) {
   const original=await unselectedMediaScientificState(fixture);
   const {repairs:_repairs,...retained}=original.retained;
@@ -9721,9 +9754,10 @@ describe("unselected attempt diagnostic media recovery", () => {
 });
 
 describe("retained failed FAST automatic diagnostic media", () => {
-  it.each(['leased','ready','policy-refresh'] as const)('recovers signed V7 diagnostics without changing the existing %s fit or polar credit',async owner=>{
+  it.each(['leased','ready','policy-refresh','published-exclusion'] as const)('recovers signed V7 diagnostics without changing the existing %s fit or polar credit',async owner=>{
     const fixture=await createRetainedFailedFastFixture('first-wake-'+owner,owner!=='ready',undefined,true);
-    await retainFirstWakeFit(fixture,owner);
+    if(owner==='published-exclusion')await publishFirstWakeExclusion(fixture);
+    else await retainFirstWakeFit(fixture,owner);
     const before=await retainedFirstWakeProtectedState(fixture);
     expect(await classifyRetainedProgressiveEvidence(db,{jobIds:[fixture.jobId]})).toBe(0);
     // The ordinary operator contract still requires a persisted verdict.
@@ -9846,6 +9880,28 @@ describe("retained failed FAST automatic diagnostic media", () => {
     expect(await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId))).toEqual([]);
     expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
     expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();
+  });
+
+  it.each(['observation','history','contributor','reason','wrong-result','malformed-exclusions'] as const)(
+    'keeps V7 publication protection for an inconsistent or contributing %s',async fault=>{
+      const fixture=await createRetainedFailedFastFixture('first-wake-bound-'+fault,true,undefined,true);
+      await publishFirstWakeExclusion(fixture,fault);
+      const before=await retainedFirstWakeProtectedState(fixture);
+      expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(0);
+      expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+      expect(fixture.render).not.toHaveBeenCalled();
+    });
+
+  it('refuses a published V7 exclusion whose selected owner leaves before the media claim',async()=>{
+    const fixture=await createRetainedFailedFastFixture('first-wake-bound-change',true,undefined,true);
+    const {prediction}=await publishFirstWakeExclusion(fixture);
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    await db.execute(querySql`UPDATE progressive_polar_fit_work SET state='pending',model_id=NULL WHERE prediction_id=${prediction}`);
+    const before=await retainedFirstWakeProtectedState(fixture);
+    expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+      .toMatchObject({claimed:true,retrying:1,finalized:0});
+    expect(fixture.render).not.toHaveBeenCalled();
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
   });
 
   it('keeps publication dependency fences before discovery and after admission for V7 diagnostics',async()=>{

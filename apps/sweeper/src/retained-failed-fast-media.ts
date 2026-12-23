@@ -14,6 +14,7 @@ import type { EngineClient, EngineExecutionStopProof } from "@aerodb/engine-clie
 import { sql, type SQL } from "drizzle-orm";
 import { recoverUnselectedAttemptMedia } from "./unselected-attempt-media-recovery";
 import { retainedFirstWakeDiagnosticSql } from "./retained-first-wake-media-source";
+import { publicationPolicySql } from "@aerodb/db/progressive-model-policy";
 
 /** Ordinary completion requires engine:case:manifest. This deliberately cannot
  * satisfy that predicate or enter publication/downstream finalization. */
@@ -29,6 +30,7 @@ interface Source {
   generationId: string; workId: string; unitId: string; token: string;
   targetId: string; epochId: string;
   firstWake: boolean;
+  publicationIds: string[];
   identity: Record<string, unknown>; evidence_signature: string;
   evidence_payload: unknown; evidence_archive_id: unknown; archived_application_sha256: unknown;
   envelope: unknown; solverId: string; promiseId: string; assignmentSignature: string;
@@ -49,6 +51,8 @@ function sources(resultAttemptId?: string | SQL, discovery = false, limit = 2, l
       raw.airfoil_id AS "airfoilId", raw.simulation_preset_revision_id AS "revisionId",
       generation.id AS "generationId", work.target_id AS "targetId",generation.epoch_id AS "epochId",
       ${retainedFirstWakeDiagnosticSql(sql`raw`)} AS "firstWake",
+      ARRAY(SELECT owner.model_id FROM progressive_model_publications owner
+        WHERE owner.dependencies && ARRAY[raw.id] ORDER BY owner.model_id) AS "publicationIds",
       work.id AS "workId", unit.id AS "unitId", original.token,
       evidence.evidence_signature, ${attemptDigestColumns(sql`raw`, true)},
       dispatch.envelope, dispatch.solver_id AS "solverId", dispatch.promise_id AS "promiseId",
@@ -137,7 +141,58 @@ function sources(resultAttemptId?: string | SQL, discovery = false, limit = 2, l
   `;
 }
 
-function sourceSignature(source: Source) { return RETAINED_FAILED_FAST_MEDIA_PREFIX+analysisContentHash(source.identity); }
+function sourceSignature(source: Source) {
+  // A published exclusion may only replay against the same immutable owners.
+  // Leave the signatures of all existing, independent repairs unchanged.
+  const identity=source.publicationIds.length
+    ? {...source.identity,publishedExclusions:source.publicationIds} : source.identity;
+  return RETAINED_FAILED_FAST_MEDIA_PREFIX+analysisContentHash(identity);
+}
+
+/** A publication depends on excluded observations, too. The one safe case is
+ * a spent, unclassified first-wake point explicitly excluded from the current
+ * prediction-only display. Every owner must agree. Neither media nor this
+ * predicate can change the verdict, authorize a fit or grant CFD credit. */
+function blockingPublicationSql(targetId:string|SQL, epochId:string|SQL, attemptId:string|SQL,
+  firstWake:boolean|SQL, lock=false) {
+  return sql`EXISTS (
+    SELECT FROM progressive_model_publications proof
+    WHERE proof.dependencies && ARRAY[${attemptId}::uuid]
+      AND (NOT ${firstWake} OR NOT EXISTS (
+        SELECT FROM progressive_polar_model_evidence link
+        JOIN progressive_cfd_evidence claimed ON claimed.attempt_token=link.attempt_token
+          AND claimed.result_attempt_id=link.result_attempt_id
+        JOIN progressive_first_wake_claims spent ON spent.attempt_token=link.attempt_token
+        JOIN result_attempts point ON point.id=link.result_attempt_id
+        JOIN progressive_polar_models m ON m.id=link.model_id
+        JOIN neuralfoil_predictions n ON n.id=m.prediction_id
+        JOIN progressive_polar_fit_work fit ON fit.prediction_id=n.id AND fit.model_id=m.id
+        WHERE link.model_id=proof.model_id AND link.result_attempt_id=${attemptId}::uuid
+          AND proof.allowed AND ${publicationPolicySql(sql`proof.policy_sha256`)}
+          AND n.target_id=${targetId} AND n.epoch_id=${epochId}::uuid
+          AND fit.state='ready' AND fit.lease_token IS NULL AND fit.policy_refresh_model_id IS NULL
+          AND NOT EXISTS (SELECT FROM result_classifications rc WHERE rc.result_attempt_id=point.id)
+          AND m.request->>'epoch_id'=n.epoch_id::text AND m.request->'histories'='[]'::jsonb
+          AND m.response#>>'{estimate,target_signature}'=n.target_id
+          AND m.response#>>'{estimate,prior_prediction_id}'=n.id::text
+          AND m.response#>>'{estimate,best_method}'='neuralfoil'
+          AND m.response#>'{estimate,contributors}'='[]'::jsonb
+          AND (SELECT count(*)=1 AND bool_and(observation @> jsonb_build_object(
+            'observation_id','attempt-'||point.id::text,'attempt_id',point.id,'result_id',point.result_id,
+            'target_signature',n.target_id,'method','openfoam_fast','alpha',0,
+            'eligible',false,'coefficients',NULL,'standard_error',NULL,
+            'numerical_convergence','unconverged','exclusion_reason','rans-unverified-momentum-scheme'))
+            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.request->'observations')='array'
+              THEN m.request->'observations' END) observation
+            WHERE observation->>'attempt_id'=point.id::text OR observation->>'observation_id'='attempt-'||point.id::text)
+          AND (SELECT count(*)=1 AND bool_and(exclusion->>'reason'='rans-unverified-momentum-scheme')
+            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.response#>'{estimate,excluded}')='array'
+              THEN m.response#>'{estimate,excluded}' END) exclusion
+            WHERE exclusion->>'observation_id'='attempt-'||point.id::text)
+          ${lock ? sql`FOR SHARE OF fit NOWAIT` : sql``}
+      ))
+  )`;
+}
 
 /** Metadata-only prefilter. V7 can avoid classification entirely for an owner;
  * every other source still skips that known refusal before queueing.
@@ -151,10 +206,7 @@ function knownClassificationOwnerSql(targetId: string | SQL, epochId: string | S
     JOIN progressive_polar_fit_work fit ON fit.prediction_id=prediction.id
     WHERE prediction.target_id=${targetId} AND prediction.epoch_id=${epochId}::uuid
       AND (fit.model_id IS NOT NULL OR fit.policy_refresh_model_id IS NOT NULL OR fit.lease_token IS NOT NULL)
-  )) OR EXISTS (
-    SELECT FROM progressive_model_publications publication
-    WHERE publication.dependencies && ARRAY[${attemptId}::uuid]
-  )`;
+  )) OR ${blockingPublicationSql(targetId,epochId,attemptId,firstWake)}`;
 }
 
 /** Limit the scalar current-source page before touching requests, reports or
@@ -299,11 +351,14 @@ export async function repairRetainedFailedFastMedia(opts: {
     await tx.execute(sql`SELECT slot FROM progressive_publication_fences
       WHERE slot=ANY(progressive_publication_slots(ARRAY[${claim.resultAttemptId}::uuid]))
       ORDER BY slot FOR SHARE NOWAIT`);
-    const [published]=await tx.execute(sql`SELECT model_id FROM progressive_model_publications
-      WHERE dependencies && ARRAY[${claim.resultAttemptId}::uuid] LIMIT 1`);
-    if(published)refused();
     const rows=await tx.execute(sources(claim.resultAttemptId,false,2,true)) as unknown as Source[];
     if(rows.length!==1||sourceSignature(rows[0])!==claim.evidenceSignature)refused();
+    const source=rows[0];
+    if(source.publicationIds.length) {
+      const [blocked]=await tx.execute(sql`SELECT 1 WHERE ${blockingPublicationSql(
+        source.targetId,source.epochId,source.resultAttemptId,source.firstWake,true)}`);
+      if(blocked)refused();
+    }
     verifySource(rows[0]);
     return rows[0];
   };
@@ -323,6 +378,10 @@ export async function repairRetainedFailedFastMedia(opts: {
       await guard(tx);
       const existing=await tx.execute(sql`SELECT state FROM result_classifications WHERE result_attempt_id=${source.resultAttemptId}::uuid FOR UPDATE`);
       if(existing.length&&existing[0].state!==expected)refused();
+      if(source.publicationIds.length) {
+        if(!source.firstWake||existing.length)refused();
+        return true;
+      }
       if(!existing.length) {
         // The native classification trigger invalidates every fit for this
         // physical target, even one that never used this failed attempt.
