@@ -11,13 +11,17 @@ import { verifyProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-
 import { assertProgressiveRemoteEvidenceAttempt } from "@aerodb/db/progressive-remote-evidence-receipts";
 import { progressiveRetentionReader, withPreparedProgressiveRemoteRetention } from "@aerodb/db/progressive-remote-retention";
 import type { EngineClient, EngineExecutionStopProof } from "@aerodb/engine-client";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { recoverUnselectedAttemptMedia } from "./unselected-attempt-media-recovery";
 
 /** Ordinary completion requires engine:case:manifest. This deliberately cannot
  * satisfy that predicate or enter publication/downstream finalization. */
 export const RETAINED_FAILED_FAST_MEDIA_PREFIX = "retained-failed-fast-media:v1:";
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const DISCOVERY_SCAN_LIMIT = 128;
+
+export interface RetainedFailedFastMediaCursor { afterAttemptId?: string }
+const discoveryCursors = new WeakMap<DB, RetainedFailedFastMediaCursor>();
 
 interface Source {
   resultId: string; resultAttemptId: string; jobId: string; airfoilId: string; revisionId: string;
@@ -36,7 +40,7 @@ function refused(): never { throw new RetainedFailedFastMediaRefusal("Retained f
 /** One singleton failed cold stage-2 source. No accepted/source/policy mutation.
  * Discovery uses indexed receipt/attempt keys and skips every existing queue
  * owner, classification and media row before any cold evidence or engine I/O. */
-function sources(resultAttemptId?: string, discovery = false, limit = 2, lock = false) {
+function sources(resultAttemptId?: string | SQL, discovery = false, limit = 2, lock = false) {
   return sql`
     SELECT raw.result_id AS "resultId", raw.id AS "resultAttemptId", job.id AS "jobId",
       raw.airfoil_id AS "airfoilId", raw.simulation_preset_revision_id AS "revisionId",
@@ -130,6 +134,72 @@ function sources(resultAttemptId?: string, discovery = false, limit = 2, lock = 
 
 function sourceSignature(source: Source) { return RETAINED_FAILED_FAST_MEDIA_PREFIX+analysisContentHash(source.identity); }
 
+/** Metadata-only prefilter. The claim still takes the original publication,
+ * target and fit locks before any classification write. An excluded owner is
+ * not a failed repair: leave it discoverable after a later cursor wrap. */
+function knownClassificationOwnerSql(targetId: string | SQL, epochId: string | SQL, attemptId: string | SQL) {
+  return sql`EXISTS (
+    SELECT FROM neuralfoil_predictions prediction
+    JOIN progressive_polar_fit_work fit ON fit.prediction_id=prediction.id
+    WHERE prediction.target_id=${targetId} AND prediction.epoch_id=${epochId}::uuid
+      AND (fit.model_id IS NOT NULL OR fit.policy_refresh_model_id IS NOT NULL OR fit.lease_token IS NOT NULL)
+  ) OR EXISTS (
+    SELECT FROM progressive_model_publications publication
+    WHERE publication.dependencies && ARRAY[${attemptId}::uuid]
+  )`;
+}
+
+/** Limit the scalar current-source page before touching requests, reports or
+ * archived payload metadata. Each remaining exact lookup uses the native
+ * selector's indexed attempt filter; no identity predicate is removed. */
+function discoveryPageSql(opts: { limit: number; resultAttemptId?: string; afterAttemptId?: string }) {
+  return sql`
+    WITH scan_page AS MATERIALIZED (
+      SELECT raw.id,work.target_id,generation.epoch_id
+      FROM result_attempts raw
+      JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=raw.id
+      JOIN progressive_cfd_attempts original ON original.token=evidence.attempt_token AND original.sim_job_id=raw.sim_job_id
+      JOIN progressive_cfd_units unit ON unit.id=original.unit_id
+      JOIN progressive_work work ON work.id=unit.work_id AND work.stage=2
+      JOIN progressive_generations generation ON generation.id=work.generation_id
+        AND generation.status='active' AND generation.stage=2 AND NOT generation.benchmark_only
+      JOIN calculation_epochs epoch ON epoch.id=generation.epoch_id AND epoch.current
+      JOIN sim_campaigns campaign ON campaign.id=generation.campaign_id
+        AND campaign.current_plan_revision_id=generation.plan_revision_id AND campaign.status IN ('active','attention','paused')
+      JOIN results cell ON cell.id=raw.result_id AND cell.status='pending' AND cell.sim_job_id IS NULL
+        AND cell.current_result_attempt_id IS NULL AND cell.current_result_interpretation_id IS NULL
+        AND cell.current_canonical_selection_id IS NULL
+      WHERE raw.status='done' AND raw.source='solved' AND raw.regime='rans' AND NOT raw.unsteady
+        AND raw.stalled AND NOT raw.valid_for_polar AND raw.converged IS FALSE AND raw.iterations=1500
+        AND raw.cl>'-Infinity'::float8 AND raw.cl<'Infinity'::float8
+        AND raw.cd>'-Infinity'::float8 AND raw.cd<'Infinity'::float8
+        AND raw.cm>'-Infinity'::float8 AND raw.cm<'Infinity'::float8
+        AND unit.purpose='initial' AND unit.state IN ('pending','gap') AND work.state IN ('pending','gap')
+        AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
+        AND NOT EXISTS (SELECT FROM result_classifications quality WHERE quality.result_attempt_id=raw.id)
+        AND NOT EXISTS (SELECT FROM result_media media WHERE media.result_attempt_id=raw.id)
+        AND NOT EXISTS (SELECT FROM result_media_repairs repair WHERE repair.result_id=raw.result_id)
+        ${opts.resultAttemptId ? sql`AND raw.id=${opts.resultAttemptId}::uuid` : sql``}
+        ${opts.afterAttemptId ? sql`AND raw.id>${opts.afterAttemptId}::uuid` : sql``}
+      ORDER BY raw.id LIMIT ${opts.resultAttemptId ? 1 : DISCOVERY_SCAN_LIMIT}
+    ), eligible_ids AS MATERIALIZED (
+      SELECT id FROM scan_page
+      WHERE NOT (${knownClassificationOwnerSql(sql`scan_page.target_id`,sql`scan_page.epoch_id`,sql`scan_page.id`)})
+    ), exact_sources AS MATERIALIZED (
+      SELECT candidate.id AS candidate_id,source.* FROM eligible_ids candidate
+      CROSS JOIN LATERAL (${sources(sql`candidate.id`,true,2,false)}) source
+      ORDER BY candidate.id LIMIT ${opts.limit}
+    )
+    SELECT (SELECT count(*)::int FROM scan_page) AS scanned,
+      CASE WHEN (SELECT count(*) FROM exact_sources)>=${opts.limit}
+        THEN (SELECT candidate_id FROM exact_sources ORDER BY candidate_id DESC LIMIT 1)
+        ELSE (SELECT id FROM scan_page ORDER BY id DESC LIMIT 1)
+      END AS "nextAfterAttemptId",
+      COALESCE((SELECT jsonb_agg(to_jsonb(selected)-'candidate_id' ORDER BY candidate_id)
+        FROM exact_sources selected),'[]'::jsonb) AS candidates
+  `;
+}
+
 function verifySource(source: Source) {
   if (!matchesOriginalAttemptDigest(source,source.evidence_signature)) refused();
   validateProgressiveExecutionStopProof(source.stop);
@@ -143,29 +213,52 @@ function verifySource(source: Source) {
 /** Called only by the existing slow media maintenance pass. Durable queue rows
  * recover missed receipts/restarts; existing healthy, blocked and done owners
  * are never reopened. At most one new obligation per ordinary 120s pass. */
-export async function discoverRetainedFailedFastMedia(db: DB, opts: { limit?: number; resultAttemptId?: string } = {}): Promise<number> {
+export async function discoverRetainedFailedFastMedia(db: DB, opts: {
+  limit?: number; resultAttemptId?: string; cursor?: RetainedFailedFastMediaCursor;
+} = {}): Promise<number> {
   const limit=opts.limit??1;
-  if (!Number.isSafeInteger(limit)||limit<1||limit>8||(opts.resultAttemptId&&!UUID.test(opts.resultAttemptId)))
+  const resultAttemptId=opts.resultAttemptId;
+  if (!Number.isSafeInteger(limit)||limit<1||limit>8||(resultAttemptId&&!UUID.test(resultAttemptId))||
+      (opts.cursor?.afterAttemptId&&!UUID.test(opts.cursor.afterAttemptId))||(resultAttemptId&&opts.cursor))
     throw new Error("Retained failed FAST media requires a 1..8 bounded scope");
   if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE!=="hub") return 0;
-  return db.transaction(async rawTx=>{
+  let cursor=opts.cursor;
+  if (!resultAttemptId&&!cursor) {
+    cursor=discoveryCursors.get(db);
+    if (!cursor) { cursor={};discoveryCursors.set(db,cursor); }
+  }
+  const afterAttemptId=cursor?.afterAttemptId;
+  const outcome=await db.transaction(async rawTx=>{
     const tx=rawTx as unknown as DB;
     await tx.execute(sql`SET LOCAL statement_timeout='5s'`);
     await tx.execute(sql`SET LOCAL lock_timeout='500ms'`);
     await assertProgressiveStorageEvidenceRecoveryHost(tx);
-    const candidates=await tx.execute(sources(opts.resultAttemptId,true,limit)) as unknown as Source[];
+    const [page]=await tx.execute(discoveryPageSql({limit,resultAttemptId,afterAttemptId})) as unknown as
+      Array<{scanned:number;nextAfterAttemptId:string|null;candidates:Source[]}>;
     let inserted=0;
-    for (const source of candidates) {
+    for (const source of page.candidates) {
       // Queue metadata cannot publish evidence. Full signed/scientific proof
       // runs under the existing bounded claim; corrupt sources exhaust once
       // instead of starving the rest of discovery on every maintenance pass.
       const rows=await tx.execute(sql`INSERT INTO result_media_repairs(result_id,result_attempt_id,evidence_signature,background_owner)
-        VALUES(${source.resultId}::uuid,${source.resultAttemptId}::uuid,${sourceSignature(source)},false)
+        SELECT ${source.resultId}::uuid,${source.resultAttemptId}::uuid,${sourceSignature(source)},false
+        WHERE NOT (${knownClassificationOwnerSql(source.targetId,source.epochId,source.resultAttemptId)})
+          AND NOT EXISTS (SELECT FROM result_classifications quality WHERE quality.result_attempt_id=${source.resultAttemptId}::uuid)
+          AND NOT EXISTS (SELECT FROM result_media media WHERE media.result_attempt_id=${source.resultAttemptId}::uuid)
         ON CONFLICT(result_id) DO NOTHING RETURNING id`);
       inserted+=rows.length;
     }
-    return inserted;
+    return {inserted,nextAfterAttemptId:page.nextAfterAttemptId};
   });
+  // Advance only after commit, including rejected prefixes. A full selected
+  // batch stops at its last selected ID so its unvisited tail is not lost.
+  // An empty page wraps on the next maintenance pass. A restart simply scans
+  // again; excluded transient owners have no durable failure/claim marker.
+  if (cursor&&cursor.afterAttemptId===afterAttemptId) {
+    if (outcome.nextAfterAttemptId) cursor.afterAttemptId=outcome.nextAfterAttemptId;
+    else delete cursor.afterAttemptId;
+  }
+  return outcome.inserted;
 }
 
 export function isRetainedFailedFastMedia(claim: Pick<ResultMediaRepair,"evidenceSignature">) {

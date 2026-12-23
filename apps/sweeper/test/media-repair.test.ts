@@ -153,7 +153,8 @@ import {
   recoverUnselectedAttemptMedia,
   type UnselectedAttemptMediaTarget,
 } from "../src/unselected-attempt-media-recovery";
-import { discoverRetainedFailedFastMedia, RETAINED_FAILED_FAST_MEDIA_PREFIX } from "../src/retained-failed-fast-media";
+import { discoverRetainedFailedFastMedia, RETAINED_FAILED_FAST_MEDIA_PREFIX,
+  type RetainedFailedFastMediaCursor } from "../src/retained-failed-fast-media";
 
 // Keep the real public route and database reader on the same rollback
 // connection as each recovery journey. No result or attempt response is mocked.
@@ -2238,6 +2239,21 @@ async function createRetainedFailedFastFixture(label: string, paused = true,
   const previousRole=process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;process.env.AIRFOILFOAM_DEPLOYMENT_ROLE='hub';
   onTestFinished(()=>{if(previousRole===undefined)delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=previousRole;});
   return {...fixture,campaignId,generationId,unitId,workId,token};
+}
+
+async function ownRetainedFailedFit(fixture: Awaited<ReturnType<typeof createRetainedFailedFastFixture>>) {
+  const prediction=analysisContentHash({fixture:fixture.resultAttemptId});
+  await db.execute(querySql`INSERT INTO neuralfoil_predictions(id,epoch_id,target_id,payload)
+    SELECT ${prediction},g.epoch_id,w.target_id,'{"kind":"prediction","method":"neuralfoil","cfd_evidence":false,"alpha":[],"coefficients":[]}'::jsonb
+    FROM progressive_work w JOIN progressive_generations g ON g.id=w.generation_id WHERE w.id=${fixture.workId}::uuid`);
+  await db.execute(querySql`UPDATE progressive_polar_fit_work SET state='leased',lease_token=${randomUUID()}::uuid,
+    lease_owner='independent fit owner',lease_until=clock_timestamp()+interval '1 hour' WHERE prediction_id=${prediction}`);
+  return prediction;
+}
+
+async function releaseRetainedFailedFit(prediction: string) {
+  await db.execute(querySql`UPDATE progressive_polar_fit_work SET state='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL
+    WHERE prediction_id=${prediction}`);
 }
 
 async function unselectedMediaScientificState(fixture: Fixture) {
@@ -9649,19 +9665,75 @@ describe("retained failed FAST automatic diagnostic media", () => {
     expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();
   });
 
-  it('preserves an existing fitting owner before any classification or rendering',async()=>{
+  it('skips known fit owners without a claim and preserves a later fitting owner after admission',async()=>{
     const fixture=await createRetainedFailedFastFixture('fit-owner');
-    const prediction=analysisContentHash({fixture:fixture.resultAttemptId});
-    await db.execute(querySql`INSERT INTO neuralfoil_predictions(id,epoch_id,target_id,payload)
-      SELECT ${prediction},g.epoch_id,w.target_id,'{"kind":"prediction","method":"neuralfoil","cfd_evidence":false,"alpha":[],"coefficients":[]}'::jsonb
-      FROM progressive_work w JOIN progressive_generations g ON g.id=w.generation_id WHERE w.id=${fixture.workId}::uuid`);
-    await db.execute(querySql`UPDATE progressive_polar_fit_work SET state='leased',lease_token=${randomUUID()}::uuid,lease_owner='independent fit owner',lease_until=clock_timestamp()+interval '1 hour' WHERE prediction_id=${prediction}`);
+    const prediction=await ownRetainedFailedFit(fixture);
     const [before]=await db.execute(querySql`SELECT to_jsonb(fit) AS value FROM progressive_polar_fit_work fit WHERE prediction_id=${prediction}`);
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(0);
+    expect(await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId))).toHaveLength(0);
+    const [skipped]=await db.execute(querySql`SELECT to_jsonb(fit) AS value FROM progressive_polar_fit_work fit WHERE prediction_id=${prediction}`);
+    expect(skipped).toEqual(before);
+    await releaseRetainedFailedFit(prediction);
     expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    await db.execute(querySql`UPDATE progressive_polar_fit_work SET state='leased',lease_token=${randomUUID()}::uuid,
+      lease_owner='later fitting owner',lease_until=clock_timestamp()+interval '1 hour' WHERE prediction_id=${prediction}`);
+    const [competing]=await db.execute(querySql`SELECT to_jsonb(fit) AS value FROM progressive_polar_fit_work fit WHERE prediction_id=${prediction}`);
     expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql})).toMatchObject({claimed:true,retrying:1,finalized:0});
     const [after]=await db.execute(querySql`SELECT to_jsonb(fit) AS value FROM progressive_polar_fit_work fit WHERE prediction_id=${prediction}`);
-    expect(after).toEqual(before);
+    expect(after).toEqual(competing);
     expect(await db.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId))).toHaveLength(0);
+    expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();
+  });
+
+  it('advances past invalid and owned prefixes without losing a later candidate or a transient owner on restart',async()=>{
+    const fixtures=[];
+    for(let i=0;i<4;i++)fixtures.push(await createRetainedFailedFastFixture('fair-'+i));
+    fixtures.sort((a,b)=>a.resultAttemptId<b.resultAttemptId?-1:1);
+    const [invalid,owned,first,later]=fixtures;
+    const [job]=await db.select().from(simJobs).where(eq(simJobs.id,invalid.jobId));
+    const request=job.requestPayload as {engineRequest:Record<string,unknown>};
+    await db.update(simJobs).set({requestPayload:{...request,engineRequest:{...request.engineRequest,aoa:{angles:[6,7]}}}})
+      .where(eq(simJobs.id,invalid.jobId));
+    const prediction=await ownRetainedFailedFit(owned);
+    const cursor:RetainedFailedFastMediaCursor={};
+    expect(await discoverRetainedFailedFastMedia(db,{limit:1,cursor})).toBe(1);
+    expect(cursor.afterAttemptId).toBe(first.resultAttemptId);
+    expect(await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,first.resultId))).toHaveLength(1);
+    expect(await discoverRetainedFailedFastMedia(db,{limit:1,cursor})).toBe(1);
+    expect(cursor.afterAttemptId).toBe(later.resultAttemptId);
+    expect(await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,later.resultId))).toHaveLength(1);
+    expect(await db.select().from(resultMediaRepairs).where(inArray(resultMediaRepairs.resultId,[invalid.resultId,owned.resultId]))).toHaveLength(0);
+    for(let i=0;i<3&&cursor.afterAttemptId;i++)expect(await discoverRetainedFailedFastMedia(db,{limit:1,cursor})).toBe(0);
+    expect(cursor.afterAttemptId).toBeUndefined();
+    await releaseRetainedFailedFit(prediction);
+    // A restarted service has no scan position. The skipped source is still
+    // durable and can be admitted without resetting any failed queue owner.
+    expect(await discoverRetainedFailedFastMedia(db,{limit:1,cursor:{}})).toBe(1);
+    const [repair]=await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,owned.resultId));
+    expect(repair).toMatchObject({state:'pending',attemptCount:0});
+    for(const fixture of fixtures){expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();}
+  });
+
+  it('keeps scan progress and sources available after real discovery lock contention',async()=>{
+    const fixture=await createRetainedFailedFastFixture('discovery-contention');
+    const cursor:RetainedFailedFastMediaCursor={};
+    let locked!:()=>void,release!:()=>void;
+    const ready=new Promise<void>(resolve=>{locked=resolve;});
+    const waiting=new Promise<void>(resolve=>{release=resolve;});
+    const blocker=db.transaction(async tx=>{
+      await tx.execute(querySql`SELECT id FROM sync_api_settings WHERE id=1 FOR UPDATE`);
+      locked();await waiting;
+    });
+    onTestFinished(async()=>{release();await blocker;});
+    try {
+      await Promise.race([ready,blocker]);
+      await expect(discoverRetainedFailedFastMedia(db,{limit:1,cursor})).rejects.toBeDefined();
+      expect(cursor.afterAttemptId).toBeUndefined();
+      expect(await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId))).toHaveLength(0);
+    } finally {release();await blocker;}
+    expect(await discoverRetainedFailedFastMedia(db,{limit:1,cursor})).toBe(1);
+    const [repair]=await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    expect(repair).toMatchObject({state:'pending',attemptCount:0});
     expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();
   });
 
