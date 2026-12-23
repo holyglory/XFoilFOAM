@@ -983,8 +983,13 @@ async function verifyStoppedTail(db: DB, envelope: Envelope) {
     FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
     JOIN progressive_work work ON work.id=unit.work_id JOIN progressive_generations generation ON generation.id=work.generation_id
     WHERE attempt.token=${scope.units[0].token}::uuid AND attempt.sim_job_id=${scope.executionId}::uuid`);
+  const error = envelope.request.solver?.fast_finite_d_version === 1
+    ? "single-use finite D FAST attempt closed without an accepted hold"
+    : envelope.request.solver?.fast_rho_tail_version === 2
+      ? "single-use compact FAST attempt closed without an accepted hold"
+      : "stored RANS diagnosis; steady FAST excludes URANS recovery";
   expect(closed).toMatchObject({
-    steady_fast:true, state:"gap", error:"stored RANS diagnosis; steady FAST excludes URANS recovery",
+    steady_fast:true, state:"gap", error,
     attempts:1, issued:1, lease_token:null, plans:0, claimed:false, nominated:false, permits_transient:false,
   });
 }
