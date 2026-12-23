@@ -250,6 +250,7 @@ interface Position {
   pending: boolean;
   fresh: boolean;
   wake: boolean;
+  held: boolean;
 }
 
 interface Grid {
@@ -259,6 +260,7 @@ interface Grid {
   unit_count: number;
   positions: Position[];
   last_decision: number | null;
+  upperMiss?: boolean;
 }
 
 // Compare numerical inputs, not labels, recovery reasons or new recipe IDs.
@@ -303,6 +305,7 @@ async function readGrids(db: DB, page: Target[]) {
         SELECT jsonb_agg(jsonb_build_object(
           'id', unit.id, 'angle', unit.aoa_deg, 'ordinal', unit.ordinal,
           'complete', unit.state = 'complete', 'credited', false,
+          'held', unit.state = 'gap' AND unit.attempts > 0 AND unit.active_seconds > 0,
           'leased', unit.state = 'leased' AND ${steady(sql`effective.recipe`)},
           'fresh', unit.attempts = 0 AND unit.active_seconds = 0,
           'wake', effective.wake,
@@ -367,23 +370,105 @@ async function readGrids(db: DB, page: Target[]) {
       position.credited = credited;
     }
   }
+  await identifyUpperMisses(db, locked, page);
   await db.execute(sql`SELECT set_config('join_collapse_limit',${prior.joins},true),
     set_config('from_collapse_limit',${prior.sources},true)`);
   return locked;
+}
+
+// Keep exactly the selector's degree arithmetic, including floating-point
+// boundary values. A separately added cutoff can round to another third.
+function fastPassThird(grid: number[], angle: number) {
+  const offset = angle - grid[0], span = grid.at(-1)! - grid[0];
+  return offset < span / 3 ? 0 : offset < 2 * span / 3 ? 1 : 2;
+}
+
+// Only inspect gaps on a locked grid with a proven pair. A reservation, lost
+// lease, material error or old attempt must not change the angle priority.
+async function identifyUpperMisses(db: DB, grids: Grid[], page: Target[]) {
+  const passes = new Map(page.map(pass => [pass.work_id, pass]));
+  const held = new Map<string, Grid>();
+  for (const grid of grids) {
+    const pass = passes.get(grid.work_id)!;
+    const { occupied, canAdd } = reserveTarget(pass, grid);
+    if (!canAdd || grid.positions.filter(p => p.credited).length < 2 ||
+        occupied.some(angle => fastPassThird(grid.angles, angle) === 2)) continue;
+    // Outside the current quota, beside a reserved fresh/wake position, or
+    // after lower-range exhaustion this proof cannot affect the next choice.
+    const unavailable = new Set(grid.positions.map(p => p.angle));
+    if (!grid.angles.some(angle => fastPassThird(grid.angles, angle) !== 2 &&
+        !unavailable.has(angle) && !occupied.includes(angle))) continue;
+    const next = nextFastPassAngle(grid.angles, occupied, unavailable);
+    if (next === null || fastPassThird(grid.angles, next) !== 2) continue;
+    for (const p of grid.positions) {
+      if (p.held && fastPassThird(grid.angles, p.angle) === 2) held.set(p.id, grid);
+    }
+  }
+  const ids = [...held.keys()];
+  for (let offset = 0; offset < ids.length; offset += MAX_CREDIT_CANDIDATES) {
+    const chunk = ids.slice(offset, offset + MAX_CREDIT_CANDIDATES);
+    const misses = await db.execute<{ id: string }>(sql`
+      WITH held_attempts AS MATERIALIZED (
+        -- Freeze only the bounded reference shortlist. Otherwise a cheaper
+        -- tiny recipe/source join can repeat these probes once per grid.
+        SELECT unit.id,unit.work_id,unit.aoa_deg,attempt.token,attempt.execution_recipe_id,attempt.sim_job_id
+        FROM progressive_cfd_units unit JOIN LATERAL (
+          SELECT a.token,a.execution_recipe_id,a.sim_job_id,a.outcome,a.finished_at,a.active_seconds
+          FROM progressive_cfd_attempts a WHERE a.unit_id = unit.id
+          ORDER BY a.started_at DESC, a.token DESC LIMIT 1
+        ) attempt ON attempt.outcome = 'failed' AND attempt.finished_at IS NOT NULL AND attempt.active_seconds > 0
+        WHERE unit.id = ANY(${sql.param(chunk)}::uuid[]) AND unit.state = 'gap'
+          AND unit.lease_token IS NULL AND unit.lease_until IS NULL AND unit.lease_owner IS NULL
+      )
+      SELECT /* FAST held upper miss: exact stopped attempt */ unit.id FROM held_attempts unit
+      JOIN progressive_work work ON work.id = unit.work_id AND work.stage = 2
+      JOIN progressive_generations generation ON generation.id = work.generation_id
+      ${scoped}
+      JOIN polar_analysis_targets target ON target.id = work.target_id
+      JOIN progressive_cfd_execution_recipes executed ON executed.id = unit.execution_recipe_id
+        AND executed.source_revision_id = scope.revision_id AND ${steady(sql`executed.recipe`)}
+      JOIN sim_jobs job ON job.id = unit.sim_job_id
+        AND job.simulation_preset_revision_id = executed.execution_revision_id
+        AND job.campaign_id = generation.campaign_id AND job.airfoil_id = target.airfoil_id
+      JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = job.id
+        AND stopped.engine_job_id = job.engine_job_id AND stopped.epoch_id = generation.epoch_id
+      JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = unit.token
+      JOIN result_attempts raw ON raw.id = receipt.result_attempt_id AND raw.sim_job_id = job.id
+        AND raw.engine_job_id = job.engine_job_id AND raw.simulation_preset_revision_id = executed.execution_revision_id
+        AND raw.airfoil_id = job.airfoil_id AND job.bc_ids @> jsonb_build_array(raw.bc_id)
+        AND raw.aoa_deg = unit.aoa_deg AND raw.regime = 'rans'
+      LEFT JOIN result_classifications verdict ON verdict.result_attempt_id = raw.id
+        AND verdict.airfoil_id = raw.airfoil_id AND verdict.simulation_preset_revision_id = raw.simulation_preset_revision_id
+        AND verdict.aoa_deg = raw.aoa_deg AND verdict.superseded_by_result_id IS NULL
+      WHERE raw.status IN ('done','failed') AND NOT raw.unsteady
+        AND job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL
+        AND (job.engine_state IS NULL OR job.engine_state IN ('completed','failed','cancelled'))
+        AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at IS NOT NULL)
+        AND (job.ingest_lease_expires_at IS NULL OR job.ingest_lease_expires_at <= statement_timestamp())
+        AND stopped.proof @> jsonb_build_object('version',1,'job_id',job.engine_job_id,'execution_stopped',true,
+          'producer_stopped',true,'namespace_verified',true,'error',NULL)
+        AND stopped.proof->'remaining' = '[]'::jsonb AND stopped.proof->>'fence' IN ('terminal_result','cancel_marker')
+        AND coalesce(stopped.proof->>'ownership_basis','recorded_execution_namespace') = 'recorded_execution_namespace'
+        AND ((raw.evidence_payload->>'failure_disposition' = 'hard_solver' AND NOT raw.valid_for_polar
+            AND NOT EXISTS (SELECT FROM result_classifications accepted WHERE accepted.result_attempt_id = raw.id AND accepted.state = 'accepted'))
+          OR (verdict.state = 'needs_urans' AND coalesce(raw.evidence_payload->>'failure_disposition', 'none') = 'none'))
+    `);
+    for (const miss of misses) held.get(miss.id)!.upperMiss = true;
+  }
 }
 
 // Keep the full physical range when a failed endpoint drops out of the
 // candidates. Failed positions never act as measurements or consume a slot.
 export function nextFastPassAngle(
   grid: number[], occupied: number[], unavailable: ReadonlySet<number>,
+  upperMiss = false,
 ): number | null {
   const anchors = new Set(occupied);
   const available = grid.filter(angle => !unavailable.has(angle) && !anchors.has(angle));
   if (!available.length) return null;
   const low = grid[0];
   const span = grid.at(-1)! - low;
-  const third = (angle: number) =>
-    angle - low < span / 3 ? 0 : angle - low < 2 * span / 3 ? 1 : 2;
+  const third = (angle: number) => fastPassThird(grid, angle);
   const covered = new Set<number>(occupied.map(third));
   const distance = (angle: number) => occupied.reduce(
     (gap, anchor) => Math.min(gap, Math.abs(anchor - angle)), Infinity);
@@ -408,7 +493,31 @@ export function nextFastPassAngle(
       if (anchors.size < 2) return candidate;
       if (best === null || distance(candidate) > distance(best)) best = candidate;
     }
-    if (best !== null) return best;
+    if (best !== null) {
+      if (!upperMiss || third(best) !== 2 || anchors.size < 2) return best;
+      // After a high-angle miss, spread new probes across the rest of the
+      // polar. Keep one upper probe per four further positions after the
+      // initial three. Exhaustion always returns to the original selector.
+      const seen = new Set([...unavailable, ...anchors]);
+      const high = [...seen].filter(angle => third(angle) === 2).length;
+      if (high === 0) return best;
+      if (anchors.size > 2 && 4 * high < seen.size - 3) return best;
+      const middle = low + span / 2;
+      let widest = -1;
+      for (const candidate of available) {
+        if (third(candidate) === 2) continue;
+        // Failed positions only measure where we already spent effort.
+        // Only actual anchors define the unsupported span in the tie break.
+        let gap = Infinity;
+        for (const tried of seen) gap = Math.min(gap, Math.abs(tried - candidate));
+        if (gap > widest || (gap === widest && (distance(candidate) > distance(best) ||
+            (distance(candidate) === distance(best) && Math.abs(candidate - middle) < Math.abs(best - middle))))) {
+          widest = gap;
+          best = candidate;
+        }
+      }
+      return best;
+    }
   }
 
   // On the occupied interval the core selector computes the farthest interior
@@ -433,24 +542,24 @@ interface Addition {
   ordinal: number;
 }
 
-function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
-  const requested = new Set(grid.angles);
-  if (pass.required !== requested.size || grid.positions.some(p => !requested.has(p.angle)))
-    throw new Error("FAST pass projection differs from the sealed requested grid");
+// Reuse the planner's exact reservations before reading any held-miss proof.
+// A pending fresh position and an offered wake both own their original slot.
+function reserveTarget(pass: Target, grid: Grid) {
   const occupied = grid.positions.filter(p => p.credited || p.leased).map(p => p.angle);
   const credited = grid.positions.filter(p => p.credited).length;
   const ready: string[] = [];
   const projection = { work_id: grid.work_id, credited, ready_ids: ready };
+  const pending = grid.positions.filter(p => p.pending && !p.credited);
+  const reserved = () => ({ projection, occupied, pending, canAdd: pass.quota !== null && occupied.length < pass.quota });
   // If the fresh proof changes the next quota, let the campaign frontier
   // recompute it before creating or offering work in the new pass.
   if (pass.quota !== Math.min(pass.required, Math.max(2, credited + 1))
-    || !grid.template_id || occupied.length >= pass.quota) return projection;
-  const pending = grid.positions.filter(p => p.pending && !p.credited);
+    || !grid.template_id || occupied.length >= pass.quota) return { ...reserved(), canAdd: false };
   for (const unit of pending) {
     if (!unit.fresh) continue;
     ready.push(unit.id);
     occupied.push(unit.angle);
-    if (occupied.length >= pass.quota) return projection;
+    if (occupied.length >= pass.quota) return reserved();
   }
   // Never displace a waiting fresh position. Reserve at most one remaining
   // vacancy before creating further adaptive angles, otherwise a reviewed
@@ -460,18 +569,29 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
     ready.push(wake.id);
     occupied.push(wake.angle);
   }
+  return reserved();
+}
+
+function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
+  const requested = new Set(grid.angles);
+  if (pass.required !== requested.size || grid.positions.some(p => !requested.has(p.angle)))
+    throw new Error("FAST pass projection differs from the sealed requested grid");
+  const { projection, occupied, pending, canAdd } = reserveTarget(pass, grid);
+  const quota = pass.quota, templateId = grid.template_id;
+  if (!canAdd || quota === null || templateId === null) return projection;
+  const ready = projection.ready_ids;
   const unavailable = new Set(grid.positions.map(p => p.angle));
   let ordinal = Math.max(grid.last_decision ?? -1, grid.positions.at(-1)?.ordinal ?? -1);
-  while (occupied.length < pass.quota) {
-    const angle = nextFastPassAngle(grid.angles, occupied, unavailable);
+  while (occupied.length < quota) {
+    const angle = nextFastPassAngle(grid.angles, occupied, unavailable, grid.upperMiss);
     if (angle === null) break;
-    additions.push({ work_id: grid.work_id, template_id: grid.template_id, angle, ordinal: ++ordinal });
+    additions.push({ work_id: grid.work_id, template_id: templateId, angle, ordinal: ++ordinal });
     occupied.push(angle);
   }
   // Existing legitimate steady retries may fill a remaining vacancy. Never
   // manufacture a second unit or reset the allocation at an attempted angle.
   for (const unit of pending) {
-    if (occupied.length >= pass.quota) break;
+    if (occupied.length >= quota) break;
     if (!unit.fresh && !unit.wake) {
       ready.push(unit.id);
       occupied.push(unit.angle);

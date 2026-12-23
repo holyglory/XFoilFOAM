@@ -21717,6 +21717,7 @@ describe("subsonic through precise priority", () => {
       expect(nextFastPassAngle(grid, [-5, 20], new Set([-5, 20]))).toBe(7);
       expect(nextFastPassAngle(grid, [5, 6], new Set([5, 6]))).toBe(15);
       expect(nextFastPassAngle(grid, initial, new Set([0, 7, 15]))).toBe(13);
+      expect(nextFastPassAngle(grid, initial, new Set([0, 7, 15]), true)).toBe(-5);
       expect(nextFastPassAngle(grid, [-4, 6, 19], new Set([-4, 6, 19]))).toBe(12);
       expect(initialEvenFastAnchors([3]).angles).toEqual([3]);
       expect(initialEvenFastAnchors([-1, 1]).angles).toEqual([-1, 1]);
@@ -21734,6 +21735,34 @@ describe("subsonic through precise priority", () => {
         expect(nextFastPassAngle(angles, picked, seen)).toBeNull();
         expect([...picked].sort((a, b) => a - b)).toEqual(angles);
       }
+      // The fallback never changes the first pair or the original first high
+      // probe. Its later cadence counts spent positions, without crediting a
+      // miss; sparse and fractional physical angles remain distinct.
+      let paced=0;
+      for (const angles of [grid, Array.from({length:101},(_,i)=>(i-20)/4),
+        [-5,-4.999999999999,0,0.000000000001,7,11.666666666666666,15,20],
+        [-5,0,7,15,20], [0], [1,3]]) for (const acceptLower of [false,true]) {
+        const third=(angle:number)=>angle-angles[0]<2*(angles.at(-1)!-angles[0])/3 ? 0 : 2;
+        expect(nextFastPassAngle(angles,[],new Set(),true)).toBe(nextFastPassAngle(angles,[],new Set()));
+        const anchors=initialEvenFastAnchors(angles).angles, seen=new Set(anchors);
+        expect(nextFastPassAngle(angles,anchors,seen,true)).toBe(nextFastPassAngle(angles,anchors,seen));
+        const high=nextFastPassAngle(angles,anchors,seen);
+        if(high!==null)seen.add(high);
+        while(seen.size<angles.length) {
+          const original=nextFastPassAngle(angles,anchors,seen);
+          const selected=nextFastPassAngle(angles,anchors,seen,true);
+          expect(selected).not.toBeNull();expect(angles).toContain(selected);expect(seen.has(selected!)).toBe(false);
+          const upper=[...seen].filter(angle=>third(angle)===2).length;
+          if(original!==null&&third(original)===2&&anchors.length>2&&upper*4<seen.size-3) {
+            expect(selected).toBe(original);paced++;
+          }
+          seen.add(selected!);
+          if(acceptLower&&third(selected!)!==2&&anchors.length===2)anchors.push(selected!);
+        }
+        expect([...seen].sort((a,b)=>a-b)).toEqual(angles);
+        expect(nextFastPassAngle(angles,anchors,seen,true)).toBeNull();
+      }
+      expect(paced).toBeGreaterThan(0);
     });
 
     it("initializes only low interior anchors, retains failed work and replaces held slots without replay", async () => {
@@ -22013,6 +22042,162 @@ describe("subsonic through precise priority", () => {
       expect(await ready()).toHaveLength(0);
       expect(await claimCfd()).toBeNull();
     }, 120_000);
+
+    it.each([false, true])(
+      "spreads the next FAST probe only after a stopped high-angle solver miss (infrastructure=%s)",
+      async infrastructure => {
+        const fixture = await scope(true, Array.from({ length: 26 }, (_, i) => i - 5));
+        const { refresh, ready } = await adoptPasses(fixture);
+        await refresh();
+        expect(await initializeProgressiveCfdWork(db, fixture.campaignId)).toBe(2);
+        await refresh();
+        const pair = [];
+        for (let i = 0; i < 2; i++) {
+          const lease = (await claimCfd())!;
+          pair.push(lease.alpha);
+          const point = await finish(lease, true);
+          expect(point.settlement).toMatchObject({ complete: 1 });
+          await archiveFastPoint(point.evidenceId);
+          await refresh();
+        }
+        expect(pair.sort()).toEqual([0, 7]);
+        const probe = (await claimCfd())!;
+        expect(probe).toMatchObject({ alpha: 15, stage: 2 });
+        await refresh();
+        expect(await ready()).toHaveLength(0);
+        const miss = await finish(probe, false, infrastructure);
+        expect(miss.settlement).toMatchObject(infrastructure ? { retry: 1 } : { gaps: 1 });
+        if(!infrastructure) {
+          const {refreshFastPassTargets}=await import("../src/progressive-fast-pass-planner");
+          const dialect=new PgDialect();
+          const observe=(connection:DB,held:SQL[]):DB=>({
+            execute:async(statement:SQL)=>{
+              if(dialect.sqlToQuery(statement).sql.includes("FAST held upper miss"))held.push(statement);
+              return connection.execute(statement);
+            },
+            transaction:(run:(tx:DB)=>Promise<unknown>)=>connection.transaction(tx=>run(observe(tx as unknown as DB,held))),
+          }) as unknown as DB;
+          const readyOn=(connection:DB)=>connection.execute(sql`SELECT unit.aoa_deg,page.credited
+            FROM progressive_fast_pass_targets page JOIN progressive_cfd_units unit ON unit.id=ANY(page.ready_ids)
+            WHERE page.work_id=${probe.workId}::uuid AND NOT page.dirty ORDER BY unit.ordinal`);
+          // A paid-looking held row is not a solver diagnosis. Recheck each
+          // original negative on a rollback copy, preserving the real failure.
+          for(const fault of ["material","accepted-verdict","no-receipt","no-stop","invalid-stop","unfinished-job","newer-cancelled","unspent-held"] as const)
+            await completionRollback(async connection=>{
+              if(fault==="material")await connection.execute(sql`UPDATE result_attempts SET
+                evidence_payload=jsonb_set(evidence_payload,'{failure_disposition}','"material_domain"'::jsonb)
+                WHERE id=${miss.evidenceId}::uuid`);
+              if(fault==="no-receipt")await connection.execute(sql`DELETE FROM progressive_cfd_evidence WHERE attempt_token=${probe.token}::uuid`);
+              if(fault==="no-stop")await connection.execute(sql`DELETE FROM progressive_cfd_execution_stops WHERE sim_job_id=${miss.composed.jobId}::uuid`);
+              if(fault==="invalid-stop") {
+                await connection.execute(sql`CREATE TEMP TABLE progressive_cfd_execution_stops ON COMMIT DROP AS
+                  SELECT * FROM public.progressive_cfd_execution_stops`);
+                await connection.execute(sql`SET LOCAL search_path=pg_temp,public`);
+                await connection.execute(sql`UPDATE pg_temp.progressive_cfd_execution_stops SET
+                  proof=jsonb_set(proof,'{producer_stopped}','false'::jsonb) WHERE sim_job_id=${miss.composed.jobId}::uuid`);
+              }
+              if(fault==="accepted-verdict")await connection.execute(sql`INSERT INTO result_classifications
+                (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,classifier_version,state)
+                SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'isolated contradictory classification','accepted'
+                FROM result_attempts WHERE id=${miss.evidenceId}::uuid
+                ON CONFLICT(result_attempt_id) DO UPDATE SET state='accepted'`);
+              if(fault==="unfinished-job")await connection.execute(sql`UPDATE sim_jobs SET "ingestedAt"=NULL WHERE id=${miss.composed.jobId}::uuid`);
+              if(fault==="newer-cancelled")await connection.execute(sql`INSERT INTO progressive_cfd_attempts
+                (token,unit_id,owner,started_at,lease_until,outcome,finished_at)
+                VALUES(${randomUUID()}::uuid,${probe.id}::uuid,'later held metadata',clock_timestamp()+interval '1 second',
+                  clock_timestamp(),'cancelled',clock_timestamp())`);
+              if(fault==="unspent-held")await connection.execute(sql`UPDATE progressive_cfd_units SET active_seconds=0
+                WHERE id=${probe.id}::uuid`);
+              const held:SQL[]=[];
+              for(let i=0;i<4;i++)if(!await refreshFastPassTargets(observe(connection,held),fixture.epochId))break;
+              expect(await readyOn(connection),fault).toEqual([{aoa_deg:13,credited:2}]);
+              if(fault==="unspent-held")expect(held).toHaveLength(0);
+            });
+          await completionRollback(async connection=>{
+            await connection.execute(sql`UPDATE progressive_work SET state='gap' WHERE id=${probe.workId}::uuid`);
+            const held:SQL[]=[];
+            for(let i=0;i<4;i++)if(!await refreshFastPassTargets(observe(connection,held),fixture.epochId))break;
+            expect(await readyOn(connection)).toEqual([]);expect(held).toHaveLength(0);
+          });
+          await completionRollback(async connection=>{
+            await connection.execute(sql`UPDATE result_attempts SET evidence_payload=jsonb_set(evidence_payload,
+              '{failure_disposition}','"none"'::jsonb) WHERE id=${miss.evidenceId}::uuid`);
+            await connection.execute(sql`INSERT INTO result_classifications
+              (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,classifier_version,state)
+              SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'isolated retained diagnosis','needs_urans'
+              FROM result_attempts WHERE id=${miss.evidenceId}::uuid
+              ON CONFLICT(result_attempt_id) DO UPDATE SET state='needs_urans'`);
+            const held:SQL[]=[];
+            for(let i=0;i<4;i++)if(!await refreshFastPassTargets(observe(connection,held),fixture.epochId))break;
+            expect(await readyOn(connection)).toEqual([{aoa_deg:-5,credited:2}]);
+          });
+          // At realistic unrelated-history scale, the new proof must remain
+          // an ID lookup and read only this unit's few attempts. No solver
+          // evidence, fabricated credit or index is added by the noise rows.
+          await completionRollback(async connection=>{
+            const [other]=await connection.execute(sql`SELECT work.id FROM progressive_work work
+              WHERE work.generation_id=${fixture.generationId}::uuid AND work.stage=3 ORDER BY work.id LIMIT 1`);
+            await connection.execute(sql`INSERT INTO progressive_cfd_units
+              (work_id,aoa_deg,ordinal,purpose,recipe,reason,active_budget_seconds,policy_version,state,attempts)
+              SELECT ${other.id}::uuid,-179+n/16.0,10000+n,'precise',unit.recipe,'isolated unselected scale fixture',
+                unit.active_budget_seconds,unit.policy_version,'cancelled',1
+              FROM generate_series(1,4096) n CROSS JOIN progressive_cfd_units unit WHERE unit.id=${probe.id}::uuid`);
+            await connection.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,lease_until,outcome,finished_at)
+              SELECT gen_random_uuid(),id,'isolated unselected scale fixture',clock_timestamp(),'cancelled',clock_timestamp()
+              FROM progressive_cfd_units WHERE work_id=${other.id}::uuid AND ordinal>=10001`);
+            await connection.execute(sql`ANALYZE progressive_cfd_units`);
+            await connection.execute(sql`ANALYZE progressive_cfd_attempts`);
+            const held:SQL[]=[];
+            for(let i=0;i<4;i++)if(!await refreshFastPassTargets(observe(connection,held),fixture.epochId))break;
+            expect(await readyOn(connection)).toEqual([{aoa_deg:-5,credited:2}]);
+            expect(held).toHaveLength(1);
+            // Explain under the same bounded join search used by readGrids,
+            // then restore the caller's settings just as production does.
+            const [settings]=await connection.execute(sql`SELECT current_setting('join_collapse_limit') AS joins,
+              current_setting('from_collapse_limit') AS sources`);
+            await connection.execute(sql`SELECT set_config('join_collapse_limit','1',true),set_config('from_collapse_limit','1',true)`);
+            const [explained]=await connection.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${held[0]}`);
+            await connection.execute(sql`SELECT set_config('join_collapse_limit',${settings.joins},true),
+              set_config('from_collapse_limit',${settings.sources},true)`);
+            const [plan]=explained["QUERY PLAN"] as Array<Record<string,any>>;
+            const scans:Array<Record<string,unknown>>=[];
+            const visit=(node:Record<string,any>)=>{
+              if(["progressive_cfd_units","progressive_cfd_attempts"].includes(node["Relation Name"])) {
+                expect(node["Node Type"]).not.toBe("Seq Scan");
+                expect(node["Actual Rows"]*node["Actual Loops"]).toBe(1);
+                scans.push({relation:node["Relation Name"],type:node["Node Type"],index:node["Index Name"],
+                  rows:node["Actual Rows"],loops:node["Actual Loops"]});
+              }
+              for(const child of node.Plans??[])visit(child);
+            };visit(plan.Plan);
+            expect(scans.some(scan=>scan.relation==="progressive_cfd_attempts")).toBe(true);
+            console.log("ORDER395_HELD_PLAN "+JSON.stringify({unrelatedAttempts:4096,proofQueries:held.length,
+              planningMs:plan["Planning Time"],executionMs:plan["Execution Time"],scans}));
+            // A queued fresh fallback has filled the quota. Even a forced
+            // metadata recheck must not repeat the held proof.
+            await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}'
+              WHERE work_id=${probe.workId}::uuid`);
+            held.length=0;
+            for(let i=0;i<4;i++)if(!await refreshFastPassTargets(observe(connection,held),fixture.epochId))break;
+            expect(held).toHaveLength(0);
+          });
+        }
+        await refresh();
+        expect(await ready()).toMatchObject([
+          { aoa_deg: infrastructure ? 13 : -5, credited: 2, purpose: "adaptive" },
+        ]);
+        const next = (await claimCfd())!;
+        expect(next).toMatchObject({ alpha: infrastructure ? 13 : -5, stage: 2 });
+        expect(await db.execute(sql`SELECT state, attempts FROM progressive_cfd_units
+          WHERE id = ${probe.id}::uuid`)).toEqual([
+          { state: infrastructure ? "pending" : "gap", attempts: 1 },
+        ]);
+        expect(await db.execute(sql`SELECT id FROM result_attempts WHERE id = ${miss.evidenceId}::uuid`))
+          .toEqual([{ id: miss.evidenceId }]);
+        await refresh();
+        expect(await ready()).toHaveLength(0);
+      }, 120_000,
+    );
 
     it("keeps the third turn behind two accepted stopped FAST points and exhausts a gap without spinning", async () => {
       const fixture = await scope(true, [-5, 0, 7, 15, 20]);
