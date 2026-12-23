@@ -408,24 +408,31 @@ async function identifyUpperMisses(db: DB, grids: Grid[], page: Target[]) {
   for (let offset = 0; offset < ids.length; offset += MAX_CREDIT_CANDIDATES) {
     const chunk = ids.slice(offset, offset + MAX_CREDIT_CANDIDATES);
     const misses = await db.execute<{ id: string }>(sql`
-      SELECT /* FAST held upper miss: exact stopped attempt */ unit.id FROM progressive_cfd_units unit
+      WITH held_attempts AS MATERIALIZED (
+        -- Freeze only the bounded reference shortlist. Otherwise a cheaper
+        -- tiny recipe/source join can repeat these probes once per grid.
+        SELECT unit.id,unit.work_id,unit.aoa_deg,attempt.token,attempt.execution_recipe_id,attempt.sim_job_id
+        FROM progressive_cfd_units unit JOIN LATERAL (
+          SELECT a.token,a.execution_recipe_id,a.sim_job_id,a.outcome,a.finished_at,a.active_seconds
+          FROM progressive_cfd_attempts a WHERE a.unit_id = unit.id
+          ORDER BY a.started_at DESC, a.token DESC LIMIT 1
+        ) attempt ON attempt.outcome = 'failed' AND attempt.finished_at IS NOT NULL AND attempt.active_seconds > 0
+        WHERE unit.id = ANY(${sql.param(chunk)}::uuid[]) AND unit.state = 'gap'
+          AND unit.lease_token IS NULL AND unit.lease_until IS NULL AND unit.lease_owner IS NULL
+      )
+      SELECT /* FAST held upper miss: exact stopped attempt */ unit.id FROM held_attempts unit
       JOIN progressive_work work ON work.id = unit.work_id AND work.stage = 2
       JOIN progressive_generations generation ON generation.id = work.generation_id
       ${scoped}
       JOIN polar_analysis_targets target ON target.id = work.target_id
-      JOIN LATERAL (
-        SELECT a.token,a.execution_recipe_id,a.sim_job_id,a.outcome,a.finished_at,a.active_seconds
-        FROM progressive_cfd_attempts a WHERE a.unit_id = unit.id
-        ORDER BY a.started_at DESC, a.token DESC LIMIT 1
-      ) attempt ON attempt.outcome = 'failed' AND attempt.finished_at IS NOT NULL AND attempt.active_seconds > 0
-      JOIN progressive_cfd_execution_recipes executed ON executed.id = attempt.execution_recipe_id
+      JOIN progressive_cfd_execution_recipes executed ON executed.id = unit.execution_recipe_id
         AND executed.source_revision_id = scope.revision_id AND ${steady(sql`executed.recipe`)}
-      JOIN sim_jobs job ON job.id = attempt.sim_job_id
+      JOIN sim_jobs job ON job.id = unit.sim_job_id
         AND job.simulation_preset_revision_id = executed.execution_revision_id
         AND job.campaign_id = generation.campaign_id AND job.airfoil_id = target.airfoil_id
       JOIN progressive_cfd_execution_stops stopped ON stopped.sim_job_id = job.id
         AND stopped.engine_job_id = job.engine_job_id AND stopped.epoch_id = generation.epoch_id
-      JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = attempt.token
+      JOIN progressive_cfd_evidence receipt ON receipt.attempt_token = unit.token
       JOIN result_attempts raw ON raw.id = receipt.result_attempt_id AND raw.sim_job_id = job.id
         AND raw.engine_job_id = job.engine_job_id AND raw.simulation_preset_revision_id = executed.execution_revision_id
         AND raw.airfoil_id = job.airfoil_id AND job.bc_ids @> jsonb_build_array(raw.bc_id)
@@ -433,9 +440,7 @@ async function identifyUpperMisses(db: DB, grids: Grid[], page: Target[]) {
       LEFT JOIN result_classifications verdict ON verdict.result_attempt_id = raw.id
         AND verdict.airfoil_id = raw.airfoil_id AND verdict.simulation_preset_revision_id = raw.simulation_preset_revision_id
         AND verdict.aoa_deg = raw.aoa_deg AND verdict.superseded_by_result_id IS NULL
-      WHERE unit.id = ANY(${sql.param(chunk)}::uuid[]) AND unit.state = 'gap'
-        AND unit.lease_token IS NULL AND unit.lease_until IS NULL AND unit.lease_owner IS NULL
-        AND raw.status IN ('done','failed') AND NOT raw.unsteady
+      WHERE raw.status IN ('done','failed') AND NOT raw.unsteady
         AND job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL
         AND (job.engine_state IS NULL OR job.engine_state IN ('completed','failed','cancelled'))
         AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at IS NOT NULL)
