@@ -44,6 +44,10 @@ export async function withRepairedPreciseMediaFixture(
   ) => Promise<void>,
   options: {
     recoveryReason?: "needs_urans" | "hard_solver";
+    parentRans?: {
+      runtimeId: string;
+      prepareArchive: (connection: DB, resultId: string, diagnosticId: string, parentJobId: string) => Promise<void>;
+    };
     completionRetry?: boolean;
     steady?: boolean;
     steadyMomentumScheme?: "linearUpwind";
@@ -54,6 +58,8 @@ export async function withRepairedPreciseMediaFixture(
     campaign?: { id: string; planRevisionId: string };
   } = {},
 ) {
+  if ((options.recoveryReason === "needs_urans") !== !!options.parentRans)
+    throw new Error("A missing RANS hold must have an independently verified parent momentum scheme");
   if (options.steady && !options.prepareSteadyArchive)
     throw new Error("Steady media recovery requires an authenticated archive fixture");
   const restore = new Error("Restore repaired precise media fixture");
@@ -347,14 +353,17 @@ export async function withRepairedPreciseMediaFixture(
           const parentRecipeId = analysisContentHash({ sourceRevisionId: raw.simulation_preset_revision_id, recipe });
           const request = { progressive: { executionId: parentJobId, epochId: epoch.id,
             generationId, targetId: work.targetId, stage: 3, recipeId: parentRecipeId, tokens: [parentToken] },
-            engineRequest: { execution_id: parentJobId } };
+            engineRequest: { execution_id: parentJobId,
+              solver: { flow_solver_family: "simpleFoam", momentum_scheme: "linearUpwind" } } };
           await connection.execute(sql`INSERT INTO progressive_cfd_execution_recipes(id,source_revision_id,recipe,execution_revision_id)
             VALUES(${parentRecipeId},${raw.simulation_preset_revision_id}::uuid,${JSON.stringify(recipe)}::jsonb,${raw.simulation_preset_revision_id}::uuid)
             ON CONFLICT(id) DO NOTHING`);
           await connection.execute(sql`INSERT INTO sim_jobs(id,airfoil_id,bc_ids,simulation_preset_revision_id,campaign_id,reference_chord_m,
-            engine_job_id,status,"ingestedAt",request_payload)
+            engine_job_id,status,"ingestedAt",request_payload,solver_implementation_id,solver_runtime_build_id)
             SELECT ${parentJobId}::uuid,airfoil_id,bc_ids,simulation_preset_revision_id,${campaignId}::uuid,reference_chord_m,
-              ${parentJobId},'done',clock_timestamp(),${JSON.stringify(request)}::jsonb FROM sim_jobs WHERE id=${raw.sim_job_id}::uuid`);
+              ${parentJobId},'done',clock_timestamp(),${JSON.stringify(request)}::jsonb,
+              ${raw.solver_implementation_id}::uuid,${options.parentRans?.runtimeId ?? null}::uuid
+              FROM sim_jobs WHERE id=${raw.sim_job_id}::uuid`);
           await connection.execute(sql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,sim_job_id,
             started_at,lease_until,outcome,active_seconds,finished_at,error)
             VALUES(${parentToken}::uuid,${unit.id}::uuid,'original RANS owner',${parentRecipeId},${parentJobId}::uuid,
@@ -364,16 +373,26 @@ export async function withRepairedPreciseMediaFixture(
             stalled: false, ...(options.recoveryReason === "needs_urans" ? { rans_hold_certificate: null } : {}),
             failure_disposition: options.recoveryReason === "hard_solver" ? "hard_solver" : null };
           await connection.execute(sql`INSERT INTO result_attempts(id,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
-            sim_job_id,engine_job_id,engine_case_slug,method_key,solver_implementation_id,status,source,regime,valid_for_polar,
+            sim_job_id,engine_job_id,engine_case_slug,method_key,solver_implementation_id,solver_runtime_build_id,status,source,regime,valid_for_polar,
             converged,stalled,cl,cd,cm,evidence_payload,"createdAt","solvedAt")
             SELECT ${diagnosticId}::uuid,result_id,airfoil_id,bc_id,simulation_preset_revision_id,aoa_deg,
-              ${parentJobId}::uuid,${parentJobId},engine_case_slug,method_key,solver_implementation_id,
+              ${parentJobId}::uuid,${parentJobId},engine_case_slug,'openfoam.rans',solver_implementation_id,
+              ${options.parentRans?.runtimeId ?? null}::uuid,
               ${options.recoveryReason === "hard_solver" ? "failed" : "done"}::result_status,'solved','rans',${options.recoveryReason === "needs_urans"},
               ${options.recoveryReason === "needs_urans"},false,cl,cd,cm,${JSON.stringify(payload)}::jsonb,
               "createdAt"-interval '1 hour',"solvedAt"-interval '1 hour' FROM result_attempts WHERE id=${raw.id}::uuid`);
+          if (options.parentRans) {
+            // Missing hold alone permits a targeted retry. Missing scheme proof must still veto it.
+            const [unverified] = await refreshPolarClassificationsForJob(connection, String(raw.airfoil_id),
+              String(raw.simulation_preset_revision_id), parentJobId);
+            expect(unverified.state).toBe("rejected");
+            expect(unverified.reasons).toContain("rans-unverified-momentum-scheme");
+            await options.parentRans.prepareArchive(connection, String(raw.result_id), diagnosticId, parentJobId);
+          }
           const classifications = await refreshPolarClassificationsForJob(connection, String(raw.airfoil_id),
             String(raw.simulation_preset_revision_id), parentJobId);
           expect(classifications).toHaveLength(1);
+          if (options.parentRans) expect(classifications[0].reasons).toEqual(["missing-rans-hold-certificate"]);
           expect(classifications[0].state).toBe(options.recoveryReason === "needs_urans" ? "needs_urans" : "rejected");
           await connection.execute(sql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
             VALUES(${parentToken}::uuid,${diagnosticId}::uuid,${analysisContentHash(payload)},600)`);

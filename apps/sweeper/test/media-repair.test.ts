@@ -1102,6 +1102,16 @@ function steadyRecoveryHold(cl = 0.81) {
     certified: true, cl: channel(cl), cd: channel(0.041), cm: channel(-0.032) };
 }
 
+function nativeSteadyRuntimeId() {
+  nativeSteadyRuntime??=(async()=>{
+    const [runtime]=await db.insert(solverRuntimeBuilds).values({solverImplementationId,
+      buildId:'media-recovery-fixture',provenanceKey:analysisContentHash({fixture:PREFIX,kind:'native-steady-input'}),
+      applicationSourceSha256:'a'.repeat(64),metadata:{fixtureOnly:true}}).returning();
+    nativeSteadyRuntimeIds.push(runtime.id);return runtime.id;
+  })();
+  return nativeSteadyRuntime;
+}
+
 async function withUnclassifiedSteadyRecovery(
   label: string,
   verify: (connection: DB, context: {
@@ -1111,13 +1121,7 @@ async function withUnclassifiedSteadyRecovery(
   holds: unknown[] = [steadyRecoveryHold()],
   startAoa = 1,
 ) {
-  nativeSteadyRuntime??=(async()=>{
-    const [runtime]=await db.insert(solverRuntimeBuilds).values({solverImplementationId,
-      buildId:'media-recovery-fixture',provenanceKey:analysisContentHash({fixture:PREFIX,kind:'native-steady-input'}),
-      applicationSourceSha256:'a'.repeat(64),metadata:{fixtureOnly:true}}).returning();
-    nativeSteadyRuntimeIds.push(runtime.id);return runtime.id;
-  })();
-  const runtimeId=await nativeSteadyRuntime;
+  const runtimeId = await nativeSteadyRuntimeId();
   const airfoilId = await createAirfoil(`steady-${label}`);
   const jobId = randomUUID();
   await db.insert(simJobs).values({ id: jobId, airfoilId, bcIds: [bcId], simulationPresetRevisionId: revisionId,
@@ -4417,9 +4421,32 @@ describe("durable result media repair", () => {
         ).toBe(true);
       },
       { recoveryReason: recoveryReason === "needs_urans" || recoveryReason === "hard_solver" ? recoveryReason : undefined,
+        parentRans: recoveryReason === "needs_urans" ? {
+          runtimeId: await nativeSteadyRuntimeId(),
+          prepareArchive: async (target, resultId, resultAttemptId, parentJobId) => {
+            const child = fixtures.find(f => f.resultId === resultId);
+            if (!child) throw new Error("Missing recovery parent fixture");
+            const [raw] = await target.select().from(resultAttempts).where(eq(resultAttempts.id, resultAttemptId));
+            const scheme = await nativeSteadySchemeFixture();
+            const manifest = Buffer.from(JSON.stringify({ files: [{
+              path: "openfoam/system/fvSchemes", role: "dictionary",
+              sha256: createHash("sha256").update(scheme).digest("hex"), byteSize: scheme.length,
+            }] }));
+            const manifestSha = createHash("sha256").update(manifest).digest("hex");
+            await target.insert(solverEvidenceArtifacts).values({
+              resultId, resultAttemptId, airfoilId: raw.airfoilId, simJobId: parentJobId,
+              engineJobId: parentJobId, engineCaseSlug: raw.engineCaseSlug, methodKey: raw.methodKey,
+              solverImplementationId: raw.solverImplementationId, solverRuntimeBuildId: raw.solverRuntimeBuildId,
+              aoaDeg: raw.aoaDeg, kind: "manifest", storageKey: `${PREFIX}/parent/${resultAttemptId}/manifest.json`,
+              mimeType: "application/json", sha256: manifestSha, byteSize: manifest.length, metadata: {},
+            });
+            await createImportedManifestArchive({ ...child, resultAttemptId, engineJobId: parentJobId, manifestSha },
+              "valid", { connection: target, steadyScheme: scheme });
+          },
+        } : undefined,
         completionRetry: recoveryReason === "completion_retry", campaign: sharedCampaign },
     );
-  }, 30_000);
+  });
 
   it("resolves imported manifests only through their exact current archive and rejects conflicting proof", async () => {
     const requests: RenderDefaultMediaRequest[] = [];
