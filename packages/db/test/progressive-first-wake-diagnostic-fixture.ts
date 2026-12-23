@@ -78,7 +78,8 @@ export async function verifyFirstWakeDiagnosticClosure(db: DB, envelope: Progres
     failure_disposition: "hard_solver", solver_active_seconds: seconds, evidence_artifacts: [] });
   const first: ProgressiveRemoteReport = { version: 1, solverId, promiseId, executionId,
     assignmentSignature: envelope.contentSignature, sequence: 1, result: null, stopProof: null,
-    status: { job_id: executionId, state: "running", completed_cases: 0, total_cases: 1, engine: result.engine } };
+    status: { job_id: executionId, state: "running", phase: "solving_rans", message: "solving rans",
+      completed_cases: 0, total_cases: 1, engine: result.engine } };
   const last: ProgressiveRemoteReport = { ...first, sequence: 2, result,
     status: { ...first.status, state: "failed", completed_cases: 1,
       solver_budget_progress: { version: 1, job_id: executionId, observed_at: new Date().toISOString(),
@@ -129,7 +130,18 @@ export async function verifyFirstWakeDiagnosticClosure(db: DB, envelope: Progres
     expect(await state()).toEqual([{ state: "pending", ...failed }]);
     await refuse(activateFirstWake(db, next, gap.reviewSha256, digest));
     const before = await protectedState();
+    const compact = await review();
+    // Exercise both representations produced by real report retention.
+    const [settled] = await db.execute<{ status: unknown }>(sql`UPDATE progressive_remote_reports
+      SET report=public.progressive_settled_status_header(report)
+      WHERE sim_job_id=${executionId}::uuid AND sequence=1 RETURNING report->'status' AS status`);
+    expect(settled.status).toEqual({ job_id: executionId, state: "running", total_cases: 1, completed_cases: 0 });
+    await refuse(activateFirstWake(db, next, compact.reviewSha256, digest));
+    transport.truncate(true);
+    await refuse(review());
+    transport.truncate(false);
     const reviewed = await review();
+    expect(reviewed.reviewSha256).not.toBe(compact.reviewSha256);
     const command = parseFirstWakeOperator(["preview", "--scope-file", "private.json", "--predecessor-review-sha256", digest]);
     expect(await executeFirstWakeOperator(db, command, next)).toEqual(reviewed);
     expect(reviewed.review.predecessor).toMatchObject({ reviewSha256: digest, windowId, claimed: 1 });
@@ -144,6 +156,18 @@ export async function verifyFirstWakeDiagnosticClosure(db: DB, envelope: Progres
     await pilotFixture.rollback(db, "compact header contradicts restored report", async tx => {
       await tx.execute(sql`UPDATE progressive_remote_reports SET report=jsonb_set(report,'{status,completed_cases}','1'::jsonb)
         WHERE sim_job_id=${executionId}::uuid AND sequence=1`);
+      await refuse(review(tx));
+    });
+    await pilotFixture.rollback(db, "partial status matches neither approved header", async tx => {
+      await tx.execute(sql`UPDATE progressive_remote_reports SET report=jsonb_set(report,'{status,phase}','"solving_rans"'::jsonb)
+        WHERE sim_job_id=${executionId}::uuid AND sequence=1`);
+      await refuse(review(tx));
+      await refuse(activate(tx));
+    });
+    await pilotFixture.rollback(db, "terminal header cannot be reduced to the running fields", async tx => {
+      await tx.execute(sql`UPDATE progressive_remote_reports SET report=jsonb_set(report,'{status}',jsonb_build_object(
+        'job_id',${executionId}::text,'state','failed','total_cases',1,'completed_cases',1))
+        WHERE sim_job_id=${executionId}::uuid AND sequence=2`);
       await refuse(review(tx));
     });
     await pilotFixture.rollback(db, "signed receipt mismatch", async tx => {

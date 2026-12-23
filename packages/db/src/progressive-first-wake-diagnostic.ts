@@ -66,12 +66,13 @@ async function catalog(db: DB, execution: Execution) {
   return { members, owner, catalogSha256: analysisContentHash({ owner, members: [...members] }) };
 }
 
-async function restore(execution: Execution, pins: Awaited<ReturnType<typeof catalog>>): Promise<Restored> {
+async function restore(db: DB, execution: Execution, pins: Awaited<ReturnType<typeof catalog>>): Promise<Restored> {
   const { members, owner, catalogSha256 } = pins;
   try {
     const { header: _header, ...root } = members[0];
     assertProgressiveReportArchiveIdentity(root);
     const reports: ProgressiveRemoteReport[] = [];
+    const settledHeaders: ReturnType<typeof sql>[] = [];
     const visited = await visitInstalledRemoteJsonl(root, owner, entry => {
       const m = members[reports.length];
       const bytes = reportTextIdentity(entry.reportText);
@@ -86,16 +87,30 @@ async function restore(execution: Execution, pins: Awaited<ReturnType<typeof cat
       const { solver_budget_progress: _budget, scheduling: _scheduling, ...status } = report.status;
       const header = { ...report, status, result: report.result && { state: report.result.state }, archivedReport: true };
       requireFirstWake(report.sequence === m.sequence && contentSignature === m.signature &&
-        analysisContentHash(header) === analysisContentHash(m.header) && report.status.solver_budget_error == null &&
+        report.status.solver_budget_error == null &&
         progressiveRemoteReportInventory(report, contentSignature).inventorySignature === m.inventory &&
         report.status.total_cases === 1 && (report.sequence === members.length ||
           (report.status.state === "running" && report.status.completed_cases === 0 &&
             report.result === null && report.stopProof === null)), "diagnostic has competing history");
+      if (analysisContentHash(header) !== analysisContentHash(m.header)) {
+        requireFirstWake(report.sequence < members.length, "diagnostic terminal header differs");
+        // After settlement, the status compactor can reduce an earlier running
+        // report again. Require the exact database projection of the signed
+        // original. A subset comparison would silently accept lost diagnostics.
+        settledHeaders.push(sql`(public.progressive_settled_status_header(
+          public.progressive_report_compact_header(${entry.reportText}::jsonb)) =
+          ${JSON.stringify(m.header)}::jsonb) IS TRUE`);
+      }
       reports.push(report);
     });
     // The transport authenticates the compressed generation through EOF.
     // Never use a callback result before the reader has returned successfully.
     requireFirstWake(visited && reports.length === members.length, "diagnostic report restore incomplete");
+    if (settledHeaders.length) {
+      const [row] = await db.execute<{ matches: boolean }>(
+        sql`SELECT ${sql.join(settledHeaders, sql` AND `)} AS matches`);
+      requireFirstWake(row?.matches === true, "diagnostic settled status differs");
+    }
     const terminal = reports.at(-1)!;
     const finalProgress = terminal.status.solver_budget_progress;
     requireFirstWake(finalProgress?.cases.length === 1 && reports.slice(0, -1).every(report => {
@@ -134,7 +149,7 @@ export async function withFirstWakeDiagnostics<T>(db: DB, solverId: string,
   for (const job of jobs) {
     const execution = verifyProgressiveRemoteExecution(job.envelope, { executionId: job.sim_job_id, solverId,
       promiseId: job.promise_id, contentSignature: job.content_signature });
-    proofs.set(job.sim_job_id, await restore(execution, await catalog(db, execution)));
+    proofs.set(job.sim_job_id, await restore(db, execution, await catalog(db, execution)));
   }
   return prepared.run(proofs, run);
 }
@@ -154,7 +169,7 @@ export async function verifyFirstWakeDiagnostic(db: DB, r: Row, execution: Execu
   "zero-point diagnostic needs a stopped failed physical claim");
   const pins = await catalog(db, execution);
   const scope = prepared.getStore();
-  const proof = scope ? scope.get(r.sim_job_id) : await restore(execution, pins);
+  const proof = scope ? scope.get(r.sim_job_id) : await restore(db, execution, pins);
   requireFirstWake(proof && proof.catalogSha256 === pins.catalogSha256 && pins.members.length === r.last_sequence,
     "diagnostic report catalog changed");
   const { terminal } = proof;

@@ -105,7 +105,11 @@ time and charge, and a cancelled promise with no result. The HUB operator must
 restore the complete generation-pinned remote report bundle from its configured
 evidence bucket for review, activation and opening. It verifies every report
 through the end of the archive and binds those identities into the predecessor
-proof. A compact header alone cannot establish failure. Missing, changed or
+proof. For an earlier running report, it also accepts the exact status summary
+produced by the database after settlement. It recreates that summary from the
+authenticated original and checks every field. The terminal report still
+requires the complete compact header. A change during review requires a fresh
+preview. A compact header alone cannot establish failure. Missing, changed or
 unreadable reports block the follow-up. Every solved point, including a rejected
 one, still requires its original solver archive and delivery receipt.
 
