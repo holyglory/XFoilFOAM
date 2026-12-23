@@ -160,6 +160,7 @@ import {
   recoverUnselectedAttemptMedia,
   type UnselectedAttemptMediaTarget,
 } from "../src/unselected-attempt-media-recovery";
+import * as unselectedAttemptMediaRecovery from "../src/unselected-attempt-media-recovery";
 import { discoverRetainedFailedFastMedia, RETAINED_FAILED_FAST_MEDIA_PREFIX,
   type RetainedFailedFastMediaCursor } from "../src/retained-failed-fast-media";
 
@@ -2474,6 +2475,22 @@ async function unselectedMediaRows(fixture: Fixture) {
       FROM result_media_storage_bindings binding JOIN result_media media ON media.id=binding.result_media_id
       JOIN result_media_blobs blob ON blob.id=binding.blob_id WHERE media.result_id=${fixture.resultId}::uuid ORDER BY media.id`),
   };
+}
+
+/** Reproduce an authentic pre-fix split commit using the unchanged legacy
+ * recovery entry point and every source/claim guard supplied by the handler.
+ * Only the new accounting callback is absent, as it was in older releases. */
+async function withLegacyRetainedMediaCommit(run: () => Promise<void>) {
+  const original=unselectedAttemptMediaRecovery.recoverUnselectedAttemptMedia;
+  let committed=false;
+  const recovery=vi.spyOn(unselectedAttemptMediaRecovery,'recoverUnselectedAttemptMedia').mockImplementation(async opts=>{
+    if(opts.mode!=='apply'||committed)return original(opts);
+    const {completeRepair:_completion,...legacy}=opts;
+    await original(legacy);
+    committed=true;
+    throw new Error('isolated historical loss after committed diagnostics');
+  });
+  try {await run();expect(committed).toBe(true);} finally {recovery.mockRestore();}
 }
 
 beforeAll(async () => {
@@ -9868,27 +9885,22 @@ describe("retained failed FAST automatic diagnostic media", () => {
     const fixture=await createRetainedFailedFastFixture('first-wake-completion',true,undefined,true);
     const {prediction}=await retainFirstWakeFit(fixture,'leased');
     expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
-    const original=db.transaction.bind(db);let lost=false;
-    const transactions=vi.spyOn(db,'transaction').mockImplementation(async(...args)=>{
-      const media=await db.select({id:resultMedia.id}).from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
-      if(!lost&&media.length===2){lost=true;throw new Error('isolated loss before diagnostic queue completion');}
-      return original(...args);
-    });
-    try {
+    await withLegacyRetainedMediaCommit(async()=>{
       expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
         .toMatchObject({claimed:true,retrying:1,finalized:0});
-    } finally {transactions.mockRestore();}
-    expect(lost).toBe(true);
+    });
     const rows=await unselectedMediaRows(fixture);expect(rows.media).toHaveLength(2);
     await releaseRetainedFailedFit(prediction);
     const before=await retainedFirstWakeProtectedState(fixture);
-    await db.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    await db.update(resultMediaRepairs).set({nextAttemptAt:new Date(0),attemptCount:2}).where(eq(resultMediaRepairs.resultId,fixture.resultId));
     expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
       .toMatchObject({claimed:true,finalized:1,repairedMedia:2,dirtyLanes:[]});
     expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
     expect(await unselectedMediaRows(fixture)).toEqual(rows);
     expect(await db.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId))).toEqual([]);
     expect(fixture.render).toHaveBeenCalledTimes(1);expect(fixture.putFile).toHaveBeenCalledTimes(2);
+    const [done]=await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    expect(done).toMatchObject({state:'done',attemptCount:3,claimToken:null,lastError:null});
   });
 
   it.each(['version','repeat','selected','receipt','archive','grant'] as const)('refuses V7 %s conflicts without a claim or scientific write',async fault=>{
@@ -9958,6 +9970,10 @@ describe("retained failed FAST automatic diagnostic media", () => {
 
   it('cannot use the internal unclassified mode without its claim or outside spent V7 authority',async()=>{
     const fixture=await createRetainedFailedFastFixture('unclassified-internal-only');
+    const completeRepair=vi.fn();
+    await expect(recoverUnselectedAttemptMedia({sql,engine:fixture.engine,mode:'dry-run',target:fixture.target,
+      completeRepair})).rejects.toThrow('completion requires the exact internal apply claim');
+    expect(completeRepair).not.toHaveBeenCalled();
     await expect(recoverUnselectedAttemptMedia({sql,engine:fixture.engine,mode:'dry-run',target:fixture.target,
       unclassifiedFirstWake:true})).rejects.toThrow('require the exact internal claim');
     expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
@@ -10009,31 +10025,106 @@ describe("retained failed FAST automatic diagnostic media", () => {
     expect(raw).toMatchObject({source:'solved',status:'done',regime:'rans',unsteady:false,validForPolar:false,converged:false,stalled:true,iterations:1500});
   });
 
-  it('recovers committed diagnostics when the completion transaction fails without rendering or publishing again',async()=>{
+  it('completes historical committed diagnostics idempotently on the final attempt without rendering or publishing again',async()=>{
     const fixture=await createRetainedFailedFastFixture('lost-completion');
     expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
-    const original=db.transaction.bind(db);
-    let lost=false;
-    const transactions=vi.spyOn(db,'transaction').mockImplementation(async(...args)=>{
-      const media=await db.select({id:resultMedia.id}).from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
-      if(!lost&&media.length===2){lost=true;throw new Error('test connection unavailable before queue completion');}
-      return original(...args);
-    });
-    try {
+    await withLegacyRetainedMediaCommit(async()=>{
       expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
         .toMatchObject({claimed:true,retrying:1,finalized:0});
-    } finally {transactions.mockRestore();}
-    expect(lost).toBe(true);
+    });
     const before=await unselectedMediaRows(fixture);
     expect(before.media).toHaveLength(2);
-    await db.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    await db.update(resultMediaRepairs).set({nextAttemptAt:new Date(0),attemptCount:2}).where(eq(resultMediaRepairs.resultId,fixture.resultId));
     expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
       .toMatchObject({claimed:true,finalized:1,repairedMedia:2,dirtyLanes:[]});
     expect(await unselectedMediaRows(fixture)).toEqual(before);
     expect(fixture.render).toHaveBeenCalledTimes(1);expect(fixture.putFile).toHaveBeenCalledTimes(2);
+    const [done]=await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    expect(done).toMatchObject({state:'done',attemptCount:3,claimToken:null,lastError:null});
+    expect(done.completedAt).not.toBeNull();expect(done.downstreamFinalizedAt).not.toBeNull();
     expect(await finalizeSatisfiedResultMediaRepairs(db,{resultId:fixture.resultId})).toMatchObject({finalized:0,dirtyLanes:[]});
     const [cell]=await db.select().from(results).where(eq(results.id,fixture.resultId));
     expect(cell).toMatchObject({status:'pending',currentResultAttemptId:null,currentCanonicalSelectionId:null});
+  });
+
+  it.each([{attempt:1,existing:false},{attempt:3,existing:false},{attempt:3,existing:true}])(
+    'rolls back retained FAST media completion atomically at attempt $attempt (existing verified: $existing)',async({attempt,existing})=>{
+    const fixture=await createRetainedFailedFastFixture(`atomic-completion-${attempt}-${existing}`);
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    if(existing)await withLegacyRetainedMediaCommit(async()=>{
+      expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+        .toMatchObject({claimed:true,retrying:1,finalized:0});
+    });
+    await db.update(resultMediaRepairs).set({nextAttemptAt:new Date(0),attemptCount:attempt-1})
+      .where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    const before=await unselectedMediaRows(fixture);
+    const [repair]=await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    const name='media_completion_'+randomUUID().replaceAll('-','');
+    // A real database failure at completion, after the complete profile is
+    // visible in its transaction. The sequence proves this exact boundary was
+    // reached even though all transactional writes must roll back.
+    await sql.unsafe(`CREATE SEQUENCE ${name}_seen`);
+    await sql.unsafe(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF (SELECT count(*) FROM result_media WHERE result_attempt_id=NEW.result_attempt_id)=2 THEN
+        PERFORM nextval('${name}_seen');
+      END IF;
+      RAISE EXCEPTION USING ERRCODE='55P03',MESSAGE='isolated exact completion conflict';
+    END $$`);
+    await sql.unsafe(`CREATE TRIGGER ${name} BEFORE UPDATE ON result_media_repairs FOR EACH ROW
+      WHEN (NEW.id='${repair.id}'::uuid AND NEW.state='done') EXECUTE FUNCTION ${name}()`);
+    try {
+      expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+        .toMatchObject({claimed:true,finalized:0,retrying:attempt<3?1:0,blocked:attempt===3?1:0});
+      const [seen]=await sql.unsafe(`SELECT is_called FROM ${name}_seen`);
+      expect(seen.is_called).toBe(true);
+    } finally {
+      await sql.unsafe(`DROP TRIGGER ${name} ON result_media_repairs`);
+      await sql.unsafe(`DROP FUNCTION ${name}()`);
+      await sql.unsafe(`DROP SEQUENCE ${name}_seen`);
+    }
+    expect(await unselectedMediaRows(fixture)).toEqual(before);
+    expect(before.media).toHaveLength(existing?2:0);
+    expect(fixture.render).toHaveBeenCalledTimes(1);expect(fixture.putFile).toHaveBeenCalledTimes(2);
+    const [failed]=await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id));
+    expect(failed).toMatchObject({state:attempt===3?'blocked':'retry_wait',attemptCount:attempt,maxAttempts:3,
+      claimToken:null,completedAt:null,downstreamFinalizedAt:null});
+    if(attempt===3) {
+      expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(0);
+      expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+        .toMatchObject({claimed:false});
+      expect(await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.id,repair.id))).toEqual([failed]);
+    }
+    const [cell]=await db.select().from(results).where(eq(results.id,fixture.resultId));
+    expect(cell).toMatchObject({status:'pending',currentResultAttemptId:null,currentCanonicalSelectionId:null});
+  });
+
+  it('refuses real campaign lock contention at the final prewrite guard without saving diagnostics',async()=>{
+    const fixture=await createRetainedFailedFastFixture('campaign-prewrite-contention');
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    const before=await unselectedMediaRows(fixture),put=fixture.putFile.getMockImplementation()!;
+    let locked!:()=>void,release!:()=>void,blocker:Promise<void>|undefined;
+    const ready=new Promise<void>(resolve=>{locked=resolve;});
+    const waiting=new Promise<void>(resolve=>{release=resolve;});
+    let uploaded=0;
+    fixture.putFile.mockImplementation(async(...args)=>{
+      const object=await put(...args);
+      if(++uploaded===2) {
+        blocker=db.transaction(async tx=>{
+          await tx.execute(querySql`SELECT id FROM sim_campaigns WHERE id=${fixture.campaignId}::uuid FOR UPDATE`);
+          locked();await waiting;
+        });
+        await Promise.race([ready,blocker]);
+      }
+      return object;
+    });
+    try {
+      expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+        .toMatchObject({claimed:true,retrying:1,finalized:0});
+      expect(uploaded).toBe(2);
+      expect(await unselectedMediaRows(fixture)).toEqual(before);
+    } finally {release();await blocker;}
+    const [repair]=await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    expect(repair).toMatchObject({state:'retry_wait',attemptCount:1,claimToken:null,completedAt:null});
   });
 
   it.each(['stage','owned','selected','accepted','nonfinite','repeat','receipt','classified','role'])(

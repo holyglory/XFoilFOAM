@@ -421,16 +421,19 @@ export async function repairRetainedFailedFastMedia(opts: {
       repairFence:{id:claim.id,claimToken,evidenceSignature:claim.evidenceSignature},
       beforeWrite:async(tx:DB)=>{await guard(tx);},heartbeat:opts.heartbeat};
     const preview=await recoverUnselectedAttemptMedia({...recovery,mode:'dry-run'});
-    const applied=await recoverUnselectedAttemptMedia({...recovery,mode:'apply',expectedSignature:preview.plan.signature});
-    await db.transaction(async rawTx=>{
-      const tx=rawTx as unknown as DB;
-      await guard(tx);
-      const done=await tx.execute(sql`UPDATE result_media_repairs SET state='done',claim_token=NULL,claimed_at=NULL,claim_expires_at=NULL,
-        completed_at=clock_timestamp(),downstream_finalized_at=clock_timestamp(),last_error=NULL,"updatedAt"=clock_timestamp()
-        WHERE id=${claim.id}::uuid AND state='running' AND claim_token=${claim.claimToken}::uuid
-          AND evidence_signature=${claim.evidenceSignature} AND result_attempt_id=${source.resultAttemptId}::uuid RETURNING id`);
-      if(done.length!==1)refused();
-    });
+    const applied=await recoverUnselectedAttemptMedia({...recovery,mode:'apply',expectedSignature:preview.plan.signature,
+      // beforeWrite already holds every exact source/verdict/claim fence on
+      // this transaction. Persist media and completion together; a second
+      // post-commit NOWAIT acquisition could strand a successful last attempt.
+      completeRepair:async(tx:DB)=>{
+        const done=await tx.execute(sql`UPDATE result_media_repairs SET state='done',claim_token=NULL,claimed_at=NULL,claim_expires_at=NULL,
+          completed_at=clock_timestamp(),downstream_finalized_at=clock_timestamp(),last_error=NULL,"updatedAt"=clock_timestamp()
+          WHERE id=${claim.id}::uuid AND state='running' AND claim_token=${claim.claimToken}::uuid
+            AND evidence_signature=${claim.evidenceSignature} AND result_id=${source.resultId}::uuid
+            AND result_attempt_id=${source.resultAttemptId}::uuid AND selected_recovery_receipt_id IS NULL
+            AND claim_expires_at>clock_timestamp() RETURNING id`);
+        if(done.length!==1)refused();
+      }});
     return applied.media.length;
     },[source.resultAttemptId]);
   } catch(error) {

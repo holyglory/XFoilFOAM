@@ -127,6 +127,10 @@ export interface UnselectedAttemptMediaRecoveryOptions {
    * classification is written; every transaction rechecks the spent authority. */
   unclassifiedFirstWake?: true;
   beforeWrite?: (tx: DB) => Promise<void>;
+  /** Internal claimed repair only. Complete accounting in the same guarded
+   * transaction that saves new media or rechecks an existing verified profile.
+   * No I/O or second source-guard transaction belongs in this callback. */
+  completeRepair?: (tx: DB) => Promise<void>;
   heartbeat?: () => Promise<void>;
 }
 
@@ -150,6 +154,8 @@ function validateOptions(opts: UnselectedAttemptMediaRecoveryOptions): void {
       typeof opts.beforeWrite!=="function")) refused("invalid internal failed FAST media claim");
   if (opts.unclassifiedFirstWake!==undefined && (opts.unclassifiedFirstWake!==true || !opts.repairFence))
     refused("unclassified first-wake diagnostics require the exact internal claim and source guard");
+  if (opts.completeRepair!==undefined && (typeof opts.completeRepair!=="function" || !opts.repairFence || opts.mode!=="apply"))
+    refused("completion requires the exact internal apply claim and source guard");
 }
 
 /** No network/filesystem I/O here. Every invocation and final write takes the
@@ -446,7 +452,7 @@ async function verifyExistingProfile(db: DB, context: RecoveryContext, plan: Uns
 /** Explicit, one-attempt operator entry point. Dry run authenticates the full
  * archive and measures real fields but never renders/registers media. Apply
  * requires that preview's signature. Nothing here changes result selection,
- * solver evidence, verdicts, repair accounting, public scales, polar caches or
+ * solver evidence, verdicts, public scales, polar caches or
  * scheduling. It is intentionally not called from reads or the normal queue. */
 export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMediaRecoveryOptions): Promise<{
   mode: "dry-run" | "apply";
@@ -558,6 +564,7 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
               analysisContentHash(JSON.parse(JSON.stringify(currentBinding.blob))) !== analysisContentHash(JSON.parse(JSON.stringify(expected.blob))))
             refused("attempt media binding changed during idempotent verification");
         }
+        await opts.completeRepair?.(tx);
       });
       return { mode: opts.mode, plan, idempotent: true, media: existing.media };
     }
@@ -625,6 +632,7 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
           committed.push(media);
         }
       }
+      await opts.completeRepair?.(tx);
       return committed;
     });
     return { mode: opts.mode, plan, idempotent: false, media };
