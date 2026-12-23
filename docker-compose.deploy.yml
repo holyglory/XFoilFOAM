@@ -323,6 +323,7 @@ services:
     command:
       ["node", "--import", "tsx", "apps/sweeper/src/media-repair-worker.ts"]
     environment:
+      AIRFOILFOAM_DEPLOYMENT_ROLE: ${AIRFOILFOAM_DEPLOYMENT_ROLE:-hub}
       DATABASE_URL: ${DATABASE_URL}
       ENGINE_URL: ${ENGINE_URL}
       ENGINE_NUMERICS_REVISION: ${OPENCFD2606_NUMERICS_REVISION:-1}

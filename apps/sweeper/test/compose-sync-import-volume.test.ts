@@ -8,6 +8,52 @@ import { describe, expect, it } from "vitest";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
 describe("production numerical revision handoff", () => {
+  it.each([undefined, "hub", "remote-solver"])(
+    "passes deployment role %s to the media worker and other evidence readers",
+    (role) => {
+      const remote = role === "remote-solver";
+      const { services } = JSON.parse(
+        execFileSync(
+          "docker",
+          [
+            "compose",
+            "--env-file",
+            "/dev/null",
+            "-f",
+            "docker-compose.deploy.yml",
+            ...(remote
+              ? ["-f", "scripts/deploy/docker-compose.remote-solver.yml.example"]
+              : []),
+            "config",
+            "--format",
+            "json",
+          ],
+          {
+            cwd: repoRoot,
+            env: {
+              PATH: process.env.PATH,
+              HOME: process.env.HOME,
+              ...(role ? { AIRFOILFOAM_DEPLOYMENT_ROLE: role } : {}),
+              AIRFOILFOAM_EVIDENCE_BUCKET: "test-evidence",
+              AIRFOILFOAM_WORKER_CPU_BUDGET: "96",
+              AIRFOILFOAM_CASE_CONCURRENCY: "96",
+              AIRFOILFOAM_CELERY_CONCURRENCY: "96",
+            },
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        ),
+      );
+      for (const service of ["node-api", "sweeper", "media-repair"])
+        expect(services[service].environment.AIRFOILFOAM_DEPLOYMENT_ROLE).toBe(
+          role ?? "hub",
+        );
+      expect(services["media-repair"].environment.AIRFOILFOAM_EVIDENCE_BUCKET).toBe(
+        remote ? "" : "test-evidence",
+      );
+    },
+  );
+
   it.each([undefined, "2"])(
     "resolves numerical identity %s consistently",
     (revision) => {
@@ -298,7 +344,8 @@ describe("remote-only evidence cleanup deployment wiring", () => {
     },
   );
 
-  it.each(["sweeper", "media-repair"])(
+  // The server-side evidence broker authenticates engine reads and cleanup.
+  it.each(["node-api", "sweeper", "media-repair"])(
     "passes authenticated remote-cleanup context to Node service %s",
     (service) => {
       const block = serviceBlock(production, service);
@@ -315,7 +362,7 @@ describe("remote-only evidence cleanup deployment wiring", () => {
   );
 
   it("does not expose the evidence-cleanup secret to unrelated services", () => {
-    for (const service of ["node-api", "web"]) {
+    for (const service of ["web", "postgres", "redis", "storage-init"]) {
       const block = serviceBlock(production, service);
       expect(block).not.toContain("CONTROL_PLANE_TOKEN");
     }
