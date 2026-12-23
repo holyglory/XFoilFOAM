@@ -197,7 +197,7 @@ export async function enableRegisteredShortWorkOnly(
     throw new Error("Dedicated FAST requires its exact policy and review hashes");
   if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isFinite(until.getTime()))
     throw new Error("An exact preview digest and absolute expiry are required");
-  return db.transaction(async raw => {
+  const enable = () => db.transaction(async raw => {
     const tx = raw as unknown as DB;
     await tx.execute(sql`SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='15s'`);
     // Same preference mutex as the one-shot operator. The solver lock also
@@ -280,6 +280,9 @@ export async function enableRegisteredShortWorkOnly(
     `);
     return registeredShortWorkOnlyStatus(tx, solverId);
   });
+  if (selectedPolicy !== FIRST_WAKE_POLICY || !reviews?.firstWakeReviewSha256) return enable();
+  const { withFirstWakeDiagnostics } = await import("./progressive-first-wake-diagnostic");
+  return withFirstWakeDiagnostics(db, solverId, { child: reviews.firstWakeReviewSha256 }, enable);
 }
 
 export async function endRegisteredShortWorkOnly(db: DB, solverId: string, windowId: string) {

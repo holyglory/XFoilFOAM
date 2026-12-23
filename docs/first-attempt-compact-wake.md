@@ -99,6 +99,16 @@ a missing delivery or an unverified archive blocks a successor. Stop and reconci
 the original records if anything is missing. An uncredited terminal failure stays
 uncredited. Unused grants, attempts, targets, work and time cannot be reassigned.
 
+A failed, stopped case with **zero solved points** can settle only with one
+signed `hard_solver` attempt, its version 2 diagnostic receipt, matching measured
+time and charge, and a cancelled promise with no result. The HUB operator must
+restore the complete generation-pinned remote report bundle from its configured
+evidence bucket for review, activation and opening. It verifies every report
+through the end of the archive and binds those identities into the predecessor
+proof. A compact header alone cannot establish failure. Missing, changed or
+unreadable reports block the follow-up. Every solved point, including a rejected
+one, still requires its original solver archive and delivery receipt.
+
 Obtain separate approval for a new private scope file and new output directory.
 Keep the same campaign, current epoch, generation, plan, scope signature and
 registered worker identity, build and capabilities. Select 1–48 fresh nominated

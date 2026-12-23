@@ -197,7 +197,7 @@ export async function previewFirstWake(db:DB,input:FirstWakeScope,predecessorRev
 export async function activateFirstWake(db:DB,input:FirstWakeScope,digest:string,predecessorReviewSha256?:string) {
   const scope=validateFirstWakeScope(input);
   requireFirstWake(typeof digest==="string" && SHA.test(digest),"exact reviewed digest required");
-  return targetedDiagnosticTransaction(db,async tx=>{
+  const activate=()=>targetedDiagnosticTransaction(db,async tx=>{
     requireFirstWake(await tryProgressiveAdmissionLock(tx),"admission busy");
     await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${scope.campaignId}::uuid FOR UPDATE`);
     const old=await readFirstWakeReview(tx,digest,scope.solverId,undefined,true);
@@ -219,6 +219,10 @@ export async function activateFirstWake(db:DB,input:FirstWakeScope,digest:string
         ${JSON.stringify(receipt)}::jsonb,${analysisContentHash(receipt)})`);
     return {reviewSha256:digest,activated:true,enabled:true};
   });
+  if(predecessorReviewSha256===undefined) return activate();
+  requireFirstWake(typeof predecessorReviewSha256==="string" && SHA.test(predecessorReviewSha256),"exact predecessor review hash required");
+  const {withFirstWakeDiagnostics}=await import("./progressive-first-wake-diagnostic");
+  return withFirstWakeDiagnostics(db,scope.solverId,{predecessor:predecessorReviewSha256},activate);
 }
 
 export async function readFirstWakeReview(db:DB,digest:string,solverId:string,until?:Date,observation=false) {

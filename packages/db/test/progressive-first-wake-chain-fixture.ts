@@ -29,6 +29,7 @@ import {
 import { withProgressiveSyncApi } from "../../../apps/api/test/progressive-polar-import-fixture";
 import { archiveReportFixture } from "../test-support/progressive-report-archive-fixture";
 import { pilotFixture } from "./progressive-targeted-diagnostic-recovery-fixture";
+import { verifyFirstWakeDiagnosticClosure } from "./progressive-first-wake-diagnostic-fixture";
 
 type Archive = Parameters<typeof pilotFixture.exerciseFastPilotReport>[2];
 
@@ -474,6 +475,10 @@ export async function verifyFirstWakeChain(db: DB, campaignId: string, archive: 
     expect(failedBatch).toHaveLength(1);
     const failedEnvelope = await pilotFixture.bindNext(db, { solverId }, failedBatch, 1);
     await start(failedEnvelope, String(nextWindow.id));
+    await pilotFixture.rollback(db, "zero-point hard solver diagnostic retains its failed charge", async tx => {
+      await verifyFirstWakeDiagnosticClosure(tx, failedEnvelope, first.reviewSha256, String(nextWindow.id),
+        firstScope, secondScope, () => beat(false, tx));
+    });
     await pilotFixture.exerciseFastPilotReport(db, failedEnvelope, archive, "rejected");
     expect((await observeFirstWake(db, first.reviewSha256, solverId)).counts).toMatchObject({
       claimed: 1,
@@ -486,6 +491,11 @@ export async function verifyFirstWakeChain(db: DB, campaignId: string, archive: 
       FROM progressive_cfd_attempts a JOIN progressive_cfd_evidence e ON e.attempt_token=a.token
       JOIN result_attempts raw ON raw.id=e.result_attempt_id WHERE a.token=${failedBatch[0].token}::uuid`);
     expect(failedProof).toHaveLength(1);
+    await pilotFixture.rollback(db, "a missing solved source cannot become a diagnostic", async tx => {
+      await pilotFixture.shadow(tx, "progressive_cfd_evidence");
+      await tx.execute(sql`DELETE FROM progressive_cfd_evidence WHERE attempt_token=${failedBatch[0].token}::uuid`);
+      await refuse(previewFirstWake(tx, secondScope, first.reviewSha256));
+    });
     await pilotFixture.rollback(db, "uncredited failures still require complete archives", async (tx) => {
       await tx.execute(sql`UPDATE solver_evidence_archives SET state='superseded',"supersededAt"=clock_timestamp()
         WHERE result_attempt_id IN (SELECT id FROM result_attempts WHERE sim_job_id=${failedEnvelope.scope.executionId}::uuid)`);

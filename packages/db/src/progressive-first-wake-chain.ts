@@ -13,6 +13,7 @@ import { readBoundProgressiveRawArchive } from "./progressive-evidence-custody";
 import { archivedAttemptApplicationSha256Sql } from "./attempt-receipt-source";
 import { fastRansCreditSql } from "./progressive-fast-rans-credit";
 import { progressiveRemoteReportInventory } from "./progressive-remote-inventory";
+import { verifyFirstWakeDiagnostic } from "./progressive-first-wake-diagnostic";
 import { pilotDispatchesClosed } from "./registered-fast-pilot-drain";
 import { registeredRemoteSolvers } from "./schema";
 import { isFinalProgressiveRemoteReport, validateProgressiveRemoteReport } from "./progressive-remote-report";
@@ -291,7 +292,10 @@ async function settledClaim(db: DB, scope: FirstWakeScope, window: Row, r: Row) 
       analysisContentHash(execution.scope) === analysisContentHash(r.request_payload.progressive),
     "predecessor execution, immutable request or stop identity differs",
   );
-  const reports = await verifyReports(db, r, execution, evidence[0]);
+  const diagnostic = r.outcome === "failed" && evidence.length === 0
+    ? await verifyFirstWakeDiagnostic(db, r, execution)
+    : undefined;
+  const reports = await verifyReports(db, r, execution, diagnostic?.point ?? evidence[0]);
   const noStart =
     stop.fence === "cancel_marker" &&
     stop.ownership_basis === "never_started_cancellation_fence" &&
@@ -302,7 +306,7 @@ async function settledClaim(db: DB, scope: FirstWakeScope, window: Row, r: Row) 
     !r.request_payload.remoteStartAuthorization &&
     !reports.sourceSignature;
   const auth = r.request_payload.remoteStartAuthorization;
-  let retained: unknown = null;
+  let retained: unknown = diagnostic?.retained ?? null;
   if (!noStart) {
     requireFirstWake(
       stop.fence === "terminal_result" &&
@@ -316,9 +320,11 @@ async function settledClaim(db: DB, scope: FirstWakeScope, window: Row, r: Row) 
         Date.parse(auth.authorizedAt) <= Number(window.disabled_at) * 1000 &&
         r.completed_cases === 1 &&
         r.total_cases === 1 &&
-        evidence.length === 1,
+        (diagnostic ? reports.sourceSignature === diagnostic.reportSignature : evidence.length === 1),
       "predecessor physical attempt needs an exact authorized, stopped, archived source",
     );
+  }
+  if (!noStart && !diagnostic) {
     const { inline_payload, archived_signature, ...point } = evidence[0];
 
     requireFirstWake(

@@ -66,6 +66,29 @@ export async function executeFirstWakeOperator(db:import("@aerodb/db/client").DB
   }
 }
 
+// Dedicated operator process only. The optional storage client lets local
+// fixtures exercise the same bucket, generation, full-stream and deadline
+// checks. The command accepts no storage or credential options.
+export async function installFirstWakeOperatorReports(storage?:import("@google-cloud/storage").Storage) {
+  const {installProgressiveReportArchiveReader}=await import("@aerodb/db/progressive-report-reader");
+  const deadline=AbortSignal.timeout(90_000);
+  let store:import("./progressive-report-archive-store").ProgressiveReportArchiveStore|undefined;
+  installProgressiveReportArchiveReader({
+    read:async()=>{throw Error("Complete signed remote report bundle required");},
+    visitRemoteJsonl:async(root,owner,visit,signal)=>{
+      const bucket=process.env.AIRFOILFOAM_EVIDENCE_BUCKET?.trim();
+      if(!bucket || root.bucket!==bucket || root.sourceKind!=="remote") throw Error("Configured HUB report archive required");
+      const combined=AbortSignal.any([deadline,signal]);
+      combined.throwIfAborted();
+      const {ProgressiveReportArchiveStore}=await import("./progressive-report-archive-store");
+      store??=new ProgressiveReportArchiveStore(bucket,undefined,storage);
+      await store.visitRemoteJsonl(root,owner,visit,combined);
+      combined.throwIfAborted();
+    },
+  });
+  return ()=>installProgressiveReportArchiveReader(null);
+}
+
 export async function runFirstWakeOperator(args:string[]) {
   const command=parseFirstWakeOperator(args);
   const raw=await readFile(command.file,"utf8");
@@ -77,13 +100,16 @@ export async function runFirstWakeOperator(args:string[]) {
   if (!process.env.DATABASE_URL?.trim()) throw Error("Configured HUB database required");
   const {createClient}=await import("@aerodb/db/client");
   const client=createClient({max:1,connection:{application_name:"first-wake-operator",lock_timeout:"3s",statement_timeout:"20s"}});
+  let uninstall:(()=>void)|undefined;
   try {
     await assertProgressiveStorageEvidenceRecoveryHost(client.db);
+    if(command.predecessor || command.action==="preview-open" || command.action==="open")
+      uninstall=await installFirstWakeOperatorReports();
     const readOnly=command.action==="preview" || command.action==="preview-open";
     const result=readOnly ? await client.db.transaction(tx=>executeFirstWakeOperator(tx as unknown as typeof client.db,command,scope),
       {isolationLevel:"repeatable read",accessMode:"read only"}) : await executeFirstWakeOperator(client.db,command,scope);
     return {version:1,action:command.action,result};
-  } finally { await client.sql.end({timeout:5}); }
+  } finally { uninstall?.(); await client.sql.end({timeout:5}); }
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
