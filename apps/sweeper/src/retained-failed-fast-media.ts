@@ -13,6 +13,7 @@ import { progressiveRetentionReader, withPreparedProgressiveRemoteRetention } fr
 import type { EngineClient, EngineExecutionStopProof } from "@aerodb/engine-client";
 import { sql, type SQL } from "drizzle-orm";
 import { recoverUnselectedAttemptMedia } from "./unselected-attempt-media-recovery";
+import { retainedFirstWakeDiagnosticSql } from "./retained-first-wake-media-source";
 
 /** Ordinary completion requires engine:case:manifest. This deliberately cannot
  * satisfy that predicate or enter publication/downstream finalization. */
@@ -27,6 +28,7 @@ interface Source {
   resultId: string; resultAttemptId: string; jobId: string; airfoilId: string; revisionId: string;
   generationId: string; workId: string; unitId: string; token: string;
   targetId: string; epochId: string;
+  firstWake: boolean;
   identity: Record<string, unknown>; evidence_signature: string;
   evidence_payload: unknown; evidence_archive_id: unknown; archived_application_sha256: unknown;
   envelope: unknown; solverId: string; promiseId: string; assignmentSignature: string;
@@ -37,7 +39,8 @@ interface Source {
 class RetainedFailedFastMediaRefusal extends Error {}
 function refused(): never { throw new RetainedFailedFastMediaRefusal("Retained failed FAST media lost its exact source, nonaccepted verdict or live media claim"); }
 
-/** One singleton failed cold stage-2 source. No accepted/source/policy mutation.
+/** One singleton failed cold stage-2 source, including the spent V7 first wake.
+ * No accepted/source/policy mutation.
  * Discovery uses indexed receipt/attempt keys and skips every existing queue
  * owner, classification and media row before any cold evidence or engine I/O. */
 function sources(resultAttemptId?: string | SQL, discovery = false, limit = 2, lock = false) {
@@ -45,6 +48,7 @@ function sources(resultAttemptId?: string | SQL, discovery = false, limit = 2, l
     SELECT raw.result_id AS "resultId", raw.id AS "resultAttemptId", job.id AS "jobId",
       raw.airfoil_id AS "airfoilId", raw.simulation_preset_revision_id AS "revisionId",
       generation.id AS "generationId", work.target_id AS "targetId",generation.epoch_id AS "epochId",
+      ${retainedFirstWakeDiagnosticSql(sql`raw`)} AS "firstWake",
       work.id AS "workId", unit.id AS "unitId", original.token,
       evidence.evidence_signature, ${attemptDigestColumns(sql`raw`, true)},
       dispatch.envelope, dispatch.solver_id AS "solverId", dispatch.promise_id AS "promiseId",
@@ -104,7 +108,8 @@ function sources(resultAttemptId?: string | SQL, discovery = false, limit = 2, l
         THEN jsonb_array_length(job.request_payload#>'{engineRequest,chord_lengths}') ELSE 0 END=1
       AND CASE WHEN jsonb_typeof(job.request_payload#>'{engineRequest,speeds}')='array'
         THEN jsonb_array_length(job.request_payload#>'{engineRequest,speeds}') ELSE 0 END=1
-      AND unit.purpose='initial' AND unit.state IN ('pending','gap') AND work.state IN ('pending','gap')
+      AND (unit.purpose='initial' OR ${retainedFirstWakeDiagnosticSql(sql`raw`)})
+      AND unit.state IN ('pending','gap') AND work.state IN ('pending','gap')
       AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
       AND original.outcome IN ('complete','failed','cancelled') AND raw.aoa_deg=unit.aoa_deg AND raw.aoa_deg=ANY(scope.angles)
       AND NOT EXISTS (SELECT FROM progressive_cfd_attempts newer WHERE newer.unit_id=unit.id
@@ -134,16 +139,19 @@ function sources(resultAttemptId?: string | SQL, discovery = false, limit = 2, l
 
 function sourceSignature(source: Source) { return RETAINED_FAILED_FAST_MEDIA_PREFIX+analysisContentHash(source.identity); }
 
-/** Metadata-only prefilter. The claim still takes the original publication,
+/** Metadata-only prefilter. V7 can avoid classification entirely for an owner;
+ * every other source still skips that known refusal before queueing.
+ * The claim still takes the original publication,
  * target and fit locks before any classification write. An excluded owner is
  * not a failed repair: leave it discoverable after a later cursor wrap. */
-function knownClassificationOwnerSql(targetId: string | SQL, epochId: string | SQL, attemptId: string | SQL) {
-  return sql`EXISTS (
+function knownClassificationOwnerSql(targetId: string | SQL, epochId: string | SQL, attemptId: string | SQL,
+  firstWake: boolean | SQL = false) {
+  return sql`(NOT ${firstWake} AND EXISTS (
     SELECT FROM neuralfoil_predictions prediction
     JOIN progressive_polar_fit_work fit ON fit.prediction_id=prediction.id
     WHERE prediction.target_id=${targetId} AND prediction.epoch_id=${epochId}::uuid
       AND (fit.model_id IS NOT NULL OR fit.policy_refresh_model_id IS NOT NULL OR fit.lease_token IS NOT NULL)
-  ) OR EXISTS (
+  )) OR EXISTS (
     SELECT FROM progressive_model_publications publication
     WHERE publication.dependencies && ARRAY[${attemptId}::uuid]
   )`;
@@ -155,7 +163,7 @@ function knownClassificationOwnerSql(targetId: string | SQL, epochId: string | S
 function discoveryPageSql(opts: { limit: number; resultAttemptId?: string; afterAttemptId?: string }) {
   return sql`
     WITH scan_page AS MATERIALIZED (
-      SELECT raw.id,work.target_id,generation.epoch_id
+      SELECT raw.id,work.target_id,generation.epoch_id,unit.purpose='adaptive' AS first_wake
       FROM result_attempts raw
       JOIN progressive_cfd_evidence evidence ON evidence.result_attempt_id=raw.id
       JOIN progressive_cfd_attempts original ON original.token=evidence.attempt_token AND original.sim_job_id=raw.sim_job_id
@@ -174,7 +182,9 @@ function discoveryPageSql(opts: { limit: number; resultAttemptId?: string; after
         AND raw.cl>'-Infinity'::float8 AND raw.cl<'Infinity'::float8
         AND raw.cd>'-Infinity'::float8 AND raw.cd<'Infinity'::float8
         AND raw.cm>'-Infinity'::float8 AND raw.cm<'Infinity'::float8
-        AND unit.purpose='initial' AND unit.state IN ('pending','gap') AND work.state IN ('pending','gap')
+        AND (unit.purpose='initial' OR (unit.purpose='adaptive' AND EXISTS (
+          SELECT FROM progressive_first_wake_claims spent WHERE spent.unit_id=unit.id AND spent.attempt_token=original.token)))
+        AND unit.state IN ('pending','gap') AND work.state IN ('pending','gap')
         AND unit.lease_token IS NULL AND unit.lease_owner IS NULL AND unit.lease_until IS NULL
         AND NOT EXISTS (SELECT FROM result_classifications quality WHERE quality.result_attempt_id=raw.id)
         AND NOT EXISTS (SELECT FROM result_media media WHERE media.result_attempt_id=raw.id)
@@ -184,7 +194,7 @@ function discoveryPageSql(opts: { limit: number; resultAttemptId?: string; after
       ORDER BY raw.id LIMIT ${opts.resultAttemptId ? 1 : DISCOVERY_SCAN_LIMIT}
     ), eligible_ids AS MATERIALIZED (
       SELECT id FROM scan_page
-      WHERE NOT (${knownClassificationOwnerSql(sql`scan_page.target_id`,sql`scan_page.epoch_id`,sql`scan_page.id`)})
+      WHERE NOT (${knownClassificationOwnerSql(sql`scan_page.target_id`,sql`scan_page.epoch_id`,sql`scan_page.id`,sql`scan_page.first_wake`)})
     ), exact_sources AS MATERIALIZED (
       SELECT candidate.id AS candidate_id,source.* FROM eligible_ids candidate
       CROSS JOIN LATERAL (${sources(sql`candidate.id`,true,2,false)}) source
@@ -242,7 +252,7 @@ export async function discoverRetainedFailedFastMedia(db: DB, opts: {
       // instead of starving the rest of discovery on every maintenance pass.
       const rows=await tx.execute(sql`INSERT INTO result_media_repairs(result_id,result_attempt_id,evidence_signature,background_owner)
         SELECT ${source.resultId}::uuid,${source.resultAttemptId}::uuid,${sourceSignature(source)},false
-        WHERE NOT (${knownClassificationOwnerSql(source.targetId,source.epochId,source.resultAttemptId)})
+        WHERE NOT (${knownClassificationOwnerSql(source.targetId,source.epochId,source.resultAttemptId,source.firstWake)})
           AND NOT EXISTS (SELECT FROM result_classifications quality WHERE quality.result_attempt_id=${source.resultAttemptId}::uuid)
           AND NOT EXISTS (SELECT FROM result_media media WHERE media.result_attempt_id=${source.resultAttemptId}::uuid)
         ON CONFLICT(result_id) DO NOTHING RETURNING id`);
@@ -307,7 +317,7 @@ export async function repairRetainedFailedFastMedia(opts: {
     if(evidence.length!==1||classified.length!==1||evidence[0].resultAttemptId!==source.resultAttemptId||
         !['needs_urans','rejected'].includes(classified[0].state))refused();
     const expected=classified[0].state as 'needs_urans'|'rejected';
-    await db.transaction(async rawTx=>{
+    const unclassifiedFirstWake=await db.transaction(async rawTx=>{
       const tx=rawTx as unknown as DB;
       await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
       await guard(tx);
@@ -317,24 +327,38 @@ export async function repairRetainedFailedFastMedia(opts: {
         // The native classification trigger invalidates every fit for this
         // physical target, even one that never used this failed attempt.
         // Freeze the FK parent against new prediction inserts, then lock the
-        // existing fit rows. Refuse current displays and active fit owners;
-        // repairing images does not authorize replacing either of them.
+        // existing fit rows. A spent V7 source can keep its verdict in memory
+        // and render only diagnostics; other sources refuse existing owners.
+        // Repairing images never authorizes replacing either of them.
         await tx.execute(sql`SELECT id FROM polar_analysis_targets WHERE id=${source.targetId} FOR UPDATE NOWAIT`);
         const fits=await tx.execute(sql`SELECT fit.model_id,fit.policy_refresh_model_id,fit.lease_token
           FROM neuralfoil_predictions prediction JOIN progressive_polar_fit_work fit ON fit.prediction_id=prediction.id
           WHERE prediction.target_id=${source.targetId} AND prediction.epoch_id=${source.epochId}::uuid
           ORDER BY fit.prediction_id FOR SHARE OF fit NOWAIT`);
-        if(fits.some(row=>row.model_id!==null||row.policy_refresh_model_id!==null||row.lease_token!==null))
+        // A crash can leave complete diagnostic media before queue completion.
+        // Retain that mode if the fit owner subsequently leaves; inserting a
+        // verdict now would change its profile identity and render it again.
+        if(source.firstWake) {
+          const [media]=await tx.execute(sql`SELECT 1 FROM result_media
+            WHERE result_attempt_id=${source.resultAttemptId}::uuid
+              AND starts_with(render_profile_key,${'attempt-media:v1:'+source.resultAttemptId+':'}) LIMIT 1`);
+          if(media)return true;
+        }
+        if(fits.some(row=>row.model_id!==null||row.policy_refresh_model_id!==null||row.lease_token!==null)) {
+          if(source.firstWake) return true;
           throw new RetainedFailedFastMediaRefusal("Retained failed FAST classification deferred: current display or fit owner requires separate review");
+        }
         const rows=await refreshPolarClassificationsForJob(tx,source.airfoilId,source.revisionId,source.jobId);
         if(rows.length!==1||!['needs_urans','rejected'].includes(rows[0].state))refused();
       }
       const [post]=await tx.execute(sql`SELECT state FROM result_classifications WHERE result_attempt_id=${source.resultAttemptId}::uuid`);
       if(post?.state!==expected)refused();
+      return false;
     });
     await opts.heartbeat();
     const recovery={sql:opts.sql,engine:opts.engine,
       target:{resultId:source.resultId,resultAttemptId:source.resultAttemptId,expectedClassification:expected},
+      ...(unclassifiedFirstWake ? {unclassifiedFirstWake:true as const} : {}),
       repairFence:{id:claim.id,claimToken,evidenceSignature:claim.evidenceSignature},
       beforeWrite:async(tx:DB)=>{await guard(tx);},heartbeat:opts.heartbeat};
     const preview=await recoverUnselectedAttemptMedia({...recovery,mode:'dry-run'});

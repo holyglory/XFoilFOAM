@@ -71,6 +71,7 @@ import {
   type RecentlyIngestedResultMediaRepairCursor,
   type ReclaimedRansScaleRepairTarget,
   refreshPolarCacheForRevision,
+  progressiveRecipes,
   requeueLegacyResultMediaRenderTimeouts,
   requeueLegacyResultMediaPhysicalContext,
   requeueReclaimedRansScaleRepairs,
@@ -101,6 +102,9 @@ import { FIRST_COMPLETION_RETRY_ADMITTED } from "../../../packages/db/src/progre
 import {
   ALL_IMAGE_FIELDS,
   OPENCFD_2606_ENGINE,
+  OPENCFD_2606_NUMERICS2_ENGINE,
+  FAST_WAKE_MESHER_V1,
+  FAST_WAKE_POOL,
   type PolarRequest,
   type JobResult,
   type EngineExecutionStopProof,
@@ -128,6 +132,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { withPreparedProgressiveRemoteRetention } from "@aerodb/db/progressive-remote-retention";
 import { verifyProgressiveRemoteExecution } from "@aerodb/db/progressive-remote-execution";
+import { recordProgressiveRemoteEvidenceReceipt } from "@aerodb/db/progressive-remote-evidence-receipts";
+import { FIRST_WAKE_POLICY } from "@aerodb/db/progressive-first-wake";
+import { OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID } from "@aerodb/db/solver-implementations";
 import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
 import { readProgressiveReportArchiveText, verifyProgressiveReportArchive } from "@aerodb/db/progressive-report-archive";
 import { archiveProgressiveReportBatch } from "../src/progressive-report-archive-service";
@@ -202,6 +209,8 @@ const evidenceBlobIds: string[] = [];
 const mediaBlobIds: string[] = [];
 let nativeSteadyRuntime: Promise<string> | undefined;
 const nativeSteadyRuntimeIds: string[]=[];
+let firstWakeMediaSetup: Promise<Awaited<ReturnType<typeof createFirstWakeMediaSetup>>> | undefined;
+const firstWakeMediaProfiles={presets:[] as string[],meshes:[] as string[],flow:"",geometry:"",solver:""};
 
 interface Fixture {
   airfoilId: string;
@@ -266,10 +275,13 @@ async function createSolvedResult(
     connection?: DB;
     revisionId?: string;
     restartArchive?: boolean;
+    implementationId?: string;
+    physical?: {chord:number;speed:number;reynolds:number;mach:number};
   } = {},
 ): Promise<Fixture> {
   const connection = opts.connection ?? db;
   const fixtureRevisionId = opts.revisionId ?? revisionId;
+  const fixtureImplementationId=opts.implementationId??solverImplementationId;
   const airfoilId = opts.airfoilId ?? (await createAirfoil(label, connection));
   const aoa = opts.aoa ?? 6;
   const unsteady = opts.unsteady ?? true;
@@ -292,10 +304,10 @@ async function createSolvedResult(
       source: "solved",
       regime,
       fidelity,
-      reynolds: 250_000,
-      speed: 25,
-      chord: 0.15,
-      mach: 0.07,
+      reynolds: opts.physical?.reynolds??250_000,
+      speed: opts.physical?.speed??25,
+      chord: opts.physical?.chord??0.15,
+      mach: opts.physical?.mach??0.07,
       cl: opts.cl ?? 0.81,
       cd: 0.041,
       cm: -0.032,
@@ -311,7 +323,7 @@ async function createSolvedResult(
       engineJobId,
       engineCaseSlug: caseSlug,
       methodKey: fidelity === "rans" ? "openfoam.rans" : "openfoam.urans",
-      solverImplementationId,
+      solverImplementationId:fixtureImplementationId,
       simJobId: opts.simJobId ?? null,
       solvedAt: new Date(),
     })
@@ -336,7 +348,7 @@ async function createSolvedResult(
       engineJobId,
       engineCaseSlug: caseSlug,
       methodKey: fidelity === "rans" ? "openfoam.rans" : "openfoam.urans",
-      solverImplementationId,
+      solverImplementationId:fixtureImplementationId,
       status: "done",
       source: "solved",
       regime,
@@ -369,7 +381,7 @@ async function createSolvedResult(
     engineJobId,
     engineCaseSlug: caseSlug,
     methodKey: fidelity === "rans" ? "openfoam.rans" : "openfoam.urans",
-    solverImplementationId,
+    solverImplementationId:fixtureImplementationId,
     aoaDeg: aoa,
     kind: "manifest",
     storageKey: `${PREFIX}/${label}/manifest.json`,
@@ -1937,17 +1949,21 @@ async function createUnselectedMediaFixture(
   unsteady: boolean,
   fault?: "bundle-owner" | "manifest-owner" | "member-owner" | "no-archive" | "no-window",
   failedFast = false,
+  setup?: {revisionId:string;aoa:number;chord:number;speed:number;reynolds:number;mach:number;implementationId:string},
 ) {
   const command = promisify(execFile);
   const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
   const airfoilId = await createAirfoil(`unselected-${label}`);
+  const fixtureRevisionId=setup?.revisionId??revisionId;
+  const chord=setup?.chord??0.15,speed=setup?.speed??25;
   const engineJobId = failedFast ? randomUUID() : `${PREFIX}-unselected-${label}`;
   const [job] = await db.insert(simJobs).values({ id:failedFast?engineJobId:undefined,airfoilId, bcIds: [bcId],
-    simulationPresetRevisionId: revisionId, referenceChordM: 0.15, status: "done",
+    simulationPresetRevisionId: fixtureRevisionId, referenceChordM: chord, status: "done",
     engineJobId, completedCases: 1, totalCases: 1, ingestedAt: new Date(), finishedAt: new Date(),
   }).returning();
   const fixture = await createSolvedResult(`unselected-${label}`, { airfoilId, simJobId: job.id,
     engineJobId, unsteady, fidelity: unsteady ? "urans_full" : "rans", classify: false,
+    ...(setup ? {revisionId:fixtureRevisionId,aoa:setup.aoa,physical:setup,implementationId:setup.implementationId} : {}),
     restartArchive: false, ...(!unsteady ? { ransHoldCertificate: steadyRecoveryHold() } : {}),
   });
   if (!unsteady) await db.update(resultAttempts).set({ converged: false,
@@ -2021,10 +2037,10 @@ async function createUnselectedMediaFixture(
     ]);
   }
   await db.insert(fieldColorScales).values(["pressure", "velocity_magnitude"].map(field => ({
-    airfoilId, simulationPresetRevisionId: revisionId, field, renderProfileKey: "default:v1:zoom2",
+    airfoilId, simulationPresetRevisionId: fixtureRevisionId, field, renderProfileKey: "default:v1:zoom2",
     vmin: -100, vmax: 100, scalePolicy: "minmax", evidenceSignature: digest(manifestBytes), version: 1, active: true,
   })));
-  await refreshPolarCacheForRevision(db, airfoilId, revisionId);
+  await refreshPolarCacheForRevision(db, airfoilId, fixtureRevisionId);
   const [quality] = await db.select().from(resultClassifications)
     .where(eq(resultClassifications.resultAttemptId, fixture.resultAttemptId));
   expect(quality.state).toBe("rejected");
@@ -2056,7 +2072,7 @@ async function createUnselectedMediaFixture(
   const extents = vi.fn(async (jobId: string, request: FieldExtentsRequest): Promise<FieldExtentsResponse> => {
     expect(jobId).toBe(engineJobId);
     expect(request).toMatchObject({ case_slug: fixture.caseSlug, source_mode: "archive", remote,
-      fields: [...ALL_IMAGE_FIELDS], max_frames: 220, chord: 0.15, speed: 25, zoom_chords: 2 });
+      fields: [...ALL_IMAGE_FIELDS], max_frames: 220, chord, speed, zoom_chords: 2 });
     return { fields: { pressure: { min: -3, max: 2, finite_count: 500 },
       velocity_magnitude: { min: 0, max: 44, finite_count: 500 } }, window_start: 1, window_end: 2 };
   });
@@ -2064,7 +2080,7 @@ async function createUnselectedMediaFixture(
   const render = vi.fn(async (jobId: string, request: RenderDefaultMediaRequest): Promise<RenderDefaultMediaResponse> => {
     expect(jobId).toBe(engineJobId);
     expect(request).toMatchObject({ case_slug: fixture.caseSlug, source_mode: "archive", remote, unsteady,
-      chord: 0.15, speed: 25, zoom_chords: 2, scale_version: 1 });
+      chord, speed, zoom_chords: 2, scale_version: 1 });
     expect(request.render_profile_key).toMatch(new RegExp(`^attempt-media:v1:${fixture.resultAttemptId}:[0-9a-f]{64}$`));
     if (unsteady && !clip) {
       const clipPath = resolve(directory, "diagnostic.mp4");
@@ -2113,16 +2129,20 @@ async function createUnselectedMediaFixture(
         if (!found) throw Object.assign(new Error("missing exact media generation"), { code: 404 });
         expect(bucketName).toBe(found.object.bucket);
         expect(options?.generation).toBe(generation);
-        let request: unknown = { uri: "https://storage.invalid/exact-generation", qs: { alt: "media" } };
-        for (const interceptor of interceptors) request = interceptor.request(request as { uri: string });
-        expect(request).toMatchObject({ qs: { generation, alt: "media" }, timeout: 30_000 });
+        if(interceptors.length) {
+          let request: unknown = { uri: "https://storage.invalid/exact-generation", qs: { alt: "media" } };
+          for (const interceptor of interceptors) request = interceptor.request(request as { uri: string });
+          expect(request).toMatchObject({ qs: { generation, alt: "media" }, timeout: 30_000 });
+        }
         return found;
       };
       return { interceptors,
         getMetadata: async () => { const { object } = current(); return [{ generation: object.generation,
-          size: String(object.byteSize), contentType: object.mimeType, crc32c: object.crc32c }]; },
+          size: String(object.byteSize), contentType: object.mimeType, crc32c: object.crc32c,
+          metadata:{sha256:object.sha256,byteSize:String(object.byteSize)} }]; },
         createReadStream: (options: unknown) => {
-          expect(options).toEqual({ validation: "crc32c", decompress: false });
+          if((options as {validation?:unknown}).validation===true)expect(options).toEqual({validation:true});
+          else expect(options).toEqual({ validation: "crc32c", decompress: false });
           reads.push(key);
           const bytes = current().bytes;
           return Readable.from([bytes.subarray(0, 7), bytes.subarray(7)]);
@@ -2149,22 +2169,66 @@ async function createUnselectedMediaFixture(
     putFile, objects, reads, setStore: configured.setStore };
 }
 
+async function createFirstWakeMediaSetup() {
+  const [air]=await db.select().from(mediums).where(eq(mediums.slug,"air"));
+  if(!air)throw new Error("First-wake media fixture requires seeded standard air");
+  const [flow]=await db.insert(flowConditions).values({slug:PREFIX+'-wake-flow',name:'First-wake media fixture',
+    mediumId:air.id,speedMps:30,temperatureK:288.15,pressurePa:101325,density:air.density!,
+    dynamicViscosity:air.dynamicViscosity!,kinematicViscosity:air.kinematicViscosity!,mach:30/air.speedOfSound!}).returning();
+  const [geometry]=await db.insert(referenceGeometryProfiles).values({slug:PREFIX+'-wake-geometry',name:'First-wake media fixture',
+    geometryType:'airfoil_2d',referenceLengthKind:'chord',referenceLengthM:1}).returning();
+  const [solver]=await db.insert(solverProfiles).values({slug:PREFIX+'-wake-solver',name:'First-wake media fixture',
+    solverImplementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID,
+    turbulenceModel:'kOmegaSST',momentumScheme:'linearUpwind',nIterations:1500,convergenceTolerance:1e-4}).returning();
+  Object.assign(firstWakeMediaProfiles,{flow:flow.id,geometry:geometry.id,solver:solver.id});
+  const revisions=[];
+  for(const compact of [false,true]) {
+    const [mesh]=await db.insert(meshProfiles).values({slug:PREFIX+'-wake-mesh-'+compact,name:'First-wake media fixture',
+      mesher:compact?FAST_WAKE_MESHER_V1:'blockmesh-cgrid',nSurface:compact?84:130,nRadial:compact?52:80,
+      nWake:compact?40:60,targetYPlus:40,farfieldRadiusChords:15,wakeLengthChords:12,spanChords:.1}).returning();
+    firstWakeMediaProfiles.meshes.push(mesh.id);
+    const [preset]=await db.insert(simulationPresets).values({slug:PREFIX+'-wake-preset-'+compact,name:'First-wake media fixture',
+      flowConditionId:flow.id,referenceGeometryProfileId:geometry.id,boundaryProfileId:setupIds.boundary,
+      meshProfileId:mesh.id,solverProfileId:solver.id,schedulingProfileId:setupIds.scheduling,
+      outputProfileId:setupIds.output,sweepDefinitionId:setupIds.sweep,legacyBoundaryConditionId:bcId,enabled:false}).returning();
+    firstWakeMediaProfiles.presets.push(preset.id);
+    const resolved=await ensureSimulationPresetRevision(db,preset.id);
+    if(!resolved)throw new Error("First-wake immutable fixture setup unavailable");
+    revisions.push(resolved);
+  }
+  const source=revisions[0],execution=revisions[1];
+  const recipe:Record<string,unknown>={...progressiveRecipes(source.snapshot).fast,selection:{solver:'simpleFoam',reason:'low_mach_with_sonic_margin',pressureKind:'kinematic'},turbulentPrandtl:null};
+  const variant={...recipe,mesh:{...(recipe.mesh as Record<string,unknown>),mesher:FAST_WAKE_MESHER_V1}};
+  return {source,execution,recipe,variant};
+}
+
 /** Committed real-DB variant of the existing unselected archive/media journey.
  * All report/assignment/point signatures are produced by the actual seal and
  * projection helpers; archive readback authenticates every real fixture byte. */
 async function createRetainedFailedFastFixture(label: string, paused = true,
-  fault?: "no-archive") {
-  const fixture = await createUnselectedMediaFixture('retained-fast-'+label,false,fault,true);
+  fault?: "no-archive", firstWake=false, firstWakeAuthority=true) {
+  const wake=firstWake?await(firstWakeMediaSetup??=createFirstWakeMediaSetup()):undefined;
+  const executionRevisionId=wake?.execution.revision.id??revisionId;
+  const sourceRevisionId=wake?.source.revision.id??revisionId;
+  const alpha=firstWake?0:6,chord=firstWake?1:.15,speed=firstWake?30:25;
+  const fixture = await createUnselectedMediaFixture('retained-fast-'+label,false,fault,true,wake?{
+    revisionId:executionRevisionId,aoa:alpha,chord,speed,reynolds:wake.execution.snapshot.derived.reynolds!,mach:wake.execution.snapshot.derived.mach!,
+    implementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID}:undefined);
   const campaignId=randomUUID(),planRevisionId=randomUUID(),generationId=randomUUID(),workId=randomUUID(),unitId=randomUUID(),token=randomUUID();
   const [epoch]=await db.execute(querySql`SELECT id FROM calculation_epochs WHERE current`);
   const [foil]=await db.select().from(airfoils).where(eq(airfoils.id,fixture.airfoilId));
-  const [revision]=await db.select().from(simulationPresetRevisions).where(eq(simulationPresetRevisions.id,revisionId));
+  if(firstWake) {
+    foil.points=foil.points.map((p,i)=>({...p,y:i===0?.005:i===foil.points.length-1?-.005:p.y}));
+    await db.update(airfoils).set({points:foil.points,pointFormat:'selig'}).where(eq(airfoils.id,foil.id));
+  }
+  const [revision]=await db.select().from(simulationPresetRevisions).where(eq(simulationPresetRevisions.id,executionRevisionId));
   const snapshot=revision.snapshot as unknown as SimulationSetupSnapshot;
   const target=createAnalysisTarget({airfoilId:fixture.airfoilId,points:foil.points,snapshot,
     material:{...snapshot.material!,speedOfSound:snapshot.material!.speedOfSound??null},
     transition:{model:'fully_turbulent',nCrit:9,upper:0,lower:0},branch:'increasing'});
-  const recipe={selection:{solver:'simpleFoam',reason:'low_mach_with_sonic_margin'}};
-  const recipeId=analysisContentHash({sourceRevisionId:revisionId,recipe});
+  const recipe=wake?.recipe??{selection:{solver:'simpleFoam',reason:'low_mach_with_sonic_margin'}};
+  const executedRecipe=wake?.variant??recipe;
+  const recipeId=analysisContentHash({sourceRevisionId,recipe:executedRecipe});
   await db.execute(querySql`INSERT INTO sim_campaigns(id,slug,name,idempotency_key,status)
     VALUES(${campaignId}::uuid,${campaignId},'Retained failed FAST media fixture',${campaignId},${paused?'paused':'active'})`);
   campaignIds.push(campaignId);
@@ -2176,24 +2240,28 @@ async function createRetainedFailedFastFixture(label: string, paused = true,
   await db.execute(querySql`INSERT INTO polar_analysis_targets(id,airfoil_id,physical)
     VALUES(${target.signature},${fixture.airfoilId}::uuid,${JSON.stringify(target.physical)}::jsonb)`);
   await db.execute(querySql`INSERT INTO progressive_generation_targets(generation_id,target_id,revision_id,angles,recipes)
-    VALUES(${generationId}::uuid,${target.signature},${revisionId}::uuid,ARRAY[6]::float8[],${JSON.stringify({fast:recipe})}::jsonb)`);
+    VALUES(${generationId}::uuid,${target.signature},${sourceRevisionId}::uuid,ARRAY[${alpha}]::float8[],${JSON.stringify({fast:recipe})}::jsonb)`);
   await db.execute(querySql`INSERT INTO progressive_work(id,generation_id,target_id,stage,state)
     VALUES(${workId}::uuid,${generationId}::uuid,${target.signature},2,'pending')`);
   await db.execute(querySql`INSERT INTO progressive_cfd_execution_recipes(id,source_revision_id,recipe,execution_revision_id)
-    VALUES(${recipeId},${revisionId}::uuid,${JSON.stringify(recipe)}::jsonb,${revisionId}::uuid) ON CONFLICT(id) DO NOTHING`);
+    VALUES(${recipeId},${sourceRevisionId}::uuid,${JSON.stringify(executedRecipe)}::jsonb,${executionRevisionId}::uuid) ON CONFLICT(id) DO NOTHING`);
   await db.execute(querySql`INSERT INTO progressive_cfd_units(id,work_id,aoa_deg,ordinal,purpose,recipe,reason,policy_version,
     active_budget_seconds,active_seconds,state,attempts,error)
-    VALUES(${unitId}::uuid,${workId}::uuid,6,0,'initial',${JSON.stringify(recipe)}::jsonb,'original FAST','retained-media-fixture',900,900,'gap',1,'native failed hold')`);
+    VALUES(${unitId}::uuid,${workId}::uuid,${alpha},0,${firstWake?'adaptive':'initial'},${JSON.stringify(recipe)}::jsonb,'original FAST',${firstWake?PROGRESSIVE_COMPUTE_POLICY.version:'retained-media-fixture'},900,${firstWake?30:900},'gap',1,'native failed hold')`);
   await db.execute(querySql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,sim_job_id,started_at,lease_until,outcome,active_seconds,finished_at)
     VALUES(${token}::uuid,${unitId}::uuid,'original FAST owner',${recipeId},${fixture.jobId}::uuid,
-      clock_timestamp()-interval '1 hour',clock_timestamp()-interval '30 minutes','failed',900,clock_timestamp()-interval '30 minutes')`);
+      clock_timestamp()-interval '1 hour',clock_timestamp()-interval '30 minutes','failed',${firstWake?30:900},clock_timestamp()-interval '30 minutes')`);
   const solverId=randomUUID(),promiseId=randomUUID(),instance=randomUUID();
-  const request:PolarRequest={execution_id:fixture.jobId,airfoil:{name:foil.name,points:target.physical.geometry as [number,number][]},
-    chord_lengths:[.15],speeds:[25],aoa:{angles:[6]},solver:{warm_start:true,flow_solver_family:'simpleFoam',force_transient:false,transient_fallback:false,n_iterations:1500},
-    resources:{case_concurrency:1,case_solver_budget_seconds:900},expected_engine:OPENCFD_2606_ENGINE,
-    expected_execution_pool:'retained-media-fixture',expected_mesh_recovery_version:0,expected_solver_budget_version:2};
+  const built=firstWake?buildPolarRequest({airfoil:foil,setup:{...snapshot,solver:{...snapshot.solver,flowSolverFamily:'simpleFoam'}},
+    aoaList:[0],wave:1,engineIdentity:OPENCFD_2606_NUMERICS2_ENGINE}).request:undefined;
+  const request:PolarRequest={...(built??{}),execution_id:fixture.jobId,airfoil:{name:foil.name,points:target.physical.geometry as [number,number][]},
+    chord_lengths:[chord],speeds:[speed],aoa:{angles:[alpha]},solver:{warm_start:true,flow_solver_family:'simpleFoam',force_transient:false,transient_fallback:false,n_iterations:1500,
+      ...(built?.solver??{})},
+    resources:{case_concurrency:1,case_solver_budget_seconds:900},expected_engine:firstWake?OPENCFD_2606_NUMERICS2_ENGINE:OPENCFD_2606_ENGINE,
+    expected_execution_pool:firstWake?FAST_WAKE_POOL:'retained-media-fixture',expected_mesh_recovery_version:firstWake?3:0,expected_solver_budget_version:2,
+    ...(firstWake?{fluid:{density:snapshot.flowState.density,kinematic_viscosity:snapshot.flowState.kinematicViscosity}}:{})};
   const scope={executionContract:'progressive-cfd-v1',executionId:fixture.jobId,epochId:epoch.id,generationId,
-    targetId:target.signature,stage:2,recipeId,tokens:[token],units:[{unitId,token,alpha:6,activeBudgetSeconds:900}]};
+    targetId:target.signature,stage:2,recipeId,tokens:[token],units:[{unitId,token,alpha,activeBudgetSeconds:900}]};
   const envelope=sealProgressiveRemoteExecution({solverId,promiseId,scope,request});
   await db.execute(querySql`INSERT INTO registered_remote_solvers(id,instance_id,instance_name,cpu_capacity,cpu_budget,max_active_polar_promises,auth_token_hash)
     VALUES(${solverId}::uuid,${instance},'Retained failed fixture',1,1,1,${analysisContentHash(instance)})`);
@@ -2205,32 +2273,75 @@ async function createRetainedFailedFastFixture(label: string, paused = true,
     // These signed fixture edges deliberately restrict job deletion. Remove
     // only this fixture's dispatch before the shared suite deletes its job.
     await db.execute(querySql`DELETE FROM progressive_remote_dispatches WHERE sim_job_id=${fixture.jobId}::uuid`);
+    if(firstWake)await db.delete(simCampaigns).where(eq(simCampaigns.id,campaignId));
     await db.delete(syncSweepPromises).where(eq(syncSweepPromises.id,promiseId));
     await db.delete(registeredRemoteSolvers).where(eq(registeredRemoteSolvers.id,solverId));
   });
   await db.update(simJobs).set({campaignId,requestPayload:{progressive:scope,engineRequest:request,remoteProgressiveExecution:envelope}}).where(eq(simJobs.id,fixture.jobId));
+  let reviewSha256:string|undefined,windowId:string|undefined;
+  if(firstWake&&firstWakeAuthority) {
+    windowId=randomUUID();
+    const expiresAt=new Date(Date.now()+3600_000).toISOString();
+    const worker={solverId,workerBuild:'retained-media-fixture',cpuCapacity:1,cpuBudget:1};
+    const receipt={unitId,workId,targetId:target.signature,alpha:0,sourceRevisionId,recipeId,
+      sourceRecipeId:analysisContentHash({sourceRevisionId,recipe}),physicalSha256:analysisContentHash(target.physical),
+      sourceSnapshotSha256:analysisContentHash(wake!.source.snapshot),nominationSha256:analysisContentHash({fixture:unitId}),activeBudgetSeconds:900};
+    const review={version:1,policy:FIRST_WAKE_POLICY,mesher:FAST_WAKE_MESHER_V1,worker,
+      scope:{campaignId,epochId:epoch.id,generationId,planRevisionId,scopeSignature:'a'.repeat(64),solverId,
+        unitIds:[unitId],capacity:1,expiresAt},units:[receipt]};
+    reviewSha256=analysisContentHash(review);
+    await db.execute(querySql`INSERT INTO progressive_first_wake_policies(review_sha256,generation_id,solver_id,review,activated_at,expires_at)
+      VALUES(${reviewSha256},${generationId}::uuid,${solverId}::uuid,${JSON.stringify(review)}::jsonb,clock_timestamp()-interval '2 hours',${expiresAt}::timestamptz)`);
+    await db.execute(querySql`INSERT INTO progressive_first_wake_grants(unit_id,target_id,work_id,review_sha256,position,recipe_id,receipt,receipt_sha256)
+      VALUES(${unitId}::uuid,${target.signature},${workId}::uuid,${reviewSha256},0,${recipeId},${JSON.stringify(receipt)}::jsonb,${analysisContentHash(receipt)})`);
+    const plan={...worker,version:7,policy:FIRST_WAKE_POLICY,scopeSignature:'a'.repeat(64),firstWakeReviewSha256:reviewSha256,wakeUnitIds:[unitId],capacity:1};
+    await db.execute(querySql`INSERT INTO registered_short_work_only_windows(id,solver_id,plan,plan_sha256,opened_at,expires_at,ended_at)
+      VALUES(${windowId}::uuid,${solverId}::uuid,${JSON.stringify(plan)}::jsonb,${analysisContentHash(plan)},
+        clock_timestamp()-interval '90 minutes',clock_timestamp()-interval '30 minutes',clock_timestamp()-interval '30 minutes')`);
+    await db.execute(querySql`INSERT INTO progressive_first_wake_claims(unit_id,attempt_token,window_id,claimed_at)
+      SELECT ${unitId}::uuid,token,${windowId}::uuid,started_at+interval '1 second' FROM progressive_cfd_attempts WHERE token=${token}::uuid`);
+    await db.execute(querySql`INSERT INTO progressive_first_wake_disables(review_sha256) VALUES(${reviewSha256})`);
+  }
   const stop:EngineExecutionStopProof={version:1,job_id:fixture.jobId,execution_stopped:true,producer_stopped:true,namespace_verified:true,remaining:[],error:null,fence:'terminal_result',observed_at:new Date().toISOString()};
   await db.execute(querySql`INSERT INTO progressive_cfd_execution_stops(sim_job_id,engine_job_id,epoch_id,proof,proof_signature,observed_at)
     VALUES(${fixture.jobId}::uuid,${fixture.jobId},${epoch.id}::uuid,${JSON.stringify(stop)}::jsonb,${analysisContentHash(stop)},clock_timestamp())`);
-  const runtime={...OPENCFD_2606_ENGINE,build_id:'retained-media-fixture',application_source_sha256:'a'.repeat(64)};
-  const result:JobResult={job_id:fixture.jobId,state:'completed',engine:runtime,polars:[{chord:.15,speed:25,reynolds:snapshot.derived!.reynolds!,mach:snapshot.derived!.mach!,points:[],attempts:[{
-    aoa_deg:6,case_slug:fixture.caseSlug,cl:.81,cd:.041,cm:-.032,cl_cd:19.75,cl_std:null,cd_std:null,cm_std:null,
+  const runtime={...(firstWake?OPENCFD_2606_NUMERICS2_ENGINE:OPENCFD_2606_ENGINE),build_id:'retained-media-fixture',application_source_sha256:'a'.repeat(64)};
+  const result:JobResult={job_id:fixture.jobId,state:'completed',engine:runtime,...(firstWake?{mesh_recovery_version:3}:{}),polars:[{chord,speed,reynolds:snapshot.derived!.reynolds!,mach:snapshot.derived!.mach!,points:[],attempts:[{
+    aoa_deg:alpha,case_slug:fixture.caseSlug,cl:.81,cd:.041,cm:-.032,cl_cd:19.75,cl_std:null,cd_std:null,cm_std:null,
     unsteady:false,converged:false,iterations:1500,first_order_fallback:false,strouhal:null,
-    method_key:'openfoam.rans',fidelity:'rans',engine:runtime,solver_active_seconds:900,images:{},
+    method_key:'openfoam.rans',fidelity:'rans',engine:runtime,solver_active_seconds:firstWake?30:900,images:{},
     evidence_artifacts:[{kind:'manifest',path:'evidence/evidence_manifest.json',mime_type:'application/json',sha256:fixture.manifestSha,byte_size:fixture.manifestBytes.length}]
   }]}]};
   const report={version:1 as const,solverId,promiseId,executionId:fixture.jobId,assignmentSignature:envelope.contentSignature,
     sequence:1,status:{job_id:fixture.jobId,state:'completed' as const,total_cases:1,completed_cases:1},result,stopProof:stop};
   const stored=await storeProgressiveRemoteReport(db,{solverId,promiseId,executionId:fixture.jobId,report});
   const [point]=progressiveReportedPointSources(result);
-  const projection=projectSignedProgressivePoint(point.point,point.polar,envelope,runtime,undefined);
+  const projection=projectSignedProgressivePoint(point.point,point.polar,envelope,runtime,result.mesh_recovery_version);
   await db.update(resultAttempts).set({evidencePayload:projection.evidencePayload,firstOrderFallback:projection.firstOrderFallback,
     qualityWarnings:projection.qualityWarnings,error:projection.error,finalResidual:projection.finalResidual,
     yPlusAvg:projection.yPlusAvg,yPlusMax:projection.yPlusMax,nCells:projection.nCells}).where(eq(resultAttempts.id,fixture.resultAttemptId));
-  await db.execute(querySql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
-    VALUES(${token}::uuid,${fixture.resultAttemptId}::uuid,${analysisContentHash(projection.evidencePayload)},900)`);
-  await db.execute(querySql`INSERT INTO progressive_remote_evidence_receipts(sim_job_id,sequence,point_content_signature,result_attempt_id,remote_result_id,remote_result_attempt_id,storage_only)
-    VALUES(${fixture.jobId}::uuid,1,${point.contentSignature},${fixture.resultAttemptId}::uuid,${randomUUID()}::uuid,${randomUUID()}::uuid,false)`);
+  const delivery={solverId,promiseId,engineJobId:fixture.jobId,aoaDeg:alpha,engineCaseSlug:fixture.caseSlug,
+    remoteResultId:randomUUID(),remoteResultAttemptId:randomUUID(),resultAttemptId:fixture.resultAttemptId,
+    progressiveEvidence:{sequence:1,reportContentSignature:stored.contentSignature,pointContentSignature:point.contentSignature}};
+  if(firstWake&&firstWakeAuthority) {
+    await db.update(simJobs).set({status:'ingesting',ingestedAt:null,finishedAt:null}).where(eq(simJobs.id,fixture.jobId));
+    await db.execute(querySql`UPDATE progressive_cfd_attempts SET outcome='running',finished_at=NULL,lease_until=clock_timestamp()+interval '5 minutes'
+      WHERE token=${token}::uuid`);
+    await db.execute(querySql`UPDATE progressive_cfd_units SET state='leased',lease_token=${token}::uuid,lease_owner='original FAST owner',
+      lease_until=clock_timestamp()+interval '5 minutes' WHERE id=${unitId}::uuid`);
+    const previous=process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;process.env.AIRFOILFOAM_DEPLOYMENT_ROLE='hub';
+    try {await recordProgressiveRemoteEvidenceReceipt(db,delivery);} finally {
+      if(previous===undefined)delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=previous;
+    }
+    await db.execute(querySql`UPDATE progressive_cfd_attempts SET outcome='failed',finished_at=clock_timestamp() WHERE token=${token}::uuid`);
+    await db.execute(querySql`UPDATE progressive_cfd_units SET state='gap',lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=${unitId}::uuid`);
+    await db.update(simJobs).set({status:'done',ingestedAt:new Date(),finishedAt:new Date()}).where(eq(simJobs.id,fixture.jobId));
+  } else {
+    await db.execute(querySql`INSERT INTO progressive_cfd_evidence(attempt_token,result_attempt_id,evidence_signature,solver_active_seconds)
+      VALUES(${token}::uuid,${fixture.resultAttemptId}::uuid,${analysisContentHash(projection.evidencePayload)},${firstWake?30:900})`);
+    await db.execute(querySql`INSERT INTO progressive_remote_evidence_receipts(sim_job_id,sequence,point_content_signature,result_attempt_id,remote_result_id,remote_result_attempt_id,storage_only)
+      VALUES(${fixture.jobId}::uuid,1,${point.contentSignature},${fixture.resultAttemptId}::uuid,${delivery.remoteResultId}::uuid,${delivery.remoteResultAttemptId}::uuid,false)`);
+  }
   await db.delete(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId));
   await db.update(results).set({status:'pending',source:'queued',simJobId:null,engineJobId:null,engineCaseSlug:null,
     currentResultAttemptId:null,currentResultInterpretationId:null,currentCanonicalSelectionId:null}).where(eq(results.id,fixture.resultId));
@@ -2238,7 +2349,7 @@ async function createRetainedFailedFastFixture(label: string, paused = true,
   mkdirSync(dirname(path),{recursive:true});writeFileSync(path,fixture.manifestBytes);
   const previousRole=process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;process.env.AIRFOILFOAM_DEPLOYMENT_ROLE='hub';
   onTestFinished(()=>{if(previousRole===undefined)delete process.env.AIRFOILFOAM_DEPLOYMENT_ROLE;else process.env.AIRFOILFOAM_DEPLOYMENT_ROLE=previousRole;});
-  return {...fixture,campaignId,generationId,unitId,workId,token};
+  return {...fixture,campaignId,generationId,unitId,workId,token,reviewSha256,windowId,delivery};
 }
 
 async function ownRetainedFailedFit(fixture: Awaited<ReturnType<typeof createRetainedFailedFastFixture>>) {
@@ -2254,6 +2365,45 @@ async function ownRetainedFailedFit(fixture: Awaited<ReturnType<typeof createRet
 async function releaseRetainedFailedFit(prediction: string) {
   await db.execute(querySql`UPDATE progressive_polar_fit_work SET state='pending',lease_token=NULL,lease_owner=NULL,lease_until=NULL
     WHERE prediction_id=${prediction}`);
+}
+
+async function retainFirstWakeFit(fixture: Awaited<ReturnType<typeof createRetainedFailedFastFixture>>,
+  owner:'leased'|'ready'|'policy-refresh') {
+  const prediction=await ownRetainedFailedFit(fixture);
+  if(owner==='leased')return {prediction,model:null};
+  const model=analysisContentHash({prediction,kind:'existing-diagnostic-media-test-estimate'});
+  await db.execute(querySql`INSERT INTO progressive_polar_models(id,prediction_id,source_signature,request,response)
+    VALUES(${model},${prediction},${analysisContentHash({prediction})},'{"fixture":"existing estimate"}',
+      '{"estimate":{"alpha":[-1,0,1],"curves":{"composite":{"coefficients":[{"cl":-0.1,"cd":0.01},{"cl":0,"cd":0.009},{"cl":0.1,"cd":0.01}]}}}}')`);
+  await db.execute(querySql`UPDATE progressive_polar_fit_work SET state=${owner==='ready'?'ready':'pending'},
+    model_id=${owner==='ready'?model:null},policy_refresh_model_id=${owner==='policy-refresh'?model:null},
+    policy_refresh_policy_id=${owner==='policy-refresh'?'prior reviewed policy':null},lease_token=NULL,lease_owner=NULL,lease_until=NULL
+    WHERE prediction_id=${prediction}`);
+  return {prediction,model};
+}
+
+async function retainedFirstWakeProtectedState(fixture: Awaited<ReturnType<typeof createRetainedFailedFastFixture>>) {
+  const original=await unselectedMediaScientificState(fixture);
+  const {repairs:_repairs,...retained}=original.retained;
+  const [authority]=await db.execute(querySql`SELECT
+    (SELECT to_jsonb(w) FROM progressive_work w WHERE id=${fixture.workId}::uuid) AS work,
+    (SELECT to_jsonb(a) FROM progressive_cfd_attempts a WHERE token=${fixture.token}::uuid) AS attempt,
+    (SELECT jsonb_agg(to_jsonb(e)) FROM progressive_cfd_evidence e WHERE e.result_attempt_id=${fixture.resultAttemptId}::uuid) AS evidence,
+    (SELECT to_jsonb(p) FROM progressive_first_wake_policies p WHERE review_sha256=${fixture.reviewSha256??''}) AS policy,
+    (SELECT to_jsonb(g) FROM progressive_first_wake_grants g WHERE unit_id=${fixture.unitId}::uuid) AS grant,
+    (SELECT to_jsonb(c) FROM progressive_first_wake_claims c WHERE unit_id=${fixture.unitId}::uuid) AS claim,
+    (SELECT to_jsonb(w) FROM registered_short_work_only_windows w WHERE id=${fixture.windowId??null}::uuid) AS window,
+    (SELECT to_jsonb(d) FROM progressive_first_wake_disables d WHERE review_sha256=${fixture.reviewSha256??''}) AS disabled,
+    (SELECT jsonb_agg(to_jsonb(fit) ORDER BY fit.prediction_id) FROM progressive_polar_fit_work fit
+      JOIN neuralfoil_predictions prediction ON prediction.id=fit.prediction_id
+      JOIN progressive_work w ON w.target_id=prediction.target_id WHERE w.id=${fixture.workId}::uuid) AS fits,
+    (SELECT jsonb_agg(to_jsonb(model) ORDER BY model.id) FROM progressive_polar_models model
+      JOIN neuralfoil_predictions prediction ON prediction.id=model.prediction_id
+      JOIN progressive_work w ON w.target_id=prediction.target_id WHERE w.id=${fixture.workId}::uuid) AS models,
+    (SELECT jsonb_agg(to_jsonb(publication) ORDER BY publication.model_id) FROM progressive_model_publications publication
+      JOIN progressive_polar_models model ON model.id=publication.model_id JOIN neuralfoil_predictions prediction ON prediction.id=model.prediction_id
+      JOIN progressive_work w ON w.target_id=prediction.target_id WHERE w.id=${fixture.workId}::uuid) AS publications`);
+  return {scientific:original.scientific,retained,authority};
 }
 
 async function unselectedMediaScientificState(fixture: Fixture) {
@@ -2418,23 +2568,25 @@ afterAll(async () => {
   if (campaignIds.length) {
     await db.delete(simCampaigns).where(inArray(simCampaigns.id, campaignIds));
   }
-  if (revisionId) {
+  const fixtureRevisionIds=[revisionId,...(firstWakeMediaProfiles.presets.length?(await db.select({id:simulationPresetRevisions.id})
+    .from(simulationPresetRevisions).where(inArray(simulationPresetRevisions.presetId,firstWakeMediaProfiles.presets))).map(row=>row.id):[])].filter(Boolean);
+  if (fixtureRevisionIds.length) {
     await db
       .delete(simUransVerifyQueue)
-      .where(eq(simUransVerifyQueue.revisionId, revisionId));
+      .where(inArray(simUransVerifyQueue.revisionId, fixtureRevisionIds));
     await db
       .delete(resultClassifications)
-      .where(eq(resultClassifications.simulationPresetRevisionId, revisionId));
+      .where(inArray(resultClassifications.simulationPresetRevisionId, fixtureRevisionIds));
     await db
       .update(results)
       .set({ currentResultAttemptId: null })
-      .where(eq(results.simulationPresetRevisionId, revisionId));
+      .where(inArray(results.simulationPresetRevisionId, fixtureRevisionIds));
     await db
       .delete(results)
-      .where(eq(results.simulationPresetRevisionId, revisionId));
+      .where(inArray(results.simulationPresetRevisionId, fixtureRevisionIds));
     await db
       .delete(simJobs)
-      .where(eq(simJobs.simulationPresetRevisionId, revisionId));
+      .where(inArray(simJobs.simulationPresetRevisionId, fixtureRevisionIds));
   }
   if (evidenceBlobIds.length) {
     await db
@@ -2451,6 +2603,17 @@ afterAll(async () => {
     await db.delete(airfoils).where(inArray(airfoils.id, airfoilIds));
   if (categoryIds.length)
     await db.delete(categories).where(inArray(categories.id, categoryIds));
+  if(firstWakeMediaProfiles.presets.length)
+    await db.delete(simulationPresets).where(inArray(simulationPresets.id,firstWakeMediaProfiles.presets));
+  if(firstWakeMediaProfiles.meshes.length)
+    await db.delete(meshProfiles).where(inArray(meshProfiles.id,firstWakeMediaProfiles.meshes));
+  if(firstWakeMediaProfiles.solver)await db.delete(solverProfiles).where(eq(solverProfiles.id,firstWakeMediaProfiles.solver));
+  if(firstWakeMediaProfiles.flow)await db.execute(querySql`DELETE FROM flow_conditions f WHERE id=${firstWakeMediaProfiles.flow}::uuid
+    AND NOT EXISTS(SELECT FROM simulation_presets p WHERE p.flow_condition_id=f.id)
+    AND NOT EXISTS(SELECT FROM sim_campaign_conditions c WHERE c.flow_condition_id=f.id)`);
+  if(firstWakeMediaProfiles.geometry)await db.execute(querySql`DELETE FROM reference_geometry_profiles g WHERE id=${firstWakeMediaProfiles.geometry}::uuid
+    AND NOT EXISTS(SELECT FROM simulation_presets p WHERE p.reference_geometry_profile_id=g.id)
+    AND NOT EXISTS(SELECT FROM sim_campaign_conditions c WHERE c.reference_geometry_profile_id=g.id)`);
   if (presetId)
     await db
       .delete(simulationPresets)
@@ -9558,6 +9721,171 @@ describe("unselected attempt diagnostic media recovery", () => {
 });
 
 describe("retained failed FAST automatic diagnostic media", () => {
+  it.each(['leased','ready','policy-refresh'] as const)('recovers signed V7 diagnostics without changing the existing %s fit or polar credit',async owner=>{
+    const fixture=await createRetainedFailedFastFixture('first-wake-'+owner,owner!=='ready',undefined,true);
+    await retainFirstWakeFit(fixture,owner);
+    const before=await retainedFirstWakeProtectedState(fixture);
+    expect(await classifyRetainedProgressiveEvidence(db,{jobIds:[fixture.jobId]})).toBe(0);
+    // The ordinary operator contract still requires a persisted verdict.
+    await expect(fixture.recover('dry-run')).rejects.toThrow('Unselected attempt media recovery refused');
+    expect(fixture.verify).not.toHaveBeenCalled();
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+      .toMatchObject({claimed:true,finalized:1,repairedMedia:2,dirtyLanes:[]});
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+    expect(await db.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId))).toEqual([]);
+    const media=await unselectedMediaRows(fixture);
+    expect(media.media).toHaveLength(2);expect(media.bindings).toHaveLength(2);
+    for(const row of media.media){
+      expect(row.resultAttemptId).toBe(fixture.resultAttemptId);
+      expect(createHash('sha256').update(readFileSync(resolve(MEDIA_ROOT,row.storageKey))).digest('hex')).toBe(row.sha256);
+    }
+    const previous=publicConnection.db,app=await steadyRecoveryPublicApi(db);
+    // Keep the real API reader and validation. Inject only its SDK transport;
+    // a singleton client retained from another test must not escape this store.
+    const {mediaStore,VolumeMediaStore}=await import('../../api/src/media-store');
+    const apiStore=new VolumeMediaStore(MEDIA_ROOT,()=>new Storage());
+    const apiTransport=vi.spyOn(mediaStore,'streamStoredMedia').mockImplementation(apiStore.streamStoredMedia.bind(apiStore));
+    const renderCalls=fixture.render.mock.calls.length,extentCalls=fixture.extents.mock.calls.length,verifyCalls=fixture.verify.mock.calls.length;
+    try {
+      const readback=await app.inject({url:`/api/results/${fixture.resultId}/media?resultAttemptId=${fixture.resultAttemptId}`});
+      expect(readback.statusCode,readback.body).toBe(200);
+      const items=readback.json().items as Array<{id:string;resultAttemptId:string;url:string;sha256:string}>;
+      expect(items.map(row=>row.id).sort()).toEqual(media.media.map(row=>row.id).sort());
+      for(const row of items){
+        expect(row.resultAttemptId).toBe(fixture.resultAttemptId);
+        const downloaded=await app.inject({url:new URL(row.url,'http://fixture.invalid').pathname});
+        expect(downloaded.statusCode,downloaded.body).toBe(200);
+        expect(createHash('sha256').update(downloaded.rawPayload).digest('hex')).toBe(row.sha256);
+      }
+      const selected=await app.inject({url:`/api/results/${fixture.resultId}/media`});
+      expect(selected.statusCode).toBe(200);expect(selected.json()).toEqual({items:[]});
+    } finally {apiTransport.mockRestore();await app.close();publicConnection.db=previous;}
+    expect([fixture.render.mock.calls.length,fixture.extents.mock.calls.length,fixture.verify.mock.calls.length])
+      .toEqual([renderCalls,extentCalls,verifyCalls]);
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+    expect(await finalizeSatisfiedResultMediaRepairs(db,{resultId:fixture.resultId})).toMatchObject({finalized:0,dirtyLanes:[]});
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(0);
+    expect(fixture.render).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the original locked nonaccepted classification for an owner-clear signed V7 attempt',async()=>{
+    const fixture=await createRetainedFailedFastFixture('first-wake-owner-clear',true,undefined,true);
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+      .toMatchObject({claimed:true,finalized:1,repairedMedia:2,dirtyLanes:[]});
+    const [quality]=await db.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId));
+    expect(['needs_urans','rejected']).toContain(quality.state);
+    const [cell]=await db.select().from(results).where(eq(results.id,fixture.resultId));
+    expect(cell).toMatchObject({status:'pending',currentResultAttemptId:null,currentResultInterpretationId:null,currentCanonicalSelectionId:null});
+    const [raw]=await db.select().from(resultAttempts).where(eq(resultAttempts.id,fixture.resultAttemptId));
+    expect(raw).toMatchObject({validForPolar:false,converged:false,stalled:true});
+  });
+
+  it('discovers after interrupted native receipt ingestion and retries media without reclassifying or replacing its owner',async()=>{
+    const fixture=await createRetainedFailedFastFixture('first-wake-interrupted',true,undefined,true);
+    await retainFirstWakeFit(fixture,'ready');
+    await db.update(simJobs).set({status:'ingesting',ingestedAt:null}).where(eq(simJobs.id,fixture.jobId));
+    const receipt=await recordProgressiveRemoteEvidenceReceipt(db,fixture.delivery);
+    expect(receipt).toMatchObject({resultAttemptId:fixture.resultAttemptId,storageOnly:false});
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(0);
+    await db.update(simJobs).set({status:'done',ingestedAt:new Date()}).where(eq(simJobs.id,fixture.jobId));
+    const before=await retainedFirstWakeProtectedState(fixture);
+    expect(await discoverRetainedFailedFastMedia(db,{cursor:{}})).toBe(1);
+    fixture.extents.mockRejectedValueOnce(new Error('isolated interruption after authentic archive restore'));
+    expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+      .toMatchObject({claimed:true,retrying:1,finalized:0});
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+    expect(await discoverRetainedFailedFastMedia(db,{cursor:{}})).toBe(0);
+    await db.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+      .toMatchObject({claimed:true,finalized:1,repairedMedia:2,dirtyLanes:[]});
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+    expect(fixture.render).toHaveBeenCalledTimes(1);
+  });
+  it('resumes committed unclassified V7 media after lost completion even when the previous fit owner leaves',async()=>{
+    const fixture=await createRetainedFailedFastFixture('first-wake-completion',true,undefined,true);
+    const {prediction}=await retainFirstWakeFit(fixture,'leased');
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    const original=db.transaction.bind(db);let lost=false;
+    const transactions=vi.spyOn(db,'transaction').mockImplementation(async(...args)=>{
+      const media=await db.select({id:resultMedia.id}).from(resultMedia).where(eq(resultMedia.resultAttemptId,fixture.resultAttemptId));
+      if(!lost&&media.length===2){lost=true;throw new Error('isolated loss before diagnostic queue completion');}
+      return original(...args);
+    });
+    try {
+      expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+        .toMatchObject({claimed:true,retrying:1,finalized:0});
+    } finally {transactions.mockRestore();}
+    expect(lost).toBe(true);
+    const rows=await unselectedMediaRows(fixture);expect(rows.media).toHaveLength(2);
+    await releaseRetainedFailedFit(prediction);
+    const before=await retainedFirstWakeProtectedState(fixture);
+    await db.update(resultMediaRepairs).set({nextAttemptAt:new Date(0)}).where(eq(resultMediaRepairs.resultId,fixture.resultId));
+    expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+      .toMatchObject({claimed:true,finalized:1,repairedMedia:2,dirtyLanes:[]});
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+    expect(await unselectedMediaRows(fixture)).toEqual(rows);
+    expect(await db.select().from(resultClassifications).where(eq(resultClassifications.resultAttemptId,fixture.resultAttemptId))).toEqual([]);
+    expect(fixture.render).toHaveBeenCalledTimes(1);expect(fixture.putFile).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['version','repeat','selected','receipt','archive','grant'] as const)('refuses V7 %s conflicts without a claim or scientific write',async fault=>{
+    // The grant case is intentionally an untrusted request-shaped import,
+    // never a native authorized delivery. Shape alone must not confer authority.
+    const fixture=await createRetainedFailedFastFixture('first-wake-refuse-'+fault,true,fault==='archive'?'no-archive':undefined,true,fault!=='grant');
+    await retainFirstWakeFit(fixture,'ready');
+    if(fault==='version')await db.execute(querySql`UPDATE registered_short_work_only_windows SET plan=jsonb_set(plan,'{version}','6') WHERE id=${fixture.windowId}::uuid`);
+    if(fault==='repeat')await db.execute(querySql`INSERT INTO progressive_cfd_attempts(token,unit_id,owner,execution_recipe_id,started_at,lease_until,outcome,finished_at)
+      SELECT ${randomUUID()}::uuid,unit_id,'different attempt',execution_recipe_id,clock_timestamp(),clock_timestamp(),'failed',clock_timestamp()
+      FROM progressive_cfd_attempts WHERE token=${fixture.token}::uuid`);
+    if(fault==='selected')await db.update(results).set({currentResultAttemptId:fixture.resultAttemptId}).where(eq(results.id,fixture.resultId));
+    if(fault==='receipt')await db.execute(querySql`DELETE FROM progressive_remote_evidence_receipts WHERE result_attempt_id=${fixture.resultAttemptId}::uuid`);
+    const before=await retainedFirstWakeProtectedState(fixture);
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(0);
+    expect(await db.select().from(resultMediaRepairs).where(eq(resultMediaRepairs.resultId,fixture.resultId))).toEqual([]);
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+    expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();
+  });
+
+  it('keeps publication dependency fences before discovery and after admission for V7 diagnostics',async()=>{
+    const fixture=await createRetainedFailedFastFixture('first-wake-publication',true,undefined,true);
+    const {model}=await retainFirstWakeFit(fixture,'ready');
+    const publish=async()=>{
+      await db.execute(querySql`INSERT INTO progressive_polar_model_evidence(model_id,attempt_token,result_attempt_id)
+        VALUES(${model},${fixture.token}::uuid,${fixture.resultAttemptId}::uuid) ON CONFLICT DO NOTHING`);
+      await db.execute(querySql`INSERT INTO progressive_model_publications(model_id) VALUES(${model}) ON CONFLICT DO NOTHING`);
+      const [proof]=await db.execute(querySql`SELECT ${fixture.resultAttemptId}::uuid=ANY(dependencies) AS bound
+        FROM progressive_model_publications WHERE model_id=${model}`);
+      expect(proof?.bound).toBe(true);
+    };
+    await publish();
+    const before=await retainedFirstWakeProtectedState(fixture);
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(0);
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(before);
+    await db.execute(querySql`DELETE FROM progressive_model_publications WHERE model_id=${model}`);
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    await publish();
+    const competing=await retainedFirstWakeProtectedState(fixture);
+    expect(await repairNextResultMediaClaim(db,fixture.engine,{resultId:fixture.resultId,retainedFailedFastSql:sql}))
+      .toMatchObject({claimed:true,retrying:1,finalized:0});
+    expect(await retainedFirstWakeProtectedState(fixture)).toEqual(competing);
+    expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();
+  });
+
+  it('cannot use the internal unclassified mode without its claim or outside spent V7 authority',async()=>{
+    const fixture=await createRetainedFailedFastFixture('unclassified-internal-only');
+    await expect(recoverUnselectedAttemptMedia({sql,engine:fixture.engine,mode:'dry-run',target:fixture.target,
+      unclassifiedFirstWake:true})).rejects.toThrow('require the exact internal claim');
+    expect(await discoverRetainedFailedFastMedia(db,{resultAttemptId:fixture.resultAttemptId})).toBe(1);
+    const claim=await claimNextResultMediaRepair(db,{resultId:fixture.resultId});
+    expect(claim?.claimToken).toBeTruthy();
+    await expect(recoverUnselectedAttemptMedia({sql,engine:fixture.engine,mode:'dry-run',target:fixture.target,
+      unclassifiedFirstWake:true,repairFence:{id:claim!.id,claimToken:claim!.claimToken!,evidenceSignature:claim!.evidenceSignature},
+      beforeWrite:async()=>undefined})).rejects.toThrow('Unselected attempt media recovery refused');
+    expect(fixture.verify).not.toHaveBeenCalled();expect(fixture.render).not.toHaveBeenCalled();
+  });
+
   it.each([true,false])("classifies and binds exact archived diagnostics without publishing or promoting (paused=%s)", async paused => {
     const fixture=await createRetainedFailedFastFixture('success-'+paused,paused);
     const before=await unselectedMediaScientificState(fixture);

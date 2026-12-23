@@ -22,6 +22,7 @@ import {
 import { Storage } from "@google-cloud/storage";
 import { and, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
+import { retainedFirstWakeDiagnosticSql } from "./retained-first-wake-media-source";
 import { createHash, randomUUID } from "node:crypto";
 import { open } from "node:fs/promises";
 import {
@@ -121,6 +122,10 @@ export interface UnselectedAttemptMediaRecoveryOptions {
   /** Internal existing-worker claim only; ordinary operator calls still refuse
    * every queue row. The separate failed-FAST handler supplies its source guard. */
   repairFence?: { id: string; claimToken: string; evidenceSignature: string };
+  /** Internal V7 fallback only: the caller proved a nonaccepted verdict but
+   * cannot INSERT it without invalidating an existing public fit/owner. No
+   * classification is written; every transaction rechecks the spent authority. */
+  unclassifiedFirstWake?: true;
   beforeWrite?: (tx: DB) => Promise<void>;
   heartbeat?: () => Promise<void>;
 }
@@ -143,6 +148,8 @@ function validateOptions(opts: UnselectedAttemptMediaRecoveryOptions): void {
   if (opts.repairFence && (!UUID.test(opts.repairFence.id) || !UUID.test(opts.repairFence.claimToken) ||
       !/^retained-failed-fast-media:v1:[a-f0-9]{64}$/.test(opts.repairFence.evidenceSignature) ||
       typeof opts.beforeWrite!=="function")) refused("invalid internal failed FAST media claim");
+  if (opts.unclassifiedFirstWake!==undefined && (opts.unclassifiedFirstWake!==true || !opts.repairFence))
+    refused("unclassified first-wake diagnostics require the exact internal claim and source guard");
 }
 
 /** No network/filesystem I/O here. Every invocation and final write takes the
@@ -150,7 +157,7 @@ function validateOptions(opts: UnselectedAttemptMediaRecoveryOptions): void {
  * the whole projection, verdict, setup, geometry, archive and public scales;
  * none of those rows is ever changed by this module. */
 async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget,
-  fence?: UnselectedAttemptMediaRecoveryOptions["repairFence"]): Promise<RecoveryContext> {
+  fence?: UnselectedAttemptMediaRecoveryOptions["repairFence"], unclassifiedFirstWake=false): Promise<RecoveryContext> {
   await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
   await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
   await acquireResultEvidenceLock(tx, target.resultId);
@@ -164,7 +171,7 @@ async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget,
       jsonb_build_object(
         'result',encode(sha256(convert_to(to_jsonb(r)::text,'UTF8')),'hex'),
         'attempt',encode(sha256(convert_to(to_jsonb(a)::text,'UTF8')),'hex'),
-        'classification',to_jsonb(quality),
+        'classification',${unclassifiedFirstWake ? sql`NULL::jsonb` : sql`to_jsonb(quality)`},
         'setup',encode(sha256(convert_to(to_jsonb(revision)::text,'UTF8')),'hex'),
         'geometry',encode(sha256(convert_to(foil.points::text,'UTF8')),'hex'),
         'archive',to_jsonb(archive),'blob',to_jsonb(blob),'source',to_jsonb(bundle),'manifest',to_jsonb(manifest),
@@ -183,10 +190,10 @@ async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget,
     JOIN result_attempts a ON a.id=${target.resultAttemptId}::uuid AND a.result_id=r.id
       AND a.airfoil_id=r.airfoil_id AND a.bc_id=r.bc_id AND a.aoa_deg=r.aoa_deg
       AND a.simulation_preset_revision_id=r.simulation_preset_revision_id
-    JOIN result_classifications quality ON quality.result_attempt_id=a.id
+    ${unclassifiedFirstWake ? sql`` : sql`JOIN result_classifications quality ON quality.result_attempt_id=a.id
       AND (quality.result_id IS NULL OR quality.result_id=r.id) AND quality.airfoil_id=a.airfoil_id
       AND quality.simulation_preset_revision_id=a.simulation_preset_revision_id
-      AND quality.aoa_deg=a.aoa_deg AND quality.regime IS NOT DISTINCT FROM a.regime
+      AND quality.aoa_deg=a.aoa_deg AND quality.regime IS NOT DISTINCT FROM a.regime`}
     JOIN simulation_preset_revisions revision ON revision.id=a.simulation_preset_revision_id
     JOIN airfoils foil ON foil.id=a.airfoil_id
     JOIN solver_evidence_archives archive ON archive.result_id=r.id AND archive.result_attempt_id=a.id AND archive.state='current'
@@ -208,7 +215,11 @@ async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget,
       AND manifest.solver_implementation_id IS NOT DISTINCT FROM a.solver_implementation_id
       AND manifest.solver_runtime_build_id IS NOT DISTINCT FROM a.solver_runtime_build_id
     WHERE r.id=${target.resultId}::uuid AND r.current_result_attempt_id IS DISTINCT FROM a.id
-      AND a.status='done' AND a.source='solved' AND quality.state=${target.expectedClassification}
+      AND a.status='done' AND a.source='solved'
+      AND ${unclassifiedFirstWake ? sql`NOT EXISTS (SELECT FROM result_classifications quality WHERE quality.result_attempt_id=a.id)
+        AND r.status='pending' AND r.sim_job_id IS NULL AND r.current_result_attempt_id IS NULL
+        AND r.current_result_interpretation_id IS NULL AND r.current_canonical_selection_id IS NULL
+        AND ${retainedFirstWakeDiagnosticSql(sql`a`)}` : sql`quality.state=${target.expectedClassification}`}
       AND btrim(a.engine_job_id)<>'' AND btrim(a.engine_case_slug)<>''
       AND ${exactValidSolverManifestSql(sql`r.id`, sql`a.id`)}
       AND NOT EXISTS (SELECT FROM result_interpretations selected
@@ -224,7 +235,7 @@ async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget,
         WHERE quarantine.engine_job_id=a.engine_job_id AND quarantine.engine_case_slug=a.engine_case_slug)
       AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines quarantine
         WHERE quarantine.engine_job_id=a.engine_job_id AND quarantine.engine_case_slug=a.engine_case_slug)
-    FOR UPDATE OF r FOR SHARE OF a,quality,revision,foil,archive,blob,bundle,manifest
+    FOR UPDATE OF r FOR SHARE OF a,${unclassifiedFirstWake ? sql`` : sql`quality,`}revision,foil,archive,blob,bundle,manifest
   `) as unknown as Array<Omit<RecoveryContext, "manifest" | "remote" | "members" | "points"> & {
     snapshot: Partial<SimulationSetupSnapshot>;
     points: Array<{ x: number; y: number }>;
@@ -469,7 +480,7 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
       await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
       await assertLease(tx);
       await opts.beforeWrite?.(tx);
-      const value = await operation(tx, await loadContext(tx, opts.target, opts.repairFence));
+      const value = await operation(tx, await loadContext(tx, opts.target, opts.repairFence, opts.unclassifiedFirstWake));
       await assertLease(tx);
       return value;
     });
