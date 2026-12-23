@@ -961,31 +961,32 @@ async function stageCancelledMirror(tx: DB, envelope: Envelope) {
     })}::jsonb`);
 }
 
-// V1 can retain a recovery diagnosis. Neither a pending state nor a plan
-// admits an unsteady FAST assignment. Compact cannot create that plan at all.
+// Under the steady FAST policy both original and compact rho tails retain
+// their failure diagnosis without issuing a new transient recovery plan.
 async function verifyStoppedTail(db: DB, envelope: Envelope) {
   const {fastPassAllowsUnitSql,fastPassFrontierSql} = await import("../src/progressive-fast-pass-admission");
-  const {progressiveFastBindingSql} = await import("../src/progressive-execution-policy");
+  const {progressiveFastBindingSql,progressiveFastPassPolicySql} = await import("../src/progressive-execution-policy");
   const {scope} = envelope;
-  const compact = envelope.request.solver?.fast_finite_d_version === 1 || envelope.request.solver?.fast_rho_tail_version === 2;
   // The actual ordinary selector must also refuse this work when asked
   // specifically for physical-time recovery.
   expect(await claim(db,envelope,true,false)).toEqual([]);
   const [closed] = await db.execute(sql`
     WITH ${fastPassFrontierSql(scope.epochId)}
-    SELECT unit.attempts, unit.state, unit.lease_token,
+    SELECT unit.attempts, unit.state, unit.error, unit.lease_token,
+      (work.stage=2 AND ${progressiveFastPassPolicySql()}) AS steady_fast,
       EXISTS (SELECT FROM progressive_cfd_recovery_plans r
         JOIN progressive_cfd_recovery_claims claim ON claim.recovery_plan_id=r.id WHERE r.unit_id=unit.id) AS claimed,
       ${fastPassAllowsUnitSql()} AS nominated, ${progressiveFastBindingSql(sql`false`)} AS permits_transient,
-      (SELECT r.recipe#>>'{selection,solver}' FROM progressive_cfd_recovery_plans r
-        WHERE r.unit_id=unit.id AND r.parent_attempt_token=attempt.token) AS recovery,
+      (SELECT count(*)::int FROM progressive_cfd_recovery_plans r
+        WHERE r.unit_id=unit.id AND r.parent_attempt_token=attempt.token) AS plans,
       (SELECT count(*)::int FROM progressive_cfd_attempts a WHERE a.unit_id=unit.id) AS issued
     FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id=attempt.unit_id
     JOIN progressive_work work ON work.id=unit.work_id JOIN progressive_generations generation ON generation.id=work.generation_id
     WHERE attempt.token=${scope.units[0].token}::uuid AND attempt.sim_job_id=${scope.executionId}::uuid`);
-  expect(closed).toMatchObject({attempts:1,issued:1,lease_token:null,claimed:false,nominated:false,permits_transient:false});
-  if (compact) expect(closed).toMatchObject({state:"gap",recovery:null});
-  else expect(closed.recovery).toBe("rhoPimpleFoam");
+  expect(closed).toMatchObject({
+    steady_fast:true, state:"gap", error:"stored RANS diagnosis; steady FAST excludes URANS recovery",
+    attempts:1, issued:1, lease_token:null, plans:0, claimed:false, nominated:false, permits_transient:false,
+  });
 }
 
 async function pilotWorkerObservation(db: DB, solverId: string, token: string,
