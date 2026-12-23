@@ -22151,13 +22151,20 @@ describe("subsonic through precise priority", () => {
             for(let i=0;i<4;i++)if(!await refreshFastPassTargets(observe(connection,held),fixture.epochId))break;
             expect(await readyOn(connection)).toEqual([{aoa_deg:-5,credited:2}]);
             expect(held).toHaveLength(1);
+            // Explain under the same bounded join search used by readGrids,
+            // then restore the caller's settings just as production does.
+            const [settings]=await connection.execute(sql`SELECT current_setting('join_collapse_limit') AS joins,
+              current_setting('from_collapse_limit') AS sources`);
+            await connection.execute(sql`SELECT set_config('join_collapse_limit','1',true),set_config('from_collapse_limit','1',true)`);
             const [explained]=await connection.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${held[0]}`);
+            await connection.execute(sql`SELECT set_config('join_collapse_limit',${settings.joins},true),
+              set_config('from_collapse_limit',${settings.sources},true)`);
             const [plan]=explained["QUERY PLAN"] as Array<Record<string,any>>;
             const scans:Array<Record<string,unknown>>=[];
             const visit=(node:Record<string,any>)=>{
               if(["progressive_cfd_units","progressive_cfd_attempts"].includes(node["Relation Name"])) {
                 expect(node["Node Type"]).not.toBe("Seq Scan");
-                expect(node["Actual Rows"]*node["Actual Loops"]).toBeLessThanOrEqual(4);
+                expect(node["Actual Rows"]*node["Actual Loops"]).toBe(1);
                 scans.push({relation:node["Relation Name"],type:node["Node Type"],index:node["Index Name"],
                   rows:node["Actual Rows"],loops:node["Actual Loops"]});
               }
@@ -22168,7 +22175,8 @@ describe("subsonic through precise priority", () => {
               planningMs:plan["Planning Time"],executionMs:plan["Execution Time"],scans}));
             // A queued fresh fallback has filled the quota. Even a forced
             // metadata recheck must not repeat the held proof.
-            await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true WHERE work_id=${probe.workId}::uuid`);
+            await connection.execute(sql`UPDATE progressive_fast_pass_targets SET dirty=true,ready_ids='{}'
+              WHERE work_id=${probe.workId}::uuid`);
             held.length=0;
             for(let i=0;i<4;i++)if(!await refreshFastPassTargets(observe(connection,held),fixture.epochId))break;
             expect(held).toHaveLength(0);
