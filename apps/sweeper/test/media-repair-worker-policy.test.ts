@@ -123,8 +123,10 @@ describe("durable media repair worker policy", () => {
       expect(ticks).toEqual([0]);
       expect(maintenance).toHaveBeenCalledTimes(1);
       expect(render).toHaveBeenCalledTimes(2);
-      expect(render).toHaveBeenNthCalledWith(1, connection, engine, { preferNewestLive: true, preferUnavailable: false });
-      expect(render).toHaveBeenNthCalledWith(2, connection, engine, { preferNewestLive: false, preferUnavailable: true });
+      expect(render).toHaveBeenNthCalledWith(1, connection, engine, { preferNewestLive: true, preferUnavailable: false,
+        retainedFailedFastSql:expect.objectContaining({end:close}) });
+      expect(render).toHaveBeenNthCalledWith(2, connection, engine, { preferNewestLive: false, preferUnavailable: true,
+        retainedFailedFastSql:expect.objectContaining({end:close}) });
       await vi.advanceTimersByTimeAsync(1);
       freshOutput = true;
       await vi.advanceTimersByTimeAsync(14_998);

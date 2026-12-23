@@ -8,6 +8,7 @@ import {
   completeResultMediaRepairFinalization,
   completeSatisfiedResultMediaRepair,
   type DB,
+  type Sql,
   type ResultMediaRepairDiscoveryCursor,
   type RecentlyIngestedResultMediaRepairCursor,
   discoverMissingResultMediaRepairs,
@@ -35,6 +36,7 @@ import {
 } from "@aerodb/db";
 import type { EngineClient, RenderedDefaultMedia } from "@aerodb/engine-client";
 import { eq, sql } from "drizzle-orm";
+import { isRetainedFailedFastMedia, repairRetainedFailedFastMedia } from "./retained-failed-fast-media";
 
 import {
   publishRepairedResultAttempt,
@@ -74,6 +76,8 @@ export interface ResultMediaRepairTickOptions {
    * deliberately leaves it untouched, while still renewing its own durable
    * repair lease around each expensive engine operation. */
   heartbeat?: () => Promise<void>;
+  /** Only the existing background media worker supplies its pool. */
+  retainedFailedFastSql?: Sql;
 }
 
 // Position is local to this database client, never render ownership. The
@@ -495,6 +499,12 @@ async function repairClaimedResultMedia(
         throw new Error("result media repair lease lost to another renderer");
       }
     };
+    if (isRetainedFailedFastMedia(claim)) {
+      if (!opts.retainedFailedFastSql) throw new Error("Retained failed FAST media requires the existing background media worker");
+      const repairedMedia = await repairRetainedFailedFastMedia({ db,engine,claim,
+        sql:opts.retainedFailedFastSql,heartbeat });
+      return {discovered:0,finalized:1,claimed:true,repairedMedia,retrying:0,blocked:0,dirtyLanes:[]};
+    }
     const repaired = await repairDefaultMediaForStoredResult({
       db,
       engine,

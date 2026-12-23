@@ -46,6 +46,7 @@ export async function withRepairedPreciseMediaFixture(
     recoveryReason?: "needs_urans" | "hard_solver";
     completionRetry?: boolean;
     steady?: boolean;
+    steadyMomentumScheme?: "linearUpwind";
     prepareSteadyArchive?: (
       connection: DB,
       delivery: ProgressiveRemoteEvidenceDelivery & { resultAttemptId: string; sourceInstanceId: string },
@@ -267,7 +268,8 @@ export async function withRepairedPreciseMediaFixture(
             execution_id: jobId, airfoil: { name: "historical actual FULL URANS", points: target.geometry as [number, number][] },
             chord_lengths: [chord], speeds: [speed], aoa: { angles: owned.map(raw => Number(raw.aoa_deg)) },
             solver: options.steady
-              ? { warm_start: true, flow_solver_family: "simpleFoam", force_transient: false }
+              ? { warm_start: true, flow_solver_family: "simpleFoam", force_transient: false,
+                ...(options.steadyMomentumScheme ? {momentum_scheme:options.steadyMomentumScheme} : {}) }
               : { warm_start: true, flow_solver_family: "pimpleFoam", force_transient: true, urans_fidelity: "full" },
             resources: { case_concurrency: 1, case_solver_budget_seconds: 32400 },
             expected_engine: OPENCFD_2606_ENGINE, expected_execution_pool: "media-recovery-fixture",

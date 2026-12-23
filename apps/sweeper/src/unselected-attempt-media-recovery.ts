@@ -118,6 +118,11 @@ export interface UnselectedAttemptMediaRecoveryOptions {
    * local manifest has gone. This is untrusted input: DB hash/size, complete
    * member associations and a fresh full GCS restore must all authenticate it. */
   manifestBytes?: Buffer;
+  /** Internal existing-worker claim only; ordinary operator calls still refuse
+   * every queue row. The separate failed-FAST handler supplies its source guard. */
+  repairFence?: { id: string; claimToken: string; evidenceSignature: string };
+  beforeWrite?: (tx: DB) => Promise<void>;
+  heartbeat?: () => Promise<void>;
 }
 
 function refused(message: string): never {
@@ -135,13 +140,17 @@ function validateOptions(opts: UnselectedAttemptMediaRecoveryOptions): void {
     refused("require one exact diagnosed result/attempt and, for apply, its dry-run signature");
   const capacity = (opts.sql as unknown as { options?: { max?: number } }).options?.max;
   if (!Number.isInteger(capacity) || capacity! < 2) refused("operator pool needs at least two connections");
+  if (opts.repairFence && (!UUID.test(opts.repairFence.id) || !UUID.test(opts.repairFence.claimToken) ||
+      !/^retained-failed-fast-media:v1:[a-f0-9]{64}$/.test(opts.repairFence.evidenceSignature) ||
+      typeof opts.beforeWrite!=="function")) refused("invalid internal failed FAST media claim");
 }
 
 /** No network/filesystem I/O here. Every invocation and final write takes the
  * ordinary result-evidence lock and locks the exact original rows. Hashes pin
  * the whole projection, verdict, setup, geometry, archive and public scales;
  * none of those rows is ever changed by this module. */
-async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget): Promise<RecoveryContext> {
+async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget,
+  fence?: UnselectedAttemptMediaRecoveryOptions["repairFence"]): Promise<RecoveryContext> {
   await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
   await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
   await acquireResultEvidenceLock(tx, target.resultId);
@@ -206,7 +215,11 @@ async function loadContext(tx: DB, target: UnselectedAttemptMediaTarget): Promis
         WHERE selected.id=r.current_result_interpretation_id AND selected.result_attempt_id=a.id)
       AND NOT EXISTS (SELECT FROM result_canonical_selections selected
         WHERE selected.id=r.current_canonical_selection_id AND selected.result_attempt_id=a.id)
-      AND NOT EXISTS (SELECT FROM result_media_repairs repair WHERE repair.result_id=r.id)
+      AND ${fence ? sql`EXISTS (SELECT FROM result_media_repairs repair WHERE repair.id=${fence.id}::uuid
+        AND repair.result_id=r.id AND repair.result_attempt_id=a.id AND repair.state='running'
+        AND repair.claim_token=${fence.claimToken}::uuid AND repair.evidence_signature=${fence.evidenceSignature}
+        AND repair.claim_expires_at>clock_timestamp() AND repair.selected_recovery_receipt_id IS NULL)`
+        : sql`NOT EXISTS (SELECT FROM result_media_repairs repair WHERE repair.result_id=r.id)`}
       AND NOT EXISTS (SELECT FROM solver_evidence_orphan_quarantines quarantine
         WHERE quarantine.engine_job_id=a.engine_job_id AND quarantine.engine_case_slug=a.engine_case_slug)
       AND NOT EXISTS (SELECT FROM solver_evidence_incomplete_quarantines quarantine
@@ -431,7 +444,7 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
   media: MediaRow[];
 }> {
   validateOptions(opts);
-  opts = { ...opts, target: { ...opts.target } };
+  opts = { ...opts, target: { ...opts.target },repairFence:opts.repairFence&&{...opts.repairFence} };
   // A reserved session keeps the operator mutex across slow external I/O,
   // while all row/evidence locks live only in short transactions. Each render
   // also gets its own output directory: a timed-out engine request cannot
@@ -455,11 +468,13 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
       const tx = rawTx as unknown as DB;
       await tx.execute(sql`SET LOCAL statement_timeout='15s'`);
       await assertLease(tx);
-      const value = await operation(tx, await loadContext(tx, opts.target));
+      await opts.beforeWrite?.(tx);
+      const value = await operation(tx, await loadContext(tx, opts.target, opts.repairFence));
       await assertLease(tx);
       return value;
     });
     const context = await locked(async (_tx, context) => context);
+    await opts.heartbeat?.();
     const contextSignature = analysisContentHash(context.identity);
     const bytes = await manifestBytesForContext(opts, context);
     const parsed = parseEvidenceManifest(bytes);
@@ -470,6 +485,7 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
       manifestMemberSetSha256: manifestMemberSetSha256(parsed.memberSet), manifestMemberCount: parsed.memberSet.length,
     };
     const verified = await opts.engine.verifyRemoteEvidenceManifest(verification, { timeoutMs: ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS });
+    await opts.heartbeat?.();
     if (!verified || verified.state !== "verified" || analysisContentHash(verified.remote) !== analysisContentHash(context.remote) ||
         verified.manifestSha256 !== verification.manifestSha256 || verified.manifestByteSize !== verification.manifestByteSize ||
         verified.manifestMemberSetSha256 !== verification.manifestMemberSetSha256 || verified.manifestMemberCount !== verification.manifestMemberCount)
@@ -487,6 +503,7 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
     const extents = await opts.engine.computeFieldExtents(context.engineJobId, {
       ...request, fields: [...ALL_IMAGE_FIELDS], max_frames: MAX_EXTENT_FRAMES,
     }, { timeoutMs: ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS });
+    await opts.heartbeat?.();
     if (!extents?.fields || typeof extents.fields !== "object" || Array.isArray(extents.fields)) refused("field extents are unavailable");
     assertWindow(extents, window);
     if (Object.keys(extents.fields).some(field => !(ALL_IMAGE_FIELDS as readonly string[]).includes(field))) refused("engine returned an unknown field");
@@ -539,6 +556,7 @@ export async function recoverUnselectedAttemptMedia(opts: UnselectedAttemptMedia
       fields: fields.map(item => item.field), scales: Object.fromEntries(fields.map(item => [item.field, { vmin: item.vmin, vmax: item.vmax }])),
       unsteady: context.unsteady, scale_version: RENDER_VERSION, render_profile_key: renderProfileKey,
     }, { timeoutMs: ENGINE_EVIDENCE_VERIFY_TIMEOUT_MS });
+    await opts.heartbeat?.();
     if (!rendered || rendered.scale_version !== RENDER_VERSION || rendered.render_profile_key !== renderProfileKey ||
         !Array.isArray(rendered.images) || !Array.isArray(rendered.mean_images) || !Array.isArray(rendered.videos))
       refused("renderer changed the requested profile/version or returned malformed media");

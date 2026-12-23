@@ -1,4 +1,9 @@
 import { makeContext } from "./config";
+import { installProgressiveRetentionReader } from "@aerodb/db/progressive-remote-retention";
+import { installProgressiveReportArchiveReader } from "@aerodb/db/progressive-report-reader";
+import { ProgressiveReportArchiveStore } from "./progressive-report-archive-store";
+import { sweeperAttemptArchiveReader } from "./attempt-evidence-consumer-reader";
+import { discoverRetainedFailedFastMedia } from "./retained-failed-fast-media";
 import {
   discoverRecentlyIngestedResultMediaRepairs,
   prepareResultMediaRepairPass,
@@ -14,6 +19,9 @@ import {
 } from "./media-repair-worker-policy";
 
 const { db, sql, engine } = makeContext();
+installProgressiveRetentionReader(sweeperAttemptArchiveReader());
+if (process.env.AIRFOILFOAM_DEPLOYMENT_ROLE==="hub" && process.env.AIRFOILFOAM_EVIDENCE_BUCKET)
+  installProgressiveReportArchiveReader(new ProgressiveReportArchiveStore(process.env.AIRFOILFOAM_EVIDENCE_BUCKET));
 const ac = new AbortController();
 for (const sig of ["SIGTERM", "SIGINT"] as const)
   process.on(sig, () => ac.abort());
@@ -58,14 +66,17 @@ try {
       const outcome = await prepareResultMediaRepairPass(db, {
         discoveryLimit: 1_000,
       });
+      let retainedFailed=0;
+      try { retainedFailed=await discoverRetainedFailedFastMedia(db); }
+      catch { console.error("[media-repair] retained failed FAST discovery deferred"); }
       if (
         outcome.discovered ||
         outcome.finalized ||
         outcome.retrying ||
-        outcome.blocked
+        outcome.blocked || retainedFailed
       ) {
         console.log(
-          `[media-repair] maintenance: discovered ${outcome.discovered}, ` +
+          `[media-repair] maintenance: discovered ${outcome.discovered}, retained failed FAST ${retainedFailed}, ` +
             `finalized ${outcome.finalized}, ` +
             `retrying ${outcome.retrying}, blocked ${outcome.blocked}`,
         );
@@ -80,6 +91,7 @@ try {
       let claimed = false;
       try {
         const outcome = await repairNextResultMediaClaim(db, engine, {
+          retainedFailedFastSql: sql,
           preferNewestLive: index === 0,
           preferUnavailable: index > 0,
         });
