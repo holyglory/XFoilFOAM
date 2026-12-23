@@ -435,7 +435,7 @@ async function identifyUpperMisses(db: DB, grids: Grid[], page: Target[]) {
         AND verdict.aoa_deg = raw.aoa_deg AND verdict.superseded_by_result_id IS NULL
       WHERE unit.id = ANY(${sql.param(chunk)}::uuid[]) AND unit.state = 'gap'
         AND unit.lease_token IS NULL AND unit.lease_until IS NULL AND unit.lease_owner IS NULL
-        AND raw.source = 'solved' AND raw.status IN ('done','failed') AND NOT raw.unsteady
+        AND raw.status IN ('done','failed') AND NOT raw.unsteady
         AND job.status IN ('done','failed','cancelled') AND job."ingestedAt" IS NOT NULL
         AND (job.engine_state IS NULL OR job.engine_state IN ('completed','failed','cancelled'))
         AND (job.ingest_lease_token IS NULL OR job.ingest_lease_expires_at IS NOT NULL)
@@ -572,15 +572,15 @@ function planTarget(pass: Target, grid: Grid, additions: Addition[]) {
   if (pass.required !== requested.size || grid.positions.some(p => !requested.has(p.angle)))
     throw new Error("FAST pass projection differs from the sealed requested grid");
   const { projection, occupied, pending, canAdd } = reserveTarget(pass, grid);
-  const quota = pass.quota;
-  if (!canAdd || quota === null) return projection;
+  const quota = pass.quota, templateId = grid.template_id;
+  if (!canAdd || quota === null || templateId === null) return projection;
   const ready = projection.ready_ids;
   const unavailable = new Set(grid.positions.map(p => p.angle));
   let ordinal = Math.max(grid.last_decision ?? -1, grid.positions.at(-1)?.ordinal ?? -1);
   while (occupied.length < quota) {
     const angle = nextFastPassAngle(grid.angles, occupied, unavailable, grid.upperMiss);
     if (angle === null) break;
-    additions.push({ work_id: grid.work_id, template_id: grid.template_id, angle, ordinal: ++ordinal });
+    additions.push({ work_id: grid.work_id, template_id: templateId, angle, ordinal: ++ordinal });
     occupied.push(angle);
   }
   // Existing legitimate steady retries may fill a remaining vacancy. Never
