@@ -16,6 +16,7 @@ import { localStepRecipeSql } from "./campaign-local-step-policy";
 import { FAST_FINITE_D_RECIPE, gasSelectorRecipeVersion, rhoTailRecipeVersion, rhoTailBindingSql, rhoTailRecipeSql } from "./progressive-fast-rho-tail";
 import { paidWakeSpentSql } from "./progressive-fast-wake-history";
 import { fastWakeBindingSql, fastWakeRecipeSql } from "./progressive-fast-wake";
+import { firstWakeBindingSql } from "./progressive-first-wake";
 import { progressiveCfdEffectiveBudgetSql } from "./progressive-cfd-budget-extension";
 import {
   normalizeProgressiveMaterialDomainRecoveryRecipe,
@@ -105,7 +106,8 @@ export async function lockProgressiveCfdExecution(
       CASE WHEN selector.attempt_token IS NOT NULL THEN ${rhoTailRecipeSql(sql`unit.recipe`,selectorKind)} END,
       CASE WHEN tail.attempt_token IS NOT NULL OR cohort.attempt_token IS NOT NULL OR rollout.attempt_token IS NOT NULL
         THEN ${rhoTailRecipeSql(sql`unit.recipe`,tailKind)} END,
-      CASE WHEN wake.attempt_token IS NOT NULL THEN ${fastWakeRecipeSql(sql`unit.recipe`)} END, unit.recipe) AS recipe,
+      CASE WHEN wake.attempt_token IS NOT NULL OR first_wake.attempt_token IS NOT NULL
+        THEN ${fastWakeRecipeSql(sql`unit.recipe`)} END, unit.recipe) AS recipe,
       local_policy.id AS local_step_policy_id, recovery.id AS recovery_plan_id,
       recovery.parent_job_id AS recovery_parent_job_id, target.physical, scope.revision_id, attempt.sim_job_id, attempt.execution_recipe_id,
       CASE WHEN extension.unit_id IS NOT NULL
@@ -129,6 +131,7 @@ export async function lockProgressiveCfdExecution(
     LEFT JOIN progressive_fast_rho_cohort_members cohort ON cohort.attempt_token=attempt.token
     LEFT JOIN progressive_fast_rho_rollout_members rollout ON rollout.attempt_token=attempt.token
     LEFT JOIN progressive_fast_wake_claims wake ON wake.attempt_token=attempt.token
+    LEFT JOIN progressive_first_wake_claims first_wake ON first_wake.attempt_token=attempt.token
     LEFT JOIN progressive_cfd_recovery_claims recovery_claim ON recovery_claim.attempt_token = attempt.token
     LEFT JOIN progressive_cfd_recovery_plans recovery ON recovery.id = recovery_claim.recovery_plan_id AND recovery.unit_id = unit.id
     LEFT JOIN progressive_cfd_budget_extensions extension
@@ -168,6 +171,11 @@ export async function lockProgressiveCfdExecution(
         AND local_claim.attempt_token IS NULL
         AND (${!!lease.fastPilot} OR NOT ${paidWakeSpentSql(sql`unit.id`)})
         AND ${fastWakeBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`)}))
+      AND (first_wake.attempt_token IS NULL OR (wake.attempt_token IS NULL AND recovery_claim.attempt_token IS NULL
+        AND extension.unit_id IS NULL AND local_claim.attempt_token IS NULL AND selector.attempt_token IS NULL
+        AND tail.attempt_token IS NULL AND cohort.attempt_token IS NULL AND rollout.attempt_token IS NULL
+        AND first_wake.window_id=${lease.fastPilot?.windowId ?? null}::uuid
+        AND ${firstWakeBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`)}))
       AND work.state = 'pending' AND work.target_id = ${lease.targetId} AND scope.revision_id = ${lease.revisionId}
     FOR UPDATE OF generation, work, unit, attempt
   `);

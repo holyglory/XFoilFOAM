@@ -12789,6 +12789,49 @@ describe("bounded progressive numerical recovery", () => {
     "progressive remote dispatch pins one exact request for a reviewed new FAST %s under subsonic through precise priority",
     withRhoPilotFixture,240_000);
 
+  it("independent first-attempt compact wake preserves closed admission, exact capacity and archived CFD credit", async () => {
+    const {verifyFirstWakePilot}=await import("./progressive-first-wake-fixture");
+    const [profile]=await db.select({implementation:solverProfiles.solverImplementationId})
+      .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
+    let [air]=await db.select({id:mediums.id}).from(mediums).where(eq(mediums.slug,"air"));
+    if (!air) {
+      // This suite creates its own migrated database, without the outer
+      // Coordinator seed. Use the actual standard-air seed and table points.
+      const standard=JSON.parse(readFileSync(new URL("../seed/mediums.json",import.meta.url),"utf8"))
+        .mediums.find((m:{slug:string})=>m.slug==="air");
+      [air]=await db.insert(mediums).values({slug:"air",name:"Air",phase:"gas",density:standard.density,
+        refTemperatureK:standard.refTemperatureK,refPressurePa:standard.refPressurePa,viscosityModel:"table",
+        dynamicViscosity:standard.dynamicViscosity,kinematicViscosity:standard.kinematicViscosity,
+        speedOfSound:standard.speedOfSound,isSeeded:true}).returning({id:mediums.id});
+      const {mediumViscosityTablePoints}=await import("../src/schema");
+      await db.insert(mediumViscosityTablePoints).values(standard.viscosityTable.map(
+        (p:{temperatureK:number;dynamicViscosity:number;sortOrder:number})=>({...p,mediumId:air.id})));
+    }
+    const finite=points.map((point,index)=>({...point,y:index===0 ? 0.005 : index===points.length-1 ? -0.005 : point.y}));
+    try {
+      await db.update(airfoils).set({points:finite}).where(eq(airfoils.id,originalId));
+      await db.update(solverProfiles).set({solverImplementationId:OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      const id=await campaign("active",[30],[0,8],{mediumId:air.id,chordsM:[0.5,1,2]});
+      await reconcileProgressiveGenerationRequest(db);
+      for (let i=0;i<3;i++) {
+        const baseline=(await claim([1]))!;
+        await storeNeuralFoilPrediction(db,baseline,{...predictionFixture(baseline),
+          compressibility_diagnostics:{critical_mach:baseline.angles.map(()=>0.8)}});
+      }
+      await initializeProgressiveCfdWork(db,id);
+      const historical=await campaign("active",[30],[0,8],{mediumId:air.id,chordsM:[0.5,1,2]});
+      await reconcileProgressiveGenerationRequest(db);
+      await db.execute(sql`UPDATE sim_campaigns SET status='paused' WHERE id=${historical}::uuid`);
+      await db.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE campaign_id=${historical}::uuid`);
+      await verifyFirstWakePilot(db,id,retainStorageRecoveryArchive,historical);
+    } finally {
+      await db.update(solverProfiles).set({solverImplementationId:profile.implementation})
+        .where(eq(solverProfiles.id,numerics.solverProfileId));
+      await db.update(airfoils).set({points}).where(eq(airfoils.id,originalId));
+    }
+  },420_000);
+
   it("terminal evidence inventory preserves exact ownership across 7 tail and 3 wake pilots, 8 sharp V2 and 96 finite V4 nominations",
     () => withRhoPilotFixture("mixed predecessor rho cohort"),240_000);
 

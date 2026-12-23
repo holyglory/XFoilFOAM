@@ -5,6 +5,7 @@ import { validateProgressiveExecutionScope } from "../../engine-client/src/progr
 import type { PolarRequest } from "../../engine-client/src/types";
 import { FAST_WAKE_MESHER_V1 as FAST_WAKE_MESHER, isFastWakeRequestV1 } from "../../engine-client/src/fast-wake";
 import { FastWakeAuthorityError } from "./progressive-fast-wake-identity";
+import { firstWakeBindingSql } from "./progressive-first-wake";
 
 export { FAST_WAKE_MESHER, FastWakeAuthorityError };
 export const FAST_WAKE_REVIEW_LIMIT = 8;
@@ -60,7 +61,7 @@ export function fastWakeCandidateSql(solverId: string) {
 export function fastWakeBindingSql(
   token: SQL, unit: SQLWrapper, work: SQLWrapper, generation: SQLWrapper, recipeId?: SQL, solverId?: SQL,
 ) {
-  return sql`EXISTS (SELECT FROM progressive_fast_wake_claims spent
+  return sql`(${firstWakeBindingSql(token,unit,work,generation,recipeId,solverId)} OR EXISTS (SELECT FROM progressive_fast_wake_claims spent
     JOIN progressive_fast_wake_grants permit USING(unit_id)
     JOIN progressive_fast_wake_policies policy USING(review_sha256)
     JOIN progressive_cfd_attempts parent ON parent.token=permit.parent_token AND parent.unit_id=permit.unit_id
@@ -75,7 +76,8 @@ export function fastWakeBindingSql(
       AND policy.review#>>'{scope,campaignId}'=${generation}.campaign_id::text
       AND policy.review#>>'{scope,planRevisionId}'=${generation}.plan_revision_id::text
       ${recipeId ? sql`AND permit.recipe_id=${recipeId}` : sql``}
-      ${solverId ? sql`AND policy.solver_id=${solverId}` : sql``})`;
+      ${solverId ? sql`AND policy.solver_id=${solverId}` : sql``}
+      AND NOT EXISTS (SELECT FROM progressive_first_wake_claims first_spent WHERE first_spent.unit_id=${unit}.id)))`;
 }
 
 export async function assertFastWakeExecutionOwner(
@@ -88,6 +90,36 @@ export async function assertFastWakeExecutionOwner(
       request.solver?.urans_quality_recovery!==undefined || request.solver?.rans_failure_policy!=="continue")
     throw new FastWakeAuthorityError("FAST wake execution requires a single steady registered attempt");
   const owner = scope.units[0];
+  const [first] = await db.execute(sql`
+    SELECT unit.id FROM progressive_cfd_units unit
+    JOIN progressive_work work ON work.id=unit.work_id
+    JOIN progressive_generations generation ON generation.id=work.generation_id
+    JOIN progressive_cfd_attempts attempt ON attempt.unit_id=unit.id AND attempt.token=${owner.token}::uuid
+    JOIN progressive_cfd_execution_recipes executed ON executed.id=attempt.execution_recipe_id
+    JOIN progressive_generation_targets sealed ON sealed.generation_id=generation.id AND sealed.target_id=work.target_id
+    JOIN polar_analysis_targets target ON target.id=work.target_id
+    JOIN simulation_preset_revisions revision ON revision.id=executed.execution_revision_id
+    WHERE unit.id=${owner.unitId}::uuid AND unit.aoa_deg=${owner.alpha} AND unit.aoa_deg=0
+      AND (attempt.sim_job_id IS NULL OR attempt.sim_job_id=${scope.executionId}::uuid)
+      AND generation.id=${scope.generationId}::uuid AND generation.epoch_id=${scope.epochId}::uuid
+      AND work.target_id=${scope.targetId} AND executed.id=${scope.recipeId}
+      AND executed.source_revision_id=sealed.revision_id
+      AND target.physical->'geometry'=${JSON.stringify(request.airfoil?.points)}::jsonb
+      AND ${JSON.stringify(request.chord_lengths)}::jsonb=jsonb_build_array(target.physical#>'{reference,referenceLengthM}')
+      AND ${JSON.stringify(request.speeds)}::jsonb='[30]'::jsonb
+      AND ${JSON.stringify(request.aoa?.angles)}::jsonb='[0]'::jsonb
+      AND ${JSON.stringify(request.mesh)}::jsonb='{"mesher":"blockmesh-cgrid-fast-wake-v1","n_surface":84,"n_radial":52,
+        "n_wake":40,"target_y_plus":40,"farfield_radius_chords":15,"wake_length_chords":12,"span_chords":0.1}'::jsonb
+      AND ${JSON.stringify(request.fluid)}::jsonb=jsonb_build_object('density',target.physical#>'{flow,density}',
+        'kinematic_viscosity',target.physical#>'{flow,kinematicViscosity}')
+      AND ${JSON.stringify(request.roughness)}::jsonb='{"sand_grain_height":0,"roughness_constant":0.5}'::jsonb
+      AND ${JSON.stringify(request.solver)}::jsonb @> '{"flow_solver_family":"simpleFoam","n_iterations":1500,
+        "force_transient":false,"transient_fallback":false,"rans_failure_policy":"continue",
+        "momentum_scheme":"linearUpwind","convergence_tolerance":0.0001,"turbulence":{"model":"kOmegaSST"}}'::jsonb
+      AND ${owner.activeBudgetSeconds}=900 AND ${request.resources?.case_solver_budget_seconds ?? null}=900
+      AND ${firstWakeBindingSql(sql`attempt.token`,sql`unit`,sql`work`,sql`generation`,sql`executed.id`,sql`${input.remoteSolverId}::uuid`)}
+  `);
+  if (first) return;
   const [owned] = await db.execute(sql`
     SELECT unit.id FROM progressive_cfd_units unit
     JOIN progressive_work work ON work.id=unit.work_id

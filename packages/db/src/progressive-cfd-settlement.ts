@@ -945,8 +945,9 @@ export async function settleProgressiveCfdExecution(
         CASE WHEN rollout.attempt_token IS NOT NULL THEN ${rolloutValid} ELSE ${cohortValid} END AS cohort_valid,
         ${paidWakeSpentSql(sql`unit.id`, sql`attempt.token`)} AS paid_wake,
         ${wakeValid} AS bound_wake,
-        EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
-          AND permit.attempt_token=attempt.token) AS wake_claim,
+        (EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
+          AND permit.attempt_token=attempt.token) OR EXISTS (SELECT FROM progressive_first_wake_claims permit
+          WHERE permit.unit_id=unit.id AND permit.attempt_token=attempt.token)) AS wake_claim,
         unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
         ${progressiveCfdEffectiveBudgetSql(sql`unit`)} AS effective_budget_seconds, work.id AS work_id,
         (SELECT extension.state FROM progressive_cfd_budget_extensions extension

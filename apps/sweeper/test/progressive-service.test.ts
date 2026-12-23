@@ -4,6 +4,9 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import type { SQL } from "drizzle-orm";
 import { fastWakePolicyFailure, runFastWakePolicyCli } from "../src/fast-wake-policy-cli";
 import { FastWakeAuthorityError, FastWakeWorkerIdentityError } from "@aerodb/db/progressive-fast-wake-identity";
+import { parseFirstWakeOperator } from "../src/first-wake-operator-cli";
+import { parseFirstWakeObserver } from "../src/first-wake-observer-cli";
+import { validateFirstWakeScope } from "@aerodb/db/progressive-first-wake-policy";
 
 const mocks = vi.hoisted(() => ({
   client: vi.fn(),
@@ -120,6 +123,36 @@ afterEach(() => {
 });
 
 describe("reviewed FAST wake operator alongside paused campaign maintenance", () => {
+  it("keeps independent first-attempt operator actions and the passive observer disjoint", () => {
+    const digest="a".repeat(64),windowDigest="b".repeat(64),solver="31000000-0000-4000-8000-000000000001";
+    expect(parseFirstWakeOperator(["preview","--scope-file","scope.json"])).toMatchObject({action:"preview",file:"scope.json"});
+    expect(parseFirstWakeOperator(["open","--scope-file","scope.json","--review-sha256",digest,
+      "--window-sha256",windowDigest])).toMatchObject({action:"open",digest,windowDigest});
+    expect(parseFirstWakeObserver(["--solver-id",solver,"--review-sha256",digest])).toEqual({solverId:solver,digest});
+    for (const bad of [
+      ["open","--scope-file","scope.json","--review-sha256",digest],
+      ["activate","--scope-file","scope.json"],
+      ["preview","--scope-file","a","--scope-file","b"],
+      ["preview","--scope-file","scope.json","--capacity","48"],
+      ["preview","--scope-file","scope.json","--review-sha256",digest],
+    ]) expect(()=>parseFirstWakeOperator(bad)).toThrow();
+    for (const bad of [["activate","--solver-id",solver,"--review-sha256",digest],
+      ["--solver-id",solver,"--review-sha256",digest,"--window-id",solver],
+      ["--solver-id",solver,"--solver-id",solver,"--review-sha256",digest]])
+      expect(()=>parseFirstWakeObserver(bad)).toThrow();
+  });
+
+  it("requires explicit first-attempt capacity and refuses duplicate, oversized or unknown scope authority", () => {
+    const uuid=(n:number)=>`31000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
+    const scope={campaignId:uuid(1),epochId:uuid(2),generationId:uuid(3),planRevisionId:uuid(4),solverId:uuid(5),
+      scopeSignature:"c".repeat(64),expiresAt:"2026-12-24T00:00:00.000Z",unitIds:[uuid(6),uuid(7)],capacity:2};
+    expect(validateFirstWakeScope(scope)).toEqual(scope);
+    const {capacity:_omitted,...missing}=scope;
+    for (const bad of [missing,{...scope,capacity:0},{...scope,capacity:3},{...scope,capacity:1.5},
+      {...scope,unitIds:[uuid(6),uuid(6)]},{...scope,unitIds:Array.from({length:49},(_,i)=>uuid(i+10))},
+      {...scope,history:"two-paid-hard-v2"},{...scope,allowBuildTransition:true}])
+      expect(()=>validateFirstWakeScope(bad as typeof scope)).toThrow();
+  });
   const id = (n: number) => `31000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
   const expiresAt = "2026-12-21T02:00:00.000Z";
   const scope = {

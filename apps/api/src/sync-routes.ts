@@ -7818,7 +7818,7 @@ export async function registerSyncRoutes(app: FastifyInstance): Promise<void> {
       : undefined;
     const sameRegistration = solver.credentialVersion === authenticated.credentialVersion &&
       solver.instanceId === authenticated.instanceId && solver.authTokenHash === authenticated.authTokenHash && !solver.revokedAt;
-    const dedicated = active && (active.plan.version === 3 || active.plan.version === 4 || active.plan.version === 5 || active.plan.version === 6)
+    const dedicated = active && (active.plan.version === 3 || active.plan.version === 4 || active.plan.version === 5 || active.plan.version === 6 || active.plan.version === 7)
       ? {id:active.id,plan:active.plan} : null;
     const probes = sameRegistration && dedicated
       ? await fastPilotDrainProbes(db, dedicated.plan, solver, body.metadata).catch(() => null)
