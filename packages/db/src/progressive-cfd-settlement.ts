@@ -9,7 +9,7 @@ import { fastFiniteDArchivedHoldSql, fastGasSelectorArchivedHoldSql, fastRhoTail
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { requestedOrderEligibleSql, requestedOrderModelSql } from "./steady-scheme";
-import { effectiveProgressiveStageSql } from "./progressive-execution-policy";
+import { effectiveProgressiveStageSql, progressiveFastPassPolicySql } from "./progressive-execution-policy";
 import {
   classifyPolarEvidence,
   hasAmbiguousRansForceGeneration,
@@ -51,6 +51,7 @@ import {
 } from "./progressive-cfd-budget-extension";
 
 export type RepairedResultPublication = "published" | "rejected" | "waiting";
+const STEADY_FAST_DIAGNOSIS = "stored RANS diagnosis; steady FAST excludes URANS recovery";
 
 export interface RepairedProgressiveCfdEvidence {
   repairId: string;
@@ -948,7 +949,7 @@ export async function settleProgressiveCfdExecution(
         (EXISTS (SELECT FROM progressive_fast_wake_claims permit WHERE permit.unit_id=unit.id
           AND permit.attempt_token=attempt.token) OR EXISTS (SELECT FROM progressive_first_wake_claims permit
           WHERE permit.unit_id=unit.id AND permit.attempt_token=attempt.token)) AS wake_claim,
-        unit.id, unit.state, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
+        unit.id, unit.state, unit.error, unit.lease_token, unit.lease_owner, unit.lease_until, unit.attempts, unit.active_seconds, unit.active_budget_seconds,
         ${progressiveCfdEffectiveBudgetSql(sql`unit`)} AS effective_budget_seconds, work.id AS work_id,
         (SELECT extension.state FROM progressive_cfd_budget_extensions extension
           WHERE extension.unit_id = unit.id LIMIT 1) AS budget_extension_state,
@@ -963,7 +964,9 @@ export async function settleProgressiveCfdExecution(
         (SELECT count(*)::int FROM progressive_cfd_attempts history WHERE history.unit_id = unit.id) AS recorded_attempts,
         work.stage, epoch.current AND generation.status = 'active' AND generation.plan_revision_id = campaign.current_plan_revision_id
           AND campaign.status IN ('active', 'attention', 'paused') AS current_scope,
-        evidence.count, evidence.accepted, evidence.ambiguous, evidence.infrastructure_only, fitted.state AS fit_state,
+        (work.stage = 2 AND ${progressiveFastPassPolicySql()}) AS steady_fast,
+        evidence.count, evidence.accepted, evidence.ambiguous, evidence.infrastructure_only,
+        evidence.rans_diagnosis, fitted.state AS fit_state,
         EXISTS (SELECT 1 FROM progressive_cfd_recovery_plans recovery
           WHERE recovery.unit_id = unit.id AND recovery.parent_attempt_token = attempt.token) AS numerical_recovery,
         EXISTS (SELECT 1 FROM progressive_cfd_recovery_plans recovery
@@ -1001,6 +1004,8 @@ export async function settleProgressiveCfdExecution(
             AND coalesce((SELECT review.verdict FROM result_review_verdicts review WHERE review.result_id = raw.result_id
               AND review."revokedAt" IS NULL ORDER BY review."createdAt" DESC, review.id DESC LIMIT 1), '') NOT IN ('exclude', 'defer')), false) AS accepted,
           coalesce(bool_or(raw.id = ANY(${sql.param(ambiguousAttempts)}::uuid[])), false) AS ambiguous,
+          coalesce(bool_or(raw.regime = 'rans' AND (classification.state = 'needs_urans'
+            OR raw.evidence_payload->>'failure_disposition' IN ('hard_solver','material_domain'))), false) AS rans_diagnosis,
           coalesce(bool_and(coalesce(raw.evidence_payload->>'failure_disposition', '') = 'infrastructure'), false) AS infrastructure_only
         FROM progressive_cfd_evidence receipt JOIN result_attempts raw ON raw.id = receipt.result_attempt_id
         LEFT JOIN result_classifications classification ON classification.result_attempt_id = raw.id
@@ -1062,11 +1067,21 @@ export async function settleProgressiveCfdExecution(
             new Date(String(unit.lease_until)).getTime() <= Date.now()) &&
         ["complete", "failed", "cancelled"].includes(String(unit.outcome));
       const recoverableStoredEvidence = recoveringStoredEvidence;
+      const steadyFastDiagnosis = unit.steady_fast === true &&
+        (unit.numerical_recovery === true || unit.rans_diagnosis === true);
+      // Replaying an old false admission closes scheduling metadata only. The
+      // immutable plan and its diagnostic evidence remain intact. Never steal
+      // a newer attempt or an issued execution, or repeatedly restamp a hold.
+      const recoveringSteadyFastDiagnosis = steadyFastDiagnosis && unit.latest_attempt === true &&
+        unit.current_scope === true && unit.recoverable_stage === true && unit.outcome === "failed" &&
+        ["pending", "gap"].includes(String(unit.state)) &&
+        unit.lease_token == null && unit.lease_owner == null && unit.lease_until == null &&
+        (unit.state !== "gap" || unit.error !== STEADY_FAST_DIAGNOSIS);
       // A stopped original sweep may have been settled before its authenticated
       // diagnostic plan was admitted. Reuse the ordinary retry/budget gates;
       // neither terminal ownership nor a pending state alone grants a retry.
       const recoveringDiagnosticPromotion =
-        unit.diagnostic_recovery === true && unit.latest_attempt === true &&
+        !steadyFastDiagnosis && unit.diagnostic_recovery === true && unit.latest_attempt === true &&
         unit.current_scope === true && unit.recoverable_stage === true &&
         unit.outcome === "failed" && ["gap", "pending"].includes(String(unit.state)) &&
         unit.lease_token == null && unit.lease_owner == null && unit.lease_until == null;
@@ -1092,6 +1107,7 @@ export async function settleProgressiveCfdExecution(
         unit.outcome !== "running" &&
         !recovering &&
         !recoveringDiagnosticPromotion &&
+        !recoveringSteadyFastDiagnosis &&
         !recoverableStoredEvidence
       )
         continue;
@@ -1106,6 +1122,7 @@ export async function settleProgressiveCfdExecution(
       if (
         !recovering &&
         !recoveringDiagnosticPromotion &&
+        !recoveringSteadyFastDiagnosis &&
         !recoverableStoredEvidence &&
         !["leased", "blocked"].includes(String(unit.state))
       )
@@ -1114,7 +1131,7 @@ export async function settleProgressiveCfdExecution(
         );
       // A fitted contributor or a stale classification alone cannot complete
       // this registered-only experiment. Keep rejected attempts and receipts.
-      const complete = unit.numerical_recovery !== true &&
+      const complete = !steadyFastDiagnosis && unit.numerical_recovery !== true &&
         (gas || unit.gas_claim
           ? ((job.gas_selector === 1 && unit.gas_recipe === FAST_GAS_SELECTOR_RECIPE) ||
              (job.gas_selector === 2 && unit.gas_recipe === FAST_GAS_SELECTOR_RECIPE_V2)) &&
@@ -1136,7 +1153,7 @@ export async function settleProgressiveCfdExecution(
         !unit.gas_claim && !unit.wake_claim && unit.outcome === "running" && job.ingestedAt != null &&
         sources.length === 1 && sources[0].failed_compact === true;
       if (
-        (!complete || recoverableStoredEvidence) && !failedCompact && !paidWake &&
+        (!complete || recoverableStoredEvidence) && !failedCompact && !paidWake && !steadyFastDiagnosis &&
         unit.numerical_recovery !== true &&
         unit.stage === 2 &&
         Number(unit.count) > 0 &&
@@ -1146,7 +1163,7 @@ export async function settleProgressiveCfdExecution(
         continue;
       }
       const budgetExtensionAdmitted =
-        !singleUse && !complete &&
+        !singleUse && !complete && !steadyFastDiagnosis &&
         unit.repeated_material_failure !== true &&
         (unit.stage === 2 || unit.stage === 3) &&
         unit.latest_attempt === true &&
@@ -1181,7 +1198,7 @@ export async function settleProgressiveCfdExecution(
         ordinaryAttempts === 2 &&
         Number(unit.active_seconds) < effectiveBudget;
       const retry =
-        !singleUse && unit.repeated_material_failure !== true && (budgetExtensionRetry ||
+        !singleUse && !steadyFastDiagnosis && unit.repeated_material_failure !== true && (budgetExtensionRetry ||
         (!complete &&
         unit.material_plan_consumption_allows_attempt === true &&
         !exhausted &&
@@ -1210,6 +1227,8 @@ export async function settleProgressiveCfdExecution(
           ? "single-use finite D FAST attempt closed without an accepted hold"
         : singleUse
           ? "single-use compact FAST attempt closed without an accepted hold"
+        : steadyFastDiagnosis
+          ? STEADY_FAST_DIAGNOSIS
         : budgetExtensionRetry
           ? "bounded URANS budget continuation admitted"
         : retry
@@ -1230,7 +1249,8 @@ export async function settleProgressiveCfdExecution(
                   ? "precise evidence remains unresolved"
                   : "fast pass has no informative accepted evidence";
       await connection.execute(sql`UPDATE progressive_cfd_attempts SET outcome = ${complete ? "complete" : neverStarted ? "cancelled" : "failed"},
-        finished_at = clock_timestamp(), error = ${reason} WHERE token = ${unit.token}`);
+        finished_at = ${recoveringSteadyFastDiagnosis ? sql`coalesce(finished_at, clock_timestamp())` : sql`clock_timestamp()`},
+        error = ${reason} WHERE token = ${unit.token}`);
       await connection.execute(sql`UPDATE progressive_cfd_units SET state = ${complete ? "complete" : retry ? "pending" : "gap"},
         lease_token = NULL, lease_owner = NULL, lease_until = NULL, error = ${reason} WHERE id = ${unit.id}`);
       if (unit.budget_extension_state === "claimed" &&

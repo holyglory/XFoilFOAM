@@ -12896,6 +12896,7 @@ describe("bounded progressive numerical recovery", () => {
     hardAngles: number[] = [],
     activeSeconds = 7,
     originalSweep = false,
+    terminalHardFailure = false,
   ) {
     const executionId = envelope.scope.executionId;
     const result = progressiveRemoteEvidenceResult(envelope);
@@ -12911,7 +12912,8 @@ describe("bounded progressive numerical recovery", () => {
       ...base, aoa_deg: unit.alpha, case_slug: `mixed-material-${unit.alpha}`,
       fidelity: "rans" as const, cl: null, cd: null, cm: null,
       converged: false, unsteady: false, evidence_artifacts: [],
-      error: "Isolated authenticated diagnostic",
+      error: terminalHardFailure ? "HardSolverError: OpenFOAM solver terminated with SIGFPE: simpleFoam"
+        : "Isolated authenticated diagnostic",
       failure_disposition: materialAngles.includes(unit.alpha) ? "material_domain" as const
         : hardAngles.includes(unit.alpha) ? "hard_solver" as const : "infrastructure" as const,
       solver_active_seconds: activeSeconds,
@@ -12931,8 +12933,13 @@ describe("bounded progressive numerical recovery", () => {
     };
     const final = structuredClone(earlier);
     final.sequence = 2;
-    final.status.state = "completed";
-    final.result!.state = "completed";
+    final.status.state = terminalHardFailure ? "failed" : "completed";
+    final.result!.state = terminalHardFailure ? "failed" : "completed";
+    if (terminalHardFailure) {
+      final.status.failure_disposition = null;
+      final.result!.failure_disposition = null;
+      final.result!.message = "All cases failed";
+    }
     final.stopProof = { ...executionStopProof(executionId), ownership_basis: "recorded_execution_namespace" };
     for (const report of [earlier, final]) {
       await storeProgressiveRemoteReport(db, { executionId, solverId: envelope.solverId,
@@ -12957,6 +12964,76 @@ describe("bounded progressive numerical recovery", () => {
         unit_id:unit.unitId,active_seconds: attempted.some(row => row.unitId===unit.unitId) ? activeSeconds : 0 })));
     return { earlier, final, receipts };
   }
+
+  it.each([false, true])("keeps diagnostic-only hard FAST failures behind the current stage policy (steady=%s)", async steady => {
+    await withFreshDiagnosticExecution(30.1744, [0], async (envelope, fixture) => {
+      expect(envelope.request.solver?.flow_solver_family).toBe("simpleFoam");
+      const { receipts } = await signedMaterialDiagnostics(envelope, [], [0], 7, false, true);
+      expect(receipts).toMatchObject([{ version: 2, failureKind: "hard_solver" }]);
+      const id = envelope.scope.units[0].unitId;
+      const science = () => db.execute(sql`SELECT
+        (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.point_content_signature) FROM progressive_remote_diagnostic_receipts d
+          WHERE d.sim_job_id=${envelope.scope.executionId}::uuid) AS diagnoses,
+        (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.sequence) FROM progressive_remote_reports r
+          WHERE r.sim_job_id=${envelope.scope.executionId}::uuid) AS reports`);
+      const originalScience = await science();
+      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(1);
+      const claimRetry = () => claimProgressiveCfdBatch(db, { owner: `remote-progressive-${envelope.solverId}`,
+        remoteSolverId: envelope.solverId, leaseSeconds: 120, maximumUnits: 1, solverBudgetVersion: 2 });
+      // Requeueing metadata is not authority for another scientific attempt.
+      expect(await claimRetry()).toEqual([]);
+      expect(await db.execute(sql`SELECT state FROM progressive_diagnostic_retry_reviews WHERE unit_id=${id}::uuid`))
+        .toEqual([{ state: "pending" }]);
+      if (steady) {
+        await reconcileProgressiveGenerationRequest(db);
+        const [generation] = await db.execute(sql`SELECT plan_revision_id FROM progressive_generations
+          WHERE id=${envelope.scope.generationId}::uuid`);
+        const scope = { campaignId: fixture.campaignId, epochId: envelope.scope.epochId,
+          planRevisionId: String(generation.plan_revision_id) };
+        const preview = await previewFastPassPolicy(db, scope);
+        await activateFastPassPolicy(db, scope, preview.reviewSha256);
+      }
+      expect(await processDiagnosticRetryReviews(db, 1)).toMatchObject({ inspected: 1, inserted: steady ? 0 : 1 });
+      const plans = await db.execute(sql`SELECT reason,recipe FROM progressive_cfd_recovery_plans WHERE unit_id=${id}::uuid`);
+      expect(plans).toMatchObject(steady ? [] : [{ reason: "hard_solver", recipe: { selection: { solver: "pimpleFoam" } } }]);
+      if (steady) {
+        expect(await db.execute(sql`SELECT state FROM progressive_diagnostic_retry_reviews WHERE unit_id=${id}::uuid`))
+          .toEqual([{ state: "refused" }]);
+        expect(await claimRetry()).toEqual([]);
+      }
+      expect(await science()).toEqual(originalScience);
+    }, 0.8);
+  }, 120_000);
+
+  it("keeps diagnostic-only hard FAST failures behind an idempotent sweep hold", async () => {
+    await withFreshDiagnosticExecution(30.1745, [0, 5], async (envelope, fixture) => {
+      await signedMaterialDiagnostics(envelope, [], [0], 7, true, true);
+      const plans = () => db.execute(sql`SELECT * FROM progressive_cfd_recovery_plans
+        WHERE parent_job_id=${envelope.scope.executionId}::uuid ORDER BY unit_id`);
+      const originalPlans = await plans();
+      expect(originalPlans).toMatchObject(Array(2).fill({ scope: "original_sweep", diagnostic_attempt_id: null }));
+      const finishTimes = () => db.execute(sql`SELECT token,finished_at FROM progressive_cfd_attempts
+        WHERE sim_job_id=${envelope.scope.executionId}::uuid ORDER BY token`);
+      const originalFinishTimes = await finishTimes();
+      await reconcileProgressiveGenerationRequest(db);
+      const [generation] = await db.execute(sql`SELECT plan_revision_id FROM progressive_generations
+        WHERE id=${envelope.scope.generationId}::uuid`);
+      const scope = { campaignId: fixture.campaignId, epochId: envelope.scope.epochId,
+        planRevisionId: String(generation.plan_revision_id) };
+      const review = await previewFastPassPolicy(db, scope);
+      await activateFastPassPolicy(db, scope, review.reviewSha256);
+      expect(await settleProgressiveCfdExecution(db, envelope.scope.executionId)).toMatchObject({ retry: 0, gaps: 2 });
+      expect(await finishTimes()).toEqual(originalFinishTimes);
+      const stoppedAttempts = () => db.execute(sql`SELECT * FROM progressive_cfd_attempts
+        WHERE sim_job_id=${envelope.scope.executionId}::uuid ORDER BY token`);
+      const held = await stoppedAttempts();
+      expect(held).toMatchObject(Array(2).fill({ outcome: "failed",
+        error: "stored RANS diagnosis; steady FAST excludes URANS recovery" }));
+      expect(await settleProgressiveCfdExecution(db, envelope.scope.executionId)).toMatchObject({ retry: 0, gaps: 0 });
+      expect(await stoppedAttempts()).toEqual(held);
+      expect(await plans()).toEqual(originalPlans);
+    }, 0.8);
+  }, 120_000);
 
   it.each([
     { stage: 2 as const, review: "automatic" },
@@ -21423,6 +21500,12 @@ describe("subsonic through precise priority", () => {
 
   describe("steady FAST pass planner", () => {
     const archiveFastPoint = registerFastArchive;
+    async function stopGate174(fixture: Awaited<ReturnType<typeof cfdEvidenceFixture>>) {
+      await acknowledgeProgressiveCfdExecutionStop(db, { simJobId: fixture.composed.jobId,
+        proof: executionStopProof(fixture.engineJobId) });
+      await db.update(simJobs).set({ status: "failed", ingestedAt: new Date() })
+        .where(eq(simJobs.id, fixture.composed.jobId));
+    }
     async function adoptPasses(fixture: Awaited<ReturnType<typeof scope>>) {
       const { refreshFastPassTargets } = await import("../src/progressive-fast-pass-planner");
       await db.execute(sql`INSERT INTO campaign_fast_pass_policies(campaign_id, policy, activated_at)
@@ -21442,6 +21525,85 @@ describe("subsonic through precise priority", () => {
       `);
       return { refresh, ready };
     }
+
+    it.each(["needs_urans", "hard_solver", "material_domain"] as const)(
+      "keeps a steady FAST diagnosis out of unsteady recovery admission (%s)", async diagnosis => {
+        const scopeFixture = await scope(true, [0, 3, 7, 8]);
+        const { refresh, ready } = await adoptPasses(scopeFixture);
+        await refresh();
+        await initializeProgressiveCfdWork(db, scopeFixture.campaignId);
+        await refresh();
+        const lease = (await claimCfd())!;
+        expect(lease).toMatchObject({ stage: 2, campaignId: scopeFixture.campaignId });
+        const fixture = await cfdEvidenceFixture(undefined, 2, [], [lease.alpha], false,
+          { campaignId: lease.campaignId, leases: [lease] });
+        const evidence = await fixture.save(25, "rans", lease.alpha, {
+          failure_disposition: diagnosis === "needs_urans" ? "none" : diagnosis,
+        });
+        await db.execute(sql`INSERT INTO result_classifications
+          (result_attempt_id,airfoil_id,simulation_preset_revision_id,aoa_deg,classifier_version,state)
+          SELECT id,airfoil_id,simulation_preset_revision_id,aoa_deg,'steady-fast-gate174',
+            ${diagnosis === "material_domain" ? "rejected" : "needs_urans"}::result_classification_state
+          FROM result_attempts WHERE id=${evidence}::uuid`);
+        await fixture.record([evidence]);
+        await stopGate174(fixture);
+        await db.execute(sql`UPDATE progressive_polar_fit_work fit SET state='gap'
+          FROM neuralfoil_predictions prediction WHERE prediction.id=fit.prediction_id
+            AND prediction.target_id=${lease.targetId}`);
+        const science = () => db.execute(sql`SELECT to_jsonb(raw) AS raw,to_jsonb(receipt) AS receipt,
+            to_jsonb(classification) AS classification
+          FROM result_attempts raw JOIN progressive_cfd_evidence receipt ON receipt.result_attempt_id=raw.id
+          JOIN result_classifications classification ON classification.result_attempt_id=raw.id
+          WHERE raw.id=${evidence}::uuid`);
+        const before = await science();
+        expect(await recordProgressiveCfdRecoveryPlans(db, fixture.composed.jobId)).toBe(0);
+        expect(await recordProgressiveCfdMaterialDomainRecoveryPlans(db, fixture.composed.jobId)).toBe(0);
+        expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId)).toMatchObject({ retry: 0, gaps: 1 });
+        expect(await db.execute(sql`SELECT state,error FROM progressive_cfd_units WHERE id=${lease.id}::uuid`))
+          .toEqual([{ state: "gap", error: "stored RANS diagnosis; steady FAST excludes URANS recovery" }]);
+        expect(await science()).toEqual(before);
+        expect(await db.execute(sql`SELECT id FROM progressive_cfd_recovery_plans WHERE unit_id=${lease.id}::uuid`)).toEqual([]);
+        await refresh();
+        expect((await ready()).map(row => row.id)).not.toContain(lease.id);
+        expect(await advanceProgressiveCfdStages(db)).toMatchObject({ admitted: 0 });
+        const next = await claimProgressiveCfdBatch(db, { owner: "steady-fast-gate174", leaseSeconds: 120,
+          solverBudgetVersion: 2, allowedSolverFamilies: ["pimpleFoam", "rhoPimpleFoam"] });
+        expect(next).toEqual([]);
+        expect(await science()).toEqual(before);
+      }, 120_000);
+
+    it.each([false, true])("retains a legacy FAST recovery plan without readmitting it after steady policy adoption (sweep=%s)", async sweep => {
+      const fixture = await cfdEvidenceFixture(30.174, 2, [], sweep ? [0, 5] : [0]);
+      const lease = fixture.leases[0];
+      const evidence = await fixture.save(25, "rans", 0, { failure_disposition: "hard_solver" });
+      await fixture.record([evidence]);
+      await stopGate174(fixture);
+      const count = fixture.leases.length;
+      expect(await recordProgressiveCfdRecoveryPlans(db, fixture.composed.jobId, sweep ? [{
+        revisionId: fixture.execution.revision.id, triggerAoaDeg: 0, triggerResultAttemptId: evidence,
+        attemptedAoas: [0], intentionallyOmittedAoas: [5],
+      }] : [])).toBe(count);
+      const plans = () => db.execute(sql`SELECT * FROM progressive_cfd_recovery_plans WHERE unit_id=${lease.id}::uuid`);
+      const originalPlans = await plans();
+      expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId)).toMatchObject({ retry: count });
+      await reconcileProgressiveGenerationRequest(db);
+      const policy = { campaignId: lease.campaignId, epochId: lease.epochId,
+        planRevisionId: String((await db.execute(sql`SELECT plan_revision_id FROM progressive_generations
+          WHERE id=${lease.generationId}::uuid`))[0].plan_revision_id) };
+      const review = await previewFastPassPolicy(db, policy);
+      await activateFastPassPolicy(db, policy, review.reviewSha256);
+      expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId)).toMatchObject({ retry: 0, gaps: count });
+      expect(await settleProgressiveCfdExecution(db, fixture.composed.jobId)).toMatchObject({ retry: 0, gaps: 0 });
+      expect(await plans()).toEqual(originalPlans);
+      await expect(recordProgressiveCfdRecoveryPlans(db, fixture.composed.jobId))
+        .rejects.toThrow("Obsolete or settled progressive CFD execution scope");
+      expect(await recoverTerminalProgressiveNoEvidenceGaps(db)).toBe(0);
+      expect(await claimProgressiveCfdBatch(db, { owner: "legacy-fast-gate174", leaseSeconds: 120,
+        solverBudgetVersion: 2 })).toEqual([]);
+      expect(await plans()).toEqual(originalPlans);
+      expect(await db.execute(sql`SELECT * FROM progressive_cfd_recovery_claims
+        WHERE recovery_plan_id=${originalPlans[0].id}::uuid`)).toEqual([]);
+    }, 120_000);
 
     it("counts only clean archived FAST angles across the summary, condition and airfoil during expansion", async () => {
       const fixture = await scope(true, [-5, 0, 7, 15, 20]);

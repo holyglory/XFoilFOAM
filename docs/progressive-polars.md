@@ -150,6 +150,17 @@ or no remaining admissible steady solution, the full FAST pass stays open.
 In particular, an existing physical-time Mach 3 recipe cannot count as
 steady FAST by changing its label.
 
+A stored RANS diagnosis does not admit a FAST URANS replacement. Under this
+policy, numerical and material-domain diagnosis readers retain the failed
+evidence without creating a transient recovery plan. Settlement leaves the
+diagnosed angle as a gap, including a rejected first-attempt compact-wake point.
+An existing immutable recovery plan remains recorded but cannot admit new work.
+Replaying settlement may close a false pending admission only for the latest,
+unclaimed, stopped attempt in the current scope; it cannot take an issued lease.
+Neither this hold nor a fitted contribution supplies steady FAST credit or
+opens precise work. Existing requests issued before policy adoption keep their
+original contract and still require independently verified evidence.
+
 Each new compatible observation queues a refit of the whole combined
 curve. A usable provisional history can influence the fit while its angle
 remains open. Conflicting evidence can increase uncertainty. Keep the curve
@@ -377,7 +388,8 @@ unchanged. Code rollback restores R74 selection; the additive debt trigger stays
 compatible and does not change an issued assignment, budget or result.
 
 Every current generation's low precise work must close successfully before a
-new high CFD claim is issued. A fast gap can advance into precise recovery; a
+new high CFD claim is issued. Under the older subsonic-priority policy without
+steady FAST passes, a fast gap can advance into precise recovery; a
 precise gap keeps the high cohort waiting. In-flight, locked, deferred or
 unsupported low work also holds high admission. Pending profile-enrollment scope
 requests hold high admission until their new immutable targets and inherited
@@ -678,7 +690,8 @@ it; a display-only retry message must not make an admitted case ineligible again
 The subsequent normal claim still enforces the same attempt count, remaining
 active-time budget, accepted-history exclusions and execution ownership.
 
-Fast-stage retries may reuse the same immutable numerical recovery plan after
+Legacy campaigns without steady FAST passes may reuse the same immutable
+fast-stage numerical recovery plan after
 such a verified never-started cancellation. Each attempt retains its own immutable
 claim; the plan is not restricted to one lifetime claim. The retry keeps the exact
 recipe, parent execution owner and remaining compute allocation, while old claims

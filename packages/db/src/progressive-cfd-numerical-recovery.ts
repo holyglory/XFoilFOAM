@@ -9,6 +9,7 @@ import type { DB } from "./client";
 import { assertProgressiveCfdEvidenceJob, readProgressiveDiagnosticRecoveryTrigger } from "./progressive-cfd-evidence";
 import { assertProgressiveExecutionIdentity } from "./progressive-execution-identity";
 import type { ProgressiveDiagnosticRecoveryReference } from "./progressive-cfd-diagnostic-recovery";
+import { progressiveFastPassPolicySql } from "./progressive-execution-policy";
 
 export type ProgressiveRansPromotion = {
   revisionId: string;
@@ -107,6 +108,7 @@ export function normalizeProgressiveMaterialDomainRecoveryRecipeSql(
 
 interface RecoveryUnit {
   paid_wake: boolean;
+  steady_fast: boolean;
   id: string;
   token: string;
   aoa_deg: number;
@@ -232,6 +234,7 @@ export async function recordProgressiveCfdRecoveryPlans(
       );
     const units = (await connection.execute(sql`
       SELECT unit.id, attempt.token, unit.aoa_deg, recipe.recipe,
+        (work.stage = 2 AND ${progressiveFastPassPolicySql()}) AS steady_fast,
         ${paidWakeSpentSql(sql`unit.id`,sql`attempt.token`)} AS paid_wake,
         job.request_payload->'engineRequest'->'solver'->>'flow_solver_family' AS executed_solver,
         recipe.execution_revision_id,
@@ -239,6 +242,7 @@ export async function recordProgressiveCfdRecoveryPlans(
         recovery.scope AS recovery_scope, recovery.recipe AS recovery_recipe
       FROM progressive_cfd_attempts attempt JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
       JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_generations generation ON generation.id = work.generation_id
       JOIN progressive_cfd_execution_recipes recipe ON recipe.id = attempt.execution_recipe_id
       JOIN sim_jobs job ON job.id = attempt.sim_job_id
       LEFT JOIN progressive_cfd_recovery_claims claim ON claim.attempt_token = attempt.token
@@ -359,6 +363,10 @@ export async function recordProgressiveCfdRecoveryPlans(
     }
     let inserted = 0;
     for (const unit of units) {
+      // Diagnosis is retained independently of permission to launch. Steady
+      // FAST passes cannot acquire a transient replacement obligation, including
+      // when an old stopped execution is replayed after policy adoption.
+      if (unit.steady_fast) continue;
       const verification = unit.recovery_plan_id !== null;
       if (
         verification &&
@@ -516,11 +524,13 @@ export async function recordProgressiveCfdMaterialDomainRecoveryPlans(
       SELECT unit.id, attempt.token, unit.state, unit.active_seconds,
         unit.active_budget_seconds, work.id AS work_id, work.state AS work_state,
         work.stage, recipe.recipe,
+        (work.stage = 2 AND ${progressiveFastPassPolicySql()}) AS steady_fast,
         EXISTS (SELECT 1 FROM progressive_cfd_recovery_plans existing
           WHERE existing.unit_id = unit.id) AS has_recovery_plan
       FROM progressive_cfd_attempts attempt
       JOIN progressive_cfd_units unit ON unit.id = attempt.unit_id
       JOIN progressive_work work ON work.id = unit.work_id
+      JOIN progressive_generations generation ON generation.id = work.generation_id
       JOIN progressive_cfd_execution_recipes recipe ON recipe.id = attempt.execution_recipe_id
       WHERE attempt.sim_job_id = ${simJobId}
         AND work.stage IN (2, 3)
@@ -534,6 +544,7 @@ export async function recordProgressiveCfdMaterialDomainRecoveryPlans(
       work_id: string;
       work_state: string;
       stage: 2 | 3;
+      steady_fast: boolean;
       recipe: Record<string, unknown>;
       has_recovery_plan: boolean;
     }>;
@@ -585,6 +596,7 @@ export async function recordProgressiveCfdMaterialDomainRecoveryPlans(
     }
     let inserted = 0;
     for (const unit of units) {
+      if (unit.steady_fast) continue;
       if (unit.has_recovery_plan) {
         if (
           unit.state === "gap" &&

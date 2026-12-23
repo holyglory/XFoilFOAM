@@ -225,6 +225,13 @@ export async function verifyFirstWakePilot(root:DB,campaignId:string,archive:Arc
     await pilotFixture.rollback(db,"rejected archive",async tx=>{
       await pilotFixture.exerciseFastPilotReport(tx,envelope,archive,"rejected");
       expect((await observeFirstWake(tx,digest,solverId)).counts.credited).toBe(0);
+      expect(await tx.execute(sql`SELECT id FROM progressive_cfd_recovery_plans
+        WHERE unit_id=${envelope.scope.units[0].unitId}::uuid`)).toEqual([]);
+      expect(await tx.execute(sql`SELECT state,error FROM progressive_cfd_units
+        WHERE id=${envelope.scope.units[0].unitId}::uuid`)).toEqual([
+          {state:"gap",error:"stored RANS diagnosis; steady FAST excludes URANS recovery"},
+        ]);
+      expect(await claim(tx)).toHaveLength(1);
     });
     await pilotFixture.rollback(db,"changed archive",async tx=>{
       await pilotFixture.exerciseFastPilotReport(tx,envelope,archive,"changed-log");
