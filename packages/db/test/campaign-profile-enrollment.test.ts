@@ -12825,6 +12825,10 @@ describe("bounded progressive numerical recovery", () => {
       await db.execute(sql`UPDATE sim_campaigns SET status='paused' WHERE id=${historical}::uuid`);
       await db.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE campaign_id=${historical}::uuid`);
       await verifyFirstWakePilot(db,id,retainStorageRecoveryArchive,historical);
+      const {verifyFirstWakeObserverCli}=await import("./progressive-first-wake-observer-cli-fixture");
+      await verifyFirstWakeObserverCli(db,id,targetUrl.toString(),()=>cleanupCampaignFixtures(db,{
+        campaignIds:[id,historical],presetSlugPrefix:`campaign-${PREFIX}`,
+      }));
     } finally {
       await db.update(solverProfiles).set({solverImplementationId:profile.implementation})
         .where(eq(solverProfiles.id,numerics.solverProfileId));

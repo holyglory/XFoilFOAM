@@ -135,6 +135,15 @@ the immutable binding and the actual `fastRansCreditSql` verdict. An observation
 is not permission or an independent physical accuracy certificate. Keep all
 failures, cancellations, omitted starts and their costs in the denominator.
 
+The observer checks the unchanged HUB role, then reads the database HUB setting
+and immutable review in one read-only REPEATABLE READ snapshot. Its connection
+keeps `default_transaction_read_only=on`; writer/operator guards retain their locks.
+Invalid arguments exit 2. Other refusals exit 1 with a fixed role, configuration,
+database, absent-review or invalid-evidence category on stderr; failed reads never
+become an empty observation. Check the named prerequisite without changing grants
+or credentials. Exception details, SQL, connection URLs and argument values are
+never included in these diagnostics.
+
 Only the existing signed report ingestion, complete verified current archives,
 native 200-sample force/log hold, physical stop, settlement and final publication
 proof can earn CFD credit. No synthetic evidence or accepted flag is inserted
