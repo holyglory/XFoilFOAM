@@ -1,8 +1,8 @@
 # Reviewed first-attempt compact wake
 
-This is a closed-by-default controller feature for one fresh list on an already
-eligible paused stage-two campaign. Installing migration 0286 creates no work,
-policy, grant or window. This document grants no production or launch authority.
+This controller feature stays closed by default. Each fresh list needs separate
+review on an eligible paused stage-two campaign. Migrations 0286 and 0287
+create no work, policy, grant or window. This document grants no production or launch authority.
 The parent/operator owns deployment, actual R105 runtime verification and live
 approval. The stock worker and its engine request contract stay unchanged.
 
@@ -84,10 +84,58 @@ node --import tsx src/first-wake-operator-cli.ts activate \
 
 Activation rechecks the exact scope under admission/campaign/unit/page/worker
 locks and compares the digest. It does not open a window or resume scheduling.
-An exact replay may report `activated:false`. One generation gets one immutable
-list; disabling, expiry or changing workers does not renew it. Each target and
-unit can receive only one first-attempt grant. The list is separate from all
-failed-parent/paid wake records.
+An exact replay may report `activated:false`. Each generation gets one root
+list. Plain preview refuses a second root. Migration 0287 preserves the original
+root and digest and allows at most one explicitly linked successor per review.
+Each target, work item and unit can receive only one first-attempt grant.
+Paid wake records and their acceptance rules stay separate.
+
+## Review a disjoint follow-up in the same generation
+
+After the previous list has been explicitly disabled, drained and closed, retain
+its review hash and closure receipt. Confirm its final counts with the observer.
+A disabled list without a closed window, expiry alone, an unresolved assignment,
+a missing delivery or an unverified archive blocks a successor. Stop and reconcile
+the original records if anything is missing. An uncredited terminal failure stays
+uncredited. Unused grants, attempts, targets, work and time cannot be reassigned.
+
+Obtain separate approval for a new private scope file and new output directory.
+Keep the same campaign, current epoch, generation, plan, scope signature and
+registered worker identity, build and capabilities. Select 1–48 fresh nominated
+targets and choose a new explicit capacity and expiry. Set `PREDECESSOR_SHA256`
+to the immediately preceding **review** digest. Keep it separate from the
+window digest and the new review digest.
+
+```bash
+node --import tsx src/first-wake-operator-cli.ts preview \
+  --scope-file "$SCOPE_FILE" --predecessor-review-sha256 "$PREDECESSOR_SHA256" \
+  > "$PRIVATE_DIR/list-preview.json"
+```
+
+Check every new member as for the initial list. Compare
+`result.review.predecessor` with the exact previous review, window ID, plan
+digest, disable and closure times, and claimed count. The proof digest binds the
+settled outcomes and evidence to this review. Keep the entire receipt. Only after
+independent review set `REVIEW_SHA256` to **this preview's** `result.reviewSha256`.
+
+```bash
+node --import tsx src/first-wake-operator-cli.ts activate \
+  --scope-file "$SCOPE_FILE" --predecessor-review-sha256 "$PREDECESSOR_SHA256" \
+  --review-sha256 "$REVIEW_SHA256" > "$PRIVATE_DIR/activation.json"
+```
+
+After closure a gateway-only heartbeat can retain the previous drain timestamp.
+It must be at or after disable, with fresh idle telemetry and no open work.
+An active probe must report a positive drain matching the current sample.
+Activation requests no job.
+Wait for the registered worker's fresh positive wake probe and measured drain,
+then follow the separate opening, observation, withdrawal and closure steps below
+using only the **new** review hash and its own window. Each opening rechecks
+the previous receipt. A conflicting active FAST authorization on this worker
+blocks a follow-up until resolved by its own operator. Never select a predecessor
+automatically, skip a closed list or use an earlier digest to work around a
+refusal. Replaying a matching activation only reports its existing state.
+It cannot restore disabled authority.
 
 ## Separately review and open the paused window
 

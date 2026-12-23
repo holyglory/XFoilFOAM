@@ -128,12 +128,23 @@ describe("reviewed FAST wake operator alongside paused campaign maintenance", ()
     expect(parseFirstWakeOperator(["preview","--scope-file","scope.json"])).toMatchObject({action:"preview",file:"scope.json"});
     expect(parseFirstWakeOperator(["open","--scope-file","scope.json","--review-sha256",digest,
       "--window-sha256",windowDigest])).toMatchObject({action:"open",digest,windowDigest});
+    const parent=["--predecessor-review-sha256",windowDigest];
+    expect(parseFirstWakeOperator(["preview","--scope-file","scope.json",...parent])).toMatchObject({predecessor:windowDigest});
+    expect(parseFirstWakeOperator(["activate","--scope-file","scope.json","--review-sha256",digest,...parent]))
+      .toMatchObject({digest,predecessor:windowDigest});
     expect(parseFirstWakeObserver(["--solver-id",solver,"--review-sha256",digest])).toEqual({solverId:solver,digest});
+    expect(()=>parseFirstWakeObserver(["--solver-id",solver,"--review-sha256",digest,...parent])).toThrow();
     for (const bad of [
       ["open","--scope-file","scope.json","--review-sha256",digest],
       ["activate","--scope-file","scope.json"],
       ["preview","--scope-file","a","--scope-file","b"],
       ["preview","--scope-file","scope.json","--capacity","48"],
+      ["preview","--scope-file","scope.json",...parent,...parent],
+      ["preview","--scope-file","scope.json","--predecessor-review-sha256",solver],
+      ["disable","--scope-file","scope.json","--review-sha256",digest,...parent],
+      ["preview-open","--scope-file","scope.json","--review-sha256",digest,...parent],
+      ["open","--scope-file","scope.json","--review-sha256",digest,"--window-sha256",windowDigest,...parent],
+      ["close","--scope-file","scope.json","--review-sha256",digest,"--window-id",solver,...parent],
       ["preview","--scope-file","scope.json","--review-sha256",digest],
     ]) expect(()=>parseFirstWakeOperator(bad)).toThrow();
     for (const bad of [["activate","--solver-id",solver,"--review-sha256",digest],

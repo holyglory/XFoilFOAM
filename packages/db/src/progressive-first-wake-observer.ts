@@ -30,6 +30,7 @@ export async function observeFirstWake(db:DB,digest:string,solverId:string) {
   requireFirstWake(members.length===stored.review.units.length,"incomplete immutable list");
   const observation={version:1,kind:"first-wake-observation",reviewSha256:digest,enabled:stored.enabled,
     scope:stored.review.scope,worker:stored.review.worker,members,
+    ...(stored.review.predecessor ? {predecessor:stored.review.predecessor} : {}),
     counts:{reviewed:members.length,claimed:members.filter(m=>m.attempt_token).length,
       running:members.filter(m=>m.outcome==="running").length,
       credited:members.filter(m=>m.credited===true).length,

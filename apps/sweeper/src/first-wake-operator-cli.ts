@@ -11,9 +11,11 @@ const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export const FIRST_WAKE_HELP=`HUB only. Independent first-attempt compact-wake authority; never resumes a campaign.
 node --import tsx src/first-wake-operator-cli.ts preview|activate|preview-open|open|disable|close
   --scope-file PATH [--review-sha256 SHA256] [--window-sha256 SHA256] [--window-id UUID]
+  [--predecessor-review-sha256 SHA256] (preview/activate of an explicit follow-up only)
 The exact JSON scope includes capacity (1..list size and registered capacity), all current scope IDs,
 scopeSignature, ordered unitIds and an absolute UTC expiresAt within 24 hours.
 preview writes no authority; activate requires its independently reviewed digest.
+An existing generation requires a disjoint follow-up with the same explicit predecessor for preview and activation.
 preview-open/open require the activation digest; open additionally requires the window preview digest.
 disable requires the activation digest; close requires it and the exact drained window UUID.`;
 
@@ -23,14 +25,17 @@ export function parseFirstWakeOperator(args:string[]) {
   const multiple={type:"string",multiple:true} as const;
   const {values}=parseArgs({args:rest,strict:true,allowPositionals:false,options:{
     "scope-file":multiple,"review-sha256":multiple,"window-sha256":multiple,"window-id":multiple,
+    "predecessor-review-sha256":multiple,
   }});
   for (const list of Object.values(values)) if (list?.length!==1) throw Error(FIRST_WAKE_HELP);
   const file=values["scope-file"]?.[0],digest=values["review-sha256"]?.[0];
   const windowDigest=values["window-sha256"]?.[0],windowId=values["window-id"]?.[0];
+  const predecessor=values["predecessor-review-sha256"]?.[0];
   if (!file || (action==="preview" ? digest!==undefined : !digest || !sha.test(digest)) ||
       (action==="open" ? !windowDigest || !sha.test(windowDigest) : windowDigest!==undefined) ||
-      (action==="close" ? !windowId || !uuid.test(windowId) : windowId!==undefined)) throw Error(FIRST_WAKE_HELP);
-  return {action:action as Action,file,digest,windowDigest,windowId};
+      (action==="close" ? !windowId || !uuid.test(windowId) : windowId!==undefined) ||
+      (predecessor!==undefined && (!sha.test(predecessor) || !["preview","activate"].includes(action)))) throw Error(FIRST_WAKE_HELP);
+  return {action:action as Action,file,digest,windowDigest,windowId,...(predecessor!==undefined ? {predecessor} : {})};
 }
 
 export async function executeFirstWakeOperator(db:import("@aerodb/db/client").DB,
@@ -45,8 +50,8 @@ export async function executeFirstWakeOperator(db:import("@aerodb/db/client").DB
   const {FIRST_WAKE_POLICY}=await import("@aerodb/db/progressive-first-wake");
   const window=await import("@aerodb/db/registered-short-work-only");
   switch(command.action) {
-    case "preview": return api.previewFirstWake(db,scope);
-    case "activate": return api.activateFirstWake(db,scope,command.digest!);
+    case "preview": return api.previewFirstWake(db,scope,command.predecessor);
+    case "activate": return api.activateFirstWake(db,scope,command.digest!,command.predecessor);
     case "disable": return api.disableFirstWake(db,command.digest!,scope.solverId);
     case "preview-open": return window.previewRegisteredShortWorkOnly(db,scope.solverId,new Date(scope.expiresAt),
       FIRST_WAKE_POLICY,{firstWakeReviewSha256:command.digest!});

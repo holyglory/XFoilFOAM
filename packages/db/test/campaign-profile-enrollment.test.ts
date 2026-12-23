@@ -1737,6 +1737,36 @@ function isolatedCfdCase<T extends unknown[]>(run: (...args: T) => Promise<void>
   };
 }
 
+// Bound broker and report ownership is immutable. Use real committed
+// transactions on a disposable copy, leaving the original campaign to
+// cleanupCampaignFixtures and keeping the upload audit fences intact.
+async function withHistoryDatabaseCopy<T>(run: (connection: DB, url: string) => Promise<T>): Promise<T> {
+  const copy = `stopped_history_${randomUUID().replaceAll("-", "")}`;
+  const source = targetUrl.pathname.slice(1);
+  if (source !== DATABASE && !/^dc2_case_[0-9a-f]{32}$/.test(source)) throw Error("Expected an isolated enrollment database");
+  await client.sql.end();
+  let createdCopy = false;
+  try {
+    await admin.unsafe(`CREATE DATABASE "${copy}" TEMPLATE "${source}"`);
+    createdCopy = true;
+    const url = new URL(targetUrl);
+    url.pathname = `/${copy}`;
+    const owned = createClient({ url: url.toString(), max: 4 });
+    try {
+      return await run(owned.db, url.toString());
+    } finally {
+      await owned.sql.end();
+    }
+  } finally {
+    try {
+      if (createdCopy) await admin.unsafe(`DROP DATABASE "${copy}"`);
+    } finally {
+      client = createClient({ url: targetUrl.toString(), max: 4 });
+      db = client.db;
+    }
+  }
+}
+
 const fixtureCleanup = fixtureCleanupLifecycle(async () => {
   // The case itself propagates every error. Cleanup only waits for ownership.
   if (activeCfdCases.size) await Promise.allSettled(activeCfdCases);
@@ -12789,7 +12819,7 @@ describe("bounded progressive numerical recovery", () => {
     "progressive remote dispatch pins one exact request for a reviewed new FAST %s under subsonic through precise priority",
     withRhoPilotFixture,240_000);
 
-  it("independent first-attempt compact wake preserves closed admission, exact capacity and archived CFD credit", async () => {
+  it.each(["initial", "follow-up"] as const)("independent first-attempt compact wake preserves closed admission, exact capacity and archived CFD credit (%s)", async (mode) => {
     const {verifyFirstWakePilot}=await import("./progressive-first-wake-fixture");
     const [profile]=await db.select({implementation:solverProfiles.solverImplementationId})
       .from(solverProfiles).where(eq(solverProfiles.id,numerics.solverProfileId));
@@ -12824,11 +12854,17 @@ describe("bounded progressive numerical recovery", () => {
       await reconcileProgressiveGenerationRequest(db);
       await db.execute(sql`UPDATE sim_campaigns SET status='paused' WHERE id=${historical}::uuid`);
       await db.execute(sql`UPDATE progressive_generations SET status='cancelled' WHERE campaign_id=${historical}::uuid`);
-      await verifyFirstWakePilot(db,id,retainStorageRecoveryArchive,historical);
-      const {verifyFirstWakeObserverCli}=await import("./progressive-first-wake-observer-cli-fixture");
-      await verifyFirstWakeObserverCli(db,id,targetUrl.toString(),()=>cleanupCampaignFixtures(db,{
+      const cleanup=()=>cleanupCampaignFixtures(db,{
         campaignIds:[id,historical],presetSlugPrefix:`campaign-${PREFIX}`,
-      }));
+      });
+      if (mode==="initial") {
+        await verifyFirstWakePilot(db,id,retainStorageRecoveryArchive,historical);
+        const {verifyFirstWakeObserverCli}=await import("./progressive-first-wake-observer-cli-fixture");
+        await verifyFirstWakeObserverCli(db,id,targetUrl.toString(),cleanup);
+      } else {
+        const {verifyFirstWakeChain}=await import("./progressive-first-wake-chain-fixture");
+        await withHistoryDatabaseCopy((copy,url)=>verifyFirstWakeChain(copy,id,retainStorageRecoveryArchive,url));
+      }
     } finally {
       await db.update(solverProfiles).set({solverImplementationId:profile.implementation})
         .where(eq(solverProfiles.id,numerics.solverProfileId));
@@ -17335,28 +17371,6 @@ describe("progressive CFD evidence accounting", () => {
     });
     await bindArchive(connection, delivery);
     return { jobId: job.id, promiseId, resultAttemptId: attempt.id, delivery };
-  }
-
-  async function withHistoryDatabaseCopy<T>(run: (connection: DB) => Promise<T>): Promise<T> {
-    // Retained broker and report ownership is intentionally immutable. Exercise
-    // real committed transactions and recovery in a disposable database copy.
-    const copy = `stopped_history_${randomUUID().replaceAll("-", "")}`;
-    await client.sql.end();
-    try {
-      await admin.unsafe(`CREATE DATABASE "${copy}" TEMPLATE "${DATABASE}"`);
-      const url = new URL(targetUrl);
-      url.pathname = `/${copy}`;
-      const owned = createClient({ url: url.toString(), max: 4 });
-      try {
-        return await run(owned.db);
-      } finally {
-        await owned.sql.end();
-      }
-    } finally {
-      await admin.unsafe(`DROP DATABASE IF EXISTS "${copy}"`);
-      client = createClient({ url: targetUrl.toString(), max: 4 });
-      db = client.db;
-    }
   }
 
   it("shortens and replays a stopped progressive stage-3 history with the same fit and source bytes", async () => {

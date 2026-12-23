@@ -2010,6 +2010,13 @@
       "when": 1797986700000,
       "tag": "0286_first_attempt_fast_wake",
       "breakpoints": true
+    },
+    {
+      "idx": 287,
+      "version": "7",
+      "when": 1798005600000,
+      "tag": "0287_first_wake_review_chain",
+      "breakpoints": true
     }
   ]
 }

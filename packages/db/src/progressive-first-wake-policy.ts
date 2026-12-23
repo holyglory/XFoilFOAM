@@ -13,6 +13,7 @@ import { stablePilotCapabilities } from "./progressive-fast-wake-predecessor";
 import { FIRST_WAKE_LIMIT, FIRST_WAKE_POLICY, firstWakeFreshSql, firstWakeHasRoom } from "./progressive-first-wake";
 import { FAST_WAKE_MESHER_V1, isFastWakeEngine } from "../../engine-client/src/fast-wake";
 import { OPENCFD_2606_NUMERICS2_SOLVER_IMPLEMENTATION_ID } from "./solver-implementations";
+import type { FirstWakePredecessor } from "./progressive-first-wake-chain";
 
 export interface FirstWakeScope {
   campaignId: string; epochId: string; generationId: string; planRevisionId: string;
@@ -147,39 +148,71 @@ export async function inspectFirstWakeMembers(db: DB, scope: FirstWakeScope, loc
   return members;
 }
 
-async function prepare(db:DB,scope:FirstWakeScope,lock:boolean,ownReview?:string) {
+async function prepare(db:DB,scope:FirstWakeScope,lock:boolean,ownReview?:string,predecessorReviewSha256?:string) {
   const worker=await steadyMaintenanceBinding(db,scope.solverId,new Date(scope.expiresAt));
   requireFirstWake(worker && worker.plan.workerBuild && isFastWakeEngine(worker.capabilities.engine) &&
     worker.capabilities.fastWakeGatewayVersion===1 && worker.capabilities.solverBudgetVersion===2 &&
     worker.capabilities.meshRecoveryVersion===3 && scope.capacity<=worker.plan.cpuCapacity &&
     scope.capacity<=worker.plan.cpuBudget && scope.capacity<=worker.plan.maxActivePolarPromises,
   "current registered stock worker, bounded expiry and explicit capacity within registered limits required");
+  const [existing]=await db.execute(sql`SELECT FROM progressive_first_wake_policies
+    WHERE generation_id=${scope.generationId}::uuid LIMIT 1`);
+  requireFirstWake(predecessorReviewSha256!==undefined || !existing,
+    "generation already has a root; a separately reviewed explicit predecessor is required");
+  let predecessor:FirstWakePredecessor|undefined;
+  if(predecessorReviewSha256!==undefined) {
+    requireFirstWake(typeof predecessorReviewSha256==="string" && SHA.test(predecessorReviewSha256),"exact predecessor review hash required");
+    const previous=await readFirstWakeReview(db,predecessorReviewSha256,scope.solverId,undefined,true);
+    requireFirstWake(previous,"matching immutable predecessor review required");
+    const {verifyFirstWakePredecessor}=await import("./progressive-first-wake-chain");
+    predecessor=await verifyFirstWakePredecessor(db,scope,predecessorReviewSha256,previous.review,
+      firstWakeWorker(worker.plan,worker.capabilities));
+  }
   const members=await inspectFirstWakeMembers(db,scope,lock,ownReview);
   const review={version:1 as const,policy:FIRST_WAKE_POLICY,scope,mesher:FAST_WAKE_MESHER_V1,
-    worker:firstWakeWorker(worker.plan,worker.capabilities),units:members.map(m=>m.receipt)};
+    worker:firstWakeWorker(worker.plan,worker.capabilities),units:members.map(m=>m.receipt),
+    ...(predecessor ? {predecessor} : {})};
   return {review,reviewSha256:analysisContentHash(review),members};
 }
 export type FirstWakeReview=Awaited<ReturnType<typeof prepare>>["review"];
 
-export async function previewFirstWake(db:DB,input:FirstWakeScope) {
+// Replaying a receipt never re-arms a list, even after its own closure.
+// Opening additionally requires the existing measured idle-worker gate.
+async function assertStoredPredecessor(db:DB,review:FirstWakeReview,digest:string,mode:"replay"|"open") {
+  const {predecessor,scope}=review;
+  if(!predecessor) return;
+  const previous=await readFirstWakeReview(db,predecessor.reviewSha256,scope.solverId,undefined,true);
+  requireFirstWake(previous,"matching immutable predecessor review required");
+  const {verifyFirstWakePredecessor}=await import("./progressive-first-wake-chain");
+  const observed=await verifyFirstWakePredecessor(db,scope,predecessor.reviewSha256,
+    previous.review,review.worker,{digest,mode});
+  requireFirstWake(same(observed,predecessor),"predecessor receipt changed after review");
+}
+
+export async function previewFirstWake(db:DB,input:FirstWakeScope,predecessorReviewSha256?:string) {
   const scope=validateFirstWakeScope(input);
-  const {review,reviewSha256}=await prepare(db,scope,false);
+  const {review,reviewSha256}=await prepare(db,scope,false,undefined,predecessorReviewSha256);
   return {review,reviewSha256};
 }
-export async function activateFirstWake(db:DB,input:FirstWakeScope,digest:string) {
+export async function activateFirstWake(db:DB,input:FirstWakeScope,digest:string,predecessorReviewSha256?:string) {
   const scope=validateFirstWakeScope(input);
   requireFirstWake(typeof digest==="string" && SHA.test(digest),"exact reviewed digest required");
   return targetedDiagnosticTransaction(db,async tx=>{
     requireFirstWake(await tryProgressiveAdmissionLock(tx),"admission busy");
     await tx.execute(sql`SELECT id FROM sim_campaigns WHERE id=${scope.campaignId}::uuid FOR UPDATE`);
     const old=await readFirstWakeReview(tx,digest,scope.solverId,undefined,true);
-    if (old) { requireFirstWake(same(old.review.scope,scope),"review scope changed");
-      return {reviewSha256:digest,activated:false,enabled:old.enabled}; }
+    if (old) {
+      requireFirstWake(same(old.review.scope,scope) &&
+        old.review.predecessor?.reviewSha256===predecessorReviewSha256,"review scope or explicit predecessor changed");
+      await assertStoredPredecessor(tx,old.review,digest,"replay");
+      return {reviewSha256:digest,activated:false,enabled:old.enabled};
+    }
     await tx.execute(sql`SELECT id FROM registered_remote_solvers WHERE id=${scope.solverId}::uuid FOR UPDATE NOWAIT`);
-    const {review,reviewSha256,members}=await prepare(tx,scope,true,digest);
+    const {review,reviewSha256,members}=await prepare(tx,scope,true,digest,predecessorReviewSha256);
     requireFirstWake(reviewSha256===digest,"review changed; preview and review again");
-    await tx.execute(sql`INSERT INTO progressive_first_wake_policies(review_sha256,generation_id,solver_id,review,expires_at)
-      VALUES (${digest},${scope.generationId}::uuid,${scope.solverId}::uuid,${JSON.stringify(review)}::jsonb,${scope.expiresAt}::timestamptz)`);
+    await tx.execute(sql`INSERT INTO progressive_first_wake_policies(review_sha256,generation_id,solver_id,review,expires_at,predecessor_review_sha256)
+      VALUES (${digest},${scope.generationId}::uuid,${scope.solverId}::uuid,${JSON.stringify(review)}::jsonb,${scope.expiresAt}::timestamptz,
+        ${predecessorReviewSha256??null})`);
     for (const [position,{receipt}] of members.entries()) await tx.execute(sql`
       INSERT INTO progressive_first_wake_grants(unit_id,target_id,work_id,review_sha256,position,recipe_id,receipt,receipt_sha256)
       VALUES (${receipt.unitId}::uuid,${receipt.targetId},${receipt.workId}::uuid,${digest},${position},${receipt.recipeId},
@@ -190,7 +223,7 @@ export async function activateFirstWake(db:DB,input:FirstWakeScope,digest:string
 
 export async function readFirstWakeReview(db:DB,digest:string,solverId:string,until?:Date,observation=false) {
   if (!SHA.test(digest) || !UUID.test(solverId)) return null;
-  const [row]=await db.execute(sql`SELECT p.review,p.expires_at,
+  const [row]=await db.execute(sql`SELECT p.review,p.expires_at,p.predecessor_review_sha256,
       NOT EXISTS(SELECT FROM progressive_first_wake_disables d WHERE d.review_sha256=p.review_sha256)
         AND p.expires_at>clock_timestamp() AS enabled
     FROM progressive_first_wake_policies p WHERE p.review_sha256=${digest} AND p.solver_id=${solverId}::uuid`);
@@ -200,6 +233,13 @@ export async function readFirstWakeReview(db:DB,digest:string,solverId:string,un
       review.scope.solverId!==solverId || review.mesher!==FAST_WAKE_MESHER_V1 ||
       (until && Date.parse(review.scope.expiresAt)<until.getTime())) return null;
   validateFirstWakeScope(review.scope);
+  const predecessor=review.predecessor;
+  if(row.predecessor_review_sha256==null ? predecessor!==undefined :
+    !predecessor || predecessor.reviewSha256!==row.predecessor_review_sha256 || !SHA.test(predecessor.reviewSha256) ||
+    !SHA.test(predecessor.proofSha256) || !SHA.test(predecessor.windowPlanSha256) || !UUID.test(predecessor.windowId) ||
+    !Number.isInteger(predecessor.claimed) || predecessor.claimed<0 || predecessor.claimed>FIRST_WAKE_LIMIT ||
+    !/^\d+\.\d{6}$/.test(predecessor.disabledAt) || !/^\d+\.\d{6}$/.test(predecessor.closedAt) ||
+    Number(predecessor.disabledAt)>Number(predecessor.closedAt)) return null;
   if (!observation) {
     const [current]=await db.execute(sql`SELECT FROM progressive_generations g
       JOIN sim_campaigns c ON c.id=g.campaign_id JOIN calculation_epochs e ON e.id=g.epoch_id AND e.current
@@ -210,10 +250,12 @@ export async function readFirstWakeReview(db:DB,digest:string,solverId:string,un
         AND g.retained_benchmark_campaign_id IS NULL`);
     if (!current) return null;
   }
-  const grants=await db.execute(sql`SELECT receipt,receipt_sha256 FROM progressive_first_wake_grants
+  const grants=await db.execute(sql`SELECT position,unit_id,work_id,target_id,recipe_id,receipt,receipt_sha256 FROM progressive_first_wake_grants
     WHERE review_sha256=${digest} ORDER BY position LIMIT 49`);
-  if (grants.length!==review.units.length || grants.some((g,i)=>!same(g.receipt,review.units[i]) ||
-      analysisContentHash(g.receipt)!==g.receipt_sha256)) return null;
+  if (grants.length!==review.units.length || grants.length!==review.scope.unitIds.length || grants.some((g,i)=>
+      g.position!==i || g.unit_id!==review.scope.unitIds[i] || g.unit_id!==review.units[i].unitId ||
+      g.work_id!==review.units[i].workId || g.target_id!==review.units[i].targetId || g.recipe_id!==review.units[i].recipeId ||
+      !same(g.receipt,review.units[i]) || analysisContentHash(g.receipt)!==g.receipt_sha256)) return null;
   return {review,enabled:row.enabled===true};
 }
 export async function disableFirstWake(db:DB,digest:string,solverId:string) {
@@ -229,6 +271,7 @@ export async function disableFirstWake(db:DB,digest:string,solverId:string) {
 export async function assertFirstWakeOpening(db:DB,digest:string,solverId:string,until:Date) {
   const stored=await readFirstWakeReview(db,digest,solverId,until);
   requireFirstWake(stored,"matching enabled first-attempt review required");
+  await assertStoredPredecessor(db,stored.review,digest,"open");
   const {review}=stored;
   await inspectFirstWakeMembers(db,review.scope,false,digest);
   const [opened]=await db.execute(sql`SELECT id FROM registered_short_work_only_windows
